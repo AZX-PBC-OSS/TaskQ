@@ -8,6 +8,7 @@ to be (Protocol, dataclass, etc.).
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import inspect
 from typing import Protocol, get_args
 
@@ -16,6 +17,7 @@ import pytest
 import taskq
 import taskq.backend
 import taskq.dlq
+import taskq.events
 
 # -- New exports --
 
@@ -189,6 +191,69 @@ def test_job_status_enumerates_eight_statuses() -> None:
         "crashed",
         "abandoned",
     }
+
+
+# -- Lifecycle events surface --
+
+#: The names ``taskq.events`` promises as its public surface. Pinned as data
+#: so a removal or rename fails here instead of at a user's import site.
+_EVENTS_EXPORTS = [
+    "DEFAULT_EVENT_POLL_LIMIT",
+    "DEFAULT_EVENT_VISIBILITY_DELAY",
+    "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_HEARTBEAT_MISS",
+    "EVENT_KIND_PROGRESS",
+    "EVENT_KIND_STATE_CHANGE",
+    "EventKind",
+    "EventRetentionGapError",
+    "EventRow",
+    "watch_events",
+]
+
+
+def test_events_module_is_the_package_attribute() -> None:
+    """``from taskq import events`` reaches the real ``taskq.events`` module
+    and is listed in ``__all__``, so ``from taskq import *`` provides it too."""
+    assert taskq.events is importlib.import_module("taskq.events")
+    assert "events" in taskq.__all__
+
+
+@pytest.mark.parametrize("name", _EVENTS_EXPORTS)
+def test_events_export_is_declared_and_resolvable(name: str) -> None:
+    """Every promised events symbol exists and is listed in ``__all__``."""
+    assert name in taskq.events.__all__, f"taskq.events.{name} is missing from __all__"
+    assert getattr(taskq.events, name) is not None
+
+
+def test_events_reexports_the_packages_own_types() -> None:
+    """The events module is a view of the package's carriers, not a copy: an
+    equal-but-distinct ``EventRow`` would split the vocabulary, so a consumer's
+    ``isinstance`` check would lie about the row it just received."""
+    assert taskq.events.EventRow is taskq.EventRow
+    assert taskq.events.EventRetentionGapError is taskq.EventRetentionGapError
+    assert taskq.events.EventKind is taskq.backend.EventKind
+
+
+def test_backend_reexports_event_poll_validation_helpers() -> None:
+    """Backend implementers get the same filter and bounds rules as the built-ins."""
+    from taskq.backend import _protocol
+
+    for name in (
+        "normalize_event_job_id_filter",
+        "normalize_event_string_filter",
+        "validate_event_poll_bounds",
+    ):
+        assert name in taskq.backend.__all__
+        assert getattr(taskq.backend, name) is getattr(_protocol, name)
+
+
+def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
+    """``TaskQ.stream``'s ``JobEvent`` and the events feed's ``EventRow`` stay
+    separate: folding one into the other would silently change ``stream()``'s
+    contract for every existing caller."""
+    assert taskq.events.EventRow is not taskq.JobEvent
+    assert callable(taskq.TaskQ.watch_events)
+    assert callable(taskq.TaskQ.stream)
 
 
 # -- All __all__ entries are importable --

@@ -79,6 +79,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "redrive_dead_letters": "tests/test_dlq_parity_pg.py",
     "discard_dead_letters": "tests/test_dlq_parity_pg.py",
     "prune_closed_dead_letters": "tests/test_dlq_parity_pg.py",
+    "poll_job_events": "tests/test_events_poll_parity_pg.py",
 }
 
 #: Seams that SELECT or ORDER rows and are not yet pinned by a parity test.
@@ -157,6 +158,15 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "selection or ordering decision either backend could make "
         "differently; both read paths pinned in "
         "tests/test_attack_retention_gap_events_pg.py"
+    ),
+    "latest_event_id": (
+        "scalar read: both backends answer GREATEST(newest id older than "
+        "the visibility-delay margin and below the lowest still-held-back "
+        "row, pruned) as the int startup watermark - the same margin and "
+        "held-back ceiling poll_job_events applies, so no selection either "
+        "backend could make differently. The value, the margin cutoff, and "
+        "the ceiling are pinned end to end in "
+        "tests/test_events_poll_parity_pg.py"
     ),
     "subscribe_wake": "notification plumbing; returns no rows",
     "subscribe_cancel_wake": "notification plumbing; returns no rows",

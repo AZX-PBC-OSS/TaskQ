@@ -142,8 +142,8 @@ async def _seed_reclaim_event(
 
 
 class _GateClient:
-    """The getattr-probe surface ``_assert_no_retention_gap`` needs: only
-    the watermark capability matters, the gate reads nothing else."""
+    """The getattr-probe surface ``RetentionGapGate`` needs: only the
+    watermark capability matters, the gate reads nothing else."""
 
     def __init__(self, backend: PostgresBackend) -> None:
         self.backend = backend
@@ -184,16 +184,17 @@ class TestSweepAdvancesWatermark:
             "the watermark must name the highest id the sweep deleted"
         )
 
-        from taskq.client._taskq import _assert_no_retention_gap
+        from taskq.client._event_cursor import RetentionGapGate
 
+        gate = RetentionGapGate(_GateClient(backend), stream_name="watch_reclaims")
         with pytest.raises(EventRetentionGapError) as exc_info:
-            await _assert_no_retention_gap(_GateClient(backend), e1)
+            await gate.assert_no_gap(e1)
         assert exc_info.value.cursor == e1
         assert exc_info.value.pruned_through_id == e3
 
         # A caught-up cursor (the watermark itself) passes the gate: every
         # deleted id was at or below a position already delivered.
-        await _assert_no_retention_gap(_GateClient(backend), e3)
+        await gate.assert_no_gap(e3)
 
     async def test_drained_tick_writes_nothing_and_bound_never_regresses(
         self,
@@ -246,11 +247,13 @@ class TestSweepAdvancesWatermark:
         assert count == 0
         assert await backend.event_prune_watermark() == 0
 
-        from taskq.client._taskq import _assert_no_retention_gap
+        from taskq.client._event_cursor import RetentionGapGate
+
+        gate = RetentionGapGate(_GateClient(backend), stream_name="watch_reclaims")
 
         # A cursor at the event - or below it - is safe: nothing was deleted.
-        await _assert_no_retention_gap(_GateClient(backend), e1)
-        await _assert_no_retention_gap(_GateClient(backend), 0)
+        await gate.assert_no_gap(e1)
+        await gate.assert_no_gap(0)
 
         # And the row the carve-out kept is still deliverable.
         rows = await backend.poll_reclaim_events(0)
@@ -321,11 +324,105 @@ class TestPruneCascadeAdvancesWatermark:
             "same bound the sweep does, or its losses stay silent"
         )
 
-        from taskq.client._taskq import _assert_no_retention_gap
+        from taskq.client._event_cursor import RetentionGapGate
 
+        gate = RetentionGapGate(_GateClient(backend), stream_name="watch_reclaims")
         with pytest.raises(EventRetentionGapError) as exc_info:
-            await _assert_no_retention_gap(_GateClient(backend), e1)
+            await gate.assert_no_gap(e1)
         assert exc_info.value.cursor == e1
         assert exc_info.value.pruned_through_id == e2
         # At the watermark: safe.
-        await _assert_no_retention_gap(_GateClient(backend), e2)
+        await gate.assert_no_gap(e2)
+
+
+class TestSweepCommittingDuringAPoll:
+    """A retention check that runs only before the scan leaks.
+
+    The consumer's cursor passes the pre-scan check, the sweep then deletes
+    and commits the rows the scan was about to read, and the scan answers
+    with the survivors: the consumer advances past the hole believing it saw
+    everything. These pins commit the sweep on a second connection exactly
+    between the backend's scan and the gate's re-read - the interleaving a
+    co-scheduled retention tick produces for real.
+    """
+
+    async def _seed_log(self, conn: asyncpg.Connection, schema: str) -> tuple[Any, list[int]]:
+        job = await _seed_job(conn, schema)
+        event_ids = [
+            await _seed_reclaim_event(conn, schema, job, age=_OUTBOX_AGE) for _ in range(3)
+        ]
+        return job, event_ids
+
+    async def test_reclaim_poll_refuses_the_page_the_sweep_emptied(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        make_backend: Any,
+    ) -> None:
+        from taskq.client._event_cursor import RetentionGapGate
+
+        schema = module_pg_schema.schema_name
+        _, (first, _, last) = await self._seed_log(clean_pg_conn, schema)
+        backend = make_backend()
+
+        async def _sweep_commits_during_the_scan(cursor: int) -> list[Any]:
+            page = await backend.poll_reclaim_events(cursor)
+            deleted = await backend.sweep_expired_events(
+                clean_pg_conn, schema=schema, retention=_RETENTION
+            )
+            assert deleted == 3, "the sweep must have committed the deletion it is racing"
+            return page
+
+        gate = RetentionGapGate(_GateClient(backend), stream_name="watch_reclaims")
+        with pytest.raises(EventRetentionGapError) as exc_info:
+            await gate.poll(first, _sweep_commits_during_the_scan)
+        assert exc_info.value.cursor == first
+        assert exc_info.value.pruned_through_id == last
+
+    async def test_lifecycle_poll_refuses_the_page_the_sweep_emptied(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        make_backend: Any,
+    ) -> None:
+        """The same guard on the generalized page seam, which returns an
+        ``EventBatch`` rather than a row list: the gate passes the page
+        shape through untouched, so the check must hold for both."""
+        from taskq.client._event_cursor import RetentionGapGate
+
+        schema = module_pg_schema.schema_name
+        _, (first, _, last) = await self._seed_log(clean_pg_conn, schema)
+        backend = make_backend()
+
+        async def _sweep_commits_during_the_scan(cursor: int) -> Any:
+            page = await backend.poll_job_events(cursor)
+            deleted = await backend.sweep_expired_events(
+                clean_pg_conn, schema=schema, retention=_RETENTION
+            )
+            assert deleted == 3, "the sweep must have committed the deletion it is racing"
+            return page
+
+        gate = RetentionGapGate(_GateClient(backend), stream_name="watch_events")
+        with pytest.raises(EventRetentionGapError) as exc_info:
+            await gate.poll(first, _sweep_commits_during_the_scan)
+        assert exc_info.value.cursor == first
+        assert exc_info.value.pruned_through_id == last
+
+    async def test_an_untouched_horizon_returns_the_scanned_page(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        make_backend: Any,
+    ) -> None:
+        """The re-read is a guard, not a second opinion: with no deleter
+        running, the page the scan produced is returned as-is."""
+        from taskq.client._event_cursor import RetentionGapGate
+
+        schema = module_pg_schema.schema_name
+        _, (first, second, last) = await self._seed_log(clean_pg_conn, schema)
+        backend = make_backend()
+
+        page = await RetentionGapGate(_GateClient(backend), stream_name="watch_reclaims").poll(
+            first, backend.poll_reclaim_events
+        )
+        assert [event.event_id for event in page] == [second, last]

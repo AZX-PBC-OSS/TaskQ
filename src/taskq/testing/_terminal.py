@@ -671,15 +671,17 @@ async def _write_cancel_escalation(
     # worker_id rides the escalation event's detail exactly as PG's
     # _write_cancel_escalation does (backend/_terminal.py passes
     # worker_id into _insert_state_change_event): the running→running
-    # phase-change event names the holder that escalated.
+    # phase-change event names the holder that escalated. The phases are
+    # stored as plain ints, matching PG's literal 1/2 (jsonb carries no
+    # enum, and the twin's stored detail must not either).
     self._append_state_change_event(
         job_id=job_id,
         from_state="running",
         to_state="running",
         now=now,
         worker_id=worker_id,
-        cancel_phase_from=CancelPhase.COOPERATIVE,
-        cancel_phase_to=CancelPhase.FORCED,
+        cancel_phase_from=int(CancelPhase.COOPERATIVE),
+        cancel_phase_to=int(CancelPhase.FORCED),
     )
     logger.debug(
         "state-change",

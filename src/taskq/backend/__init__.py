@@ -21,6 +21,10 @@ from taskq.backend._cursor import (
 )
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    EVENT_KIND_CANCEL_REQUEST,
+    EVENT_KIND_HEARTBEAT_MISS,
+    EVENT_KIND_PROGRESS,
+    EVENT_KIND_STATE_CHANGE,
     AttemptOutcome,
     AttemptRow,
     Backend,
@@ -30,6 +34,8 @@ from taskq.backend._protocol import (
     DstStrategy,
     EnqueueArgs,
     ErrorInfo,
+    EventBatch,
+    EventKind,
     EventRow,
     JobFilter,
     JobPage,
@@ -38,6 +44,9 @@ from taskq.backend._protocol import (
     LongRunningJobEventsWriter,
     ScheduleRecord,
     SnoozeOutcome,
+    normalize_event_job_id_filter,
+    normalize_event_string_filter,
+    validate_event_poll_bounds,
 )
 from taskq.backend.statemachine import (
     ACTIVE_STATUSES,
@@ -70,6 +79,10 @@ def __getattr__(name: str) -> object:
 __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ lazily provides PostgresBackend at module level
     "ACTIVE_STATUSES",
     "BACKEND_PROTOCOL_VERSION",
+    "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_HEARTBEAT_MISS",
+    "EVENT_KIND_PROGRESS",
+    "EVENT_KIND_STATE_CHANGE",
     "TERMINAL_STATUSES",
     "VALID_TRANSITIONS",
     "AttemptOutcome",
@@ -88,6 +101,8 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "DstStrategy",
     "EnqueueArgs",
     "ErrorInfo",
+    "EventBatch",
+    "EventKind",
     "EventRow",
     "JobFilter",
     "JobPage",
@@ -105,4 +120,7 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "decode_cursor",
     "encode_batch_cursor",
     "encode_cursor",
+    "normalize_event_job_id_filter",
+    "normalize_event_string_filter",
+    "validate_event_poll_bounds",
 ]

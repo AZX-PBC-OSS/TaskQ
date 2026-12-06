@@ -46,6 +46,7 @@ _START = datetime(2025, 1, 1, tzinfo=UTC)
 _ROW_TYPE_NAMES = (
     "JobRow",
     "AttemptRow",
+    "EventBatch",
     "EventRow",
     "ScheduleRecord",
     "BatchRow",
@@ -88,6 +89,11 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
     "poll_reclaim_events": (
         "tests.test_in_memory_read_isolation",
         "test_poll_reclaim_events_rows_do_not_alias_storage",
+        True,
+    ),
+    "poll_job_events": (
+        "tests.test_in_memory_read_isolation",
+        "test_poll_job_events_rows_do_not_alias_storage",
         True,
     ),
     "get_attempts": (
@@ -207,6 +213,10 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "extend_reservation_leases": "returns a count",
     "get_actor_max_pending": "returns a freshly built dict of scalars",
     "get_actor_queues": "returns a freshly built dict of scalars",
+    "latest_event_id": (
+        "returns a scalar int watermark - the visibility-delay-anchored "
+        "newest event id or the prune horizon, no caller-held mutable argument"
+    ),
     "heartbeat_jobs": "returns a count",
     "increment_batch_failures": "returns a tuple of scalars",
     "mark_abandoned": "returns bool",

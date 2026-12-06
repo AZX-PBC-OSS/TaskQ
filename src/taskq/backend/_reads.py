@@ -1,23 +1,31 @@
 """Read-only query operations for PostgresBackend.
 
-``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, and
-``get_events`` live here as module-level functions taking
-``(pool, sql: SqlTemplates, ...)`` parameters.
+``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, and the
+``job_events`` cursor reads (``get_events``, ``poll_reclaim_events``,
+``poll_job_events``, ``latest_event_id``) live here as module-level
+functions taking ``(pool, sql: SqlTemplates, ...)`` parameters.
 """
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from taskq.backend._cursor import ordering_for
 from taskq.backend._filter_sql import build_filter_conditions
 from taskq.backend._protocol import (
     AttemptRow,
+    EventBatch,
     EventRow,
     JobFilter,
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    normalize_event_job_id_filter,
+    normalize_event_string_filter,
+    validate_event_poll_bounds,
+    validate_event_visibility_delay,
 )
 from taskq.backend._records import (
     _job_row_from_record,
@@ -29,6 +37,7 @@ from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
 from taskq.constants import (
+    DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_RECLAIM_POLL_LIMIT,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     require_schema,
@@ -48,7 +57,9 @@ __all__ = [
     "_get_actor_queues",
     "_get_attempts",
     "_get_events",
+    "_latest_event_id",
     "_list_jobs",
+    "_poll_job_events",
     "_poll_reclaim_events",
 ]
 
@@ -271,16 +282,17 @@ async def _get_events(
 ) -> list[EventRow]:
     async with _bounded_checkout(pool, "get_events") as conn:
         records = await conn.fetch(sql.get_events, job_id)
-    return [
-        EventRow(
-            event_id=rec["event_id"],
-            job_id=JobId(rec["job_id"]),
-            occurred_at=rec["occurred_at"],
-            kind=rec["kind"],  # type: ignore[arg-type]  # Why: asyncpg returns PG value as str; EventKind is Literal[str, ...]
-            detail=jsonb_to_dict(rec["detail"]) or {},
-        )
-        for rec in records
-    ]
+    return [_event_row_from_record(rec) for rec in records]
+
+
+def _event_row_from_record(rec: "asyncpg.Record") -> EventRow:
+    return EventRow(
+        event_id=rec["event_id"],
+        job_id=JobId(rec["job_id"]),
+        occurred_at=rec["occurred_at"],
+        kind=rec["kind"],
+        detail=jsonb_to_dict(rec["detail"]) or {},
+    )
 
 
 async def _poll_reclaim_events(
@@ -294,16 +306,73 @@ async def _poll_reclaim_events(
     delay = visibility_delay if visibility_delay is not None else RECLAIM_EVENT_VISIBILITY_DELAY
     async with _bounded_checkout(pool, "poll_reclaim_events") as conn:
         records = await conn.fetch(sql.poll_reclaim_events, after_id, limit, delay)
-    return [
-        EventRow(
-            event_id=rec["event_id"],
-            job_id=JobId(rec["job_id"]),
-            occurred_at=rec["occurred_at"],
-            kind=rec["kind"],  # type: ignore[arg-type]  # Why: asyncpg returns PG value as str; EventKind is Literal[str, ...]
-            detail=jsonb_to_dict(rec["detail"]) or {},
-        )
-        for rec in records
+    return [_event_row_from_record(rec) for rec in records]
+
+
+async def _poll_job_events(
+    pool: "asyncpg.Pool",
+    sql: SqlTemplates,
+    after_id: int,
+    *,
+    kinds: Sequence[str] | None = None,
+    actors: Sequence[str] | None = None,
+    queues: Sequence[str] | None = None,
+    job_ids: Sequence[UUID | str] | UUID | str | None = None,
+    limit: int = DEFAULT_EVENT_POLL_LIMIT,
+    visibility_delay: timedelta | None = None,
+) -> EventBatch:
+    """One bounded forward page of ``job_events`` (see
+    ``Backend.poll_job_events``).
+
+    Only the ``actors``/``queues`` filters need the owning job's columns,
+    so only those select the joined render; everything else reads
+    ``job_events`` alone.
+    """
+    delay = validate_event_poll_bounds(after_id, limit, visibility_delay)
+    # Normalized before the checkout: a malformed filter must fail closed
+    # at the Python boundary (ValueError naming job_ids) rather than at
+    # driver bind time, and a bare UUID/string must be one value rather
+    # than a character-split array.
+    job_id_filter = normalize_event_job_id_filter(job_ids)
+    joins_jobs = actors is not None or queues is not None
+    statement = sql.poll_job_events_with_actor_queue_filter if joins_jobs else sql.poll_job_events
+    params: list[object] = [
+        after_id,
+        limit,
+        delay,
+        None if kinds is None else list(normalize_event_string_filter(kinds)),
+        None if job_id_filter is None else list(job_id_filter),
     ]
+    if joins_jobs:
+        params.append(None if actors is None else list(normalize_event_string_filter(actors)))
+        params.append(None if queues is None else list(normalize_event_string_filter(queues)))
+    async with _bounded_checkout(pool, "poll_job_events") as conn:
+        records = await conn.fetch(statement, *params)
+    # The ``scan`` CTE always contributes its one row (the LEFT JOIN root),
+    # so the page metadata rides on every record; event columns are NULL on
+    # that root alone when the filters matched nothing.
+    scan = records[0]
+    return EventBatch(
+        events=tuple(_event_row_from_record(rec) for rec in records if rec["event_id"] is not None),
+        next_cursor=int(scan["next_cursor"]),
+        has_more=bool(scan["has_more"]),
+    )
+
+
+async def _latest_event_id(
+    pool: "asyncpg.Pool",
+    sql: SqlTemplates,
+    *,
+    visibility_delay: timedelta | None = None,
+) -> int:
+    """The visibility-delay-anchored startup watermark (see
+    ``Backend.latest_event_id``). Validated and defaulted here so a
+    direct caller of the module function is refused identically to the
+    protocol entry point."""
+    delay = validate_event_visibility_delay(visibility_delay)
+    async with _bounded_checkout(pool, "latest_event_id") as conn:
+        value = await conn.fetchval(sql.latest_event_id, delay)
+    return int(value or 0)
 
 
 async def _check_reclaim_visibility_risk(
@@ -319,9 +388,9 @@ async def _check_reclaim_visibility_risk(
     protocol (diagnostic, not a core operation), ``InMemoryBackend``
     therefore has no equivalent, so a dedicated monitoring loop consuming
     this must branch on backend type (or ``getattr``-probe, as
-    ``taskq.client._taskq._probe_visibility_risk`` does). Wired into
-    ``TaskQ.watch_reclaims`` on a slow cadence by default (see
-    ``taskq.client._taskq._probe_visibility_risk``); also callable
+    ``taskq.client._event_cursor.probe_visibility_risk`` does). Wired into
+    ``TaskQ.watch_reclaims`` and ``TaskQ.watch_events`` on a slow cadence by default (see
+    ``taskq.client._event_cursor.maybe_probe_visibility_risk``); also callable
     directly from a dedicated monitoring/alerting loop that wants a
     tighter cadence or its own sink. Deliberately not on the per-poll
     hot path.

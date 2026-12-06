@@ -129,6 +129,7 @@ from taskq.backend._protocol import (
     DenialReason,
     EnqueueArgs,
     ErrorInfo,
+    EventBatch,
     EventRow,
     JobFilter,
     JobId,
@@ -151,7 +152,9 @@ from taskq.backend._reads import (
     _get_actor_queues,
     _get_attempts,
     _get_events,
+    _latest_event_id,
     _list_jobs,
+    _poll_job_events,
     _poll_reclaim_events,
 )
 from taskq.backend._records import parse_rowcount
@@ -214,6 +217,7 @@ from taskq.connections import (
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
+    DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
@@ -352,8 +356,9 @@ class PostgresBackend:
      ``timedelta`` values used by :meth:`reclaim_expired_locks`.
 
      ``reclaim_event_visibility_delay`` is the default trailing-watermark
-     margin :meth:`poll_reclaim_events` applies when a caller does not pass
-     an explicit ``visibility_delay``, see
+     margin :meth:`poll_reclaim_events`, :meth:`poll_job_events`, and
+     :meth:`latest_event_id` apply when a caller does not pass an explicit
+     ``visibility_delay``, see
      ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`` and
      ``WorkerSettings.reclaim_event_visibility_delay`` for the correctness
      assumption this encodes.
@@ -1007,6 +1012,51 @@ class PostgresBackend:
             self._worker_pool, self._sql, after_id, limit, visibility_delay=delay
         )
 
+    async def poll_job_events(
+        self,
+        after_id: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
+        limit: int = DEFAULT_EVENT_POLL_LIMIT,
+        visibility_delay: timedelta | None = None,
+    ) -> EventBatch:
+        # One writer-margin knob serves both event feeds: the delay bounds how
+        # long a job_events writer may hold its INSERT-to-COMMIT window, which
+        # is a property of the writers, not of the reader's filter.
+        return await _poll_job_events(
+            self._worker_pool,
+            self._sql,
+            after_id,
+            kinds=kinds,
+            actors=actors,
+            queues=queues,
+            job_ids=job_ids,
+            limit=limit,
+            visibility_delay=(
+                visibility_delay
+                if visibility_delay is not None
+                else self._reclaim_event_visibility_delay
+            ),
+        )
+
+    async def latest_event_id(self, *, visibility_delay: timedelta | None = None) -> int:
+        # The startup anchor sits behind the same writer margin the poll
+        # applies (the class docstring's reclaim_event_visibility_delay), so
+        # a lower-id writer that commits after the snapshot is delivered
+        # rather than permanently skipped.
+        return await _latest_event_id(
+            self._worker_pool,
+            self._sql,
+            visibility_delay=(
+                visibility_delay
+                if visibility_delay is not None
+                else self._reclaim_event_visibility_delay
+            ),
+        )
+
     async def event_prune_watermark(self) -> int:
         """The event-prune watermark: the highest ``job_events`` id any
         retention deleter has committed a delete below-or-at.
@@ -1015,7 +1065,7 @@ class PostgresBackend:
         in the same transaction as the deletes by both deleters (the
         event-retention sweep's ``watermark`` CTE, the terminal prune's
         ``event_watermark`` CTE for the events its ``DELETE FROM jobs``
-        cascades away). ``watch_reclaims``' transports read this on every
+        cascades away). Both event streams' transports read this on every
         poll and fail visible (:class:`~taskq.exceptions.EventRetentionGapError`)
         when the consumer's persisted cursor sits strictly behind it.
 
@@ -1044,10 +1094,11 @@ class PostgresBackend:
         Postgres-only: it is deliberately not on the ``Backend`` protocol,
         so ``InMemoryBackend`` has no equivalent and a monitoring loop
         consuming this must branch on backend type (or ``getattr``-probe,
-        as ``taskq.client._taskq._probe_visibility_risk`` does).
+        as ``taskq.client._event_cursor.probe_visibility_risk`` does).
 
-        Run automatically by every ``TaskQ.watch_reclaims`` consumer on a
-        slow cadence (``taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL``,
+        Run automatically by every ``TaskQ.watch_reclaims`` and
+        ``TaskQ.watch_events`` consumer on a slow cadence
+        (``taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL``,
         default 60s) so a violated margin assumption is loud by default;
         also callable directly from a dedicated monitoring/alerting loop
         that wants a tighter cadence or its own sink.  Either way this is

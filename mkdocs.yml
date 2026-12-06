@@ -106,6 +106,7 @@ nav:
       - Workflows (DAG Engine): guides/workflows.md
       - Agent Fleets (LLM-gated): guides/agent-fleet.md
       - Event Pipelines: guides/event-pipeline.md
+      - Lifecycle Events: guides/lifecycle-events.md
       - Task Stacks: guides/task-stacks.md
       - DocShelf (the Adoption Story): guides/docshelf.md
       - Pattern Catalog: guides/patterns.md
@@ -137,6 +138,7 @@ nav:
       - Package Overview: api-reference/taskq.md
       - Actor: api-reference/actor.md
       - Client: api-reference/client.md
+      - Lifecycle Events: api-reference/events.md
       - Workflows (Flow API): api-reference/workflows.md
       - Exceptions: api-reference/exceptions.md
       - Retry: api-reference/retry.md

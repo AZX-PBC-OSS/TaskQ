@@ -48,6 +48,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict
 from taskq._json import check_no_nul_str
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_EVENT_POLL_LIMIT,
+    DEFAULT_EVENT_VISIBILITY_DELAY,
     DEFAULT_RECLAIM_POLL_LIMIT,
     check_max_attempts_domain,
     check_priority_domain,
@@ -66,6 +68,10 @@ __all__ = [
     "BACKEND_PROTOCOL_VERSION",
     "DEFAULT_UNIQUE_STATES",
     "DST_STRATEGIES",
+    "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_HEARTBEAT_MISS",
+    "EVENT_KIND_PROGRESS",
+    "EVENT_KIND_STATE_CHANGE",
     "JOB_STATUS_VALUES",
     "SNOOZE_OUTCOME_VALUES",
     "AttemptOutcome",
@@ -84,6 +90,8 @@ __all__ = [
     "DstStrategy",
     "EnqueueArgs",
     "ErrorInfo",
+    "EventBatch",
+    "EventKind",
     "EventRow",
     "IdempotencyKey",
     "IdentityKey",
@@ -104,11 +112,15 @@ __all__ = [
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "normalize_event_job_id_filter",
+    "normalize_event_string_filter",
     "parse_batch_status",
     "parse_cancel_phase",
     "parse_outcome_branch",
     "parse_retry_kind",
     "validate_denial_reason",
+    "validate_event_poll_bounds",
+    "validate_event_visibility_delay",
     "validate_snooze_outcome",
 ]
 
@@ -197,6 +209,17 @@ __all__ = [
 #     pause concept and keeps claiming, so a queue an operator paused
 #     silently drains instead of holding - exactly the silent misbehaviour
 #     the bump rule covers.
+#     poll_job_events and latest_event_id added (required), the general
+#     job_events cursor. A pre-v3 implementation lacks both, so a consumer
+#     call raises AttributeError (loud, not silent). latest_event_id gained
+#     the ``visibility_delay`` keyword (defaulting to the backend's own
+#     margin) in the same unreleased batch: the startup anchor sits behind
+#     the same visibility margin the poll applies, so a late-committing
+#     lower id is delivered rather than permanently skipped. EventRow.kind
+#     widened from a two-value Literal to the column's own ``text``
+#     (EventKind = str) in the same change: a reader written against the old
+#     annotation is not misled, it simply knows less about the column than
+#     the column allows.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1192,6 +1215,26 @@ class AttemptRow:
     due_at: datetime | None = None
 
 
+type EventKind = str
+"""The ``taskq.job_events.kind`` column's type: an unconstrained ``text``.
+
+Not a ``Literal`` of today's writers: the column accepts any value, so a
+narrowed read model would lie about every row a future or third-party
+writer commits (and force a ``type: ignore`` at each asyncpg read). The
+constants below name the column's documented kinds, including kinds no
+current writer emits.
+"""
+
+# The documented ``job_events.kind`` values (source of truth: the column
+# comment in 01.00.00_01_pre_initial.sql). Consumers filter on these;
+# a new writer adds its constant here rather than minting another bare string
+# literal at its call site.
+EVENT_KIND_STATE_CHANGE: Final[EventKind] = "state_change"
+EVENT_KIND_CANCEL_REQUEST: Final[EventKind] = "cancel_request"
+EVENT_KIND_HEARTBEAT_MISS: Final[EventKind] = "heartbeat_miss"
+EVENT_KIND_PROGRESS: Final[EventKind] = "progress"
+
+
 @dataclass(frozen=True, slots=True)
 class EventRow:
     """Read-model of a ``taskq.job_events`` row.
@@ -1203,16 +1246,133 @@ class EventRow:
     event_id: int
     job_id: JobId
     occurred_at: datetime
-    kind: Literal["state_change", "cancel_request"]
+    kind: EventKind
     detail: dict[str, object]
 
 
 @dataclass(frozen=True, slots=True)
+class EventBatch:
+    """One bounded page of a forward ``job_events`` cursor scan.
+
+    ``next_cursor`` is the highest raw ``job_events.id`` admitted by the
+    visibility gate, independent of the caller's filters: a window whose rows
+    all fail the ``kinds``/``actors``/``queues``/``job_ids`` predicate still
+    advances the cursor past itself, so a sparse filter drains instead of
+    re-reading the same window forever. A held-back row and its higher-id tail
+    do not advance it. It falls back to the requested ``after_id`` when the
+    gate admitted no rows.
+
+    ``has_more`` reports whether the visible raw page filled the caller's
+    ``limit`` and therefore whether an immediate next poll is warranted. A
+    page capped by a still-held-back row reports false, so the caller sleeps
+    rather than busy-polling an immovable cursor. An exact final page also
+    reports true; that next poll establishes the caught-up state. A caller
+    that drains on ``has_more`` never paces a backlog at one batch per poll
+    interval.
+
+    Both values describe the scan, not the delivered events: ``events``
+    may be empty while ``next_cursor`` moved and ``has_more`` is true.
+    """
+
+    events: tuple[EventRow, ...]
+    next_cursor: int
+    has_more: bool
+
+
+def normalize_event_string_filter(values: Sequence[str]) -> Sequence[str]:
+    """Treat a bare string as one filter value, not a sequence of characters."""
+    return (values,) if isinstance(values, str) else values
+
+
+def normalize_event_job_id_filter(
+    job_ids: Sequence[UUID | str] | UUID | str | None,
+) -> tuple[JobId, ...] | None:
+    """Normalize a ``job_ids`` event filter to ``JobId`` values, or ``None``.
+
+    Shared by ``watch_events`` and both backends' ``poll_job_events`` so the
+    same caller input reaches storage as the same typed filter everywhere:
+    a bare ``UUID`` (including ``JobId``) or a bare UUID ``str`` is one
+    filter value — never character-split, and a bare ``JobId`` is exactly
+    as legal as its string form — and a sequence or iterable of them is
+    the filter set. An empty collection stays empty (matches nothing).
+    Everything else — ``bytes``/``bytearray``, a non-UUID/non-string
+    element, an unparseable UUID string, or a non-iterable such as ``int``
+    — raises ``ValueError`` naming ``job_ids`` before either backend
+    touches storage, instead of failing at driver bind time on PostgreSQL
+    while the in-memory mirror silently matches nothing.
+    """
+    if job_ids is None:
+        return None
+    if isinstance(job_ids, (bytes, bytearray)):
+        raise ValueError(
+            f"job_ids must be a UUID, a UUID string, or a sequence of them; "
+            f"bytes are not accepted, got {job_ids!r}"
+        )
+    if isinstance(job_ids, UUID):
+        return (JobId(job_ids),)
+    if isinstance(job_ids, str):
+        return (JobId(_parse_job_id_value(job_ids)),)
+    try:
+        values = tuple(job_ids)
+    except TypeError as exc:
+        raise ValueError(
+            f"job_ids must be a UUID, a UUID string, or a sequence of them; "
+            f"a single value must not be passed as {type(job_ids).__name__!r}"
+        ) from exc
+    return tuple(JobId(_parse_job_id_value(value)) for value in values)
+
+
+def _parse_job_id_value(value: object) -> UUID:
+    """One ``job_ids`` element as a ``UUID``, or the ValueError that names it."""
+    if isinstance(value, UUID):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"job_ids must contain UUID or UUID-string values, got {value!r}")
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise ValueError(f"job_ids contains a malformed UUID string: {value!r}") from exc
+
+
+def validate_event_visibility_delay(visibility_delay: timedelta | None) -> timedelta:
+    """Reject a negative *visibility_delay*; return the effective delay.
+
+    Shared by :func:`validate_event_poll_bounds` and both backends'
+    ``latest_event_id`` so an unusable margin is refused identically,
+    with the same :data:`DEFAULT_EVENT_VISIBILITY_DELAY` defaulting when
+    ``None``, before either backend touches storage.
+    """
+    if visibility_delay is not None and visibility_delay < timedelta(0):
+        raise ValueError(f"visibility_delay must be >= 0, got {visibility_delay}")
+    return DEFAULT_EVENT_VISIBILITY_DELAY if visibility_delay is None else visibility_delay
+
+
+def validate_event_poll_bounds(
+    after_id: int,
+    limit: int,
+    visibility_delay: timedelta | None,
+) -> timedelta:
+    """Validate one ``poll_job_events`` request; return the effective delay.
+
+    Shared by both backends so a bad request is refused identically before
+    either touches storage (the boundary-validation parity the in-memory
+    mirror owes Postgres). ``after_id`` is a cursor into a positive
+    bigserial space, ``limit`` is a page size, and a negative
+    *visibility_delay* would select rows from the future.
+    """
+    if after_id < 0:
+        raise ValueError(f"after_id must be >= 0, got {after_id}")
+    if limit <= 0:
+        raise ValueError(f"limit must be > 0, got {limit}")
+    return validate_event_visibility_delay(visibility_delay)
+
+
+@dataclass(frozen=True, slots=True)
 class LongRunningJobEventsWriter:
-    """A transaction holding a lock on ``job_events`` for longer than a
-    ``poll_reclaim_events`` visibility-delay margin, a candidate cause of
-    a silently missed reclaim event (see
-    ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY``). Diagnostic only:
+    """A transaction holding a lock on ``job_events`` for longer than an
+    event stream's visibility-delay margin, a candidate cause of a silently
+    missed event (see ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY``).
+    Diagnostic only:
     reported by ``PostgresBackend.check_reclaim_visibility_delay_risk``,
     not a guarantee that this specific transaction will write to
     ``job_events`` again or actually cause a miss, a proxy signal for an
@@ -1914,14 +2074,14 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    54 async methods plus five sync methods (``subscribe_wake``,
+    56 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (61 public members) covering enqueue,
+    two class-level capability flags (63 public members) covering enqueue,
     dispatch, queue pause/resume, heartbeat, terminal writes, attempt history,
     cancel signals, scheduling / sweeps, read, NOTIFY hooks, schedule CRUD,
-    batch operations, and the dead-letter queue. Method order grouped for
-    review-grep ergonomics.
+    batch operations, the event cursor, and the dead-letter queue. Method order
+    grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
     adapter boundary. Payloads are stored as ``dict[str, object]`` (the
@@ -2485,6 +2645,87 @@ class Backend(Protocol):
         the exact assumption and its violation modes, and
         ``PostgresBackend.check_reclaim_visibility_delay_risk`` for the
         diagnostic that makes a violation operator-visible).
+        """
+        ...
+
+    async def poll_job_events(
+        self,
+        after_id: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
+        limit: int = DEFAULT_EVENT_POLL_LIMIT,
+        visibility_delay: timedelta | None = None,
+    ) -> EventBatch:
+        """Scan ``job_events`` forward from *after_id*, one bounded page.
+
+        The general lifecycle-event cursor behind ``TaskQ.watch_events``;
+        :meth:`poll_reclaim_events` remains the crash-reclaim outbox's own
+        partial-index query. This scan walks the ``job_events`` primary
+        key (``id > after_id ORDER BY id LIMIT limit``) and applies the
+        same trailing watermark and held-back ceiling described on
+        :meth:`poll_reclaim_events`, so a late-committing lower-id row is
+        delayed rather than skipped.
+
+        Filters are ``None`` (unfiltered on that dimension) or a
+        collection of accepted values; a bare value — a string for
+        *kinds*/*actors*/*queues*, a ``UUID``/``JobId`` or UUID string
+        for *job_ids* — is one value rather than a sequence of
+        characters, and an EMPTY collection matches nothing on both
+        backends, matching the rule the dispatch seams already follow.
+        *actors* and *queues* are attributes of the owning job, so a
+        filtered read resolves them through the ``jobs`` row; the join is
+        confined to the bounded page, and calls that do not filter on
+        either (including ``kinds``/``job_ids``-only calls) never touch
+        ``jobs``.
+
+        Returns an :class:`EventBatch` whose ``next_cursor`` advances by
+        the visible raw scan (not by the delivered rows) and whose
+        ``has_more`` reports whether that page filled *limit*. A filtered
+        window that matches nothing therefore still advances and still
+        drains, while a held-back row instead leaves ``has_more`` false.
+
+        Raises ``ValueError`` for ``after_id < 0``, ``limit <= 0``, a
+        negative *visibility_delay*, or malformed *job_ids* (a
+        non-``UUID``/non-string element or an unparseable UUID string).
+        Retention gaps are not detected here: a backend cannot know what
+        a caller's cursor means, so the durability cursor layer in
+        ``taskq.client._event_cursor`` gates every delivered stream (see
+        ``EventRetentionGapError``).
+        """
+        ...
+
+    async def latest_event_id(
+        self,
+        *,
+        visibility_delay: timedelta | None = None,
+    ) -> int:
+        """The startup watermark a live-tail subscriber snapshots from
+        (``after_id="latest"``): ``GREATEST(newest eligible id, pruned)``.
+
+        The newest ``job_events.id`` whose ``occurred_at`` is older than
+        *visibility_delay* — the backend-configured default when ``None``
+        — and strictly below the lowest still-held-back row (the same
+        ceiling :meth:`poll_job_events` caps its pages by, so a clock
+        step-back that inverts a commit's ``(occurred_at, id)`` pair
+        delays the anchor instead of skipping that row forever) — or the
+        event-prune watermark when retention has emptied the table or the
+        margin covers every stored row, so a fresh tail on an emptied
+        schema starts at the horizon instead of at 0 (which would mean
+        "replay everything retained"). Ids are allocated at INSERT time
+        but commit out of order, so anchoring at the raw newest id would
+        permanently skip a lower-id writer that commits after the
+        snapshot; anchoring behind the same visibility margin
+        :meth:`poll_job_events` holds back keeps the startup cursor below
+        that writer's row, at the cost of replaying up to one margin of
+        recent history under the at-least-once contract. Reads the events
+        table and the prune-state singleton in one statement, i.e. one
+        snapshot, so a concurrent sweep cannot land between the two
+        halves.
+
+        Raises ``ValueError`` for a negative *visibility_delay*.
         """
         ...
 

@@ -15,6 +15,7 @@ from taskq.exceptions import (
     BackpressureError,
     DependencyCycle,
     DIError,
+    EventRetentionGapError,
     MaxActiveRunsExceededError,
     MaxActiveRunsLockTimeoutError,
     MaxPendingExceededError,
@@ -682,6 +683,36 @@ def test_validate_actor_payload_single_sanitized_implementation() -> None:
 
     assert taskq.validate_actor_payload is impl
     assert exceptions_mod.validate_actor_payload is impl
+
+
+# ── EventRetentionGapError names the stream and both cursors ───────────
+
+
+class TestEventRetentionGapError:
+    """Every resumable event stream raises this one error, so its message
+    must name the stream that ended and both numbers an operator needs to
+    position a replacement consumer."""
+
+    def test_custom_stream_name_appears_with_both_cursors(self) -> None:
+        exc = EventRetentionGapError(41, 97, "watch_events")
+
+        assert exc.cursor == 41
+        assert exc.pruned_through_id == 97
+        message = str(exc)
+        assert message.startswith("watch_events cursor 41")
+        assert "watermark 97" in message
+
+    def test_default_stream_name_is_generic(self) -> None:
+        """A caller that does not name its stream still gets a message that
+        reads as a sentence, never a stray leading space or an empty
+        subject."""
+        message = str(EventRetentionGapError(1, 2))
+
+        assert message.startswith("event stream cursor 1")
+        assert "watermark 2" in message
+
+    def test_is_a_taskq_error(self) -> None:
+        assert isinstance(EventRetentionGapError(1, 2), TaskQError)
 
 
 # ── SchemaNotMigratedError message vs. actual TASKQ_MIGRATE_ON_START behavior

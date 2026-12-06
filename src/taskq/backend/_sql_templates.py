@@ -268,6 +268,20 @@ class SqlTemplates:
     # ── Static read SQL ────────────────────────────────────────────
     get_events: str
     poll_reclaim_events: str
+    # The general lifecycle-event cursor: the page scan without the jobs
+    # join (kinds/job_ids-only and unfiltered reads) and with it (the
+    # actors/queues filters, joined on the bounded page only).
+    poll_job_events: str
+    poll_job_events_with_actor_queue_filter: str
+    # The startup watermark: the newest id older than the visibility
+    # margin ($1) and below the lowest still-held-back row, or the prune
+    # horizon when retention emptied the table or the margin covers every
+    # stored row. One statement is one snapshot, so a concurrent sweep
+    # cannot land between the two reads.
+    # GREATEST ignores NULLs, so a schema with events but (impossibly) no
+    # prune-state row still answers its eligible max id; the outer
+    # COALESCE answers 0 when both are absent.
+    latest_event_id: str
     check_reclaim_visibility_risk: str
     event_prune_watermark: str
     count_pending_jobs: str
@@ -422,6 +436,76 @@ FROM unnest(
     result_ttl, tags_jsonb, stc_raw,
     retry_base, retry_cap, retry_backoff, retry_jitter, parent_id)
 {on_conflict}"""
+
+
+def _poll_job_events_sql(s: str, *, resolve_job_attributes: bool) -> str:
+    """The forward ``job_events`` page scan, with or without the owning-job join.
+
+    One builder rather than two literals: the ``event_page`` CTE carries the
+    trailing watermark and the held-back ceiling (see
+    ``poll_reclaim_events``' banner for the co-monotonic ``id``/
+    ``occurred_at`` argument and the NTP step-back case they answer), and a
+    copy per statement is a place for the two to drift apart.
+
+    The ``raw_page`` CTE bounds the primary-key scan BEFORE the visibility
+    ceiling or any caller filter runs. The ceiling then searches only that
+    bounded page for its first held-back row: probing the whole remaining log
+    for a fresh row would make every page of an old backlog quadratic work.
+    ``next_cursor`` advances by the visible raw scan rather than by the
+    matched rows, so a sparse filter drains instead of re-reading the same
+    page forever, and ``has_more`` reports that this scan filled ``limit``.
+    The ``scan`` CTE is the always-one-row carrier for those two values; the
+    outer ``LEFT JOIN`` keeps that row when the filters match nothing.
+
+    *resolve_job_attributes* adds the ``jobs`` join that ``actors``/
+    ``queues`` filters need. It is confined to the bounded ``event_page``
+    CTE, so an unfiltered page (or a ``kinds``/``job_ids``-only one) never
+    reads ``jobs``: the join pays an index probe per admitted row, not a
+    scan.
+    """
+    job_join = f'JOIN "{s}".jobs j ON j.id = w.job_id' if resolve_job_attributes else ""
+    job_filters = (
+        """
+      AND ($6::text[] IS NULL OR j.actor = ANY($6::text[]))
+      AND ($7::text[] IS NULL OR j.queue = ANY($7::text[]))"""
+        if resolve_job_attributes
+        else ""
+    )
+    return f"""\
+WITH raw_page AS (
+    SELECT id, job_id, occurred_at, kind, detail
+    FROM "{s}".job_events
+    WHERE id > $1
+    ORDER BY id
+    LIMIT $2
+),
+event_page AS (
+    SELECT id, job_id, occurred_at, kind, detail
+    FROM raw_page
+    WHERE occurred_at < clock_timestamp() - $3::interval
+      AND id < COALESCE((
+            SELECT min(held.id)
+            FROM raw_page held
+            WHERE held.occurred_at >= clock_timestamp() - $3::interval
+          ), 9223372036854775807::bigint)
+),
+matched AS (
+    SELECT w.id, w.job_id, w.occurred_at, w.kind, w.detail
+    FROM event_page w
+    {job_join}
+    WHERE ($4::text[] IS NULL OR w.kind = ANY($4::text[]))
+      AND ($5::uuid[] IS NULL OR w.job_id = ANY($5::uuid[])){job_filters}
+),
+scan AS (
+    SELECT COALESCE(max(id), $1) AS next_cursor,
+           count(*) >= $2 AS has_more
+    FROM event_page
+)
+SELECT m.id AS event_id, m.job_id, m.occurred_at, m.kind, m.detail,
+       s.next_cursor, s.has_more
+FROM scan s
+LEFT JOIN matched m ON TRUE
+ORDER BY m.id"""
 
 
 def render(schema: str) -> SqlTemplates:
@@ -2182,6 +2266,48 @@ WHERE kind = 'state_change'
       ), 9223372036854775807::bigint)
 ORDER BY id ASC
 LIMIT $2""",
+            # The general lifecycle-event cursor (see _poll_job_events_sql):
+            # the same trailing watermark and held-back ceiling as the
+            # reclaim outbox above, without its kind/reason slice, so every
+            # event kind is readable forward by primary key. Two renders: the
+            # jobs join exists only for the actor/queue filters, confined to
+            # the bounded page.
+            poll_job_events=_poll_job_events_sql(s, resolve_job_attributes=False),
+            poll_job_events_with_actor_queue_filter=_poll_job_events_sql(
+                s, resolve_job_attributes=True
+            ),
+            # Startup anchor: newest eligible id below the lowest held-back
+            # id, raised to the prune horizon. The ceiling prevents a clock
+            # step-back from leaving an inverted lower-id row behind forever.
+            # Each union arm repeats its slice's partial-index predicate so
+            # PostgreSQL/TimescaleDB scans only in-margin rows. The stable
+            # statement_timestamp() cutoff is indexable and slightly earlier
+            # than clock_timestamp(), making the held set conservatively larger.
+            # Aggregating outside the union avoids a min() rewrite into an
+            # id-ordered full-log walk; the anchor itself remains a bounded
+            # backward primary-key scan. One statement gives one snapshot;
+            # GREATEST/COALESCE handle a missing prune row or empty log.
+            latest_event_id=f"""\
+SELECT COALESCE(GREATEST(
+           (SELECT id
+            FROM "{s}".job_events
+            WHERE occurred_at < clock_timestamp() - $1::interval
+              AND id < COALESCE(
+                    (SELECT min(held.id)
+                     FROM (SELECT id FROM "{s}".job_events
+                            WHERE occurred_at >= statement_timestamp() - $1::interval
+                              AND NOT (kind = 'state_change'
+                                       AND COALESCE(detail->>'reason', '') = 'lock_expired')
+                           UNION ALL
+                           SELECT id FROM "{s}".job_events
+                            WHERE occurred_at >= statement_timestamp() - $1::interval
+                              AND kind = 'state_change'
+                              AND (detail->>'reason') = 'lock_expired') AS held),
+                    9223372036854775807::bigint)
+            ORDER BY id DESC
+            LIMIT 1),
+           (SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = true)
+       ), 0) AS latest_event_id""",
             check_reclaim_visibility_risk=f"""\
 -- Diagnostic only (see LongRunningJobEventsWriter): a proxy signal for
 -- "poll_reclaim_events' visibility-delay assumption may currently be
@@ -2208,7 +2334,7 @@ WHERE l.database = a.datid
 ORDER BY a.pid""",
             # The event-prune watermark (migration 01.00.20_02): the highest
             # job_events id any retention deleter has committed a delete below-or-at.
-            # watch_reclaims' transports compare the consumer's persisted cursor
+            # Both event streams' transports compare the consumer's persisted cursor
             # against this on every poll and fail visible (EventRetentionGapError)
             # when the cursor sits strictly behind it, instead of silently skipping
             # to live over events retention deleted before they were delivered. The

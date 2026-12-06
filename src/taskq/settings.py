@@ -1926,7 +1926,7 @@ class WorkerSettings(TaskQSettings):
         "the same sweep deletes it at 100x this period "
         "(RECLAIM_OUTBOX_RETENTION_MULTIPLIER), so a short retention period "
         "bounds how far behind a lagging watch_reclaims consumer may run "
-        "before it silently misses events. Negative "
+        "before the stream ends with EventRetentionGapError. Negative "
         "values raise at settings load.",
     )
     event_retention_batch_size: int = Field(
@@ -2048,7 +2048,8 @@ class WorkerSettings(TaskQSettings):
         default=RECLAIM_EVENT_VISIBILITY_DELAY.total_seconds(),
         ge=0.0,
         description="TASKQ_RECLAIM_EVENT_VISIBILITY_DELAY (seconds). Trailing-watermark "
-        "margin poll_reclaim_events()/TaskQ.watch_reclaims() apply before returning a "
+        "margin poll_reclaim_events()/TaskQ.watch_reclaims() and "
+        "poll_job_events()/TaskQ.watch_events() apply before returning a "
         "job_events row, so an out-of-commit-order sibling with a lower event_id has "
         "time to appear first (see docs/architecture.md's crash-reclaim section). "
         "Correctness assumes every job_events writer transaction commits within this "

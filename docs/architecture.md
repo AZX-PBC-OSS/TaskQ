@@ -207,6 +207,25 @@ class Backend(Protocol):
         visibility_delay: timedelta | None = None,
     ) -> list[EventRow]: ...  # durable cursor for crash-reclaim events; visibility-delay filter
 
+    # Event cursor (the general lifecycle feed; retention gaps are the
+    # stream layer's gate, not the poll's)
+    async def poll_job_events(
+        self,
+        after_id: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
+        limit: int = 100,
+        visibility_delay: timedelta | None = None,
+    ) -> EventBatch: ...  # one bounded forward page; jobs joined only for actor/queue filters
+    async def latest_event_id(
+        self,
+        *,
+        visibility_delay: timedelta | None = None,
+    ) -> int: ...  # startup watermark: GREATEST(newest id older than the margin and below the lowest held-back row, pruned_through_id)
+
     # Cancel signals
     async def write_cancel_request(self, job_id: JobId, reason: str | None) -> bool: ...
     async def cancel_where(self, filter: JobFilter, reason: str | None) -> BulkCancelResult: ...
@@ -584,6 +603,42 @@ so it can both false-positive (an unrelated long-running transaction
 that merely touched `job_events` once) and false-negative (a writer
 that inserts and commits within the margin every time, even if some
 other assumption about the deployment is wrong).
+
+**The general lifecycle feed.** `Backend.poll_job_events` and
+`TaskQ.watch_events` run the same cursor protocol over the whole log rather
+than the reclaim slice: one forward primary-key page
+(`id > $after ORDER BY id LIMIT $limit`), the same trailing watermark and
+held-back ceiling, and `jobs` joined by primary key only when `actors` or
+`queues` filter the page. A page reports the raw scan's `next_cursor` and
+`has_more`, so a window the filters reject still advances past itself, and a
+full batch is re-polled immediately instead of at one page per
+`poll_interval`. The reclaim outbox keeps its own partial-index query
+(`job_events_reclaim_idx`) and its LISTEN fast wake; the general feed is
+poll-only by design, so any number of subscribers share the client's bounded
+pool behind a transaction-pooling proxy, with no dedicated `LISTEN`
+connection to leak. The same visibility-delay risk probe runs on this stream's
+cadence, logging `watch-events-visibility-delay-at-risk`.
+
+**Retention gaps, and why one check is not enough.** Event retention deletes
+by age and the terminal prune cascades events away with their job; both
+record the highest deleted id in `job_events_prune_state.pruned_through_id`,
+in the same transaction as the delete. A resumed or live-tail cursor strictly
+below that bound has lost events no poll can refill, so the stream ends with
+`EventRetentionGapError` (`taskq.client._event_cursor`) rather than skipping
+to live. Checking the watermark once *before* the scan is not sufficient: a
+sweep committing between the check and the scan deletes rows the scan then
+never sees, and the consumer advances its cursor over the hole with no error
+anywhere. The poll therefore reads the watermark again after the scan and
+compares it against the **pre-poll** cursor, refusing the page — before a
+single event is delivered or the cursor moves — when the horizon passed it.
+Both reads are single-row reads of the prune-state singleton. An explicit
+replay (`after_id=0`) reads them too: the watermark as of its first read is
+its baseline (whatever retention deleted before the subscription started
+took rows the consumer never asked for), and an advance above that baseline
+while the cursor is still `0` — a post-startup prune passing the replay's
+first undelivered event — ends the stream rather than skipping silently; a
+`"latest"` subscriber whose startup snapshot is `0` is gated the same way,
+because its zero is a subscribed tail, not a replay.
 
 **Worked example: fan-out completion.** The motivating use case: a
 producer fans out N jobs and must fire a callback when *all* of them
@@ -2035,11 +2090,14 @@ heartbeat_miss | progress" (`job_events.kind`). Rows are deleted by cascade
 when the parent job is pruned and are NOT archived. The events-prune
 watermark (`job_events_prune_state`, migration `01.00.20_02`) bounds what
 retention may delete — a resumed stream cursor behind it raises
-`EventRetentionGapError` rather than silently skipping the hole.
+`EventRetentionGapError` rather than silently skipping the hole. Two read
+seams serve this log: `Backend.poll_reclaim_events` (the crash-reclaim
+outbox slice, behind `TaskQ.watch_reclaims`) and the general forward cursor
+`Backend.poll_job_events` (behind `TaskQ.watch_events` / `taskq.events`).
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | `bigserial` | Primary key; the cursor `watch_reclaims` resumes from. |
+| `id` | `bigserial` | Primary key; the cursor `watch_reclaims` and `TaskQ.watch_events` resume from. |
 | `job_id` | `uuid NOT NULL` | FK to `jobs(id)` ON DELETE CASCADE. |
 | `occurred_at` | `timestamptz NOT NULL DEFAULT now()` | Server-side time. |
 | `kind` | `text NOT NULL` | `state_change` / `cancel_request` / `heartbeat_miss` / `progress`. |
@@ -2051,8 +2109,8 @@ Two Python projections mirror these tables; neither is the storage shape:
 
 - `EventRow` (`taskq.backend._protocol`) — the backend-level read model of a
   `job_events` row: `event_id`, `job_id`, `occurred_at`, `kind` (the
-  transport-level kinds the watcher consumes: `state_change` /
-  `cancel_request`), `detail`.
+  column's own unconstrained `text`, so a kind a future writer mints reads
+  back verbatim; `EVENT_KIND_*` names the column's documented kinds), `detail`.
 - `JobEvent` (`taskq.client._taskq`, a frozen pydantic model) — the
   point-in-time snapshot `TaskQ.stream()` yields: `job_id`, `status`,
   `progress_state`, `progress_seq`, `terminal` (the final event always has

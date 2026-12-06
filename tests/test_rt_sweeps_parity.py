@@ -211,13 +211,13 @@ async def _memory_observable(memory: InMemoryBackend, job_id: JobId) -> dict[str
 def _normalize(obs: dict[str, Any], holder: UUID, expected_status: str) -> dict[str, Any]:
     """Project both backends' observables onto the parity contract.
 
-    The event ``detail`` carries the holder as a string on PG (jsonb) and
-    as a UUID in memory - a representation difference, not a behavioural
-    one, so the holder is compared as ``str()`` on both sides.  Each
-    backend was seeded with its own holder id, so the holder identity is
-    normalized to a sentinel: parity is about the bookkeeping being
-    cleared and consistently recorded, not about two backends sharing a
-    uuid.
+    The event ``detail`` carries the holder as a string on both backends
+    (jsonb on PG, the twin's JSON-native ``str(worker_id)``), but the
+    holder is compared through ``str()`` anyway so the projection never
+    grows a representation dependency again.  Each backend was seeded
+    with its own holder id, so the holder identity is normalized to a
+    sentinel: parity is about the bookkeeping being cleared and
+    consistently recorded, not about two backends sharing a uuid.
     """
     holder_token = "HOLDER"
 
