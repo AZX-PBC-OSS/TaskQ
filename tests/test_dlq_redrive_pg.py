@@ -10,6 +10,7 @@ parity lives in ``test_dlq_parity_pg.py``.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
-from taskq.backend._dlq import _redrive_dead_letters
+from taskq.backend._dlq import _prune_closed_dead_letters, _redrive_dead_letters
 from taskq.backend._dlq_read import _list_dead_letters
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import wake_channel
@@ -548,7 +549,7 @@ async def test_indefinite_retry_with_an_elapsed_deadline_requires_a_budget(
 
 
 class _RecordingPool:
-    """Delegating pool that records every ``fetch`` issued through it."""
+    """Delegating pool that records every ``fetch``/``fetchval`` issued through it."""
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
@@ -566,6 +567,10 @@ class _RecordingPool:
                 async def fetch(self, sql: str, *args: object) -> Any:
                     outer.queries.append((sql, args))
                     return await self._inner.fetch(sql, *args)
+
+                async def fetchval(self, sql: str, *args: object) -> Any:
+                    outer.queries.append((sql, args))
+                    return await self._inner.fetchval(sql, *args)
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
@@ -688,6 +693,36 @@ async def test_prune_deletes_only_aged_closed_episodes_and_stays_bounded(
     # The aged open episode is never deleted.
     survivors = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
     assert survivors.entries
+
+
+async def test_closed_prune_plan_uses_the_closed_at_index(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The leader's repeated batches must not rescan the closed population."""
+    backend = clean_jobs_app.backend
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _seed_plan_population(conn, module_pg_schema.schema_name)
+        recording = _RecordingPool(backend._worker_pool)  # pyright: ignore[reportPrivateUsage]
+        assert (
+            await _prune_closed_dead_letters(
+                recording,  # type: ignore[arg-type]  # Why: the recorder models the pool surface the prune uses.
+                module_pg_schema.schema_name,
+                timedelta(hours=12),
+                batch_size=2,
+            )
+            == 2
+        )
+        sql, args = next((sql, args) for sql, args in recording.queries if "WITH doomed" in sql)
+        plan_rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS) {sql}", *args)
+    finally:
+        await conn.close()
+
+    plan = "\n".join(str(row["QUERY PLAN"]) for row in plan_rows)
+    assert "Index Scan using dead_letter_entries_closed_prune_idx" in plan, plan
+    assert re.search(r"Index Cond: .*closed_at <", plan), plan
+    assert "Seq Scan on dead_letter_entries" not in plan, plan
 
 
 # ── Plan pin ────────────────────────────────────────────────────────────

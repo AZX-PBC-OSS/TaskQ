@@ -379,6 +379,14 @@ class _ScriptedSweepBackend:
             raise exc
         return 0
 
+    async def prune_closed_dead_letters(
+        self, retention: timedelta, *, batch_size: int = 1000
+    ) -> int:
+        # The dead-letter prune is a cross-backend arm, so the scripted
+        # double carries it; it always reports an empty window here so the
+        # script's own faults stay the only thing the streak observes.
+        return 0
+
 
 async def test_sweep_loop_mixed_fault_iteration_does_not_reset_streak() -> None:
     """Only a fully clean iteration resets the unexpected-error streak.
@@ -488,6 +496,15 @@ class _PgSweepBackend:
         # exactly one drain call - the shape a real bounded sweep produces
         # when the remainder fits in one more batch.
         return 3 if len(self.results_calls) == 1 else 0
+
+    async def prune_closed_dead_letters(
+        self, retention: timedelta, *, batch_size: int = 1000
+    ) -> int:
+        # The dead-letter prune is a cross-backend arm, so this PG-only
+        # double carries it and reports an empty window: these tests drive
+        # the PG block, not the prune (tests/test_dlq_leader_observability.py
+        # owns that behaviour).
+        return 0
 
 
 async def test_sweep_loop_runs_pg_sweep_block() -> None:

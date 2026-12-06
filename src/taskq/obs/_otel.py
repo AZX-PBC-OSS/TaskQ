@@ -57,6 +57,7 @@ from opentelemetry.trace import Span, StatusCode, Tracer
 from opentelemetry.util.types import Attributes
 
 from taskq._json import sanitize_surrogates
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from taskq.obs._redact_exc import add_exception_event, render_exception
 
 INSTRUMENTATION_NAME: str = "taskq"
@@ -129,6 +130,7 @@ __all__ = [
     "update_cancel_pending_cache",
     "update_chain_barriers_armed_cache",
     "update_cron_slots_behind",
+    "update_dead_letter_cache",
     "update_disabled_schedules_count",
     "update_heartbeat_consecutive_failures",
     "update_jobs_retry_headroom_cache",
@@ -3063,7 +3065,7 @@ _sweep_timeouts = get_meter().create_counter(
         "sampler sweep_names are queue_depth / backlog_detection / "
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
         "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
-        "queue_paused), "
+        "queue_paused / dead_letter), "
         "labeled by sweep_name. A non-zero rate means work is being aborted "
         "or going unobserved, not completing slowly."
     ),
@@ -3871,6 +3873,85 @@ _cancel_pending_gauge = get_meter().create_observable_gauge(
     ),
     unit="1",
     callbacks=[_observe_cancel_pending],
+)
+
+
+_dead_letter_depth: int | None = None
+_dead_letter_oldest_age_seconds: float | None = None
+
+
+def update_dead_letter_cache(depth: int | None, oldest_age_seconds: float | None) -> None:
+    """Record the open dead-letter queue's depth and oldest-episode age.
+
+    Both operands come from ONE statement in the leader's queue-depth tick,
+    so depth and age always describe the same instant. ``depth`` is a LOWER
+    BOUND at saturation: the sampler reads at most
+    ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1`` open episodes through
+    ``dead_letter_entries_open_entered_idx``, so a storm of a million
+    episodes still costs one tick O(cap) and the gauge reads
+    ``cap + 1`` at or above that bound. ``oldest_age_seconds`` is exact and
+    ``None`` when no episode is open (nothing has an age), the empty-not-fake
+    convention ``taskq.jobs.cancel_pending`` follows.
+
+    ``None`` for both operands means the sample did not happen (demotion, a
+    failed DLQ read, or an earlier queue-read failure). Both gauges then yield no data point, so the
+    series goes stale instead of exporting a healthy-looking zero or a frozen
+    age during the incident that broke the read.
+    """
+    global _dead_letter_depth, _dead_letter_oldest_age_seconds
+    _dead_letter_depth = depth
+    _dead_letter_oldest_age_seconds = oldest_age_seconds
+
+
+def _observe_dead_letter_depth(options: CallbackOptions) -> Iterable[Observation]:
+    if _dead_letter_depth is not None:
+        yield Observation(_dead_letter_depth)
+
+
+def _observe_dead_letter_oldest_age(options: CallbackOptions) -> Iterable[Observation]:
+    if _dead_letter_oldest_age_seconds is not None:
+        yield Observation(_dead_letter_oldest_age_seconds)
+
+
+_dead_letter_depth_gauge = get_meter().create_observable_gauge(
+    name="taskq.jobs.dead_letter_depth",
+    description=(
+        "Open dead-letter episodes (state = 'open'), sampled by the leader "
+        "with taskq.queue.depth. The episode's history lives on the row and "
+        "its source job (jobs, then jobs_archive): this gauge is the "
+        "triage backlog's depth. Bounded: the sampler reads at most "
+        f"{DEAD_LETTER_DEPTH_SAMPLE_CAP + 1} open episodes through the open "
+        "partial index, so the value saturates there and a value of "
+        f"{DEAD_LETTER_DEPTH_SAMPLE_CAP + 1} means at least that many - the "
+        "closed population is never walked. Absent on demotion, a failed "
+        "DLQ read, or an earlier queue-depth read failure (never a stamped "
+        "stale level); taskq.maintenance_leader.sweep_timeouts_total counts "
+        'those under sweep_name="dead_letter" or "queue_depth". Read it beside '
+        "taskq.jobs.dead_letter_oldest_age_seconds: depth says how much "
+        "triage is waiting, age says how long the oldest wait has been "
+        "running. TaskQDeadLetterDepthHigh reads this series."
+    ),
+    unit="1",
+    callbacks=[_observe_dead_letter_depth],
+)
+
+_dead_letter_oldest_age_gauge = get_meter().create_observable_gauge(
+    name="taskq.jobs.dead_letter_oldest_age_seconds",
+    description=(
+        "Age of the OLDEST open dead-letter episode "
+        "(statement_timestamp() - entered_at), from the same sample as "
+        "taskq.jobs.dead_letter_depth. Exact, and computed on the database "
+        "clock, so a skewed worker clock cannot fabricate an age. Absent - "
+        "no data point at all - when no episode is open (there is no age to "
+        "report, the empty-not-zero convention), on demotion, and when the "
+        "queue-depth tick cannot sample it. A climbing age beside a depth "
+        "that never falls is a triage gap: entries arrive and nobody works "
+        "them, and the closed-episode "
+        "prune only removes episodes that were worked. "
+        "TaskQDeadLetterAgeHigh reads this series."
+    ),
+    unit="s",
+    callbacks=[_observe_dead_letter_oldest_age],
 )
 
 

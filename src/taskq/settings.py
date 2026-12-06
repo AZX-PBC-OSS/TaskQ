@@ -2513,6 +2513,28 @@ class WorkerSettings(TaskQSettings):
         description="TASKQ_PRUNE_BATCH_SIZE. Rows to delete per batch.",
     )
 
+    # -- Dead-letter closed-episode retention ----------------------
+    dlq_closed_retention_period: timedelta = Field(
+        default=timedelta(days=90),
+        validator=_non_negative_timedelta,
+        description="TASKQ_DLQ_CLOSED_RETENTION_PERIOD. The age at "
+        "which a CLOSED dead-letter episode (redriven, discarded, or "
+        "reopened by a source retry) is deleted by the maintenance "
+        "leader's dlq_prune sweep. A closed episode is a reference to "
+        "its source job, not a copy, and it is dead weight once "
+        "resolved: without this TTL the closed population grows "
+        "monotonically forever while the open queue stays empty. OPEN "
+        "episodes are NEVER age-deleted — an episode nobody has worked "
+        "must stay visible however old it is (that is what "
+        "taskq.jobs.dead_letter_oldest_age_seconds measures). The sweep "
+        "deletes bounded committed batches, oldest-closed first, "
+        "through dead_letter_entries_closed_prune_idx. timedelta(0) "
+        "DISABLES the sweep, the deletion-sweep family's zero-means-off "
+        "sentinel (a brand-new deletion loop's safe misconfiguration is "
+        "off), opposite to the prune family's zero-means-now. Negative "
+        "values raise at settings load.",
+    )
+
     # -- Workflow outbox retention ----------------------------------
     workflow_outbox_retention_period: timedelta = Field(
         default=timedelta(hours=24),

@@ -89,6 +89,8 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._queue_paused_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_paused_age_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cancel_pending_count is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._dead_letter_depth is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._dead_letter_oldest_age_seconds is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._wf_progress_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]
@@ -125,6 +127,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_queue_paused_cache({"default": 1})
     obs_mod.update_queue_paused_age_cache({"default": 60.0})
     obs_mod.update_cancel_pending_cache(3)
+    obs_mod.update_dead_letter_cache(4, 90.0)
     obs_mod.update_wf_progress_cache({("wf_probe", "blocked"): 2})
     otel_mod.set_slot_pool_occupancy_source(
         _NeverPool()  # pyright: ignore[reportArgumentType]  # Why: the gauge reads the source structurally; any object with the two read methods satisfies it.
@@ -159,7 +162,9 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     assert otel_mod._disabled_schedules_count == 0  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_depth_by_status_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_utilization_cache == {}  # pyright: ignore[reportPrivateUsage]
-    assert otel_mod._cancel_pending_count is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._cancel_pending_count is None  # pyright: ignore[reportPrivateUsage]  # Why: the reset's completeness is the point of the test.
+    assert otel_mod._dead_letter_depth is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._dead_letter_oldest_age_seconds is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._wf_progress_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]

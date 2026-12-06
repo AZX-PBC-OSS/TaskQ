@@ -34,6 +34,7 @@ from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     WF_ON_TERMINAL_PENDING_KEY,
     schema_lock_name,
 )
@@ -49,6 +50,7 @@ from taskq.obs import (
     update_actor_oldest_running_age_cache,
     update_cancel_pending_cache,
     update_chain_barriers_armed_cache,
+    update_dead_letter_cache,
     update_jobs_by_status_cache,
     update_jobs_retry_headroom_cache,
     update_jobs_retrying_cache,
@@ -82,6 +84,7 @@ from taskq.worker._leader_shared import (
     _EK2,
     _EK3,
     _QUERY_CANCEL_PENDING_SQL_TEMPLATE,
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,
     _QUERY_JOBS_RETRYING_SQL_TEMPLATE,
     _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE,
     _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,
@@ -350,9 +353,9 @@ def _sampler_read_failed(
 ) -> None:
     """Report a gauge sampler whose read did not complete.
 
-    A sampler failure leaves the gauge it feeds serving its last value, so
-    depth stops rising and age stops growing, the same flat picture a drained
-    queue paints. No job fails and nothing is retried, so the alertable
+    A sampler failure leaves its gauges frozen or absent, so depth stops
+    rising and age stops growing, the same flat picture a drained queue can
+    paint. No job fails and nothing is retried, so the alertable
     signal is the sweep-timeout counter: this function increments
     ``taskq_maintenance_leader_sweep_timeouts_total{sweep_name=...}`` (the
     ``TaskQSweepTimeouts`` alert) and logs the warning beside it. Every
@@ -606,6 +609,21 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     batch_size=ctx.deps.settings.keyed_row_reclaim_batch_size,
                 ),
             )
+
+    async def dlq_prune_call() -> int:
+        # The closed-episode prune: an episode is a REFERENCE to its source
+        # job, so once it is closed (redriven / discarded / source_reopened)
+        # the row is dead weight and nothing else ever deletes it. Open rows
+        # are never age-deleted — the backend's own `state <> 'open'`
+        # predicate is the safety contract (src/taskq/backend/_dlq.py). The
+        # backend keeps each batch under SET LOCAL statement_timeout, and the
+        # spec's drain re-invokes this call until it returns an empty batch,
+        # so a deep backlog lands across committed batches rather than one
+        # long transaction. The batch is the prune family's own knob.
+        return await ctx.backend.prune_closed_dead_letters(
+            ctx.deps.settings.dlq_closed_retention_period,
+            batch_size=ctx.deps.settings.prune_batch_size,
+        )
 
     async def stale_workers_call() -> int:
         async with ctx.deps.dispatcher_pool.acquire(
@@ -1194,6 +1212,30 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             period_setting="keyed_row_reclaim_period",
             extra_except=(asyncpg.exceptions.UndefinedColumnError,),
             dbg_tick=_dbg_tick("keyed_row_reclaim_tick"),
+        ),
+        _SweepSpec(
+            # The closed dead-letter episodes' prune: a closed episode is a
+            # reference to a source job whose redrive/discard already happened,
+            # so past the retention window it is dead weight and nothing else
+            # deletes it. OPEN episodes are never age-deleted (the backend's
+            # `state <> 'open'` predicate is the safety contract) — an episode
+            # nobody has worked must stay visible no matter how old it is,
+            # which is exactly what the oldest-age gauge measures. The period
+            # gate is the deletion-sweep family's zero-means-off sentinel
+            # (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD=0` disables the arm);
+            # UndefinedTableError rides the tolerance set (pre-migration
+            # tolerance, the rolling-deploy pattern): a deploy running this
+            # code against a schema whose 01.00.48 round has not landed yet
+            # warns per tick instead of counting toward the deliberately-fatal
+            # unexpected-error streak.
+            name="dlq_prune",
+            call=dlq_prune_call,
+            warn_event="sweep-dlq-prune-failed",
+            warn_kind="sweep_dlq_prune_failed",
+            period_setting="dlq_closed_retention_period",
+            extra_except=(asyncpg.exceptions.UndefinedTableError,),
+            drain=True,
+            dbg_tick=_dbg_tick("dlq_prune_tick"),
         ),
         _SweepSpec(
             # Stale-worker cleanup: one bounded batch per call, drained
@@ -2512,6 +2554,10 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     due_depth_sql = _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE.format(schema=schema)
     paused_sql = _QUERY_QUEUE_PAUSED_SQL_TEMPLATE.format(schema=schema)
     cancel_pending_sql = _QUERY_CANCEL_PENDING_SQL_TEMPLATE.format(schema=schema)
+    dead_letter_sql = _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE.format(schema=schema)
+    # The sample reads one row past the cap so a saturated gauge is
+    # distinguishable from an exactly-at-cap one (see the constant).
+    dead_letter_limit = DEAD_LETTER_DEPTH_SAMPLE_CAP + 1
     liveness_secs = ctx.deps.settings.admin_worker_liveness_seconds
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.queue_depth", period=ctx.deps.settings.queue_depth_interval)
@@ -2565,7 +2611,40 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         _sampler_read_failed(
                             ctx, "cancel_pending", "cancel-pending-sampling-failed", exc
                         )
-                        # sampled at this tick — the maintenance leader is the
+                    # The open dead-letter queue: depth and oldest-episode age
+                    # from ONE statement, read on this tick's connection so
+                    # both gauges describe the same moment. Isolated behind
+                    # its own try (the cancel_pending / wf_progress pattern):
+                    # the episodes are operator-worked state, not the live
+                    # queue, so a failed read of a table the fleet may not have
+                    # migrated yet must not cost the tick the queue gauges it
+                    # was sampled beside. A failure CLEARS both gauges rather
+                    # than freezing them: a frozen depth and age read as a
+                    # quiet queue, the opposite of the truth.
+                    try:
+                        # The two-scalar SELECT always yields exactly one row.
+                        # Asserting the shape keeps that invariant unmistakable:
+                        # an empty result is a FAILED sample (gauges cleared,
+                        # loss counted), never a plausible empty queue.
+                        sample_rows = await conn.fetch(dead_letter_sql, dead_letter_limit)
+                        if len(sample_rows) != 1:
+                            raise RuntimeError(
+                                f"dead-letter sample returned {len(sample_rows)} rows, expected 1"
+                            )
+                        oldest_age_seconds = sample_rows[0]["oldest_age_seconds"]
+                        # Demotion may have cleared the caches while this read
+                        # was in flight. There is no await between this check
+                        # and the write, so a demoted pod cannot republish the
+                        # stale sample after its clear.
+                        if ctx.deps.leading():
+                            update_dead_letter_cache(
+                                int(sample_rows[0]["depth"]),
+                                None if oldest_age_seconds is None else float(oldest_age_seconds),
+                            )
+                    except Exception as exc:
+                        update_dead_letter_cache(None, None)
+                        _sampler_read_failed(ctx, "dead_letter", "dead-letter-sampling-failed", exc)
+                    # The workflow node view: the maintenance leader is the
                     # PG-rollup reader, the admin's health/metrics surface the
                     # reading plane (never a worker scrape, never the worker
                     # metrics port). One grouped read (the same read class the
@@ -2620,6 +2699,9 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     _queue_utilization(due_depth, live_workers, capacity)
                 )
             except Exception as exc:
+                # A failure in an earlier queue read bypasses the DLQ sample;
+                # do not leave its previous pair looking freshly sampled.
+                update_dead_letter_cache(None, None)
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 

@@ -294,7 +294,8 @@ groups:
             says which: sweep names are aborted batches; the sampler names
             (queue_depth, backlog_detection, actor_backlog,
             reservation_slots, wf_progress, chain_barriers, terminal_hooks,
-            cancel_pending, retry_ladder, ratelimit_buckets, queue_paused) are
+            cancel_pending, retry_ladder, ratelimit_buckets, queue_paused,
+            dead_letter) are
             reads that did
             not happen for ANY
             reason, counted every failure because a dead sampler's gauges
@@ -592,3 +593,51 @@ groups:
             pg_stat_activity for the holders, and check
             heartbeat-lease-renewal-skipped for the SKIP LOCKED beat. Runbook:
             docs/guides/runbooks.md#taskqrunningleaseexpired.
+
+      - alert: TaskQDeadLetterDepthHigh
+        expr: taskq_jobs_dead_letter_depth > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TaskQ dead-letter queue depth is above 100 open episodes"
+          description: >-
+            More than 100 dead-letter episodes are open (state = 'open'),
+            sustained for 15 minutes: terminal failures nobody has redriven
+            or discarded. A dead-letter episode is a reference to a failed
+            job whose retries are spent, so a growing population is work the
+            fleet has given up on and an operator has not triaged. The gauge
+            is BOUNDED: the sampler reads at most 1001 open episodes through
+            the open-entry partial index, so the value saturates at 1001 - a
+            reading of 1001 means "at least 1001", and this threshold stays
+            well below that bound so a saturated gauge still fires. Depth
+            alone cannot tell a triaged-but-open backlog from an abandoned
+            one: read it beside taskq_jobs_dead_letter_oldest_age_seconds
+            (TaskQDeadLetterAgeHigh) and work the queue with `taskq dlq list`
+            or the admin /dead-letters page. Runbook:
+            docs/guides/runbooks.md#taskqdeadletterdepthhigh.
+
+      - alert: TaskQDeadLetterAgeHigh
+        expr: taskq_jobs_dead_letter_oldest_age_seconds > 86400
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The oldest open TaskQ dead-letter episode is over a day old"
+          description: >-
+            The OLDEST open dead-letter episode has been waiting more than 24
+            hours, sustained for 30 minutes. The age is computed on the
+            database clock from the episode's entered_at, so a skewed worker
+            clock cannot fabricate it; the series is absent when no episode
+            is open (nothing to age), and also on leader demotion or a failed
+            read. Absence alone therefore does not prove the queue is empty:
+            read the depth gauge and TaskQSweepTimeouts before concluding an
+            incident cleared. An old episode means triage has stopped or
+            never started: the closed-episode prune only removes episodes
+            that were worked, so unresolved entries accumulate indefinitely
+            by design. Confirm the backlog with `taskq dlq list` (or the
+            admin /dead-letters page), then redrive or discard with
+            `taskq dlq redrive` / `taskq dlq discard` and an operator
+            reason. Raise the threshold in your rule copy if your team
+            deliberately works dead letters weekly. Runbook:
+            docs/guides/runbooks.md#taskqdeadletteragehigh.

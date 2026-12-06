@@ -126,6 +126,13 @@ _LEASE_RENEWAL_ALERTS = ("TaskQLeaseRenewalSkipsAtRisk",)
 #: gauge). A warning-class degradation signal like its siblings.
 _WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck", "TaskQWorkflowChainBarrierStalled")
 
+#: The dead-letter family: the open triage backlog's depth (a capped sample,
+#: so the alert must fire below the cap) and its oldest episode's age (the
+#: shape a single abandoned entry produces while the depth stays quiet).
+#: Warning-class degradation signals like their siblings: the work is
+#: durable on the episode rows until an operator or source retry closes it.
+_DEAD_LETTER_ALERTS = ("TaskQDeadLetterDepthHigh", "TaskQDeadLetterAgeHigh")
+
 #: Every runbook-carrying alert, for the checks that apply to both
 #: generations alike.
 _ALL_RUNBOOKED_ALERTS = (
@@ -139,6 +146,7 @@ _ALL_RUNBOOKED_ALERTS = (
     + _MVCC_ALERTS
     + _LEASE_RENEWAL_ALERTS
     + _WORKFLOW_BLOCKED_ALERTS
+    + _DEAD_LETTER_ALERTS
 )
 
 

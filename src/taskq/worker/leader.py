@@ -138,6 +138,7 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     record_sweep_success,
     record_sweep_timeout,
     update_cancel_pending_cache,
+    update_dead_letter_cache,
     update_queue_depth_by_status_cache,
     update_queue_depth_cache,
     update_queue_live_workers_cache,
@@ -811,6 +812,13 @@ class MaintenanceLeader:
         # yields no data point, the empty-not-zero discipline the
         # lease-TTL gauge follows at this same demotion site.
         update_cancel_pending_cache(None)
+        # Same authority loss for the dead-letter gauges: depth and
+        # oldest-episode age are the leader's own reads of the episode
+        # table, so a demoted process that kept them would export a frozen
+        # triage backlog (and a frozen age) under a leader that no longer
+        # samples it. None, not zero — an empty gauge yields no data point,
+        # the same empty-not-zero discipline as the cancel gauge above.
+        update_dead_letter_cache(None, None)
         # Same authority loss for the bucket-tokens gauge: the peek is
         # the leader's own read of the stores, and a frozen level would
         # outlive the demotion that ended its sampling.

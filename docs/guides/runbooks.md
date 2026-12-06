@@ -178,7 +178,7 @@ Extra workers consume `pending` jobs faster but promote nothing.
 
 ## TaskQSweepTimeouts
 
-**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`, `queue_paused`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, `terminal_hooks` behind the two terminal-hook backlog gauges, `cancel_pending` behind `taskq_jobs_cancel_pending`, and `queue_paused` behind `taskq_queue_paused` / `taskq_queue_paused_age_seconds` (whose failure leaves the `TaskQQueueDepthHigh` pause exclusion reading a frozen flag): while a sampler is dead its alert is reading a frozen (or absent) series, not a cleared one.
+**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`, `queue_paused`, `dead_letter`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, `terminal_hooks` behind the two terminal-hook backlog gauges, `cancel_pending` behind `taskq_jobs_cancel_pending`, `queue_paused` behind `taskq_queue_paused` / `taskq_queue_paused_age_seconds` (whose failure leaves the `TaskQQueueDepthHigh` pause exclusion reading a frozen flag), and `dead_letter` behind `taskq_jobs_dead_letter_depth` / `taskq_jobs_dead_letter_oldest_age_seconds`: while a sampler is dead its alert is reading a frozen or absent series, not a trustworthy current sample. The `dlq_prune` sweep name is the closed-episode prune's batch (it is not a sampler): a rate under that label means the batch delete is being aborted, so closed episodes accumulate.
 
 **How to confirm.**
 
@@ -1015,6 +1015,48 @@ A pre-upgrade estate that already carries these rows pays a dispatch cost while 
     Actor registration, `TASKQ_QUEUES`, and queue moves do not repair the run. Per-run cancellation is NOT the cleanup mechanism here: `taskq flows cancel <run_id>` flips the root row first and then refuses loudly with a non-zero exit when the root is missing — it never touches the surviving nodes.
 4. `stamp_unresolved` (no operator SQL — the leader's arm owns it): the row is `pending`, due and unclaimable until `wf_hold_stamp_reconcile` clears the dead stamp. That arm is `drain=True` and re-invoked up to `sweep_drain_batches` times per `sweep_interval`, at `batch_size = event_writer_batch_size`, so it clears up to `event_writer_batch_size x sweep_drain_batches` rows per tick (100 x 8 = 800 at the defaults) and a wider backlog drains over further ticks. Its `event=wf-hold-stamp-reclaimed` WARNING names the cleared `job_ids`/`flow_ids`; if the reason persists, check the arm's own `sweep_wf_hold_stamp_reconcile_failed` warning and `TaskQSweepTimeouts` — the arm is failing, not the stamp.
 5. Confirm recovery: the series clears on the next detector tick (an empty reading is published, not a frozen last value) and the `stranded-jobs-cleared` event logs. The reasons interact in one direction only: a row reported as `stamp_unresolved` is ALREADY routable (its actor config exists and a live worker serves its routing queue — otherwise a routing reason would have won), while repairing `workflow_root_missing`, `no_actor_config` or `unserved_queue` can expose a latent `stamp_unresolved` row on the next tick. The detector re-reports it under the new reason and the reconcile tick clears it.
+
+---
+
+## TaskQDeadLetterDepthHigh
+
+**What fired.** `taskq_jobs_dead_letter_depth > 100` for 15 minutes: more than 100 dead-letter episodes are open. An episode is a reference to a terminal job whose retries are spent (never a payload copy), so an open count is exactly the triage backlog: failures the fleet gave up on and no operator has redriven or discarded. A non-zero depth is not itself a fault — a DLQ doing its job holds work until someone works it — which is why this is a warning with a 15-minute hold, and why the companion age gauge matters as much as the depth.
+
+The gauge is BOUNDED. The sampler reads at most 1001 open episodes through `dead_letter_entries_open_entered_idx`, so a reading of `1001` means “at least 1001”, never “exactly 1001”: the alert threshold stays well below the saturation point, so a saturated gauge still fires. The closed population is never counted, and closed episodes are pruned on their own schedule (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD`).
+
+**How to confirm.**
+
+- Metric: `taskq_jobs_dead_letter_depth` (no labels: the fleet total) beside `taskq_jobs_dead_letter_oldest_age_seconds`. A depth that stops falling while the age climbs is an abandoned backlog, not a burst.
+- CLI: `taskq dlq list --limit 50` (add `--actor`, `--queue`, `--error-class`, `--reason` to narrow). The listing is open episodes, newest first.
+- Admin UI: `/dead-letters`, which shows the same rows with age, reason, error class and a link to each source job.
+- SQL: `SELECT count(*) FROM taskq.dead_letter_entries WHERE state = 'open';` — the exact count, if you need one above the gauge's cap.
+
+**How to remediate.**
+
+1. Work the backlog: redrive the entries worth retrying (`taskq dlq redrive <dead_letter_id>` or a filtered bulk run) and discard the ones that are not (`taskq dlq discard ... --reason-text "..."`). A workflow-owned or batch-member entry refuses redrive by design; the CLI prints the correct next command (`taskq flows retry <flow_id> <step_key>` for workflow nodes).
+2. Redrive clones the source job (the terminal source stays terminal and inspectable), so a redriven entry closes on its own. Nothing here needs a database operator.
+3. If the depth is a burst after a bad deploy, expect it to drain as the backlog is worked; the alert stays firing until the open count drops back under the threshold, which is the intended signal (the episodes are still real work).
+4. If the series is ABSENT rather than high while this pod should be leading, sampling is failing: check `taskq_maintenance_leader_sweep_timeouts_total` under `sweep_name="dead_letter"` (the DLQ read) and `sweep_name="queue_depth"` (an earlier read in the same tick) — see [TaskQSweepTimeouts](#taskqsweeptimeouts). Absence is also normal after demotion, so confirm leadership before treating it as a sampler fault; neither case proves the backlog cleared.
+
+---
+
+## TaskQDeadLetterAgeHigh
+
+**What fired.** `taskq_jobs_dead_letter_oldest_age_seconds > 86400` for 30 minutes: the OLDEST open dead-letter episode has been waiting more than 24 hours. The age is computed on the database clock (`statement_timestamp() - entered_at`) from the same statement as the depth gauge, so a skewed worker clock cannot fabricate it. Depth alone cannot see this shape: one abandoned episode keeps `TaskQDeadLetterDepthHigh` silent forever while the oldest wait grows without bound.
+
+The series is ABSENT when no episode is open — there is no age to report. It is also absent on leader demotion, a failed DLQ read, or an earlier queue-depth read failure; after a failover the new leader republishes on its next tick. Absence alone therefore does not prove the queue is empty: read the depth gauge and the `dead_letter` / `queue_depth` sampler-failure counters before concluding the incident cleared.
+
+**How to confirm.**
+
+- Metric: `taskq_jobs_dead_letter_oldest_age_seconds` beside `taskq_jobs_dead_letter_depth`; a climbing age with a flat depth is triage that stopped, not an arrival burst.
+- CLI: `taskq dlq list --limit 50` — the listing is newest first, so page to the end (`--cursor`) or sort by the displayed age to find the oldest entries; `taskq dlq show <dead_letter_id>` shows one episode's source job and error.
+- SQL (oldest first): `SELECT dead_letter_id, actor, queue, dlq_reason, entered_at FROM taskq.dead_letter_entries WHERE state = 'open' ORDER BY entered_at LIMIT 20;`
+
+**How to remediate.**
+
+1. Triage the oldest entries first (they are the ones this alert measures): redrive or discard with an operator reason, as in [TaskQDeadLetterDepthHigh](#taskqdeadletterdepthhigh).
+2. If the backlog is deliberately worked on a weekly cadence, raise the threshold in your copy of `rules.yaml`: the 24-hour line is a default triage expectation, not a correctness bound. The closed-episode prune never deletes an unworked episode, so nothing is lost by leaving it open longer.
+3. If the series goes absent while depth stays non-zero, check `TaskQSweepTimeouts` under `dead_letter` and `queue_depth`, plus current leadership and series freshness; a non-zero depth from another or recently demoted pod does not prove this pod sampled successfully.
 
 ---
 

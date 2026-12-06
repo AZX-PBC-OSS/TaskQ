@@ -229,7 +229,8 @@ def reset_otel_gauge_caches() -> None:
     leader lease TTL, jobs-by-status, actor backlog and oldest-pending
     age, oldest-due age, scheduled count, running-lease-expired count,
     sweep cadence, heartbeat consecutive failures, disabled schedules, the slot-pool
-    occupancy source, the cancel-pending count and the wf-progress
+    occupancy source, the cancel-pending count, the dead-letter depth and
+    oldest-episode age, and the wf-progress
     per-(workflow, state) counts) plus the two label-admission sets and
     the cron failure-level ledger, emitter-side process globals the
     cardinality tests were already forced to pin per test because a prior
@@ -274,6 +275,8 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._queue_paused_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's pause flags.
     otel_mod._queue_paused_age_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's pause ages.
     otel_mod._cancel_pending_count = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - construction state is None ("no data point"), not 0 ("an active claim that no cancel is pending").
+    otel_mod._dead_letter_depth = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - construction state is None ("no data point"), not 0 ("an active claim that the dead-letter queue is empty").
+    otel_mod._dead_letter_oldest_age_seconds = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - None means no open episode has an age, never a fabricated 0 seconds.
     otel_mod._wf_progress_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the wf-progress sampler's per-(workflow, state) counts.
     otel_mod._queue_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above, the set is iterated only on the emitter thread, so in-place clear is the copy-on-write exemption's exact case.
     otel_mod._cron_actor_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam and same exemption as above.

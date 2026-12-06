@@ -678,13 +678,15 @@ async def _prune_closed_dead_letters(
 
 @lru_cache(maxsize=64)
 def _prune_sql(schema: str) -> str:
+    # The STABLE cutoff keeps retention in the index condition; a volatile
+    # clock makes PostgreSQL filter every closed row it walks instead.
     return f"""\
 WITH doomed AS MATERIALIZED (
     SELECT dead_letter_id
     FROM "{schema}".dead_letter_entries
     WHERE state <> 'open'
       AND closed_at IS NOT NULL
-      AND closed_at < clock_timestamp() - $1::interval
+      AND closed_at < statement_timestamp() - $1::interval
     ORDER BY closed_at
     LIMIT $2
 ),

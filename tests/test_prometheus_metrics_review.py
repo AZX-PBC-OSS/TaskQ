@@ -46,6 +46,7 @@ import yaml
 pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.exporter.prometheus")
 
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from tests._prom_review import (
     Exposition,
     docker_available,
@@ -670,6 +671,11 @@ _ALERT_RESULT: dict[str, tuple[dict[str, str], float]] = {
     # vector carries the series' full label set — state included.
     "TaskQWorkflowBlockedStuck": ({"workflow": "probe_wf", "state": "blocked"}, 3.0),
     "TaskQWorkflowChainBarrierStalled": ({}, 3601.0),
+    # The dead-letter family: the depth firing case feeds the gauge's
+    # SATURATION value (cap + 1), the deepest reading the capped sampler can
+    # emit; the age case feeds a 25-hour-old episode.
+    "TaskQDeadLetterDepthHigh": ({}, float(DEAD_LETTER_DEPTH_SAMPLE_CAP + 1)),
+    "TaskQDeadLetterAgeHigh": ({}, 90000.0),
 }
 
 
@@ -1348,6 +1354,47 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
         }
     )
 
+    # The dead-letter family. The depth gauge is CAPPED: it can never emit
+    # more than DEAD_LETTER_DEPTH_SAMPLE_CAP + 1, so the firing case feeds
+    # exactly that saturation value — the deepest reading a real backlog can
+    # produce — and proves the shipped threshold still fires there.
+    dead_letter_saturation = DEAD_LETTER_DEPTH_SAMPLE_CAP + 1
+    cases.append(
+        _firing_case(
+            "TaskQDeadLetterDepthHigh",
+            [
+                (
+                    "taskq_jobs_dead_letter_depth",
+                    {},
+                    f"{dead_letter_saturation}+0x30",
+                )
+            ],
+            "17m",
+        )
+    )
+    # One entry under the threshold: a small, healthy triage backlog.
+    cases.append(
+        _silent_case(
+            "TaskQDeadLetterDepthHigh",
+            [("taskq_jobs_dead_letter_depth", {}, "100+0x30")],
+            "17m",
+        )
+    )
+    cases.append(
+        _firing_case(
+            "TaskQDeadLetterAgeHigh",
+            [("taskq_jobs_dead_letter_oldest_age_seconds", {}, "90000+0x30")],
+            "32m",
+        )
+    )
+    cases.append(
+        _silent_case(
+            "TaskQDeadLetterAgeHigh",
+            [("taskq_jobs_dead_letter_oldest_age_seconds", {}, "3600+0x30")],
+            "32m",
+        )
+    )
+
     return cases
 
 
@@ -1591,15 +1638,15 @@ def test_harness_series_are_bound_to_the_served_exposition(
     """A rule-test harness that hand-types series can drift from the
     emitted truth while every case still passes (a wrong-but-consistent
     name evaluates an empty vector and the SILENT guards still pass). The
-    binding pin: every input series name the 40 cases feed must be a name
+    binding pin: every input series name the cases feed must be a name
     a real scrape actually served - the worker probes for everything a
-    live worker carries, the emitter probe for the four families whose
+    live worker carries, the emitter probe for the families whose
     pathology cannot be staged live (the sweep-abort pair, the
     skipped-slots counter no live run reaches: the 1-hour default
     catch-up window swallows the probes' staged backlog, and the
-    wf-progress gauge whose observable emission is the maintenance
-    leader's admin-surface sample, never a worker scrape). The firing
-    set's exact coverage of every shipped rule is asserted below."""
+    wf-progress and dead-letter gauges whose observable emission is the
+    maintenance leader's admin-surface sample, never a worker scrape). The
+    firing set's exact coverage of every shipped rule is asserted below."""
     emitted = live.names() | follower.names() | hostile_mid.names() | emitter.names()
     cases = _build_promtool_cases(live)
     firing = [c for c in cases if c["alert_rule_test"][0]["exp_alerts"]]
