@@ -35,6 +35,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     ScheduleRecord,
+    normalize_event_string_filter,
     validate_event_poll_bounds,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
@@ -374,10 +375,10 @@ async def _poll_job_events(
     start = bisect_right(self._events, after_id, key=lambda event: event.event_id)
     window = self._events[start : start + limit]
 
-    kind_set = None if kinds is None else frozenset(kinds)
+    kind_set = None if kinds is None else frozenset(normalize_event_string_filter(kinds))
     job_id_set = None if job_ids is None else frozenset(job_ids)
-    actor_set = None if actors is None else frozenset(actors)
-    queue_set = None if queues is None else frozenset(queues)
+    actor_set = None if actors is None else frozenset(normalize_event_string_filter(actors))
+    queue_set = None if queues is None else frozenset(normalize_event_string_filter(queues))
 
     matched = [
         event

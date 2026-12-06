@@ -179,6 +179,7 @@ async def _both(seeded: Seeded, after_id: int, **filters: object) -> list[EventB
     [
         pytest.param(0, {}, 100, [1, 2, 3, 4, 5, 6], id="unfiltered"),
         pytest.param(0, {"kinds": [EVENT_KIND_STATE_CHANGE]}, 100, [1, 5], id="one-kind"),
+        pytest.param(0, {"kinds": EVENT_KIND_STATE_CHANGE}, 100, [1, 5], id="single-kind-string"),
         pytest.param(
             0,
             {"kinds": [EVENT_KIND_STATE_CHANGE, EVENT_KIND_CANCEL_REQUEST]},
@@ -191,10 +192,12 @@ async def _both(seeded: Seeded, after_id: int, **filters: object) -> list[EventB
         pytest.param(0, {"job_ids": ["alpha"]}, 100, [1, 2], id="one-job"),
         pytest.param(0, {"job_ids": []}, 100, [], id="empty-job-ids-matches-nothing"),
         pytest.param(0, {"actors": [_ALPHA]}, 100, [1, 2], id="one-actor"),
+        pytest.param(0, {"actors": _ALPHA}, 100, [1, 2], id="single-actor-string"),
         pytest.param(0, {"actors": [_ALPHA, _BETA]}, 100, [1, 2, 3, 4, 5, 6], id="both-actors"),
         pytest.param(0, {"actors": ["parity_nobody"]}, 100, [], id="unknown-actor"),
         pytest.param(0, {"actors": []}, 100, [], id="empty-actors-matches-nothing"),
         pytest.param(0, {"queues": ["parity_q_beta"]}, 100, [3, 4, 5, 6], id="one-queue"),
+        pytest.param(0, {"queues": "parity_q_beta"}, 100, [3, 4, 5, 6], id="single-queue-string"),
         pytest.param(0, {"queues": []}, 100, [], id="empty-queues-matches-nothing"),
         pytest.param(
             0,
@@ -225,7 +228,13 @@ async def test_poll_job_events_page_matches_between_backends(
     agree between production and the mirror, and both must select exactly
     the scenario rows the filter names."""
     resolved = {
-        key: [seeded.jobs[value] if key == "job_ids" else value for value in values]
+        key: (
+            [seeded.jobs[value] for value in values]
+            if key == "job_ids"
+            else values
+            if isinstance(values, str)
+            else list(values)
+        )
         for key, values in filters.items()
     }
     pg_page, memory_page = await _both(seeded, after_id, limit=limit, **resolved)

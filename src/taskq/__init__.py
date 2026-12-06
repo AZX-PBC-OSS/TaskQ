@@ -6,10 +6,12 @@ Canonical imports:
     from taskq import cron, ScheduleHandle
     from taskq.context import JobContext
     from taskq.di import ProviderRegistry, Scope
+    from taskq.events import EventRow, watch_events
 """
 
 import importlib.metadata
 
+from taskq import events
 from taskq._ids import new_uuid
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorFn, ActorFnWithCtx, ActorHandler, ActorRef, actor
@@ -301,6 +303,7 @@ __all__ = [
     "cron",
     "enrich_pg_dsn",
     "ensure_sslmode_require",
+    "events",
     "failure_taxonomy_classifier",
     "make_dedicated_conn_factory",
     "make_pg_pool_factory",

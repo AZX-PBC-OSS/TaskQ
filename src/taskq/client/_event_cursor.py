@@ -25,6 +25,7 @@ guarantees. They live here, once, so the two streams cannot drift:
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Protocol
 
 import structlog
@@ -144,7 +145,12 @@ async def _read_event_prune_watermark(source: EventCursorSource) -> int | None:
     return int(await read())
 
 
-async def probe_visibility_risk(source: EventCursorSource, *, stream_name: str) -> None:
+async def probe_visibility_risk(
+    source: EventCursorSource,
+    *,
+    stream_name: str,
+    visibility_delay: timedelta | None = None,
+) -> None:
     """Run the backend's visibility-delay risk diagnostic, if it has one, and
     log a loud structured warning for every long-open ``job_events`` writer.
 
@@ -167,7 +173,10 @@ async def probe_visibility_risk(source: EventCursorSource, *, stream_name: str) 
         return
     log_prefix = stream_name.replace("_", "-")
     try:
-        writers = await asyncio.wait_for(check(), timeout=VISIBILITY_PROBE_TIMEOUT)
+        check_result = (
+            check() if visibility_delay is None else check(visibility_delay=visibility_delay)
+        )
+        writers = await asyncio.wait_for(check_result, timeout=VISIBILITY_PROBE_TIMEOUT)
     except Exception:
         logger.warning(f"{log_prefix}-visibility-risk-probe-failed", exc_info=True)
         return
@@ -192,6 +201,7 @@ async def maybe_probe_visibility_risk(
     last_probe: float,
     *,
     stream_name: str,
+    visibility_delay: timedelta | None = None,
 ) -> float:
     """Time-gated :func:`probe_visibility_risk`: runs at most once per
     :data:`VISIBILITY_RISK_CHECK_INTERVAL` seconds. Returns the timestamp of
@@ -199,5 +209,9 @@ async def maybe_probe_visibility_risk(
     now = asyncio.get_running_loop().time()
     if now - last_probe < VISIBILITY_RISK_CHECK_INTERVAL:
         return last_probe
-    await probe_visibility_risk(source, stream_name=stream_name)
+    await probe_visibility_risk(
+        source,
+        stream_name=stream_name,
+        visibility_delay=visibility_delay,
+    )
     return now

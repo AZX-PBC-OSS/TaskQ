@@ -112,6 +112,7 @@ __all__ = [
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "normalize_event_string_filter",
     "parse_batch_status",
     "parse_cancel_phase",
     "parse_outcome_branch",
@@ -1266,6 +1267,11 @@ class EventBatch:
     events: tuple[EventRow, ...]
     next_cursor: int
     has_more: bool
+
+
+def normalize_event_string_filter(values: Sequence[str]) -> Sequence[str]:
+    """Treat a bare string as one filter value, not a sequence of characters."""
+    return (values,) if isinstance(values, str) else values
 
 
 def validate_event_poll_bounds(
@@ -2593,7 +2599,8 @@ class Backend(Protocol):
         delayed rather than skipped.
 
         Filters are ``None`` (unfiltered on that dimension) or a
-        collection of accepted values; an EMPTY collection matches
+        collection of accepted values; a bare string is one value rather
+        than a sequence of characters, and an EMPTY collection matches
         nothing on both backends, matching the rule the dispatch seams
         already follow. *actors* and *queues* are attributes of the
         owning job, so a filtered read resolves them through the ``jobs``

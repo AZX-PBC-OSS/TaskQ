@@ -21,6 +21,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    normalize_event_string_filter,
     validate_event_poll_bounds,
 )
 from taskq.backend._records import (
@@ -331,12 +332,12 @@ async def _poll_job_events(
         after_id,
         limit,
         delay,
-        None if kinds is None else list(kinds),
+        None if kinds is None else list(normalize_event_string_filter(kinds)),
         None if job_ids is None else list(job_ids),
     ]
     if joins_jobs:
-        params.append(None if actors is None else list(actors))
-        params.append(None if queues is None else list(queues))
+        params.append(None if actors is None else list(normalize_event_string_filter(actors)))
+        params.append(None if queues is None else list(normalize_event_string_filter(queues)))
     async with _bounded_checkout(pool, "poll_job_events") as conn:
         records = await conn.fetch(statement, *params)
     # The ``scan`` CTE always contributes its one row (the LEFT JOIN root),

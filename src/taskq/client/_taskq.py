@@ -39,7 +39,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import UUID
 
 import structlog
@@ -107,6 +107,7 @@ from taskq.connections import (
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
+    DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
@@ -1878,6 +1879,58 @@ class TaskQ:
         async with contextlib.aclosing(gen) as agen:
             async for evt in agen:
                 yield evt
+
+    def watch_events(
+        self,
+        after_id: int | Literal["latest"] = "latest",
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[JobId] | None = None,
+        poll_interval: float = 1.0,
+        batch_size: int = DEFAULT_EVENT_POLL_LIMIT,
+        visibility_delay: timedelta | None = None,
+    ) -> AsyncIterator[EventRow]:
+        """Stream the fleet's job-lifecycle events after *after_id*.
+
+        The general-purpose counterpart of :meth:`watch_reclaims`: this feed
+        carries every ``job_events`` row (state changes, cancel requests,
+        heartbeat misses, progress), filterable by ``kinds``, ``actors``,
+        ``queues`` and ``job_ids``, resumable from a persisted ``event_id``
+        (``0`` replays from the oldest retained event, ``"latest"`` tails
+        from now). Pure polling through the client's backend pool - no
+        ``LISTEN`` connection - with full batches drained immediately.
+
+        Delegates to :func:`taskq.events.watch_events`; see it for the
+        delivery, retention-gap and visibility-delay contracts.
+
+        Raises
+        ------
+        RuntimeError
+            Called before ``tq.open()`` or outside an ``async with`` block.
+        ValueError
+            ``after_id``, ``poll_interval``, ``batch_size`` or
+            ``visibility_delay`` is out of range; raised before any polling.
+        EventRetentionGapError
+            The cursor sits behind the event-prune watermark.
+        """
+        # Why local: taskq.events imports taskq.client._event_cursor at module
+        # scope, so importing it here would re-enter the taskq.client package
+        # initialization on a cycle; the stream transports break it the same way.
+        from taskq import events
+
+        return events.watch_events(
+            self,
+            after_id,
+            kinds=kinds,
+            actors=actors,
+            queues=queues,
+            job_ids=job_ids,
+            poll_interval=poll_interval,
+            batch_size=batch_size,
+            visibility_delay=visibility_delay,
+        )
 
 
 async def _stream_pg(
