@@ -283,6 +283,10 @@ class _DelayedTransaction:
         traceback: TracebackType | None,
     ) -> None:
         if self.owner.delay_commit and exc_type is None:
+            self.owner.pool.holder_xid = str(
+                await self.owner.conn.fetchval("SELECT pg_current_xact_id()::xid::text")
+            )
+            self.owner.pool.holder_pid = self.owner.conn.get_server_pid()
             self.owner.pool.commits_delayed += 1
             self.owner.pool.terminal_ready.set()
             await self.owner.pool.allow_commit.wait()
@@ -341,6 +345,8 @@ class _DelayedCommitPool:
         self.terminal_ready = asyncio.Event()
         self.allow_commit = asyncio.Event()
         self.commits_delayed = 0
+        self.holder_xid: str | None = None
+        self.holder_pid: int | None = None
 
     def acquire(self, *, timeout: float | None = None) -> _DelayedCommitAcquire:
         return _DelayedCommitAcquire(self)
@@ -425,8 +431,26 @@ async def test_uncommitted_terminal_cannot_hide_from_both_commit_acknowledged_re
         child_tasks.append(asyncio.create_task(delayed_runner.tick(flow_id)))
         child_tasks.append(asyncio.create_task(peer_delayed_runner.tick(flow_id)))
         await asyncio.wait_for(child_one_started.wait(), _WAIT_S)
+        # Wait for child 0 to commit before releasing child 1 so child 0 cannot
+        # queue behind child 1's flow-root row lock and spoof the source park's
+        # transactionid wait. With child 0 succeeded and child 1 uncommitted,
+        # occupancy is 1/2 so page 1 (width 2) still refuses admission.
+        child_zero_deadline = asyncio.get_running_loop().time() + _WAIT_S
+        while asyncio.get_running_loop().time() < child_zero_deadline:
+            child_zero_status = await wf_conn.fetchval(
+                f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1',
+                child_rows[0]["id"],
+            )
+            if child_zero_status == "succeeded":
+                break
+            await asyncio.sleep(_STATE_POLL_S)
+        else:
+            pytest.fail("child 0 never committed before releasing child 1")
         child_gate.set()
         await asyncio.wait_for(delayed_pool.terminal_ready.wait(), _WAIT_S)
+        holder_xid = delayed_pool.holder_xid
+        holder_pid = delayed_pool.holder_pid
+        assert holder_xid is not None and holder_pid is not None
         allow_page_one.set()
         # THE SERIALIZED PARK (the canonical root-first order, R2/A9.2):
         # the page-one admission refused while the second child's terminal
@@ -436,22 +460,22 @@ async def test_uncommitted_terminal_cannot_hide_from_both_commit_acknowledged_re
         # old pre-commit lost-wake interleaving is impossible by
         # construction, and the park's own observation never sees an
         # uncommitted sibling.
+        # Scope pg_locks strictly to the delayed child's own xid so parallel
+        # xdist workers sharing current_database() cannot spoof the wait.
         keyed_sql = """
-        SELECT DISTINCT l.pid, l.transactionid::text AS holder_xid,
-               a.wait_event_type
+        SELECT DISTINCT l.pid, a.wait_event_type
         FROM pg_locks l
         JOIN pg_stat_activity a ON a.pid = l.pid
         WHERE l.locktype = 'transactionid'
           AND NOT l.granted
+          AND l.transactionid::text = $1
           AND l.pid <> pg_backend_pid()
           AND a.datname = current_database()
         """
         loop_deadline = asyncio.get_running_loop().time() + _WAIT_S
-        holder_xid = ""
         while asyncio.get_running_loop().time() < loop_deadline:
-            waiters = await wf_conn.fetch(keyed_sql)
+            waiters = await wf_conn.fetch(keyed_sql, holder_xid)
             if waiters:
-                holder_xid = str(waiters[0]["holder_xid"])
                 break
             await asyncio.sleep(_STATE_POLL_S)
         else:
@@ -465,7 +489,9 @@ async def test_uncommitted_terminal_cannot_hide_from_both_commit_acknowledged_re
                  AND transactionid::text = $1""",
             holder_xid,
         )
-        assert holder_rows, "the held root's own transaction must be the keyed holder"
+        assert any(int(row["pid"]) == holder_pid for row in holder_rows), (
+            "the held root's own transaction must be the keyed holder"
+        )
         # While queued, the park has written NOTHING: the source is still
         # 'running' with no marker (the durable record cannot interleave).
         parked_early = await wf_conn.fetchrow(
@@ -498,6 +524,8 @@ async def test_uncommitted_terminal_cannot_hide_from_both_commit_acknowledged_re
             lambda state: state["status"] == "pending",
             deadline_s=_WAIT_S,
         )
+        assert not woken.get("diagnostic_timeout"), woken
+        assert woken["status"] == "pending", woken
         assert woken["blocking_reason"] is None, woken
         assert woken["metadata"]["wf_emit_backpressure"]["wakes"] == 1  # type: ignore[index]  # Why: the asyncpg Record's jsonb decode is Any-typed; the indexed shape is the promotion CAS's own documented keys.
         assert await runner.drive(flow_id) == "terminal"
