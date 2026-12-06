@@ -68,6 +68,7 @@ let listeners = {};
 let now = 0;
 let timers = [];
 let nextTimer = 1;
+let countResolvers = [];
 
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
 global.document = {
@@ -108,6 +109,12 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 global.fetch = (url) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
+    if (scenario === "out-of-order-count-responses" && url.includes("/jobs/count")) {
+        const count = countResolvers.length + 1;
+        return new Promise((resolve) => {
+            countResolvers.push(() => resolve({ json: () => Promise.resolve({ count }) }));
+        });
+    }
     return { then() { return { then() { return { catch() {} }; } }; } };
 };
 
@@ -136,7 +143,9 @@ function advance(ms) {
 }
 
 if (scenario === "starts-paused") global.window.__taskqJobConfig.liveOn = false;
-if (scenario === "archived-htmx-swap") global.window.__taskqJobConfig.tab = "archived";
+if (scenario === "archived-htmx-swap" || scenario === "out-of-order-count-responses") {
+    global.window.__taskqJobConfig.tab = "archived";
+}
 new Function(src)();
 listeners["alpine:init"]();
 const page = components.jobsPage();
@@ -177,9 +186,24 @@ if (scenario === "poll-while-sse-connected") {
 } else if (scenario === "archived-htmx-swap") {
     htmxTableSwap();
 }
-log.push("pageRows:" + page.pageRows);
-log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
-process.stdout.write(JSON.stringify(log));
+function finish() {
+    log.push("pageRows:" + page.pageRows);
+    log.push("totalCount:" + page.totalCount);
+    log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
+    process.stdout.write(JSON.stringify(log));
+}
+
+if (scenario === "out-of-order-count-responses") {
+    page.refreshCount();
+    FORM_FIELDS.find(([name]) => name === "error_class")[1] = "TimeoutError";
+    page.refreshCount();
+    // The newer filter's response arrives first; the older response arrives last.
+    countResolvers[1]();
+    countResolvers[0]();
+    setImmediate(finish);
+} else {
+    finish();
+}
 """
 
 
@@ -274,6 +298,15 @@ def test_htmx_table_swap_refreshes_the_archived_count_and_page_rows() -> None:
     assert parsed["error_class"] == ["ValueError"]
     assert "live" not in parsed
     assert "pageRows:1" in log
+
+
+@requires_node
+def test_out_of_order_count_responses_cannot_restore_a_stale_filter_total() -> None:
+    """A slower response for the previous filter must not overwrite the newer
+    filter's count: archived has no later poll to repair that stale total."""
+    log = _drive("out-of-order-count-responses")
+
+    assert "totalCount:2" in log, log
 
 
 @requires_node

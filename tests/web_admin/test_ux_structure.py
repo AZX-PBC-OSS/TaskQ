@@ -7,6 +7,9 @@ pagination bar's disabled states, and the job-detail progress driver being
 loaded in polling mode.
 """
 
+import re
+from datetime import UTC, datetime
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -15,7 +18,7 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 from fastapi.testclient import TestClient
 
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
 from taskq.web.admin import (  # Why: importorskip guard must precede.
     create_router,
     setup_admin_state,
@@ -143,8 +146,6 @@ def test_history_page_renders_uuid_row_ids_from_real_rows(
     string: slicing it directly raised TypeError and 500ed the page on the
     first render with data, which the empty-render test cannot see."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    from datetime import UTC, datetime
-
     from taskq._ids import new_uuid
 
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
@@ -226,13 +227,71 @@ def test_workers_table_headers_match_the_cell_order(
 def test_workers_page_sets_the_active_nav_entry(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """workers.html pins active_page so the nav highlights the Workers tab
-    (the actors page shipped without this and never highlighted)."""
+    """workers.html and worker_detail.html pin active_page so both highlight
+    the Workers tab (the workers page shipped without this and never
+    highlighted)."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]
     env = bundle.templates
-    source = env.loader.get_source(env, "actors.html")[0]  # pyright: ignore[reportOptionalMemberAccess]
-    assert 'set active_page = "actors"' in source
+    for template_name in ("workers.html", "worker_detail.html"):
+        source = env.loader.get_source(env, template_name)[0]  # pyright: ignore[reportOptionalMemberAccess]
+        assert 'set active_page = "workers"' in source, template_name
+
+
+# ── Worker detail page ──────────────────────────────────────────────────
+
+
+def _script_worker_detail_row(pool: StubPool, worker_id: object) -> None:
+    """Script the worker-detail route's three reads for one registered
+    worker: its identity row, no running jobs, no live attempts."""
+    pool.scripts["SELECT w.*, (ml.worker_id IS NOT NULL) AS is_leader"] = [
+        {
+            "id": worker_id,
+            "hostname": "worker-one",
+            "pid": 101,
+            "queues": ["default"],
+            "started_at": datetime.now(UTC),
+            "last_seen_at": datetime.now(UTC),
+            "metadata": "{}",
+            "is_leader": False,
+            "is_alive": True,
+            "last_seen_age_s": 1.0,
+            "running_jobs": 0,
+        }
+    ]
+    pool.scripts["WHERE locked_by_worker = $1"] = []
+    pool.scripts["WHERE worker_id = $1"] = []
+
+
+def test_worker_detail_page_highlights_the_workers_nav_entry(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """GET /workers/{worker_id} highlights the Workers tab, under the mount
+    prefix — the detail route inherits its section's nav entry, not a
+    page of its own."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+    assert _active_nav_hrefs(_nav_block(resp.text)) == [f"{_PREFIX}/workers"]
+
+
+def test_worker_detail_page_links_stay_inside_the_mount_prefix(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """Every absolute link the worker page renders — All workers, the
+    queue chips — resolves inside the mount prefix, host-app style."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+    hrefs = re.findall(r'href="(/[^"#]*)"', resp.text)
+    stray = [h for h in hrefs if not h.startswith(_PREFIX) and not h.startswith("//")]
+    assert stray == [], f"worker detail links outside the prefix: {stray}"
 
 
 # ── Pagination bar ──────────────────────────────────────────────────────

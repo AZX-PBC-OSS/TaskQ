@@ -386,10 +386,11 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 | `status` | No (default `pending`) | Filter by job status. |
 | `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
 | `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
+| `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
 
-**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, the batches pages, and the jobs count route refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
+**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The routes that share this contract — including the jobs list and count, history page, queues overview and detail, batches pages, and workers overview and detail — refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
 
 ### `POST /admin/queues/{queue}/pause`
 
@@ -431,21 +432,26 @@ Read `docs/guides/insights.md` for each metric's confounds (wait-per-attempt sem
 
 ### `GET /admin/history`
 
-Historical job list. Shows completed (terminal) jobs from both the live `jobs` table (not yet pruned) and the `jobs_archive` table (already pruned). Rows are ordered most-recent-first by `finished_at`. Results are paginated at 50 rows using keyset pagination on `(finished_at DESC, id DESC)`.
+Historical job list. Shows completed (terminal) jobs from both the live `jobs` table (not yet pruned) and the `jobs_archive` table (already pruned). Rows are ordered newest-first by the walk's sort key `(COALESCE(finished_at, '9999-12-31 23:59:59+00') DESC, created_at DESC, id DESC)` — a row with no `finished_at` sorts to the top of the walk under the COALESCE ceiling rather than sitting on the far side of a seam the cursor could not describe. Results are paginated at 50 rows using keyset pagination on that same three-column tuple.
 
 A metrics bar at the top of the page shows the total result count (capped at "1000+" for large result sets), per-status counts, and the overall success rate for the filtered result set.
+
+The **Error** column carries the job's `error_class` as a monospace badge (`—` when the row has none). The `error_class` filter is exact equality on that class, never a substring match: `?error_class=ValueError` must not return `ValueErrorInHandler`. The filter field suggests the classes the fleet actually recorded through a bounded facet (up to 50 candidates from each of the archive and live tables, capped at 50 overall, refreshed at most once every 30 seconds and shared by every render in that window); a failed facet read degrades to no suggestions, and the exact-match filter keeps working from a typed class. The filter rides both page-turn links.
 
 **Query parameters:**
 
 | Parameter | Required | Description |
 |---|---|---|
-| `status` | No (default: all terminal) | Filter by one or more terminal statuses. Repeatable: `?status=succeeded&status=failed`. Allowed values: `succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`. |
+| `status` | No (default: all terminal) | Filter by status. Repeatable: `?status=succeeded&status=failed`. The closed set is the eight job statuses and the page's filter offers all eight; the default selection is the five terminal ones (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`). A non-terminal value matches the live table's not-yet-terminal rows — `jobs_archive` holds terminal rows only. |
 | `actor` | No | Substring match on actor name (case-insensitive `ILIKE '%...%'`), the same match the jobs page applies. |
 | `queue` | No | Exact match on queue name. |
-| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
-| `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
+| `error_class` | No | Exact match on the job's `error_class`. Blank means no filter; over 128 characters is `422`. |
+| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. |
+| `cursor_created` | No | ISO 8601 `created_at` cursor — the sort key's middle column. |
+| `cursor_id` | No | UUID cursor — the sort key's final tie-breaker. |
+| `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if a `status` value is not a terminal status, or if only one of `cursor_at` / `cursor_id` is provided.
+Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a cursor value does not parse, or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored.
 
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 
@@ -548,7 +554,7 @@ The **Liveness** column is the server's verdict on the worker's own heartbeat: `
 
 The **Stall hotspots** column renders the worker's rolling tally of attributed event-loop stalls from the same metadata (`send_email x12 (gil_held)`, hottest actor first), the actors whose synchronous code blocked that worker's event loop, as the lag watchdog attributed them. Empty when the worker attributed none. The tally counts ATTRIBUTED stalls per actor; the Running / Max column counts running rows. See [runbooks.md: Event-loop stall attribution](runbooks.md#event-loop-stall-attribution-worker-warnings).
 
-The overview is capped at 200 workers and says so when the cap is reached; there is no pagination.
+The overview is capped at 200 workers and says so when the cap is reached; there is no pagination. It declares no query parameters: any parameter present is refused with a clean `400`, never silently ignored.
 
 ### `GET /admin/workers/{worker_id}`
 

@@ -52,6 +52,9 @@
                 // "of N"). Seeded from the server render; refreshed on
                 // every poll and filter submit.
                 totalCount: cfg.totalCount || 0,
+                // Only the newest count request may update the header: archived
+                // has no later poll to repair an older response arriving last.
+                countRequestSerial: 0,
                 // The CURRENT page's row count, synced from the swapped
                 // table after every refresh (the range's upper bound).
                 pageRows: cfg.totalRows || 0,
@@ -85,6 +88,7 @@
                     var self = this;
                     var form = document.getElementById("job-filters");
                     if (!form) return;
+                    var requestSerial = ++this.countRequestSerial;
                     var fd = new FormData(form);
                     var params = new URLSearchParams(fd);
                     // /jobs/count declares exactly the filter fields it counts
@@ -97,6 +101,7 @@
                     fetch(this.basePath + "/jobs/count?" + params.toString())
                         .then(function (r) { return r.json(); })
                         .then(function (body) {
+                            if (requestSerial !== self.countRequestSerial) return;
                             if (body && typeof body.count === "number") self.totalCount = body.count;
                         })
                         .catch(function () {});
