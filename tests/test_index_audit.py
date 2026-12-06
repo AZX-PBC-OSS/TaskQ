@@ -88,6 +88,7 @@ from taskq.web.admin.jobs import (
     _SORTABLE_ARCHIVE,  # pyright: ignore[reportPrivateUsage]  # Why: the archive tab's own ordering (finished_at DESC NULLS LAST, id DESC).
     _SORTABLE_LIVE,  # pyright: ignore[reportPrivateUsage]  # Why: the live tab's own ordering (created_at DESC, id DESC).
     _build_paginated_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the pin must EXPLAIN the statement the route actually dispatches.
+    _build_where,  # pyright: ignore[reportPrivateUsage]  # Why: the predicate is the route's own, so a filter that stops being an equality-seeking clause fails the plan pin.
 )
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
@@ -1347,17 +1348,30 @@ async def test_live_jobs_error_class_filter_rides_the_triage_index(
 ) -> None:
     """The live tab's exact-match error_class filter with its default order
     (created_at DESC, id DESC) must seek jobs_error_class_created_idx in that
-    order - never walk and sort the live population."""
+    order - never walk and sort the live population. The predicate is the
+    page's own ``_build_where`` output, so the pin fails if the filter stops
+    being an index-condition equality."""
     schema, _ = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
+        where, params = _build_where(
+            sorted(_ALL_STATUSES),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            error_class=_TRIAGE_ERROR_CLASSES[0],
+        )
         sql, params = _build_paginated_sql(
             schema,
             "jobs",
             _LIVE_COLS,
             _SORTABLE_LIVE,
-            "status = ANY($1) AND error_class = $2",
-            [sorted(_ALL_STATUSES), _TRIAGE_ERROR_CLASSES[0]],
+            where,
+            params,
             None,
             None,
             "next",
@@ -1379,17 +1393,29 @@ async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_s
     (finished_at DESC NULLS LAST, id DESC) must seek
     jobs_archive_error_class_finished_idx without a Sort node. A definition
     that ordered NULLs on the wrong end (bare `DESC` means NULLS FIRST) would
-    serve the filter but leave the page sorting."""
+    serve the filter but leave the page sorting. The predicate is the page's
+    own ``_build_where`` output, as on the live arm."""
     schema, _ = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
+        where, params = _build_where(
+            sorted(_TERMINAL_STATUSES),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            error_class=_TRIAGE_ERROR_CLASSES[0],
+        )
         sql, params = _build_paginated_sql(
             schema,
             "jobs_archive",
             _ARCHIVE_COLS,
             _SORTABLE_ARCHIVE,
-            "status = ANY($1) AND error_class = $2",
-            [sorted(_TERMINAL_STATUSES), _TRIAGE_ERROR_CLASSES[0]],
+            where,
+            params,
             None,
             None,
             "next",

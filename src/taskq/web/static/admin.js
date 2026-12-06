@@ -63,6 +63,7 @@
 
                 init: function () {
                     this.trackPagination();
+                    this.trackTableSwaps();
                     if (this.tab !== "live") return;
                     // Live refresh is the poll plus the SSE accelerator; paused
                     // is neither, so the table stays exactly as the operator
@@ -86,6 +87,12 @@
                     if (!form) return;
                     var fd = new FormData(form);
                     var params = new URLSearchParams(fd);
+                    // /jobs/count declares exactly the filter fields it counts
+                    // with and refuses anything else (its unknown-parameter
+                    // guard), so the live toggle - a table-only UI field - is
+                    // stripped here. Left in, every count poll would be refused
+                    // and the header would freeze on its server-rendered number.
+                    params.delete("live");
                     params.set("tab", this.tab);
                     fetch(this.basePath + "/jobs/count?" + params.toString())
                         .then(function (r) { return r.json(); })
@@ -133,6 +140,28 @@
                         }
                     };
                     document.body.addEventListener("htmx:beforeRequest", this._onHtmxRequest);
+                },
+
+                syncPageRows: function () {
+                    var swapped = document.querySelector("#job-table-container tbody");
+                    this.pageRows = swapped ? swapped.querySelectorAll("tr").length : 0;
+                },
+
+                trackTableSwaps: function () {
+                    // Archived has no poll to correct the header after an
+                    // HTMX filter submit. Every table swap syncs the visible
+                    // row count and refetches the filtered total; without
+                    // this, archived keeps the previous filter's range.
+                    if (!window.htmx) return;
+                    var self = this;
+                    this._onHtmxSwap = function (evt) {
+                        var detail = evt.detail || {};
+                        var target = detail.target || detail.elt;
+                        if (!target || target.id !== "job-table-container") return;
+                        self.syncPageRows();
+                        self.refreshCount();
+                    };
+                    document.body.addEventListener("htmx:afterSwap", this._onHtmxSwap);
                 },
 
                 switchTab: function (t) {
@@ -260,12 +289,10 @@
                             var el = tmp.querySelector("#job-table-container");
                             if (el) { container.outerHTML = el.outerHTML; }
                             if (window.lucide) lucide.createIcons();
-                            // The range's upper bound follows the table the
-                            // operator is actually reading (a tail page
-                            // shows fewer rows than 50), and the "of N"
+                            // The range follows the table the operator is
+                            // actually reading, and the filtered total
                             // refreshes alongside it.
-                            var swapped = document.querySelector("#job-table-container tbody");
-                            if (swapped) self.pageRows = swapped.querySelectorAll("tr").length;
+                            self.syncPageRows();
                             self.refreshCount();
                         })
                         .catch(function () {});
@@ -276,6 +303,10 @@
                     if (this._onHtmxRequest) {
                         document.body.removeEventListener("htmx:beforeRequest", this._onHtmxRequest);
                         this._onHtmxRequest = null;
+                    }
+                    if (this._onHtmxSwap) {
+                        document.body.removeEventListener("htmx:afterSwap", this._onHtmxSwap);
+                        this._onHtmxSwap = null;
                     }
                 }
             };

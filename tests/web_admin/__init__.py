@@ -203,10 +203,10 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "AND (job_id IS NOT NULL OR draining)": [],
     # the workers-per-queue census (the queues page's worker counts)
     "SELECT q AS queue, count(*) AS worker_count": [],
-    # jobs page: the page-list union
-    "SELECT id, actor, queue, status, finished_at, created_at, started_at": [],
-    # history page: the page-list union
+    # the jobs page's list query (``_LIVE_COLS`` opens with these columns)
     "SELECT id, actor, queue, status, created_at, scheduled_at": [],
+    # the history page's list union (its shared column list opens with these)
+    "SELECT id, actor, queue, status, finished_at, created_at, started_at": [],
     # history page: the per-status summary (a row per status)
     "SELECT status, count(*) AS cnt": [],
     # batch detail: the member listing

@@ -11,14 +11,24 @@ silent coverage loss.
 
 from __future__ import annotations
 
+# ruff: noqa: S608  # Why: the one schema interpolation is a fixture-derived test
+# identifier and every value is $-bound (the tests/web_admin/test_jobs.py header's
+# own rule for the real-PG seeding this file carries).
 import json
 import os
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 
+import asyncpg
 import pytest
+
+from taskq._ids import new_uuid
+from taskq.testing.fixtures import ModulePgSchema
+
+from ._fixtures import admin_app, admin_client
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -67,13 +77,26 @@ global.document = {
         removeEventListener(name, fn) { if (listeners[name] === fn) delete listeners[name]; },
     },
     getElementById() { return { requestSubmit() { log.push("submit"); }, querySelector() { return null; } }; },
-    querySelector() { return null; },
+    querySelector(selector) {
+        if (selector === "#job-table-container tbody") {
+            return { querySelectorAll() { return [{}]; } };
+        }
+        return null;
+    },
     createElement() { return { querySelector() { return null; } }; },
 };
 global.Alpine = { data(name, factory) { components[name] = factory; } };
-// The stub form has no fields: the request the component issues is what
-// matters, not the filter values it carries.
-global.FormData = class { *[Symbol.iterator]() {} };
+// The stub form's fields: what the browser would submit from #job-filters.
+// FormData yields them verbatim, the table-only live toggle included -
+// stripping it is part of the count poll's contract, not the harness's job.
+const FORM_FIELDS = [
+    ["tab", "live"],
+    ["live", "on"],
+    ["actor", "send_email"],
+    ["status", "failed"],
+    ["error_class", "ValueError"],
+];
+global.FormData = class { *[Symbol.iterator]() { yield* FORM_FIELDS; } };
 global.EventSource = class {
     constructor(url) { this.url = url; this.handlers = {}; log.push("sse-open:" + url); global.lastEventSource = this; }
     addEventListener(name, fn) { this.handlers[name] = fn; }
@@ -97,6 +120,11 @@ function htmxRequest(params) {
     if (fn) fn({ detail: { requestConfig: { path: "/admin/jobs" + (qs ? "?" + qs : "") } } });
 }
 
+function htmxTableSwap() {
+    const fn = listeners["htmx:afterSwap"];
+    if (fn) fn({ detail: { target: { id: "job-table-container" } } });
+}
+
 function advance(ms) {
     const target = now + ms;
     while (true) {
@@ -108,6 +136,7 @@ function advance(ms) {
 }
 
 if (scenario === "starts-paused") global.window.__taskqJobConfig.liveOn = false;
+if (scenario === "archived-htmx-swap") global.window.__taskqJobConfig.tab = "archived";
 new Function(src)();
 listeners["alpine:init"]();
 const page = components.jobsPage();
@@ -143,7 +172,12 @@ if (scenario === "poll-while-sse-connected") {
     advance(2000);
 } else if (scenario === "starts-paused") {
     // handled below: the page was initialised with liveOn=false
+} else if (scenario === "count-poll-carries-the-filters") {
+    page.refreshCount();
+} else if (scenario === "archived-htmx-swap") {
+    htmxTableSwap();
 }
+log.push("pageRows:" + page.pageRows);
 log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
 process.stdout.write(JSON.stringify(log));
 """
@@ -176,6 +210,72 @@ def _drive(scenario: str) -> list[str]:
     return json.loads(result.stdout)
 
 
+def _count_query_string(log: list[str]) -> str:
+    """The query string the count poll emitted (the request the browser makes)."""
+    fetch_at = log.index("fetch:/admin/jobs/count")
+    for entry in log[fetch_at + 1 :]:
+        if entry.startswith("qs:"):
+            return entry[3:]
+    raise AssertionError(f"the count fetch logged no query string: {log}")
+
+
+@pytest.mark.integration
+@requires_node
+async def test_the_count_poll_sends_the_filters_to_the_real_count_route(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The header's count poll, proven end to end: the query string
+    ``refreshCount`` builds from ``#job-filters`` carries the operator's
+    ``error_class``, leaves out the table-only ``live`` toggle, and is
+    accepted by the real ``/jobs/count`` route with the filtered set's size.
+
+    ``/jobs/count`` refuses parameters it does not count with, so a poll that
+    kept sending ``live`` would be answered 400 on every tick and the header
+    would silently freeze on its server-rendered number.
+    """
+    schema = module_pg_schema.schema_name
+    now = datetime.now(UTC)
+    await clean_pg_conn.executemany(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, metadata, created_at, scheduled_at, started_at,
+                finished_at, error_class)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'failed', 1, '{{}}'::jsonb, $2, $2, $2, $2, $3)""",
+        [
+            (new_uuid(), now, "ValueError"),
+            # The decoy: a count that dropped the class filter returns 2.
+            (new_uuid(), now, "TimeoutError"),
+        ],
+    )
+
+    count_qs = _count_query_string(_drive("count-poll-carries-the-filters"))
+    parsed = parse_qs(count_qs)
+    assert parsed["error_class"] == ["ValueError"], count_qs
+    assert "live" not in parsed, count_qs
+
+    async with admin_client(admin_app(module_pg_pool, schema)) as client:
+        response = await client.get(f"/jobs/count?{count_qs}")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"count": 1}
+
+
+@requires_node
+def test_htmx_table_swap_refreshes_the_archived_count_and_page_rows() -> None:
+    """Archived has no poll to repair a stale header after an HTMX filter
+    submit: the table swap itself must refresh the count and the page's row
+    count, carrying the current error_class and omitting the live toggle."""
+    log = _drive("archived-htmx-swap")
+    count_qs = _count_query_string(log)
+    parsed = parse_qs(count_qs)
+    assert parsed["tab"] == ["archived"]
+    assert parsed["error_class"] == ["ValueError"]
+    assert "live" not in parsed
+    assert "pageRows:1" in log
+
+
 @requires_node
 def test_live_mode_keeps_polling_while_sse_is_connected() -> None:
     """The SSE channel only carries the cancel fast-path today; terminal
@@ -195,6 +295,20 @@ def test_poll_without_a_cursor_refreshes_page_one() -> None:
     qs_entries = [e for e in log if e.startswith("qs:")]
     assert len(qs_entries) == 3, log
     assert all("cursor_at" not in q for q in qs_entries)
+
+
+@requires_node
+def test_table_poll_carries_the_error_class_filter() -> None:
+    """Every live table refresh reads the filter form, so a triage view does
+    not widen back to all error classes on the next poll."""
+    log = _drive("poll-while-sse-connected")
+    table_queries = [
+        parse_qs(log[index + 1][3:])
+        for index, entry in enumerate(log[:-1])
+        if entry == "fetch:/admin/jobs" and log[index + 1].startswith("qs:")
+    ]
+    assert len(table_queries) == 3, log
+    assert all(query.get("error_class") == ["ValueError"] for query in table_queries), log
 
 
 @requires_node

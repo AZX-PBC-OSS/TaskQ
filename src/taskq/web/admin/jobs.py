@@ -110,6 +110,34 @@ _TIME_RANGE_MAP: dict[str, timedelta] = {
     "30d": timedelta(days=30),
 }
 
+# The filters both jobs routes honour. The count route accepts exactly these
+# (the page's rows and its header count must describe one set), and the list
+# route adds only its own paging/sort/toggle fields on top: one declaration,
+# so a filter can never reach the page while the header count ignores it.
+_FILTER_PARAMS: tuple[str, ...] = (
+    "tab",
+    "status",
+    "actor",
+    "queue",
+    "error_class",
+    "time_range",
+    "time_from",
+    "time_to",
+    "identity_key",
+    "fairness_key",
+    "search",
+    "tags",
+)
+_LIST_PARAMS: tuple[str, ...] = (
+    *_FILTER_PARAMS,
+    "cursor_at",
+    "cursor_id",
+    "cursor_dir",
+    "sort",
+    "order",
+    "live",
+)
+
 _LIVE_COLS = (
     "id, actor, queue, status, created_at, scheduled_at, started_at, finished_at, "
     "CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL "
@@ -157,6 +185,10 @@ _LIVE_COLS = (
     # long as the row lives. The detail page bounds it at render
     # (_TRACEBACK_DISPLAY_LIMIT); the list refuses the transfer outright.
     "cancel_requested_at, progress_state, "
+    # error_class IS selected: it is the short classifier name the Error
+    # cell badges and the error_class filter matches - inline, unlike the
+    # unbounded message above, so triage pays nothing for the text.
+    "error_class, "
     "tags"
 )
 
@@ -169,7 +201,8 @@ _ARCHIVE_COLS = (
     # carries the column too).
     "attempt, max_attempts, retry_kind, priority, identity_key, fairness_key, "
     # error_message: not selected, same bound as _LIVE_COLS above.
-    "archived_at, tags"
+    # error_class: selected for the same triage badge/filter reason.
+    "error_class, archived_at, tags"
 )
 
 _TRACEBACK_DISPLAY_LIMIT: int = 2000
@@ -222,6 +255,7 @@ def _build_where(
     search: str | None,
     tags: list[str] | None = None,
     *,
+    error_class: str | None = None,
     within: timedelta | None = None,
 ) -> tuple[str, list[Any]]:
     """Build the WHERE clause and its positional parameters.
@@ -247,6 +281,12 @@ def _build_where(
     if queue:
         clauses.append(f"queue = ${idx}")
         params.append(queue)
+        idx += 1
+    if error_class:
+        # Exact equality, parameterized: triage names the whole classifier
+        # label, and a substring match would return rows it did not ask for.
+        clauses.append(f"error_class = ${idx}")
+        params.append(error_class)
         idx += 1
     if within is not None:
         clauses.append(f"created_at >= clock_timestamp() - ${idx}::interval")
@@ -574,6 +614,7 @@ async def _resolve_filter_args(
     raw_fairness_key: str | None = None,
     raw_search: str | None = None,
     raw_tags: str | None = None,
+    raw_error_class: str | None = None,
 ) -> tuple[str, list[Any], str, list[str]]:
     """Parse the /jobs filter query the same way for the page and the count.
 
@@ -589,6 +630,9 @@ async def _resolve_filter_args(
     identity_key = parse_text_filter(raw_identity_key, "identity_key")
     fairness_key = parse_text_filter(raw_fairness_key, "fairness_key")
     search = parse_text_filter(raw_search, "search")
+    # A blank form field is "no filter", not an equality against '': the
+    # submitted-but-empty input is the operator clearing the filter.
+    error_class = parse_text_filter(raw_error_class, "error_class") or None
     t_from = parse_text_filter(raw_time_from, "time_from")
     t_to = parse_text_filter(raw_time_to, "time_to")
     default_statuses = sorted(_ALL_STATUSES if tab == "live" else _TERMINAL_STATUSES)
@@ -613,6 +657,7 @@ async def _resolve_filter_args(
         fairness_key,
         search,
         tags=tag_list,
+        error_class=error_class,
         within=within,
     )
     return where, params, tab, statuses
@@ -635,6 +680,7 @@ def register(router: APIRouter) -> None:
         status: list[str] = Query(default=[]),
         actor: str | None = Query(default=None, max_length=128),
         queue: str | None = Query(default=None),
+        error_class: str | None = Query(default=None, max_length=128),
         time_range: str | None = Query(default=None),
         time_from: str | None = Query(default=None),
         time_to: str | None = Query(default=None),
@@ -654,28 +700,7 @@ def register(router: APIRouter) -> None:
         # The undeclared-param refusal first: FastAPI would drop any key
         # this signature does not name, and a dropped filter renders the
         # page 200-unfiltered -- the ask silently ignored.
-        reject_unknown_query_params(
-            request,
-            (
-                "tab",
-                "status",
-                "actor",
-                "queue",
-                "time_range",
-                "time_from",
-                "time_to",
-                "identity_key",
-                "fairness_key",
-                "search",
-                "tags",
-                "cursor_at",
-                "cursor_id",
-                "cursor_dir",
-                "sort",
-                "order",
-                "live",
-            ),
-        )
+        reject_unknown_query_params(request, _LIST_PARAMS)
         # The page's filters and the header's count parse through one
         # resolver (the count endpoint's too), so the "of N" always
         # describes the same set the table's rows came from.
@@ -692,6 +717,7 @@ def register(router: APIRouter) -> None:
             raw_fairness_key=fairness_key,
             raw_search=search,
             raw_tags=tags,
+            raw_error_class=error_class,
         )
 
         sortable = _SORTABLE_LIVE if tab == "live" else _SORTABLE_ARCHIVE
@@ -796,6 +822,7 @@ def register(router: APIRouter) -> None:
             "fairness_key": fairness_key or "",
             "search": search or "",
             "tags_filter": tags or "",
+            "error_class": error_class or "",
             "live": live,
             "has_next": has_next,
             "has_prev": has_prev,
@@ -824,6 +851,7 @@ def register(router: APIRouter) -> None:
 
     @router.get("/jobs/count")
     async def jobs_count(  # pyright: ignore[reportUnusedFunction]  # Why: FastAPI decorator pattern prevents pyright from seeing registration via router.get().
+        request: Request,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         tab: str = Query(default="live"),
@@ -834,6 +862,7 @@ def register(router: APIRouter) -> None:
         # matched against every row of a full scan.
         actor: str | None = Query(default=None, max_length=128),
         queue: str | None = Query(default=None),
+        error_class: str | None = Query(default=None, max_length=128),
         time_range: str | None = Query(default=None),
         time_from: str | None = Query(default=None),
         time_to: str | None = Query(default=None),
@@ -842,6 +871,11 @@ def register(router: APIRouter) -> None:
         search: str | None = Query(default=None, max_length=128),
         tags: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        # Fail closed on the same allowlist the page declares: a parameter
+        # this route does not count with (a table-only toggle, or a mistyped
+        # filter) cannot be honoured here, and silently dropping it would
+        # return an unfiltered count that reads as the answer to the ask.
+        reject_unknown_query_params(request, _FILTER_PARAMS)
         # The jobs-table header counts against this route (the same
         # filters): every filter /jobs itself honors must narrow the
         # count too, or the header's "of N" lies about the filtered set.
@@ -858,6 +892,7 @@ def register(router: APIRouter) -> None:
             raw_fairness_key=fairness_key,
             raw_search=search,
             raw_tags=tags,
+            raw_error_class=error_class,
         )
         table = f'"{schema}".jobs' if tab == "live" else f'"{schema}".jobs_archive'
         count_sql = f"SELECT COUNT(*) FROM {table} WHERE {where}"

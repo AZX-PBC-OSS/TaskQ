@@ -11,7 +11,7 @@
    caller's own submitted strings (jobs.py round-trips them in the
    context for the form), so urlencode is all the transformation they
    get, the same as every other filter here. #}
-{% macro filter_qs() %}{% for s in statuses %}&status={{ s | urlencode }}{% endfor %}{% if actor_filter %}&actor={{ actor_filter | urlencode }}{% endif %}{% if queue_filter %}&queue={{ queue_filter | urlencode }}{% endif %}{% if time_range %}&time_range={{ time_range | urlencode }}{% endif %}{% if time_from %}&time_from={{ time_from | urlencode }}{% endif %}{% if time_to %}&time_to={{ time_to | urlencode }}{% endif %}{% if identity_key %}&identity_key={{ identity_key | urlencode }}{% endif %}{% if fairness_key %}&fairness_key={{ fairness_key | urlencode }}{% endif %}{% if search %}&search={{ search | urlencode }}{% endif %}{% if tags_filter %}&tags={{ tags_filter | urlencode }}{% endif %}{% if live == 'off' %}&live=off{% endif %}{% endmacro %}
+{% macro filter_qs() %}{% for s in statuses %}&status={{ s | urlencode }}{% endfor %}{% if actor_filter %}&actor={{ actor_filter | urlencode }}{% endif %}{% if queue_filter %}&queue={{ queue_filter | urlencode }}{% endif %}{% if error_class %}&error_class={{ error_class | urlencode }}{% endif %}{% if time_range %}&time_range={{ time_range | urlencode }}{% endif %}{% if time_from %}&time_from={{ time_from | urlencode }}{% endif %}{% if time_to %}&time_to={{ time_to | urlencode }}{% endif %}{% if identity_key %}&identity_key={{ identity_key | urlencode }}{% endif %}{% if fairness_key %}&fairness_key={{ fairness_key | urlencode }}{% endif %}{% if search %}&search={{ search | urlencode }}{% endif %}{% if tags_filter %}&tags={{ tags_filter | urlencode }}{% endif %}{% if live == 'off' %}&live=off{% endif %}{% endmacro %}
 
 {# A page link must carry the active sort as well as the cursor: the cursor
    encodes the value of the sort column, so a Next that drops sort/order
@@ -45,6 +45,12 @@
                     <th class="px-3 py-2.5 text-left text-xs font-semibold uppercase tracking-wider">{{ sort_header('Actor', 'actor', sort, order) }}</th>
                     <th class="px-3 py-2.5 text-left text-xs font-semibold uppercase tracking-wider">{{ sort_header('Queue', 'queue', sort, order) }}</th>
                     <th class="px-3 py-2.5 text-left text-xs font-semibold uppercase tracking-wider">{{ sort_header('Status', 'status', sort, order) }}</th>
+                    {# The Error column is the triage signal beside the status it
+                       explains, never a sort control: error_class is a
+                       high-cardinality label nothing pages by. It renders for
+                       both tabs, so a failure class is visible before the row
+                       is archived onto the history page. #}
+                    <th class="px-3 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Error</th>
                     {% if tab == 'live' %}
                     <th class="px-3 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Progress</th>
                     {% endif %}
@@ -77,6 +83,15 @@
                     <td class="px-3 py-2 font-medium max-w-[150px] truncate" title="{{ job.actor }}">{{ job.actor }}</td>
                     <td class="px-3 py-2 max-w-[120px] truncate" title="{{ job.queue }}">{{ job.queue }}</td>
                     <td class="px-3 py-2">{{ status_badge(job.status) }}</td>
+                    <td class="px-3 py-2 max-w-[150px] truncate">
+                        {# The classifier name, escaped like every other cell value;
+                           title carries the whole string when the column clips it. #}
+                        {% if job.get('error_class') %}
+                        <span class="font-mono text-xs inline-flex items-center px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300" title="{{ job.get('error_class') }}">{{ job.get('error_class') }}</span>
+                        {% else %}
+                        <span class="text-xs text-slate-400">—</span>
+                        {% endif %}
+                    </td>
                     {% if tab == 'live' %}
                     <td class="px-3 py-2 min-w-[120px]">
                         {% set ps = job.progress_state or {} %}

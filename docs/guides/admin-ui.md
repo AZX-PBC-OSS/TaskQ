@@ -389,7 +389,7 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
 
-**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, and the batches pages refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
+**The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The jobs list, the queues overview, the queue detail page, the batches pages, and the jobs count route refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
 
 ### `POST /admin/queues/{queue}/pause`
 
@@ -451,11 +451,13 @@ Archived rows (from `jobs_archive`) are shown with an "archived" badge in the So
 
 ### `GET /admin/jobs`
 
-Job listing page with "Live Jobs" and "Archived" tabs. Supports filtering by status (multi-select), actor (substring match), queue, time range, identity key, fairness key, free-text search (matches job ID or actor), and tags. Results are paginated at 50 rows using keyset pagination and can be sorted by created_at, started_at, actor, queue, status, or attempt. HTMX partial refreshes update the table without a full page reload. The table is polled at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` whenever the Live Jobs tab is open; with the live toggle on, an SSE stream (`/admin/sse/jobs`, PG `LISTEN` on the schema's events channel) additionally brings a refresh forward the moment an event arrives. The events channel carries only the running-job cancel fast-path today; terminal writes and dispatch do not NOTIFY it, which is why polling stays the source of truth and SSE is an accelerator, never a replacement.
+Job listing page with "Live Jobs" and "Archived" tabs. Supports filtering by status (multi-select), actor (substring match), queue, error class (exact match), time range, identity key, fairness key, free-text search (matches job ID or actor), and tags. Results are paginated at 50 rows using keyset pagination and can be sorted by created_at, started_at, actor, queue, status, or attempt. HTMX partial refreshes update the table without a full page reload. The table is polled at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` whenever the Live Jobs tab is open; with the live toggle on, an SSE stream (`/admin/sse/jobs`, PG `LISTEN` on the schema's events channel) additionally brings a refresh forward the moment an event arrives. The events channel carries only the running-job cancel fast-path today; terminal writes and dispatch do not NOTIFY it, which is why polling stays the source of truth and SSE is an accelerator, never a replacement.
 
 Sorting by `started_at` ascending together with a `status=running` filter is the "running longest" view: the jobs that have held a worker the longest come first. `started_at` is NULL for jobs that have not started, and those rows sort last in both directions (NULLS LAST) so paging through live rows is never interrupted by the not-yet-started tail.
 
 The **Duration** column carries a live twin for exactly that view: a running row has no `finished_at`, so its settled `duration_ms` is NULL while it runs; the cell renders `running_for_ms` instead, the elapsed span since `started_at` computed by the database at render time (`clock_timestamp() - started_at`, the same single-arbiter shape the lease column uses; a Python-clock span would skew by the admin process's offset from the database clock). The live span renders amber with a "still running" tooltip so it cannot be misread as a settled duration, and disappears the row transitions terminal, where `duration_ms` takes over. Because the value is computed server-side on each request, both refresh modes (polling and the SSE-accelerated refresh) re-render it through the same table partial, as fresh as the last refresh.
+
+The **Error** column carries the job's `error_class` as a monospace badge beside its status (`—` when the row has recorded no error), so a failure class is visible while the row is still live and after it is archived. The filter is exact equality on that class, never a substring match: `?error_class=ValueError` must not return `ValueErrorInHandler`. The list query selects `error_class` and never `error_message`/`error_traceback`, so triage never drags a job's (unbounded, possibly TOASTed) error text out of the database. The filter rides the sort headers and the Next/Previous links, and so does a page turn of the live poll.
 
 **Query parameters (selected):**
 
@@ -465,6 +467,7 @@ The **Duration** column carries a live twin for exactly that view: a running row
 | `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. |
 | `actor` | n/a | Substring match on actor name (ILIKE). |
 | `queue` | n/a | Exact match on queue name. |
+| `error_class` | n/a | Exact match on the job's `error_class` (ignores rows with no class). Blank means no filter; over 128 characters is `422`. |
 | `sort` / `order` | `created_at` / `desc` | Sort column and direction. |
 | `cursor_at` / `cursor_id` | n/a | Keyset pagination cursor (both required together). |
 
@@ -493,11 +496,13 @@ Puts a job that has come to rest back to `pending` via `backend.retry_job`, allo
 ### `GET /admin/jobs/count`
 
 Returns `{"count": <int>}` for the given `tab` (`live` or `archived`) and the same filter
-query params as `GET /admin/jobs` (`status`, `actor`, `queue`,
+query params as `GET /admin/jobs` (`status`, `actor`, `queue`, `error_class`,
 `time_range`/`time_from`/`time_to`, `identity_key`, `fairness_key`, `search`, `tags`) —
 the jobs page's header ("Showing 1–N of M results") counts against this route from the
 same filter parse the page's rows come from, and the page's own JS re-fetches it on every
-poll and filter submit.
+poll and filter submit. Like the page, it refuses any parameter it does not count with
+(`400`), which is why the browser poll strips the jobs page's table-only live toggle
+before requesting the count.
 
 ### `GET /admin/api/history/stats`
 
@@ -890,7 +895,7 @@ and streams over Redis pub/sub, capped independently by
 
 ### Alpine.js components
 
-**`jobsPage`** (`admin.js:47-185`): the main job listing page component. Registered via
+**`jobsPage`** (`admin.js`): the main job listing page component. Registered via
 `Alpine.data("jobsPage", ...)` and wired in `jobs.html` with `x-data="jobsPage"`.
 Configuration is passed from the Jinja2 template via `window.__taskqJobConfig`, set in
 a `<script>` block in the page's `{% block head %}`.
@@ -917,7 +922,7 @@ Key features:
   filter parameters via HTMX (`HX-Request: true` header), swaps the
   `#job-table-container` element.
 
-**`statusCombobox`** (`admin.js:187-217`): a reactive multi-select dropdown for
+**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for
 job status filtering. Supports Select All, Active, Terminal, and Clear presets.
 Statuses are rendered with color-coded classes from `STATUS_COLORS` and `CHIP_COLORS`
 lookup maps.

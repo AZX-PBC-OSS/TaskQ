@@ -9,7 +9,9 @@ import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import urlencode
 
 import asyncpg
 import httpx
@@ -23,9 +25,13 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._constants import (
+    _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the seed is one page over the production page size, so the page turn is exercised rather than asserted twice.
+)
 from taskq.web.admin.jobs import _normalize_row, _truncate_traceback
 
 from . import StubConnection, StubRecord, _StubPool
+from ._fixtures import admin_app, admin_client
 
 #: The marker, with its optional own-line separator. The separator counts
 #: toward the marker's width, so it is matched with the marker.
@@ -1383,9 +1389,9 @@ class _ArchivedJobPool(_StubPool):
         return _Ctx()
 
 
-class _ArchivedJobStatementRecordingPool:
-    """Recording proxy over the real pool: records the archive arm's reads
-    and lets every statement proceed untouched - COUNT, DON'T ANSWER (the
+class _StatementRecordingPool:
+    """Recording proxy over the real pool: records every statement a page
+    issues and lets each proceed untouched - COUNT, DON'T ANSWER (the
     house pattern of tests/test_cancel_where_bounded.py::_StatementRecordingPool)."""
 
     def __init__(self, pool: asyncpg.Pool) -> None:
@@ -1528,7 +1534,7 @@ async def test_archived_job_detail_events_read_binds_the_path_job_id(
         now + timedelta(days=1),
         now + timedelta(days=365),
     )
-    recording = _ArchivedJobStatementRecordingPool(module_pg_pool)
+    recording = _StatementRecordingPool(module_pg_pool)
     app = FastAPI()
     bundle = create_router(recording, schema=schema, base_path="")  # pyright: ignore[reportArgumentType]  # Why: the recording proxy satisfies the checkout surface the router uses.
     setup_admin_state(app, bundle)
@@ -1541,3 +1547,399 @@ async def test_archived_job_detail_events_read_binds_the_path_job_id(
     events_queries = [q for q in recording.fetched_queries if "job_events" in q]
     assert len(events_queries) == 1
     assert "ORDER BY occurred_at" in events_queries[0]
+
+
+# ── error_class triage: exact filter, Error badge and count parity ───────
+#
+# Operators triage one failure class across both tabs, so the filter is exact
+# equality (a substring match would answer with rows they did not name), the
+# Error cell carries the class on every row, and the header's "of N" comes
+# from the same predicate the rows do.
+
+_FILTERED_ERROR_CLASS = "ValueError"
+_ERROR_CLASS_BASE = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+_ERROR_CLASS_TABS = ("live", "archived")
+
+#: (rows, error_class): the filtered class (one page over the page size, so a
+#: page turn is exercised), a class that merely CONTAINS it (an ILIKE would
+#: return it, exact equality must not), a different class, and rows carrying
+#: none. The decoys are what a dropped filter serves instead of the tail.
+_ERROR_CLASS_SPREAD: tuple[tuple[int, str | None], ...] = (
+    (_PAGE_SIZE + 1, _FILTERED_ERROR_CLASS),
+    (3, "ValueErrorInHandler"),
+    (3, "TimeoutError"),
+    (2, None),
+)
+
+
+def _error_class_plan() -> list[tuple[uuid.UUID, str | None, datetime]]:
+    """One tab's seed as (id, error_class, created_at), a row per minute."""
+    plan: list[tuple[uuid.UUID, str | None, datetime]] = []
+    for rows, error_class in _ERROR_CLASS_SPREAD:
+        for _ in range(rows):
+            plan.append((new_uuid(), error_class, _ERROR_CLASS_BASE + timedelta(minutes=len(plan))))
+    return plan
+
+
+def _matching_ids_in_order(plan: list[tuple[uuid.UUID, str | None, datetime]]) -> list[str]:
+    """The filtered rows in the tab's default order (created_at DESC, id DESC)."""
+    matching = sorted(
+        (row for row in plan if row[1] == _FILTERED_ERROR_CLASS),
+        key=lambda row: (row[2], row[0]),
+        reverse=True,
+    )
+    return [str(row[0]) for row in matching]
+
+
+async def _seed_error_class_corpus(
+    conn: asyncpg.Connection, schema: str, tab: str
+) -> list[tuple[uuid.UUID, str | None, datetime]]:
+    """Seed *tab*'s table with the spread; the returned plan is the oracle."""
+    plan = _error_class_plan()
+    if tab == "live":
+        await conn.executemany(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    attempt, metadata, created_at, scheduled_at, started_at,
+                    finished_at, error_class)
+                VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                    'failed', 1, '{{}}'::jsonb, $2, $2, $2, $2, $3)""",
+            [(job_id, created_at, error_class) for job_id, error_class, created_at in plan],
+        )
+        return plan
+    await conn.executemany(
+        f"""INSERT INTO "{schema}".jobs_archive (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, metadata, created_at, scheduled_at, started_at,
+                finished_at, archived_at, expire_at, error_class)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'failed', 1, '{{}}'::jsonb, $2, $2, $2, $2, $3, $4, $5)""",
+        [
+            (
+                job_id,
+                created_at,
+                created_at + timedelta(days=1),
+                created_at + timedelta(days=365),
+                error_class,
+            )
+            for job_id, error_class, created_at in plan
+        ],
+    )
+    return plan
+
+
+class _JobsPageReader(HTMLParser):
+    """The jobs page's observable render: table headings, rows, links, and the
+    filter form's field values.
+
+    A row's cells are keyed by their column HEADING, so inserting a column
+    cannot silently move an assertion onto a neighbouring cell. The filter
+    values are read off the markup a browser would submit.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.headings: list[str] = []
+        self.rows: dict[str, dict[str, str]] = {}
+        self.hrefs: list[str] = []
+        self.filter_values: dict[str, str] = {}
+        self.filter_input_ids: dict[str, str] = {}
+        self.label_targets: set[str] = set()
+        self._in_filters = False
+        self._row_id: str | None = None
+        self._cells: list[str] = []
+        self._text: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "form":
+            self._in_filters = attributes.get("id") == "job-filters"
+        elif tag == "label" and self._in_filters:
+            target = attributes.get("for")
+            if target is not None:
+                self.label_targets.add(target)
+        elif tag == "input" and self._in_filters:
+            name = attributes.get("name")
+            if name is not None:
+                self.filter_values[name] = attributes.get("value") or ""
+                input_id = attributes.get("id")
+                if input_id is not None:
+                    self.filter_input_ids[name] = input_id
+        elif tag == "a":
+            href = attributes.get("href")
+            if href is not None:
+                self.hrefs.append(href)
+        elif tag in ("th", "td"):
+            self._text = []
+        elif tag == "tr":
+            self._row_id = attributes.get("data-job-id")
+            self._cells = []
+
+    def handle_data(self, data: str) -> None:
+        if self._text is not None:
+            self._text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._in_filters = False
+        elif tag == "th" and self._text is not None:
+            self.headings.append(_squashed(self._text))
+            self._text = None
+        elif tag == "td" and self._text is not None:
+            self._cells.append(_squashed(self._text))
+            self._text = None
+        elif tag == "tr" and self._row_id is not None:
+            self.rows[self._row_id] = dict(zip(self.headings, self._cells, strict=False))
+            self._row_id = None
+
+    def cell(self, job_id: str, heading: str) -> str:
+        return self.rows[job_id][heading]
+
+
+def _squashed(text: list[str]) -> str:
+    return " ".join("".join(text).split())
+
+
+def _read_jobs_page(html: str) -> _JobsPageReader:
+    reader = _JobsPageReader()
+    reader.feed(html)
+    return reader
+
+
+async def _get_page(app: FastAPI, path: str) -> str:
+    async with admin_client(app) as client:
+        response = await client.get(path)
+    assert response.status_code == 200, f"{path} -> {response.status_code}: {response.text[:400]}"
+    return response.text
+
+
+def _page_href(page: _JobsPageReader, direction: str) -> str:
+    """The rendered page-turn href in *direction*."""
+    candidates = [href for href in page.hrefs if f"cursor_dir={direction}" in href]
+    assert len(candidates) == 1, f"expected exactly one {direction} link, got {candidates}"
+    return candidates[0]
+
+
+@pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
+async def test_jobs_list_filters_an_exact_error_class_on_both_tabs(
+    tab: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An exact error_class filter returns exactly the rows carrying that class.
+
+    A substring-only row ("ValueErrorInHandler") and the NULL rows are the
+    decoys: an ILIKE or a dropped predicate serves them, exact equality must
+    not. The first page is the matching set in the tab's own order, and the
+    submitted filter rides the form so the operator can see and edit it.
+    """
+    schema = module_pg_schema.schema_name
+    plan = await _seed_error_class_corpus(clean_pg_conn, schema, tab)
+    expected = _matching_ids_in_order(plan)
+
+    page = _read_jobs_page(
+        await _get_page(
+            admin_app(module_pg_pool, schema),
+            f"/jobs?tab={tab}&error_class={_FILTERED_ERROR_CLASS}",
+        )
+    )
+
+    assert list(page.rows) == expected[:_PAGE_SIZE]
+    decoys = {str(row[0]) for row in plan if row[1] != _FILTERED_ERROR_CLASS}
+    assert not decoys & set(page.rows), "a row outside the exact match reached the page"
+    assert {page.cell(job_id, "Error") for job_id in page.rows} == {_FILTERED_ERROR_CLASS}
+    assert page.filter_values["error_class"] == _FILTERED_ERROR_CLASS
+
+
+@pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
+async def test_error_class_filter_survives_the_keyset_page_turn(
+    tab: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Sort headers and both page turns carry the filter: the second page is
+    the matching tail, and Previous returns to the same filtered first page."""
+    schema = module_pg_schema.schema_name
+    plan = await _seed_error_class_corpus(clean_pg_conn, schema, tab)
+    expected = _matching_ids_in_order(plan)
+    app = admin_app(module_pg_pool, schema)
+
+    page1 = _read_jobs_page(
+        await _get_page(app, f"/jobs?tab={tab}&error_class={_FILTERED_ERROR_CLASS}")
+    )
+    assert list(page1.rows) == expected[:_PAGE_SIZE]
+
+    sort_links = [href for href in page1.hrefs if "sort=" in href]
+    assert sort_links, "the table's column headers must be sort links"
+    for href in sort_links:
+        assert f"error_class={_FILTERED_ERROR_CLASS}" in href, href
+
+    next_href = _page_href(page1, "next")
+    assert f"error_class={_FILTERED_ERROR_CLASS}" in next_href, next_href
+    page2 = _read_jobs_page(await _get_page(app, next_href))
+    assert list(page2.rows) == expected[_PAGE_SIZE:]
+
+    previous_href = _page_href(page2, "prev")
+    assert f"error_class={_FILTERED_ERROR_CLASS}" in previous_href, previous_href
+    round_trip = _read_jobs_page(await _get_page(app, previous_href))
+    assert list(round_trip.rows) == expected[:_PAGE_SIZE]
+
+
+@pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
+async def test_error_class_count_matches_the_header_and_the_count_route(
+    tab: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The header's filtered total is the filtered SET's size, not the page's
+    row count, and /jobs/count answers the same number for the same filter.
+    A blank field is no filter (the operator clearing it), not an equality
+    against the empty string."""
+    schema = module_pg_schema.schema_name
+    plan = await _seed_error_class_corpus(clean_pg_conn, schema, tab)
+    expected_count = len(_matching_ids_in_order(plan))
+    app = admin_app(module_pg_pool, schema)
+    # Neighbouring filters exercise the positional binds after error_class;
+    # the broad window and common actor/queue leave the seed oracle unchanged.
+    filter_params = {
+        "queue": "default",
+        "error_class": _FILTERED_ERROR_CLASS,
+        "time_from": (_ERROR_CLASS_BASE - timedelta(minutes=1)).isoformat(),
+        "time_to": (_ERROR_CLASS_BASE + timedelta(days=1)).isoformat(),
+        "search": "send_email",
+    }
+    filters = urlencode(filter_params)
+
+    html = await _get_page(app, f"/jobs?tab={tab}&{filters}")
+    assert re.search(rf"of {expected_count}(?!\d)", html), "the header must count the filtered set"
+    assert re.search(rf"of {_PAGE_SIZE}(?!\d)", html) is None, (
+        "the header must not count the page's rows"
+    )
+
+    async with admin_client(app) as client:
+        filtered = await client.get(f"/jobs/count?tab={tab}&{filters}")
+        blank_filters = urlencode({**filter_params, "error_class": ""})
+        blank = await client.get(f"/jobs/count?tab={tab}&{blank_filters}")
+    assert filtered.json() == {"count": expected_count}
+    assert blank.json() == {"count": len(plan)}
+
+
+@pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
+def test_error_column_renders_the_class_or_a_dash(tab: str, stub_pool: _StubPool) -> None:
+    """Every row carries an Error cell: the classifier name, or the muted dash
+    when the row has no error (a success, or a failure that recorded none)."""
+    page = _read_jobs_page(
+        _render_job_table(
+            stub_pool,
+            tab=tab,
+            jobs=[
+                _render_job_table_row(
+                    id="job-with-class", error_class="ValueError", running_for_ms=None
+                ),
+                _render_job_table_row(
+                    id="job-without-class", error_class=None, running_for_ms=None
+                ),
+            ],
+        )
+    )
+
+    assert "Error" in page.headings
+    assert page.cell("job-with-class", "Error") == "ValueError"
+    assert page.cell("job-without-class", "Error") == "—"
+
+
+def test_error_class_is_escaped_in_the_cell_and_generated_urls(stub_pool: _StubPool) -> None:
+    """A markup-bearing class renders as text and travels URL-encoded: no
+    filter value may become executable markup or break a generated link."""
+    payload = '<script>alert("xss")</script>'
+    html = _render_job_table(
+        stub_pool,
+        error_class=payload,
+        jobs=[_render_job_table_row(error_class=payload, running_for_ms=None)],
+    )
+    page = _read_jobs_page(html)
+    assert payload not in html, "the cell or its title emitted executable markup"
+    assert "&lt;script&gt;" in html
+    assert page.cell("abc-123", "Error") == payload
+    for href in (href for href in page.hrefs if "error_class=" in href):
+        assert "%3Cscript%3E" in href, href
+        assert "<script>" not in href
+
+
+def test_error_class_filter_input_has_an_explicit_label(make_app: Callable[..., Any]) -> None:
+    """The visible filter label targets the input's id for screen-reader and
+    voice-control users; the placeholder is not its accessible name."""
+    page = _read_jobs_page(make_app().get("/jobs").text)
+    assert page.filter_input_ids["error_class"] in page.label_targets
+
+
+def test_error_class_round_trips_escaped_through_the_filter_form(
+    make_app: Callable[..., Any],
+) -> None:
+    """The form renders the submitted class as an escaped input value, so a
+    re-submit repeats the operator's filter instead of injecting markup."""
+    payload = '<script>alert("xss")</script>'
+    response = make_app().get("/jobs", params={"error_class": payload})
+    assert response.status_code == 200
+    assert payload not in response.text, "the submitted class reached the page as markup"
+    assert _read_jobs_page(response.text).filter_values["error_class"] == payload
+
+
+@pytest.mark.parametrize("route", ["/jobs", "/jobs/count"])
+def test_error_class_filter_fails_closed_on_both_jobs_routes(
+    route: str, make_app: Callable[..., Any]
+) -> None:
+    """Both routes share the filter's boundary: a NUL is a clean 400 (not the
+    driver's opaque 500), an over-long value is 422, and a mistyped parameter
+    is refused rather than silently counted as no filter."""
+    client = make_app()
+    assert client.get(route, params={"error_class": "bad\x00name"}).status_code == 400
+    assert client.get(route, params={"error_class": "x" * 128}).status_code == 200
+    assert client.get(route, params={"error_class": "x" * 129}).status_code == 422
+
+    misspelt = client.get(route, params={"error_clas": _FILTERED_ERROR_CLASS})
+    assert misspelt.status_code == 400
+    assert "error_clas" in misspelt.text
+
+    assert client.get(route, params={"error_class": _FILTERED_ERROR_CLASS}).status_code == 200
+
+
+def test_jobs_count_refuses_the_table_only_live_toggle(make_app: Callable[..., Any]) -> None:
+    """The count route declares only the filters it counts with. The live
+    toggle is a table-only UI field, so the browser poll strips it before
+    requesting the count (test_admin_js_live_refresh.py pins that half)."""
+    response = make_app().get("/jobs/count", params={"live": "on"})
+    assert response.status_code == 400
+    assert "live" in response.text
+
+
+async def test_jobs_list_queries_never_read_the_error_text(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both tabs' list statements select error_class and never error_message
+    or error_traceback: the message is actor-derived text with no storage
+    bound, so reading it here would drag a TOASTed value per row, per poll."""
+    schema = module_pg_schema.schema_name
+    for tab in _ERROR_CLASS_TABS:
+        await _seed_error_class_corpus(clean_pg_conn, schema, tab)
+    recording = _StatementRecordingPool(module_pg_pool)
+    app = admin_app(recording, schema)  # pyright: ignore[reportArgumentType]  # Why: the recording proxy satisfies the pool surface the router uses.
+
+    for tab in _ERROR_CLASS_TABS:
+        await _get_page(app, f"/jobs?tab={tab}&error_class={_FILTERED_ERROR_CLASS}")
+
+    statements = recording.fetched_queries
+    projections = [sql for sql in statements if sql.startswith("SELECT id, actor, queue, status")]
+    assert len(projections) == len(_ERROR_CLASS_TABS), (
+        f"expected one list statement per tab, got {projections}"
+    )
+    for sql in projections:
+        projection = sql.split(" FROM ", 1)[0]
+        assert "error_class" in projection, f"the Error cell's column was not selected: {sql}"
+    offenders = [sql for sql in statements if "error_message" in sql or "error_traceback" in sql]
+    assert not offenders, f"a page query read the TOAST-able error text: {offenders}"
