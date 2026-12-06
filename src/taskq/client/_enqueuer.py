@@ -31,7 +31,7 @@ import contextvars
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 import structlog
@@ -495,14 +495,18 @@ class SubJobEnqueuer:
 
         return row
 
-    async def enqueue_batch(
+    async def enqueue_batch[R: BaseModel | None](
         self,
-        items: Sequence[EnqueueItem[Any]],
+        items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
         connection: asyncpg.Connection | None = None,
-    ) -> list[JobHandle[Any]]:
+    ) -> list[JobHandle[R]]:
         """Enqueue a batch of sub-jobs sharing a single ``batch_id``.
+
+        Returns one :class:`~taskq.client.JobHandle` per item, typed by
+        the items' result model ``R`` (or the union of result models when
+        the batch mixes actors).
 
         All ``items`` share a single ``batch_id`` UUID written into each
         job's ``metadata.batch_id`` field (as a string). When ``batch_id``
@@ -618,7 +622,7 @@ class SubJobEnqueuer:
                 ) from exc
             if in_transaction:
                 self._loop_enqueue_args.extend(args_list)
-            handles: list[JobHandle[Any]] = []
+            handles: list[JobHandle[R]] = []
             for i, row in enumerate(rows):
                 args = args_list[i]
                 handles.append(
@@ -644,7 +648,7 @@ class SubJobEnqueuer:
         if existing_batch is not None and existing_batch.status != "active":
             raise BatchIdExistsError(resolved_batch_id, reason="terminal")
 
-        handles = []
+        autonomous_handles: list[JobHandle[R]] = []
         failed_items: list[tuple[int, Exception]] = []
         batch_id_str = str(resolved_batch_id)
         for i, item in enumerate(items):
@@ -664,18 +668,18 @@ class SubJobEnqueuer:
                     inherit_tags=False,
                     start_to_close=item.start_to_close,
                 )
-                handles.append(handle)
+                autonomous_handles.append(handle)
             except Exception as exc:
                 failed_items.append((i, exc))
 
         if failed_items:
             raise PartialBatchError(
-                succeeded_count=len(handles),
+                succeeded_count=len(autonomous_handles),
                 failed_items=failed_items,
                 total=len(items),
             )
 
-        return handles
+        return autonomous_handles
 
     async def flush_buffer(self) -> None:
         """Flush buffered EnqueueArgs to the backend (in-memory simulation).

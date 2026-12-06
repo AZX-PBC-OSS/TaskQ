@@ -5,10 +5,11 @@ Run:  uv run --no-sync python tests/typeprobe/_gate.py
 ``EnqueueItem[R_co]`` is covariant over its actor's result type and
 ``BatchHandle[ResultT]`` is invariant over the batch's. The green face is
 the inference the API promises — a uniform batch's handle is typed by its
-actor's result model, a mixed batch's by the union of them, and the
-handle's item path carries that model through ``wait()``. The ``expects_*``
-consumers and declared return types are the assertions: a wider or erased
-result type reds the clean line and the gate fails on it.
+actor's result model, a mixed batch's by the union of them, and both
+``BatchHandle.item_handles`` and ``SubJobEnqueuer.enqueue_batch`` carry that
+model through ``wait()``. The ``expects_*`` consumers, ``assert_type`` checks,
+and declared return types are the assertions: a wider or erased result type
+reds the clean line and the gate fails on it.
 
 The red face pins the two boundaries this typing exists to draw: a result
 model outside the ``BaseModel | None`` bound, and a handle typed for one
@@ -24,11 +25,14 @@ hide an enqueue result regressed to ``Any``.
 
 from __future__ import annotations
 
+from typing import assert_type
+
 from pydantic import BaseModel
 
-from taskq import EnqueueItem, TaskQ, actor
+from taskq import EnqueueItem, JobContext, JobHandle, TaskQ, actor
 from taskq.batch import BatchHandle
 from taskq.client import JobsClient, SubJobEnqueuer
+from taskq.testing.job_context import JobContext as TestingJobContext
 
 
 class Payload(BaseModel):
@@ -53,9 +57,19 @@ async def produce_b(payload: Payload) -> ResultB:
     return ResultB(b=payload.value)
 
 
+@actor(name="batch_probe_produce_none")
+async def produce_none(payload: Payload) -> None:
+    _ = payload
+
+
 def expects_result_b(value: ResultB) -> None:
     """The wrong-result-model consumer's slot (its body never runs)."""
     _ = value
+
+
+def expects_result_b_handles(handles: list[JobHandle[ResultB]]) -> None:
+    """The different-result-model handle-list consumer's slot."""
+    _ = handles
 
 
 def expects_any_batch(handle: BatchHandle[BaseModel | None]) -> None:
@@ -140,16 +154,102 @@ async def finalizer_result_does_not_widen_the_item_result(
     )
 
 
-async def fast_and_subjob_batches_accept_typed_items(
+async def fast_batches_accept_typed_items(
     client: JobsClient,
     facade: TaskQ,
-    subjobs: SubJobEnqueuer,
 ) -> None:
-    """Green face: concrete item lists cross the Any-based batch APIs."""
+    """Green face: concrete item lists cross the Any-based fast batch APIs."""
     items = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
     await client.enqueue_batch_fast(items)
     await facade.enqueue_batch_fast(items)
-    await subjobs.enqueue_batch(items)
+
+
+async def subjob_uniform_batch_infers_result_model(
+    subjobs: SubJobEnqueuer,
+) -> list[JobHandle[ResultA]]:
+    """Green face: a single-actor sub-job batch infers ``list[JobHandle[ResultA]]``."""
+    items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
+    handles = await subjobs.enqueue_batch(items)
+    assert_type(handles, list[JobHandle[ResultA]])
+    result = await handles[0].wait()
+    assert_type(result, ResultA)
+    return handles
+
+
+async def subjob_uniform_batch_literal_infers_result_model(
+    subjobs: SubJobEnqueuer,
+) -> list[JobHandle[ResultA]]:
+    """Green face: an inline single-actor sub-job batch literal infers ``list[JobHandle[ResultA]]``."""
+    return await subjobs.enqueue_batch([EnqueueItem(actor_ref=produce_a, payload=Payload())])
+
+
+async def subjob_tuple_sequence_infers_result_model(
+    subjobs: SubJobEnqueuer,
+) -> list[JobHandle[ResultA]]:
+    """Green face: non-list ``Sequence`` inputs preserve ``R``."""
+    items: tuple[EnqueueItem[ResultA], ...] = (EnqueueItem(actor_ref=produce_a, payload=Payload()),)
+    handles = await subjobs.enqueue_batch(items)
+    assert_type(handles, list[JobHandle[ResultA]])
+    return handles
+
+
+async def subjob_mixed_batch_infers_result_union(
+    subjobs: SubJobEnqueuer,
+) -> list[JobHandle[ResultA | ResultB]]:
+    """Green face: a mixed-actor sub-job batch infers ``list[JobHandle[ResultA | ResultB]]``."""
+    items: list[EnqueueItem[ResultA | ResultB]] = [
+        EnqueueItem(actor_ref=produce_a, payload=Payload()),
+        EnqueueItem(actor_ref=produce_b, payload=Payload()),
+    ]
+    handles = await subjobs.enqueue_batch(items)
+    assert_type(handles, list[JobHandle[ResultA | ResultB]])
+    result = await handles[0].wait()
+    assert_type(result, ResultA | ResultB)
+    return handles
+
+
+async def subjob_mixed_batch_literal_infers_result_union(
+    subjobs: SubJobEnqueuer,
+) -> list[JobHandle[ResultA | ResultB]]:
+    """Green face: an inline mixed-actor sub-job batch literal infers the union."""
+    return await subjobs.enqueue_batch(
+        [
+            EnqueueItem(actor_ref=produce_a, payload=Payload()),
+            EnqueueItem(actor_ref=produce_b, payload=Payload()),
+        ]
+    )
+
+
+async def subjob_none_and_mixed_none_batches_infer_cleanly(
+    subjobs: SubJobEnqueuer,
+) -> None:
+    """Green face: ``None``-returning actors infer ``None`` and union cleanly."""
+    none_items: list[EnqueueItem[None]] = [EnqueueItem(actor_ref=produce_none, payload=Payload())]
+    none_handles = await subjobs.enqueue_batch(none_items)
+    assert_type(none_handles, list[JobHandle[None]])
+    none_result = await none_handles[0].wait()
+    assert_type(none_result, None)
+
+    mixed_none_items: list[EnqueueItem[ResultA | None]] = [
+        EnqueueItem(actor_ref=produce_a, payload=Payload()),
+        EnqueueItem(actor_ref=produce_none, payload=Payload()),
+    ]
+    mixed_none_handles = await subjobs.enqueue_batch(mixed_none_items)
+    assert_type(mixed_none_handles, list[JobHandle[ResultA | None]])
+    mixed_none_result = await mixed_none_handles[0].wait()
+    assert_type(mixed_none_result, ResultA | None)
+
+
+async def job_context_and_testing_mirror_preserve_subjob_batch_typing(
+    ctx: JobContext[Payload],
+    testing_ctx: TestingJobContext[Payload],
+) -> None:
+    """Green face: both production and testing ``ctx.jobs.enqueue_batch`` preserve ``R``."""
+    items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
+    prod_handles = await ctx.jobs.enqueue_batch(items)
+    assert_type(prod_handles, list[JobHandle[ResultA]])
+    test_handles = await testing_ctx.jobs.enqueue_batch(items)
+    assert_type(test_handles, list[JobHandle[ResultA]])
 
 
 async def the_item_handle_carries_the_result_model(client: JobsClient) -> ResultA:
@@ -189,6 +289,34 @@ async def probe_handle_returning_batch_entry_points_preserve_the_result(
     expects_result_b_batch(
         facade_streaming
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the streaming facade infers BatchHandle[ResultA], not Any
+
+
+async def probe_subjob_batch_preserves_the_result(subjobs: SubJobEnqueuer) -> None:
+    """Red face: ``SubJobEnqueuer.enqueue_batch`` returns ``list[JobHandle[R]]``,
+    not ``list[JobHandle[Any]]`` — uniform, mixed, and ``None`` batches all preserve ``R``."""
+    items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
+    handles = await subjobs.enqueue_batch(items)
+    expects_result_b_handles(
+        handles
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): sub-job batch infers list[JobHandle[ResultA]], not Any
+    expects_result_b(
+        await handles[0].wait()
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): sub-job handle waits for ResultA, not ResultB
+
+    mixed_items: list[EnqueueItem[ResultA | ResultB]] = [
+        EnqueueItem(actor_ref=produce_a, payload=Payload()),
+        EnqueueItem(actor_ref=produce_b, payload=Payload()),
+    ]
+    mixed_handles = await subjobs.enqueue_batch(mixed_items)
+    expects_result_b(
+        await mixed_handles[0].wait()
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): mixed sub-job handle waits for ResultA | ResultB, not ResultB
+
+    none_items: list[EnqueueItem[None]] = [EnqueueItem(actor_ref=produce_none, payload=Payload())]
+    none_handles = await subjobs.enqueue_batch(none_items)
+    expects_result_b(
+        await none_handles[0].wait()
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): None-returning sub-job handle waits for None, not ResultB
 
 
 def probe_batch_handle_bound(

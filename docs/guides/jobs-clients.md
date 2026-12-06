@@ -1894,10 +1894,10 @@ by application code. For actor-side usage see [Actor API: Sub-job enqueuing](act
 
 ### Handle limitations
 
-Handles returned by `ctx.jobs.enqueue()` do **not** have a client bound to them. Calling
-`.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles raises `RuntimeError`.
-`.wait()` works because it reads through the backend directly. To poll a sub-job's result from
-outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` do **not** have a client
+bound to them. Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles
+raises `RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a
+sub-job's result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))
@@ -1984,18 +1984,20 @@ operator's cap. With nothing stored, the per-call argument wins outright over th
 ### `enqueue_batch()`
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-async def enqueue_batch(
+async def enqueue_batch[R: BaseModel | None](
     self,
-    items: Sequence[EnqueueItem[Any]],
+    items: Sequence[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
     connection: asyncpg.Connection | None = None,
-) -> list[JobHandle[Any]]: ...
+) -> list[JobHandle[R]]: ...
 ```
 
-Enqueues multiple sub-jobs. Currently issues N sequential round-trips (single-statement batch
-INSERT is a future enhancement). Each `EnqueueItem` carries `actor_ref`, `payload`, and the
-per-job options (`scheduled_at`, `priority`, `fairness_key`, `metadata`).
+Enqueues multiple sub-jobs and returns one `JobHandle[R]` per item, typed by the items' result
+model: a single-actor batch infers `list[JobHandle[EmailResult]]`, and a batch mixing actors
+infers `list[JobHandle[ResultA | ResultB]]` so `await handle.wait()` narrows accordingly. Each
+`EnqueueItem` carries `actor_ref`, `payload`, and the per-job options (`scheduled_at`, `priority`,
+`fairness_key`, `metadata`).
 
 All items share a single `batch_id` UUID written into each job's `metadata.batch_id` field. When
 `batch_id` is omitted a UUIDv7 is auto-generated; pass it explicitly to correlate the sub-jobs

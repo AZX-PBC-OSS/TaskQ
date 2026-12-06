@@ -4,15 +4,17 @@ Pure-Python tests against the in-memory backend. No PG required.
 """
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import asyncpg
 import pytest
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
-from taskq.actor import ActorRef
+from taskq.actor import ActorRef, actor
 from taskq.batch import EnqueueItem
 from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.client._handle import JobHandle
 from taskq.exceptions import PartialBatchError, SubEnqueueError
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -805,3 +807,110 @@ def test_enqueue_item_has_idempotency_key_and_identity_key() -> None:
     item_default = EnqueueItem(actor_ref=ref, payload=_Payload())
     assert item_default.idempotency_key is None
     assert item_default.identity_key is None
+
+
+# ── Typed batch result deserialization ───────────────────────────────────
+
+
+class _ResultAlpha(BaseModel):
+    alpha: str
+
+
+class _ResultBeta(BaseModel):
+    beta: str
+
+
+@actor(name="subjob_batch_alpha")
+async def _alpha_actor(payload: _Payload) -> _ResultAlpha:
+    return _ResultAlpha(alpha=payload.value)
+
+
+@actor(name="subjob_batch_beta")
+async def _beta_actor(payload: _Payload) -> _ResultBeta:
+    return _ResultBeta(beta=payload.value)
+
+
+@actor(name="subjob_batch_void")
+async def _void_actor(_payload: _Payload) -> None:
+    return None
+
+
+type _EnqueuerMode = Literal["autonomous", "explicit_connection", "buffered"]
+
+
+def _make_enqueuer_for_mode(
+    mode: _EnqueuerMode,
+    backend: InMemoryBackend,
+    clock: FakeClock,
+) -> tuple[SubJobEnqueuer, object | None]:
+    if mode == "autonomous":
+        return _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend, clock=clock), None
+    if mode == "explicit_connection":
+        return _make_enqueuer(backend=backend, clock=clock), _StubConn()
+    if mode == "buffered":
+        return (
+            _make_enqueuer(
+                loop_scope_resolved={asyncpg.Connection: _StubConn()},
+                backend=backend,
+                clock=clock,
+            ),
+            None,
+        )
+    raise ValueError(f"Unknown enqueuer mode: {mode!r}")
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
+async def test_enqueue_batch_single_actor_returns_typed_handles(mode: _EnqueuerMode) -> None:
+    """Single-actor sub-job batches return list[JobHandle[R]] deserializing each item."""
+    backend = _make_backend()
+    backend.register_stub(_alpha_actor, lambda payload, _ctx: {"alpha": payload["value"]})
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+
+    handles: list[JobHandle[_ResultAlpha]] = await enqueuer.enqueue_batch(
+        (
+            EnqueueItem(actor_ref=_alpha_actor, payload=_Payload(value="first")),
+            EnqueueItem(actor_ref=_alpha_actor, payload=_Payload(value="second")),
+        ),
+        connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object on the connected path
+    )
+    if mode == "buffered":
+        await enqueuer.flush_buffer()
+
+    await backend.run_until_drained()
+
+    assert isinstance(handles, list)
+    assert all(isinstance(handle, JobHandle) for handle in handles)
+    assert await handles[0].wait(timeout=1.0) == _ResultAlpha(alpha="first")
+    assert await handles[1].wait(timeout=1.0) == _ResultAlpha(alpha="second")
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
+async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(
+    mode: _EnqueuerMode,
+) -> None:
+    """Mixed-actor sub-job batches (including None-returning actors) decode each handle with its own adapter."""
+    backend = _make_backend()
+    backend.register_stub(_alpha_actor, lambda payload, _ctx: {"alpha": payload["value"]})
+    backend.register_stub(_beta_actor, lambda payload, _ctx: {"beta": payload["value"]})
+    backend.register_stub(_void_actor, lambda _payload, _ctx: None)
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+
+    items: list[EnqueueItem[_ResultAlpha | _ResultBeta | None]] = [
+        EnqueueItem(actor_ref=_alpha_actor, payload=_Payload(value="a1")),
+        EnqueueItem(actor_ref=_beta_actor, payload=_Payload(value="b2")),
+        EnqueueItem(actor_ref=_void_actor, payload=_Payload(value="v3")),
+    ]
+    handles: list[JobHandle[_ResultAlpha | _ResultBeta | None]] = await enqueuer.enqueue_batch(
+        items,
+        connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object on the connected path
+    )
+    if mode == "buffered":
+        await enqueuer.flush_buffer()
+
+    await backend.run_until_drained()
+
+    assert await handles[0].wait(timeout=1.0) == _ResultAlpha(alpha="a1")
+    assert await handles[1].wait(timeout=1.0) == _ResultBeta(beta="b2")
+    assert await handles[2].wait(timeout=1.0) is None
