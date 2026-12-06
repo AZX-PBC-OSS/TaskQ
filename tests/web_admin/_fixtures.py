@@ -23,6 +23,7 @@ served pages.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
@@ -36,6 +37,8 @@ import structlog.types
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+
+    from taskq.web.admin import AdminBundle
 
 from . import StubBackend as _StubBackend
 from . import StubPool as _StubPool
@@ -227,27 +230,29 @@ def drive_lifespan_scope(app: FastAPI) -> None:
     A real server hands the app the lifespan scope before the host's lifespan
     body runs, so Starlette builds the middleware stack before the handlers
     ``setup_admin_state`` registers exist; TestClient instead drives the
-    lifespan on entry and would hide a stack that missed them.
+    lifespan on entry and would hide a stack that missed them. Sync callers
+    use this wrapper; an async test awaits
+    :func:`drive_lifespan_scope_async` directly.
     """
-    import asyncio
+    asyncio.run(drive_lifespan_scope_async(app))
 
-    async def _drive() -> None:
-        sent: list[dict[str, str]] = []
 
-        async def receive() -> dict[str, str]:
-            if not any(m["type"].startswith("lifespan.startup") for m in sent):
-                return {"type": "lifespan.startup"}
-            return {"type": "lifespan.shutdown"}
+async def drive_lifespan_scope_async(app: FastAPI) -> None:
+    """The lifespan-scope drive itself, for a test already running a loop."""
+    sent: list[dict[str, str]] = []
 
-        async def send(message: dict[str, str]) -> None:
-            sent.append(message)
+    async def receive() -> dict[str, str]:
+        if not any(m["type"].startswith("lifespan.startup") for m in sent):
+            return {"type": "lifespan.startup"}
+        return {"type": "lifespan.shutdown"}
 
-        await app({"type": "lifespan"}, receive, send)
-        assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
-            f"the lifespan did not complete: {sent}"
-        )
+    async def send(message: dict[str, str]) -> None:
+        sent.append(message)
 
-    asyncio.run(_drive())
+    await app({"type": "lifespan"}, receive, send)
+    assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
+        f"the lifespan did not complete: {sent}"
+    )
 
 
 # ── Shared real-PostgreSQL app/client helpers ───────────────────────────
@@ -275,6 +280,34 @@ def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix=bundle.base_path)
     return app
+
+
+def legacy_wired_admin_app(
+    pool: Any, schema: str, **router_kwargs: Any
+) -> tuple[FastAPI, AdminBundle]:
+    """Mount the admin router with the pre-``setup_admin_state`` wiring.
+
+    Only the legacy un-namespaced ``app.state`` keys are populated (the shape
+    ``docs/guides/upgrading.md`` keeps working), so ``app.state`` carries no
+    TaskQ-namespaced state: whatever the admin's per-app caches do here, they
+    do without the host having handed them over. Returns the app and the
+    bundle it serves, since the bundle owns those caches.
+    """
+    from fastapi import FastAPI
+
+    from taskq.web.admin import create_router
+
+    bundle = create_router(pool, schema=schema, **router_kwargs)
+    app = FastAPI()
+    app.state.pg_pool = bundle.pg_pool
+    app.state.schema = bundle.schema
+    app.state.redis_client = bundle.redis_client
+    app.state.templates = bundle.templates
+    app.state.settings = bundle.settings
+    app.state.base_path = bundle.base_path
+    app.state.backend = bundle.backend
+    app.include_router(bundle.router, prefix=bundle.base_path)
+    return app, bundle
 
 
 @asynccontextmanager

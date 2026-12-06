@@ -705,7 +705,7 @@ SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events chan
 
 ### `GET /admin/sse/mode`
 
-JSON probe answering `{"realtime": true|false}` from the same per-process cached Redis ping the pages render from. The job-detail page's script polls it every 30 seconds so a page that rendered in `polling-degraded` mode upgrades itself to real-time when Redis returns (and degrades itself when Redis goes away) without a manual reload. Registered before the `{topic}` route so the catch-all cannot claim the path; it is an admin-router route, so it works identically under `taskq ui serve` and when the router is mounted into a host application.
+JSON probe answering `{"realtime": true|false}` from the same per-app cached Redis ping the pages render from. The job-detail page's script polls it every 30 seconds so a page that rendered in `polling-degraded` mode upgrades itself to real-time when Redis returns (and degrades itself when Redis goes away) without a manual reload. Registered before the `{topic}` route so the catch-all cannot claim the path; it is an admin-router route, so it works identically under `taskq ui serve` and when the router is mounted into a host application.
 
 ### `GET /admin/static/{path}`
 
@@ -804,8 +804,12 @@ check that gates the **progress stream**; it says nothing about the jobs page's
 | **polling mode** | `polling` | No `TASKQ_REDIS_URL` configured: per-job progress is polled from Postgres. |
 | **polling mode (Redis unavailable)** | `polling-degraded` | `TASKQ_REDIS_URL` is set but Redis is not answering: per-job progress falls back to polling until it is. |
 
-The server re-checks Redis health every 5 seconds (cached per process). The badge reflects the
-result of the most recent check. The job-detail page also re-checks client-side every 30 seconds
+The server re-checks Redis health every 5 seconds, caching the verdict in the
+app's active admin bundle (`AdminBundle.redis_health_cache`, published on
+`app.state.taskq_redis_health_cache`): an app's own probe result is the only one
+it renders, so a second admin app in the same process never inherits another
+app's outage. The badge reflects the result of the most recent check. The
+job-detail page also re-checks client-side every 30 seconds
 through `GET /admin/sse/mode` and transitions the badge in place, so a page that rendered during
 a Redis outage upgrades itself without a manual reload. The job-detail progress driver loads in
 all three modes: in real-time mode it opens the SSE stream, in the two polling modes it polls the
@@ -991,8 +995,9 @@ Every page displays a mode badge in the top-right corner of the header (set in
 
 Pages that poll refresh their tables in every mode; see [How pages refresh](#how-pages-refresh).
 
-The server re-checks Redis health every 5 seconds (cached per-process in
-`_factory.py:_RedisHealthCache`). The badge reflects the most recent check.
+The server re-checks Redis health every 5 seconds, caching the verdict in the
+app's active admin bundle (`AdminBundle.redis_health_cache`, published on
+`app.state.taskq_redis_health_cache`). The badge reflects the most recent check.
 
 The dark mode toggle (in `_base.html:37`) persists preference to `localStorage` and
 uses Alpine's `x-data` and `x-init` for immediate class application (no flash of
@@ -1102,12 +1107,25 @@ app = FastAPI(lifespan=lifespan)
 attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
 `taskq_redis_client`, `taskq_templates`, `taskq_settings`, `taskq_base_path`,
 `taskq_backend`, `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
-`taskq_session_verifier`, and `taskq_workflow_app`. A host application that
+`taskq_session_verifier`, `taskq_workflow_app`, `taskq_db_clock_offset`, and
+`taskq_redis_health_cache`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
 without clobbering any host attributes. `taskq_exception_handlers` is its own
 internal bookkeeping (the host's snapshot of exception handlers, see
 [Error pages](#error-pages)) and is not read by any route.
+
+`taskq_db_clock_offset` and `taskq_redis_health_cache` are the active bundle's
+live per-app caches themselves, not copies: the app-to-database clock offset its
+`time_ago` filter renders ages with (cached for 30 s) and the 5 s Redis verdict
+its mode badge renders. They are published for inspection;
+the pages read the active bundle's instances, so each admin app keeps its offset
+and its Redis verdict to itself even when another app is served from the same
+process. Calling `setup_admin_state()` with a rebuilt bundle replaces the host
+app's active pair. A manually wired app (one that never calls
+`setup_admin_state()`) still gets that per-app pair: the admin router's own
+dependency publishes the bundle's instances on `request.state` for each request,
+so its pages read and refresh the same objects.
 
 For backwards compatibility with manual wiring that does not call
 `setup_admin_state()`, the `get_*` dependencies fall back to the legacy

@@ -9,25 +9,13 @@ pytest.importorskip("jinja2")
 
 from taskq.web.admin import create_router
 from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: testing internal cache mechanics that have no other public surface.
-    _redis_health_cache,
+    _RedisHealthCache,
     get_realtime_mode,
 )
 
 from . import _StubPool
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-
 pytestmark = [pytest.mark.fastapi]
-
-
-@pytest.fixture(autouse=True)
-def reset_health_cache() -> None:
-    """Reset the module-level Redis health cache before each test."""
-    _redis_health_cache.ok = False
-    _redis_health_cache.expires_at = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -37,8 +25,8 @@ def reset_health_cache() -> None:
 
 @pytest.mark.asyncio
 async def test_no_redis_client_returns_polling() -> None:
-    """get_realtime_mode(None) returns ('polling', 'polling mode')."""
-    result = await get_realtime_mode(None)
+    """A missing Redis client returns ('polling', 'polling mode')."""
+    result = await get_realtime_mode(None, _RedisHealthCache())
     assert result == ("polling", "polling mode")
 
 
@@ -52,7 +40,7 @@ async def test_redis_ping_success_returns_realtime() -> None:
     """Successful ping returns ('realtime', 'real-time mode')."""
     mock_client = AsyncMock()
     mock_client.ping = AsyncMock(return_value=True)
-    result = await get_realtime_mode(mock_client)
+    result = await get_realtime_mode(mock_client, _RedisHealthCache())
     assert result == ("realtime", "real-time mode")
 
 
@@ -66,7 +54,7 @@ async def test_redis_ping_connection_error_returns_degraded() -> None:
     """ping raising ConnectionError returns ('polling-degraded', ...)."""
     mock_client = AsyncMock()
     mock_client.ping = AsyncMock(side_effect=ConnectionError("refused"))
-    result = await get_realtime_mode(mock_client)
+    result = await get_realtime_mode(mock_client, _RedisHealthCache())
     assert result == ("polling-degraded", "polling mode (Redis unavailable)")
 
 
@@ -80,7 +68,7 @@ async def test_redis_ping_timeout_returns_degraded() -> None:
     """ping raising asyncio.TimeoutError returns ('polling-degraded', ...)."""
     mock_client = AsyncMock()
     mock_client.ping = AsyncMock(side_effect=TimeoutError())
-    result = await get_realtime_mode(mock_client)
+    result = await get_realtime_mode(mock_client, _RedisHealthCache())
     assert result == ("polling-degraded", "polling mode (Redis unavailable)")
 
 
@@ -94,9 +82,10 @@ async def test_cache_hit_ping_called_once() -> None:
     """Two calls within the cache TTL invoke ping exactly once."""
     mock_client = AsyncMock()
     mock_client.ping = AsyncMock(return_value=True)
+    cache = _RedisHealthCache()
 
-    first = await get_realtime_mode(mock_client)
-    second = await get_realtime_mode(mock_client)
+    first = await get_realtime_mode(mock_client, cache)
+    second = await get_realtime_mode(mock_client, cache)
 
     assert first == ("realtime", "real-time mode")
     assert second == ("realtime", "real-time mode")
@@ -113,17 +102,61 @@ async def test_cache_expiry_ping_called_twice() -> None:
     """Expiring the cache between two calls causes ping to be called twice."""
     mock_client = AsyncMock()
     mock_client.ping = AsyncMock(return_value=True)
+    cache = _RedisHealthCache()
 
     # First call populates the cache.
-    await get_realtime_mode(mock_client)
+    await get_realtime_mode(mock_client, cache)
     assert mock_client.ping.call_count == 1
 
     # Forcibly expire the cache by winding expires_at to the past.
-    _redis_health_cache.expires_at = 0.0
+    cache.expires_at = 0.0
 
     # Second call should re-ping because the cache is stale.
-    await get_realtime_mode(mock_client)
+    await get_realtime_mode(mock_client, cache)
     assert mock_client.ping.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# one app's Redis verdict never decides another app's
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_broken_redis_on_one_app_never_degrades_another_app() -> None:
+    """Each app's cache holds its own verdict for the whole TTL window.
+
+    Two admin apps sharing a process can be wired to different Redis clients
+    (an embedded host per tenant, say). A failing probe on one must not flip
+    the mode the other renders until its own TTL expires.
+    """
+    broken_client = AsyncMock()
+    broken_client.ping = AsyncMock(side_effect=ConnectionError("refused"))
+    healthy_client = AsyncMock()
+    healthy_client.ping = AsyncMock(return_value=True)
+    broken_cache = _RedisHealthCache()
+    healthy_cache = _RedisHealthCache()
+
+    assert await get_realtime_mode(broken_client, broken_cache) == (
+        "polling-degraded",
+        "polling mode (Redis unavailable)",
+    )
+    assert await get_realtime_mode(healthy_client, healthy_cache) == (
+        "realtime",
+        "real-time mode",
+    )
+
+    # Both verdicts are cached: the healthy app keeps its own even though the
+    # sibling app's client is still unreachable.
+    assert await get_realtime_mode(healthy_client, healthy_cache) == (
+        "realtime",
+        "real-time mode",
+    )
+    assert await get_realtime_mode(broken_client, broken_cache) == (
+        "polling-degraded",
+        "polling mode (Redis unavailable)",
+    )
+    broken_client.ping.assert_called_once()
+    healthy_client.ping.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

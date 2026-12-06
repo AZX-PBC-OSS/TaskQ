@@ -10,13 +10,17 @@ Covers:
 
 from __future__ import annotations
 
+import re
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Annotated, Any
 
 import asyncpg
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -30,6 +34,8 @@ from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq._ids import new_job_id, new_uuid
+from taskq.dlq import DeadLetterEntry
 from taskq.settings import TaskQSettings
 from taskq.web.admin import (
     AdminBundle,
@@ -44,8 +50,13 @@ from taskq.web.admin import (
 )
 from taskq.web.progress import create_router as create_progress_router
 
-from . import _StubPool
-from ._fixtures import UnreachablePgPool, drive_lifespan_scope
+from . import StubBackend, _StubPool
+from ._fixtures import (
+    UnreachablePgPool,
+    drive_lifespan_scope,
+    drive_lifespan_scope_async,
+    legacy_wired_admin_app,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -260,9 +271,145 @@ def test_get_settings_refuses_foreign_host_settings_when_taskq_settings_absent()
         client.get("/state-check")
 
 
-# ── Host exception handling outside the admin mount ──────────────────────
+# ── Per-app caches under manual legacy wiring ────────────────────────────
 #
-# Mounting the admin router registers TaskQ's error surfaces on the host app.
+# A host that predates ``setup_admin_state`` populates the legacy keys by
+# hand. Its admin pages must still render from, and keep fresh, the cache
+# objects its own bundle built, and two such hosts in one process must not
+# share a measured offset or a Redis verdict. The DLQ bulk POSTs, the other
+# age-rendering path, are covered where those routes live
+# (tests/web_admin/test_dead_letters.py).
+
+
+def _dead_letter_entry(entered_at: datetime) -> DeadLetterEntry:
+    """One open dead-letter entry whose age the list page renders."""
+    return DeadLetterEntry(
+        dead_letter_id=new_uuid(),
+        source_job_id=new_job_id(),
+        source_attempt=1,
+        source_finished_at=entered_at,
+        actor="send_email",
+        queue="default",
+        error_class="ValueError",
+        original_status="failed",
+        dlq_reason="retries_exhausted",
+        owner_kind="vanilla",
+        flow_id=None,
+        step_key=None,
+        has_batch_id=False,
+        entered_at=entered_at,
+        state="open",
+    )
+
+
+def _ledger_entries_backend(entered_at: datetime) -> StubBackend:
+    """A backend whose one open dead letter entered at *entered_at*."""
+    return StubBackend(dead_letter_entries=[_dead_letter_entry(entered_at)])
+
+
+class _RedisProbe:
+    """Redis-client double whose verdict (and ping count) the test owns."""
+
+    def __init__(self, *, reachable: bool) -> None:
+        self._reachable = reachable
+        self.ping_calls = 0
+
+    async def ping(self) -> bool:
+        self.ping_calls += 1
+        if not self._reachable:
+            raise ConnectionError("redis unreachable")
+        return True
+
+
+async def _read(client: httpx.AsyncClient, url: str) -> str:
+    """GET *url* and return its HTML, failing loudly on a non-200."""
+    resp = await client.get(url)
+    assert resp.status_code == 200, f"{url}: {resp.status_code} {resp.text[:200]}"
+    return resp.text
+
+
+async def test_legacy_manual_wiring_refreshes_the_offset_its_filter_renders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without ``setup_admin_state``, a read page still re-measures the very
+    offset its ``time_ago`` filter renders with.
+
+    The app clock runs five minutes ahead of the database clock (ntp drift,
+    a paused vm), so the page renders a just-entered dead letter as seconds
+    old only if the probe wrote the offset the filter then reads - a probe
+    that measured a second, disconnected instance leaves the filter at zero
+    and inflates the age by the whole skew.
+    """
+    import taskq.web.admin._factory as factory
+    from tests._clock_skew import app_clock_ahead
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setattr(factory, "_app_now", app_clock_ahead(timedelta(minutes=5)))
+    entered_at = datetime.now(UTC) - timedelta(seconds=5)
+    app, bundle = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        base_path="/legacy",
+        backend=_ledger_entries_backend(entered_at),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = await _read(client, "/legacy/dead-letters")
+
+    assert "5 minutes ago" not in html, (
+        "the page aged the row against the app clock: the probe measured an "
+        "offset the filter never reads"
+    )
+    assert re.search(r">(?:now|a second ago|\d+ seconds ago)</td>", html) is not None, (
+        "expected the just-entered dead letter's age to be seconds old"
+    )
+    assert bundle.db_clock_offset.seconds < -200.0, (
+        "the probe must write the offset the filter renders with"
+    )
+    assert not hasattr(app.state, "taskq_db_clock_offset"), (
+        "the manual wiring never writes the TaskQ-namespaced keys"
+    )
+
+
+async def test_legacy_manual_wiring_keeps_each_apps_redis_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two hand-wired hosts in one process keep their own Redis verdict for
+    HTML renders and ``/sse/mode``, each probing at most once per TTL."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    healthy = _RedisProbe(reachable=True)
+    broken = _RedisProbe(reachable=False)
+    app_a, _bundle_a = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        base_path="/admin",
+        redis_client=healthy,
+    )
+    app_b, _bundle_b = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: as above.
+        schema="taskq",
+        base_path="/admin",
+        redis_client=broken,
+    )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_a), base_url="http://a") as a,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app_b), base_url="http://b") as b,
+    ):
+        assert 'data-mode="realtime"' in await _read(a, "/admin/queues")
+        assert 'data-mode="polling-degraded"' in await _read(b, "/admin/queues")
+        assert (await a.get("/admin/sse/mode")).json() == {"realtime": True}
+        assert (await b.get("/admin/sse/mode")).json() == {"realtime": False}
+
+    assert (healthy.ping_calls, broken.ping_calls) == (1, 1), (
+        "each app caches its own verdict: one probe per app per TTL, and no "
+        "app's failing client decides the other's mode"
+    )
+
+
+# ── Host exception handling outside the admin mount ──────────────────────
 # Outside the admin base path the host's own exception handling must stay in
 # force: a host route's failure is the host's to answer (or the server's 500),
 # never the admin's "queue database is unreachable" page, and never a false
@@ -737,6 +884,194 @@ def test_host_delegation_survives_the_server_boot_order(
     assert len(_admin_outage_logs(structlog_capture)) == 1, (
         "only the admin request may log an outage, and only once"
     )
+
+
+# ── Two embedded hosts in one process, end to end ────────────────────────
+#
+# The assembled proof: two FastAPI hosts, each booted in a server's order
+# (lifespan scope first, the lifespan body after) with its own admin bundle,
+# keep their own exception delegation, their own measured database clock
+# offset, and their own Redis verdict. Requests go through ASGI so the
+# lifespan runs exactly once, the way a served process runs it.
+
+
+async def _embedded_host(
+    *, backend: Any, redis_client: Any, host_marker: str
+) -> tuple[FastAPI, AdminBundle]:
+    """A host app with the admin mounted in a server's boot order.
+
+    Returns the host and the bundle it serves, so a test can seed the
+    bundle's caches the way a long-lived process would carry them.
+    """
+    app = FastAPI()
+
+    def host_os_handler(_request: Request, _exc: OSError) -> PlainTextResponse:
+        return PlainTextResponse(host_marker, _HOST_HANDLED_STATUS)
+
+    app.add_exception_handler(OSError, host_os_handler)
+
+    @app.get("/host/failure")
+    async def host_failure() -> None:
+        raise TimeoutError("host route failed")
+
+    bundles: list[AdminBundle] = []
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        bundle = create_router(
+            _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            base_path="/admin",
+            backend=backend,
+            redis_client=redis_client,
+        )
+        setup_admin_state(application, bundle)
+        application.include_router(bundle.router, prefix="/admin")
+        bundles.append(bundle)
+        yield
+
+    app.router.lifespan_context = lifespan
+    await drive_lifespan_scope_async(app)
+    return app, bundles[0]
+
+
+async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two embedded hosts in one process stay completely isolated.
+
+    Each host's own exception handler answers its own failing route; each
+    app's pages render the age its own measured clock offset implies; and a
+    healthy Redis on host A beside an unreachable Redis on host B reports
+    real-time and polling-degraded on both the HTML badge and ``/sse/mode``,
+    with one probe per app for the whole TTL window.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    entered_at = datetime.now(UTC) - timedelta(seconds=5)
+    healthy = _RedisProbe(reachable=True)
+    broken = _RedisProbe(reachable=False)
+    host_a, bundle_a = await _embedded_host(
+        backend=_ledger_entries_backend(entered_at), redis_client=healthy, host_marker="host-a"
+    )
+    host_b, bundle_b = await _embedded_host(
+        backend=_ledger_entries_backend(entered_at), redis_client=broken, host_marker="host-b"
+    )
+
+    # Host A's database clock runs five minutes ahead of A's own clock; B's is
+    # aligned. Both measurements are still fresh, so neither page re-probes.
+    fresh_until = time.monotonic() + 60.0
+    bundle_a.db_clock_offset.seconds = 300.0
+    bundle_a.db_clock_offset.expires_at = fresh_until
+    bundle_b.db_clock_offset.expires_at = fresh_until
+
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=host_a), base_url="http://a") as a,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=host_b), base_url="http://b") as b,
+    ):
+        failure_a = await a.get("/host/failure")
+        failure_b = await b.get("/host/failure")
+        assert (failure_a.status_code, failure_a.text) == (_HOST_HANDLED_STATUS, "host-a")
+        assert (failure_b.status_code, failure_b.text) == (_HOST_HANDLED_STATUS, "host-b")
+
+        page_a = await _read(a, "/admin/dead-letters")
+        page_b = await _read(b, "/admin/dead-letters")
+
+        assert "5 minutes ago" in page_a, "host A renders the age its own offset measured"
+        assert "5 minutes ago" not in page_b, (
+            "host B rendered host A's skew: the ages came from a shared offset"
+        )
+
+        assert 'data-mode="realtime"' in page_a
+        assert 'data-mode="polling-degraded"' in page_b
+
+        assert (await a.get("/admin/sse/mode")).json() == {"realtime": True}
+        assert (await b.get("/admin/sse/mode")).json() == {"realtime": False}
+
+    assert (healthy.ping_calls, broken.ping_calls) == (1, 1), (
+        "each app probes its own Redis once per TTL: neither app's verdict "
+        "reaches the other, and /sse/mode reuses the page's cache"
+    )
+    assert bundle_a.db_clock_offset is not bundle_b.db_clock_offset
+    assert host_a.state.taskq_db_clock_offset is bundle_a.db_clock_offset
+    assert host_b.state.taskq_redis_health_cache is bundle_b.redis_health_cache
+
+
+async def test_rebuilt_bundle_keeps_clock_refresh_and_render_on_the_same_offset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing a bundle must not disconnect its router's probe from its ages.
+
+    The established repeated-setup path refreshes the host's state from a
+    rebuilt bundle without requiring routes to be registered again. The
+    already-included routes must refresh the same offset that the newly
+    published template environment renders with.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    entered_at = datetime.now(UTC) - timedelta(seconds=5)
+    backend = _ledger_entries_backend(entered_at)
+    app = FastAPI()
+    original = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(), base_path="/admin", backend=backend
+    )
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+
+    rebuilt = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(), base_path="/admin", backend=backend
+    )
+    setup_admin_state(app, rebuilt)
+    original.db_clock_offset.seconds = 120.0
+    original.db_clock_offset.expires_at = time.monotonic() + 60.0
+    rebuilt.db_clock_offset.seconds = 300.0
+    rebuilt.db_clock_offset.expires_at = 0.0
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = await _read(client, "/admin/dead-letters")
+
+    assert "5 minutes ago" not in html, (
+        "the route refreshed the original bundle's offset but rendered through "
+        "the rebuilt bundle's template filter"
+    )
+    assert re.search(r">(?:now|a second ago|\d+ seconds ago)</td>", html) is not None
+    assert abs(rebuilt.db_clock_offset.seconds) < 10.0
+    assert original.db_clock_offset.seconds == 120.0, (
+        "the inactive bundle's cached measurement must remain untouched"
+    )
+
+
+async def test_rebuilt_bundle_moves_the_active_redis_health_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated setup publishes the cache the existing pages and mode probe use."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    redis = _RedisProbe(reachable=True)
+    app = FastAPI()
+    original = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(), base_path="/admin", redis_client=redis
+    )
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+
+    rebuilt = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(), base_path="/admin", redis_client=redis
+    )
+    setup_admin_state(app, rebuilt)
+    original.redis_health_cache.ok = False
+    original.redis_health_cache.expires_at = float("inf")
+    rebuilt.redis_health_cache.ok = True
+    rebuilt.redis_health_cache.expires_at = float("inf")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = await _read(client, "/admin/queues")
+        mode = await client.get("/admin/sse/mode")
+
+    assert 'data-mode="realtime"' in html
+    assert mode.status_code == 200
+    assert mode.json() == {"realtime": True}
+    assert redis.ping_calls == 0, "both surfaces should read the published warm cache"
 
 
 # ── OpenAPI schema hygiene ───────────────────────────────────────────────

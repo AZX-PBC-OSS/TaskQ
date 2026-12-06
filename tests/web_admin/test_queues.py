@@ -597,7 +597,7 @@ def test_queue_overview_page_uses_exactly_one_refresh_transport_per_mode(
         redis_client: object | None = None,
     ) -> tuple[
         str, str
-    ]:  # Why: mirrors get_realtime_ctx's real signature shape (the param exists so the drift pin sees it; the None default keeps FastAPI from resolving it as a query param); the stub ignores the client - its verdict is deterministic.
+    ]:  # Why: replaces the whole dependency, so these parameters are never resolved; the stub ignores the client - its verdict is deterministic.
         return ("realtime", "real-time mode")
 
     import taskq.web.admin.queues as queues_module
@@ -638,7 +638,7 @@ def test_queue_overview_poll_fragment_carries_the_poll_attributes(
         redis_client: object | None = None,
     ) -> tuple[
         str, str
-    ]:  # Why: mirrors get_realtime_ctx's real signature shape (the param exists so the drift pin sees it; the None default keeps FastAPI from resolving it as a query param); the stub ignores the client - its verdict is deterministic.
+    ]:  # Why: replaces the whole dependency, so these parameters are never resolved; the stub ignores the client - its verdict is deterministic.
         return ("realtime", "real-time mode")
 
     import taskq.web.admin.queues as queues_module
@@ -1376,7 +1376,7 @@ async def test_set_max_concurrent_post_rejects_an_invalid_queue_name_before_chec
 
         # Force the router-wide clock-offset probe cold. Otherwise the CSRF
         # GET masks any checkout that runs before this route's own validation.
-        monkeypatch.setattr("taskq.web.admin._factory._db_clock_offset.expires_at", 0.0)
+        app.state.taskq_db_clock_offset.expires_at = 0.0
 
         checkouts = 0
 

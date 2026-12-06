@@ -12,7 +12,6 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any
 
 import asyncpg
 import structlog
@@ -37,8 +36,7 @@ from taskq.web._sse_limit import (
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
     get_pg_pool,
-    get_realtime_mode,
-    get_redis_client,
+    get_realtime_ctx,
     get_schema,
     get_session_verifier,
     get_settings,
@@ -330,7 +328,7 @@ def register(router: APIRouter) -> None:
 
     @router.get("/sse/mode")
     async def sse_mode(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
-        redis_client: Any | None = Depends(get_redis_client),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
     ) -> JSONResponse:
         """The page-render Redis verdict, re-checked through the same 5 s cache.
 
@@ -340,8 +338,12 @@ def register(router: APIRouter) -> None:
         a mounted admin router has: the worker health router's
         ``/jobs/health/ready`` answers a different process's deps and is not
         registered here, so the admin page needs this same-process probe.
+
+        It resolves the mode through the page render's own dependency, so this
+        endpoint and the badge it corrects can never disagree about which
+        cache holds the app's current verdict.
         """
-        mode, _label = await get_realtime_mode(redis_client)
+        mode, _label = realtime_ctx
         return JSONResponse({"realtime": mode == "realtime"})
 
     @router.get("/sse/{topic}")

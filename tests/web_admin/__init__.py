@@ -17,6 +17,7 @@ from taskq.backend._protocol import (
     JobRow,
 )
 from taskq.dlq import (
+    DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
     DiscardBatchResult,
@@ -326,8 +327,8 @@ class StubBackend:
     calls: the mutation routes' job is to send the documented backend arguments
     and render the documented result, so the double plays the backend contract
     boundary while the real-PostgreSQL pack proves the contract itself. Its
-    ``list_dead_letters`` answers an empty page, which is all a bulk response
-    needs to re-render the list.
+    ``list_dead_letters`` answers the configured ``dead_letter_entries`` (none
+    by default), which is what the page renders.
     """
 
     def __init__(
@@ -338,12 +339,14 @@ class StubBackend:
         cancel_result: bool = True,
         redrive_batch_result: RedriveBatchResult | None = None,
         discard_result: DiscardBatchResult | None = None,
+        dead_letter_entries: list[DeadLetterEntry] | None = None,
     ) -> None:
         self._job_row = job_row
         self._retry_result = retry_result
         self._cancel_result = cancel_result
         self._redrive_batch_result = redrive_batch_result
         self._discard_result = discard_result
+        self._dead_letter_entries = dead_letter_entries or []
         self.cancel_calls: list[tuple[UUID, str | None]] = []
         self.retry_calls: list[UUID] = []
         self.enqueue_calls: list[EnqueueArgs] = []
@@ -369,7 +372,7 @@ class StubBackend:
     async def list_dead_letters(
         self, filters: DeadLetterFilter, *, limit: int = 50, cursor: str | None = None
     ) -> DeadLetterPage:
-        return DeadLetterPage(entries=[], next_cursor=None)
+        return DeadLetterPage(entries=list(self._dead_letter_entries), next_cursor=None)
 
     async def redrive_dead_letters(
         self, filters: DeadLetterFilter, **kwargs: Any

@@ -183,7 +183,7 @@ def _realtime_ctx_override(
     redis_client: object | None = None,
 ) -> tuple[
     str, str
-]:  # Why: mirrors get_realtime_ctx's real signature shape (the param exists so the drift pin sees it; the None default keeps FastAPI from resolving it as a query param); the stub ignores the client - its verdict is deterministic.
+]:  # Why: replaces the whole dependency, so these parameters are never resolved; the stub ignores the client - its verdict is deterministic.
     return ("realtime", "real-time mode")
 
 

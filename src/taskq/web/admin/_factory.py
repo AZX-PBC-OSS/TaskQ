@@ -10,8 +10,9 @@ import pkgutil
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
@@ -85,47 +86,50 @@ class GZipStaticOnly(_GZipMiddleware):
 _CLOCK_OFFSET_TTL: float = 30.0
 
 
+def _app_now() -> datetime:
+    """This process's wall clock: the one read of the app time domain here."""
+    return datetime.now(UTC)
+
+
 @dataclass
 class _DbClockOffset:
-    """Measured ``database_now - app_now``, in seconds."""
+    """One admin app's measured ``database_now - app_now``, in seconds."""
 
     seconds: float = 0.0
     expires_at: float = 0.0
 
 
-_db_clock_offset = _DbClockOffset()
+async def refresh_db_clock_offset(offset: _DbClockOffset, pool: BoundedPool) -> None:
+    """Reuse a fresh *offset* for its TTL before re-measuring.
 
-
-async def refresh_db_clock_offset(pool: BoundedPool) -> None:
-    """Re-measure the app-to-database clock offset, at most once per TTL.
-
-    Installed as a router-level dependency so every admin request keeps the
-    offset fresh for the (synchronous) Jinja filter. A failed probe keeps
-    the previous offset and is logged, once per back-off window, as
-    ``admin-clock-offset-probe-failed``: a clock probe must never take
-    down a page, and a slightly stale offset is still far closer to the
-    truth than ignoring skew entirely - but every relative age on every
-    page renders against it, so a probe that keeps failing has to be
-    visible rather than silently ageing what the operator reads.
+    The offset belongs to one admin app, so an app whose probe fails keeps its
+    own previous measurement and its own back-off: another app mounted in the
+    same process keeps rendering its ages from its own probe. A failed probe is
+    logged, once per back-off window, as ``admin-clock-offset-probe-failed``: a
+    clock probe must never take down a page, and a slightly stale offset is
+    still far closer to the truth than ignoring skew entirely - but every
+    relative age on every page renders against it, so a probe that keeps
+    failing has to be visible rather than silently ageing what the operator
+    reads.
     """
     now = time.monotonic()
-    if now < _db_clock_offset.expires_at:
+    if now < offset.expires_at:
         return
     try:
-        before = datetime.now(UTC)
+        before = _app_now()
         async with pool.acquire() as conn:
             db_now: datetime = await conn.fetchval("SELECT clock_timestamp()")
-        after = datetime.now(UTC)
+        after = _app_now()
     except Exception as exc:
         # Back off for a full TTL rather than probing on every request; the
         # back-off is also what bounds this warning to one per window.
-        _db_clock_offset.expires_at = now + _CLOCK_OFFSET_TTL
+        offset.expires_at = now + _CLOCK_OFFSET_TTL
         logger.warning(
             "admin-clock-offset-probe-failed",
             error_type=type(exc).__name__,
             error=str(exc),
             retry_in_seconds=_CLOCK_OFFSET_TTL,
-            kept_offset_seconds=_db_clock_offset.seconds,
+            kept_offset_seconds=offset.seconds,
         )
         return
     # Why the midpoint: the round trip happens between the two local reads, so
@@ -134,20 +138,21 @@ async def refresh_db_clock_offset(pool: BoundedPool) -> None:
     # database this is sub-millisecond, but it costs nothing and keeps the
     # measurement honest over a slow link.
     app_now = before + (after - before) / 2
-    _db_clock_offset.seconds = (db_now - app_now).total_seconds()
-    _db_clock_offset.expires_at = now + _CLOCK_OFFSET_TTL
+    offset.seconds = (db_now - app_now).total_seconds()
+    offset.expires_at = now + _CLOCK_OFFSET_TTL
 
 
-def _db_now() -> datetime:
+def _db_now(offset: _DbClockOffset) -> datetime:
     """This process's best estimate of the database's current instant."""
-    return datetime.now(UTC) + timedelta(seconds=_db_clock_offset.seconds)
+    return _app_now() + timedelta(seconds=offset.seconds)
 
 
-def _time_ago(ts: Any) -> str:
+def _time_ago(ts: Any, offset: _DbClockOffset) -> str:
     """Return a human-readable relative time string via humanize (e.g. '2 minutes ago').
 
     Takes a database-written timestamp, which is aged against the database
-    clock rather than this process's. Anything that is not a timestamp is
+    clock of the admin app whose *offset* this filter is bound to, rather than
+    against this process's clock. Anything that is not a timestamp is
     stringified unchanged.
     """
     if ts is None or ts == "":
@@ -165,7 +170,7 @@ def _time_ago(ts: Any) -> str:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
 
-        return humanize.naturaltime(_db_now() - dt)
+        return humanize.naturaltime(_db_now(offset) - dt)
     except Exception:
         return str(ts) if ts else ","
 
@@ -184,10 +189,12 @@ def _iso_attr(ts: Any) -> str:
 # ------------------------------------------------------------------
 # Redis health cache
 #
-# Accessed only from asyncio coroutines on a single event loop ,
-# no mutex is needed (asyncio is cooperative, not preemptive).
-# A harmless double-ping can occur when two coroutines both see a
-# stale cache simultaneously; last-writer-wins, both results valid.
+# One entry per admin app, so a broken Redis on one app never decides the
+# mode another app in the same process renders. Accessed only from asyncio
+# coroutines on a single event loop , no mutex is needed (asyncio is
+# cooperative, not preemptive). A harmless double-ping can occur when two
+# coroutines of the same app both see a stale entry simultaneously;
+# last-writer-wins, both results valid.
 # ------------------------------------------------------------------
 
 _CACHE_TTL: float = 5.0
@@ -195,35 +202,33 @@ _CACHE_TTL: float = 5.0
 
 @dataclass
 class _RedisHealthCache:
+    """One admin app's cached Redis reachability verdict."""
+
     ok: bool = False
-    expires_at: float = field(default=0.0)
-
-
-_redis_health_cache = _RedisHealthCache()
+    expires_at: float = 0.0
 
 
 async def get_realtime_mode(
     redis_client: Any | None,
+    health_cache: _RedisHealthCache,
 ) -> tuple[str, str]:
-    """Return ``(realtime_mode, mode_label)`` using a 5 s server-side cache.
+    """Return ``(realtime_mode, mode_label)`` using *health_cache* (5 s TTL).
 
     realtime_mode ∈ {"realtime", "polling", "polling-degraded"}.
-    Cache is module-level, one entry covers all admin UI routes
-    on the same process.
     """
     if redis_client is None:
         return "polling", "polling mode"
     now = asyncio.get_running_loop().time()
-    if now < _redis_health_cache.expires_at:
-        ok = _redis_health_cache.ok
+    if now < health_cache.expires_at:
+        ok = health_cache.ok
     else:
         try:
             await asyncio.wait_for(redis_client.ping(), timeout=0.5)
             ok = True
         except Exception:
             ok = False
-        _redis_health_cache.ok = ok
-        _redis_health_cache.expires_at = now + _CACHE_TTL
+        health_cache.ok = ok
+        health_cache.expires_at = now + _CACHE_TTL
     if ok:
         return "realtime", "real-time mode"
     return "polling-degraded", "polling mode (Redis unavailable)"
@@ -273,21 +278,80 @@ def get_admin_pool(
     return BoundedPool(pool, acquire_timeout=settings.admin_acquire_timeout, role="admin")
 
 
-async def _refresh_clock_offset(
-    request: Request,
-    pool: BoundedPool = Depends(get_admin_pool),
-) -> None:
-    """Keep the app-to-database clock offset fresh for read-page renders.
+_CACHES_NOT_PUBLISHED: str = (
+    "admin app caches are not published on this request: the admin router's "
+    "cache dependency did not run for this route"
+)
+
+
+def _app_caches_dependency(
+    clock_offset: _DbClockOffset,
+    health_cache: _RedisHealthCache,
+) -> Callable[..., Awaitable[None]]:
+    """Build the router-level dependency that scopes one app's UI caches.
+
+    It publishes the active bundle's cache instances on the request, so every
+    route - the DLQ bulk POSTs included - resolves the exact objects the Jinja
+    ``time_ago`` filter and the mode badge read. Repeated ``setup_admin_state``
+    calls may rebuild those objects under an already-included router, so the
+    published pair takes precedence; legacy manual wiring has no published pair
+    and uses the constructing bundle's objects. Read methods then keep the clock
+    offset fresh for the (synchronous) filter; the Redis verdict is resolved on
+    demand where it is rendered.
 
     Mutation responses are redirects, JSON, or the timestamp-free error page,
     so they need no clock offset - except the two DLQ bulk POST routes, which
-    re-render the list page and refresh the offset explicitly before doing
-    so. Skipping the probe on POST also keeps each route's own input
-    validation ahead of every database checkout.
+    re-render the list page and call :func:`refresh_admin_clock_offset`
+    explicitly at their render site. Skipping the probe on POST also keeps
+    each route's own input validation ahead of every database checkout.
     """
-    if request.method not in {"GET", "HEAD"}:
-        return
-    await refresh_db_clock_offset(pool)
+
+    async def _publish(
+        request: Request,
+        pool: BoundedPool = Depends(get_admin_pool),
+    ) -> None:
+        published_offset: Any = getattr(request.app.state, "taskq_db_clock_offset", None)
+        request_offset = (
+            published_offset if isinstance(published_offset, _DbClockOffset) else clock_offset
+        )
+        published_health: Any = getattr(request.app.state, "taskq_redis_health_cache", None)
+        request_health = (
+            published_health if isinstance(published_health, _RedisHealthCache) else health_cache
+        )
+        request.state.taskq_db_clock_offset = request_offset
+        request.state.taskq_redis_health_cache = request_health
+        if request.method not in {"GET", "HEAD"}:
+            return
+        await refresh_db_clock_offset(request_offset, pool)
+
+    return _publish
+
+
+async def refresh_admin_clock_offset(request: Request, pool: BoundedPool) -> None:
+    """Re-measure this app's clock offset before a POST re-renders ages.
+
+    The router-level cache dependency skips mutation methods; a mutation that
+    answers with a rendered page (the DLQ bulk redrive/discard) calls this so
+    the ages it renders come from the same, freshly measured offset the
+    ``time_ago`` filter uses.
+    """
+    offset = getattr(request.state, "taskq_db_clock_offset", None)
+    if not isinstance(offset, _DbClockOffset):
+        raise RuntimeError(_CACHES_NOT_PUBLISHED)
+    await refresh_db_clock_offset(offset, pool)
+
+
+def get_realtime_health_cache(request: Request) -> _RedisHealthCache:
+    """Dependency: this app's Redis health cache, published by the router.
+
+    A route that reaches this without the router-level cache dependency is a
+    wiring bug: a freshly built cache would render a verdict no other route of
+    the app shares.
+    """
+    cache = getattr(request.state, "taskq_redis_health_cache", None)
+    if not isinstance(cache, _RedisHealthCache):
+        raise RuntimeError(_CACHES_NOT_PUBLISHED)
+    return cache
 
 
 def get_backend(request: Request) -> Backend | None:
@@ -428,9 +492,10 @@ def get_templates(request: Request) -> Environment:
 
 async def get_realtime_ctx(
     redis_client: Any = Depends(get_redis_client),
+    health_cache: _RedisHealthCache = Depends(get_realtime_health_cache),
 ) -> tuple[str, str]:
     """Dependency: returns (realtime_mode, mode_label) for template rendering."""
-    return await get_realtime_mode(redis_client)
+    return await get_realtime_mode(redis_client, health_cache)
 
 
 def get_base_path(request: Request) -> str:
@@ -684,6 +749,11 @@ class AdminBundle:
     ``rate_limit_registry`` scopes the registry the rate-limit/reservation
     pages read; ``None`` resolves to the module singleton (the default ,
     same-process behavior is unchanged).
+
+    ``db_clock_offset`` and ``redis_health_cache`` are this bundle's own
+    cache instances, the objects its pages render from. ``setup_admin_state``
+    publishes them on ``app.state`` so a host can inspect the live state;
+    they are the same objects the routes use, never copies.
     """
 
     router: APIRouter
@@ -693,6 +763,12 @@ class AdminBundle:
     redis_client: Any | None
     settings: TaskQSettings
     base_path: str
+    # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
+    # against `db_clock_offset`, and the mode badge's 5 s Redis verdict lives
+    # in `redis_health_cache`; both are scoped to this bundle so two admin
+    # apps in one process never share a measurement or a failure.
+    db_clock_offset: _DbClockOffset
+    redis_health_cache: _RedisHealthCache
     backend: Backend | None = None
     rate_limit_registry: RateLimitRegistry | None = None
     # The actor fire policies (cron_loop.ActorFirePolicy, structurally
@@ -790,6 +866,8 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
     app.state.taskq_templates = bundle.templates
     app.state.taskq_settings = bundle.settings
     app.state.taskq_base_path = bundle.base_path
+    app.state.taskq_db_clock_offset = bundle.db_clock_offset
+    app.state.taskq_redis_health_cache = bundle.redis_health_cache
     app.state.taskq_backend = bundle.backend
     app.state.taskq_rate_limit_registry = (
         bundle.rate_limit_registry if bundle.rate_limit_registry is not None else _rl_singleton
@@ -905,6 +983,10 @@ def create_router(
     ``"/admin"``).  It is injected as a Jinja2 global so templates can build
     prefix-safe URLs with ``{{ base_path }}/queues`` etc.
 
+    Every call returns a bundle that owns its own DB clock offset and Redis
+    health cache, so two admin apps served from one process never render
+    each other's measured skew or each other's Redis verdict.
+
     ``rate_limit_registry`` is an optional owned :class:`RateLimitRegistry`
     the admin pages read configured primitives from (e.g. the API-process
     instance in a multi-process deployment).  Default ``None`` resolves to
@@ -957,8 +1039,9 @@ def create_router(
 
     settings = TaskQSettings.load()
 
-    # Why this warning exists (the #424 pattern, admin side) and why it is
-    # conditioned on the settings: TaskQ Redis configured but this router
+    # Why this warning exists (the admin side of a Redis-required-but-absent
+    # wiring gap) and why it is conditioned on the settings: TaskQ Redis
+    # configured but this router
     # created without the client is a wiring gap - the pages render
     # polling mode and the progress stream answers 503
     # ``redis_not_configured``, so live SSE progress is simply absent
@@ -1017,6 +1100,8 @@ def create_router(
         autoescape=True,
         loader=PackageLoader("taskq.web", "templates"),
     )
+    clock_offset = _DbClockOffset()
+    health_cache = _RedisHealthCache()
     env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
     env.globals["poll_interval_ms"] = int(settings.admin_ui_polling_interval_seconds * 1000)  # pyright: ignore[reportArgumentType]  # Why: same as above; int is a valid template global.
     # Why a callable rather than a plain value: the token is per request (the
@@ -1035,7 +1120,10 @@ def create_router(
     env.globals["status_chip_classes"] = STATUS_CHIP_CLASSES  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals.
     env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]  # Why: same as above.
     env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]  # Why: same as above.
-    env.filters["time_ago"] = _time_ago
+    # Bound to this bundle's clock offset: the filter is synchronous and cannot
+    # query, so it renders ages from the offset the router-level dependency
+    # keeps fresh - the same instance, never a second copy.
+    env.filters["time_ago"] = partial(_time_ago, offset=clock_offset)
     env.filters["iso_attr"] = _iso_attr
 
     # Why router-level: the relative-time filter is synchronous and cannot
@@ -1046,13 +1134,17 @@ def create_router(
     # different story about staleness than the next. It is cached for
     # _CLOCK_OFFSET_TTL, so this is one extra query per 30 s, not per request.
     #
+    # The same dependency publishes this bundle's cache instances on the
+    # request, so a route handler resolves exactly the objects the filter and
+    # the badge read, and two apps mounted in one process never share them.
+    #
     # The principal capture sits first (where the bare auth dependency used
     # to be): it wraps that same dependency, keeps it running before every
     # page, and stores its return value on request.state.principal so the
     # mutation routes can attribute their audit rows.
     router_dependencies: list[Any] = [
         Depends(_capture_principal_dependency(auth_dependency)),
-        Depends(_refresh_clock_offset),
+        Depends(_app_caches_dependency(clock_offset, health_cache)),
     ]
     router_kwargs: dict[str, Any] = {
         "route_class": _csrf_route_class(settings),
@@ -1150,6 +1242,8 @@ def create_router(
         redis_client=redis_client,
         settings=settings,
         base_path=base_path,
+        db_clock_offset=clock_offset,
+        redis_health_cache=health_cache,
         backend=backend,
         rate_limit_registry=rate_limit_registry,
         actor_fire_policies=actor_fire_policies,

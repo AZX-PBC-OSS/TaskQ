@@ -761,11 +761,6 @@ async def test_the_mode_badge_tells_the_same_truth_as_every_other_page(
     real-time — and which therefore keeps meta-refreshing six archive
     UNION aggregates every poll interval on a healthy realtime
     deployment — is a page lying at a glance."""
-    from taskq.web.admin import _factory
-
-    _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]  # Why: the module-level 5s cache is the reset point the realtime-badge suite uses too.
-    _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
-
     schema = lab.plain_twin.schema
     pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
     try:
@@ -791,8 +786,6 @@ async def test_the_mode_badge_tells_the_same_truth_as_every_other_page(
         )
     finally:
         await pool.close()
-        _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]
-        _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_the_mode_decision_moves_the_transport_not_just_the_badge(
@@ -805,11 +798,6 @@ async def test_the_mode_decision_moves_the_transport_not_just_the_badge(
     must not be re-fetched by both transports (#337's double-fetch,
     #567's complaint); and an HX-Request poll tick returns the body
     partial alone, never the whole document."""
-    from taskq.web.admin import _factory
-
-    _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]  # Why: the module-level 5s cache is the reset point the realtime-badge suite uses too.
-    _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
-
     schema = lab.plain_twin.schema
     pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
     try:
@@ -852,8 +840,6 @@ async def test_the_mode_decision_moves_the_transport_not_just_the_badge(
         assert 'id="insights-body"' in tick.text, "the poll swaps the body partial"
     finally:
         await pool.close()
-        _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]
-        _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
 
 
 # ── The poll tick's contract: the fragment is the page's body ────────────
@@ -871,11 +857,6 @@ async def test_a_parametrised_page_poll_keeps_its_selections_and_its_transport(
     fragment branch binds the identical context), and the fragment must
     carry the poll attributes again — the outerHTML self-replacement
     idiom: the transport survives its own swap, tick after tick."""
-    from taskq.web.admin import _factory
-
-    _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]  # Why: the module-level 5s cache is the reset point the realtime-badge suite uses too.
-    _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
-
     schema = lab.plain_twin.schema
     pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
     try:
@@ -941,8 +922,6 @@ async def test_a_parametrised_page_poll_keeps_its_selections_and_its_transport(
         )
     finally:
         await pool.close()
-        _factory._redis_health_cache.ok = False  # pyright: ignore[reportPrivateUsage]
-        _factory._redis_health_cache.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]
 
 
 # ── Attack 5: the template's injection surface ──────────────────────────

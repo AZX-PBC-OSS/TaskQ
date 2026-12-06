@@ -15,11 +15,12 @@ outcome is unchanged. Skew direction cheat-sheet (S = python - server):
                  stretched, jobs linger past deadlines.
 """
 
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 from taskq.backend.clock import Clock
 
-__all__ = ["SkewedClock"]
+__all__ = ["SkewedClock", "app_clock_ahead"]
 
 
 class SkewedClock:
@@ -38,3 +39,14 @@ class SkewedClock:
 
     def monotonic(self) -> float:
         return self._base.monotonic()
+
+
+def app_clock_ahead(skew: timedelta) -> Callable[[], datetime]:
+    """A wall-clock read running *skew* ahead of the real clock.
+
+    Patch it over a module's clock seam to diverge that module's app clock
+    from the database's, the way ntp drift or a paused vm does - without
+    touching the ``datetime`` class the module also type-checks timestamps
+    against.
+    """
+    return lambda: datetime.now(UTC) + skew
