@@ -315,7 +315,10 @@ async def _await_leader(fleet: _AssembledFleet) -> None:
         )
 
     await wait_for_condition(
-        _settled, description="the maintenance leadership settling", timeout=60.0
+        _settled,
+        description="the maintenance leadership settling",
+        timeout=60.0,
+        poll_interval=0.05,
     )
 
 
@@ -386,38 +389,81 @@ def _open_fleet(
 # ── the idle window ────────────────────────────────────────────────────
 
 
-async def _last_seen(fleet: _AssembledFleet) -> dict[UUID, datetime]:
-    """Each worker's server-stamped liveness beat, keyed by worker id."""
+@dataclass(frozen=True, slots=True)
+class _IdleBeatObservation:
+    """One committed ``workers.metadata -> 'loop_idle'`` snapshot."""
+
+    samples: int
+    samples_parked: int
+    window_seconds: float
+
+
+async def _worker_heartbeats(
+    fleet: _AssembledFleet,
+) -> dict[UUID, tuple[datetime, _IdleBeatObservation | None]]:
+    """Each worker's server-stamped liveness beat and published ``loop_idle`` window."""
     rows = await fleet.conn.fetch(
-        f'SELECT id, last_seen_at FROM "{fleet.schema}".workers'  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        f"SELECT id, last_seen_at, "  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        "       (metadata -> 'loop_idle' ->> 'samples')::int AS samples, "
+        "       (metadata -> 'loop_idle' ->> 'samples_parked')::int AS samples_parked, "
+        "       (metadata -> 'loop_idle' ->> 'window_seconds')::float8 AS window_seconds "
+        f'FROM "{fleet.schema}".workers'
     )
-    return {row["id"]: row["last_seen_at"] for row in rows}
+    out: dict[UUID, tuple[datetime, _IdleBeatObservation | None]] = {}
+    for row in rows:
+        samples = row["samples"]
+        idle = (
+            _IdleBeatObservation(
+                samples=int(samples),
+                samples_parked=int(row["samples_parked"]),
+                window_seconds=float(row["window_seconds"]),
+            )
+            if samples is not None
+            else None
+        )
+        out[row["id"]] = (row["last_seen_at"], idle)
+    return out
 
 
-async def _await_idle_beats(fleet: _AssembledFleet, beats: int) -> None:
-    """Wait until every worker's liveness write has landed *beats* times.
+async def _await_idle_beats(
+    fleet: _AssembledFleet, beats: int
+) -> dict[UUID, dict[datetime, _IdleBeatObservation]]:
+    """Wait until every worker's liveness write has landed *beats* times, collecting
+    every distinct committed ``loop_idle`` window observed across that span.
 
-    The workers' own server-timestamped ``last_seen_at`` is the clock: a
-    worker whose loop died stops advancing it, so a stalled fleet fails here
-    naming the wait, never silently passes a fixed sleep.
+    The workers' own server-timestamped ``last_seen_at`` is both the clock and the
+    deduplication key. Polling at half ``_HEARTBEAT_INTERVAL`` observes every
+    committed beat without double-counting and avoids saturating the shared
+    event loop and Postgres with 100 Hz queries while measuring whether that
+    loop is idle.
     """
     window = timedelta(seconds=beats * _HEARTBEAT_INTERVAL)
-    baseline = await _last_seen(fleet)
+    initial = await _worker_heartbeats(fleet)
+    baseline = {worker_id: seen_at for worker_id, (seen_at, _) in initial.items()}
     assert set(baseline) == {worker.worker_id for worker in fleet.workers}, (
         "fixture broken: the workers rows are not the ones this fleet booted"
     )
+    observed: dict[UUID, dict[datetime, _IdleBeatObservation]] = {
+        worker.worker_id: {} for worker in fleet.workers
+    }
 
     async def _advanced() -> bool:
-        latest = await _last_seen(fleet)
+        latest = await _worker_heartbeats(fleet)
+        for worker_id, (seen_at, idle) in latest.items():
+            if worker_id in observed and seen_at > baseline[worker_id] and idle is not None:
+                observed[worker_id][seen_at] = idle
         return all(
-            latest[worker_id] - started_at >= window for worker_id, started_at in baseline.items()
+            latest[worker_id][0] - started_at >= window
+            for worker_id, started_at in baseline.items()
         )
 
     await wait_for_condition(
         _advanced,
         description=f"{beats} idle heartbeat beats on every worker",
         timeout=window.total_seconds() * 4 + 30.0,
+        poll_interval=_HEARTBEAT_INTERVAL / 2,
     )
+    return observed
 
 
 async def _loop_idle_window(
@@ -465,7 +511,7 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
             runtime.label: len(recorders[runtime.label].beats) for runtime in fleet.workers
         }
 
-        await _await_idle_beats(fleet, _IDLE_BEATS)
+        observed_idle = await _await_idle_beats(fleet, _IDLE_BEATS)
 
         for runtime in fleet.workers:
             completed_beats = recorders[runtime.label].beats[settled_beats[runtime.label] : -1]
@@ -490,18 +536,35 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
             assert idle is not None and idle["samples"] is not None, (
                 f"{runtime.label} published no loop_idle window from its idle heartbeats"
             )
-            assert idle["samples"] >= 2, (
-                f"{runtime.label}'s loop_idle window covers only {idle['samples']} watchdog "
+            assert idle["samples"] >= 1, (
+                f"{runtime.label}'s latest loop_idle window covers {idle['samples']} watchdog "
                 "samples: the heartbeat is not publishing the idle telemetry it drains"
             )
             assert idle["window_seconds"] > 0.0
-            assert idle["samples_parked"] >= 1, (
+
+            windows = observed_idle[runtime.worker_id]
+            assert len(windows) >= _IDLE_BEATS // 2, (
+                f"{runtime.label} published only {len(windows)} distinct loop_idle windows "
+                f"across the {_IDLE_BEATS}-beat idle span"
+            )
+            assert all(w.samples >= 1 and w.window_seconds > 0.0 for w in windows.values()), (
+                f"{runtime.label} published a degenerate loop_idle window: {list(windows.values())}"
+            )
+            total_samples = sum(w.samples for w in windows.values())
+            total_parked = sum(w.samples_parked for w in windows.values())
+            assert total_samples >= _IDLE_BEATS * 2, (
+                f"{runtime.label}'s idle window accumulated only {total_samples} watchdog samples "
+                f"across {len(windows)} beats"
+            )
+            assert total_parked >= 1, (
                 f"{runtime.label}'s idle window never observed the loop thread parked: "
                 "loop_idle is not describing an idle worker"
             )
-            assert idle["idle_fraction"] >= 0.5, (
-                f"{runtime.label}'s idle_fraction is {idle['idle_fraction']}: an idle worker's "
-                "loop thread is parked for most of the window"
+            idle_fraction = total_parked / total_samples
+            assert idle_fraction >= 0.5, (
+                f"{runtime.label}'s aggregate idle_fraction is {idle_fraction:.3f} "
+                f"({total_parked}/{total_samples} samples across {len(windows)} beats): "
+                "an idle worker's loop thread is parked for most of the window"
             )
 
         leader_ages = leader.deps.liveness.ages()
@@ -593,6 +656,7 @@ async def _await_liveness_only_beats(recorder: _PerBeatStatementRecorder, count:
         ),
         description=f"{count} consecutive heartbeat beats that owe no job statements",
         timeout=60.0,
+        poll_interval=0.1,
     )
 
 
@@ -648,12 +712,14 @@ async def test_scheduled_promotion_runs_its_queue_and_returns_the_worker_to_idle
                     lambda: _running_job_has_durable_progress(fleet, job_id),
                     description="the running job's progress reaching Postgres before completion",
                     timeout=15.0,
+                    poll_interval=0.05,
                 )
                 held_from_beat = len(recorder.beats)
                 await wait_for_condition(
                     lambda: len(recorder.beats) >= held_from_beat + 3,
                     description="two complete heartbeat transactions during the held job",
                     timeout=30.0,
+                    poll_interval=0.1,
                 )
                 # A third acquire proves the preceding two ticks finished; the
                 # recorder appends a beat when its connection is acquired.
@@ -680,6 +746,7 @@ async def test_scheduled_promotion_runs_its_queue_and_returns_the_worker_to_idle
                 lambda: _job_has_status(fleet, job_id, "succeeded"),
                 description="the promoted alpha job reaching succeeded",
                 timeout=30.0,
+                poll_interval=0.05,
             )
 
         await _await_liveness_only_beats(recorder, 4)
@@ -758,7 +825,9 @@ async def test_leader_shutdown_promotes_the_follower_and_keeps_scheduled_work_fl
             return holder == survivor.worker_id
 
         await wait_for_condition(
-            _row_names_survivor, description="the lease row naming the successor"
+            _row_names_survivor,
+            description="the lease row naming the successor",
+            poll_interval=0.05,
         )
         await wait_for_condition(
             lambda: len(survivor.backend._wf_emit_capacity_subscribers) == 1,
@@ -798,13 +867,18 @@ async def test_leader_shutdown_promotes_the_follower_and_keeps_scheduled_work_fl
             )
             return bool(rows == 0)
 
-        await wait_for_condition(_worker_row_gone, description="the retired worker's row deleted")
+        await wait_for_condition(
+            _worker_row_gone,
+            description="the retired worker's row deleted",
+            poll_interval=0.05,
+        )
 
         job_id = await _enqueue_scheduled(survivor, marker="after-failover")
         await wait_for_condition(
             lambda: _job_has_status(fleet, job_id, "succeeded"),
             description="a scheduled job promoted by the new leader and executed",
             timeout=30.0,
+            poll_interval=0.05,
         )
         attempt_worker = await fleet.conn.fetchval(
             f'SELECT worker_id FROM "{fleet.schema}".job_attempts WHERE job_id = $1 '  # noqa: S608  # Why: schema is the fixture's generated identifier.
