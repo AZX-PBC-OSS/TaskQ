@@ -396,48 +396,81 @@ non-retryable verdict even when the built-in is composed in. The override sets
 spends no attempt budget, raise `RetryAfter(delay, consume_budget=False)` from the actor
 body instead ([§9](#9-control-flow-signals)).
 
-**The claim is configurable: `make_rate_limit_aware_classifier(claim_kind=...)`.** The
-built-in is the factory's `claim_kind="indefinite"` instance, kept as a module-level name
-so existing registrations are untouched. The factory accepts:
+**The claim is configurable: `make_rate_limit_aware_classifier(claim_kind=..., *, max_rate_limited_attempts=...)`.** The
+built-in is the factory's `claim_kind="indefinite"` instance with no attempt ceiling, kept
+as a module-level name so existing registrations are untouched. The factory accepts:
 
-- `claim_kind="indefinite"` (default) — the built-in exactly as documented here;
+- `claim_kind="indefinite"` (default) — the built-in as documented here; optionally pair
+  with `max_rate_limited_attempts=N` (keyword-only positive `int`, `>= 1`) to cap how many
+  1-based attempts receive `kind="indefinite"` before falling back to the actor's static
+  `RetryPolicy`;
 - `claim_kind="transient"` — `RetryOverride(kind="transient")`, `delay=hint` when the
   server sent one: `max_attempts` stays the stopper and the hint sets *when* within it —
   the bounded AND server-honoring shape;
 - `claim_kind=None` — the classifier never claims: the identity for composition.
 
-Validation is at construction: a `claim_kind` outside the three modes raises `ValueError`
-(fail loud at build time, never a silently-misclaiming classifier at override time). The
-recognition surface, the hint parsing, the garbage rules, and the bounds are identical for
-every mode — only the kind stamped on the override changes:
+Validation is at construction: a `claim_kind` outside the three modes, a non-int / `bool`
+/ `< 1` `max_rate_limited_attempts`, or passing `max_rate_limited_attempts` with
+`claim_kind="transient"` or `claim_kind=None` raises `ValueError` (fail loud at build time,
+never a silently-misclaiming classifier at override time). The recognition surface, the
+hint parsing, the garbage rules, and the bounds are identical for every mode — only the
+kind stamped on the override changes:
 
 | `claim_kind` | Override on a claimed signal | What bounds it | The haunt hazard (per mode) |
 |---|---|---|---|
-| `"indefinite"` (default) | `kind="indefinite"`, `delay=hint` when present | `schedule_to_close` — the delay schedules *when*, never *whether* | a `transient` actor has no `schedule_to_close` (a `time_budget` is only honored for an `indefinite`-declared policy), so a sustained 429 storm retries the job forever — a deadline is REQUIRED in this mode |
+| `"indefinite"` (default) | `kind="indefinite"`, `delay=hint` when present (falls back to `kind=None`, keeping `delay=hint`, once `attempt >= max_rate_limited_attempts`) | `schedule_to_close`, or `max_rate_limited_attempts` (when set) — the delay schedules *when*, never *whether* | without a deadline or `max_rate_limited_attempts`, a `transient` actor has no `schedule_to_close` (a `time_budget` is only honored for an `indefinite`-declared policy), so a sustained 429 storm retries the job forever |
 | `"transient"` | `kind="transient"`, `delay=hint` when present | `max_attempts` — the budget stays the stopper; the hint sets *when* | none: the budget terminates the storm even with no deadline |
 | `None` | never claims | the declared policy governs everything | none: the classifier contributes no claims to compose over |
 
-!!! danger "The override's only stopping condition is a deadline — give the job one"
-    `kind="indefinite"` has no attempt ceiling. Its single stopping condition is the job's
-    `schedule_to_close`, arbitrated in SQL — and **a `transient` actor never has one**:
+**Attempt-ceiling semantics (`max_rate_limited_attempts`).** Attempt numbers are 1-based,
+matching `RetryClassifier` (the first failure is `attempt=1`, and a `transient` policy
+retries while `attempt < max_attempts` and fails at `attempt >= max_attempts`):
+
+- While `attempt < max_rate_limited_attempts`, a recognized rate-limit exception returns
+  `RetryOverride(kind="indefinite", delay=hint)` (or `delay=None` if no usable hint is
+  present), bypassing `max_attempts`.
+- Once `attempt >= max_rate_limited_attempts`, a recognized rate-limit exception returns
+  `RetryOverride(kind=None, delay=hint)`: the advertised `Retry-After` delay is still
+  honored, while `kind=None` delegates retry-budget accounting back to the actor's static
+  `RetryPolicy`. On a `transient` actor with `max_attempts=3` and
+  `max_rate_limited_attempts=10`, a permanently rate-limited job retries through attempts
+  1–9 and fails visibly on attempt 10 instead of retrying forever. If the static policy
+  still has budget remaining (`max_attempts > max_rate_limited_attempts`), those remaining
+  attempts still retry and still honor the parsed `Retry-After` delay.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import actor, make_rate_limit_aware_classifier
+from taskq.retry import RetryPolicy
+
+
+@actor(
+    retry=RetryPolicy(kind="transient", max_attempts=3),
+    retry_classifier=make_rate_limit_aware_classifier(max_rate_limited_attempts=10),
+)
+async def call_rate_limited_api(payload: Payload) -> Result: ...
+```
+
+!!! danger "Without a ceiling or deadline, `kind="indefinite"` retries forever"
+    `kind="indefinite"` has no attempt ceiling by default. Its stopping condition is the
+    job's `schedule_to_close`, arbitrated in SQL — and **a `transient` actor never has one**:
     `retry.time_budget` is only stamped as a `schedule_to_close` for actors declared
     `kind="indefinite"` (setting it on a `transient` actor warns `actor-config-time-budget-ignored`
     at registration and is dropped at enqueue), so a `transient` job's
     `schedule_to_close` is `NULL` unless a per-enqueue `schedule_to_close=` was passed.
     A `NULL` deadline never trips the deadline sweep and never blocks dispatch. Composing
-    this built-in into a `transient` actor therefore means: a sustained 429 storm retries
-    that job **forever** — unbounded attempts *and* unbounded wall-clock time, with no
-    warning at registration (the declared kind is `transient`, so
+    the uncapped built-in into a `transient` actor therefore means: a sustained 429 storm
+    retries that job **forever** — unbounded attempts *and* unbounded wall-clock time, with
+    no warning at registration (the declared kind is `transient`, so
     `actor-config-indefinite-no-budget` cannot fire) and no warning at override time. The
     example at the top of this section is exactly this configuration. Give such an actor a
-    stopping condition: declare it `kind="indefinite"` with a `retry.time_budget` (the
-    deadline then exists and the registration warning stays honest), bound the 429s with a
-    domain classifier registered *before* the built-in (e.g. override to `transient` past
-    a budget you track yourself), or pass `schedule_to_close=` per enqueue (deprecated
-    form). There is a fourth remedy, purpose-built: build the built-in's bounded variant —
-    `make_rate_limit_aware_classifier(claim_kind="transient")` — bounded AND
-    server-honoring: `max_attempts` stays the stopper, the hint sets when, and the
-    recognition/parsing/bounds are exactly the built-in's (see the knob table above).
+    stopping condition: cap the indefinite override with
+    `make_rate_limit_aware_classifier(max_rate_limited_attempts=...)` (keeps `Retry-After`
+    honoring and fails visibly once the ceiling is reached), use the bounded transient mode
+    `make_rate_limit_aware_classifier(claim_kind="transient")` (`max_attempts` stays the
+    stopper while still honoring the server's hint), declare the actor `kind="indefinite"`
+    with a `retry.time_budget` (the deadline then exists and the registration warning stays
+    honest), bound the 429s with a domain classifier registered *before* the built-in, or
+    pass `schedule_to_close=` per enqueue.
 
 ### Sniffing the server's hint: `Retry-After` / `X-Retry-After`
 
@@ -647,9 +680,12 @@ place here:
    `RetryOverride(kind="transient")`: the declared `max_attempts` governs and the
    job dies when the budget does — bounded, never indefinite. (Composed with the
    built-in anyway, order decides: the taxonomy must come first, or the built-in's
-   `indefinite` claim wins the 429. The purpose-built form of this route is the
-   built-in's own bounded mode — `make_rate_limit_aware_classifier(claim_kind="transient")`
-   — which needs no composition order argument and keeps the hint sniffing.)
+   `indefinite` claim wins the 429. The purpose-built forms of this route are
+   `make_rate_limit_aware_classifier(claim_kind="transient")` (use `max_attempts`
+   directly) or `make_rate_limit_aware_classifier(max_rate_limited_attempts=...)`
+   (allow extra rate-limited attempts up to a finite ceiling before delegating back
+   to the static policy) — both need no composition-order argument and keep `Retry-After`
+   hint sniffing.)
 
 3. **Fence with your own classifier first.** Composition order is the general
    escape: register a classifier that claims 429s however you like — your own

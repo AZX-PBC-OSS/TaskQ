@@ -984,15 +984,19 @@ def rate_limit_aware_classifier(
     deadline still fails the job terminally in the deadline path. Give
     the actor a stopping condition: declare it ``kind="indefinite"`` with
     a ``time_budget``, put a domain classifier before this one that
-    bounds the 429s, pass a per-enqueue ``schedule_to_close``, or use the
-    factory's bounded mode —
-    :func:`make_rate_limit_aware_classifier(claim_kind="transient")`
-    keeps ``max_attempts`` as the stopper while still honoring the
+    bounds the 429s, pass a per-enqueue ``schedule_to_close``, cap the
+    indefinite override with
+    :func:`make_rate_limit_aware_classifier(max_rate_limited_attempts=...)`,
+    or use the factory's bounded mode —
+    :func:`make_rate_limit_aware_classifier(claim_kind="transient")` —
+    which keeps ``max_attempts`` as the stopper while still honoring the
     server's hint.
 
     This built-in is the ``claim_kind="indefinite"`` instance of
     :func:`make_rate_limit_aware_classifier`, the factory for consumers
-    whose intent differs: ``claim_kind="transient"`` for 429 → BOUNDED
+    whose intent differs: ``max_rate_limited_attempts`` to cap how many
+    1-based attempts receive ``kind="indefinite"`` before delegating back
+    to the static policy, ``claim_kind="transient"`` for 429 → BOUNDED
     retry (the server's hint honored, ``max_attempts`` the stopper), and
     ``claim_kind=None`` for a never-claiming identity that slots into a
     composition unchanged.
@@ -1008,28 +1012,37 @@ def rate_limit_aware_classifier(
     ``datetime.now(UTC)`` — this is the module's one clock read,
     never touched on the miss path.
     """
-    return _rate_limit_claim(exception, claim_kind="indefinite", now=now)
+    return _rate_limit_claim(exception, attempt, claim_kind="indefinite", now=now)
 
 
 def _rate_limit_claim(
     exception: BaseException,
+    attempt: int,
     *,
     claim_kind: Literal["indefinite", "transient"] | None,
+    max_rate_limited_attempts: int | None = None,
     now: datetime | None,
 ) -> RetryOverride | None:
     """The one claim implementation behind the built-in and the factory:
     recognition, hint sniffing, and parsing are SHARED (never forked per
-    mode) — ``claim_kind`` only decides the kind stamped on the override.
-    A ``None`` claim kind claims nothing, the identity for composition.
+    mode) — ``claim_kind`` and ``max_rate_limited_attempts`` only decide
+    the kind stamped on the override. A ``None`` claim kind claims
+    nothing, the identity for composition.
     """
     if claim_kind is None:
         # The identity mode: no claims, so a composition slot holding
         # this classifier behaves exactly like an empty slot.
         return None
 
+    effective_kind: RetryKind | None = (
+        None
+        if max_rate_limited_attempts is not None and attempt >= max_rate_limited_attempts
+        else claim_kind
+    )
+
     if isinstance(exception, ReservationUnavailable):
         if exception.source == "rate_limit":
-            return RetryOverride(kind=claim_kind)
+            return RetryOverride(kind=effective_kind)
         return None
 
     status = _extract_http_status(exception)
@@ -1042,12 +1055,14 @@ def _rate_limit_claim(
     if header is not None:
         delay = _parse_retry_after(header, now=now if now is not None else datetime.now(UTC))
         if delay is not None:
-            return RetryOverride(kind=claim_kind, delay=delay)
-    return RetryOverride(kind=claim_kind)
+            return RetryOverride(kind=effective_kind, delay=delay)
+    return RetryOverride(kind=effective_kind)
 
 
 def make_rate_limit_aware_classifier(
     claim_kind: Literal["indefinite", "transient"] | None = "indefinite",
+    *,
+    max_rate_limited_attempts: int | None = None,
 ) -> RetryClassifierHook:
     """Build a rate-limit classifier whose CLAIM is configurable — the
     factory behind :func:`rate_limit_aware_classifier` (which is exactly
@@ -1066,13 +1081,13 @@ def make_rate_limit_aware_classifier(
     ================  =============================================  =============================================  =========================================
     ``claim_kind``    Override on a claimed signal                   What bounds it                                 The haunt hazard (per mode)
     ================  =============================================  =============================================  =========================================
-    ``"indefinite"``  ``RetryOverride(kind="indefinite")``,          ``schedule_to_close`` — the delay schedules    A ``transient`` actor has no
-                      ``delay=hint`` when the server sent one        *when*, never *whether*: a deadline is         ``schedule_to_close`` (``time_budget`` is
-                                                                     REQUIRED. Declare the actor                    only honored for an ``indefinite``-declared
-                                                                     ``kind="indefinite"`` with a ``time_budget``,  policy), so a sustained 429 storm retries
-                                                                     or pass ``schedule_to_close=`` per enqueue.    the job FOREVER — no attempt ceiling, no
-                                                                                                                    deadline. This mode's intent is "wait it
-                                                                                                                    out"; a stopping condition must exist.
+    ``"indefinite"``  ``RetryOverride(kind="indefinite")``,          ``schedule_to_close``, or                      Without a deadline or
+                      ``delay=hint`` when the server sent one        ``max_rate_limited_attempts`` (when set)       ``max_rate_limited_attempts``, a
+                      (falls back to ``kind=None`` once              — the delay schedules *when*, never *whether*  ``transient`` actor has no
+                      ``attempt >= max_rate_limited_attempts``)                                                     ``schedule_to_close`` (``time_budget`` is
+                                                                                                                    only honored for an ``indefinite``-declared
+                                                                                                                    policy), so a sustained 429 storm retries
+                                                                                                                    the job FOREVER.
     ``"transient"``   ``RetryOverride(kind="transient")``,           ``max_attempts`` — the budget STAYS the        None: the attempt budget terminates the
                       ``delay=hint`` when the server sent one        stopper; the hint (when present) sets          storm even with no deadline. The intent
                                                                      *when* within it. The bounded and              this mode exists for: "429 → bounded
@@ -1081,6 +1096,36 @@ def make_rate_limit_aware_classifier(
                       input                                          (the identity for composition)                 to compose over; it only reserves the
                                                                                                                     recognition surface for future modes.
     ================  =============================================  =============================================  =========================================
+
+    ``max_rate_limited_attempts`` (keyword-only, optional positive ``int``):
+    bounds how many 1-based attempts receive ``kind="indefinite"`` before
+    delegating retry-kind accounting back to the actor's static
+    :class:`RetryPolicy`. Valid only with ``claim_kind="indefinite"``;
+    passing a non-int, ``bool``, value ``< 1``, or pairing it with
+    ``claim_kind="transient"`` or ``claim_kind=None`` raises ``ValueError``
+    at construction time.
+
+    Attempt numbering matches :meth:`RetryClassifier.classify` (1-based:
+    the first failure is ``attempt=1``, and a ``transient`` policy retries
+    while ``attempt < max_attempts`` and fails at ``attempt >= max_attempts``):
+
+    * While ``attempt < max_rate_limited_attempts``, a claimed signal
+      returns ``RetryOverride(kind="indefinite", delay=hint)`` (or
+      ``delay=None`` when no usable hint is present), bypassing the static
+      attempt budget.
+    * Once ``attempt >= max_rate_limited_attempts``, a claimed signal
+      returns ``RetryOverride(kind=None, delay=hint)``: any parsed
+      ``Retry-After`` delay is still honored, while ``kind=None`` lets the
+      actor's static ``RetryPolicy`` decide whether to retry or fail. On a
+      ``transient`` actor with ``max_attempts <= max_rate_limited_attempts``,
+      a permanently rate-limited job makes exactly
+      ``max_rate_limited_attempts`` total attempts and then fails visibly
+      instead of retrying forever. On a ``transient`` actor with
+      ``max_attempts > max_rate_limited_attempts``, the remaining static
+      attempts still retry and still honor the parsed ``Retry-After`` delay.
+    * When ``max_rate_limited_attempts is None`` (default), the verdict
+      does not depend on ``attempt`` and behavior is identical to
+      :func:`rate_limit_aware_classifier`.
 
     Validation is at construction: a ``claim_kind`` outside the three
     modes raises ``ValueError`` here — fail loud at build time, never a
@@ -1093,27 +1138,46 @@ def make_rate_limit_aware_classifier(
 
     The returned hook carries the built-in's injectable ``now``
     (keyword-only, defaulting to the real clock) so tests and custom
-    clock domains can test HTTP-date parsing deterministically. The ``attempt``
-    argument is required by the :data:`RetryClassifierHook` protocol and is
-    deliberately unread — the verdict never depends on the attempt count.
+    clock domains can test HTTP-date parsing deterministically.
 
-    Why the transient mode exists: the built-in's indefinite claim is
-    a hazard for a ``transient`` actor with no ``time_budget``
-    (see ``docs/guides/retries.md``). A consumer who wants 429 → BOUNDED retry must
-    not have to hand-roll a classifier to say so — build this mode, keep
-    the shared parsing and bounds, and ``max_attempts`` does the
-    stopping.
+    Why the transient mode and attempt ceiling exist: the built-in's
+    unbounded indefinite claim is a hazard for a ``transient`` actor with
+    no ``time_budget`` (see ``docs/guides/retries.md``). Consumers who want
+    429s to retry past ``max_attempts`` up to a finite ceiling pass
+    ``max_rate_limited_attempts=N``; consumers who want ``max_attempts``
+    itself as the stopper pass ``claim_kind="transient"``. Both keep the
+    shared recognition, hint parsing, and bounds.
 
     Example::
 
+        capped_rate_limit = make_rate_limit_aware_classifier(
+            max_rate_limited_attempts=10,
+        )
         bounded_rate_limit = make_rate_limit_aware_classifier(claim_kind="transient")
-        compose_retry_classifiers(my_domain_classifier, bounded_rate_limit)
+        compose_retry_classifiers(my_domain_classifier, capped_rate_limit)
     """
     if claim_kind not in ("indefinite", "transient", None):
         raise ValueError(
             f"claim_kind must be 'indefinite', 'transient', or None, got {claim_kind!r}; "
             "a typo would silently misclaim every 429 the classifier sees"
         )
+    if max_rate_limited_attempts is not None:
+        if isinstance(max_rate_limited_attempts, bool) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers bypassing static types; bool is an int subclass and must not pass as 1/0.
+            max_rate_limited_attempts, int
+        ):
+            raise ValueError(
+                "max_rate_limited_attempts must be a positive int or None, "
+                f"got {type(max_rate_limited_attempts).__name__}"
+            )
+        if max_rate_limited_attempts < 1:
+            raise ValueError(
+                f"max_rate_limited_attempts must be >= 1, got {max_rate_limited_attempts}"
+            )
+        if claim_kind != "indefinite":
+            raise ValueError(
+                "max_rate_limited_attempts is only valid with claim_kind='indefinite', "
+                f"got claim_kind={claim_kind!r}"
+            )
 
     def classify(
         exception: BaseException,
@@ -1121,7 +1185,13 @@ def make_rate_limit_aware_classifier(
         *,
         now: datetime | None = None,
     ) -> RetryOverride | None:
-        return _rate_limit_claim(exception, claim_kind=claim_kind, now=now)
+        return _rate_limit_claim(
+            exception,
+            attempt,
+            claim_kind=claim_kind,
+            max_rate_limited_attempts=max_rate_limited_attempts,
+            now=now,
+        )
 
     return classify
 
@@ -1357,9 +1427,10 @@ class RetryClassifier:
         softened. ``jitter=0.0`` remains the identity on both paths.
         """
         if override_delay is not None:
-            cap_s = max_retry_backoff.total_seconds()
-            raw_s = min(override_delay.total_seconds(), cap_s)
-            delay = timedelta(seconds=raw_s)
+            # Clamp directly on timedelta rather than round-tripping through
+            # float seconds: timedelta.max.total_seconds() rounds up past
+            # timedelta's maximum representable day count and raises OverflowError.
+            delay = min(override_delay, max_retry_backoff)
         else:
             delay = compute_backoff(policy, attempt, max_retry_backoff=max_retry_backoff)
         # The monopolisation floor the deferral arms apply at their writes

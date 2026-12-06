@@ -25,27 +25,35 @@ grammar deliberately stays closed).
 """
 
 import email.utils
+import itertools
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from taskq._ids import new_job_id
+from taskq.backend._protocol import EnqueueArgs
 from taskq.constants import MIN_DEFERRAL_INTERVAL
 from taskq.exceptions import ReservationUnavailable
 from taskq.retry import (
     Fail,
     JobRetryState,
     Retry,
+    RetryClassifier,
     RetryClassifierHook,
     RetryKind,
     RetryOverride,
     RetryPolicy,
+    compose_retry_classifiers,
     decide_after_failure,
     make_rate_limit_aware_classifier,
     rate_limit_aware_classifier,
 )
-from taskq.testing.actor import StubActorConfig
+from taskq.testing.actor import EmptyPayload, StubActorConfig
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -689,3 +697,263 @@ def test_property_any_header_value_never_crashes_and_stays_finite(value: str) ->
     assert result is not None, "a claimed 429 must always classify"
     assert result.kind == "indefinite"
     assert result.delay is None or (result.delay > timedelta(0) and result.delay <= timedelta.max)
+
+
+# ── max_rate_limited_attempts: bounded ceiling on indefinite claims ──
+
+
+@pytest.mark.parametrize(
+    "bad_cap",
+    [True, False, 0, -1, -100, 1.5, "3", object()],
+    ids=["true", "false", "zero", "neg-one", "neg-hundred", "float", "str", "object"],
+)
+def test_max_rate_limited_attempts_rejects_invalid_values(bad_cap: object) -> None:
+    """Construction rejects bool, non-int, zero, and negative attempt ceilings."""
+    with pytest.raises(ValueError, match="max_rate_limited_attempts"):
+        make_rate_limit_aware_classifier(
+            max_rate_limited_attempts=bad_cap  # type: ignore[arg-type]  # Why: exercising runtime validation against off-contract types
+        )
+
+
+@pytest.mark.parametrize(
+    "claim_kind",
+    ["transient", None],
+    ids=["transient-with-ceiling", "none-with-ceiling"],
+)
+def test_max_rate_limited_attempts_rejects_non_indefinite_claim_kind(
+    claim_kind: Literal["transient"] | None,
+) -> None:
+    """A ceiling on indefinite overrides is contradictory with transient or None modes."""
+    with pytest.raises(ValueError, match="max_rate_limited_attempts"):
+        make_rate_limit_aware_classifier(claim_kind=claim_kind, max_rate_limited_attempts=5)
+
+
+def test_max_rate_limited_attempts_is_keyword_only() -> None:
+    """max_rate_limited_attempts must be passed by keyword so call sites stay explicit."""
+    with pytest.raises(TypeError):
+        make_rate_limit_aware_classifier("indefinite", 5)  # type: ignore[misc]  # Why: exercising keyword-only signature enforcement
+
+
+def test_ceiling_hook_returns_indefinite_below_and_none_kind_at_or_past_ceiling() -> None:
+    """1-based attempt boundary on the hook directly: attempts < N get
+    kind='indefinite'; attempts >= N fall back to kind=None while preserving
+    any parsed Retry-After delay."""
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=3)
+    with_hint = _with_retry_after("45")
+    without_hint = _HttpxStyleError(429)
+
+    for attempt in (1, 2):
+        assert capped(with_hint, attempt) == RetryOverride(
+            kind="indefinite", delay=timedelta(seconds=45)
+        )
+        assert capped(without_hint, attempt) == RetryOverride(kind="indefinite")
+
+    for attempt in (3, 4, 20):
+        assert capped(with_hint, attempt) == RetryOverride(kind=None, delay=timedelta(seconds=45))
+        assert capped(without_hint, attempt) == RetryOverride(kind=None)
+
+
+def test_ceiling_applies_to_all_recognized_signals_and_ignores_others() -> None:
+    """Every recognized rate-limit signal respects the ceiling, while
+    unrecognized exceptions continue to return None at every attempt."""
+
+    class RateLimitError(Exception):
+        def __init__(self, headers: dict[str, str] | None = None) -> None:
+            self.headers = headers if headers is not None else {}
+            super().__init__("rate limited")
+
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=2)
+    sdk_exc = RateLimitError({"Retry-After": "15"})
+    lib_exc = ReservationUnavailable("partner-api", timedelta(seconds=10), source="rate_limit")
+    slot_exc = ReservationUnavailable("pool", timedelta(seconds=10), source="reservation")
+
+    assert capped(sdk_exc, 1) == RetryOverride(kind="indefinite", delay=timedelta(seconds=15))
+    assert capped(sdk_exc, 2) == RetryOverride(kind=None, delay=timedelta(seconds=15))
+    assert capped(lib_exc, 1) == RetryOverride(kind="indefinite")
+    assert capped(lib_exc, 2) == RetryOverride(kind=None)
+
+    for attempt in (1, 2, 5):
+        assert capped(slot_exc, attempt) is None
+        assert capped(_HttpxStyleError(500), attempt) is None
+        assert capped(_HttpxStyleError(404), attempt) is None
+        assert capped(RuntimeError("boom"), attempt) is None
+
+
+def test_ceiling_of_one_delegates_from_first_attempt_while_keeping_delay() -> None:
+    """max_rate_limited_attempts=1 never promotes to indefinite; attempt 1
+    already falls back to the static policy while preserving Retry-After."""
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=1)
+    exc = _with_retry_after("30")
+
+    assert capped(exc, 1) == RetryOverride(kind=None, delay=timedelta(seconds=30))
+
+    policy_one = RetryPolicy(kind="transient", max_attempts=1, jitter=0.0)
+    decision_one = RetryClassifier.classify(policy_one, (), exc, attempt=1, override=capped(exc, 1))
+    assert isinstance(decision_one, Fail)
+
+    policy_three = RetryPolicy(kind="transient", max_attempts=3, jitter=0.0)
+    decision_three = RetryClassifier.classify(
+        policy_three, (), exc, attempt=1, override=capped(exc, 1)
+    )
+    assert isinstance(decision_three, Retry)
+    assert decision_three.retry_delay == timedelta(seconds=30)
+
+
+def test_ceiling_terminates_sustained_rate_limit_storm_at_exact_attempt_count() -> None:
+    """End-to-end through RetryClassifier and decide_after_failure: a transient
+    actor with max_attempts=3 and max_rate_limited_attempts=5 retries through
+    attempts 1..4 (past max_attempts=3) honoring Retry-After and fails on attempt 5."""
+    policy = RetryPolicy(kind="transient", max_attempts=3, jitter=0.0)
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=5)
+    actor = StubActorConfig(retry=policy, retry_classifier=capped)
+    storm = _with_retry_after("60")
+
+    for attempt in range(1, 5):
+        override = capped(storm, attempt)
+        direct = RetryClassifier.classify(policy, (), storm, attempt=attempt, override=override)
+        adapted = decide_after_failure(actor, storm, _job_state(attempt=attempt, max_attempts=3))
+        assert direct == Retry(retry_delay=timedelta(seconds=60))
+        assert adapted == Retry(retry_delay=timedelta(seconds=60))
+
+    override_at_cap = capped(storm, 5)
+    direct_final = RetryClassifier.classify(policy, (), storm, attempt=5, override=override_at_cap)
+    adapted_final = decide_after_failure(actor, storm, _job_state(attempt=5, max_attempts=3))
+    assert isinstance(direct_final, Fail)
+    assert isinstance(adapted_final, Fail)
+
+
+def test_ceiling_below_static_max_attempts_still_honors_retry_after_on_fallback() -> None:
+    """When attempt >= max_rate_limited_attempts but attempt < policy.max_attempts,
+    the static transient policy continues retrying and STILL honors Retry-After."""
+    policy = RetryPolicy(kind="transient", max_attempts=5, base=timedelta(seconds=5), jitter=0.0)
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=2)
+    actor = StubActorConfig(retry=policy, retry_classifier=capped)
+    exc = _with_retry_after("75")
+
+    # Attempt 1 is under the indefinite ceiling; attempts 2..4 fall back to
+    # static transient policy (kind=None) while retaining the 75s delay override.
+    for attempt in (1, 2, 3, 4):
+        decision = decide_after_failure(actor, exc, _job_state(attempt=attempt, max_attempts=5))
+        assert decision == Retry(retry_delay=timedelta(seconds=75))
+
+    final = decide_after_failure(actor, exc, _job_state(attempt=5, max_attempts=5))
+    assert isinstance(final, Fail)
+
+
+def test_ceiling_with_non_retryable_static_policy_fails_at_ceiling() -> None:
+    """On a non_retryable actor, attempts under the ceiling retry via indefinite,
+    and the attempt at the ceiling falls back to kind=None -> Fail."""
+    policy = RetryPolicy(kind="non_retryable", max_attempts=1, jitter=0.0)
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=3)
+    actor = StubActorConfig(retry=policy, retry_classifier=capped)
+    exc = _with_retry_after("20")
+
+    def state(attempt: int) -> JobRetryState:
+        return JobRetryState(
+            attempt=attempt,
+            max_attempts=1,
+            retry_kind="non_retryable",
+            schedule_to_close=None,
+            start_to_close=None,
+        )
+
+    assert decide_after_failure(actor, exc, state(1)) == Retry(retry_delay=timedelta(seconds=20))
+    assert decide_after_failure(actor, exc, state(2)) == Retry(retry_delay=timedelta(seconds=20))
+    assert isinstance(decide_after_failure(actor, exc, state(3)), Fail)
+
+
+def test_default_none_ceiling_preserves_unbounded_indefinite_behavior() -> None:
+    """max_rate_limited_attempts=None (the default) stays indefinite at any attempt."""
+    uncapped = make_rate_limit_aware_classifier(max_rate_limited_attempts=None)
+    exc = _with_retry_after("30")
+
+    for attempt in (1, 10, 1000):
+        assert uncapped(exc, attempt) == RetryOverride(
+            kind="indefinite", delay=timedelta(seconds=30)
+        )
+
+
+def test_capped_classifier_short_circuits_downstream_unbounded_classifier() -> None:
+    """At/past the ceiling the capped classifier still returns a RetryOverride
+    (with kind=None), preventing a later unbounded classifier in a composition
+    from re-promoting the 429 to indefinite."""
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=2)
+    composed = compose_retry_classifiers(capped, rate_limit_aware_classifier)
+    exc = _with_retry_after("30")
+
+    assert composed(exc, 1) == RetryOverride(kind="indefinite", delay=timedelta(seconds=30))
+    assert composed(exc, 2) == RetryOverride(kind=None, delay=timedelta(seconds=30))
+    assert composed(_HttpxStyleError(429), 2) == RetryOverride(kind=None)
+
+
+def test_huge_retry_after_at_and_below_ceiling_clamps_without_overflow() -> None:
+    """Huge finite Retry-After values saturate safely both below and at/past the
+    attempt ceiling, and clamping works even when max_retry_backoff is timedelta.max."""
+    capped = make_rate_limit_aware_classifier(max_rate_limited_attempts=2)
+    policy = RetryPolicy(kind="transient", max_attempts=4, jitter=0.0)
+    actor = StubActorConfig(retry=policy, retry_classifier=capped)
+
+    for raw in ("1" + "0" * 20, "9" * 400):
+        exc = _with_retry_after(raw)
+        assert capped(exc, 1) == RetryOverride(kind="indefinite", delay=timedelta.max)
+        assert capped(exc, 2) == RetryOverride(kind=None, delay=timedelta.max)
+
+        clamped_normal = decide_after_failure(
+            actor,
+            exc,
+            _job_state(attempt=2, max_attempts=4),
+            max_retry_backoff=timedelta(seconds=120),
+        )
+        assert clamped_normal == Retry(retry_delay=timedelta(seconds=120))
+
+        clamped_max = decide_after_failure(
+            actor,
+            exc,
+            _job_state(attempt=2, max_attempts=4),
+            max_retry_backoff=timedelta.max,
+        )
+        assert clamped_max == Retry(retry_delay=timedelta.max)
+
+
+async def test_ceiling_worker_lifecycle_executes_exact_attempts_and_fails() -> None:
+    """Full worker retry lifecycle through InMemoryBackend + FakeClock: a transient
+    actor (max_attempts=3) with max_rate_limited_attempts=5 executes exactly 5
+    attempts spaced by the advertised Retry-After delay and terminates as failed."""
+    clock = FakeClock(start=_NOW)
+    backend = InMemoryBackend(clock=clock)
+    observed_attempts: list[datetime] = []
+
+    def always_rate_limited(payload: object, ctx: object) -> None:
+        observed_attempts.append(clock.now())
+        raise _with_retry_after("30")
+
+    backend.register_stub(
+        "throttled",
+        always_rate_limited,
+        payload_type=EmptyPayload,
+        retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=5), jitter=0.0),
+        retry_classifier=make_rate_limit_aware_classifier(max_rate_limited_attempts=5),
+    )
+
+    job_id = new_job_id()
+    await backend.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="throttled",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=clock.now(),
+        )
+    )
+
+    await backend.run_until_drained()
+
+    final_row = await backend.get(job_id)
+    assert final_row is not None
+    assert final_row.status == "failed"
+    assert final_row.attempt == 5
+    assert len(observed_attempts) == 5
+    for prev, curr in itertools.pairwise(observed_attempts):
+        assert curr - prev == timedelta(seconds=30)
