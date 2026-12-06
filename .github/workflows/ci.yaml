@@ -218,6 +218,21 @@ jobs:
         run: |
           uv run --no-sync python -c "import sys; want='${{ matrix.python-version }}'; got='.'.join(map(str, sys.version_info[:2])); assert got == want, f'matrix leg {want} is running {got}'"
 
+      # A 'return'/'break'/'continue' inside a 'finally:' block silently
+      # cancels the in-flight exception (PEP 765), and no static gate in this
+      # repo sees the class: ruff's B012 skips except handlers nested inside
+      # finally and SIM105 only flags 'except ...: pass', so the 3.14
+      # compiler's SyntaxWarning is the sole detector — and it stays buried in
+      # import output unless it is an error. Compiling every first-party .py
+      # with SyntaxWarning-as-error makes the whole warning class a named CI
+      # failure. tests/typeprobe is excluded (intentional negative syntax
+      # probes); this runs before the suite step so a shard cancelled at the
+      # job cap cannot skip it.
+      - name: Fail on compile-time SyntaxWarnings (PEP 765)
+        if: matrix.python-version == '3.14' && matrix.shard == 1
+        run: |
+          uv run --no-sync python -B -W error::SyntaxWarning -c "import pathlib; [compile(p.read_text(encoding='utf-8'), str(p), 'exec') for r in ('src', 'tests', 'examples', 'scripts', 'benchmarks', 'validation') for p in sorted(pathlib.Path(r).rglob('*.py')) if 'typeprobe' not in p.parts]"
+
       # The lane filter: 'not slow and not load_sensitive'. The slow tier
       # moved out of these legs after the 3.14 leg's 30-minute cap killed
       # it mid-soak: the lost-job soak's own committed wall bounds
