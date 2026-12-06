@@ -17,7 +17,7 @@ Covers:
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -43,17 +43,15 @@ from taskq.connections import with_connection_init
 from taskq.context import JobContext
 from taskq.exceptions import Snooze
 from taskq.retry import RetryPolicy
-from taskq.settings import WorkerSettings
 from taskq.testing.actor import FakeBackend, StubActorConfig, as_backend
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
-from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.dispatch import (
     SlotPoolAcquireError,
     dispatch_one_job,
 )
-from taskq.worker.shutdown import ShutdownPhase
 from tests._di_scopes import bootstrap_scopes, make_scopes
+from tests._dispatch_admission import FakeWorkerDeps
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -76,35 +74,11 @@ class _TransDep:
     pass
 
 
-class _FakeWorkerDeps:
-    """Minimal WorkerDeps stub with just active_jobs."""
-
-    def __init__(self) -> None:
-        self.active_jobs = ActiveJobRegistry()
-        self.worker_pool: asyncpg.Pool | None = None
-        self.slot_pool: asyncpg.Pool | None = None
-        # Mirrors WorkerDeps.shutdown_phase's default: the consumer's
-        # cancel handler reads it on every cancellation (the missed-stamp
-        # guard that completes the orchestration's origin stamp during
-        # shutdown), so a worker not shutting down must carry the faithful
-        # ShutdownPhase.none, not omit the attribute.
-        self.shutdown_phase: ShutdownPhase = ShutdownPhase.NONE
-        # Mirrors WorkerDeps.slot_pool_connection_init: None = this pool's
-        # connections are not known to carry the registration's hook (the
-        # injected-pool shape every slot-pool test in this file drives).
-        self.slot_pool_connection_init: Callable[[asyncpg.Connection], Awaitable[None]] | None = (
-            None
-        )
-        # Why load_from_dict, not WorkerSettings(): the bare constructor
-        # skips post_load, leaving every field None - including the ones
-        # the consumer reads on the success path (result_max_bytes).
-        self.settings = WorkerSettings.load_from_dict(
-            {"TASKQ_PG_DSN": "postgresql://taskq:taskq@127.0.0.1:1/taskq"}
-        )
-        self.settings.worker_group = "default"
-        self.redis_client: Any | None = None
-        self.progress_buffers: dict[Any, Any] = {}
-        self.disowned_jobs: set[UUID] = set()
+# Why the alias: this suite's historical name for the shared
+# dispatch-admission double. The local call sites and the downstream
+# importers (tests/test_audit_cov_worker_arms.py,
+# tests/test_review_terminal_batches_pg.py) reach it by this name.
+_FakeWorkerDeps = FakeWorkerDeps
 
 
 def _as_deps(fd: _FakeWorkerDeps) -> Any:

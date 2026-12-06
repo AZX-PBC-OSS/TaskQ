@@ -108,6 +108,8 @@ class Backend(Protocol):
     async def enqueue_with_conn(self, conn, args: EnqueueArgs) -> JobRow: ...
 
     # Dispatch
+    # never claims a paused queue; each claimed row projects its claim-time
+    # routing queue into JobRow.claimed_routing_queue
     async def dispatch_batch(
         self, worker_id: UUID, queues: list[str], limit: int, lock_lease: timedelta
     ) -> list[JobRow]: ...
@@ -371,7 +373,13 @@ pause raises `AttributeError` rather than admitting into a deliberately
 stopped queue), and `dispatch_batch` gained the pause-refusal obligation: it
 must not claim a row whose queue row carries `paused_at`. A v2 implementation
 has no pause concept and keeps claiming, so a queue an operator paused drains
-silently instead of holding.
+silently instead of holding. `dispatch_batch` also gained the
+`claimed_routing_queue` projection obligation: each claimed row carries its
+claim-time routing queue (the actor's stored assignment for a re-pended
+`assignment_routed` row, the row's own `queue` label otherwise). The field
+defaults to `None`, so an implementation that skips the projection silently
+falls worker admission back to the historical label — the moved-actor
+queue-cap bypass — which is the silent-misbehaviour class the bump rule covers.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical

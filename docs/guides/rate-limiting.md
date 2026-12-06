@@ -404,8 +404,7 @@ reservation to the job's acquire list before running the actor, transparent to a
 no `@actor` argument needed. For a producer-placed row, the routing queue is its `jobs.queue`
 label. For a re-pended row whose actor has moved queues, it is the actor's current assignment;
 the historical label remains on the row and in the job context, logs, and metrics, but its cap
-does not govern admission. This is the "implicit, not per-actor opt-in" behavior the issue
-asked for.
+does not govern admission.
 
 The claim's reservation-headroom gate also reads queue-cap occupancy, scoped to the same
 routing queue: an actor whose running jobs hold a queue's cap slots is admitted nothing **on

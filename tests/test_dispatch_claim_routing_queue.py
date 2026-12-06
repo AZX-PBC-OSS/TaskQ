@@ -36,23 +36,17 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
 
-from taskq._di.registry import ProviderRegistry
 from taskq._ids import new_base62, new_uuid
-from taskq.actor import ActorRef
 from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import EnqueueArgs, JobFilter, JobId, JobRow
 from taskq.backend.clock import SystemClock
-from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.context import JobContext
-from taskq.ratelimit._provider import register_rate_limit_registry
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
-from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.retry import RetryPolicy
-from taskq.worker.dispatch import dispatch_one_job
-from taskq.worker.queue_ops import set_queue_max_concurrent
-from tests._di_scopes import BootstrappedScopes
+from tests._dispatch_admission import (
+    QueueObservingHandler,
+    dispatch_claimed_row,
+    register_pg_queue_cap,
+)
 from tests._fleet import Fleet, Pod, fleet_actor_config, open_fleet
 
 pytestmark = pytest.mark.integration
@@ -61,88 +55,6 @@ _ACTOR = "claim_routing_actor"
 _SOURCE_QUEUE = "claim_routing_source"
 _TARGET_QUEUE = "claim_routing_target"
 _LEASE = timedelta(minutes=5)
-
-
-class _RoutingPayload(BaseModel):
-    marker: str = ""
-
-
-class _Handler:
-    """Shared observation state and the async handler dispatched for it.
-
-    ``run`` is a bound method, the call shape the DI solver introspects for
-    every actor registered on a worker.  It records the queue its context
-    named and can hold one job open so a sibling dispatch meets a genuinely
-    occupied cap slot.  ``live`` / ``peak`` are the concurrency observation
-    the cap assertion reads: the handler increments on entry and decrements
-    on exit, so ``peak`` is how many of this actor's jobs ever ran at the
-    same instant.
-    """
-
-    def __init__(self, hold_job_id: JobId | None = None) -> None:
-        self.hold_job_id = hold_job_id
-        self.holding = asyncio.Event()
-        self.release = asyncio.Event()
-        self.observed_queue: dict[JobId, str] = {}
-        self.live = 0
-        self.peak = 0
-
-    async def run(self, payload: _RoutingPayload, ctx: JobContext[_RoutingPayload]) -> None:
-        del payload
-        self.observed_queue[ctx.job_id] = ctx.queue
-        self.live += 1
-        self.peak = max(self.peak, self.live)
-        try:
-            if self.hold_job_id is not None and ctx.job_id == self.hold_job_id:
-                self.holding.set()
-                await self.release.wait()
-        finally:
-            self.live -= 1
-
-
-def _actor_ref(handler: _Handler) -> ActorRef[_RoutingPayload, None]:
-    return ActorRef(
-        name=_ACTOR,
-        queue=_SOURCE_QUEUE,
-        fn=handler.run,
-        wants_ctx=True,
-        dependencies={},
-        payload_type=_RoutingPayload,
-        result_adapter=None,  # type: ignore[arg-type]  # Why: test-only; result_adapter is not read by dispatch_one_job.
-        retry=RetryPolicy(),
-        result_ttl=None,
-    )
-
-
-async def _dispatch(
-    pod: Pod,
-    job: JobRow,
-    *,
-    handler: _Handler,
-    registry: RateLimitRegistry,
-) -> str:
-    """Run one claimed row through the worker's DI dispatch path."""
-    di_registry = ProviderRegistry()
-    register_rate_limit_registry(di_registry, registry)
-    async with BootstrappedScopes(di_registry, settings=pod.deps.settings) as scopes:
-        return await dispatch_one_job(
-            backend=pod.backend,
-            deps=pod.deps,
-            job=job,
-            worker_id=pod.worker_id,
-            registry=scopes.registry,
-            process_scope=scopes.process_scope,
-            thread_scope=scopes.thread_scope,
-            loop_scope=scopes.loop_scope,
-            actor_ref=_actor_ref(handler),  # type: ignore[arg-type]  # Why: ActorRef[P, R] cannot widen to the BaseModel-generic parameter pyright infers, the runtime contract is sound.
-            actor_config=fleet_actor_config(),
-            clock=SystemClock(),
-            enqueuer=SubJobEnqueuer(
-                backend=pod.backend,
-                loop_scope_resolved=None,
-                worker_pool=pod.deps.worker_pool,
-            ),
-        )
 
 
 async def _claimed_then_repended_after_move(fleet: Fleet, pod: Pod, *, count: int) -> list[JobRow]:
@@ -184,23 +96,6 @@ async def _claimed_then_repended_after_move(fleet: Fleet, pod: Pod, *, count: in
         "assignment, label unchanged"
     )
     return claimed
-
-
-async def _queue_cap(
-    pod: Pod, queue: str, *, slots: int, registry: RateLimitRegistry
-) -> ConcurrencyReservation:
-    """Store *queue*'s cap and register it in *registry* as the worker's
-    refresh loop would, backed by the real ``reservation_slots`` bucket."""
-    async with pod.deps.worker_pool.acquire() as conn:
-        await set_queue_max_concurrent(conn, queue, slots, schema=pod.schema)
-    reservation = ConcurrencyReservation(
-        name=queue_concurrency_reservation_name(queue),
-        slots=slots,
-        lease=_LEASE,
-        schema=pod.schema,
-    )
-    registry.register_queue_cap_reservation(reservation)
-    return reservation
 
 
 async def _bucket_holders(fleet: Fleet, queue: str) -> dict[int, UUID | None]:
@@ -322,8 +217,22 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
 
         # B's cap is enforced by admission; A is retired but still capped
         # and saturated, which must not throttle rows routed through B.
-        await _queue_cap(pod, _TARGET_QUEUE, slots=1, registry=registry)
-        source_cap = await _queue_cap(pod, _SOURCE_QUEUE, slots=1, registry=registry)
+        await register_pg_queue_cap(
+            pod.deps.worker_pool,
+            pod.schema,
+            _TARGET_QUEUE,
+            slots=1,
+            lease=_LEASE,
+            registry=registry,
+        )
+        source_cap = await register_pg_queue_cap(
+            pod.deps.worker_pool,
+            pod.schema,
+            _SOURCE_QUEUE,
+            slots=1,
+            lease=_LEASE,
+            registry=registry,
+        )
         if _SOURCE_QUEUE not in subscribed:
             # A target-only worker's refresh never loads the retired queue's
             # reservation; its durable holder still participates in claim SQL.
@@ -345,9 +254,20 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
         assert all(by_id[job_id].claimed_routing_queue == _TARGET_QUEUE for job_id in moved_ids)
 
         holder, denied, later = (by_id[job_id] for job_id in moved_ids)
-        handler = _Handler(hold_job_id=holder.id)
+        handler = QueueObservingHandler(hold_job_id=holder.id)
         holder_task = asyncio.create_task(
-            _dispatch(pod, holder, handler=handler, registry=registry)
+            dispatch_claimed_row(
+                backend=pod.backend,
+                deps=pod.deps,
+                job=holder,
+                worker_id=pod.worker_id,
+                actor_name=_ACTOR,
+                actor_queue=_SOURCE_QUEUE,
+                handler=handler,
+                registry=registry,
+                clock=SystemClock(),
+                actor_config=fleet_actor_config(),
+            )
         )
         try:
             await asyncio.wait_for(handler.holding.wait(), timeout=10.0)
@@ -355,7 +275,18 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
                 "the admitted job must hold the routing queue's only cap slot"
             )
 
-            denied_outcome = await _dispatch(pod, denied, handler=handler, registry=registry)
+            denied_outcome = await dispatch_claimed_row(
+                backend=pod.backend,
+                deps=pod.deps,
+                job=denied,
+                worker_id=pod.worker_id,
+                actor_name=_ACTOR,
+                actor_queue=_SOURCE_QUEUE,
+                handler=handler,
+                registry=registry,
+                clock=SystemClock(),
+                actor_config=fleet_actor_config(),
+            )
             assert denied_outcome == "scheduled", (
                 "the second job on the capped routing queue must be denied and rescheduled, not run"
             )
@@ -382,7 +313,18 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
         assert int(rows[denied.id]["rate_limit_blocked_count"]) == 1
 
         # The freed slot admits the next queued job cleanly.
-        later_outcome = await _dispatch(pod, later, handler=handler, registry=registry)
+        later_outcome = await dispatch_claimed_row(
+            backend=pod.backend,
+            deps=pod.deps,
+            job=later,
+            worker_id=pod.worker_id,
+            actor_name=_ACTOR,
+            actor_queue=_SOURCE_QUEUE,
+            handler=handler,
+            registry=registry,
+            clock=SystemClock(),
+            actor_config=fleet_actor_config(),
+        )
         assert later_outcome == "succeeded"
 
         # The cap is what bounded the actor's concurrency: never two at once.

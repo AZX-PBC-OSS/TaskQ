@@ -108,9 +108,12 @@ async def _dispatch_batch(
     #     (actor, queue), not per actor: a queue cap binds per queue,
     #     so queue X's saturation must not zero the actor's claims on
     #     queue Y. The static per-actor map below carries only
-    #     non-queue-cap buckets; the per-queue map is folded into each
-    #     queue's admission bound in the actor loop, exactly where PG's
-    #     candidates laterals fold queue_cap_headroom into their LIMIT.
+    #     non-queue-cap buckets; the per-queue map is folded into both
+    #     arms' admission bounds - each queue's label-routed admission
+    #     bound in the actor loop (exactly where PG's candidates laterals
+    #     fold queue_cap_headroom into their LIMIT) and the re-pended
+    #     arm's bound on the actor's stored assignment (PG's
+    #     repend_capacity).
     reservation_headroom: dict[str, int] = {}
     queue_cap_headroom: dict[tuple[str, str], int] = {}
     slot_table = self._slot_table

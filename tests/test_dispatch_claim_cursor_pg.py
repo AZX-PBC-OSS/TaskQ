@@ -40,6 +40,7 @@ import pytest
 import uuid_utils
 
 from taskq._ids import new_job_id, new_uuid
+from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.testing.fixtures import JobsApp
 
@@ -167,6 +168,64 @@ async def test_another_queues_cursor_never_strands_a_fresh_queue(
         "hot's cursor is hot's memory, and a global cursor would strand "
         "fresh's below-cursor row for the whole window"
     )
+
+
+async def test_cursor_claim_projects_the_assignment_queue_for_a_repended_row(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The cursor-rendered claim keeps the moved-actor routing projection.
+
+    A live target-queue cursor strands the skewed producer-placed row, proving
+    this round uses the cursor statement. The re-pended row is exempt from that
+    bound, claims through the actor's new assignment, and still carries its
+    historical label beside the claim-time routing queue.
+    """
+    app = clean_jobs_app
+    app.deps.settings.claim_cursor_reset_seconds = 3600.0
+    actor = "cursor_routing"
+    source = "cursor_routing_source"
+    target = "cursor_routing_target"
+    await _ensure_actor(app, actor, queue=source)
+    await _ensure_actor(app, "cursor_target_seed", queue=target)
+
+    # Arm the target cursor, then strand a lower-id producer-placed row behind
+    # it. That row is the behavioural witness that the final claim is bounded.
+    await app.backend.enqueue(_args("cursor_target_seed", target))
+    seed = await app.backend.dispatch_batch(new_uuid(), [target], 1, _LEASE)
+    assert len(seed) == 1
+    skewed = _skewed_args("cursor_target_seed", target, behind_seconds=60.0)
+    await app.backend.enqueue(skewed)
+
+    # Claim the future moved row on the source, move its actor, and hand the
+    # running row back through the production re-pend seam. Its id also sits
+    # below the target cursor, so only the re-pended exemption admits it.
+    moved = _skewed_args(actor, source, behind_seconds=60.0)
+    await app.backend.enqueue(moved)
+    source_worker = new_uuid()
+    claimed = await app.backend.dispatch_batch(source_worker, [source], 1, _LEASE)
+    assert [row.id for row in claimed] == [moved.id]
+    schema = app.deps.settings.schema_name
+    async with app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]
+        await move_actor_queue(conn, actor, target, schema=schema)
+    assert (
+        await app.backend.mark_retry_after(
+            moved.id,
+            source_worker,
+            timedelta(0),
+            attempt=claimed[0].attempt,
+            claim_epoch=claimed[0].claim_epoch,
+        )
+        == "scheduled"
+    )
+
+    reclaimed = await app.backend.dispatch_batch(new_uuid(), [target], 10, _LEASE)
+
+    assert [row.id for row in reclaimed] == [moved.id], (
+        "the assignment-routed row must claim under the live target cursor while "
+        "the below-cursor producer-placed row remains stranded"
+    )
+    assert reclaimed[0].queue == source
+    assert reclaimed[0].claimed_routing_queue == target
 
 
 # ── 3. selection parity: cursor on vs off under monotone FIFO ─────────

@@ -1,11 +1,14 @@
-"""A record dict with every field ``_job_row_from_record`` reads.
+"""A record dict with every ordinary job-table column ``_job_row_from_record`` reads.
 
 Two _enqueue/_insert unit suites (the singleton-violation savepoint test
 and the unique-for caller-conn serialization test) kept byte-identical
 copies of this fixture record; this module is their single source. The
 dict's shape IS the pinned contract: every key the row-from-record
 adapter reads, with the frozen ``_NOW`` stamp the two suites' assertions
-share.
+share. The optional claim-only ``claimed_routing_queue`` projection
+(``dispatch_batch``'s claim RETURNING adds it, and the adapter reads it
+by key presence) is deliberately absent: an ordinary job-table record
+never carries it.
 """
 
 from __future__ import annotations
@@ -21,7 +24,12 @@ NOW = datetime(2025, 1, 1, tzinfo=UTC)
 
 
 def full_record(*, job_id: UUID | None = None) -> dict[str, object]:
-    """A dict with every field ``_job_row_from_record`` reads."""
+    """A dict with every ordinary job-table column ``_job_row_from_record`` reads.
+
+    The claim-only ``claimed_routing_queue`` projection is deliberately
+    absent: the adapter reads it by key presence, and an ordinary
+    job-column record never carries it.
+    """
     jid = job_id or new_job_id()
     return {
         "id": jid,

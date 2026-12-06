@@ -546,8 +546,11 @@ def register_actor_config(
     in ``_actor_configs_meta``.  ``max_concurrent`` is read by dispatch;
     ``max_pending`` is read by the client-side capacity cache
     (:meth:`InMemoryBackend.get_actor_max_pending`), registering here is
-    the in-memory analog of ``taskq actor-config set``. ``queue`` and
-    ``metadata`` are stored for future use.
+    the in-memory analog of ``taskq actor-config set``. ``queue`` is the
+    actor's stored routing assignment: ``InMemoryBackend`` dispatch reads
+    it to route re-pended (``assignment_routed``) rows, to damp their
+    queue-cap headroom, and to project ``JobRow.claimed_routing_queue``
+    on claims. Only ``metadata`` is stored for future use.
     """
     backend._actor_configs_meta[actor] = ActorConfig(  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
         actor=actor,

@@ -52,7 +52,6 @@ from taskq.ratelimit.reservation import ConcurrencyReservation, SlotLease, sync_
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.worker.deps import WorkerDeps
-from taskq.worker.queue_ops import set_queue_max_concurrent
 from taskq.worker.run import (
     _dispatch_flow_job,
     _flow_denial_terms,
@@ -84,6 +83,7 @@ from taskq.workflows._worker_execution import read_claimed_flow_header
 from taskq.workflows.api._hitl import sweep_child_joins
 from taskq.workflows.api._runner_errors import RunReservationAncestorConflictError
 from taskq.workflows.engine import render_workflow_sql
+from tests._dispatch_admission import register_pg_queue_cap
 
 pytestmark = pytest.mark.integration
 
@@ -150,24 +150,6 @@ async def _seed_actor_config(conn: asyncpg.Connection, schema: str, *actors: str
             actor,
             "default",
         )
-
-
-async def _queue_cap(
-    pool: asyncpg.Pool, schema: str, queue: str, slots: int, registry: RateLimitRegistry
-) -> ConcurrencyReservation:
-    """Store *queue*'s ``max_concurrent`` cap and register it in *registry* as
-    the worker's refresh loop would, backed by the real ``reservation_slots``
-    bucket (the queue row and its slot bucket are one write)."""
-    async with pool.acquire() as conn:
-        await set_queue_max_concurrent(conn, queue, slots, schema=schema)
-    reservation = ConcurrencyReservation(
-        name=queue_concurrency_reservation_name(queue),
-        slots=slots,
-        lease=timedelta(seconds=30),
-        schema=schema,
-    )
-    registry.register_queue_cap_reservation(reservation)
-    return reservation
 
 
 def _registry(schema: str, *buckets: tuple[str, int]) -> RateLimitRegistry:
@@ -777,140 +759,132 @@ async def test_a_repended_nodes_queue_cap_binds_its_claim_time_routing_queue(
     deps = _deps(wf_pool, wf_schema)
     backend = _backend(deps)
     registry = RateLimitRegistry()
-    moved = False
-    try:
-        await _create_run(wf_pool, wf_schema, app, name)
-        claimed = await _claim_next(wf_pool, wf_schema, worker_id)
+    await _create_run(wf_pool, wf_schema, app, name)
+    claimed = await _claim_next(wf_pool, wf_schema, worker_id)
 
-        # The production moved-actor tail: the node is RUNNING when the move
-        # lands (so the move's drain leaves it alone), the re-pend keeps the
-        # label, and the reclaim follows the actor's new assignment.
-        await move_actor_queue(wf_conn, "wf", target_queue, schema=wf_schema)
-        moved = True
-        assert (
-            await backend.mark_retry_after(
-                claimed.id,
-                worker_id,
-                timedelta(0),
-                attempt=claimed.attempt,
-                claim_epoch=claimed.claim_epoch,
-            )
-            == "scheduled"
+    # The production moved-actor tail: the node is RUNNING when the move
+    # lands (so the move's drain leaves it alone), the re-pend keeps the
+    # label, and the reclaim follows the actor's new assignment.
+    await move_actor_queue(wf_conn, "wf", target_queue, schema=wf_schema)
+    assert (
+        await backend.mark_retry_after(
+            claimed.id,
+            worker_id,
+            timedelta(0),
+            attempt=claimed.attempt,
+            claim_epoch=claimed.claim_epoch,
         )
-        job = await _claim_next(wf_pool, wf_schema, worker_id, queues=[target_queue])
-        assert job.id == claimed.id
-        assert job.queue == "default", "the row's own label is the audit trail"
-        assert job.claimed_routing_queue == target_queue, (
-            "the claim must project the actor's current assignment as the claim-time routing queue"
+        == "scheduled"
+    )
+    job = await _claim_next(wf_pool, wf_schema, worker_id, queues=[target_queue])
+    assert job.id == claimed.id
+    assert job.queue == "default", "the row's own label is the audit trail"
+    assert job.claimed_routing_queue == target_queue, (
+        "the claim must project the actor's current assignment as the claim-time routing queue"
+    )
+    assert (
+        await wf_pool.fetchval(
+            f'SELECT queue FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+            job.id,
         )
-        assert (
-            await wf_pool.fetchval(
-                f'SELECT queue FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-                job.id,
-            )
-            == "default"
-        ), "the claim must not rewrite the stored label"
+        == "default"
+    ), "the claim must not rewrite the stored label"
 
-        # Both caps ride the registry, as a worker subscribed to both queues
-        # would carry them. Each bucket's only slot is held by a rival job of
-        # another actor — the gate's denial is the post-claim verdict, not the
-        # claim-time damper — so BOTH caps are saturated when the gate runs.
-        retired_cap = await _queue_cap(wf_pool, wf_schema, "default", 1, registry)
-        routing_cap = await _queue_cap(wf_pool, wf_schema, target_queue, 1, registry)
-        holders: dict[str, tuple[JobId, SlotLease]] = {}
-        for queue, cap in (("default", retired_cap), (target_queue, routing_cap)):
-            rival = JobId(new_uuid())
-            await wf_pool.execute(
-                f'INSERT INTO "{wf_schema}".jobs '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-                "(id, actor, queue, payload, status, step_key, metadata, max_attempts, "
-                "retry_kind) VALUES ($1, 'rival', $2, '{}'::jsonb, 'running', 'hold', "
-                "'{}'::jsonb, 1, 'transient')",
-                rival,
-                queue,
-            )
-            holders[cap.name] = (rival, await cap.acquire(rival, worker_id, wf_pool))
-
-        gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
-        assert gate.denied is not None
-        assert gate.denied.bucket_name == queue_concurrency_reservation_name(target_queue), (
-            "the denial must name the ROUTING queue's cap bucket; naming the "
-            "retired label's bucket is the cap bypass this pins"
-        )
-        assert gate.conflict is None
-        _delay, outcome, denial_reason = _flow_denial_terms(gate, job)
-        assert (outcome, denial_reason) == ("reservation_denied", "capacity")
-        await _snooze_flow_denial(backend, job, worker_id, deps, gate)
-        row = await _job_columns(wf_pool, wf_schema, job.id)
-        assert row["rate_limit_blocked_count"] == 1, (
-            "the capacity denial did not tally rate_limit_blocked_count"
-        )
-        assert row["snooze_count"] == 0, (
-            "the capacity denial was counted as an actor-requested snooze"
-        )
-        assert _meta(row)["released_bucket"] == queue_concurrency_reservation_name(target_queue)
-
-        # Free the ROUTING queue's slot: the same node is admitted while the
-        # retired label's cap stays saturated, runs to completion, and its
-        # acquired slot is released on the way out.
-        _rival, lease = holders[routing_cap.name]
-        await routing_cap.release(lease, worker_id, wf_pool)
+    # Both caps ride the registry, as a worker subscribed to both queues
+    # would carry them. Each bucket's only slot is held by a rival job of
+    # another actor — the gate's denial is the post-claim verdict, not the
+    # claim-time damper — so BOTH caps are saturated when the gate runs.
+    retired_cap = await register_pg_queue_cap(
+        wf_pool, wf_schema, "default", slots=1, lease=timedelta(seconds=30), registry=registry
+    )
+    routing_cap = await register_pg_queue_cap(
+        wf_pool, wf_schema, target_queue, slots=1, lease=timedelta(seconds=30), registry=registry
+    )
+    holders: dict[str, tuple[JobId, SlotLease]] = {}
+    for queue, cap in (("default", retired_cap), (target_queue, routing_cap)):
+        rival = JobId(new_uuid())
         await wf_pool.execute(
-            f'UPDATE "{wf_schema}".jobs '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-            "SET status = 'pending', scheduled_at = clock_timestamp() WHERE id = $1",
+            f'INSERT INTO "{wf_schema}".jobs '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+            "(id, actor, queue, payload, status, step_key, metadata, max_attempts, "
+            "retry_kind) VALUES ($1, 'rival', $2, '{}'::jsonb, 'running', 'hold', "
+            "'{}'::jsonb, 1, 'transient')",
+            rival,
+            queue,
+        )
+        holders[cap.name] = (rival, await cap.acquire(rival, worker_id, wf_pool))
+
+    gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
+    assert gate.denied is not None
+    assert gate.denied.bucket_name == queue_concurrency_reservation_name(target_queue), (
+        "the denial must name the ROUTING queue's cap bucket; naming the "
+        "retired label's bucket is the cap bypass this pins"
+    )
+    assert gate.conflict is None
+    _delay, outcome, denial_reason = _flow_denial_terms(gate, job)
+    assert (outcome, denial_reason) == ("reservation_denied", "capacity")
+    await _snooze_flow_denial(backend, job, worker_id, deps, gate)
+    row = await _job_columns(wf_pool, wf_schema, job.id)
+    assert row["rate_limit_blocked_count"] == 1, (
+        "the capacity denial did not tally rate_limit_blocked_count"
+    )
+    assert row["snooze_count"] == 0, "the capacity denial was counted as an actor-requested snooze"
+    assert _meta(row)["released_bucket"] == queue_concurrency_reservation_name(target_queue)
+
+    # Free the ROUTING queue's slot: the same node is admitted while the
+    # retired label's cap stays saturated, runs to completion, and its
+    # acquired slot is released on the way out.
+    _rival, lease = holders[routing_cap.name]
+    await routing_cap.release(lease, worker_id, wf_pool)
+    await wf_pool.execute(
+        f'UPDATE "{wf_schema}".jobs '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+        "SET status = 'pending', scheduled_at = clock_timestamp() WHERE id = $1",
+        job.id,
+    )
+    job = await _claim_next(wf_pool, wf_schema, worker_id, queues=[target_queue])
+    assert job.id == claimed.id
+    gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
+    assert gate.denied is None and gate.conflict is None and gate.header is not None
+    held = await wf_pool.fetch(
+        f'SELECT slot_index FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+        "WHERE bucket_name = $1 AND job_id = $2",
+        queue_concurrency_reservation_name(target_queue),
+        job.id,
+    )
+    assert held, "the admitted node did not hold the routing queue's cap slot"
+    outcome = await _dispatch_flow_job(
+        deps=deps,
+        backend=backend,
+        job=job,
+        worker_id=worker_id,
+        enqueuer=_NoEnqueuer(),
+        flow_seam=_seam(),
+        flow_slot=(gate.acquired, gate.registry),
+        header=gate.header,
+    )
+    assert outcome == "succeeded"
+    assert not await wf_pool.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+        "WHERE bucket_name = $1 AND job_id = $2",
+        queue_concurrency_reservation_name(target_queue),
+        job.id,
+    ), "the acquired cap slot outlived the node's completion"
+    assert [
+        r["job_id"]
+        for r in await wf_pool.fetch(
+            f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
+            "WHERE bucket_name = $1",
+            retired_cap.name,
+        )
+    ] == [holders[retired_cap.name][0]], (
+        "the retired label's saturated cap moved: the node must never have touched it"
+    )
+    assert (
+        await wf_pool.fetchval(
+            f'SELECT queue FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: validated fixture schema; values are $-bound.
             job.id,
         )
-        job = await _claim_next(wf_pool, wf_schema, worker_id, queues=[target_queue])
-        assert job.id == claimed.id
-        gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
-        assert gate.denied is None and gate.conflict is None and gate.header is not None
-        held = await wf_pool.fetch(
-            f'SELECT slot_index FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-            "WHERE bucket_name = $1 AND job_id = $2",
-            queue_concurrency_reservation_name(target_queue),
-            job.id,
-        )
-        assert held, "the admitted node did not hold the routing queue's cap slot"
-        outcome = await _dispatch_flow_job(
-            deps=deps,
-            backend=backend,
-            job=job,
-            worker_id=worker_id,
-            enqueuer=_NoEnqueuer(),
-            flow_seam=_seam(),
-            flow_slot=(gate.acquired, gate.registry),
-            header=gate.header,
-        )
-        assert outcome == "succeeded"
-        assert not await wf_pool.fetchval(
-            f'SELECT count(*) FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-            "WHERE bucket_name = $1 AND job_id = $2",
-            queue_concurrency_reservation_name(target_queue),
-            job.id,
-        ), "the acquired cap slot outlived the node's completion"
-        assert [
-            r["job_id"]
-            for r in await wf_pool.fetch(
-                f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-                "WHERE bucket_name = $1",
-                retired_cap.name,
-            )
-        ] == [holders[retired_cap.name][0]], (
-            "the retired label's saturated cap moved: the node must never have touched it"
-        )
-        assert (
-            await wf_pool.fetchval(
-                f'SELECT queue FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: validated fixture schema; values are $-bound.
-                job.id,
-            )
-            == "default"
-        ), "the completed node's stored label changed"
-    finally:
-        # The module's schema is shared: put the actor's assignment back the
-        # way every other test seeds it — only when this test actually moved
-        # it (a same-queue move refuses loudly, and a failure before the move
-        # must not mask its own cause).
-        if moved:
-            await move_actor_queue(wf_conn, "wf", "default", schema=wf_schema)
+        == "default"
+    ), "the completed node's stored label changed"
 
 
 # ── the exemptions and the fail-closed arms ────────────────────────────

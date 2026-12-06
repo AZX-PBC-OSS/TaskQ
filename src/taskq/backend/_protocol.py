@@ -209,6 +209,14 @@ __all__ = [
 #     pause concept and keeps claiming, so a queue an operator paused
 #     silently drains instead of holding - exactly the silent misbehaviour
 #     the bump rule covers.
+#     dispatch_batch also gained the claimed_routing_queue projection
+#     obligation: each claimed row's claim-time routing queue (the actor's
+#     stored assignment for a re-pended assignment_routed row, the row's own
+#     queue label otherwise) must be projected into JobRow.claimed_routing_queue.
+#     The field defaults to None, so an implementation that skips the
+#     projection silently falls worker admission back to the historical
+#     label - the moved-actor queue-cap bypass, the same silent-misbehaviour
+#     class the bump rule covers.
 #     poll_job_events and latest_event_id added (required), the general
 #     job_events cursor. A pre-v3 implementation lacks both, so a consumer
 #     call raises AttributeError (loud, not silent). latest_event_id gained
@@ -2267,6 +2275,15 @@ class Backend(Protocol):
         implementation must honour the pause state as stored, so an
         operator's out-of-band ``UPDATE queues SET paused_at = now()`` is
         respected by the next round in every process.
+
+        Every claimed row must project its claim-time routing queue into
+        :attr:`JobRow.claimed_routing_queue`: the actor's stored queue
+        assignment for a re-pended (``assignment_routed``) row, the row's
+        own ``queue`` label otherwise. The field defaults to ``None``, so
+        an implementation that skips the projection silently falls worker
+        admission back to the historical label (the moved-actor queue-cap
+        bypass) instead of failing. Every non-claim read leaves the field
+        ``None``; ``queue`` stays the immutable first-placement label.
         """
         ...
 
