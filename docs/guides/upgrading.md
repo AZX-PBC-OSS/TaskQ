@@ -862,7 +862,7 @@ still work as a fallback so hand-assembled apps keep running.
 those values into the corresponding `create_router(...)` arguments and call
 `setup_admin_state`:
 
-```python
+```python no-exec
 admin_bundle = create_router(
     pg_pool,
     schema=settings.schema_name,
