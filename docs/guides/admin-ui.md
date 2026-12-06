@@ -593,7 +593,7 @@ Rate-limit state page. Reads all rows from `rate_limit_buckets` (bucket name, ki
 
 ### `GET /admin/reservations`
 
-Reservation slot summary. For each `bucket_name` in `reservation_slots`, shows the count of held slots (where `job_id IS NOT NULL`), free slots, and total slots.
+Reservation slot summary. For each `bucket_name` in `reservation_slots`, shows the count of held slots (where `job_id IS NOT NULL OR draining`), free slots (where `job_id IS NULL AND NOT draining`), and total slots. A free draining row counts as held because it is retired capacity, not an acquirable slot.
 
 ### `GET /admin/actors`
 

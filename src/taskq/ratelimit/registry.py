@@ -728,9 +728,10 @@ class RateLimitRegistry:
     ) -> None:
         """Register a fleet-wide queue-cap reservation in the reserved namespace.
 
-        This is the only way to register a reservation whose name starts with
-        :data:`QUEUE_CONCURRENCY_PREFIX`. The public :meth:`register` rejects
-        such names to prevent users from accidentally shadowing internal
+        This is the strict registration path for a reservation whose name starts
+        with :data:`QUEUE_CONCURRENCY_PREFIX`; a live database-driven replacement
+        uses :meth:`upsert_queue_cap_reservation`. The public :meth:`register`
+        rejects such names to prevent users from accidentally shadowing internal
         queue caps. Idempotency and conflict detection are identical to
         :meth:`register` (duplicate-name-with-different-config →
         ``ValueError``; duplicate-name-with-same-config → idempotent no-op).

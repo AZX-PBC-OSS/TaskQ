@@ -214,8 +214,8 @@ async def test_static_sync_retires_a_keyed_mark_for_the_headroom_fold() -> None:
     claimed = await backend.dispatch_batch(backend._worker_id, ["q"], 10, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
 
     assert claimed == [], (
-        "the static reconcile left the row keyed, so the twin excluded a bucket "
-        "that PostgreSQL would include in the static headroom fold"
+        "the static reconcile retired the keyed mark, so the twin must include "
+        "the bucket in the static headroom fold just as PostgreSQL does"
     )
 
 

@@ -708,6 +708,44 @@ async def test_pg_dispatch_headroom_ignores_a_draining_queue_cap_slot(
     assert len(await _pg_claims(module_pg_pool, schema, queue)) == 1
 
 
+async def test_clearing_a_queue_cap_lets_the_draining_holders_actor_dispatch(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A cleared cap is unlimited, not a zero-headroom bucket.
+
+    The old holder keeps its marked row until it finishes, but that row must
+    not gate new work now that no reservation will be acquired for it.
+    """
+    schema = module_pg_schema.schema_name
+    queue = f"drain_clear_headroom_{new_base62()}".lower()
+    actor = f"drain_clear_actor_{new_base62()}".lower()
+    bucket = queue_concurrency_reservation_name(queue)
+    reservation = ConcurrencyReservation(name=bucket, slots=1, lease=_LONG_LEASE, schema=schema)
+    holder_worker = new_uuid()
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2)',
+            queue,
+            1,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+            actor,
+            queue,
+        )
+        holder_id = await _seed_running_job(conn, schema, actor, queue, holder_worker)
+        pending_id = await _seed_pending_job(conn, schema, actor, queue)
+    await reservation.ensure_slots(module_pg_pool)
+    await reservation.acquire(holder_id, holder_worker, module_pg_pool)
+
+    async with module_pg_pool.acquire() as conn:
+        await set_queue_max_concurrent(conn, queue, None, schema=schema)
+
+    claimed = await _pg_claims(module_pg_pool, schema, queue)
+    assert [row["id"] for row in claimed] == [pending_id]
+
+
 async def test_pg_dispatch_headroom_ignores_a_draining_static_reservation_slot(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,
@@ -821,6 +859,35 @@ async def test_in_memory_dispatch_headroom_ignores_a_draining_queue_cap_slot() -
 
     table.sync_slots(bucket, 2, later)
     assert len(await backend.dispatch_batch(backend._worker_id, [_QUEUE], 5, _LOCK_LEASE)) == 1  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+
+
+async def test_in_memory_clearing_a_queue_cap_lets_the_draining_holders_actor_dispatch() -> None:
+    """The in-memory claim also treats a cleared cap as unlimited."""
+    clock = FakeClock(_START)
+    backend = InMemoryBackend(
+        clock=clock,
+        cancellation_grace_period=_LOCK_LEASE,
+        cleanup_grace_period=_LOCK_LEASE,
+    )
+    bucket = queue_concurrency_reservation_name(_QUEUE)
+    backend.register_actor_config(actor=_ACTOR, queue=_QUEUE)
+    table = backend.slot_table
+    table.ensure_slots(bucket, 1)
+
+    holder = await backend.enqueue(
+        make_enqueue_args(actor=_ACTOR, queue=_QUEUE, scheduled_at=_START)
+    )
+    claimed = await backend.dispatch_batch(backend._worker_id, [_QUEUE], 1, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, the seam the backend's own tests use.
+    assert [row.id for row in claimed] == [holder.id]
+    assert table.acquire(bucket, holder.id, backend._worker_id, _LONG_LEASE, _START) == 0  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    pending = await backend.enqueue(
+        make_enqueue_args(actor=_ACTOR, queue=_QUEUE, scheduled_at=_START)
+    )
+
+    table.sync_slots(bucket, 0, _START)
+
+    claimed_after_clear = await backend.dispatch_batch(backend._worker_id, [_QUEUE], 1, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    assert [row.id for row in claimed_after_clear] == [pending.id]
 
 
 async def test_concurrent_acquire_and_shrink_never_lose_a_live_lease(

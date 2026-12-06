@@ -108,11 +108,15 @@ async def _dispatch_batch(
         with slot_table._lock:
             bucket_snapshot = {name: dict(bucket) for name, bucket in slot_table._buckets.items()}
         free_by_bucket: dict[str, int] = {}
+        active_by_bucket: dict[str, int] = {}
         held_buckets_by_actor: dict[str, set[str]] = {}
         held_queue_caps_by_pair: dict[tuple[str, str], set[str]] = {}
         for bucket_name, bucket in bucket_snapshot.items():
             free = 0
+            active = 0
             for slot in bucket.values():
+                if not slot.draining:
+                    active += 1
                 if slot.job_id is None or (
                     slot.lease_expires_at is not None and slot.lease_expires_at < now
                 ):
@@ -148,10 +152,15 @@ async def _dispatch_batch(
                 else:
                     held_buckets_by_actor.setdefault(holder.actor, set()).add(bucket_name)
             free_by_bucket[bucket_name] = free
+            active_by_bucket[bucket_name] = active
         for actor, bucket_names in held_buckets_by_actor.items():
             reservation_headroom[actor] = min(free_by_bucket[name] for name in bucket_names)
         for pair, bucket_names in held_queue_caps_by_pair.items():
-            queue_cap_headroom[pair] = min(free_by_bucket[name] for name in bucket_names)
+            # A fully drained bucket is a CLEARED cap, not a full one: its old
+            # holders must not gate new work now that no cap will be acquired.
+            capped = [name for name in bucket_names if active_by_bucket[name] > 0]
+            if capped:
+                queue_cap_headroom[pair] = min(free_by_bucket[name] for name in capped)
 
     # Why: `row.queue in queues` with no `not queues` escape, PG builds the
     # candidate set with ``cross JOIN lateral unnest((SELECT queues FROM
