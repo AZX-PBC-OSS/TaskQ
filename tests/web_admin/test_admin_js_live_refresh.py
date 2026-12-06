@@ -240,6 +240,13 @@ if (scenario === "poll-preserves-deep-linked-cursor") {
     global.window.__taskqJobConfig.sort = "started_at";
     global.window.__taskqJobConfig.order = "desc";
 }
+if (scenario === "failed-navigation-keeps-current-page") {
+    global.window.__taskqJobConfig.cursorAt = "2026-09-16T11:00:00";
+    global.window.__taskqJobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
+    global.window.__taskqJobConfig.cursorDir = "prev";
+    global.window.__taskqJobConfig.sort = "started_at";
+    global.window.__taskqJobConfig.order = "asc";
+}
 if (
     scenario === "archived-htmx-swap"
     || scenario === "swap-coherent-count-with-unsubmitted-edit"
@@ -260,11 +267,14 @@ if (scenario === "poll-while-sse-connected") {
     advance(3000);
 } else if (scenario === "poll-preserves-cursor") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
+    htmxTableSwap(3);
+    // htmx fires afterRequest after a successful swap's afterSwap: the
+    // committed page must survive the end-of-request cleanup.
     htmxAfterRequest();
     advance(3000);
 } else if (scenario === "poll-preserves-null-cursor") {
     htmxRequest({ cursor_at: "", cursor_id: "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e", cursor_dir: "next", sort: "started_at", order: "desc" });
-    htmxAfterRequest();
+    htmxTableSwap(3);
     advance(3000);
 } else if (scenario === "poll-preserves-deep-linked-sort") {
     advance(3000);
@@ -272,13 +282,13 @@ if (scenario === "poll-while-sse-connected") {
     advance(3000);
 } else if (scenario === "filter-submit-repages") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
-    htmxAfterRequest();
+    htmxTableSwap(3);
     htmxRequest({});
-    htmxAfterRequest();
+    htmxTableSwap(3);
     advance(3000);
 } else if (scenario === "sse-forward-on-cursor-page") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
-    htmxAfterRequest();
+    htmxTableSwap(3);
     global.lastEventSource.emit("state_change", { type: "cancel", job_id: "j1", worker_id: "w1" });
 } else if (scenario === "sse-payload-without-status") {
     global.lastEventSource.emit("state_change", { type: "cancel", job_id: "j1", worker_id: "w1" });
@@ -363,6 +373,12 @@ if (scenario === "poll-while-sse-connected") {
 } else if (scenario === "failed-navigation-releases-poll") {
     const nextLink = makeTableLink("pagination");
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxAfterRequest();
+    advance(1000);
+} else if (scenario === "failed-navigation-keeps-current-page") {
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next", sort: "actor", order: "desc" }, nextLink);
+    // No afterSwap: the request failed, so the current page stays visible.
     htmxAfterRequest();
     advance(1000);
 } else if (scenario === "out-of-order-table-polls") {
@@ -763,6 +779,26 @@ def test_a_failed_user_navigation_releases_the_poll_exclusion() -> None:
     must release the poll exclusion so live refresh resumes on the next tick."""
     log = _drive("failed-navigation-releases-poll")
     assert "fetch:/admin/jobs" in log, log
+
+
+@requires_node
+def test_a_failed_navigation_keeps_the_current_page_for_the_next_poll() -> None:
+    """A failed pagination request never swaps the table or pushes its URL.
+
+    Live refresh must therefore keep the cursor and ordering of the page still
+    on screen, rather than letting the failed request's target take effect on
+    the next timer tick.
+    """
+    log = _drive("failed-navigation-keeps-current-page")
+
+    table_queries = [parse_qs(entry[3:]) for entry in log if entry.startswith("qs:")]
+    assert len(table_queries) == 1, log
+    query = table_queries[0]
+    assert query["cursor_at"] == ["2026-09-16T11:00:00"], log
+    assert query["cursor_id"] == ["0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"], log
+    assert query["cursor_dir"] == ["prev"], log
+    assert query["sort"] == ["started_at"], log
+    assert query["order"] == ["asc"], log
 
 
 @requires_node

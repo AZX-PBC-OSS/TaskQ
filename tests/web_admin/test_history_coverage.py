@@ -1145,7 +1145,7 @@ async def test_history_blank_error_class_means_no_filter(
     assert page.metrics["Total"] == str(len(plan))
 
 
-async def test_admin_performance_probe_tracks_the_history_filter_binds(
+async def test_admin_performance_measurement_tracks_the_history_filter_binds(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
@@ -1219,19 +1219,28 @@ async def test_history_facet_cache_is_isolated_between_router_instances(
     assert second.facet_options == ["SecondAppError"]
 
 
+@pytest.mark.parametrize(
+    "facet_failure",
+    [
+        pytest.param(asyncpg.PostgresError("facet read failed"), id="sql-error"),
+        pytest.param(asyncpg.InterfaceError("connection is closed"), id="connection-loss"),
+    ],
+)
 async def test_history_facet_failure_degrades_without_poisoning_the_cache(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     structlog_capture: list[Any],
+    facet_failure: Exception,
 ) -> None:
     """A failed facet read leaves the operator a working page (the exact-class
     filter still filters) and is logged; a failure is never cached as an empty
     answer, so the next render retries instead of serving no suggestions for
-    the window."""
+    the window. Connection loss on this optional third read must degrade the
+    same way as a SQL error, not turn the otherwise-readable page into a 503."""
     schema = module_pg_schema.schema_name
     await _seed_history_jobs(clean_pg_conn, schema, _history_seed_plan())
-    failing = _FacetFailingPool(module_pg_pool)
+    failing = _FacetFailingPool(module_pg_pool, facet_failure)
     app = admin_app(failing, schema)  # pyright: ignore[reportArgumentType]  # Why: the proxy satisfies the pool surface the router uses.
 
     degraded = _read_history_page(
@@ -1275,8 +1284,9 @@ class _StatementLoggingPool:
 class _FacetFailingPool:
     """Pool whose first error-class facet read fails; later reads delegate."""
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(self, pool: asyncpg.Pool, failure: Exception) -> None:
         self._pool = pool
+        self._failure = failure
         self.facet_reads = 0
 
     @asynccontextmanager
@@ -1289,7 +1299,7 @@ class _FacetFailingPool:
                     if "SELECT DISTINCT error_class" in sql:
                         owner.facet_reads += 1
                         if owner.facet_reads == 1:
-                            raise asyncpg.PostgresError("facet read failed")
+                            raise owner._failure
                     return await conn.fetch(sql, *args)
 
                 def __getattr__(self, name: str) -> Any:

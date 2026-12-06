@@ -28,6 +28,7 @@ from taskq.web.admin._constants import (
     reject_unknown_query_params,
 )
 from taskq.web.admin._factory import (
+    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family; private prefix scopes it within the admin package.
     get_admin_pool,
     get_realtime_ctx,
     get_schema,
@@ -278,6 +279,15 @@ _ERROR_CLASS_FACET_SQL = (
     f" ORDER BY 1 LIMIT {_ERROR_CLASS_FACET_LIMIT}"
 )
 
+#: What the optional facet read degrades on: the admin's Postgres-unreachable
+#: family (the shapes a required read answers 503 with) plus SQL errors, which
+#: the family deliberately excludes - a broken facet query is a missing
+#: suggestion list, not a page the operator cannot triage from.
+_FACET_DEGRADED_FAMILY: tuple[type[BaseException], ...] = (
+    asyncpg.PostgresError,
+    *_PG_UNAVAILABLE_FAMILY,
+)
+
 #: How long one facet answer is shared before it is queried again. Thirty
 #: seconds of staleness is acceptable for suggestions, and the cache makes the
 #: read behind them a once-per-window cost instead of a per-request one.
@@ -386,7 +396,7 @@ async def _load_error_class_facet(
             row["error_class"]
             for row in await conn.fetch(_ERROR_CLASS_FACET_SQL.format(schema=schema))
         )
-    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+    except _FACET_DEGRADED_FAMILY as exc:
         logger.warning(
             "admin-history-facet-degraded",
             schema=schema,

@@ -2335,3 +2335,129 @@ def test_no_legacy_stop_shape_in_supervisor_modules() -> None:
         + "\n\nStop the loop through tests/_loop_control.managed_loop: "
         "shutdown first, a bounded grace, cancel only as a fallback."
     )
+
+
+# ── Optional-extra collection isolation for mixed core/admin modules ─────
+
+#: The import roots the taskq[fastapi] extra installs (python-multipart ships
+#: both of its names), so the child below collects in the environment the
+#: non-fastapi extras CI lanes have.
+_FASTAPI_EXTRA_ROOT_PACKAGES = frozenset(
+    {
+        "fastapi",
+        "humanize",
+        "jinja2",
+        "multipart",
+        "python_multipart",
+        "sse_starlette",
+        "starlette",
+        "uvicorn",
+    }
+)
+
+_COLLECT_WITHOUT_FASTAPI_DRIVER = textwrap.dedent(
+    """
+    import importlib.abc
+    import sys
+
+    import pytest
+
+    blocked = frozenset(__BLOCKED__)
+
+    class _HideOptionalPackages(importlib.abc.MetaPathFinder):
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def find_spec(self, fullname: str, path: object = None, target: object = None) -> object:
+            if fullname.partition(".")[0] in blocked:
+                return None
+            return self._inner.find_spec(fullname, path, target)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    for module_name in list(sys.modules):
+        if module_name.partition(".")[0] in blocked:
+            sys.modules.pop(module_name, None)
+    sys.meta_path[:] = [_HideOptionalPackages(finder) for finder in sys.meta_path]
+
+    sys.exit(
+        pytest.main(
+            [
+                "--collect-only",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:randomly",
+                *sys.argv[1:],
+            ]
+        )
+    )
+    """
+).replace("__BLOCKED__", repr(sorted(_FASTAPI_EXTRA_ROOT_PACKAGES)))
+
+
+def _collect_without_fastapi_extra(*pytest_args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTEST_ADDOPTS"] = ""
+    return subprocess.run(  # noqa: S603  # Why: fixed interpreter, static driver script, and literal pytest flags; no shell or untrusted input.
+        [sys.executable, "-c", _COLLECT_WITHOUT_FASTAPI_DRIVER, *pytest_args],
+        cwd=_TESTS_DIR.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def _collected_node_ids(stdout: str, module_path: str) -> set[str]:
+    prefix = f"{module_path}::"
+    return {line.strip() for line in stdout.splitlines() if line.strip().startswith(prefix)}
+
+
+def test_index_audit_collects_core_pins_without_fastapi_extra() -> None:
+    """``tests/test_index_audit.py`` must collect cleanly when ``taskq[fastapi]``
+    is absent (mirroring the non-fastapi extras CI lanes), keep every core
+    PostgreSQL index pin collected, and isolate only the admin triage plan
+    pins under the ``fastapi`` marker."""
+    module_path = "tests/test_index_audit.py"
+    expected_core_pins = {
+        f"{module_path}::test_audit_indexes_exist_and_valid",
+        f"{module_path}::test_sweep_1_arms_and_deferral_grant_are_index_bounded",
+        f"{module_path}::test_cron_due_tick_is_index_bounded_without_sort",
+        f"{module_path}::test_archive_candidate_drained_steady_state_is_index_bounded",
+        f"{module_path}::test_move_queue_drain_batch_bounds_cost_on_actor_and_queue_together",
+    }
+    expected_admin_triage_pins = {
+        f"{module_path}::test_live_jobs_error_class_filter_rides_the_triage_index",
+        f"{module_path}::test_archived_jobs_error_class_filter_rides_the_triage_index_without_sort",
+        f"{module_path}::test_worker_recent_attempts_ride_the_worker_started_index",
+        f"{module_path}::test_history_error_class_first_and_cursor_pages_ride_seam_indexes",
+        f"{module_path}::test_error_class_facet_rides_the_error_class_leading_partial_indexes",
+    }
+
+    full_collect = _collect_without_fastapi_extra(module_path)
+    assert full_collect.returncode == 0, (
+        f"collecting {module_path} without taskq[fastapi] exited {full_collect.returncode}\n"
+        f"--- stdout ---\n{full_collect.stdout}\n--- stderr ---\n{full_collect.stderr}"
+    )
+    collected = _collected_node_ids(full_collect.stdout, module_path)
+    missing_core = expected_core_pins - collected
+    assert not missing_core, (
+        f"core index-audit pins were skipped or missing without taskq[fastapi]: "
+        f"{sorted(missing_core)}"
+    )
+
+    fastapi_collect = _collect_without_fastapi_extra("-m", "fastapi", module_path)
+    assert fastapi_collect.returncode == 0, (
+        f"selecting -m fastapi on {module_path} without taskq[fastapi] exited "
+        f"{fastapi_collect.returncode}\n"
+        f"--- stdout ---\n{fastapi_collect.stdout}\n--- stderr ---\n{fastapi_collect.stderr}"
+    )
+    marked_fastapi = _collected_node_ids(fastapi_collect.stdout, module_path)
+    assert marked_fastapi == expected_admin_triage_pins, (
+        "only the admin triage plan pins should carry @pytest.mark.fastapi; "
+        f"got {sorted(marked_fastapi)}"
+    )

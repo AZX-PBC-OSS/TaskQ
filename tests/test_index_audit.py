@@ -78,26 +78,6 @@ from taskq.constants import (
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
     WF_ON_TERMINAL_PENDING_KEY,
 )
-from taskq.web.admin._constants import (
-    _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: the live tab's default status set is the production filter the plan pin mirrors.
-    _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the history list's production per-branch page fetch limit.
-    _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: the archive tab's default status set, same rationale.
-)
-from taskq.web.admin.history import (
-    _ERROR_CLASS_FACET_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pin must EXPLAIN the production facet statement, not a copy.
-    _history_list_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pin must EXPLAIN the production history union builder, not a copy.
-)
-from taskq.web.admin.jobs import (
-    _ARCHIVE_COLS,  # pyright: ignore[reportPrivateUsage]  # Why: the plans below are EXPLAINed against the production projection and page builder, not a drifting copy.
-    _LIVE_COLS,  # pyright: ignore[reportPrivateUsage]  # Why: same.
-    _SORTABLE_ARCHIVE,  # pyright: ignore[reportPrivateUsage]  # Why: the archive tab's own ordering (finished_at DESC NULLS LAST, id DESC).
-    _SORTABLE_LIVE,  # pyright: ignore[reportPrivateUsage]  # Why: the live tab's own ordering (created_at DESC, id DESC).
-    _build_paginated_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the pin must EXPLAIN the statement the route actually dispatches.
-    _build_where,  # pyright: ignore[reportPrivateUsage]  # Why: the predicate is the route's own, so a filter that stops being an equality-seeking clause fails the plan pin.
-)
-from taskq.web.admin.workers import (
-    _WORKER_RECENT_ATTEMPTS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the worker detail page's own bounded read, not a drifting mirror.
-)
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
     _ARCHIVE_CANDIDATE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -1230,6 +1210,10 @@ async def triage_schema(pg_dsn: str) -> Any:
     sizes make a missing index expensive enough that the planner takes it: a
     Seq Scan/Sort over 44k rows costs far more than the bounded seek these
     pins assert, the same realistic-volume discipline as ``audit_schema``."""
+    # The triage access paths under test live in taskq.web.admin, which
+    # requires taskq[fastapi]; skip before building the schema so the core
+    # index pins in this module still run without the extra.
+    pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
     schema = f"triage_audit_{new_base62()}".lower()
     assert _IDENT_RE.match(schema)
     conn = await asyncpg.connect(pg_dsn)
@@ -1442,6 +1426,7 @@ async def triage_schema(pg_dsn: str) -> Any:
         await conn.close()
 
 
+@pytest.mark.fastapi
 async def test_live_jobs_error_class_filter_rides_the_triage_index(
     triage_schema: Any, pg_dsn: str
 ) -> None:
@@ -1450,6 +1435,14 @@ async def test_live_jobs_error_class_filter_rides_the_triage_index(
     order - never walk and sort the live population. The predicate is the
     page's own ``_build_where`` output, so the pin fails if the filter stops
     being an index-condition equality."""
+    from taskq.web.admin._constants import _ALL_STATUSES
+    from taskq.web.admin.jobs import (
+        _LIVE_COLS,
+        _SORTABLE_LIVE,
+        _build_paginated_sql,
+        _build_where,
+    )
+
     schema, _ = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -1485,6 +1478,7 @@ async def test_live_jobs_error_class_filter_rides_the_triage_index(
         await conn.close()
 
 
+@pytest.mark.fastapi
 async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_sort(
     triage_schema: Any, pg_dsn: str
 ) -> None:
@@ -1494,6 +1488,14 @@ async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_s
     that ordered NULLs on the wrong end (bare `DESC` means NULLS FIRST) would
     serve the filter but leave the page sorting. The predicate is the page's
     own ``_build_where`` output, as on the live arm."""
+    from taskq.web.admin._constants import _TERMINAL_STATUSES
+    from taskq.web.admin.jobs import (
+        _ARCHIVE_COLS,
+        _SORTABLE_ARCHIVE,
+        _build_paginated_sql,
+        _build_where,
+    )
+
     schema, _ = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -1529,6 +1531,7 @@ async def test_archived_jobs_error_class_filter_rides_the_triage_index_without_s
         await conn.close()
 
 
+@pytest.mark.fastapi
 async def test_worker_recent_attempts_ride_the_worker_started_index(
     triage_schema: Any, pg_dsn: str
 ) -> None:
@@ -1537,6 +1540,8 @@ async def test_worker_recent_attempts_ride_the_worker_started_index(
     started_at order, not sort every attempt the worker ever made. The
     statement is the page's own constant, so a rewritten read is re-measured
     rather than slipping past an unchanged mirror."""
+    from taskq.web.admin.workers import _WORKER_RECENT_ATTEMPTS_SQL
+
     schema, busy_worker = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
@@ -1553,6 +1558,7 @@ async def test_worker_recent_attempts_ride_the_worker_started_index(
         await conn.close()
 
 
+@pytest.mark.fastapi
 async def test_history_error_class_first_and_cursor_pages_ride_seam_indexes(
     triage_schema: Any, pg_dsn: str
 ) -> None:
@@ -1560,6 +1566,9 @@ async def test_history_error_class_first_and_cursor_pages_ride_seam_indexes(
     seam-shaped error_class indexes on both jobs_archive and jobs for first,
     forward-cursor, and backward-cursor pages without per-branch sorting or
     archive-depth filtering."""
+    from taskq.web.admin._constants import _ALL_STATUSES, _FETCH_SIZE
+    from taskq.web.admin.history import _history_list_sql
+
     schema, _ = triage_schema
     statuses = sorted(_ALL_STATUSES)
     first_sql = _history_list_sql(schema, cursor=False, limit=_FETCH_SIZE)
@@ -1608,6 +1617,7 @@ async def test_history_error_class_first_and_cursor_pages_ride_seam_indexes(
         await conn.close()
 
 
+@pytest.mark.fastapi
 async def test_error_class_facet_rides_the_error_class_leading_partial_indexes(
     triage_schema: Any, pg_dsn: str
 ) -> None:
@@ -1622,6 +1632,8 @@ async def test_error_class_facet_rides_the_error_class_leading_partial_indexes(
     VACUUM discipline (an all-visible heap) is what lets PostgreSQL choose
     Index Only Scan: if this pin ever fails with an aggregate in the
     trace, suspect the visibility map before the query."""
+    from taskq.web.admin.history import _ERROR_CLASS_FACET_SQL
+
     schema, _ = triage_schema
     conn = await asyncpg.connect(pg_dsn)
     try:

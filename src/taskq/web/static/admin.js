@@ -69,6 +69,10 @@
                 // sort header): the swapped container takes focus so
                 // keyboard focus is not dropped to document.body.
                 pendingTableFocus: false,
+                // A clicked location becomes current only when its fragment
+                // actually swaps in. A failed request leaves the old page on
+                // screen, so its cursor and ordering must not leak into polls.
+                pendingTableLocation: null,
                 // HTMX captures the table target before its request starts.
                 // While that navigation owns the target, a poll must not
                 // replace it and strand the later swap on a detached tree.
@@ -159,17 +163,20 @@
                         }
                         var path = detail.path || (cfg && cfg.path) || "";
                         var qs = new URLSearchParams(path.split("?")[1] || "");
-                        self.sort = qs.get("sort") || "";
-                        self.order = qs.get("order") || "desc";
                         var at = qs.get("cursor_at");
                         var id = qs.get("cursor_id") || "";
                         // An empty value is a real seam inside a nullable
-                        // sort's NULL range, not an absent cursor.
-                        if (at !== null && id) {
-                            self.cursor = { at: at, id: id, dir: qs.get("cursor_dir") || "next" };
-                        } else {
-                            self.cursor = null;
-                        }
+                        // sort's NULL range, not an absent cursor. Stage the
+                        // location until afterSwap: beforeRequest alone does
+                        // not mean the operator reached this page.
+                        var cursor = at !== null && id
+                            ? { at: at, id: id, dir: qs.get("cursor_dir") || "next" }
+                            : null;
+                        self.pendingTableLocation = {
+                            sort: qs.get("sort") || "",
+                            order: qs.get("order") || "desc",
+                            cursor: cursor,
+                        };
                         // A request triggered from inside the table (a
                         // pagination link or a sort header) is the operator
                         // moving their own reading position, so the swapped
@@ -193,6 +200,9 @@
                         var target = detail.target || (cfg && cfg.target);
                         if (target && target.id === "job-table-container") {
                             self.tableNavigationPending = false;
+                            // Successful requests already committed this in
+                            // afterSwap. Here it is the failed/no-swap residue.
+                            self.pendingTableLocation = null;
                         }
                     };
                     document.body.addEventListener("htmx:afterRequest", this._onHtmxAfterRequest);
@@ -220,6 +230,12 @@
                         var target = detail.target || detail.elt;
                         if (!target || target.id !== "job-table-container") return;
                         self.tableNavigationPending = false;
+                        if (self.pendingTableLocation) {
+                            self.sort = self.pendingTableLocation.sort;
+                            self.order = self.pendingTableLocation.order;
+                            self.cursor = self.pendingTableLocation.cursor;
+                            self.pendingTableLocation = null;
+                        }
                         var liveContainer = document.getElementById("job-table-container");
                         self.syncPageRows();
                         self.syncTotalFromContainer(liveContainer);
