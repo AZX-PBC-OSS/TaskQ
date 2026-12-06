@@ -77,7 +77,7 @@ class ResultUnavailable(TaskQError):
 
 
 class EventRetentionGapError(TaskQError):
-    """A ``watch_reclaims`` stream resumed a cursor the retention horizon passed.
+    """A durable event stream resumed a cursor the retention horizon passed.
 
     The event-prune watermark (``job_events_prune_state.pruned_through_id``,
     migration 01.00.20_02) records the highest ``job_events`` id any retention
@@ -95,28 +95,33 @@ class EventRetentionGapError(TaskQError):
     across event kinds, so it proves the feed is incomplete without proving
     which slice a consumer filters for lost a row. A cursor AT or above the
     watermark never raises: every deleted id was at or below a position the
-    consumer had already been delivered.
+    consumer had already passed.
 
     Attributes:
         cursor: the resumed cursor the poll rejected.
         pruned_through_id: the watermark it sits behind.
+        stream_name: the stream the cursor belongs to, for the message; the
+            default names the signal generically for a direct caller.
 
     Remediation: reposition the consumer past the watermark (accepting the
     recorded loss) or size ``event_retention_period`` against the slowest
     consumer's worst outage so the horizon cannot pass a live cursor.
     """
 
-    def __init__(self, cursor: int, pruned_through_id: int) -> None:
+    def __init__(
+        self, cursor: int, pruned_through_id: int, stream_name: str = "event stream"
+    ) -> None:
         self.cursor = cursor
         self.pruned_through_id = pruned_through_id
+        self.stream_name = stream_name
         super().__init__(
-            f"watch_reclaims cursor {cursor} sits behind the event-prune "
+            f"{stream_name} cursor {cursor} sits behind the event-prune "
             f"watermark {pruned_through_id}: event retention deleted events "
             f"between the cursor and the horizon before they were delivered, "
             f"the stream cannot refill the gap and will not silently skip to "
             f"live. Reposition the consumer past the watermark (accepting the "
-            f"loss) or raise event_retention_period to keep the horizon ahead "
-            f"of your slowest consumer"
+            f"loss) or raise event_retention_period to keep the horizon from "
+            f"passing your slowest consumer"
         )
 
 

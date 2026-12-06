@@ -27,8 +27,10 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CLAIM_LEASE",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
+    "DEFAULT_EVENT_POLL_LIMIT",
     "DEFAULT_EVENT_RETENTION_BATCH_SIZE",
     "DEFAULT_EVENT_RETENTION_PERIOD",
+    "DEFAULT_EVENT_VISIBILITY_DELAY",
     "DEFAULT_EVENT_WRITER_BATCH_SIZE",
     "DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS",
     "DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE",
@@ -159,7 +161,7 @@ that has held ``job_events`` open longer than the margin (see
 :class:`~taskq.backend._protocol.LongRunningJobEventsWriter`), a proxy
 warning, not proof of an actual miss.  Every ``TaskQ.watch_reclaims``
 consumer runs it automatically on a slow cadence (60s, see
-``taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL``) and logs
+``taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL``) and logs
 ``watch-reclaims-visibility-delay-at-risk`` when it fires, so detection
 is default-on rather than opt-in; it can also be called directly from a
 dedicated monitoring/alerting loop (see ``docs/architecture.md``'s
@@ -679,6 +681,24 @@ default silently gets a different batch size per backend, the same class
 of divergence that made the in-memory and Postgres backends disagree
 before. The value itself is a poll batch, not a tuning knob: callers that
 care pass ``limit=`` explicitly.
+"""
+
+DEFAULT_EVENT_POLL_LIMIT: Final[int] = DEFAULT_RECLAIM_POLL_LIMIT
+"""Default rows per ``poll_job_events`` call.
+
+Derived from :data:`DEFAULT_RECLAIM_POLL_LIMIT` rather than restated: both
+seams tail the same ``job_events`` table by its primary key, so one poll
+batch size serves both and cannot drift between them.
+"""
+
+DEFAULT_EVENT_VISIBILITY_DELAY: Final[timedelta] = RECLAIM_EVENT_VISIBILITY_DELAY
+"""Default trailing-watermark margin for ``poll_job_events``.
+
+Derived from :data:`RECLAIM_EVENT_VISIBILITY_DELAY`: the margin answers
+"how long may a ``job_events`` writer hold its INSERT-to-COMMIT window",
+which is a property of the writers, not of any one consumer's filter. A
+separate destination constant would let the two event feeds disagree about
+the same writers' bound.
 """
 
 TERMINAL_WRITE_BUDGET_SECS: Final[float] = 5.0

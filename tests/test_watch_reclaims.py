@@ -246,7 +246,7 @@ async def test_watch_reclaims_visibility_risk_probe_warns_by_default(
     'watch-reclaims-visibility-delay-at-risk' warning on its own cadence."""
     from taskq.backend._protocol import LongRunningJobEventsWriter
 
-    monkeypatch.setattr("taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
+    monkeypatch.setattr("taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
     backend = _make_backend()
 
     async def _fake_check(*, visibility_delay: Any = None) -> list[Any]:
@@ -297,7 +297,7 @@ async def test_watch_reclaims_visibility_risk_probe_failure_never_kills_watcher(
     is logged as 'watch-reclaims-visibility-risk-probe-failed' and
     swallowed - a monitoring path must never take down the delivery path
     it monitors."""
-    monkeypatch.setattr("taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
+    monkeypatch.setattr("taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
     backend = _make_backend()
 
     async def _failing_check(*, visibility_delay: Any = None) -> list[Any]:
@@ -974,9 +974,8 @@ async def test_visibility_probe_hang_does_not_stall_delivery(
     must not stall event delivery: the probe is timeboxed and its failure
     swallowed - a monitoring path never takes down the delivery path it
     monitors, by hanging any more than by raising."""
-    monkeypatch.setattr("taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
-    # raising=False: the constant is introduced by the fix under test.
-    monkeypatch.setattr("taskq.client._taskq._VISIBILITY_PROBE_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr("taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL", 0.0)
+    monkeypatch.setattr("taskq.client._event_cursor.VISIBILITY_PROBE_TIMEOUT", 0.05)
     backend = _make_backend()
     client = _make_client(backend)
 
@@ -1016,9 +1015,9 @@ async def test_visibility_probe_runs_at_most_once_per_interval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The probe is time-gated: with a nonzero interval it runs at most
-    once per _VISIBILITY_RISK_CHECK_INTERVAL, never once per poll - one
+    once per VISIBILITY_RISK_CHECK_INTERVAL, never once per poll - one
     extra catalog query per watcher per interval, not on the hot path."""
-    monkeypatch.setattr("taskq.client._taskq._VISIBILITY_RISK_CHECK_INTERVAL", 0.2)
+    monkeypatch.setattr("taskq.client._event_cursor.VISIBILITY_RISK_CHECK_INTERVAL", 0.2)
     backend = _make_backend()
     client = _make_client(backend)
     calls = {"n": 0}

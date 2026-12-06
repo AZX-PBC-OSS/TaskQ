@@ -356,11 +356,127 @@ class TestRetentionGapFailVisible:
         backend = _make_backend()
         tq = _inject_poll_only_tq(backend)
 
-        from taskq.client._taskq import _assert_no_retention_gap
+        from taskq.client._event_cursor import assert_no_retention_gap
 
         saved = InMemoryBackend.event_prune_watermark  # pyright: ignore[reportAttributeAccessUsage]
         try:
             InMemoryBackend.event_prune_watermark = None  # type: ignore[assignment]  # pyright: ignore[reportAttributeAccessUsage]
-            await _assert_no_retention_gap(tq._client, 12345)  # pyright: ignore[reportPrivateUsage]  # must not raise
+            await assert_no_retention_gap(tq._client, 12345)  # pyright: ignore[reportPrivateUsage]  # must not raise
         finally:
             InMemoryBackend.event_prune_watermark = saved  # pyright: ignore[reportAttributeAccessUsage]
+
+
+class TestConcurrentSweepDuringAPoll:
+    """The gate cannot be a single pre-scan read.
+
+    A sweep that commits between the watermark check and the scan deletes
+    rows the scan then never sees; the consumer is handed the survivors and
+    advances past the hole, with no error on either side. These pins cover
+    the second read that closes it.
+    """
+
+    async def test_poll_refuses_the_page_a_sweep_committed_behind_it(self) -> None:
+        """The primitive re-reads the watermark after the scan against the
+        PRE-POLL cursor, so a sweep committing inside the poll window
+        raises before the page is returned."""
+        from taskq.client._event_cursor import poll_durable_events
+
+        backend = _make_backend()
+        await _make_crashed_job_with_reclaim_event(backend)
+        await _make_crashed_job_with_reclaim_event(backend)
+        events = sorted(backend._events, key=lambda e: e.event_id)  # pyright: ignore[reportPrivateUsage]
+        cursor = events[0].event_id
+
+        async def _sweep_commits_during_the_scan(after_id: int) -> list[EventRow]:
+            page = await backend.poll_reclaim_events(after_id)
+            # The concurrent deleter commits here: between the scan that
+            # built this page and the re-read that is about to judge it.
+            backend._events_pruned_through = events[-1].event_id  # pyright: ignore[reportPrivateUsage]
+            return page
+
+        tq = _inject_poll_only_tq(backend)
+        with pytest.raises(EventRetentionGapError) as exc_info:
+            await poll_durable_events(
+                tq._client,  # pyright: ignore[reportPrivateUsage]
+                cursor,
+                _sweep_commits_during_the_scan,
+                stream_name="watch_reclaims",
+            )
+        assert exc_info.value.cursor == cursor
+        assert exc_info.value.pruned_through_id == events[-1].event_id
+
+    async def test_poll_returns_the_page_when_the_horizon_did_not_move(self) -> None:
+        """The re-read is a guard, not a second gate: an unmoved watermark
+        returns the scanned page untouched."""
+        from taskq.client._event_cursor import poll_durable_events
+
+        backend = _make_backend()
+        await _make_crashed_job_with_reclaim_event(backend)
+        tq = _inject_poll_only_tq(backend)
+
+        page = await poll_durable_events(
+            tq._client,  # pyright: ignore[reportPrivateUsage]
+            0,
+            backend.poll_reclaim_events,
+            stream_name="watch_reclaims",
+        )
+        assert [event.event_id for event in page] == [
+            event.event_id
+            for event in backend._events  # pyright: ignore[reportPrivateUsage]
+        ]
+
+    async def test_pre_check_refuses_without_scanning(self) -> None:
+        """A cursor already behind the horizon fails before the scan is
+        paid for - the fail-fast half of the pair."""
+        from taskq.client._event_cursor import poll_durable_events
+
+        backend = _make_backend()
+        scans = 0
+
+        async def _counting_scan(after_id: int) -> list[EventRow]:
+            nonlocal scans
+            scans += 1
+            return await backend.poll_reclaim_events(after_id)
+
+        backend._events_pruned_through = 50  # pyright: ignore[reportPrivateUsage]
+        tq = _inject_poll_only_tq(backend)
+
+        with pytest.raises(EventRetentionGapError):
+            await poll_durable_events(
+                tq._client,  # pyright: ignore[reportPrivateUsage]
+                10,
+                _counting_scan,
+                stream_name="watch_reclaims",
+            )
+        assert scans == 0, "a cursor behind the horizon must not cost a scan"
+
+    async def test_watch_reclaims_rechecks_the_watermark_after_its_scan(self) -> None:
+        """The transport itself must run the post-scan read, not just the
+        primitive's own tests.
+
+        The watermark answers 0 to the poll's opening read (so the stream
+        starts) and a later value to the re-read - exactly what a sweep
+        committing mid-poll looks like to the consumer. Only the second
+        read can raise here, so the raised error proves the transport is
+        wired through the race-free primitive.
+        """
+        backend = _make_backend()
+        await _make_crashed_job_with_reclaim_event(backend)
+        await _make_crashed_job_with_reclaim_event(backend)
+        events = sorted(backend._events, key=lambda e: e.event_id)  # pyright: ignore[reportPrivateUsage]
+        cursor = events[0].event_id
+        horizon = events[-1].event_id
+        reads = 0
+
+        async def _race_watermark() -> int:
+            nonlocal reads
+            reads += 1
+            return 0 if reads == 1 else horizon
+
+        backend.event_prune_watermark = _race_watermark  # type: ignore[method-assign]  # Why: models a sweep committing between the transport's two reads.
+
+        tq = _inject_poll_only_tq(backend, poll_timeout=0.05)
+        with pytest.raises(EventRetentionGapError) as exc_info:
+            await asyncio.wait_for(_collect(tq.watch_reclaims(after_id=cursor), n=1), timeout=5.0)
+        assert exc_info.value.cursor == cursor
+        assert exc_info.value.pruned_through_id == horizon

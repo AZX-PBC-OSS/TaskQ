@@ -261,6 +261,37 @@ async def test_poll_reclaim_events_rows_do_not_alias_storage() -> None:
     assert all("injected" not in e.detail for e in reread)
 
 
+async def test_poll_job_events_rows_do_not_alias_storage() -> None:
+    """The general lifecycle page holds the same contract as the reclaim
+    poll: every ``EventRow`` it hands out owns its ``detail`` tree, so
+    top-level or nested consumer mutation cannot corrupt the stored log."""
+    clock = FakeClock(_START)
+    backend = InMemoryBackend(clock=clock)
+    backend.register_actor_config(actor="test_actor")
+    await backend.enqueue(_args())
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    assert len(claimed) == 1
+
+    clock.advance(timedelta(seconds=120))
+    reclaimed = await backend.reclaim_expired_locks(timedelta(minutes=5), timedelta(minutes=5))
+    assert reclaimed == 1
+
+    stored_event = backend._events[0]  # pyright: ignore[reportPrivateUsage]  # Why: seed a nested JSON value at the storage boundary.
+    stored_event.detail["nested"] = {"injected": False}
+
+    page = await backend.poll_job_events(0)
+    assert page.events, "expected the lifecycle event the reclaim wrote"
+    page.events[0].detail["injected"] = True
+    nested = page.events[0].detail["nested"]
+    assert isinstance(nested, dict)
+    nested["injected"] = True
+
+    reread = await backend.poll_job_events(0)
+    assert all("injected" not in event.detail for event in reread.events)
+    assert all(event.detail["nested"] == {"injected": False} for event in reread.events)
+
+
 async def test_get_attempts_rows_do_not_alias_storage() -> None:
     """``AttemptRow.metadata`` is a plain dict on a frozen shell; the
     attempts seam must isolate it like every other read."""

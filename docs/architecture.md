@@ -207,6 +207,21 @@ class Backend(Protocol):
         visibility_delay: timedelta | None = None,
     ) -> list[EventRow]: ...  # durable cursor for crash-reclaim events; visibility-delay filter
 
+    # Event cursor (the general lifecycle feed; retention gaps are the
+    # stream layer's gate, not the poll's)
+    async def poll_job_events(
+        self,
+        after_id: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[JobId] | None = None,
+        limit: int = 100,
+        visibility_delay: timedelta | None = None,
+    ) -> EventBatch: ...  # one bounded forward page; jobs joined only for actor/queue filters
+    async def latest_event_id(self) -> int: ...  # GREATEST(max(job_events.id), pruned_through_id)
+
     # Cancel signals
     async def write_cancel_request(self, job_id: JobId, reason: str | None) -> bool: ...
     async def cancel_where(self, filter: JobFilter, reason: str | None) -> BulkCancelResult: ...
@@ -2051,8 +2066,8 @@ Two Python projections mirror these tables; neither is the storage shape:
 
 - `EventRow` (`taskq.backend._protocol`) — the backend-level read model of a
   `job_events` row: `event_id`, `job_id`, `occurred_at`, `kind` (the
-  transport-level kinds the watcher consumes: `state_change` /
-  `cancel_request`), `detail`.
+  column's own unconstrained `text`, so a kind a future writer mints reads
+  back verbatim; `EVENT_KIND_*` names the column's documented kinds), `detail`.
 - `JobEvent` (`taskq.client._taskq`, a frozen pydantic model) — the
   point-in-time snapshot `TaskQ.stream()` yields: `job_id`, `status`,
   `progress_state`, `progress_seq`, `terminal` (the final event always has

@@ -35,10 +35,10 @@ Passing an existing pool (e.g. shared with the rest of the application)::
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
@@ -84,6 +84,10 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchHandle, BatchSummary, EnqueueItem
 from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._actors import ActorsClient
+from taskq.client._event_cursor import (
+    maybe_probe_visibility_risk,
+    poll_durable_events,
+)
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
 from taskq.connections import (
@@ -120,7 +124,6 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
-from taskq.exceptions import EventRetentionGapError
 from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
@@ -1745,9 +1748,9 @@ class TaskQ:
         normal operation, but it is an assumption enforced by nothing in
         the SQL, not a property the query guarantees.  So this watcher
         does not leave detection to chance: on a slow cadence
-        (``_VISIBILITY_RISK_CHECK_INTERVAL``, 60s) it runs the backend's
-        ``check_reclaim_visibility_delay_risk`` diagnostic (when the
-        backend implements it, PostgresBackend does) and logs a loud
+        (``_event_cursor.VISIBILITY_RISK_CHECK_INTERVAL``, 60s) it runs the
+        backend's ``check_reclaim_visibility_delay_risk`` diagnostic (when
+        the backend implements it, PostgresBackend does) and logs a loud
         ``watch-reclaims-visibility-delay-at-risk`` warning for every
         long-open ``job_events`` writer it finds.  That is a proxy
         warning, not proof of an actual miss.
@@ -1840,7 +1843,8 @@ class TaskQ:
         EventRetentionGapError
             The resumed cursor sits behind the event-prune watermark:
             retention deleted undelivered events, the stream ends instead
-            of silently skipping to live.
+            of silently skipping to live. See
+            :class:`~taskq.exceptions.EventRetentionGapError`.
         """
         client = self._require_open()
         timeout = poll_timeout if poll_timeout is not None else self._poll_timeout
@@ -1995,38 +1999,6 @@ async def _stream_redis(
             yield event
 
 
-async def _assert_no_retention_gap(client: JobsClient, cursor: int) -> None:
-    """Fail visible when a resumed cursor sits behind the event-prune horizon.
-
-    The event-prune watermark (``backend.event_prune_watermark``,
-    PostgresBackend-only, migration 01.00.20_02) is the highest ``job_events``
-    id any retention deleter has committed a delete below-or-at: the
-    event-retention sweep's ``watermark`` CTE and the terminal prune's
-    ``event_watermark`` CTE (the events its ``DELETE FROM jobs`` cascades
-    away) both advance it in the same transaction as their deletes. A cursor
-    strictly below it therefore means at least one undelivered event id was
-    deleted, a hole no poll can refill, so the caller ends the stream with
-    :class:`EventRetentionGapError` instead of silently skipping to live over
-    the hole (the loss this gate replaces had no signal on either side).
-
-    ``cursor <= 0`` never raises: a consumer that has persisted no cursor is
-    a new tail, nothing it was ever delivered is behind it. A cursor at or
-    above the watermark never raises: every deleted id was at or below a
-    position the consumer had already been delivered. Backends without the
-    capability (getattr-probed, the same pattern
-    ``_probe_visibility_risk`` applies to the visibility diagnostic) arm no
-    signal.
-    """
-    if cursor <= 0:
-        return
-    read = getattr(client.backend, "event_prune_watermark", None)
-    if read is None:
-        return
-    watermark = await read()
-    if cursor < watermark:
-        raise EventRetentionGapError(cursor, watermark)
-
-
 async def _watch_reclaims_poll(
     client: JobsClient,
     poll_timeout: float,
@@ -2035,29 +2007,40 @@ async def _watch_reclaims_poll(
 ) -> AsyncGenerator[EventRow, None]:
     """Poll-only transport for :meth:`TaskQ.watch_reclaims`.
 
-    Repeatedly calls ``backend.poll_reclaim_events(cursor)`` and yields
+    Repeatedly polls ``backend.poll_reclaim_events(cursor)`` and yields
     events in ascending ``event_id`` order.  Sleeps for *poll_timeout*
     when no new events are available; a non-empty batch is drained
     immediately (no sleep between pages), so a consumer resuming far
     behind catches up at query speed.
 
-    Every iteration opens with the retention-gap gate
-    (:func:`_assert_no_retention_gap`): a cursor the event-prune watermark
-    has passed ends the stream with :class:`EventRetentionGapError` before
+    Every poll goes through
+    :func:`~taskq.client._event_cursor.poll_durable_events`, so the
+    retention-gap gate opens - and closes, against a sweep that commits
+    mid-poll - around each scan: a cursor the event-prune watermark has
+    passed ends the stream with :class:`EventRetentionGapError` before
     anything is delivered, never a silent skip to live.
     """
     cursor = after_id
     last_risk_probe = asyncio.get_running_loop().time()
     while True:
-        await _assert_no_retention_gap(client, cursor)
-        events = await client.backend.poll_reclaim_events(cursor, limit=_WATCH_RECLAIMS_BATCH_LIMIT)
+        events = await poll_durable_events(
+            client, cursor, _reclaim_page_reader(client), stream_name=_RECLAIMS_STREAM_NAME
+        )
         if events:
             for evt in events:
                 cursor = evt.event_id
                 yield evt
         else:
             await asyncio.sleep(poll_timeout)
-        last_risk_probe = await _maybe_probe_visibility_risk(client, last_risk_probe)
+        last_risk_probe = await maybe_probe_visibility_risk(
+            client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
+        )
+
+
+_RECLAIMS_STREAM_NAME = "watch_reclaims"
+"""The ``watch_reclaims`` stream's own name, used by the shared durability
+cursor primitives for the retention-gap message and the visibility-probe
+log events (``watch-reclaims-visibility-delay-at-risk``)."""
 
 
 _NOTIFY_CATCHUP_INTERVAL = 0.25
@@ -2073,74 +2056,15 @@ transports.  Passed explicitly (rather than relying on the protocol
 default) so a *full* batch can be detected and drained by re-polling
 immediately, see :func:`_watch_reclaims_pg`."""
 
-_VISIBILITY_RISK_CHECK_INTERVAL = 60.0
-"""Cadence (seconds) between built-in ``check_reclaim_visibility_delay_risk``
-probes in the watch_reclaims transports, one extra ``pg_locks`` /
-``pg_stat_activity`` query per watcher per interval.  Module-level so
-tests can shrink it.  The probe is a no-op on backends that do not
-implement the diagnostic (e.g. InMemoryBackend), so the poll-only
-transport and the PG LISTEN transport share it unconditionally."""
 
+def _reclaim_page_reader(client: JobsClient) -> Callable[[int], Awaitable[list[EventRow]]]:
+    """The ``watch_reclaims`` page read, bound for ``poll_durable_events``.
 
-_VISIBILITY_PROBE_TIMEOUT = 5.0
-"""Timeout for a single visibility-risk probe query, in seconds.  The
-probe runs inline on the delivery loop, so it must be timeboxed: pool
-exhaustion or a slow catalog scan must stall the watcher for at most
-this long, a monitoring path must never take down the delivery path it
-monitors, by hanging any more than by raising.  Generous for a
-``pg_locks``/``pg_stat_activity`` join.  Module-level so tests can
-shrink it."""
-
-
-async def _probe_visibility_risk(client: JobsClient) -> None:
-    """Run the backend's visibility-delay risk diagnostic, if it has one,
-    and log a loud structured warning for every long-open ``job_events``
-    writer it finds.
-
-    This is the detection half of the ``RECLAIM_EVENT_VISIBILITY_DELAY``
-    contract, wired in *by default*: the trailing-watermark filter
-    assumes every ``job_events`` writer commits within the margin of its
-    INSERT, nothing in SQL enforces that, and a violation is otherwise a
-    silently missed event.  Running the diagnostic here turns "the
-    operator must know ``check_reclaim_visibility_delay_risk`` exists and
-    opt in" into "the watcher notices and says so loudly".  Probe
-    failures, including a hang past ``_VISIBILITY_PROBE_TIMEOUT``, are
-    logged and swallowed: a monitoring path must never take down the
-    delivery path it monitors.
+    The limit is passed explicitly (rather than relying on the protocol
+    default) so every transport can detect a *full* batch and drain it by
+    re-polling immediately.
     """
-    check = getattr(client.backend, "check_reclaim_visibility_delay_risk", None)
-    if check is None:
-        return
-    try:
-        writers = await asyncio.wait_for(check(), timeout=_VISIBILITY_PROBE_TIMEOUT)
-    except Exception:
-        logger.warning("watch-reclaims-visibility-risk-probe-failed", exc_info=True)
-        return
-    for w in writers:
-        logger.warning(
-            "watch-reclaims-visibility-delay-at-risk",
-            pid=w.pid,
-            xact_age_seconds=round(w.xact_age_seconds, 3),
-            xact_start=w.xact_start.isoformat(),
-            action=(
-                "a job_events writer transaction has been open longer than "
-                "the visibility-delay margin; if it commits a lower-id row "
-                "after the cursor passes it, that event is silently missed, "
-                "investigate the stalled writer or raise "
-                "reclaim_event_visibility_delay"
-            ),
-        )
-
-
-async def _maybe_probe_visibility_risk(client: JobsClient, last_probe: float) -> float:
-    """Time-gated wrapper for :func:`_probe_visibility_risk`: runs at most
-    once per ``_VISIBILITY_RISK_CHECK_INTERVAL`` seconds.  Returns the
-    timestamp of the probe actually run, or *last_probe* unchanged."""
-    now = asyncio.get_running_loop().time()
-    if now - last_probe < _VISIBILITY_RISK_CHECK_INTERVAL:
-        return last_probe
-    await _probe_visibility_risk(client)
-    return now
+    return partial(client.backend.poll_reclaim_events, limit=_WATCH_RECLAIMS_BATCH_LIMIT)
 
 
 async def _catch_up_after_notify(
@@ -2162,15 +2086,20 @@ async def _catch_up_after_notify(
     as long as the trailing watermark holds rows back. The default falls
     back to ``RECLAIM_EVENT_VISIBILITY_DELAY`` for standalone use.
 
-    Opens on the same retention-gap gate every other delivery path runs
-    (:func:`_assert_no_retention_gap`), so a NOTIFY wake cannot deliver
-    past a horizon the caller's own next iteration would have refused.
+    Every retry opens on the same retention-gap gate every other delivery
+    path runs (:func:`~taskq.client._event_cursor.poll_durable_events`), so a
+    NOTIFY wake cannot deliver past a horizon the caller's own next
+    iteration would have refused.
     """
-    await _assert_no_retention_gap(client, cursor)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + visibility_delay.total_seconds()
     while loop.time() < deadline:
-        events = await client.backend.poll_reclaim_events(cursor)
+        events = await poll_durable_events(
+            client,
+            cursor,
+            partial(client.backend.poll_reclaim_events),
+            stream_name=_RECLAIMS_STREAM_NAME,
+        )
         if events:
             for evt in events:
                 cursor = evt.event_id
@@ -2326,7 +2255,9 @@ async def _watch_reclaims_pg(
         await conn.add_listener(channel, _on_notify)  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type, same pattern as _stream_pg
         conn.add_termination_listener(_on_terminate)  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type, same pattern as add_listener above
         while True:
-            last_risk_probe = await _maybe_probe_visibility_risk(client, last_risk_probe)
+            last_risk_probe = await maybe_probe_visibility_risk(
+                client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
+            )
             if conn.is_closed():
                 logger.warning("watch-reclaims-listen-connection-lost")
                 if not owns_conn:
@@ -2336,12 +2267,14 @@ async def _watch_reclaims_pg(
                     while True:
                         if not full_batch:
                             await asyncio.sleep(poll_timeout)
-                        last_risk_probe = await _maybe_probe_visibility_risk(
-                            client, last_risk_probe
+                        last_risk_probe = await maybe_probe_visibility_risk(
+                            client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
                         )
-                        await _assert_no_retention_gap(client, cursor)
-                        events = await client.backend.poll_reclaim_events(
-                            cursor, _WATCH_RECLAIMS_BATCH_LIMIT
+                        events = await poll_durable_events(
+                            client,
+                            cursor,
+                            _reclaim_page_reader(client),
+                            stream_name=_RECLAIMS_STREAM_NAME,
                         )
                         if events:
                             for evt in events:
@@ -2356,10 +2289,14 @@ async def _watch_reclaims_pg(
                 while True:
                     if not full_batch:
                         await asyncio.sleep(poll_timeout)
-                    last_risk_probe = await _maybe_probe_visibility_risk(client, last_risk_probe)
-                    await _assert_no_retention_gap(client, cursor)
-                    events = await client.backend.poll_reclaim_events(
-                        cursor, _WATCH_RECLAIMS_BATCH_LIMIT
+                    last_risk_probe = await maybe_probe_visibility_risk(
+                        client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
+                    )
+                    events = await poll_durable_events(
+                        client,
+                        cursor,
+                        _reclaim_page_reader(client),
+                        stream_name=_RECLAIMS_STREAM_NAME,
                     )
                     if events:
                         for evt in events:
@@ -2419,8 +2356,9 @@ async def _watch_reclaims_pg(
                     )
                     break
                 continue
-            await _assert_no_retention_gap(client, cursor)
-            events = await client.backend.poll_reclaim_events(cursor, _WATCH_RECLAIMS_BATCH_LIMIT)
+            events = await poll_durable_events(
+                client, cursor, _reclaim_page_reader(client), stream_name=_RECLAIMS_STREAM_NAME
+            )
             if events:
                 for evt in events:
                     cursor = evt.event_id

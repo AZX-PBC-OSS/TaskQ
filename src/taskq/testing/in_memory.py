@@ -85,6 +85,8 @@ from taskq.backend._cursor import (
 from taskq.backend._notify import _SubscriberContext
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    EVENT_KIND_CANCEL_REQUEST,
+    EVENT_KIND_STATE_CHANGE,
     AttemptOutcome,
     AttemptRow,
     BatchCounts,
@@ -95,6 +97,7 @@ from taskq.backend._protocol import (
     DenialReason,
     EnqueueArgs,
     ErrorInfo,
+    EventBatch,
     EventRow,
     JobFilter,
     JobId,
@@ -110,6 +113,7 @@ from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
     CANCEL_ORIGIN_PENDING,
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RECLAIM_POLL_LIMIT,
@@ -163,7 +167,9 @@ from taskq.testing._reads import (
     _get_actor_queues,
     _get_attempts,
     _get_events,
+    _latest_event_id,
     _list_jobs,
+    _poll_job_events,
     _poll_reclaim_events,
     _schedule_read_copy,
 )
@@ -510,6 +516,31 @@ class InMemoryBackend:
     ) -> list[EventRow]:
         return await _poll_reclaim_events(self, after_id, limit, visibility_delay=visibility_delay)
 
+    async def poll_job_events(
+        self,
+        after_id: int,
+        *,
+        kinds: Sequence[str] | None = None,
+        actors: Sequence[str] | None = None,
+        queues: Sequence[str] | None = None,
+        job_ids: Sequence[JobId] | None = None,
+        limit: int = DEFAULT_EVENT_POLL_LIMIT,
+        visibility_delay: timedelta | None = None,
+    ) -> EventBatch:
+        return await _poll_job_events(
+            self,
+            after_id,
+            kinds=kinds,
+            actors=actors,
+            queues=queues,
+            job_ids=job_ids,
+            limit=limit,
+            visibility_delay=visibility_delay,
+        )
+
+    async def latest_event_id(self) -> int:
+        return await _latest_event_id(self)
+
     async def event_prune_watermark(self) -> int:
         """The twin's event-prune watermark (PG:
         ``job_events_prune_state``, migration 01.00.20_02). Advanced by
@@ -595,7 +626,7 @@ class InMemoryBackend:
                 event_id=self._event_seq,
                 job_id=job_id,
                 occurred_at=now,
-                kind="state_change",
+                kind=EVENT_KIND_STATE_CHANGE,
                 detail=detail,
             )
         )
@@ -620,7 +651,7 @@ class InMemoryBackend:
                 event_id=self._event_seq,
                 job_id=job_id,
                 occurred_at=now,
-                kind="cancel_request",
+                kind=EVENT_KIND_CANCEL_REQUEST,
                 detail=detail,
             )
         )

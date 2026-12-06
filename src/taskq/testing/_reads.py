@@ -6,15 +6,19 @@
 
 Every read seam returns :func:`_read_copy` products: the stored row
 with its mutable dict fields copied, so top-level mutation of a
-freshly-read row can never reach the backend's stored state, nested
-containers inside those dicts remain shared (:func:`_read_copy`
-documents the line). This is the same isolation contract
+freshly-read row can never reach the backend's stored state. Event detail
+is deep-copied so nested JSON mutation is isolated too; the other row
+carriers retain their established shallow field-copy contract. This is the
+same isolation contract
 ``PostgresBackend`` gives for free by materialising a fresh ``JobRow``
 from the SQL record on every read; the in-memory mirror must match it
 or a test can pass over code that would corrupt on PG. The result-TTL
 view composes on top of that copy.
 """
 
+from bisect import bisect_right
+from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import cmp_to_key
@@ -22,16 +26,19 @@ from typing import TYPE_CHECKING, Any, cast
 
 from taskq.backend._cursor import ordering_for
 from taskq.backend._protocol import (
+    EVENT_KIND_STATE_CHANGE,
     AttemptRow,
     BatchRow,
+    EventBatch,
     EventRow,
     JobFilter,
     JobId,
     JobRow,
     ScheduleRecord,
+    validate_event_poll_bounds,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
-from taskq.constants import DEFAULT_RECLAIM_POLL_LIMIT
+from taskq.constants import DEFAULT_EVENT_POLL_LIMIT, DEFAULT_RECLAIM_POLL_LIMIT
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
@@ -46,7 +53,9 @@ __all__ = [
     "_get_actor_queues",
     "_get_attempts",
     "_get_events",
+    "_latest_event_id",
     "_list_jobs",
+    "_poll_job_events",
     "_poll_reclaim_events",
     "_post_sweep_result_view",
     "_read_copy",
@@ -100,10 +109,13 @@ def _read_copy(row: JobRow) -> JobRow:
 
 
 def _event_read_copy(event: EventRow) -> EventRow:
-    """The EventRow analogue of :func:`_read_copy`, one new dict for the
-    single mutable field, severing the alias a read result would
-    otherwise carry into ``_events`` storage."""
-    return replace(event, detail=dict(event.detail))
+    """Return an event whose JSON detail tree is detached from storage.
+
+    PostgreSQL decodes a fresh JSON tree on every read; a shallow dict copy
+    would still let nested mutation through a returned event corrupt the
+    in-memory log and every later poll.
+    """
+    return replace(event, detail=deepcopy(event.detail))
 
 
 def _attempt_read_copy(attempt: AttemptRow) -> AttemptRow:
@@ -309,6 +321,81 @@ async def _poll_reclaim_events(
         _event_read_copy(e)
         for e in sorted(self._events, key=lambda ev: ev.event_id)
         if e.event_id > after_id
-        and e.kind == "state_change"
+        and e.kind == EVENT_KIND_STATE_CHANGE
         and e.detail.get("reason") == "lock_expired"
     ][:limit]
+
+
+def _event_matches_job_filters(
+    backend: "InMemoryBackend",
+    event: EventRow,
+    actor_set: frozenset[str] | None,
+    queue_set: frozenset[str] | None,
+) -> bool:
+    """The twin of the PG render's ``jobs`` join: an event matches an
+    actor/queue filter through its owning job's columns, and an event whose
+    job row is absent can match neither (the PG join drops it too).
+
+    No job lookup happens when both filters are ``None``: the PG render
+    skips the join on exactly that condition.
+    """
+    if actor_set is None and queue_set is None:
+        return True
+    job = backend._jobs.get(event.job_id)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; _jobs is this backend's own store.
+    if job is None:
+        return False
+    return (actor_set is None or job.actor in actor_set) and (
+        queue_set is None or job.queue in queue_set
+    )
+
+
+async def _poll_job_events(
+    self: "InMemoryBackend",
+    after_id: int,
+    *,
+    kinds: Sequence[str] | None = None,
+    actors: Sequence[str] | None = None,
+    queues: Sequence[str] | None = None,
+    job_ids: Sequence[JobId] | None = None,
+    limit: int = DEFAULT_EVENT_POLL_LIMIT,
+    visibility_delay: timedelta | None = None,
+) -> EventBatch:
+    """The twin of ``Backend.poll_job_events``: one bounded forward page.
+
+    ``visibility_delay`` is validated and otherwise ignored for the reason
+    :func:`_poll_reclaim_events` documents: this backend is single-threaded
+    and synchronous, so ``event_id`` order is insertion order and there is no
+    concurrent-commit race for a margin to guard.
+    """
+    validate_event_poll_bounds(after_id, limit, visibility_delay)
+    # ``_events`` is append-ordered by the monotonic ``_event_seq`` (the prune
+    # rebuilds it preserving that order), so the cursor's first successor is a
+    # binary search, not a per-poll sort of the whole log.
+    start = bisect_right(self._events, after_id, key=lambda event: event.event_id)
+    window = self._events[start : start + limit]
+
+    kind_set = None if kinds is None else frozenset(kinds)
+    job_id_set = None if job_ids is None else frozenset(job_ids)
+    actor_set = None if actors is None else frozenset(actors)
+    queue_set = None if queues is None else frozenset(queues)
+
+    matched = [
+        event
+        for event in window
+        if (kind_set is None or event.kind in kind_set)
+        and (job_id_set is None or event.job_id in job_id_set)
+        and _event_matches_job_filters(self, event, actor_set, queue_set)
+    ]
+    return EventBatch(
+        events=tuple(_event_read_copy(event) for event in matched),
+        next_cursor=window[-1].event_id if window else after_id,
+        has_more=len(window) == limit,
+    )
+
+
+async def _latest_event_id(self: "InMemoryBackend") -> int:
+    """The twin of ``latest_event_id``: ``GREATEST(max(id), pruned)``,
+    reading both in one synchronous step (one snapshot, so no retention tick
+    can land between them)."""
+    newest = max((event.event_id for event in self._events), default=0)
+    return max(newest, self._events_pruned_through)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the watermark is this backend's own state.
