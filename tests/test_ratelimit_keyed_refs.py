@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from taskq._ids import new_uuid
 from taskq.exceptions import PayloadValidationError
@@ -138,6 +138,133 @@ class TestKeyedReservationRefValidation:
     def test_accepts_slots_equal_one(self) -> None:
         ref = _keyed_ref(slots=1)
         assert ref.slots == 1
+
+
+def _keyed_ref_raw(**overrides: object) -> dict[str, object]:
+    raw: dict[str, object] = {
+        "base_name": "session-cap",
+        "key_fn": _default_key_fn,
+        "payload_type": _DefaultPayload,
+        "slots": 3,
+        "lease": timedelta(minutes=5),
+    }
+    raw.update(overrides)
+    return raw
+
+
+_BAD_NUMBERS = [
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="inf"),
+    pytest.param(float("-inf"), id="neg-inf"),
+    pytest.param(True, id="bool-true"),
+    pytest.param(False, id="bool-false"),
+    pytest.param("not-a-number", id="string"),
+    pytest.param(None, id="none"),
+]
+_BAD_SLOTS = [
+    0,
+    -1,
+    1.0,
+    1.5,
+    *_BAD_NUMBERS,
+    pytest.param(10**400, id="overflow-int"),
+]
+_BAD_LEASES = [
+    *_BAD_NUMBERS,
+    pytest.param(10**400, id="overflow-int"),
+    pytest.param(1e308, id="out-of-range-float"),
+    pytest.param(1e-10, id="rounds-to-zero"),
+    pytest.param(0, id="zero-seconds"),
+    pytest.param(-1, id="negative-seconds"),
+    pytest.param(timedelta(0), id="zero-timedelta"),
+    pytest.param(timedelta(seconds=-1), id="negative-timedelta"),
+]
+
+
+class TestKeyedReservationRefSlotsValidation:
+    """``slots`` must be a strictly integral int >= 1, rejected pre-coercion
+    so ``True`` never becomes one slot and ``1.5`` is never silently
+    truncated, matching ``ConcurrencyReservation.__init__``'s contract."""
+
+    @pytest.mark.parametrize("bad_slots", _BAD_SLOTS)
+    def test_rejects_invalid_slots(self, bad_slots: object) -> None:
+        with pytest.raises(ValidationError, match="slots") as exc_info:
+            KeyedReservationRef(**_keyed_ref_raw(slots=bad_slots))
+        assert exc_info.value.errors()[0]["loc"] == ("slots",)
+
+    @pytest.mark.parametrize("bad_slots", _BAD_SLOTS)
+    def test_rejects_invalid_slots_via_typed(self, bad_slots: object) -> None:
+        with pytest.raises(ValidationError, match="slots"):
+            KeyedReservationRef.typed(
+                _DefaultPayload,
+                base_name="session-cap",
+                key_fn=_default_key_fn,
+                slots=bad_slots,  # type: ignore[arg-type]  # Why: invalid runtime inputs deliberately bypass the static field type.
+                lease=timedelta(minutes=5),
+            )
+
+    @pytest.mark.parametrize("bad_slots", _BAD_SLOTS)
+    def test_rejects_invalid_slots_via_model_validate(self, bad_slots: object) -> None:
+        with pytest.raises(ValidationError, match="slots"):
+            KeyedReservationRef.model_validate(_keyed_ref_raw(slots=bad_slots))
+
+    @pytest.mark.parametrize("valid_slots", [1, 3, 100])
+    def test_accepts_positive_integral_slots(self, valid_slots: int) -> None:
+        raw = _keyed_ref_raw(slots=valid_slots)
+        assert KeyedReservationRef(**raw).slots == valid_slots
+        assert KeyedReservationRef.model_validate(raw).slots == valid_slots
+
+
+class TestKeyedReservationRefLeaseValidation:
+    """``lease`` must be a positive duration (timedelta or numeric seconds),
+    rejected pre-coercion so ``True`` never becomes a one-second lease and
+    overflow/out-of-range numbers fail as a ValidationError, not an
+    OverflowError."""
+
+    @pytest.mark.parametrize("bad_lease", _BAD_LEASES)
+    def test_rejects_invalid_lease(self, bad_lease: object) -> None:
+        with pytest.raises(ValidationError, match="lease") as exc_info:
+            KeyedReservationRef(**_keyed_ref_raw(lease=bad_lease))
+        assert exc_info.value.errors()[0]["loc"] == ("lease",)
+
+    @pytest.mark.parametrize("bad_lease", _BAD_LEASES)
+    def test_rejects_invalid_lease_via_typed(self, bad_lease: object) -> None:
+        with pytest.raises(ValidationError, match="lease"):
+            KeyedReservationRef.typed(
+                _DefaultPayload,
+                base_name="session-cap",
+                key_fn=_default_key_fn,
+                slots=3,
+                lease=bad_lease,  # type: ignore[arg-type]  # Why: invalid runtime inputs deliberately bypass the static field type.
+            )
+
+    @pytest.mark.parametrize("bad_lease", _BAD_LEASES)
+    def test_rejects_invalid_lease_via_model_validate(self, bad_lease: object) -> None:
+        with pytest.raises(ValidationError, match="lease"):
+            KeyedReservationRef.model_validate(_keyed_ref_raw(lease=bad_lease))
+
+    @pytest.mark.parametrize(
+        ("valid_lease", "expected"),
+        [
+            pytest.param(timedelta(minutes=5), timedelta(minutes=5), id="timedelta"),
+            pytest.param(5, timedelta(seconds=5), id="int-seconds"),
+            pytest.param(0.5, timedelta(seconds=0.5), id="float-seconds"),
+        ],
+    )
+    def test_accepts_positive_lease(self, valid_lease: object, expected: timedelta) -> None:
+        raw = _keyed_ref_raw(lease=valid_lease)
+        assert KeyedReservationRef(**raw).lease == expected
+        assert KeyedReservationRef.model_validate(raw).lease == expected
+
+    def test_accepts_numeric_seconds_via_typed(self) -> None:
+        ref = KeyedReservationRef.typed(
+            _DefaultPayload,
+            base_name="session-cap",
+            key_fn=_default_key_fn,
+            slots=3,
+            lease=0.5,
+        )
+        assert ref.lease == timedelta(seconds=0.5)
 
 
 # ── _resolve_reservation_name: plain string passthrough ─────────
