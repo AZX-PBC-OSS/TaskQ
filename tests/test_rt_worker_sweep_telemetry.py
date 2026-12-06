@@ -24,7 +24,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import asyncpg
@@ -227,6 +227,13 @@ class _ScriptedBackend:
         self, conn: object, *, schema: str, batch_size: int = 100
     ) -> int:
         return self._outcome("results")
+
+    async def prune_closed_dead_letters(
+        self, retention: timedelta, *, batch_size: int = 1000
+    ) -> int:
+        # The dead-letter prune is a cross-backend arm; it reports an empty
+        # window here so the sweep under test stays the only thing in flux.
+        return 0
 
 
 def _settings(**env_overrides: str) -> WorkerSettings:

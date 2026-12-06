@@ -159,6 +159,13 @@ nav:
       - The Doc-Ingest Pipeline: examples/doc-ingest.md
   - Changelog: changelog.md
 
+# Broken in-page anchors are a doc defect a reader hits by clicking, and MkDocs'
+# default level for them is ``info``, which ``--strict`` does not fail on. Raise
+# it to ``warn`` so the docs gate enforces the claim instead of asserting it.
+validation:
+  links:
+    anchors: warn
+
 extra:
   social:
     - icon: fontawesome/brands/github

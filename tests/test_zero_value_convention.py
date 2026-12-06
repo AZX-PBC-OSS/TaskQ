@@ -13,7 +13,8 @@ zero - and the polarity deliberately differs per family:
     ``0`` or less waits indefinitely server-side (the ``lock_timeout``
     GUC convention).
   * The time-based deletion sweeps (``event_retention_period``,
-    ``keyed_row_reclaim_period``): ``timedelta(0)`` disables the sweep.
+    ``keyed_row_reclaim_period``, ``dlq_closed_retention_period``):
+    ``timedelta(0)`` disables the sweep.
   * The prune/archive retention fields (``prune_retention_succeeded``,
     ``prune_retention_failed``, ``prune_retention_cancelled``,
     ``prune_retention_abandoned``, ``archive_retention_period``):
@@ -130,6 +131,12 @@ _ZERO_FIELDS: tuple[_ZeroField, ...] = (
     _ZeroField(
         "TASKQ_KEYED_ROW_RECLAIM_PERIOD",
         "keyed_row_reclaim_period",
+        "disabled",
+        "timedelta(0) DISABLES the sweep",
+    ),
+    _ZeroField(
+        "TASKQ_DLQ_CLOSED_RETENTION_PERIOD",
+        "dlq_closed_retention_period",
         "disabled",
         "timedelta(0) DISABLES the sweep",
     ),

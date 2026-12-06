@@ -19,9 +19,10 @@ with the hot source row on ``jobs_idempotency_scope_key_uniq``.
 **Bounded and non-atomic.** A bulk redrive/discard walks open entries as
 keyset batches, one committed transaction per batch (``batch_size`` rows),
 mirroring ``_cancel_bulk.py``. A failure part-way leaves earlier batches
-committed and a re-run continues where it stopped. The returned
-``RedriveBatchResult``/``DiscardBatchResult`` report every entry examined,
-so a partial run is observable rather than looking complete.
+committed and raises without an aggregate result. A completed call's
+``RedriveBatchResult``/``DiscardBatchResult`` reports every entry examined.
+Refused redrives stay open and can be selected again newest-first, so a
+re-run reaches older entries only after they are resolved or filtered out.
 
 **Fail closed.** An entry whose source is missing from both ``jobs`` and
 ``jobs_archive`` (or whose current episode no longer matches the recorded
@@ -657,9 +658,8 @@ async def _prune_closed_dead_letters(
     """Delete one bounded batch of closed episodes older than *retention*.
 
     ``state <> 'open'`` is the whole safety contract: a live episode is
-    never age-deleted, no matter how old it is. The caller repeats the call
-    to drain a deeper backlog; the leader sweep that drives it lands with
-    the operator surface.
+    never age-deleted, no matter how old it is. The maintenance leader's
+    ``dlq_prune`` sweep repeats the call to drain a deeper backlog.
     """
     require_schema(schema)
     validate_positive("batch_size", batch_size)
@@ -678,13 +678,15 @@ async def _prune_closed_dead_letters(
 
 @lru_cache(maxsize=64)
 def _prune_sql(schema: str) -> str:
+    # The STABLE cutoff keeps retention in the index condition; a volatile
+    # clock makes PostgreSQL filter every closed row it walks instead.
     return f"""\
 WITH doomed AS MATERIALIZED (
     SELECT dead_letter_id
     FROM "{schema}".dead_letter_entries
     WHERE state <> 'open'
       AND closed_at IS NOT NULL
-      AND closed_at < clock_timestamp() - $1::interval
+      AND closed_at < statement_timestamp() - $1::interval
     ORDER BY closed_at
     LIMIT $2
 ),

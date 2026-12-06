@@ -23,6 +23,7 @@ on both backends.
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
@@ -41,6 +42,7 @@ __all__ = [
     "DEAD_LETTER_SOURCE_STATUSES",
     "DEAD_LETTER_STATES",
     "REDRIVE_METADATA_STRIP_KEYS",
+    "WORKFLOW_RETRY_COMMAND_PLACEHOLDER",
     "DeadLetterEntry",
     "DeadLetterFilter",
     "DeadLetterOwnerKind",
@@ -62,6 +64,7 @@ __all__ = [
     "parse_dead_letter_source_status",
     "parse_dead_letter_state",
     "validate_redrive_arguments",
+    "workflow_retry_command",
 ]
 
 
@@ -154,6 +157,32 @@ applies. Shared so the PG SQL renderer and the in-memory mirror cannot
 drift apart on which keys an episode owns.
 """
 
+_WORKFLOW_RETRY_VERB: Final[tuple[str, ...]] = ("taskq", "flows", "retry")
+
+WORKFLOW_RETRY_COMMAND_PLACEHOLDER: Final[str] = " ".join(
+    (*_WORKFLOW_RETRY_VERB, "<flow_id>", "<step_key>")
+)
+"""The workflow-retry verb with its arguments unquoted.
+
+A refusal that cannot name the episode's flow and step still has to name the
+verb that owns it. Built from the same tokens as
+:func:`workflow_retry_command` (never ``shlex.join`` of the placeholders,
+which would quote ``<flow_id>`` into a command that cannot be pasted).
+"""
+
+
+def workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
+    """The copy-pastable verb that retries one workflow node.
+
+    ``None`` when the episode names no node: a caller then falls back to
+    :data:`WORKFLOW_RETRY_COMMAND_PLACEHOLDER` rather than printing a command
+    with a hole in it. Ids are arbitrary text (a flow id can carry a space or
+    a shell metacharacter), so the command is shell-quoted.
+    """
+    if flow_id is None or step_key is None:
+        return None
+    return shlex.join((*_WORKFLOW_RETRY_VERB, flow_id, step_key))
+
 
 def _parse_closed(value: str, allowed: frozenset[str], what: str) -> str:
     if value not in allowed:
@@ -235,7 +264,12 @@ def decode_dead_letter_cursor(cursor: str) -> tuple[datetime, UUID]:
     parts = cursor.split("|", 1)
     if len(parts) != 2:
         raise ValueError(f"Invalid dead-letter cursor format: {cursor!r}")
-    return datetime.fromisoformat(parts[0]), UUID(parts[1])
+    entered_at = datetime.fromisoformat(parts[0])
+    if entered_at.utcoffset() is None:
+        raise ValueError(
+            f"Invalid dead-letter cursor timestamp (an offset is required): {parts[0]!r}"
+        )
+    return entered_at, UUID(parts[1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +324,23 @@ class DeadLetterFilter:
     owner_kind: DeadLetterOwnerKind | None = None
     source_job_id: JobId | None = None
 
+    def has_predicates(self) -> bool:
+        """Whether at least one predicate narrows the open set.
+
+        The operator surfaces use it to reject a bulk redrive/discard that
+        named no target at all. New predicate fields MUST be added here and
+        in ``taskq.backend._dlq_read._filter_conditions``; the two are kept
+        in sync manually, the :meth:`JobFilter.has_predicates` contract.
+        """
+        return (
+            self.actor is not None
+            or self.queue is not None
+            or self.error_class is not None
+            or self.dlq_reason is not None
+            or self.owner_kind is not None
+            or self.source_job_id is not None
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class DeadLetterPage:
@@ -325,6 +376,21 @@ class RedriveOutcome:
     def ok(self) -> bool:
         """Whether this outcome represents a live or already-completed redrive."""
         return self.status in ("redriven", "already_redriven")
+
+    @property
+    def is_preview(self) -> bool:
+        """Whether this outcome is a dry run's answer, not a mutation."""
+        return self.status == "would_redrive"
+
+    @property
+    def is_refusal(self) -> bool:
+        """Whether the queue was left untouched because the episode is not redrivable.
+
+        The complement of :attr:`ok` and :attr:`is_preview`, so an operator
+        surface asks the outcome what happened instead of re-listing the
+        status literals (``not_found`` is refused here too: nothing was done).
+        """
+        return not self.ok and not self.is_preview
 
 
 @dataclass(frozen=True, slots=True)

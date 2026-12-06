@@ -7,12 +7,11 @@ foreign key to jobs on purpose: its targets are exactly the rows routine
 maintenance prunes, archives, and deregisters, and an audit trail that
 dies with its target is not a trail.
 
-the IMPORT LAW (the import law; the attack pins' Face C —
-``tests/test_wf_attack_cancel.py``): this module is CORE-DEPS-only —
-structlog, opentelemetry-api (a core dependency), and the taskq core;
-never the ``fastapi`` extra. The workflow engine's cancel/retry seams
-(the G4 law: "who cancelled this" is a ROW, not a log line) import FROM
-here and from nowhere else: ``taskq/workflows/`` must never import
+THE IMPORT LAW: this module is CORE-DEPS-only — structlog,
+opentelemetry-api (a core dependency), and the taskq core; never the
+``fastapi`` extra. The workflow engine's cancel/retry seams ("who
+cancelled this" is a ROW, not a log line) import FROM here and from
+nowhere else: ``taskq/workflows/`` must never import
 ``taskq.web.admin`` (whose package ``__init__`` imports the fastapi
 extra — a base ``taskq[flows]`` install would be unable to cancel).
 The admin surface's ``taskq.web.admin._audit`` is a COMPAT SHIM over
@@ -85,6 +84,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTION_ACTOR_DEREGISTER",
+    "ACTION_DLQ_DISCARD",
+    "ACTION_DLQ_REDRIVE",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
     "ACTION_QUEUE_PAUSE",
@@ -98,6 +99,7 @@ __all__ = [
     "REASON_MAX_LENGTH",
     "SUBJECT_MAX_LENGTH",
     "TARGET_TYPE_ACTOR",
+    "TARGET_TYPE_DEAD_LETTER",
     "TARGET_TYPE_JOB",
     "TARGET_TYPE_QUEUE",
     "TARGET_TYPE_RATE_LIMIT_BUCKET",
@@ -375,12 +377,15 @@ ACTION_ACTOR_DEREGISTER: str = "actor.deregister"
 ACTION_QUEUE_PAUSE: str = "queue.pause"
 ACTION_QUEUE_RESUME: str = "queue.resume"
 ACTION_RATE_LIMIT_RESET: str = "rate_limit.reset"
+ACTION_DLQ_REDRIVE: str = "dlq.redrive"
+ACTION_DLQ_DISCARD: str = "dlq.discard"
 
 TARGET_TYPE_JOB: str = "job"
 TARGET_TYPE_SCHEDULE: str = "schedule"
 TARGET_TYPE_ACTOR: str = "actor"
 TARGET_TYPE_QUEUE: str = "queue"
 TARGET_TYPE_RATE_LIMIT_BUCKET: str = "rate_limit_bucket"
+TARGET_TYPE_DEAD_LETTER: str = "dead_letter"
 
 _INSERT_SQL = (
     'INSERT INTO "{schema}".admin_audit '

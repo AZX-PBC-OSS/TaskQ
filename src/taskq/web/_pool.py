@@ -16,6 +16,10 @@ import asyncpg
 import structlog
 from fastapi import HTTPException
 
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared checkout owns the bounded acquire/release discipline; BoundedPool adds the request boundary's 503 mapping.
+)
+
 if TYPE_CHECKING:
     from asyncpg.pool import PoolConnectionProxy
 
@@ -47,7 +51,11 @@ class BoundedPool:
     async def acquire(self) -> AsyncGenerator["PoolConnectionProxy"]:
         acquired = False
         try:
-            async with self.pool.acquire(timeout=self.acquire_timeout) as conn:
+            async with _bounded_checkout(
+                self.pool,
+                f"{self.role}.checkout",
+                acquire_timeout=self.acquire_timeout,
+            ) as conn:
                 acquired = True
                 yield conn
         except TimeoutError:

@@ -23,6 +23,7 @@ __all__ = [
     "CANCEL_ORIGIN_PEER_FAILURE",
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
+    "DEAD_LETTER_DEPTH_SAMPLE_CAP",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CLAIM_LEASE",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
@@ -462,6 +463,26 @@ The effective value is ``WorkerSettings.prune_batch_size``; the sweep
 functions carry it as a signature default for direct callers. Batching at
 all is what keeps a prune off a long-held lock; the size itself is the
 lock-duration / round-trip trade-off.
+"""
+
+DEAD_LETTER_DEPTH_SAMPLE_CAP: Final[int] = 1000
+"""Open dead-letter episodes the leader's depth sample reads before saturating.
+
+``dead_letter_entries`` holds every unresolved episode AND every closed one
+until the closed-episode prune reaches it, so an episode storm is an
+unbounded population the sampler must not walk: the sample reads at most
+``cap + 1`` rows through ``dead_letter_entries_open_entered_idx`` (the open
+table's keyset order), which keeps one leader tick's read strictly O(cap)
+regardless of table size. The ``+ 1`` is what distinguishes "exactly cap"
+from "at least cap + 1": the gauge reads ``cap + 1`` at or above saturation,
+i.e. a lower bound, and the companion oldest-age gauge stays exact.
+
+Why 1000: it matches the other sampler caps (``actor_backlog``,
+``terminal_hooks_pending``), an episode count above it is already far past
+any operator's triage capacity, and the alert's threshold sits well below
+the saturation point so a saturated gauge still fires. Shared here because
+the sampler, the gauge description and the alert rules' threshold bound all
+quote the same number.
 """
 
 DEFAULT_EVENT_WRITER_BATCH_SIZE: Final[int] = 100

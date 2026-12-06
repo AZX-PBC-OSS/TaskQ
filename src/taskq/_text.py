@@ -1,14 +1,23 @@
-"""``... (N more characters)`` truncation marker, one implementation.
+"""Display-text hygiene for the operator surfaces.
 
-The marker reports how many characters a bound dropped. Computing the count
-and the kept prefix separately gets it wrong: ``dropped = len(text) - limit``
-followed by ``text[: limit - len(marker)]`` keeps ``limit - len(marker)``
-characters, so it drops ``dropped + len(marker)`` and reports too few by the
-marker's own width. Adding ``len(marker)`` once fixes most lengths but breaks
-where the count widens by a decimal digit (99 -> 101). The loop below solves
-the count and the kept prefix together.
+Two helpers, each with exactly one implementation because several surfaces
+render the same DB- or workflow-sourced text into a terminal:
 
-Three callers read this: ``audit.bound_reason`` (``admin_audit.reason``) and
+* :func:`truncate_with_dropped_count` — the ``... (N more characters)``
+  truncation marker.
+* :func:`bounded_line` — the one-line rule for a free-text value: strip
+  terminal escapes and nonprintable characters, collapse whitespace, cap
+  the length.
+
+``truncate_with_dropped_count``: computing the count and the kept prefix
+separately gets it wrong: ``dropped = len(text) - limit`` followed by
+``text[: limit - len(marker)]`` keeps ``limit - len(marker)`` characters, so
+it drops ``dropped + len(marker)`` and reports too few by the marker's own
+width. Adding ``len(marker)`` once fixes most lengths but breaks where the
+count widens by a decimal digit (99 -> 101). The loop below solves the count
+and the kept prefix together.
+
+Three callers read it: ``audit.bound_reason`` (``admin_audit.reason``) and
 the two admin display bounds, ``web.admin.jobs._truncate_traceback`` and
 ``web.admin._wf_rows._truncate_error_text``. Each had its own copy of the
 arithmetic above.
@@ -16,7 +25,36 @@ arithmetic above.
 
 from __future__ import annotations
 
-__all__ = ["truncate_with_dropped_count"]
+import re
+from typing import Final
+
+__all__ = ["bounded_line", "truncate_with_dropped_count"]
+
+_ANSI_ESCAPE_RE: Final = re.compile(r"\x1b(?:\[[0-9;]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def bounded_line(text: object, limit: int = 120) -> str:
+    """Strip ANSI CSI/OSC escapes and nonprintable characters, collapse whitespace, cap length.
+
+    ``strip_controls(mode="nonprintable")`` collapses C0/DEL, C1
+    (``U+0080-U+009F``), line/paragraph separators, bidi/format controls, and
+    non-ASCII spaces -- a DB-sourced or workflow-authored string can carry any
+    of them into a terminal line -- and neutralizes a lone surrogate to
+    ``U+FFFD`` (collapsed by the same pass) instead of letting it reach a
+    UTF-8 renderer.
+    """
+    if text is None:
+        return ""
+    from tors import strip_controls
+
+    cleaned = " ".join(
+        strip_controls(_ANSI_ESCAPE_RE.sub("", str(text)), mode="nonprintable").split()
+    )
+    if len(cleaned) <= limit:
+        return cleaned
+    remaining = len(cleaned) - limit
+    suffix = f"... (+{remaining} characters)"
+    return cleaned[: limit - len(suffix)] + suffix
 
 
 def truncate_with_dropped_count(text: str, limit: int, *, marker_prefix: str = "") -> str:

@@ -357,6 +357,13 @@ async def test_one_sweeps_unexpected_failure_costs_the_siblings_one_tick_not_the
             deadline_calls += 1
             return 0
 
+        async def prune_closed_dead_letters(
+            self, retention: timedelta, *, batch_size: int = 1000
+        ) -> int:
+            # The dead-letter prune is a cross-backend arm; an empty window
+            # keeps this test's one-shot bug the only fault the loop sees.
+            return 0
+
     deps = _make_deps(leading=True, sweep_drain_batches=2)
     ctx = _make_ctx(deps, backend=_OneShotBuggyBackend())
     shutdown = asyncio.Event()

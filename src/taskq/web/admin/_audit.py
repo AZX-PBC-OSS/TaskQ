@@ -1,11 +1,11 @@
 """Admin audit trail: the admin package's COMPAT SHIM over the writer.
 
 The canonical writer is :mod:`taskq.audit` — the DEPS-FREE home (the
-import law, the import law: the workflow engine's cancel/retry seams import the
-writer from THERE, because THIS package's ``__init__`` imports the
+import law: the workflow engine's cancel/retry seams import the writer
+from THERE, because THIS package's ``__init__`` imports the
 ``fastapi`` extra — a base ``taskq[flows]`` install must be able to
-cancel a run without ever loading this package; the attack pins' Face C
-walks ``taskq/workflows/`` for exactly that import and reds on it).
+cancel a run without ever loading this package, and an import of this
+package from ``taskq/workflows/`` would load it).
 
 Every name here is the canonical object re-exported: the admin routes
 and the tests keep their ``taskq.web.admin._audit`` import path, and the
@@ -17,6 +17,8 @@ that bites every audit writer in the process. See :mod:`taskq.audit`.
 
 from taskq.audit import (
     ACTION_ACTOR_DEREGISTER,
+    ACTION_DLQ_DISCARD,
+    ACTION_DLQ_REDRIVE,
     ACTION_JOB_CANCEL,
     ACTION_JOB_RETRY,
     ACTION_QUEUE_PAUSE,
@@ -29,6 +31,7 @@ from taskq.audit import (
     ANONYMOUS_SUBJECT,
     SUBJECT_MAX_LENGTH,
     TARGET_TYPE_ACTOR,
+    TARGET_TYPE_DEAD_LETTER,
     TARGET_TYPE_JOB,
     TARGET_TYPE_QUEUE,
     TARGET_TYPE_RATE_LIMIT_BUCKET,
@@ -45,6 +48,8 @@ from taskq.audit import (
 
 __all__ = [
     "ACTION_ACTOR_DEREGISTER",
+    "ACTION_DLQ_DISCARD",
+    "ACTION_DLQ_REDRIVE",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
     "ACTION_QUEUE_PAUSE",
@@ -57,6 +62,7 @@ __all__ = [
     "ANONYMOUS_SUBJECT",
     "SUBJECT_MAX_LENGTH",
     "TARGET_TYPE_ACTOR",
+    "TARGET_TYPE_DEAD_LETTER",
     "TARGET_TYPE_JOB",
     "TARGET_TYPE_QUEUE",
     "TARGET_TYPE_RATE_LIMIT_BUCKET",

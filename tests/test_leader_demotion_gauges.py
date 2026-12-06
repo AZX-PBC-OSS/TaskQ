@@ -16,6 +16,12 @@ live-workers read (its denominator's factor), so a demoted process
 exporting a stale ratio asserts a capacity pairing it stopped sampling --
 the exact stale-authority shape this file exists to forbid.
 
+The dead-letter pair (``taskq.jobs.dead_letter_depth`` and
+``taskq.jobs.dead_letter_oldest_age_seconds``) joins for the same reason:
+both are the leader's own reads of the episode table, so a demoted pod that
+kept them would report a frozen triage backlog -- and a frozen age that
+stops growing exactly when an operator needs it to.
+
 "Cleared" here means ABSENT, not zero: an observable gauge whose callback
 yields nothing produces no data point, so the collector marks the series
 stale and the new leader's series is the only one answering.  Exporting a
@@ -58,6 +64,12 @@ _LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
         "s",
     ),
     ("taskq.jobs.stranded", "_stranded_jobs_gauge", "1"),
+    ("taskq.jobs.dead_letter_depth", "_dead_letter_depth_gauge", "1"),
+    (
+        "taskq.jobs.dead_letter_oldest_age_seconds",
+        "_dead_letter_oldest_age_gauge",
+        "s",
+    ),
     (
         "taskq.maintenance_leader.lease_expires_in_seconds",
         "_leader_lease_expires_in_seconds_gauge",
@@ -77,6 +89,8 @@ _CALLBACKS: dict[str, str] = {
         "_observe_oldest_reclaimable_run_hold"
     ),
     "taskq.jobs.stranded": "_observe_stranded_jobs",
+    "taskq.jobs.dead_letter_depth": "_observe_dead_letter_depth",
+    "taskq.jobs.dead_letter_oldest_age_seconds": "_observe_dead_letter_oldest_age",
     "taskq.maintenance_leader.lease_expires_in_seconds": "_observe_leader_lease_expires_in_seconds",
 }
 
@@ -153,6 +167,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_reservation_slots_cache({})
     obs_mod.update_run_reservations_cache(live=0, reclaimable=0, oldest_reclaimable_age_seconds=0.0)
     obs_mod.update_stranded_jobs_cache({})
+    obs_mod.update_dead_letter_cache(None, None)
     otel_mod.clear_leader_lease_expires_in_seconds()
 
 
@@ -173,6 +188,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
         live=2, reclaimable=1, oldest_reclaimable_age_seconds=45.0
     )
     obs_mod.update_stranded_jobs_cache({("ghost_actor", "no_actor_config"): 2})
+    obs_mod.update_dead_letter_cache(4, 90.0)
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
 
     # Sanity: while leading, the values are exported.
@@ -187,6 +203,8 @@ async def test_leader_only_gauges_are_absent_after_demotion(
         p.value for p in _points(reader, "taskq.reservation.oldest_reclaimable_run_hold_seconds")
     ] == [45.0]
     assert [p.value for p in _points(reader, "taskq.jobs.stranded")] == [2]
+    assert [p.value for p in _points(reader, "taskq.jobs.dead_letter_depth")] == [4]
+    assert [p.value for p in _points(reader, "taskq.jobs.dead_letter_oldest_age_seconds")] == [90.0]
     assert [
         p.value for p in _points(reader, "taskq.maintenance_leader.lease_expires_in_seconds")
     ] == [30.0]

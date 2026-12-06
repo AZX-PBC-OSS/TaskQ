@@ -1022,6 +1022,7 @@ from taskq.obs import (  # noqa: E402
     record_lease_renewal_skipped,
     record_sweep_timeout,
     record_sweep_unexpected_error,
+    update_dead_letter_cache,
     update_queue_paused_age_cache,
     update_queue_paused_cache,
     update_wf_progress_cache,
@@ -1045,6 +1046,10 @@ record_lease_renewal_skipped(1, at_risk=True)
 # exclusion are both about.
 update_queue_paused_cache({"probe_queue": 0, "probe_paused_queue": 1})
 update_queue_paused_age_cache({"probe_paused_queue": 600.0})
+# the leader's sampler's own write to the dead-letter gauges - the
+# (depth, oldest-age) pair the observable gauges read out. The promtool
+# cases feed the same names; this is what binds them to a real emitter.
+update_dead_letter_cache(7, 120.0)
 # the leader's sampler's own write to the wf-progress gauge (the typed node view) - the
 # (workflow, state)-keyed cache the observable gauge reads out. The fed
 # values are the promtool cases' fed label values' source of truth.

@@ -1172,6 +1172,40 @@ def test_archive_expiry_cron_expr_default_is_none() -> None:
     assert s.archive_expiry_cron_expr is None
 
 
+# ── dlq_closed_retention_period: the closed-episode prune's window ──
+
+
+def test_dlq_closed_retention_period_default() -> None:
+    """The closed-episode prune ships ON at 90 days.
+
+    A closed dead-letter episode is a resolved reference to its source job,
+    so it is dead weight rather than history: the default keeps the deletion
+    loop alive instead of making operators opt in to a table that otherwise
+    grows for the life of the deployment.
+    """
+    assert _load().dlq_closed_retention_period == timedelta(days=90)
+
+
+def test_dlq_closed_retention_period_accepts_the_disable_sentinel() -> None:
+    """``timedelta(0)`` is the deletion-sweep family's zero-means-off value.
+
+    The sweep's runtime gate honours it (see
+    tests/test_dlq_leader_observability.py); here the parse is pinned.
+    """
+    s = _load(TASKQ_DLQ_CLOSED_RETENTION_PERIOD="0")
+    assert s.dlq_closed_retention_period == timedelta(0)
+
+
+def test_dlq_closed_retention_period_negative_raises() -> None:
+    """A negative retention window is refused at settings load, not accepted
+    as an already-elapsed window that would delete everything closed."""
+    with pytest.raises(
+        ConstraintViolationError,
+        match=r"dlq_closed_retention_period.*must not be negative",
+    ):
+        _load(TASKQ_DLQ_CLOSED_RETENTION_PERIOD="-86400")
+
+
 # ── negative prune_retention_* raises ConstraintViolationError ──────
 
 

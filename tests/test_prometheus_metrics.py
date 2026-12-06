@@ -40,6 +40,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from prometheus_client import CollectorRegistry, generate_latest
 
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from taskq.contrib.prometheus import create_metrics_router
 
 # ── isolated test environment ──────────────────────────────────────────────
@@ -210,6 +211,12 @@ _NAME_MAP: list[tuple[str, str, str]] = [
         "gauge",
     ),  # ends in unit word
     ("taskq.jobs.cancel_pending", "taskq_jobs_cancel_pending", "gauge"),
+    ("taskq.jobs.dead_letter_depth", "taskq_jobs_dead_letter_depth", "gauge"),
+    (
+        "taskq.jobs.dead_letter_oldest_age_seconds",
+        "taskq_jobs_dead_letter_oldest_age_seconds",
+        "gauge",
+    ),  # ends in the unit word "seconds"
     (
         "taskq.jobs.caller_page_deferrals",
         "taskq_jobs_caller_page_deferrals_total",
@@ -312,6 +319,8 @@ _EXPECTED_ALERT_NAMES = {
     "TaskQClaimLatencyDegraded",
     "TaskQWorkflowBlockedStuck",
     "TaskQWorkflowChainBarrierStalled",
+    "TaskQDeadLetterDepthHigh",
+    "TaskQDeadLetterAgeHigh",
 }
 
 
@@ -443,6 +452,14 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_observable_gauge(
         "taskq.jobs.cancel_pending", unit="1", callbacks=[lambda _: [Observation(1)]]
     )
+    meter.create_observable_gauge(
+        "taskq.jobs.dead_letter_depth", unit="1", callbacks=[lambda _: [Observation(7)]]
+    )
+    meter.create_observable_gauge(
+        "taskq.jobs.dead_letter_oldest_age_seconds",
+        unit="s",
+        callbacks=[lambda _: [Observation(120.0)]],
+    )
     meter.create_counter("taskq.jobs.caller_page_deferrals", unit="{row}").add(1, {"actor": "a"})
     meter.create_counter("taskq.workflows.chain_barrier.settled", unit="1").add(
         1, {"outcome": "released", "seat": "reactive"}
@@ -558,13 +575,13 @@ def _populate_all_instruments(meter: Any) -> None:
 
 
 def test_rules_yaml_parses_correctly() -> None:
-    """rules.yaml has no YAML errors; single group; 27 rules with required fields."""
+    """rules.yaml has no YAML errors; single group; 29 rules with required fields."""
     assert _RULES_YAML.exists(), f"rules.yaml not found at {_RULES_YAML}"
     data = yaml.safe_load(_RULES_YAML.read_text())
     groups = data["groups"]
     assert len(groups) == 1
     rules = groups[0]["rules"]
-    assert len(rules) == 27
+    assert len(rules) == 29
     for rule in rules:
         assert "alert" in rule
         assert "expr" in rule
@@ -573,14 +590,14 @@ def test_rules_yaml_parses_correctly() -> None:
         assert "summary" in rule.get("annotations", {})
 
 
-# ── rules.yaml has exactly 27 alerts ───────────────────────────────
+# ── rules.yaml has exactly the expected alerts ─────────────────────
 
 
-def test_rules_yaml_exactly_21_alerts() -> None:
-    """rules.yaml contains exactly 27 alerts with the names."""
+def test_rules_yaml_contains_exactly_the_expected_alerts() -> None:
+    """rules.yaml contains exactly 29 alerts with the names."""
     data = yaml.safe_load(_RULES_YAML.read_text())
     rules = data["groups"][0]["rules"]
-    assert len(rules) == 27
+    assert len(rules) == 29
     assert {r["alert"] for r in rules} == _EXPECTED_ALERT_NAMES
 
 
@@ -588,12 +605,12 @@ def test_rules_yaml_exactly_21_alerts() -> None:
 
 
 def test_docs_rule_citation_matches_rules_yaml() -> None:
-    """The guides' ``22 rules (...)`` citation is bound to rules.yaml itself.
+    """The guides' rule-count citation is bound to rules.yaml itself.
 
     The existing pins above go red when rules.yaml drifts from the
     hard-coded count and name set - but those pins live on the FILE side:
     a rule deleted from rules.yaml with the tests updated in step left the
-    guides' "(22 rules: ...)" citation and its enumerated summary stale and
+    guides' rule-count citation and its enumerated summary stale and
     nothing went red. This closes that asymmetry from the DOCS side: the
     claimed count and the length of the comma-separated enumeration in
     both guides must equal the file's actual rule count, so any change to
@@ -664,6 +681,37 @@ def test_alert_rules_match_across_plain_and_k8s_files() -> None:
         assert k8s_alerts[name] == pinned, (
             f"alert {name!r} differs between rules.yaml and prometheus_rule.yaml: "
             f"plain={pinned!r} k8s={k8s_alerts[name]!r}"
+        )
+
+
+def test_dead_letter_depth_alert_fires_at_an_emittable_gauge_value() -> None:
+    """``TaskQDeadLetterDepthHigh``'s threshold must be reachable on a
+    SATURATED gauge, in both rule files.
+
+    ``taskq_jobs_dead_letter_depth`` is a capped sample: it reads at most
+    ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1`` (the sampler reads one row past the
+    cap so saturation is distinguishable from exactly-at-cap). An alert
+    threshold above that bound can never fire on a real backlog — the gauge
+    saturates below it while the operator is paged by nothing, the precise
+    "cap silently un-wires the alert" failure the +1 exists to avoid.
+    """
+    saturation = DEAD_LETTER_DEPTH_SAMPLE_CAP + 1
+    for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
+        doc = yaml.safe_load(rules_path.read_text())
+        groups = doc["groups"] if "groups" in doc else doc["spec"]["groups"]
+        rules = [rule for group in groups for rule in group["rules"]]
+        rule = next(r for r in rules if r.get("alert") == "TaskQDeadLetterDepthHigh")
+        expr = " ".join(str(rule["expr"]).split())
+        match = re.search(r"\btaskq_jobs_dead_letter_depth\s*>\s*([0-9.]+)$", expr)
+        assert match, (
+            f"{rules_path.name}: TaskQDeadLetterDepthHigh no longer reads the depth "
+            f"gauge with a literal threshold: {expr!r}"
+        )
+        threshold = float(match.group(1))
+        assert threshold < saturation, (
+            f"{rules_path.name}: TaskQDeadLetterDepthHigh fires above {threshold:g}, "
+            f"but the capped gauge can never emit more than {saturation} — a backlog "
+            "at saturation would leave the alert silent"
         )
 
 

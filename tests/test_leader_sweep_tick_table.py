@@ -45,6 +45,7 @@ _LEGACY_SWEEPS: tuple[str, ...] = (
     "expired_results",
     "job_events_retention",
     "keyed_row_reclaim",
+    "dlq_prune",
     "stale_workers",
     "stale_batches",
 )
@@ -56,6 +57,7 @@ _DRAINED_SWEEPS = frozenset(
         "deadline_exceeded",
         "leaked_slots",
         "expired_results",
+        "dlq_prune",
         "stale_workers",
         "stale_batches",
     }
@@ -94,6 +96,7 @@ _FAULT_WARN_EVENTS: Mapping[str, str] = {
     "expired_results": "sweep-expired-results-failed",
     "job_events_retention": "sweep-job-events-retention-failed",
     "keyed_row_reclaim": "sweep-keyed-row-reclaim-failed",
+    "dlq_prune": "sweep-dlq-prune-failed",
     "stale_workers": "cleanup-stale-workers-failed",
     "stale_batches": "stale-batches-sweep-failed",
 }
@@ -106,6 +109,7 @@ _FAULT_WARN_KINDS: Mapping[str, str] = {
     "expired_results": "sweep_expired_results_failed",
     "job_events_retention": "sweep_job_events_retention_failed",
     "keyed_row_reclaim": "sweep_keyed_row_reclaim_failed",
+    "dlq_prune": "sweep_dlq_prune_failed",
     "stale_workers": "cleanup_stale_workers_failed",
     "stale_batches": "batch",
 }
@@ -130,6 +134,7 @@ _TICK_EVENTS: Mapping[str, str] = {
     "expired_results": "sweep_expired_results_tick",
     "job_events_retention": "job_events_retention_tick",
     "keyed_row_reclaim": "keyed_row_reclaim_tick",
+    "dlq_prune": "dlq_prune_tick",
     "stale_workers": "cleanup_stale_workers_tick",
 }
 
@@ -408,9 +413,10 @@ async def test_sweep_loop_keeps_the_pg_only_rows_off_an_in_memory_backend(
 ) -> None:
     """The hasattr gate keeps the PG-only rows off an in-memory backend.
 
-    ``InMemoryBackend`` implements only the two base sweeps; the maintenance
-    rows must be skipped rather than attempted (an attempt would raise into
-    the unexpected-error backstop and kill the loop).
+    ``InMemoryBackend`` implements the two base sweeps and the dead-letter
+    prune (the episodes are in-process state there too); the remaining
+    maintenance rows must be skipped rather than attempted (an attempt would
+    raise into the unexpected-error backstop and kill the loop).
     """
     events = _record_sweep_stream(monkeypatch)
     deps = _make_deps(is_leader=True, sweep_interval=60.0)
@@ -419,8 +425,8 @@ async def test_sweep_loop_keeps_the_pg_only_rows_off_an_in_memory_backend(
     task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
     try:
         await wait_for_condition(
-            lambda: len([e for e in events if e[0] == "metric_duration"]) >= 2,
-            description="the two base sweeps must run against the in-memory backend",
+            lambda: len([e for e in events if e[0] == "metric_duration"]) >= 3,
+            description="the backend-implemented sweeps must run against the in-memory backend",
         )
     finally:
         await _stop_loop(task, shutdown, delay=0.0)
@@ -428,6 +434,7 @@ async def test_sweep_loop_keeps_the_pg_only_rows_off_an_in_memory_backend(
     assert [e[1] for e in events if e[0] == "metric_duration"] == [
         "expired_locks",
         "deadline_exceeded",
+        "dlq_prune",
     ]
 
 
@@ -445,10 +452,13 @@ async def test_sweep_loop_zero_period_disables_the_period_gated_rows(
     deps = _make_deps(is_leader=True, sweep_interval=60.0)
     deps.settings.event_retention_period = timedelta(0)
     deps.settings.keyed_row_reclaim_period = timedelta(0)
+    deps.settings.dlq_closed_retention_period = timedelta(0)
     ctx = _sweep_context(deps, _GatedBackend())
     shutdown = asyncio.Event()
     enabled = [
-        name for name in _LEGACY_SWEEPS if name not in {"job_events_retention", "keyed_row_reclaim"}
+        name
+        for name in _LEGACY_SWEEPS
+        if name not in {"job_events_retention", "keyed_row_reclaim", "dlq_prune"}
     ]
     task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
     try:
@@ -462,6 +472,7 @@ async def test_sweep_loop_zero_period_disables_the_period_gated_rows(
     assert _calls(events) == enabled
     assert ("metric_duration", "job_events_retention") not in events
     assert ("metric_duration", "keyed_row_reclaim") not in events
+    assert ("metric_duration", "dlq_prune") not in events
 
 
 @pytest.mark.parametrize(

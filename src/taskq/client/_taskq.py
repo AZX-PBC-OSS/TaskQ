@@ -112,6 +112,14 @@ from taskq.constants import (
     wake_channel,
 )
 from taskq.cron import ScheduleHandle
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    DiscardBatchResult,
+    RedriveBatchResult,
+    RedriveOutcome,
+)
 from taskq.exceptions import EventRetentionGapError
 from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
 
@@ -1467,6 +1475,100 @@ class TaskQ:
         admin route.
         """
         return await self._require_open().backend.retry_job(job_id)
+
+    # ── Dead-letter queue ──────────────────────────────────────────────────
+
+    async def list_dead_letters(
+        self,
+        filters: DeadLetterFilter | None = None,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> DeadLetterPage:
+        """Page open dead letters, newest first. See :meth:`JobsClient.list_dead_letters`."""
+        return await self._require_open().list_dead_letters(filters, limit=limit, cursor=cursor)
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        """One dead-letter episode by id, open or closed.
+
+        See :meth:`JobsClient.get_dead_letter`; ``None`` when no retained
+        episode has that id (unknown, or pruned after closure).
+        """
+        return await self._require_open().get_dead_letter(dead_letter_id)
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        """Redrive one open entry by cloning its source job.
+
+        See :meth:`JobsClient.redrive_dead_letter`; *request_id* is the
+        idempotency token for replaying this exact redrive.
+        """
+        return await self._require_open().redrive_dead_letter(
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+        )
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter | None = None,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        """Redrive up to *limit* open entries matching *filters*.
+
+        See :meth:`JobsClient.redrive_dead_letters`; the work is bounded and
+        committed in batches, and every examined entry is reported.
+        """
+        return await self._require_open().redrive_dead_letters(
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+        )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        """Close open entries as discarded, without redriving them.
+
+        See :meth:`JobsClient.discard_dead_letters`; *target* is a filter or
+        an explicit id list, and *reason* is recorded on every closed entry.
+        """
+        return await self._require_open().discard_dead_letters(
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+        )
 
     # ── Schedule operations ─────────────────────────────────────────────────
 

@@ -91,6 +91,14 @@ class _PgShapedBackend:
     ) -> int:
         return 0
 
+    async def prune_closed_dead_letters(
+        self, retention: timedelta, *, batch_size: int = 1000
+    ) -> int:
+        # The dead-letter prune is a cross-backend arm: this PG-shaped double
+        # carries it and reports an empty window, so the stale-batch wiring
+        # under test sees the same tick table a real backend serves.
+        return 0
+
 
 def _deps(*, is_leader: bool) -> WorkerDeps:
     settings = WorkerSettings.load_from_dict(

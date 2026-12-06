@@ -39,6 +39,7 @@ from taskq.web.admin._constants import (
     STATUS_CHIP_CLASSES,
     STATUS_TEXT_CLASSES,
 )
+from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
 from taskq.web.admin.auth._session import current_sso_logout_token
 
 logger = structlog.get_logger("taskq.web.admin")
@@ -319,6 +320,45 @@ def get_schema(request: Request) -> str:
     return s
 
 
+def get_read_backend(
+    request: Request,
+    schema: str = Depends(get_schema),
+    settings: TaskQSettings = Depends(get_settings),
+) -> AdminReadBackend:
+    """Dependency: the read backend this router's read pages read through.
+
+    The host's ``backend=`` when it supplied one (the embedded deployment),
+    otherwise the shared PostgreSQL read adapter over the admin pool. The
+    standalone ``taskq ui serve`` mount configures no Backend -- its mutation
+    routes fail closed with ``503`` -- yet its read pages still have to render
+    the data they describe, so they read through the same read seams the
+    client and CLI use rather than a second query implementation.
+
+    The adapter borrows this app's pool and owns nothing, so it is built once
+    and cached on ``app.state``. It resolves ``app.state.pg_pool`` on every
+    checkout rather than capturing it: ``taskq ui serve`` swaps the pool on a
+    credential rotation, and a cached adapter holding the old one would keep
+    reading from a closed pool. A first-request race builds two equivalent
+    adapters and the last writer wins, which is harmless (neither holds a
+    resource). ``getattr`` rather than an attribute read keeps a hand-assembled
+    ``app.state`` (never through ``setup_admin_state``) working.
+    """
+    configured: Backend | None = get_backend(request)
+    if configured is not None:
+        return configured
+    cached: AdminReadBackend | None = getattr(request.app.state, "pool_backend", None)
+    if cached is not None:
+        return cached
+    app = request.app
+    built = read_backend_over_pool(
+        lambda: app.state.pg_pool,
+        schema=schema,
+        acquire_timeout=settings.admin_acquire_timeout,
+    )
+    request.app.state.pool_backend = built
+    return built
+
+
 def get_workflow_app(request: Request) -> Any | None:
     """Dependency: the host's WorkflowApp (the typed door), or None.
 
@@ -425,6 +465,13 @@ _ACTIONS_DISABLED_DETAIL: str = (
     "Actions are disabled on this deployment (TASKQ_ADMIN_ACTIONS_ENABLED=false)"
 )
 
+# The second opt-in a redrive carries (it re-queues failed work, unlike the
+# other mutations): the same one-string rule as the banner above, so a page
+# and a 403 never tell two stories about the knob.
+_DLQ_REDRIVE_DISABLED_DETAIL: str = (
+    "Dead-letter redrive is disabled on this deployment (TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=false)"
+)
+
 
 async def require_actions_enabled(
     settings: TaskQSettings = Depends(get_settings),
@@ -441,6 +488,22 @@ async def require_actions_enabled(
     """
     if not settings.admin_actions_enabled:
         raise HTTPException(status_code=403, detail=_ACTIONS_DISABLED_DETAIL)
+
+
+async def require_dlq_redrive_enabled(
+    settings: TaskQSettings = Depends(get_settings),
+) -> None:
+    """Dependency: refuses dead-letter redrives unless the deployment opted in.
+
+    Declared after ``require_actions_enabled`` and before ``validate_csrf`` on
+    the redrive routes: both opt-ins are configuration states, safe to answer
+    before any token validation, so an operator POSTing to a deployment that
+    never enabled redrive gets the actionable config message rather than a
+    CSRF error that reads as a bug. The token still guards every route when
+    both gates are on (the enabled-checks are preconditions, not replacements).
+    """
+    if not settings.admin_ui_allow_dlq_redrive:
+        raise HTTPException(status_code=403, detail=_DLQ_REDRIVE_DISABLED_DETAIL)
 
 
 class _CsrfRoute(HeadForGetRoute):
@@ -975,6 +1038,7 @@ def create_router(
     # mutation routes' 403 detail carries (require_actions_enabled), so a
     # page and a refusal never tell two different stories about the knob.
     env.globals["admin_actions_banner"] = _ACTIONS_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
+    env.globals["dlq_redrive_banner"] = _DLQ_REDRIVE_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: same as above; str is a valid template global.
     # The status colors' single source (see _constants.STATUS_CHIP_CLASSES):
     # the server renders badges from it and the page emits it as the JSON
     # blob admin.js derives its maps from.

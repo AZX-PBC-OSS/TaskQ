@@ -512,9 +512,9 @@ class TaskQSettings(DotEnvConfig):
     admin_ui_polling_interval_seconds: float = Field(
         default=2.0,
         ge=0.1,
-        description="TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS. How often the admin UI "
-        "polls PG in polling/degraded mode. Injected as poll_interval_ms "
-        "into every template.",
+        description="TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS. How often polling admin "
+        "pages refresh PG in polling/degraded mode (the dead-letter pages do not poll). "
+        "Injected as poll_interval_ms into every template.",
         validator=_finite_float,
     )
     admin_worker_liveness_seconds: int = Field(
@@ -538,6 +538,16 @@ class TaskQSettings(DotEnvConfig):
         "shows a reset button on the rate-limits page and serves the "
         "POST /rate-limits/{bucket_name}/reset endpoint. Default False "
         "for safety - prevents accidental resets in production.",
+    )
+    admin_ui_allow_dlq_redrive: bool = Field(
+        default=False,
+        description="TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE. When True, the admin UI "
+        "shows Redrive controls on the dead-letters pages and serves the "
+        "POST /dead-letters/{id}/redrive and POST /dead-letters/redrive "
+        "endpoints. Default False for safety - a redrive re-queues failed "
+        "work, so it is a second opt-in on top of TASKQ_ADMIN_ACTIONS_ENABLED "
+        "(both must be true). Discard stays available whenever admin actions "
+        "are enabled: it only closes episodes and never re-runs work.",
     )
     admin_ui_require_auth: bool = Field(
         default=True,
@@ -2501,6 +2511,28 @@ class WorkerSettings(TaskQSettings):
         default=DEFAULT_PRUNE_BATCH_SIZE,
         ge=1,
         description="TASKQ_PRUNE_BATCH_SIZE. Rows to delete per batch.",
+    )
+
+    # -- Dead-letter closed-episode retention ----------------------
+    dlq_closed_retention_period: timedelta = Field(
+        default=timedelta(days=90),
+        validator=_non_negative_timedelta,
+        description="TASKQ_DLQ_CLOSED_RETENTION_PERIOD. The age at "
+        "which a CLOSED dead-letter episode (redriven, discarded, or "
+        "reopened by a source retry) is deleted by the maintenance "
+        "leader's dlq_prune sweep. A closed episode is a reference to "
+        "its source job, not a copy, and it is dead weight once "
+        "resolved: without this TTL the closed population grows "
+        "monotonically forever while the open queue stays empty. OPEN "
+        "episodes are NEVER age-deleted — an episode nobody has worked "
+        "must stay visible however old it is (that is what "
+        "taskq.jobs.dead_letter_oldest_age_seconds measures). The sweep "
+        "deletes bounded committed batches, oldest-closed first, "
+        "through dead_letter_entries_closed_prune_idx. timedelta(0) "
+        "DISABLES the sweep, the deletion-sweep family's zero-means-off "
+        "sentinel (a brand-new deletion loop's safe misconfiguration is "
+        "off), opposite to the prune family's zero-means-now. Negative "
+        "values raise at settings load.",
     )
 
     # -- Workflow outbox retention ----------------------------------

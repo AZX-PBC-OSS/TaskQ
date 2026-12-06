@@ -802,6 +802,12 @@ typed_payload = actor_ref.payload_type.model_validate(job_row.payload)
 
 The hook is registered via the `@actor` decorator's `on_retry_exhausted` and `on_retry_exhausted_timeout` parameters (see [Non-retryable exceptions](#4-non-retryable-exceptions) above).
 
+The hook is **not** the redrive path. The same terminal write that fires it has already opened a
+dead-letter episode ([ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient)), and
+re-enqueueing from the hook competes with the operator verb that owns the decision: a human who
+redrives an episode after the hook already re-ran the work gets two live copies. Use the hook to
+page a human or forward to your alerting vendor, and let `taskq dlq redrive` be the one redrive.
+
 ### `on_success` hook
 
 The `OnSuccess` type alias is defined in `taskq.retry`:
@@ -953,6 +959,7 @@ Backoff schedule for this policy (jitter=0 for illustration):
 | Never retry | `RetryPolicy(kind="non_retryable")` |
 | Fixed 1-minute wait between retries | `RetryPolicy(backoff="fixed", base=timedelta(minutes=1))` |
 | Single attempt, no retries | `RetryPolicy(max_attempts=1)` |
+| Give exhausted failures an operator queue | nothing to configure: every terminal `failed`/`crashed` except a workflow `__flow__` root opens a dead-letter episode; redrive it with `taskq dlq redrive <dead_letter_id>` ([cli.md](cli.md#taskq-dlq)) |
 
 ---
 
@@ -983,7 +990,18 @@ The operator controls for how quickly a crash is *detected* are the heartbeat kn
 
 Attempt counts do not transfer across backoff curves: compare the wall-clock coverage, not the attempt count. TaskQ's default curve is `base × 2^(N-1)` with `base = 5s`, capped at `cap` (default 1 h), with ±20% multiplicative jitter by default; the crash-reclaim path derives the same band deterministically from `(job_id, attempt)`. A steeper curve (a power of the attempt count) or a flatter one (a worker-overridable exponential) covers a very different wall-clock window at the same attempt count: a budget of 25 attempts can span weeks on one curve and roughly 15 hours on TaskQ's default. Decide the wall-clock window you actually want and set `base`/`cap` (or a `time_budget`) for it, rather than copying the attempt count. Budget for crashes too: as [§12](#12-crash-vs-shutdown-what-happens-to-the-attempt-count) covers, a crashed worker spends an attempt just as an actor failure does; a workflow step keeps the two budgets apart (§12).
 
-Two further behaviours to know up front. `kind="indefinite"` ignores `max_attempts` entirely: the row still carries the configured value, but it is inert (the admin UI renders it with an `(indefinite)` marker); the only stopping condition is the `schedule_to_close` deadline. A workflow step is the exception: new workflow declarations refuse `indefinite` outright (a workflow row carries no `schedule_to_close` for the kind to stop at), and a previously persisted legacy `indefinite` workflow row's body-failure ladder still stops at the `max_attempts`-th failure ([§12](#12-crash-vs-shutdown-what-happens-to-the-attempt-count)). And TaskQ has **no dead-letter queue**: a job whose budget is exhausted stays queryable in `jobs` (then `jobs_archive`) with its terminal `error_class`; routing to a real DLQ is your code, at the two designed hook points: `on_retry_exhausted` per actor and the worker's `ErrorReporter`. See [ops.md](ops.md).
+Two further behaviours to know up front. `kind="indefinite"` ignores `max_attempts` entirely: the row still carries the configured value, but it is inert (the admin UI renders it with an `(indefinite)` marker); the only stopping condition is the `schedule_to_close` deadline. A workflow step is the exception: new workflow declarations refuse `indefinite` outright (a workflow row carries no `schedule_to_close` for the kind to stop at), and a previously persisted legacy `indefinite` workflow row's body-failure ladder still stops at the `max_attempts`-th failure ([§12](#12-crash-vs-shutdown-what-happens-to-the-attempt-count)).
+
+An exhausted budget does not lose the job either: every transition into terminal `failed` or
+`crashed` except a workflow run's `__flow__` root opens a formal dead-letter episode carrying the
+source job's id, attempt, error class and a structural `dlq_reason`, and an operator redrives (a
+fresh clone of the source) or discards it through `taskq dlq`, the Admin UI's `/dead-letters` pages,
+or the `JobsClient` / `TaskQ` dead-letter methods.
+
+The `on_retry_exhausted` hook and the worker's `ErrorReporter` remain the hooks for external
+alerting and fan-out; they are not the redrive path. See
+[ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient) and
+[cli.md: `taskq dlq`](cli.md#taskq-dlq).
 
 ---
 

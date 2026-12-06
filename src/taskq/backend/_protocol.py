@@ -2709,10 +2709,11 @@ class Backend(Protocol):
         ...
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
-        """One dead-letter episode by id, ``None`` when it never existed.
+        """One dead-letter episode by id, ``None`` when no retained episode has that id.
 
-        Unlike :meth:`list_dead_letters`, this answers closed episodes too,
-        so an operator can inspect what happened after they redrove or
+        The id may be unknown, or its closed episode may have been pruned after
+        its retention window. Unlike :meth:`list_dead_letters`, this answers
+        closed episodes too, so an operator can inspect what happened after they redrove or
         discarded an entry.
         """
         ...
@@ -2766,9 +2767,11 @@ class Backend(Protocol):
 
         The work is executed as bounded committed batches of *batch_size*
         entries, so a mid-operation failure leaves earlier batches committed
-        and a re-run continues where it stopped. Every examined entry gets
-        one :class:`RedriveOutcome`; refusals and unavailable sources are
-        reported and left open rather than silently skipped.
+        and raises without an aggregate result. A completed call reports every
+        examined entry as a :class:`RedriveOutcome`; refusals and unavailable
+        sources stay open rather than being silently skipped. Because pages
+        are newest-first, resolve or exclude persistent refusals before a
+        re-run to reach older entries.
 
         *request_id* is recorded as audit provenance on every entry this call
         redrives. It is not a bulk replay token: a single request id cannot
@@ -2810,8 +2813,8 @@ class Backend(Protocol):
         ``closed_at`` is the age anchor, and ``state <> 'open'`` is the whole
         safety contract: an open episode is never age-deleted, however old it
         is. Returns the number of rows deleted; the caller repeats the call to
-        drain a deeper backlog. The leader sweep that will drive this lands
-        with the operator surface in the DLQ's second work item.
+        drain a deeper backlog. The maintenance leader's ``dlq_prune`` sweep
+        drives that drain when closed-episode retention is enabled.
         """
         ...
 

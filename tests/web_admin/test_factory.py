@@ -14,7 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import taskq.web.admin._factory as _factory_mod
+import taskq.web.admin._pool_backend as _pool_backend_mod
 import taskq.web.admin._static as _static_mod
+import taskq.web.admin.dead_letters as _dead_letters_mod
 import taskq.web.admin.jobs as _jobs_mod
 import taskq.web.admin.ops as _ops_mod
 import taskq.web.admin.queues as _queues_mod
@@ -30,6 +32,8 @@ from . import _StubPool
 pytestmark = [pytest.mark.fastapi]
 _ADMIN_MODULES = (
     _factory_mod,
+    _dead_letters_mod,
+    _pool_backend_mod,
     _static_mod,
     _jobs_mod,
     _ops_mod,
