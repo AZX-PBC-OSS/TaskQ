@@ -4,6 +4,7 @@ Pure-Python tests against the in-memory backend. No PG required.
 """
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import asyncpg
 import pytest
@@ -834,8 +835,11 @@ async def _void_actor(_payload: _Payload) -> None:
     return None
 
 
+type _EnqueuerMode = Literal["autonomous", "explicit_connection", "buffered"]
+
+
 def _make_enqueuer_for_mode(
-    mode: str,
+    mode: _EnqueuerMode,
     backend: InMemoryBackend,
     clock: FakeClock,
 ) -> tuple[SubJobEnqueuer, object | None]:
@@ -843,18 +847,20 @@ def _make_enqueuer_for_mode(
         return _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend, clock=clock), None
     if mode == "explicit_connection":
         return _make_enqueuer(backend=backend, clock=clock), _StubConn()
-    return (
-        _make_enqueuer(
-            loop_scope_resolved={asyncpg.Connection: _StubConn()},
-            backend=backend,
-            clock=clock,
-        ),
-        None,
-    )
+    if mode == "buffered":
+        return (
+            _make_enqueuer(
+                loop_scope_resolved={asyncpg.Connection: _StubConn()},
+                backend=backend,
+                clock=clock,
+            ),
+            None,
+        )
+    raise ValueError(f"Unknown enqueuer mode: {mode!r}")
 
 
 @pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
-async def test_enqueue_batch_single_actor_returns_typed_handles(mode: str) -> None:
+async def test_enqueue_batch_single_actor_returns_typed_handles(mode: _EnqueuerMode) -> None:
     """Single-actor sub-job batches return list[JobHandle[R]] deserializing each item."""
     backend = _make_backend()
     backend.register_stub(_alpha_actor, lambda payload, _ctx: {"alpha": payload["value"]})
@@ -880,7 +886,9 @@ async def test_enqueue_batch_single_actor_returns_typed_handles(mode: str) -> No
 
 
 @pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
-async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(mode: str) -> None:
+async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(
+    mode: _EnqueuerMode,
+) -> None:
     """Mixed-actor sub-job batches (including None-returning actors) decode each handle with its own adapter."""
     backend = _make_backend()
     backend.register_stub(_alpha_actor, lambda payload, _ctx: {"alpha": payload["value"]})

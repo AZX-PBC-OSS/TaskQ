@@ -1894,10 +1894,10 @@ by application code. For actor-side usage see [Actor API: Sub-job enqueuing](act
 
 ### Handle limitations
 
-Handles returned by `ctx.jobs.enqueue()` do **not** have a client bound to them. Calling
-`.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles raises `RuntimeError`.
-`.wait()` works because it reads through the backend directly. To poll a sub-job's result from
-outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` do **not** have a client
+bound to them. Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles
+raises `RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a
+sub-job's result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))
