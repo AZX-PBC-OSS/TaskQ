@@ -30,7 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-from collections.abc import AsyncGenerator, Callable, Iterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
@@ -39,37 +39,47 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog.testing
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 import taskq.obs as obs_mod
-import taskq.obs._otel as otel_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import EnqueueArgs
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
-from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
-from taskq.testing.otel import collect_metrics
 from taskq.worker import _leader_sweeps
-from taskq.worker._leader_shared import SweepContext
-from taskq.worker.deps import WorkerDeps
 from taskq.worker.leader import MaintenanceLeader
+from tests._dlq_leader_drivers import (
+    PASS_MARKER as _PASS_MARKER,
+)
+from tests._dlq_leader_drivers import (
+    bind_gauges as _bind_gauges,
+)
+from tests._dlq_leader_drivers import (
+    has_event as _has,
+)
+from tests._dlq_leader_drivers import (
+    leading_deps as _deps,
+)
+from tests._dlq_leader_drivers import (
+    metric_points as _points,
+)
+from tests._dlq_leader_drivers import (
+    record_sweep_events as _record_sweep_events,
+)
+from tests._dlq_leader_drivers import (
+    run_queue_depth_tick as _run_queue_depth_tick,
+)
+from tests._dlq_leader_drivers import (
+    run_sweep_loop_until as _run_sweep_loop_until,
+)
 
 pytestmark = pytest.mark.integration
-
-_SWEEP_INTERVAL = 0.05
 
 #: A queue the sampler test seeds one pending job into, so the queue-depth
 #: gauge has a data point whose survival proves the sampler isolation.
 _SAMPLED_QUEUE = "dlq_sampled_queue"
-
-#: The row marker the sweep runner emits once every row has had its turn:
-#: the ring-prune arm is ungated and steals zero rows on a clean schema, so
-#: its duration sample is the pass marker for a "nothing else should run"
-#: tick (the tick-table tests' own marker).
-_PASS_MARKER = ("duration", "wf_progress_ring_prune")
 
 
 # ── Job and episode seeding ────────────────────────────────────────────────
@@ -162,85 +172,8 @@ class _PruneFaultBackend:
         return getattr(self._backend, name)
 
 
-def _record_sweep_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
-    """Record the sweep runner's observable telemetry (metric samples and
-    the success/timeout stamps), the tick-table tests' stream shape."""
-    events: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(
-        _leader_sweeps,
-        "_metric_duration",
-        lambda name, _start: events.append(("duration", name)),
-    )
-    monkeypatch.setattr(
-        _leader_sweeps,
-        "_metric_rows",
-        lambda name, count: events.append(("rows", name, count)),
-    )
-    monkeypatch.setattr(
-        _leader_sweeps,
-        "record_sweep_success",
-        lambda name, **_kwargs: events.append(("success", name)),
-    )
-    monkeypatch.setattr(
-        _leader_sweeps,
-        "record_sweep_timeout",
-        lambda name: events.append(("timeout", name)),
-    )
-    return events
-
-
-def _deps(app: JobsApp) -> WorkerDeps:
-    """The fixture's real deps, leading, with a fast sweep cadence."""
-    deps: WorkerDeps = app.deps  # pyright: ignore[reportAssignmentType]  # Why: JobsApp is a NamedTuple of the runtime deps/backend; the testing module types its fields as object under TYPE_CHECKING.
-    deps.is_leader.set()
-    deps.settings.sweep_interval = _SWEEP_INTERVAL
-    return deps
-
-
-async def _run_sweep_loop_until(
-    app: JobsApp,
-    *,
-    until: Callable[[list[tuple[Any, ...]]], bool],
-    events: list[tuple[Any, ...]],
-    backend: Any | None = None,
-    settings: dict[str, object] | None = None,
-) -> None:
-    """Run the production ``_sweep_loop`` until *until* observes *events*.
-
-    The wait is on the loop's own observable telemetry, never a wall-clock
-    sleep, and the stop is the loop's shutdown event (its documented exit).
-    """
-    deps = _deps(app)
-    if settings:
-        for name, value in settings.items():
-            setattr(deps.settings, name, value)
-    ctx = SweepContext(
-        deps=deps,
-        backend=backend if backend is not None else app.backend,
-        clock=SystemClock(),
-        worker_id=new_uuid(),
-    )
-    shutdown = asyncio.Event()
-    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
-    try:
-        await wait_for_condition(
-            lambda: until(events),
-            description="the leader sweep loop must reach the state under test",
-            timeout=30.0,
-        )
-    finally:
-        shutdown.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
 def _rows(events: list[tuple[Any, ...]], name: str) -> list[int]:
     return [int(event[2]) for event in events if event[:2] == ("rows", name)]
-
-
-def _has(events: list[tuple[Any, ...]], event: tuple[Any, ...]) -> bool:
-    return any(candidate == event for candidate in events)
 
 
 # ── The prune sweep ────────────────────────────────────────────────────────
@@ -453,46 +386,15 @@ async def test_prune_tolerated_error_warns_without_counting_a_timeout(
 
 
 @pytest.fixture
-def gauge_reader(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricReader]:
-    """The two dead-letter gauges on a private reader, over the production
-    observation callbacks (the demotion suite's pattern)."""
-    reader = InMemoryMetricReader()
-    meter = MeterProvider(metric_readers=[reader]).get_meter(
-        obs_mod.INSTRUMENTATION_NAME,
-        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: mirrors the gauge registration's instrumentation identity.
+def gauge_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+    """The two dead-letter gauges and the queue depth on a private reader,
+    over the production observation callbacks."""
+    return _bind_gauges(
+        monkeypatch,
+        "taskq.jobs.dead_letter_depth",
+        "taskq.jobs.dead_letter_oldest_age_seconds",
+        "taskq.queue.depth",
     )
-    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
-    otel_mod.set_otel_enabled(True)
-    for name, attr, unit, callback in (
-        (
-            "taskq.jobs.dead_letter_depth",
-            "_dead_letter_depth_gauge",
-            "1",
-            "_observe_dead_letter_depth",
-        ),
-        (
-            "taskq.jobs.dead_letter_oldest_age_seconds",
-            "_dead_letter_oldest_age_gauge",
-            "s",
-            "_observe_dead_letter_oldest_age",
-        ),
-        ("taskq.queue.depth", "_queue_depth_gauge", "1", "_observe_queue_depth"),
-    ):
-        monkeypatch.setattr(
-            otel_mod,
-            attr,
-            meter.create_observable_gauge(
-                name=name, unit=unit, callbacks=[getattr(otel_mod, callback)]
-            ),
-        )
-    yield reader
-
-
-def _points(reader: InMemoryMetricReader, name: str) -> list[NumberDataPoint]:
-    for metric in collect_metrics(reader):
-        if metric.name == name:
-            return [p for p in metric.data.data_points if isinstance(p, NumberDataPoint)]
-    return []
 
 
 #: The statement shape that identifies the dead-letter sample, whichever
@@ -595,53 +497,6 @@ class _RecordingPool:
                     return getattr(conn, name)
 
             yield _Conn()
-
-
-async def _run_queue_depth_tick(
-    app: JobsApp,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    pool: Any | None = None,
-    wait_for_queue_write: bool = True,
-) -> list[tuple[int | None, float | None]]:
-    """Run one real queue-depth tick; return the dead-letter writes made."""
-    writes: list[tuple[int | None, float | None]] = []
-    queue_writes: list[dict[str, int]] = []
-    real_update = _leader_sweeps.update_dead_letter_cache
-    real_queue_update = _leader_sweeps.update_queue_depth_cache
-
-    def _spy(depth: int | None, oldest_age_seconds: float | None) -> None:
-        writes.append((depth, oldest_age_seconds))
-        real_update(depth, oldest_age_seconds)
-
-    def _queue_spy(cache: dict[str, int]) -> None:
-        queue_writes.append(dict(cache))
-        real_queue_update(cache)
-
-    monkeypatch.setattr(_leader_sweeps, "update_dead_letter_cache", _spy)
-    monkeypatch.setattr(_leader_sweeps, "update_queue_depth_cache", _queue_spy)
-    deps = _deps(app)
-    if pool is not None:
-        deps.dispatcher_pool = pool  # type: ignore[assignment]  # Why: the structural pool proxy is the only surface the loop touches (acquire(timeout=)).
-    ctx = SweepContext(deps=deps, backend=app.backend, clock=SystemClock(), worker_id=new_uuid())
-    shutdown = asyncio.Event()
-    task = asyncio.create_task(_leader_sweeps._queue_depth_loop(ctx, shutdown))
-    try:
-        await wait_for_condition(
-            # Successful ticks write the dead-letter sample inside the
-            # connection scope and the queue gauges after it; waiting for the
-            # last one makes "the tick completed" true. A failure-path test
-            # can instead stop at the dead-letter clear it is asserting.
-            lambda: len(writes) >= 1 and (len(queue_writes) >= 1 or not wait_for_queue_write),
-            description="the queue-depth loop must finish a sampling tick",
-            timeout=30.0,
-        )
-    finally:
-        shutdown.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-    return writes
 
 
 async def test_sampler_publishes_open_depth_and_oldest_episode_age(
@@ -826,7 +681,7 @@ async def test_demotion_during_sampler_read_does_not_republish_dead_letter_gauge
         clock=SystemClock(),
     )
     writes: list[tuple[int | None, float | None]] = []
-    real_update = _leader_sweeps.update_dead_letter_cache
+    real_update = obs_mod.update_dead_letter_cache
 
     def _record_write(depth: int | None, oldest_age_seconds: float | None) -> None:
         writes.append((depth, oldest_age_seconds))

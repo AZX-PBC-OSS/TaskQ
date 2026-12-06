@@ -48,6 +48,7 @@ from tests._dlq_fixtures import (
 
 from . import StubBackend
 from ._fixtures import admin_app, admin_client, admin_csrf_token
+from ._fixtures import admin_audit_rows as _audit_rows
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -138,16 +139,6 @@ async def _seed_failed_episode(backend: Any) -> DeadLetterEntry:
     await failed_job(backend, worker_id)
     [entry] = await _open_entries(backend)
     return entry
-
-
-async def _audit_rows(pool: asyncpg.Pool, schema: str, action: str) -> list[asyncpg.Record]:
-    async with pool.acquire() as conn:
-        return list(
-            await conn.fetch(
-                f'SELECT * FROM "{schema}".admin_audit WHERE action = $1 ORDER BY id',  # noqa: S608  # Why: fixture-owned schema identifier; the action is a $1 bind.
-                action,
-            )
-        )
 
 
 def _audit_detail(row: asyncpg.Record) -> dict[str, Any]:
@@ -285,6 +276,11 @@ async def test_list_refuses_undeclared_and_invalid_filters(
     oversized = await _get(app, "/dead-letters?limit=100000")
     assert oversized.status_code == 400
     assert "limit" in oversized.text
+
+    naive_cursor = "2026-01-01T00:00:00|018f2f70-0000-7000-8000-000000000000"
+    malformed_cursor = await _get(app, f"/dead-letters?cursor={naive_cursor}")
+    assert malformed_cursor.status_code == 400
+    assert "offset is required" in malformed_cursor.text
 
 
 async def test_read_pages_render_with_a_configured_backend(

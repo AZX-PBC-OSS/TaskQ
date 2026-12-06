@@ -235,7 +235,12 @@ def decode_dead_letter_cursor(cursor: str) -> tuple[datetime, UUID]:
     parts = cursor.split("|", 1)
     if len(parts) != 2:
         raise ValueError(f"Invalid dead-letter cursor format: {cursor!r}")
-    return datetime.fromisoformat(parts[0]), UUID(parts[1])
+    entered_at = datetime.fromisoformat(parts[0])
+    if entered_at.utcoffset() is None:
+        raise ValueError(
+            f"Invalid dead-letter cursor timestamp (an offset is required): {parts[0]!r}"
+        )
+    return entered_at, UUID(parts[1])
 
 
 @dataclass(frozen=True, slots=True)

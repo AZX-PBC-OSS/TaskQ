@@ -242,7 +242,15 @@ def test_list_rejects_an_unknown_owner_kind(no_io: None) -> None:
     _usage_error(result, "--owner-kind", "vanilla", "workflow_node")
 
 
-@pytest.mark.parametrize("cursor", ["junk", "2026-01-01T00:00:00+00:00", "|not-a-uuid"])
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "junk",
+        "2026-01-01T00:00:00+00:00",
+        "2026-01-01T00:00:00|018f2f70-0000-7000-8000-000000000000",
+        "|not-a-uuid",
+    ],
+)
 def test_list_rejects_a_malformed_cursor(no_io: None, cursor: str) -> None:
     result = runner.invoke(app, ["dlq", "list", "--cursor", cursor])
 

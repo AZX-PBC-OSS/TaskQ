@@ -161,11 +161,10 @@ async def get_csrf_then_post(
 ) -> httpx.Response:
     """GET *get_url* for the CSRF cookie, then POST *post_url* with it.
 
-    The two admin suites that exercise action endpoints (the audit-trail
-    redteam and the actors page) grew identical copies of this round
-    trip; this module is their single source. ``follow_redirects=False``
-    keeps a 303 from masking the POST's real status, and the missing
-    -cookie assertion fails loudly instead of posting without a token.
+    The action-endpoint suites grew identical copies of this round trip;
+    this module is their single source. ``follow_redirects=False``
+    keeps a 303 from masking the POST's real status, and the missing-cookie
+    assertion fails loudly instead of posting without a token.
     """
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -181,10 +180,10 @@ async def get_csrf_then_post(
 
 # ── Shared real-PostgreSQL app/client helpers ───────────────────────────
 #
-# The real-PG admin suites mount the router the way a host does. These three
+# The real-PG admin suites mount the router the way a host does. These
 # helpers are that construction, once: a suite that drives the served pages
-# over a migrated schema should not grow its own copy of the mount or of the
-# CSRF round trip.
+# over a migrated schema should not grow its own copy of the mount, the CSRF
+# round trip, or the audit-trail read its mutations are asserted on.
 
 
 def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
@@ -223,3 +222,19 @@ async def admin_csrf_token(pool: Any, schema: str) -> str:
         token = client.cookies.get("taskq_csrf_token", "")
     assert token, "the queues page never minted a taskq_csrf_token cookie"
     return token
+
+
+async def admin_audit_rows(pool: Any, schema: str, action: str) -> list[Any]:
+    """The ``admin_audit`` rows one action recorded, oldest first.
+
+    The audit trail's observable is the table itself (the admin UI exposes no
+    read route for it), so a suite asserting on what an operator action
+    recorded reads it through this one query instead of its own copy.
+    """
+    async with pool.acquire() as conn:
+        return list(
+            await conn.fetch(
+                f'SELECT * FROM "{schema}".admin_audit WHERE action = $1 ORDER BY id',  # noqa: S608  # Why: fixture-owned schema identifier; the action is a $1 bind.
+                action,
+            )
+        )

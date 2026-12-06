@@ -193,6 +193,52 @@ async def elapse_schedule_to_close(conn: asyncpg.Connection, schema: str, job_id
     )
 
 
+async def backdate_open_episode(
+    conn: asyncpg.Connection,
+    schema: str,
+    dead_letter_id: UUID,
+    *,
+    age: timedelta,
+) -> None:
+    """Move one OPEN episode's ``entered_at`` *age* into the past.
+
+    The oldest-episode-age gauge is computed from the database clock, so a
+    suite that needs an age it can tell apart from "just arrived" stamps the
+    column the way elapsed time would have left it. Real time cannot produce
+    hours inside a test, which is why the write lives here rather than in the
+    public backend surface (the ``elapse_schedule_to_close`` precedent).
+    """
+    await conn.execute(
+        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; every value is a $N bind.
+        "SET entered_at = clock_timestamp() - $2::interval "
+        "WHERE dead_letter_id = $1 AND state = 'open'",
+        dead_letter_id,
+        age,
+    )
+
+
+async def age_closed_episodes(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    age: timedelta,
+) -> None:
+    """Move every CLOSED episode's ``closed_at`` *age* into the past.
+
+    The retention prune compares ``closed_at`` against the database clock; an
+    episode closed by a real operator action carries "now", so a suite that
+    needs it past the retention window stamps the closed timestamp. Open
+    episodes are left untouched, matching the prune's own ``state <> 'open'``
+    scope.
+    """
+    await conn.execute(
+        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the age is a $1 bind.
+        "SET closed_at = clock_timestamp() - $1::interval "
+        "WHERE state <> 'open'",
+        age,
+    )
+
+
 async def entries_for(
     conn: asyncpg.Connection,
     schema: str,
