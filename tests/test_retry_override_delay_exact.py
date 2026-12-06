@@ -497,3 +497,29 @@ def test_override_kind_indefinite_lifts_the_attempt_ceiling_explicitly() -> None
     )
     assert isinstance(decision, Retry)
     assert decision.retry_delay == _HINT
+
+
+def test_saturated_override_delay_clamps_without_float_overflow() -> None:
+    """Clamping an explicit ``RetryOverride(delay=timedelta.max)`` compares
+    ``timedelta`` values directly rather than round-tripping through float
+    seconds, so both ``max_retry_backoff=timedelta.max`` and finite ceilings
+    clamp without raising ``OverflowError``."""
+    saturated = RetryClassifier.classify(
+        policy=_policy(jitter=0.0),
+        non_retryable_exceptions=(),
+        exception=RuntimeError("rate limited"),
+        attempt=1,
+        override=RetryOverride(kind="indefinite", delay=timedelta.max),
+        max_retry_backoff=timedelta.max,
+    )
+    assert saturated == Retry(retry_delay=timedelta.max)
+
+    clamped = RetryClassifier.classify(
+        policy=_policy(jitter=0.0),
+        non_retryable_exceptions=(),
+        exception=RuntimeError("rate limited"),
+        attempt=1,
+        override=RetryOverride(kind="indefinite", delay=timedelta.max),
+        max_retry_backoff=timedelta(seconds=120),
+    )
+    assert clamped == Retry(retry_delay=timedelta(seconds=120))
