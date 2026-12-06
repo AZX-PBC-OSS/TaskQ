@@ -1022,7 +1022,7 @@ bundle's state:
   names the accepted set), an unparseable parameter's `422` — each renders the error
   page for a request that wants `text/html`.
 
-The API-ish routes (`/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
+The API-ish routes (`/api/*`, `/jobs/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 
 Those handlers answer only requests inside the admin base path. Outside it — including a
 sibling path such as `/administrator` when the admin is mounted at `/admin` — the host's

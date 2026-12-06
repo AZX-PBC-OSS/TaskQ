@@ -709,6 +709,13 @@ def test_admin_error_surfaces_win_inside_the_admin_mount(
     assert api_envelope.json() == {"detail": "postgres_unavailable"}
     assert api_envelope.headers["retry-after"] == "2"
 
+    progress_envelope = client.get(
+        f"/admin/jobs/api/job/{new_uuid()}/state", headers={"Accept": "text/html"}
+    )
+    assert progress_envelope.status_code == 503
+    assert progress_envelope.json() == {"detail": "postgres_unavailable"}
+    assert progress_envelope.headers["retry-after"] == "2"
+
     missing = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
     assert missing.status_code == 404
     assert "TaskQ Admin" in missing.text
@@ -733,7 +740,54 @@ def test_admin_error_surfaces_win_inside_the_admin_mount(
     assert invalid_sse.json() == {"detail": "unknown SSE topic: 'bogus'"}
 
     outages = _admin_outage_logs(structlog_capture)
-    assert len(outages) == 3, f"one log line per failing admin request, saw {len(outages)}"
+    assert len(outages) == 4, f"one log line per failing admin request, saw {len(outages)}"
+
+
+@pytest.mark.parametrize("base_path", ["/api/admin", "/sse/admin"])
+def test_admin_mount_prefix_does_not_turn_html_errors_into_machine_responses(
+    base_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Route classification starts below the mount, not inside its prefix.
+
+    Embedding below a host's existing ``/api`` or ``/sse`` namespace is a
+    valid configuration; those prefix segments do not make every admin page
+    a machine endpoint.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+    _mount_admin(app, base_path=base_path, pool=UnreachablePgPool())
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get(f"{base_path}/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in response.text
+    assert response.headers["retry-after"] == "5"
+
+    machine = client.get(f"{base_path}/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+    assert machine.headers["retry-after"] == "2"
+
+
+def test_queue_named_sse_keeps_the_html_error_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid queue name must not make its detail page an SSE endpoint."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+    _mount_admin(app, pool=UnreachablePgPool())
+
+    response = TestClient(app, raise_server_exceptions=False).get(
+        "/admin/queues/sse", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in response.text
+    assert response.headers["retry-after"] == "5"
 
 
 def test_repeated_setup_keeps_host_handlers_and_admin_surfaces(

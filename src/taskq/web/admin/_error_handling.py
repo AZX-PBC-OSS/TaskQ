@@ -119,7 +119,7 @@ def install_admin_error_handlers(
     rendering uses.
     """
     installation = _installation_for(app)
-    for exc_type, render in _admin_error_handlers(templates=templates).items():
+    for exc_type, render in _admin_error_handlers(templates=templates, base_path=base_path).items():
         delegating = _delegating_handler(
             render, base_path=base_path, host_handlers=installation.host_handlers
         )
@@ -257,7 +257,7 @@ def _is_async_handler(handler: _ExceptionHandler) -> bool:
     )
 
 
-def _admin_error_handlers(*, templates: Environment) -> dict[Any, _Renderer]:
+def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any, _Renderer]:
     """The admin's own error rendering, keyed by the exception each answers."""
 
     def _render_error(status: int, heading: str, message: str, *, retry: bool) -> HTMLResponse:
@@ -277,7 +277,7 @@ def _admin_error_handlers(*, templates: Environment) -> dict[Any, _Renderer]:
             error_type=type(exc).__name__,
             error=str(exc)[:200],
         )
-        if not _error_wants_html(request):
+        if not _error_wants_html(request, base_path):
             return JSONResponse(
                 {"detail": _PG_UNAVAILABLE_DETAIL},
                 status_code=503,
@@ -295,7 +295,7 @@ def _admin_error_handlers(*, templates: Environment) -> dict[Any, _Renderer]:
         return response
 
     async def _http_exception(request: Request, exc: StarletteHTTPException) -> Response:
-        if _error_wants_html(request):
+        if _error_wants_html(request, base_path):
             headings = {404: "Not found", 400: "Bad request", 422: "Invalid input"}
             return _render_error(
                 exc.status_code,
@@ -308,7 +308,7 @@ def _admin_error_handlers(*, templates: Environment) -> dict[Any, _Renderer]:
         )
 
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
-        if _error_wants_html(request):
+        if _error_wants_html(request, base_path):
             summary = "; ".join(
                 f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg', 'invalid')}"
                 for err in exc.errors()[:8]
@@ -327,16 +327,19 @@ def _admin_error_handlers(*, templates: Environment) -> dict[Any, _Renderer]:
     return handlers
 
 
-def _error_wants_html(request: Request) -> bool:
+def _error_wants_html(request: Request, base_path: str) -> bool:
     """True when an admin request is an operator (browser) hit on an admin page.
 
-    The API-ish routes the admin surface itself ships (the progress bridge
-    under ``/api/``, the ``/jobs/count`` feed the header wires to, the SSE
-    endpoints) always answer JSON - a script's error must stay
-    machine-readable. Only admin requests reach this; outside the admin mount
-    the host's own error handling stands, so ``base_path`` is not consulted.
+    The API-ish routes the admin surface itself ships (the API and progress
+    bridges, the ``/jobs/count`` feed the header wires to, the SSE endpoints)
+    always answer JSON - a script's error must stay
+    machine-readable. Only admin requests reach this, so the mount prefix is
+    removed before classifying the route: a host prefix such as ``/api/admin``
+    does not turn every page below it into a machine endpoint.
     """
     path = request.url.path
-    if "/api/" in path or path.endswith("/jobs/count") or "/sse" in path:
+    if base_path:
+        path = path[len(base_path) :]
+    if path.startswith(("/api/", "/jobs/api/", "/sse/")) or path == "/jobs/count":
         return False
     return "text/html" in request.headers.get("accept", "")

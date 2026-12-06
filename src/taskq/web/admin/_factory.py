@@ -332,7 +332,7 @@ async def refresh_admin_clock_offset(request: Request, pool: BoundedPool) -> Non
 
     The router-level cache dependency skips mutation methods; a mutation that
     answers with a rendered page (the DLQ bulk redrive/discard) calls this so
-    the ages it renders come from the same, freshly measured offset the
+    the ages it renders come from the same, currently fresh offset the
     ``time_ago`` filter uses.
     """
     offset = getattr(request.state, "taskq_db_clock_offset", None)
@@ -751,9 +751,9 @@ class AdminBundle:
     same-process behavior is unchanged).
 
     ``db_clock_offset`` and ``redis_health_cache`` are this bundle's own
-    cache instances, the objects its pages render from. ``setup_admin_state``
-    publishes them on ``app.state`` so a host can inspect the live state;
-    they are the same objects the routes use, never copies.
+    cache instances. ``setup_admin_state`` publishes them on ``app.state``
+    so a host can inspect the live state; while this is the app's active
+    bundle, its routes render from those same objects, never copies.
     """
 
     router: APIRouter
@@ -839,8 +839,8 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
     operator routes) and the HTML-wanting 4xxs (a missing job's 404, a
     refused filter's 400, an unparseable parameter's 422) render the
     error page instead of a JSON wall. The API-ish routes (``/api/*``,
-    ``/jobs/count``, ``/sse/*``) always keep JSON. Those handlers answer
-    only requests inside the admin base path: outside it the host's own
+    ``/jobs/api/*``, ``/jobs/count``, ``/sse/*``) always keep JSON. Those
+    handlers answer only requests inside the admin base path: outside it the host's own
     exception handlers stay in force, and an exception the host does not
     handle reaches ``ServerErrorMiddleware`` as a 500. The host's handlers
     are snapshotted on ``app.state.taskq_exception_handlers``, so calling
@@ -1131,8 +1131,8 @@ def create_router(
     # by something that can. Every admin route serves timestamps, so the
     # dependency belongs on the router rather than being repeated per page --
     # and repeating it per page is how one page would end up telling a
-    # different story about staleness than the next. It is cached for
-    # _CLOCK_OFFSET_TTL, so this is one extra query per 30 s, not per request.
+    # different story about staleness than the next. Read requests reuse each
+    # measurement for _CLOCK_OFFSET_TTL instead of querying on every request.
     #
     # The same dependency publishes this bundle's cache instances on the
     # request, so a route handler resolves exactly the objects the filter and
