@@ -615,6 +615,124 @@ async def test_preconverted_hypertables_take_the_pg18_tuning_lz4_and_index_drop(
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
+async def test_preconverted_jobs_archive_takes_the_error_class_triage_index(
+    flip_dsn: str, flip_conn: asyncpg.Connection
+) -> None:
+    """The triage round's production upgrade order: jobs_archive is already a
+    hypertable, with a compressed chunk, when 01.00.51_02 runs. A bundled
+    transactional CREATE INDEX must land on the parent and every chunk
+    (TimescaleDB rejects the concurrent form on a hypertable), and 01.00.51_04
+    must retire the single-column worker key from the plain job_attempts
+    table."""
+    conn = flip_conn
+    schema = "atk_flip_triage_index"
+    await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    try:
+        await apply_pending(conn, schema=schema, target="01.00.50_01")
+        await enable_hypertables(
+            conn, schema=schema, settings=_settings(flip_dsn, schema, hypertables=True)
+        )
+        # One chunk, so the triage build has a chunk copy to propagate to.
+        job_id = await create_pending_job(conn, schema)
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs_archive '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, "
+            "scheduled_at, finished_at, expire_at, error_class) "
+            "VALUES ($1, 'ops', 'default', '{}'::jsonb, 3, 'transient', "
+            "'failed', clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - interval '1 hour', clock_timestamp() + interval '1 day', "
+            "'DeadlineExceeded')",
+            job_id,
+        )
+        # The production shape the migration must survive: an existing archive
+        # chunk already compressed by the columnstore policy when the index
+        # build arrives.
+        await conn.execute(
+            "SELECT compress_chunk(c, if_not_compressed => true) "
+            f"FROM show_chunks('\"{schema}\".jobs_archive') c"
+        )
+        compressed_chunks = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+            "AND is_compressed",
+            schema,
+        )
+        assert compressed_chunks >= 1, (
+            "no jobs_archive chunk was compressed, so the triage build's "
+            "compressed-chunk arm is untested"
+        )
+
+        applied = await apply_pending(conn, schema=schema)
+        assert {
+            "01.00.51_01:pre",
+            "01.00.51_02:pre",
+            "01.00.51_03:pre",
+            "01.00.51_04:pre",
+        } <= {m.key for m in applied}, sorted(m.key for m in applied)
+
+        parent = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid, pg_get_indexdef(ix.indexrelid) AS ddl
+            FROM pg_class i
+            JOIN pg_index ix ON ix.indexrelid = i.oid
+            JOIN pg_class t ON t.oid = ix.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = $1 AND t.relname = 'jobs_archive'
+              AND i.relname = 'jobs_archive_error_class_finished_idx'
+            """,
+            schema,
+        )
+        assert parent is not None, "the triage index did not land on the hypertable parent"
+        assert parent["valid"] is True
+        assert "error_class, finished_at DESC NULLS LAST, id DESC" in str(parent["ddl"])
+
+        chunks = await conn.fetch(
+            """
+            SELECT ix.indisvalid AS valid
+            FROM timescaledb_information.chunks info
+            JOIN pg_namespace ns ON ns.nspname = info.chunk_schema
+            JOIN pg_class t ON t.relnamespace = ns.oid AND t.relname = info.chunk_name
+            JOIN pg_index ix ON ix.indrelid = t.oid
+            WHERE info.hypertable_schema = $1
+              AND info.hypertable_name = 'jobs_archive'
+              AND pg_get_indexdef(ix.indexrelid) LIKE '%error_class%'
+              AND pg_get_indexdef(ix.indexrelid) LIKE '%finished_at DESC NULLS LAST%'
+            """,
+            schema,
+        )
+        chunk_total = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive'",
+            schema,
+        )
+        assert chunk_total, "the fixture created no jobs_archive chunk to verify"
+        assert len(chunks) == chunk_total, (
+            f"only {len(chunks)} of {chunk_total} jobs_archive chunks carry the triage index"
+        )
+        assert all(row["valid"] is True for row in chunks)
+
+        worker_indexes = {
+            str(row["relname"]): bool(row["valid"])
+            for row in await conn.fetch(
+                """
+                SELECT i.relname, ix.indisvalid AS valid
+                FROM pg_class i
+                JOIN pg_index ix ON ix.indexrelid = i.oid
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1
+                  AND i.relname = ANY($2::text[])
+                """,
+                schema,
+                ["job_attempts_worker_started_idx", "job_attempts_worker_id_idx"],
+            )
+        }
+        assert worker_indexes.get("job_attempts_worker_started_idx") is True
+        assert "job_attempts_worker_id_idx" not in worker_indexes
+        assert await list_invalid_indexes(conn, schema) == []
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
 async def test_flip_cycle_checksum_ledger_survives_a_fresh_cycle(flip_dsn: str) -> None:
     """The ledger-level v2v check for the cycle: a schema that walked the
     flip cycle still verifies against the bundled files - a re-run of

@@ -238,9 +238,10 @@ def test_marker_round_files_stay_transactional() -> None:
 
 # The pinned end-state index inventory of ``jobs``: every index the frozen
 # and unchanged migration files below the marker round declare, plus the
-# marker round's own four (12_08/12_09), plus the primary key. Derived
-# from the files, not from a live apply, so agreement between this list
-# and the database is the proof the restructure changed only structure.
+# marker round's own four (12_08/12_09) and every index a later round adds
+# (cited per entry), plus the primary key. Derived from the files, not from a
+# live apply, so agreement between this list and the database is the proof the
+# restructure changed only structure.
 _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
     {
         # 01.00.00_01 (jobs_idempotency_key_uniq is dropped by 01.00.03_01:post,
@@ -356,6 +357,10 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         "jobs_wf_root_identity_idx",
         "jobs_wf_on_terminal_pending_idx",
         "jobs_wf_on_terminal_pending_status_idx",
+        # 01.00.51_01 (pre): the admin live tab's exact-match error_class
+        # access path — (error_class, created_at DESC, id DESC) over the
+        # rows that carry an error class, matching the tab's default order.
+        "jobs_error_class_created_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
@@ -373,6 +378,11 @@ _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
         # earlier index served, the pathology benchmarks/archive_scale.py
         # red-proved (every page sorted the whole archive).
         "jobs_archive_page_idx",
+        # 01.00.51_02 (pre): the archive tab's exact-match error_class
+        # access path — (error_class, finished_at DESC NULLS LAST, id DESC)
+        # over the rows that carry an error class, continuing in the tab's
+        # page order without a Sort.
+        "jobs_archive_error_class_finished_idx",
     }
 )
 

@@ -111,19 +111,25 @@ transaction block, notably `CREATE INDEX CONCURRENTLY` and
 `DROP INDEX CONCURRENTLY`, the only forms that build or drop an index without
 blocking writes on the table. On hot tables (`jobs`, `job_events`) a plain
 `CREATE INDEX` takes a `SHARE` lock that blocks `INSERT`/`UPDATE`/`DELETE`
-for the duration of a full-table scan and stalls the worker fleet, so index
-migrations on those tables should use the concurrent forms.
+for the duration of a full-table scan and stalls the worker fleet. The
+bundled set nevertheless keeps every `CREATE INDEX` transactional, one build
+per file: a bundled `CREATE INDEX CONCURRENTLY` waits on the migration
+advisory lock's waiting applier, whose open transaction is an older snapshot -
+a structural deadlock - and TimescaleDB rejects the concurrent form on a
+hypertable. For a very large table, pre-build the same index with
+`CREATE INDEX CONCURRENTLY` out of band; the migration's `IF NOT EXISTS` then
+makes its own build a no-op. The directive below is therefore used by the
+bundle only for `DROP INDEX CONCURRENTLY`, whose wait is over table/index
+lock holders rather than old snapshots (`01.00.44_02`, `01.00.44_10` and
+`01.00.51_04`). That distinction is pinned by
+`tests/test_migrations_unit.py`'s allowlist.
 
 A migration opts out of the transaction wrapper with a header directive in its
 leading comment block (`--` line comments only, before the first SQL token):
 
 ```sql
 -- taskq:no-transaction
--- NOT redundant with IF NOT EXISTS below: an interrupted CREATE INDEX
--- CONCURRENTLY leaves an INVALID index that IF NOT EXISTS alone would
--- silently skip rebuilding, so drop the debris first.
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_idx;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_queue_idx ON "{schema}".jobs (queue);
 ```
 
 The runner then executes the file **statement by statement, each in its own
@@ -137,13 +143,11 @@ three rules apply:
   `migrate up` re-executes the whole file: every statement must tolerate
   being re-run (`IF NOT EXISTS`, guarded inserts, etc.).
 - **An interrupted `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index
-  behind.** The standard remedy is drop-and-rebuild, written into the
-  migration itself as shown above: the `DROP INDEX CONCURRENTLY IF EXISTS`
-  line removes debris from an interrupted attempt before rebuilding. A plain
-  `CREATE INDEX CONCURRENTLY IF NOT EXISTS` alone would silently skip the
-  rebuild while the invalid index keeps its name. You never have to find
-  these by hand: when a non-transactional migration fails, `taskq migrate up`
-  lists any INVALID indexes in its failure report.
+  behind.** This applies to an out-of-band pre-build: drop the debris before
+  retrying, because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` alone would
+  silently skip the rebuild while the invalid index keeps its name. When a
+  non-transactional migration fails, `taskq migrate up` lists any INVALID
+  indexes in its failure report.
 - **No transaction-control statements.** `BEGIN`/`COMMIT`/`ROLLBACK` (and
   aliases) are rejected before anything executes: they would silently
   re-open a transaction, defeating the directive. The statement splitter
@@ -745,6 +749,58 @@ count(*) FILTER (WHERE job_id IS NOT NULL AND draining) AS draining
 FROM taskq.reservation_slots GROUP BY bucket_name` is the raw truth, and the
 Admin UI's `/admin/queues` page renders the same two numbers per queue. Free
 marked rows are not capacity and belong to neither count.
+
+## Admin triage indexes (01.00.51)
+
+Four pre-phase migrations, forward-only, add the access paths behind the Admin
+UI's exact-match `error_class` filters and the worker detail page, and retire
+the index they supersede:
+
+- `01.00.51_01` builds `jobs_error_class_created_idx`
+  `(error_class, created_at DESC, id DESC) WHERE error_class IS NOT NULL` for
+  the live Jobs tab.
+- `01.00.51_02` builds `jobs_archive_error_class_finished_idx`
+  `(error_class, finished_at DESC NULLS LAST, id DESC) WHERE error_class IS NOT NULL`
+  for the Archived tab. `NULLS LAST` is spelled out because
+  `jobs_archive.finished_at` is nullable and bare `DESC` means `NULLS FIRST`,
+  which would leave every page sorting.
+- `01.00.51_03` builds `job_attempts_worker_started_idx`
+  `(worker_id, started_at DESC) WHERE worker_id IS NOT NULL` for the worker
+  detail page's recent attempts.
+- `01.00.51_04` drops the superseded `job_attempts_worker_id_idx`: its leading
+  `worker_id` key and partial predicate are contained in 01.00.51_03, so the
+  `job_attempts_worker_id_fkey` RI trigger probe stays index-served.
+
+**Lock window, stated honestly:** `01.00.51_01`..`_03` are plain transactional
+`CREATE INDEX` statements, one build per file, following the bundled-set
+doctrine above. Each takes `SHARE` on its table (reads proceed, writes queue
+for that file's build) held to COMMIT. On a very large table, pre-build the
+same definition with `CREATE INDEX CONCURRENTLY` out of band and the
+migration's `IF NOT EXISTS` becomes a no-op. `jobs_archive` is never built
+concurrently inside the bundle because TimescaleDB rejects
+`CREATE INDEX CONCURRENTLY` on a hypertable; the transactional form builds the
+parent and every chunk atomically.
+
+`01.00.51_04` runs outside a transaction (the file carries
+`-- taskq:no-transaction`). `DROP INDEX CONCURRENTLY` takes
+`ShareUpdateExclusive` instead of `ACCESS EXCLUSIVE`, never blocks writers,
+and waits only for transactions holding a lock on the table or index rather
+than on old snapshots - so it does not carry the deadlock that rules out a
+bundled concurrent `CREATE`. The wait is unbounded on the locks it needs, but
+it never stalls writes and a restart re-executes the file.
+
+**Rolling deploys:** all four files are additive or retire an index no code
+names at runtime. Older workers do not name either the new or dropped indexes
+in SQL; the planner can transparently use whichever valid indexes are present,
+so no fleet ordering is required beyond applying `pre` before rolling (a
+worker refuses to boot with a pending `pre` migration). The changes are forward-only; to revert `01.00.51_04` by hand,
+recreate `job_attempts_worker_id_idx` with the definition in the file's
+header.
+
+**Verifying:** `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname =
+'<schema>' AND (indexname LIKE '%error_class%' OR indexname LIKE
+'job_attempts_worker%') ORDER BY indexname` shows the resulting inventory;
+`job_attempts_worker_id_idx` must be absent.
 
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 
