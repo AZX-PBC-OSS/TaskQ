@@ -257,6 +257,20 @@ def test_history_invalid_cursor_at_returns_400(
     assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
 
 
+def test_history_invalid_cursor_created_returns_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed created_at half of the three-part cursor is a clean 400."""
+    client = _build_history_app(_StubPool(), monkeypatch)
+    response = client.get(  # pyright: ignore[reportUnknownMemberType]
+        "/history?cursor_at=2025-01-01T00:00:00Z"
+        "&cursor_created=not-a-date"
+        "&cursor_id=00000000-0000-0000-0000-000000000000"
+    )
+    assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
+    assert "cursor_created" in response.text  # pyright: ignore[reportUnknownMemberType]
+
+
 def test_history_invalid_cursor_id_returns_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -946,6 +960,40 @@ async def test_history_page_turns_carry_the_filter_and_walk_every_row_once(
     round_trip = _read_history_page(await _get_history(app, previous_href))
     assert round_trip.row_ids == expected[:_PAGE_SIZE]
     assert len(page1.row_ids + page2.row_ids) == len(set(page1.row_ids + page2.row_ids))
+
+
+async def test_history_naive_cursor_timestamps_are_read_as_utc(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A well-formed ISO cursor without an explicit offset uses UTC, matching
+    the admin's absolute-time filter contract, rather than shifting the real
+    database seam and serving rows from the wrong page."""
+    schema = module_pg_schema.schema_name
+    plan = _history_seed_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    ordered = sorted(
+        (job for job in plan if job.error_class == _FILTERED_CLASS),
+        key=lambda job: (job.finished_at, job.job_id),
+        reverse=True,
+    )
+    seam = ordered[_PAGE_SIZE - 1]
+    naive_seam = seam.finished_at.replace(tzinfo=None).isoformat()
+    query = urlencode(
+        {
+            "error_class": _FILTERED_CLASS,
+            "cursor_at": naive_seam,
+            "cursor_created": naive_seam,
+            "cursor_id": str(seam.job_id),
+        }
+    )
+
+    page = _read_history_page(
+        await _get_history(admin_app(module_pg_pool, schema), f"/history?{query}")
+    )
+
+    assert page.row_ids == [str(job.job_id) for job in ordered[_PAGE_SIZE:]]
 
 
 async def test_history_row_without_an_error_class_renders_a_dash(

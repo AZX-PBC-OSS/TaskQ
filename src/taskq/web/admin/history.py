@@ -24,6 +24,7 @@ from taskq.web.admin._constants import (
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     parse_job_statuses,
     parse_text_filter,
+    parse_time_filter,
     reject_unknown_query_params,
 )
 from taskq.web.admin._factory import (
@@ -256,12 +257,14 @@ _SUMMARY_SQL = (
 # ── Error-class facet (the filter's suggestion list) ────────────────────
 
 #: How many distinct classes the facet suggests: each branch returns at most
-#: this many groups, so the answer cannot grow with the number of distinct
-#: labels a schema accumulates. Over a large archive the planner reads them in
-#: ``error_class`` order from the triage index and stops at the bound; over a
-#: small one it scans and aggregates (25 ms at 200k archive rows) - the
-#: 30-second cache below keeps either plan to one read per window, not per
-#: request.
+#: this many groups, so the ANSWER cannot grow with the number of distinct
+#: labels a schema accumulates. The bound caps output groups, not scan work:
+#: with fewer than 50 distinct classes the plan's ``Unique`` must walk every
+#: non-null index entry before concluding no more groups exist, so the read's
+#: cost scales with the distinct-class cardinality and the non-null failure
+#: density, not with the table's row count alone. On the error_class-leading
+#: partial indexes that walk is an ordered index-only read; the 30-second
+#: cache below keeps it to one read per window, not per request.
 _ERROR_CLASS_FACET_LIMIT: int = 50
 
 #: Both populated branches, not just the archive: a class recorded only on
@@ -464,22 +467,8 @@ def register(router: APIRouter) -> None:
             if cursor_at == _CURSOR_NULL_SENTINEL:
                 parsed_at = _CURSOR_FAR_FUTURE
             else:
-                try:
-                    parsed_at = datetime.fromisoformat(cursor_at)
-                except (ValueError, TypeError):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
-                    ) from None
-            try:
-                parsed_created = datetime.fromisoformat(cursor_created)
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"cursor_created is not a valid ISO 8601 timestamp: {cursor_created!r}"
-                    ),
-                ) from None
+                parsed_at = parse_time_filter(cursor_at, "cursor_at")
+            parsed_created = parse_time_filter(cursor_created, "cursor_created")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

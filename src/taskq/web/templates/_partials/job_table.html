@@ -36,7 +36,13 @@
 {% endmacro %}
 
 {% if jobs %}
-<div id="job-table-container" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+{# The container is the swap target for HTMX and the poll alike, so it
+   carries what both need to re-sync the header after the swap: the
+   filtered total the server computed for exactly these rows (data-total,
+   admin.js reads it on every swap and poll - no second count request),
+   and tabindex so an operator-triggered swap can land focus here instead
+   of dropping it to document.body. #}
+<div id="job-table-container" tabindex="-1" data-total="{{ total_count | default(0) }}" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
     <div class="overflow-x-auto">
         <table class="w-full text-sm">
             <thead>
@@ -130,11 +136,15 @@
                             {% else %}
                             <span class="text-slate-400">—</span>
                             {% endif %}
-                            {# The holder remains linked when a running row has no lease expiry; only an absent worker id gets no link. #}
+                            {# The holder remains linked when a running row has no lease expiry; only an absent worker id gets no link. The sr-only
+                                prefix names the destination a worker page - the bare 8-char prefix is indistinguishable from the job id link in
+                                the same row, and aria-label would override the visible text voice control reads back. #}
                             {% if job.locked_by_worker %}
-                            <a href="{{ base_path }}/workers/{{ job.locked_by_worker }}" class="font-mono text-blue-600 dark:text-blue-400 hover:underline" title="open worker {{ job.locked_by_worker }}">{{ job.locked_by_worker[:8] }}</a>
+                            <a href="{{ base_path }}/workers/{{ job.locked_by_worker }}" class="font-mono text-blue-600 dark:text-blue-400 hover:underline" title="open worker {{ job.locked_by_worker }}"><span class="sr-only">Worker </span>{{ job.locked_by_worker[:8] }}</a>
                             {% elif job.lock_expires_at %}
-                            <span class="font-mono text-slate-400" title="held by unknown worker">?</span>
+                            {# A lease with no holder id: the visible ? is decorative (aria-hidden), the meaning reaches assistive technology as
+                                text instead of living only in the hover title. #}
+                            <span class="font-mono text-slate-400" title="held by unknown worker" aria-hidden="true">?</span><span class="sr-only">unknown worker</span>
                             {% endif %}
                         </div>
                         {% else %}
@@ -191,10 +201,10 @@
     {# Pagination #}
     {% if has_next or has_prev %}
     <div class="flex items-center justify-between px-3 py-2 border-t border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/50 text-xs text-slate-500 dark:text-slate-400">
-        {# The count lives in the page header (jobs.html: "1–N of M", wired
-           to /jobs/count) — this footer carries the paging controls only;
-           a second "Showing …" here read as a different number (the page's
-           rows) than the header's (the filtered set). #}
+        {# The count lives in the page header (jobs.html: "1–N of M", synced
+           from this fragment's data-total) — this footer carries the paging
+           controls only; a second "Showing …" here read as a different
+           number (the page's rows) than the header's (the filtered set). #}
         <span></span>
         <div class="flex gap-1">
             {% if has_prev %}
@@ -228,7 +238,7 @@
     {% endif %}
 </div>
 {% else %}
-<div id="job-table-container" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">
+<div id="job-table-container" tabindex="-1" data-total="{{ total_count | default(0) }}" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">
     <i data-lucide="inbox" class="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3"></i>
     <p class="text-slate-500 dark:text-slate-400 text-sm">
         No jobs found matching the current filters.

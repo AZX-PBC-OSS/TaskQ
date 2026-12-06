@@ -1,5 +1,6 @@
 """Predicate pins for the cancel/cascade round's audit indexes (01.00.06_01)
-and the composite that superseded its worker key (01.00.51_03).
+and the composite that superseded its worker key (01.00.51_03), plus the
+triage round's error_class seam pair (01.00.51_05/_06).
 
 The migration header documents each index's partial WHERE clause as
 critical: the active-status predicates keep terminal rows out of the
@@ -17,6 +18,12 @@ The worker lookup moved from 01.00.06_01's single-column
 the RI probe and the trailing ``started_at DESC`` serves the worker
 detail page's recent-attempts walk, over the identical partial
 predicate.
+
+The seam pair carries the ``COALESCE(finished_at, ceiling)`` expression
+the /history walk's ORDER BY and keyset cursor spell (the same
+byte-for-byte rule 01.00.20_01's header documents): a seam index keyed
+on bare ``finished_at`` would pass an existence pin and still leave every
+error_class-filtered history page sorting.
 
 The pin is normalization-independent: each migration index's
 ``pg_get_indexdef`` (minus the name) is compared against a reference
@@ -55,6 +62,16 @@ _AUDIT_INDEXES: tuple[tuple[str, str, str], ...] = (
         "job_attempts_worker_started_idx",
         "job_attempts",
         'ON "{schema}".job_attempts (worker_id, started_at DESC) WHERE worker_id IS NOT NULL',
+    ),
+    (
+        "jobs_error_class_seam_idx",
+        "jobs",
+        "ON \"{schema}\".jobs (error_class, (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC, created_at DESC, id DESC) WHERE error_class IS NOT NULL",
+    ),
+    (
+        "jobs_archive_error_class_seam_idx",
+        "jobs_archive",
+        "ON \"{schema}\".jobs_archive (error_class, (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC, created_at DESC, id DESC) WHERE error_class IS NOT NULL",
     ),
 )
 
@@ -126,7 +143,7 @@ async def test_audit_indexes_carry_the_documented_predicates_and_keys(
 async def test_audit_indexes_present_after_full_migration_run(pg_dsn: str) -> None:
     """Companion to the predicate pin: a FRESH schema's full migration run
     (every previous migration, then 01.00.06_01, in ledger order) leaves
-    all three indexes present, partial and valid - the apply-order path
+    all audited indexes present, partial and valid - the apply-order path
     the pinned ledger test does not spell out."""
     schema = f"idx_full_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)

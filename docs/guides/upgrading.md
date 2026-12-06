@@ -752,9 +752,9 @@ marked rows are not capacity and belong to neither count.
 
 ## Admin triage indexes (01.00.51)
 
-Four pre-phase migrations, forward-only, add the access paths behind the Admin
-UI's exact-match `error_class` filters and the worker detail page, and retire
-the index they supersede:
+Six pre-phase migrations, forward-only, add the access paths behind the Admin
+UI's exact-match `error_class` filters (the jobs tabs and the /history walk),
+the worker detail page, and retire the index they supersede:
 
 - `01.00.51_01` builds `jobs_error_class_created_idx`
   `(error_class, created_at DESC, id DESC) WHERE error_class IS NOT NULL` for
@@ -770,16 +770,124 @@ the index they supersede:
 - `01.00.51_04` drops the superseded `job_attempts_worker_id_idx`: its leading
   `worker_id` key and partial predicate are contained in 01.00.51_03, so the
   `job_attempts_worker_id_fkey` RI trigger probe stays index-served.
+- `01.00.51_05` builds `jobs_error_class_seam_idx`
+  `(error_class, (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC, created_at DESC, id DESC) WHERE error_class IS NOT NULL`
+  for the /history walk's live branch, which orders by the `COALESCE` seam
+  tuple rather than either tab's own ordering.
+- `01.00.51_06` builds `jobs_archive_error_class_seam_idx`, the same key on
+  `jobs_archive`, for the walk's archive branch.
 
-**Lock window, stated honestly:** `01.00.51_01`..`_03` are plain transactional
-`CREATE INDEX` statements, one build per file, following the bundled-set
-doctrine above. Each takes `SHARE` on its table (reads proceed, writes queue
-for that file's build) held to COMMIT. On a very large table, pre-build the
-same definition with `CREATE INDEX CONCURRENTLY` out of band and the
-migration's `IF NOT EXISTS` becomes a no-op. `jobs_archive` is never built
-concurrently inside the bundle because TimescaleDB rejects
-`CREATE INDEX CONCURRENTLY` on a hypertable; the transactional form builds the
-parent and every chunk atomically.
+The `COALESCE` literal in `01.00.51_05`/`_06` must stay byte-for-byte identical
+to the one in `01.00.20_01` and to the literal `history.py` spells in its
+ORDER BY and keyset cursor: the planner matches an index to that ORDER BY only
+when the indexed expression is the same constant fold, so a future change to
+the ceiling must change all three together.
+
+**Write cost, stated honestly:** with this round `jobs` carries three ordering
+indexes over terminal/error-classified rows (`jobs_seam_idx`,
+`jobs_error_class_created_idx`, `jobs_error_class_seam_idx`), and
+`jobs_archive` carries two error-class-leading ones beside its seam and page
+indexes. That means additional index entries, maintenance, and WAL per
+error-classified write — off the dispatch path entirely (no dispatch statement
+orders by these tuples),
+and archive rows only arrive via the archive sweep.
+
+**Lock window, stated honestly:** `01.00.51_01`..`_03`, `_05` and `_06` are
+plain transactional `CREATE INDEX` statements, one build per file, following
+the bundled-set doctrine above. Each takes `SHARE` on its table (reads
+proceed, writes queue for that file's build) held to COMMIT. On a very large
+table, pre-build the same definition with `CREATE INDEX CONCURRENTLY` out of
+band and the migration's `IF NOT EXISTS` becomes a no-op — **on vanilla
+PostgreSQL only**: `jobs_archive` is converted to a TimescaleDB hypertable
+when `TASKQ_TIMESCALEDB_HYPERTABLES=true`, TimescaleDB rejects `CREATE INDEX
+CONCURRENTLY` on a hypertable, and the transactional form is what builds the
+parent and every chunk (already-compressed chunks included) atomically. On a
+TimescaleDB fleet with a large `jobs_archive`, schedule the bundle's archive
+builds inside a maintenance window instead of pre-building.
+
+**The dispatch timeout cliff:** the `SHARE` lock on `jobs`
+(`01.00.51_01`, `01.00.51_05`) queues writes for the build's duration. Queueing
+is not the worst case: the dispatch claim runs on the dispatcher pool under
+`dispatcher_command_timeout` (5.0 s by default), so a build longer than that
+budget makes the fleet's dispatch iterations error rather than queue, until
+the migration commits. On a large, hot `jobs` table apply the bundle inside a
+maintenance window (or when the table is small or quiescent — e.g. right after
+a prune sweep); `ddl_lock_timeout` bounds only the lock *wait*, never the
+build's *hold* (see
+[the migration gave up waiting for a table lock](#the-migration-gave-up-waiting-for-a-table-lock)).
+
+Pre-build DDL for the vanilla-PostgreSQL fleet (substitute the schema):
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_error_class_created_idx
+    ON "{schema}".jobs (error_class, created_at DESC, id DESC)
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_error_class_finished_idx
+    ON "{schema}".jobs_archive (error_class, finished_at DESC NULLS LAST, id DESC)
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS job_attempts_worker_started_idx
+    ON "{schema}".job_attempts (worker_id, started_at DESC)
+    WHERE worker_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_error_class_seam_idx
+    ON "{schema}".jobs (
+        error_class,
+        (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC,
+        created_at DESC,
+        id DESC
+    )
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_error_class_seam_idx
+    ON "{schema}".jobs_archive (
+        error_class,
+        (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC,
+        created_at DESC,
+        id DESC
+    )
+    WHERE error_class IS NOT NULL;
+```
+
+`CREATE INDEX IF NOT EXISTS` matches by NAME only. A pre-built index whose
+definition differs (a different expression, a different partial predicate) is
+kept silently, and the migration then believes it has built the index the
+engine needs — with the `COALESCE` expression above, a hand-transcribed
+literal that differs by one character is exactly that failure. Verify the
+estate against the definitions before running `taskq migrate up --phase pre`,
+using the migration files as the source of truth:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition,
+       i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+WHERE c.relname IN (
+    'jobs_error_class_created_idx',
+    'jobs_archive_error_class_finished_idx',
+    'job_attempts_worker_started_idx',
+    'jobs_error_class_seam_idx',
+    'jobs_archive_error_class_seam_idx'
+);
+```
+
+An interrupted `CREATE INDEX CONCURRENTLY` also leaves an `INVALID` index with
+the right name, which `IF NOT EXISTS` accepts the same way. Build any missing
+index, and drop (`DROP INDEX CONCURRENTLY`) and rebuild any `indisvalid =
+false` or definitionally different index before the migration runs. `taskq
+migrate up` reports `INVALID` indexes in its failure report only for a failed
+non-transactional migration — a file that failed inside its own transaction
+rolls back entirely and leaves nothing to report — so this inventory read,
+not the migrate output, is what proves the estate is ready on a fleet that
+pre-built its indexes by hand.
+
+Revert DDL, one index at a time (concurrent where the table allows it, plain
+for the hypertable-eligible archive):
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_error_class_created_idx;
+DROP INDEX IF EXISTS "{schema}".jobs_archive_error_class_finished_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".job_attempts_worker_started_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_error_class_seam_idx;
+DROP INDEX IF EXISTS "{schema}".jobs_archive_error_class_seam_idx;
+```
 
 `01.00.51_04` runs outside a transaction (the file carries
 `-- taskq:no-transaction`). `DROP INDEX CONCURRENTLY` takes
@@ -789,7 +897,7 @@ than on old snapshots - so it does not carry the deadlock that rules out a
 bundled concurrent `CREATE`. The wait is unbounded on the locks it needs, but
 it never stalls writes and a restart re-executes the file.
 
-**Rolling deploys:** all four files are additive or retire an index no code
+**Rolling deploys:** all six files are additive or retire an index no code
 names at runtime. Older workers do not name either the new or dropped indexes
 in SQL; the planner can transparently use whichever valid indexes are present,
 so no fleet ordering is required beyond applying `pre` before rolling (a
@@ -799,8 +907,9 @@ header.
 
 **Verifying:** `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname =
 '<schema>' AND (indexname LIKE '%error_class%' OR indexname LIKE
-'job_attempts_worker%') ORDER BY indexname` shows the resulting inventory;
-`job_attempts_worker_id_idx` must be absent.
+'job_attempts_worker%') ORDER BY indexname` shows the resulting inventory —
+the five indexes this round builds; `job_attempts_worker_id_idx` must be
+absent.
 
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 

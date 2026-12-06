@@ -28,7 +28,7 @@ from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin._constants import (
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the seed is one page over the production page size, so the page turn is exercised rather than asserted twice.
 )
-from taskq.web.admin.jobs import _normalize_row, _truncate_traceback
+from taskq.web.admin.jobs import _FILTER_PARAMS, _normalize_row, _truncate_traceback
 
 from . import StubConnection, StubRecord, _StubPool
 from ._fixtures import admin_app, admin_client
@@ -1629,12 +1629,15 @@ async def _seed_error_class_corpus(
 
 
 class _JobsPageReader(HTMLParser):
-    """The jobs page's observable render: table headings, rows, links, and the
-    filter form's field values.
+    """The jobs page's observable render: table headings, rows, links, the
+    filter form's control values, and its label associations.
 
     A row's cells are keyed by their column HEADING, so inserting a column
     cannot silently move an assertion onto a neighbouring cell. The filter
-    values are read off the markup a browser would submit.
+    values are read off the markup a browser would submit - every control
+    type the form can carry (``input``, ``select``, ``textarea``), with a
+    ``select`` recording its selected option - and labels are tracked for
+    association, so an unassociated (orphan) label is detected directly.
     """
 
     def __init__(self) -> None:
@@ -1645,10 +1648,31 @@ class _JobsPageReader(HTMLParser):
         self.filter_values: dict[str, str] = {}
         self.filter_input_ids: dict[str, str] = {}
         self.label_targets: set[str] = set()
+        #: Squashed text of every label inside #job-filters that neither
+        #: carries ``for`` nor wraps a form control.
+        self.orphan_labels: list[str] = []
         self._in_filters = False
         self._row_id: str | None = None
         self._cells: list[str] = []
         self._text: list[str] | None = None
+        self._open_labels: list[dict[str, Any]] = []
+        self._current_select: str | None = None
+        self._select_selected: str = ""
+        self._current_textarea: str | None = None
+        self._textarea_text: list[str] = []
+
+    def _record_filter_control(self, attributes: dict[str, str | None], value: str) -> None:
+        """A form control inside #job-filters: its submitted value and id,
+        and the wrap-association of any label currently open around it."""
+        name = attributes.get("name")
+        if name is None:
+            return
+        self.filter_values[name] = value
+        control_id = attributes.get("id")
+        if control_id is not None:
+            self.filter_input_ids[name] = control_id
+        for label in self._open_labels:
+            label["wrapped"] = True
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
@@ -1658,13 +1682,18 @@ class _JobsPageReader(HTMLParser):
             target = attributes.get("for")
             if target is not None:
                 self.label_targets.add(target)
-        elif tag == "input" and self._in_filters:
-            name = attributes.get("name")
-            if name is not None:
-                self.filter_values[name] = attributes.get("value") or ""
-                input_id = attributes.get("id")
-                if input_id is not None:
-                    self.filter_input_ids[name] = input_id
+            self._open_labels.append({"for": target, "wrapped": False, "parts": []})
+        elif tag in ("input", "select", "textarea") and self._in_filters:
+            self._record_filter_control(attributes, attributes.get("value") or "")
+            if tag == "select":
+                self._current_select = attributes.get("name")
+                self._select_selected = ""
+            elif tag == "textarea":
+                self._current_textarea = attributes.get("name")
+                self._textarea_text = []
+        elif tag == "option" and self._current_select is not None:
+            if "selected" in attributes:
+                self._select_selected = attributes.get("value") or ""
         elif tag == "a":
             href = attributes.get("href")
             if href is not None:
@@ -1678,10 +1707,27 @@ class _JobsPageReader(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._text is not None:
             self._text.append(data)
+        for label in self._open_labels:
+            label["parts"].append(data)
+        if self._current_textarea is not None:
+            self._textarea_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "form":
             self._in_filters = False
+            self._open_labels = []
+        elif tag == "label" and self._open_labels:
+            label = self._open_labels.pop()
+            if label["for"] is None and not label["wrapped"]:
+                self.orphan_labels.append(_squashed(label["parts"]))
+        elif tag == "select" and self._current_select is not None:
+            # A browser submits the selected option, or the first option's
+            # value when none is marked selected.
+            self.filter_values[self._current_select] = self._select_selected
+            self._current_select = None
+        elif tag == "textarea" and self._current_textarea is not None:
+            self.filter_values[self._current_textarea] = _squashed(self._textarea_text)
+            self._current_textarea = None
         elif tag == "th" and self._text is not None:
             self.headings.append(_squashed(self._text))
             self._text = None
@@ -1876,6 +1922,135 @@ def test_error_class_filter_input_has_an_explicit_label(make_app: Callable[..., 
     assert page.filter_input_ids["error_class"] in page.label_targets
 
 
+def test_jobs_filter_actor_and_queue_inputs_have_explicit_labels(
+    make_app: Callable[..., Any],
+) -> None:
+    """Every plain filter control in #job-filters (Actor and Queue included)
+    must carry a native for/id label association so screen-reader and
+    voice-control users get accessible names, and no label in the form may
+    sit unassociated - an orphan caption would announce itself as a control
+    name nothing owns."""
+    page = _read_jobs_page(make_app().get("/jobs").text)
+    plain_controls = (
+        "actor",
+        "queue",
+        "time_range",
+        "identity_key",
+        "fairness_key",
+        "search",
+        "tags",
+    )
+    for field in (*plain_controls, "error_class"):
+        assert field in page.filter_input_ids, f"{field} control has no id in #job-filters"
+        assert page.filter_input_ids[field] in page.label_targets, (
+            f"{field} control id={page.filter_input_ids[field]!r} has no matching <label for>"
+        )
+    assert not page.orphan_labels, (
+        f"unassociated <label> elements in #job-filters: {page.orphan_labels}"
+    )
+
+
+async def test_htmx_job_table_fragment_carries_filtered_total_count_attribute(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """HTMX fragments for both populated and empty results must carry the
+    server-computed filtered total on #job-table-container (data-total) so
+    pagination and sort swaps update the header coherently without firing a
+    duplicate /jobs/count query."""
+    schema = module_pg_schema.schema_name
+    plan = await _seed_error_class_corpus(clean_pg_conn, schema, "archived")
+    expected_count = len(_matching_ids_in_order(plan))
+    app = admin_app(module_pg_pool, schema)
+
+    def _container_attrs(html: str) -> dict[str, str | None]:
+        found: dict[str, str | None] = {}
+
+        class _ContainerParser(HTMLParser):
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if tag == "div" and attr_map.get("id") == "job-table-container":
+                    found.update(attr_map)
+
+        _ContainerParser().feed(html)
+        return found
+
+    async with admin_client(app) as client:
+        populated = await client.get(
+            f"/jobs?tab=archived&error_class={_FILTERED_ERROR_CLASS}",
+            headers={"HX-Request": "true"},
+        )
+        empty = await client.get(
+            "/jobs?tab=archived&error_class=NoSuchErrorClass",
+            headers={"HX-Request": "true"},
+        )
+
+    assert populated.status_code == 200
+    assert empty.status_code == 200
+    assert _container_attrs(populated.text).get("data-total") == str(expected_count)
+    assert _container_attrs(empty.text).get("data-total") == "0"
+
+
+def test_jobs_page_exposes_polite_status_region_and_focusable_table_container(
+    make_app: Callable[..., Any],
+    stub_pool: _StubPool,
+) -> None:
+    """Pagination and sort swaps need a programmatically focusable table
+    container (tabindex='-1') and a single polite status region around the
+    result count/range so assistive technology announces updated results."""
+    full_html = make_app().get("/jobs").text
+    populated_html = _render_job_table(stub_pool, jobs=[_render_job_table_row()])
+    empty_html = _render_job_table(stub_pool, jobs=[])
+
+    def _parse_region(
+        html: str,
+    ) -> tuple[dict[str, str | None], list[tuple[dict[str, str | None], str]]]:
+        container: dict[str, str | None] = {}
+        status_regions: list[tuple[dict[str, str | None], str]] = []
+
+        class _A11yParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._status_stack: list[tuple[str, dict[str, str | None], list[str]]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if tag == "div" and attr_map.get("id") == "job-table-container":
+                    container.update(attr_map)
+                if attr_map.get("role") == "status" or attr_map.get("aria-live") == "polite":
+                    self._status_stack.append((tag, attr_map, []))
+
+            def handle_data(self, data: str) -> None:
+                for _, _, parts in self._status_stack:
+                    parts.append(data)
+
+            def handle_endtag(self, tag: str) -> None:
+                if self._status_stack and self._status_stack[-1][0] == tag:
+                    _, attr_map, parts = self._status_stack.pop()
+                    status_regions.append((attr_map, _squashed(parts)))
+
+        _A11yParser().feed(html)
+        return container, status_regions
+
+    for fragment_name, html in (("populated", populated_html), ("empty", empty_html)):
+        container_attrs, _ = _parse_region(html)
+        assert container_attrs.get("tabindex") == "-1", (
+            f"{fragment_name} #job-table-container must have tabindex='-1', got {container_attrs!r}"
+        )
+
+    full_container, status_regions = _parse_region(full_html)
+    assert full_container.get("tabindex") == "-1"
+    showing_regions = [
+        attrs for attrs, text in status_regions if "Showing" in text and "results" in text
+    ]
+    assert len(showing_regions) == 1, (
+        f"expected exactly one polite status region for result count, got {status_regions!r}"
+    )
+    assert showing_regions[0].get("role") == "status"
+    assert showing_regions[0].get("aria-live") == "polite"
+
+
 def test_error_class_round_trips_escaped_through_the_filter_form(
     make_app: Callable[..., Any],
 ) -> None:
@@ -1909,11 +2084,72 @@ def test_error_class_filter_fails_closed_on_both_jobs_routes(
 
 def test_jobs_count_refuses_the_table_only_live_toggle(make_app: Callable[..., Any]) -> None:
     """The count route declares only the filters it counts with. The live
-    toggle is a table-only UI field, so the browser poll strips it before
-    requesting the count (test_admin_js_live_refresh.py pins that half)."""
+    toggle is table-only UI state - it never narrows a count - so the route
+    refuses it rather than silently counting as if it were a filter;
+    test_the_count_route_accepts_every_rendered_job_filter pins that every
+    filter control the page renders IS accepted."""
     response = make_app().get("/jobs/count", params={"live": "on"})
     assert response.status_code == 400
     assert "live" in response.text
+
+
+async def test_the_count_route_accepts_every_rendered_job_filter(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The rendered #job-filters form and the count route's declared filter
+    set must stay aligned: every control name the page renders (minus the
+    table-only live toggle) is a parameter /jobs/count counts with, and a
+    query composed from the rendered controls the way a browser submits
+    them is accepted with the filtered set's size. A form field added
+    without widening the route's declaration would 400 here instead of
+    being silently never counted."""
+    schema = module_pg_schema.schema_name
+    now = datetime.now(UTC)
+    await clean_pg_conn.executemany(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, metadata, created_at, scheduled_at, started_at,
+                finished_at, error_class)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'failed', 1, '{{}}'::jsonb, $2, $2, $2, $2, $3)""",
+        [
+            (new_uuid(), now, _FILTERED_ERROR_CLASS),
+            # The decoy: a count that dropped the class filter returns 2.
+            (new_uuid(), now, "TimeoutError"),
+        ],
+    )
+
+    async with admin_client(admin_app(module_pg_pool, schema)) as client:
+        page_response = await client.get(
+            "/jobs",
+            params={"tab": "live", "actor": "send_email", "error_class": _FILTERED_ERROR_CLASS},
+        )
+        assert page_response.status_code == 200, page_response.text
+        page = _read_jobs_page(page_response.text)
+
+        assert set(page.filter_values) - {"live"} <= set(_FILTER_PARAMS), (
+            f"#job-filters renders a control /jobs/count does not declare: "
+            f"{sorted(set(page.filter_values) - {'live'} - set(_FILTER_PARAMS))}"
+        )
+
+        # The browser's submission: the statically-valued rendered controls
+        # verbatim (blank fields included - the route treats a blank as no
+        # filter), the table-only live toggle dropped, and the two Alpine
+        # :value-bound controls that carry no static value sent with real
+        # ones - the tab under test, and a status the seeded rows carry (a
+        # blank status is a 400 the route's own parser rejects, which a
+        # browser never submits from an unchecked template checkbox).
+        query: dict[str, str] = {
+            name: value for name, value in page.filter_values.items() if name != "live"
+        }
+        query["tab"] = "live"
+        query["status"] = "failed"
+        response = await client.get("/jobs/count", params=query)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"count": 1}
 
 
 async def test_jobs_list_queries_never_read_the_error_text(
@@ -2002,6 +2238,59 @@ def test_live_jobs_table_renders_no_worker_link_when_the_holder_is_unknown(
     html = _render_live_table(stub_pool, [row])
     assert "/workers/" not in html
     assert re.search(r"<span[^>]*>\?</span>", html)
+
+
+def test_live_jobs_table_worker_lease_link_and_unknown_holder_expose_accessible_names(
+    stub_pool: _StubPool,
+) -> None:
+    """The worker lease link must identify its destination as a worker via
+    accessible text (without overriding the visible prefix with aria-label),
+    and the unknown-holder state must expose its meaning as accessible text
+    rather than a hover-only title attribute."""
+    worker_id = str(new_uuid())
+    linked_html = _render_live_table(stub_pool, [_live_row(locked_by_worker=worker_id)])
+
+    worker_links: list[tuple[dict[str, str | None], str]] = []
+
+    class _WorkerLinkParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._active: tuple[dict[str, str | None], list[str]] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "a":
+                attr_map = dict(attrs)
+                if f"/workers/{worker_id}" in (attr_map.get("href") or ""):
+                    self._active = (attr_map, [])
+
+        def handle_data(self, data: str) -> None:
+            if self._active is not None:
+                self._active[1].append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "a" and self._active is not None:
+                attr_map, parts = self._active
+                worker_links.append((attr_map, _squashed(parts)))
+                self._active = None
+
+    _WorkerLinkParser().feed(linked_html)
+    assert len(worker_links) == 1, f"expected one worker link, got {worker_links!r}"
+    link_attrs, link_text = worker_links[0]
+    assert "aria-label" not in link_attrs, (
+        "worker lease link must not override visible text with aria-label"
+    )
+    assert worker_id[:8] in link_text
+    assert "worker" in link_text.lower(), (
+        f"worker lease link accessible text must identify it as a worker, got {link_text!r}"
+    )
+
+    unknown_row = _live_row()
+    unknown_row.pop("locked_by_worker")
+    unknown_page = _read_jobs_page(_render_live_table(stub_pool, [unknown_row]))
+    lease_text = unknown_page.cell(str(unknown_row["id"]), "Lease")
+    assert "unknown worker" in lease_text.lower(), (
+        f"unknown lease holder must expose accessible text, not title-only '?': {lease_text!r}"
+    )
 
 
 def test_job_detail_template_attempt_without_a_worker_renders_the_dash(

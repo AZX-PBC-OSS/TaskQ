@@ -361,6 +361,11 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # access path — (error_class, created_at DESC, id DESC) over the
         # rows that carry an error class, matching the tab's default order.
         "jobs_error_class_created_idx",
+        # 01.00.51_05 (pre): the /history walk's live-branch error_class
+        # seam access path — (error_class, COALESCE(finished_at, ceiling),
+        # created_at, id) over the rows that carry an error class, the
+        # walk's own ordering with the class leading.
+        "jobs_error_class_seam_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
@@ -383,6 +388,10 @@ _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
         # over the rows that carry an error class, continuing in the tab's
         # page order without a Sort.
         "jobs_archive_error_class_finished_idx",
+        # 01.00.51_06 (pre): the /history walk's archive-branch error_class
+        # seam access path — the same COALESCE-leading key as _05, over the
+        # archive's error-classified rows.
+        "jobs_archive_error_class_seam_idx",
     }
 )
 

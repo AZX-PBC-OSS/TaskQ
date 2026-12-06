@@ -54,6 +54,22 @@ def test_cursor_round_trips_to_the_columns_real_types(
     assert not any(isinstance(v, str) for v in values), values
 
 
+@pytest.mark.parametrize("order_by", _ORDER_BYS)
+def test_naive_timestamp_cursor_fields_are_read_as_utc(
+    order_by: JobSortField | None,
+) -> None:
+    """An ISO cursor without an offset denotes UTC, not the database
+    session's local zone; otherwise asyncpg shifts the keyset seam."""
+    row = _make_job_row(
+        id=new_job_id(), priority=7, created_at=_AT, scheduled_at=_AT, finished_at=_AT
+    )
+    naive_cursor = encode_job_cursor(row, order_by).replace("+00:00", "")
+
+    values = decode_job_cursor(naive_cursor, order_by)
+
+    assert values == ordering_for(order_by).values(row)
+
+
 def test_default_ordering_cursor_matches_the_loose_argument_encoder() -> None:
     """``encode_cursor`` and the default ordering must render one format.
 

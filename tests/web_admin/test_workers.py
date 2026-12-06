@@ -666,9 +666,10 @@ async def test_workers_page_renders_a_dash_when_metadata_lacks_capacity(
 
 
 class _WorkersStatementRecordingPool:
-    """Recording proxy over the real pool: it records the workers overview's
-    statement and lets the real read proceed untouched - COUNT, DON'T ANSWER
-    (the house pattern of
+    """Recording proxy over the real pool: it records the SQL the workers
+    pages' statements run (both the overview's ``fetch`` and the detail
+    page's ``fetchrow``) and lets the real read proceed untouched - COUNT,
+    DON'T ANSWER (the house pattern of
     tests/test_cancel_where_bounded.py::_StatementRecordingPool)."""
 
     def __init__(self, pool: asyncpg.Pool) -> None:
@@ -687,6 +688,10 @@ class _WorkersStatementRecordingPool:
                 async def fetch(self, sql: str, *args: object) -> Any:
                     outer.statements.append(sql)
                     return await self._inner.fetch(sql, *args)
+
+                async def fetchrow(self, sql: str, *args: object) -> Any:
+                    outer.statements.append(sql)
+                    return await self._inner.fetchrow(sql, *args)
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
@@ -810,10 +815,14 @@ async def test_workers_page_survives_a_malformed_tally(
 # ── Worker liveness: the server's verdict, never a Python-clock guess ───
 #
 # /workers and /workers/{worker_id} render Live/Stale from the row's
-# SQL-computed is_alive (statement_timestamp() against
-# admin_worker_liveness_seconds). These pins seed last_seen_at behind the
-# database clock and read the served page, so the verdict is the SQL's
-# answer and not something the route recomputed.
+# is_alive. The rendered pins below seed last_seen_at relative to the
+# database's now() and read the served page, which pins the verdict for a
+# given last_seen_at - but they cannot tell WHERE the verdict was computed:
+# a route that recomputed it in Python against this process's clock would
+# pass them on the same host. The statement-recording pin captures the SQL
+# both routes actually run and asserts is_alive is computed against
+# statement_timestamp(), so that regression is caught in the statement
+# itself.
 
 
 async def test_workers_page_marks_a_worker_seen_inside_the_window_live(
@@ -847,6 +856,51 @@ async def test_workers_page_marks_a_worker_that_stopped_pinging_stale(
     assert "silent-worker" in html
     assert "</span> Stale" in html
     assert "</span> Live" not in html
+
+
+async def test_worker_liveness_verdicts_are_computed_against_the_database_clock(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both worker pages' is_alive must be computed by the database
+    (statement_timestamp(), the clock that wrote last_seen_at), never the
+    admin process's own: the liveness statements are captured from the real
+    pool - one per route, the detail page's through its fetchrow - while the
+    rendered pages carry the expected Live/Stale verdicts."""
+    schema = module_pg_schema.schema_name
+    live_wid = await _seed_worker_with_running_jobs(
+        clean_pg_conn, schema, metadata="{}", hostname="live-worker", last_seen_ago_seconds=5
+    )
+    await _seed_worker_with_running_jobs(
+        clean_pg_conn, schema, metadata="{}", hostname="silent-worker", last_seen_ago_seconds=3600
+    )
+    recording = _WorkersStatementRecordingPool(module_pg_pool)
+    app = _admin_app(recording, schema)  # pyright: ignore[reportArgumentType]  # Why: the recording proxy satisfies the pool surface the router checks out through.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        overview = await client.get("/workers")
+        detail = await client.get(f"/workers/{live_wid}")
+    assert overview.status_code == 200
+    assert detail.status_code == 200
+
+    liveness_sql = [s for s in recording.statements if " AS is_alive" in s]
+    assert len(liveness_sql) == 2, (
+        f"expected one liveness statement per worker page, got: {recording.statements}"
+    )
+    for sql in liveness_sql:
+        assert "statement_timestamp() - make_interval(secs => $1)" in sql, (
+            f"the liveness verdict must be computed against the database clock: {sql}"
+        )
+    assert any("WHERE w.id = $2" in s for s in liveness_sql), (
+        f"the detail page's fetchrow liveness statement was not recorded: {recording.statements}"
+    )
+
+    assert "live-worker" in overview.text
+    assert "</span> Live" in overview.text
+    assert "</span> Stale" in overview.text
+    assert "</span> Live" in detail.text
 
 
 async def test_worker_pages_use_the_configured_liveness_window(

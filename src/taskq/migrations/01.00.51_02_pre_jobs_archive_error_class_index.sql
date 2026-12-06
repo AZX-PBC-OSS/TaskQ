@@ -26,7 +26,11 @@
 --
 -- OPS NOTE (locks): on a very large vanilla archive, pre-build the same
 -- definition with CREATE INDEX CONCURRENTLY out of band and this file's
--- IF NOT EXISTS becomes a no-op.
+-- IF NOT EXISTS becomes a no-op; on TimescaleDB the concurrent pre-build is
+-- rejected on the hypertable, so schedule the bundled build inside a
+-- maintenance window instead. docs/guides/upgrading.md's "Admin triage
+-- indexes (01.00.51)" section carries the pre-build, verification, and
+-- revert DDL for the whole set.
 --
 -- Revert DDL (plain: jobs_archive may be a hypertable, where a concurrent
 -- drop is rejected):

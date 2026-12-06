@@ -600,11 +600,11 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # the tiny queues table), 49_02 installs the queue-control notify
         # trigger (catalog-only, no jobs scan); 50_01 adds the reservation-slot
         # drain marker (a metadata-only ADD COLUMN on reservation_slots, no
-        # jobs scan); 51_01..51_03 add the three triage access paths (one
-        # transactional build per file: the live and archived jobs tab's
-        # exact-match error_class filter and the worker detail page's recent
-        # attempts), and 51_04 drops the single-column worker key that 51_03
-        # supersedes.
+        # jobs scan); 51_01..51_03 and 51_05..51_06 add the five triage access
+        # paths (one transactional build per file: the jobs tabs' exact-match
+        # error_class filters, the worker detail page's recent attempts, and
+        # History's seam walks), and 51_04 drops the single-column worker key
+        # that 51_03 supersedes.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -642,6 +642,8 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.51_02:pre",
             "01.00.51_03:pre",
             "01.00.51_04:pre",
+            "01.00.51_05:pre",
+            "01.00.51_06:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

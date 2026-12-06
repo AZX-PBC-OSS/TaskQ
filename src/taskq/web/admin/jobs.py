@@ -883,9 +883,12 @@ def register(router: APIRouter) -> None:
         # filter) cannot be honoured here, and silently dropping it would
         # return an unfiltered count that reads as the answer to the ask.
         reject_unknown_query_params(request, _FILTER_PARAMS)
-        # The jobs-table header counts against this route (the same
-        # filters): every filter /jobs itself honors must narrow the
-        # count too, or the header's "of N" lies about the filtered set.
+        # /jobs/count shares _resolve_filter_args with /jobs, so the count
+        # always describes the same set the page's rows come from: every
+        # filter /jobs itself honours must narrow the count too. The jobs
+        # page's header reads the filtered total the swapped table fragment
+        # carries (data-total); this route is the documented JSON surface
+        # for the same number, for scripted readers.
         where, params, tab, _statuses = await _resolve_filter_args(
             schema,
             tab=tab,

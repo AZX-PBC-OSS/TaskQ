@@ -9,6 +9,7 @@ loaded in polling mode.
 
 import re
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 
 import pytest
 
@@ -280,6 +281,59 @@ def test_worker_detail_page_links_stay_inside_the_mount_prefix(
     hrefs = re.findall(r'href="(/[^"#]*)"', resp.text)
     stray = [h for h in hrefs if not h.startswith(_PREFIX) and not h.startswith("//")]
     assert stray == [], f"worker detail links outside the prefix: {stray}"
+
+
+def test_worker_detail_empty_states_use_contrast_pinned_text_classes(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """Both worker-detail empty states (Running Jobs and Recent Attempts) must
+    use the readable light/dark contrast pair (text-slate-500 dark:text-slate-400)
+    rather than bare text-slate-400 (2.51:1 on slate-50 in light mode)."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    worker_id = new_uuid()
+    _script_worker_detail_row(stub_pool, worker_id)
+    client = _make_prefixed_app(stub_pool)
+    resp = client.get(f"{_PREFIX}/workers/{worker_id}")
+    assert resp.status_code == 200
+
+    paragraphs: list[tuple[set[str], str]] = []
+
+    class _ParagraphParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._current: tuple[set[str], list[str]] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "p":
+                classes = set((dict(attrs).get("class") or "").split())
+                self._current = (classes, [])
+
+        def handle_data(self, data: str) -> None:
+            if self._current is not None:
+                self._current[1].append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "p" and self._current is not None:
+                classes, parts = self._current
+                paragraphs.append((classes, " ".join("".join(parts).split())))
+                self._current = None
+
+    _ParagraphParser().feed(resp.text)
+
+    for expected_text in (
+        "No running jobs held by this worker.",
+        "No attempts recorded for this worker.",
+    ):
+        matches = [classes for classes, text in paragraphs if text == expected_text]
+        assert len(matches) == 1, f"missing empty state {expected_text!r} in rendered page"
+        classes = matches[0]
+        assert "text-slate-500" in classes and "dark:text-slate-400" in classes, (
+            f"empty state {expected_text!r} must use text-slate-500 dark:text-slate-400, "
+            f"got {sorted(classes)!r}"
+        )
+        assert "text-slate-400" not in classes, (
+            f"empty state {expected_text!r} still carries low-contrast light-mode text-slate-400"
+        )
 
 
 # ── Pagination bar ──────────────────────────────────────────────────────

@@ -124,7 +124,7 @@ async def test_concurrent_migrations_serialize_rather_than_racing(pg_dsn: str) -
 
 async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None:
     """The startup path (``apply_pending_locked``, the one-shot deploy shape
-    replicas use) must leave the triage round's three indexes VALID and the
+    replicas use) must leave the triage round's five indexes VALID and the
     superseded single-column worker key gone - the same end state the
     unlocked apply pins, proven through the advisory-lock path."""
     schema = "lock_triage_indexes"
@@ -136,6 +136,8 @@ async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None
             "01.00.51_02:pre",
             "01.00.51_03:pre",
             "01.00.51_04:pre",
+            "01.00.51_05:pre",
+            "01.00.51_06:pre",
         } <= applied_keys, sorted(applied_keys)
 
         probe = await asyncpg.connect(pg_dsn)
@@ -154,6 +156,8 @@ async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None
                     "jobs_archive_error_class_finished_idx",
                     "job_attempts_worker_started_idx",
                     "job_attempts_worker_id_idx",
+                    "jobs_error_class_seam_idx",
+                    "jobs_archive_error_class_seam_idx",
                 ],
             )
         finally:
@@ -164,6 +168,8 @@ async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None
             "jobs_error_class_created_idx",
             "jobs_archive_error_class_finished_idx",
             "job_attempts_worker_started_idx",
+            "jobs_error_class_seam_idx",
+            "jobs_archive_error_class_seam_idx",
         }, f"triage index inventory: {found}"
         assert all(found.values()), f"a triage index is INVALID after the locked apply: {found}"
     finally:

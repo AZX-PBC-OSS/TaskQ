@@ -619,11 +619,11 @@ async def test_preconverted_jobs_archive_takes_the_error_class_triage_index(
     flip_dsn: str, flip_conn: asyncpg.Connection
 ) -> None:
     """The triage round's production upgrade order: jobs_archive is already a
-    hypertable, with a compressed chunk, when 01.00.51_02 runs. A bundled
-    transactional CREATE INDEX must land on the parent and every chunk
-    (TimescaleDB rejects the concurrent form on a hypertable), and 01.00.51_04
-    must retire the single-column worker key from the plain job_attempts
-    table."""
+    hypertable, with a compressed chunk, when 01.00.51_02 and _06 run. A
+    bundled transactional CREATE INDEX must land on the parent and every
+    chunk (TimescaleDB rejects the concurrent form on a hypertable), and
+    01.00.51_04 must retire the single-column worker key from the plain
+    job_attempts table."""
     conn = flip_conn
     schema = "atk_flip_triage_index"
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
@@ -668,48 +668,75 @@ async def test_preconverted_jobs_archive_takes_the_error_class_triage_index(
             "01.00.51_02:pre",
             "01.00.51_03:pre",
             "01.00.51_04:pre",
+            "01.00.51_05:pre",
+            "01.00.51_06:pre",
         } <= {m.key for m in applied}, sorted(m.key for m in applied)
 
-        parent = await conn.fetchrow(
+        # Both archive triage indexes land on the hypertable parent with the
+        # documented keys: the tab's own ordering, and the walk's
+        # COALESCE-leading seam ordering.
+        parents = await conn.fetch(
             """
-            SELECT ix.indisvalid AS valid, pg_get_indexdef(ix.indexrelid) AS ddl
+            SELECT i.relname AS name, ix.indisvalid AS valid,
+                   pg_get_indexdef(ix.indexrelid) AS ddl
             FROM pg_class i
             JOIN pg_index ix ON ix.indexrelid = i.oid
             JOIN pg_class t ON t.oid = ix.indrelid
             JOIN pg_namespace n ON n.oid = t.relnamespace
             WHERE n.nspname = $1 AND t.relname = 'jobs_archive'
-              AND i.relname = 'jobs_archive_error_class_finished_idx'
+              AND i.relname = ANY($2::text[])
             """,
             schema,
+            ["jobs_archive_error_class_finished_idx", "jobs_archive_error_class_seam_idx"],
         )
-        assert parent is not None, "the triage index did not land on the hypertable parent"
-        assert parent["valid"] is True
-        assert "error_class, finished_at DESC NULLS LAST, id DESC" in str(parent["ddl"])
+        parent_ddl = {str(row["name"]): str(row["ddl"]) for row in parents}
+        assert set(parent_ddl) == {
+            "jobs_archive_error_class_finished_idx",
+            "jobs_archive_error_class_seam_idx",
+        }, f"the triage indexes did not both land on the hypertable parent: {parent_ddl}"
+        assert all(bool(row["valid"]) for row in parents)
+        assert (
+            "error_class, finished_at DESC NULLS LAST, id DESC"
+            in parent_ddl["jobs_archive_error_class_finished_idx"]
+        )
+        assert (
+            "error_class, COALESCE(finished_at" in parent_ddl["jobs_archive_error_class_seam_idx"]
+        )
+        assert "created_at DESC, id DESC" in parent_ddl["jobs_archive_error_class_seam_idx"]
 
-        chunks = await conn.fetch(
-            """
-            SELECT ix.indisvalid AS valid
-            FROM timescaledb_information.chunks info
-            JOIN pg_namespace ns ON ns.nspname = info.chunk_schema
-            JOIN pg_class t ON t.relnamespace = ns.oid AND t.relname = info.chunk_name
-            JOIN pg_index ix ON ix.indrelid = t.oid
-            WHERE info.hypertable_schema = $1
-              AND info.hypertable_name = 'jobs_archive'
-              AND pg_get_indexdef(ix.indexrelid) LIKE '%error_class%'
-              AND pg_get_indexdef(ix.indexrelid) LIKE '%finished_at DESC NULLS LAST%'
-            """,
-            schema,
-        )
         chunk_total = await conn.fetchval(
             "SELECT count(*) FROM timescaledb_information.chunks "
             "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive'",
             schema,
         )
         assert chunk_total, "the fixture created no jobs_archive chunk to verify"
-        assert len(chunks) == chunk_total, (
-            f"only {len(chunks)} of {chunk_total} jobs_archive chunks carry the triage index"
+        # Every chunk - the compressed one included - carries BOTH indexes,
+        # valid: the plain transactional build propagates to each chunk.
+        # TimescaleDB names a chunk-local index after its chunk table, so
+        # the match is on the index-name suffix, not the exact parent name.
+        chunk_indexes = await conn.fetch(
+            """
+            SELECT i.relname AS name, ix.indisvalid AS valid
+            FROM timescaledb_information.chunks info
+            JOIN pg_namespace ns ON ns.nspname = info.chunk_schema
+            JOIN pg_class t ON t.relnamespace = ns.oid AND t.relname = info.chunk_name
+            JOIN pg_index ix ON ix.indrelid = t.oid
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            WHERE info.hypertable_schema = $1
+              AND info.hypertable_name = 'jobs_archive'
+              AND i.relname LIKE ANY($2::text[])
+            """,
+            schema,
+            ["%jobs_archive_error_class_finished_idx", "%jobs_archive_error_class_seam_idx"],
         )
-        assert all(row["valid"] is True for row in chunks)
+        assert all(row["valid"] is True for row in chunk_indexes), (
+            f"a chunk copy of a triage index is INVALID: {chunk_indexes!r}"
+        )
+        assert len(chunk_indexes) == chunk_total * 2, (
+            f"only {len(chunk_indexes)} of {chunk_total * 2} expected chunk index "
+            "copies landed (both triage indexes on every jobs_archive chunk): "
+            f"{[(str(r['name']), bool(r['valid'])) for r in chunk_indexes]}"
+        )
 
         worker_indexes = {
             str(row["relname"]): bool(row["valid"])

@@ -11,27 +11,17 @@ silent coverage loss.
 
 from __future__ import annotations
 
-# ruff: noqa: S608  # Why: the one schema interpolation is a fixture-derived test
-# identifier and every value is $-bound (the tests/web_admin/test_jobs.py header's
-# own rule for the real-PG seeding this file carries).
 import json
 import os
 import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
-import asyncpg
 import pytest
-
-from taskq._ids import new_uuid
-from taskq.testing.fixtures import ModulePgSchema
-
-from ._fixtures import admin_app, admin_client
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -71,7 +61,42 @@ let listeners = {};
 let now = 0;
 let timers = [];
 let nextTimer = 1;
-let countResolvers = [];
+let pollResolvers = [];
+
+function makeContainer(total) {
+    const totalStr = total === null || total === undefined ? null : String(total);
+    return {
+        id: "job-table-container",
+        tabIndex: -1,
+        _outerHTML: "",
+        get outerHTML() { return this._outerHTML; },
+        set outerHTML(html) {
+            this._outerHTML = html;
+            // Assigning outerHTML replaces a connected element in the DOM.
+            if (currentTableContainer === this) {
+                const match = html.match(/data-total="(\d+)"/);
+                currentTableContainer = makeContainer(match ? Number(match[1]) : null);
+            }
+        },
+        dataset: totalStr === null ? {} : { total: totalStr },
+        getAttribute(name) {
+            if (name === "data-total") return totalStr;
+            if (name === "tabindex") return "-1";
+            return null;
+        },
+        focus() { log.push("focus:#job-table-container"); },
+    };
+}
+
+let currentTableContainer = makeContainer(0);
+let pendingHtmxTarget = null;
+const filterForm = {
+    id: "job-filters",
+    tagName: "FORM",
+    requestSubmit() { log.push("submit"); },
+    querySelector() { return null; },
+    closest() { return null; },
+};
 
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
 global.document = {
@@ -80,19 +105,39 @@ global.document = {
         addEventListener(name, fn) { listeners[name] = fn; },
         removeEventListener(name, fn) { if (listeners[name] === fn) delete listeners[name]; },
     },
-    getElementById() { return { requestSubmit() { log.push("submit"); }, querySelector() { return null; } }; },
+    getElementById(id) {
+        if (id === "job-table-container") return currentTableContainer;
+        return filterForm;
+    },
     querySelector(selector) {
         if (selector === "#job-table-container tbody") {
             return { querySelectorAll() { return [{}]; } };
         }
         return null;
     },
-    createElement() { return { querySelector() { return null; } }; },
+    createElement() {
+        return {
+            innerHTML: "",
+            querySelector(selector) {
+                if (selector === "#job-table-container" && (
+                    scenario === "focus-on-user-swaps-not-live-poll"
+                    || scenario === "stale-poll-after-user-swap"
+                    || scenario === "out-of-order-table-polls"
+                )) {
+                    const match = this.innerHTML.match(/data-total="(\d+)"/);
+                    const parsed = makeContainer(match ? Number(match[1]) : null);
+                    parsed._outerHTML = this.innerHTML;
+                    return parsed;
+                }
+                return null;
+            },
+        };
+    },
 };
 global.Alpine = { data(name, factory) { components[name] = factory; } };
 // The stub form's fields: what the browser would submit from #job-filters.
-// FormData yields them verbatim, the table-only live toggle included -
-// stripping it is part of the count poll's contract, not the harness's job.
+// FormData yields them verbatim and the table poll sends them as-is - the
+// /jobs route declares the table-only live toggle too.
 const FORM_FIELDS = [
     ["tab", "live"],
     ["live", "on"],
@@ -112,10 +157,20 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 global.fetch = (url) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
-    if (scenario === "out-of-order-count-responses" && url.includes("/jobs/count")) {
-        const count = countResolvers.length + 1;
+    if (scenario === "focus-on-user-swaps-not-live-poll") {
+        return Promise.resolve({
+            text: () => Promise.resolve('<div id="job-table-container" tabindex="-1" data-total="3"></div>'),
+        });
+    }
+    if (
+        scenario === "stale-poll-after-user-swap"
+        || scenario === "out-of-order-table-polls"
+    ) {
+        const responseTotal = scenario === "out-of-order-table-polls" && pollResolvers.length === 1 ? 7 : 3;
         return new Promise((resolve) => {
-            countResolvers.push(() => resolve({ json: () => Promise.resolve({ count }) }));
+            pollResolvers.push(() => resolve({
+                text: () => Promise.resolve(`<div id="job-table-container" tabindex="-1" data-total="${responseTotal}"></div>`),
+            }));
         });
     }
     return { then() { return { then() { return { catch() {} }; } }; } };
@@ -124,15 +179,43 @@ global.fetch = (url) => {
 // What htmx fires before issuing a request: the path is what the anchor or
 // form declared (pagination links carry their cursor in the query string,
 // form submits never do). Emits only if the component registered a listener.
-function htmxRequest(params) {
+function htmxRequest(params, elt) {
     const qs = new URLSearchParams(params).toString();
     const fn = listeners["htmx:beforeRequest"];
-    if (fn) fn({ detail: { requestConfig: { path: "/admin/jobs" + (qs ? "?" + qs : "") } } });
+    const trigger = elt || filterForm;
+    // htmx resolves and captures the swap target before issuing the request.
+    pendingHtmxTarget = currentTableContainer;
+    if (fn) fn({ target: trigger, detail: { elt: trigger, target: pendingHtmxTarget, requestConfig: { path: "/admin/jobs" + (qs ? "?" + qs : ""), elt: trigger, target: pendingHtmxTarget } } });
 }
 
-function htmxTableSwap() {
+function htmxTableSwap(newTotal, triggerElt) {
+    const oldTarget = pendingHtmxTarget || currentTableContainer;
+    const newTarget = newTotal === undefined ? oldTarget : makeContainer(newTotal);
+    if (oldTarget === currentTableContainer) currentTableContainer = newTarget;
+    pendingHtmxTarget = null;
     const fn = listeners["htmx:afterSwap"];
-    if (fn) fn({ detail: { target: { id: "job-table-container" } } });
+    // A swap into a detached target does not bubble to the body listener.
+    if (fn && newTarget === currentTableContainer) {
+        fn({
+            target: newTarget,
+            detail: { target: oldTarget, elt: triggerElt || filterForm },
+        });
+    }
+}
+
+function htmxAfterRequest() {
+    const target = pendingHtmxTarget || currentTableContainer;
+    pendingHtmxTarget = null;
+    const fn = listeners["htmx:afterRequest"];
+    if (fn) fn({ detail: { target: target, requestConfig: { target: target } } });
+}
+
+function makeTableLink(kind) {
+    return {
+        tagName: "A",
+        getAttribute(name) { return name === "data-nav-kind" ? kind : null; },
+        closest(selector) { return selector === "#job-table-container" ? currentTableContainer : null; },
+    };
 }
 
 function advance(ms) {
@@ -157,8 +240,16 @@ if (scenario === "poll-preserves-deep-linked-cursor") {
     global.window.__taskqJobConfig.sort = "started_at";
     global.window.__taskqJobConfig.order = "desc";
 }
-if (scenario === "archived-htmx-swap" || scenario === "out-of-order-count-responses") {
+if (
+    scenario === "archived-htmx-swap"
+    || scenario === "swap-coherent-count-with-unsubmitted-edit"
+    || scenario === "switch-archived-to-live"
+    || scenario === "switch-archived-to-live-while-paused"
+) {
     global.window.__taskqJobConfig.tab = "archived";
+}
+if (scenario === "switch-archived-to-live-while-paused") {
+    global.window.__taskqJobConfig.liveOn = false;
 }
 new Function(src)();
 listeners["alpine:init"]();
@@ -169,9 +260,11 @@ if (scenario === "poll-while-sse-connected") {
     advance(3000);
 } else if (scenario === "poll-preserves-cursor") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
+    htmxAfterRequest();
     advance(3000);
 } else if (scenario === "poll-preserves-null-cursor") {
     htmxRequest({ cursor_at: "", cursor_id: "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e", cursor_dir: "next", sort: "started_at", order: "desc" });
+    htmxAfterRequest();
     advance(3000);
 } else if (scenario === "poll-preserves-deep-linked-sort") {
     advance(3000);
@@ -179,10 +272,13 @@ if (scenario === "poll-while-sse-connected") {
     advance(3000);
 } else if (scenario === "filter-submit-repages") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
+    htmxAfterRequest();
     htmxRequest({});
+    htmxAfterRequest();
     advance(3000);
 } else if (scenario === "sse-forward-on-cursor-page") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
+    htmxAfterRequest();
     global.lastEventSource.emit("state_change", { type: "cancel", job_id: "j1", worker_id: "w1" });
 } else if (scenario === "sse-payload-without-status") {
     global.lastEventSource.emit("state_change", { type: "cancel", job_id: "j1", worker_id: "w1" });
@@ -202,26 +298,97 @@ if (scenario === "poll-while-sse-connected") {
     advance(2000);
 } else if (scenario === "starts-paused") {
     // handled below: the page was initialised with liveOn=false
-} else if (scenario === "count-poll-carries-the-filters") {
-    page.refreshCount();
 } else if (scenario === "archived-htmx-swap") {
-    htmxTableSwap();
+    htmxTableSwap(14);
+} else if (scenario === "swap-coherent-count-with-unsubmitted-edit") {
+    // Operator typed a new error_class without submitting, then clicked Next
+    // and then a sort header. Both server fragments describe the previously
+    // submitted filter set via data-total.
+    FORM_FIELDS.find(([name]) => name === "error_class")[1] = "TimeoutError";
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ tab: "archived", error_class: "ValueError", cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxTableSwap(7, nextLink);
+    log.push("after-next-total:" + page.totalCount);
+    const sortLink = makeTableLink("sort");
+    htmxRequest({ tab: "archived", error_class: "ValueError", sort: "actor", order: "asc" }, sortLink);
+    htmxTableSwap(12, sortLink);
+    log.push("after-sort-total:" + page.totalCount);
+} else if (scenario === "switch-archived-to-live") {
+    page.switchTab("live");
+    advance(2000);
+} else if (scenario === "switch-live-to-archived") {
+    page.switchTab("archived");
+    advance(3000);
+} else if (scenario === "switch-archived-to-live-while-paused") {
+    page.switchTab("live");
+    advance(3000);
+} else if (scenario === "focus-on-user-swaps-not-live-poll") {
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxTableSwap(10, nextLink);
+    log.push("marker:after-next");
+    const sortLink = makeTableLink("sort");
+    htmxRequest({ sort: "actor", order: "asc" }, sortLink);
+    htmxTableSwap(10, sortLink);
+    log.push("marker:after-sort");
+    log.push("announcement:" + page.statusAnnouncement);
+    advance(1000);
+} else if (scenario === "stale-poll-after-user-swap") {
+    // The poll captured the current container before this user navigation.
+    // The HTMX swap installs a newer fragment first; only then does the old
+    // poll's response arrive.
+    page.refreshTable();
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxTableSwap(7, nextLink);
+    log.push("after-user-swap-total:" + page.totalCount);
+    pollResolvers[0]();
+} else if (scenario === "poll-during-user-request") {
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    // The refresh is requested while the operator's request is pending;
+    // production defers it rather than starting against HTMX's target.
+    page.refreshTable();
+    htmxTableSwap(7, nextLink);
+} else if (scenario === "poll-before-user-swap") {
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    // Before the fix this poll answered FIRST and detached HTMX's captured
+    // target. The fixed component defers the read until the swap has landed.
+    page.refreshTable();
+    setImmediate(() => {
+        htmxTableSwap(7, nextLink);
+        log.push("domTotal:" + currentTableContainer.getAttribute("data-total"));
+    });
+} else if (scenario === "failed-navigation-releases-poll") {
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxAfterRequest();
+    advance(1000);
+} else if (scenario === "out-of-order-table-polls") {
+    page.refreshTable();
+    page.refreshTable();
+    // The second request answers first; the first request's older fragment
+    // arrives afterwards and must be discarded.
+    pollResolvers[1]();
+    pollResolvers[0]();
 }
 function finish() {
     log.push("pageRows:" + page.pageRows);
     log.push("totalCount:" + page.totalCount);
+    log.push("announcement:" + page.statusAnnouncement);
     log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
     process.stdout.write(JSON.stringify(log));
 }
 
-if (scenario === "out-of-order-count-responses") {
-    page.refreshCount();
-    FORM_FIELDS.find(([name]) => name === "error_class")[1] = "TimeoutError";
-    page.refreshCount();
-    // The newer filter's response arrives first; the older response arrives last.
-    countResolvers[1]();
-    countResolvers[0]();
-    setImmediate(finish);
+if (
+    scenario === "focus-on-user-swaps-not-live-poll"
+    || scenario === "stale-poll-after-user-swap"
+    || scenario === "poll-during-user-request"
+    || scenario === "poll-before-user-swap"
+    || scenario === "out-of-order-table-polls"
+) {
+    setImmediate(() => setImmediate(finish));
 } else {
     finish();
 }
@@ -255,79 +422,17 @@ def _drive(scenario: str) -> list[str]:
     return json.loads(result.stdout)
 
 
-def _count_query_string(log: list[str]) -> str:
-    """The query string the count poll emitted (the request the browser makes)."""
-    fetch_at = log.index("fetch:/admin/jobs/count")
-    for entry in log[fetch_at + 1 :]:
-        if entry.startswith("qs:"):
-            return entry[3:]
-    raise AssertionError(f"the count fetch logged no query string: {log}")
-
-
-@pytest.mark.integration
-@requires_node
-async def test_the_count_poll_sends_the_filters_to_the_real_count_route(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    """The header's count poll, proven end to end: the query string
-    ``refreshCount`` builds from ``#job-filters`` carries the operator's
-    ``error_class``, leaves out the table-only ``live`` toggle, and is
-    accepted by the real ``/jobs/count`` route with the filtered set's size.
-
-    ``/jobs/count`` refuses parameters it does not count with, so a poll that
-    kept sending ``live`` would be answered 400 on every tick and the header
-    would silently freeze on its server-rendered number.
-    """
-    schema = module_pg_schema.schema_name
-    now = datetime.now(UTC)
-    await clean_pg_conn.executemany(
-        f"""INSERT INTO "{schema}".jobs (
-                id, actor, queue, payload, max_attempts, retry_kind, status,
-                attempt, metadata, created_at, scheduled_at, started_at,
-                finished_at, error_class)
-            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
-                'failed', 1, '{{}}'::jsonb, $2, $2, $2, $2, $3)""",
-        [
-            (new_uuid(), now, "ValueError"),
-            # The decoy: a count that dropped the class filter returns 2.
-            (new_uuid(), now, "TimeoutError"),
-        ],
-    )
-
-    count_qs = _count_query_string(_drive("count-poll-carries-the-filters"))
-    parsed = parse_qs(count_qs)
-    assert parsed["error_class"] == ["ValueError"], count_qs
-    assert "live" not in parsed, count_qs
-
-    async with admin_client(admin_app(module_pg_pool, schema)) as client:
-        response = await client.get(f"/jobs/count?{count_qs}")
-    assert response.status_code == 200, response.text
-    assert response.json() == {"count": 1}
-
-
 @requires_node
 def test_htmx_table_swap_refreshes_the_archived_count_and_page_rows() -> None:
     """Archived has no poll to repair a stale header after an HTMX filter
-    submit: the table swap itself must refresh the count and the page's row
-    count, carrying the current error_class and omitting the live toggle."""
+    submit: the swap itself must refresh the page's row count, the header's
+    total (from the swapped fragment's data-total), and the polite
+    announcement - with no /jobs/count request at all."""
     log = _drive("archived-htmx-swap")
-    count_qs = _count_query_string(log)
-    parsed = parse_qs(count_qs)
-    assert parsed["tab"] == ["archived"]
-    assert parsed["error_class"] == ["ValueError"]
-    assert "live" not in parsed
-    assert "pageRows:1" in log
-
-
-@requires_node
-def test_out_of_order_count_responses_cannot_restore_a_stale_filter_total() -> None:
-    """A slower response for the previous filter must not overwrite the newer
-    filter's count: archived has no later poll to repair that stale total."""
-    log = _drive("out-of-order-count-responses")
-
-    assert "totalCount:2" in log, log
+    assert "fetch:/admin/jobs/count" not in log, log
+    assert "pageRows:1" in log, log
+    assert "totalCount:14" in log, log
+    assert "announcement:Showing 1\u20131 of 14 results" in log, log
 
 
 @requires_node
@@ -572,3 +677,122 @@ def test_a_page_opened_paused_starts_frozen() -> None:
     log = _drive("starts-paused")
     assert "sse-open:/admin/sse/jobs" not in log
     assert log[-1] == "polling:false sse:false"
+
+
+@requires_node
+def test_pagination_and_sort_swaps_use_fragment_total_instead_of_unsubmitted_form_edit() -> None:
+    """When an operator edits a filter without submitting and then clicks Next
+    or a sort header, the swapped fragment's rows come from the last submitted
+    filter. The header total must come from that swapped fragment's data-total
+    with zero redundant /jobs/count requests rather than re-reading the
+    unsubmitted form edit."""
+    log = _drive("swap-coherent-count-with-unsubmitted-edit")
+    assert "after-next-total:7" in log, log
+    assert "after-sort-total:12" in log, log
+    assert "fetch:/admin/jobs/count" not in log, log
+
+
+@requires_node
+def test_switching_from_archived_to_live_starts_polling_and_sse() -> None:
+    """Opening on Archived and switching to Live must start both the poll
+    timer and SSE stream when liveOn is enabled."""
+    log = _drive("switch-archived-to-live")
+    assert "sse-open:/admin/sse/jobs" in log, log
+    assert log.count("fetch:/admin/jobs") == 2, log
+    assert log[-1] == "polling:true sse:true", log
+
+
+@requires_node
+def test_switching_from_live_to_archived_stops_polling_and_sse() -> None:
+    """Opening on Live and switching to Archived must tear down both SSE and
+    polling so the archive view is never polled in the background."""
+    log = _drive("switch-live-to-archived")
+    assert "sse-close" in log, log
+    assert log.count("fetch:/admin/jobs") == 0, log
+    assert log[-1] == "polling:false sse:false", log
+
+
+@requires_node
+def test_switching_from_archived_to_live_preserves_paused_state() -> None:
+    """If the operator opened paused (liveOn=false) on Archived and switched
+    to Live, live transport stays stopped until they explicitly resume."""
+    log = _drive("switch-archived-to-live-while-paused")
+    assert "sse-open:/admin/sse/jobs" not in log, log
+    assert log.count("fetch:/admin/jobs") == 0, log
+    assert log[-1] == "polling:false sse:false", log
+
+
+@requires_node
+def test_a_poll_started_before_a_user_swap_cannot_restore_the_older_total() -> None:
+    """A poll captures the table container when its fetch starts. If an HTMX
+    pagination swap installs a newer fragment first, the old container is
+    detached: its late response must not copy the older filtered total onto
+    the header beside the newer page's rows."""
+    log = _drive("stale-poll-after-user-swap")
+    assert "after-user-swap-total:7" in log, log
+    assert "totalCount:7" in log, log
+    assert "announcement:Showing 1\u20131 of 7 results" in log, log
+
+
+@requires_node
+def test_a_poll_requested_during_user_navigation_waits_for_the_landed_swap() -> None:
+    """A timer/SSE refresh requested while HTMX navigation is pending must
+    not start against the target HTMX already captured. The operator's
+    fragment lands coherently, with no competing poll request at all."""
+    log = _drive("poll-during-user-request")
+    assert "fetch:/admin/jobs" not in log, log
+    assert "totalCount:7" in log, log
+    assert "announcement:Showing 1\u20131 of 7 results" in log, log
+
+
+@requires_node
+def test_a_poll_landing_first_cannot_detach_the_pending_user_swap_target() -> None:
+    """HTMX captures its swap target when navigation starts. A poll that
+    answers while that navigation is pending must not replace the target:
+    the user's later fragment would otherwise swap into a detached tree,
+    leaving the older poll rows and total visible beside the pushed URL."""
+    log = _drive("poll-before-user-swap")
+    assert "fetch:/admin/jobs" not in log, log
+    assert "domTotal:7" in log, log
+    assert "totalCount:7" in log, log
+
+
+@requires_node
+def test_a_failed_user_navigation_releases_the_poll_exclusion() -> None:
+    """A refused or failed HTMX navigation has no table swap. Its completion
+    must release the poll exclusion so live refresh resumes on the next tick."""
+    log = _drive("failed-navigation-releases-poll")
+    assert "fetch:/admin/jobs" in log, log
+
+
+@requires_node
+def test_an_older_poll_response_cannot_overwrite_a_newer_poll_total() -> None:
+    """Two live reads can overlap when a database response crosses a timer
+    tick. The newest request's fragment is the only one allowed to publish
+    its filtered total."""
+    log = _drive("out-of-order-table-polls")
+    assert "totalCount:7" in log, log
+
+
+@requires_node
+def test_user_pagination_and_sort_swaps_focus_table_container_while_live_poll_does_not() -> None:
+    """User-initiated HTMX pagination and sort swaps move focus deliberately
+    to the swapped #job-table-container so keyboard focus is not dropped to
+    document.body; a background live refresh must never steal focus. The
+    polite announcement follows the same split: it updates on the operator
+    swaps and stays untouched by the background poll tick, even though that
+    tick does move the header's total."""
+    log = _drive("focus-on-user-swaps-not-live-poll")
+    after_next = log.index("marker:after-next")
+    after_sort = log.index("marker:after-sort")
+    assert "focus:#job-table-container" in log[:after_next], log
+    assert "focus:#job-table-container" in log[after_next:after_sort], log
+    assert "fetch:/admin/jobs" in log[after_sort:], log
+    assert "focus:#job-table-container" not in log[after_sort:], log
+    # The announcement carried the swap's own range (pageRows 1, total 10)
+    # both right after the sort swap and after the poll tick moved the
+    # total to the fragment's 3: the poll updates the number, never the
+    # announcement.
+    announcements = [entry for entry in log[after_sort:] if entry.startswith("announcement:")]
+    assert announcements == ["announcement:Showing 1\u20131 of 10 results"] * 2, log
+    assert "totalCount:3" in log, log

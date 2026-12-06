@@ -467,6 +467,8 @@ The **Lease** column (live tab) names the worker holding a running row's lease, 
 
 The **Error** column carries the job's `error_class` as a monospace badge beside its status (`—` when the row has recorded no error), so a failure class is visible while the row is still live and after it is archived. The filter is exact equality on that class, never a substring match: `?error_class=ValueError` must not return `ValueErrorInHandler`. The list query selects `error_class` and never `error_message`/`error_traceback`, so triage never drags a job's (unbounded, possibly TOASTed) error text out of the database. The filter rides the sort headers and the Next/Previous links, and so does a page turn of the live poll.
 
+The header's "Showing 1–N of M results" counts the filtered set: `M` is the server's own total for the exact filters that produced the table below, carried on the swapped table fragment itself (`data-total` on `#job-table-container`) and re-read by the page's JS on every swap and poll — never a second count request that could race the swap or describe a different filter set. A visually hidden `role="status"` `aria-live="polite"` region beside it announces the new range once per operator-initiated swap (filter, tab, pagination, sort); the background live poll updates the visible counter silently so a busy queue does not chatter at screen readers. Operator-initiated pagination and sort swaps also move keyboard focus to the start of the swapped table (`#job-table-container` carries `tabindex="-1"`), where a background refresh never steals it.
+
 **Query parameters (selected):**
 
 | Parameter | Default | Description |
@@ -508,11 +510,14 @@ Puts a job that has come to rest back to `pending` via `backend.retry_job`, allo
 Returns `{"count": <int>}` for the given `tab` (`live` or `archived`) and the same filter
 query params as `GET /admin/jobs` (`status`, `actor`, `queue`, `error_class`,
 `time_range`/`time_from`/`time_to`, `identity_key`, `fairness_key`, `search`, `tags`) —
-the jobs page's header ("Showing 1–N of M results") counts against this route from the
-same filter parse the page's rows come from, and the page's own JS re-fetches it on every
-poll and filter submit. Like the page, it refuses any parameter it does not count with
-(`400`), which is why the browser poll strips the jobs page's table-only live toggle
-before requesting the count.
+the same filter parse the page's rows come from, so a scripted reader of this
+route always sees the number the jobs page's header shows. The page itself
+does not poll this route: the header's "Showing 1–N of M results" reads the
+filtered total the server already computed for the table fragment it renders
+(the `data-total` attribute on `#job-table-container`), refreshed on every
+swap and poll from that same fragment. Like the page, the route refuses any
+parameter it does not count with (`400`) — the jobs page's table-only live
+toggle is not a filter and is refused here.
 
 ### `GET /admin/api/history/stats`
 
@@ -926,7 +931,11 @@ a `<script>` block in the page's `{% block head %}`.
 
 Key features:
 - **Tab switching** (`switchTab`): switches between "Live Jobs" and "Archived" views
-  by submitting the filter form with `tab` parameter.
+  by submitting the filter form with `tab` parameter, and reconciles the live
+  transport with the tab it lands on: switching to Live with the toggle on
+  starts the poll and SSE (a page that opened on Archived never started
+  them), switching away stops both, and a paused page stays paused —
+  resuming is the operator's own act, never a side effect of a tab switch.
 - **Polling**: the Live Jobs tab polls on `poll_interval_ms` via
   `setInterval` while live refresh is on; the poll is the source of truth for
   the table. The poll refetches the page the operator is on: the keyset cursor
@@ -945,7 +954,12 @@ Key features:
   table does not show) refreshes the table from the server.
 - **Table refresh**: `refreshTable()` fetches `{base_path}/jobs` with current
   filter parameters via HTMX (`HX-Request: true` header), swaps the
-  `#job-table-container` element.
+  `#job-table-container` element, and re-syncs the page's row count and the
+  header's filtered total from the swapped fragment's `data-total` — the total
+  the server already computed for exactly those rows, so no separate count
+  request exists. The background refresh never moves focus and never
+  announces; operator-initiated HTMX swaps (pagination, sort) move focus to
+  the swapped container and update the polite `role="status"` region once.
 
 **`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for
 job status filtering. Supports Select All, Active, Terminal, and Clear presets.

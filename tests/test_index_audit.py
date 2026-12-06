@@ -80,7 +80,12 @@ from taskq.constants import (
 )
 from taskq.web.admin._constants import (
     _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: the live tab's default status set is the production filter the plan pin mirrors.
+    _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the history list's production per-branch page fetch limit.
     _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: the archive tab's default status set, same rationale.
+)
+from taskq.web.admin.history import (
+    _ERROR_CLASS_FACET_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pin must EXPLAIN the production facet statement, not a copy.
+    _history_list_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pin must EXPLAIN the production history union builder, not a copy.
 )
 from taskq.web.admin.jobs import (
     _ARCHIVE_COLS,  # pyright: ignore[reportPrivateUsage]  # Why: the plans below are EXPLAINed against the production projection and page builder, not a drifting copy.
@@ -117,6 +122,8 @@ _AUDIT_INDEXES = (
     "jobs_error_class_created_idx",
     "jobs_archive_error_class_finished_idx",
     "job_attempts_worker_started_idx",
+    "jobs_error_class_seam_idx",
+    "jobs_archive_error_class_seam_idx",
 )
 
 #: Indexes a shipped migration deliberately retires. The migration pins assert
@@ -289,6 +296,8 @@ async def test_audit_indexes_exist_and_valid(pg_dsn: str) -> None:
         triage_predicates = {
             "jobs_error_class_created_idx": "(error_class IS NOT NULL)",
             "jobs_archive_error_class_finished_idx": "(error_class IS NOT NULL)",
+            "jobs_error_class_seam_idx": "(error_class IS NOT NULL)",
+            "jobs_archive_error_class_seam_idx": "(error_class IS NOT NULL)",
         }
         actual_predicates = {name: found[name]["predicate"] for name in triage_predicates}
         assert actual_predicates == triage_predicates
@@ -1129,6 +1138,8 @@ async def test_cleanup_stale_workers_bound_is_index_qualified(
 
 _TRIAGE_BACKGROUND_ROWS = 40_000
 _TRIAGE_ERROR_ROWS = 4_000
+_TRIAGE_RARE_ERROR_ROWS = 80
+_TRIAGE_RARE_ERROR_CLASS = "RareCircuitTrip"
 _TRIAGE_ERROR_CLASSES = (
     "DeadlineExceeded",
     "MaxAttemptsExceeded",
@@ -1136,6 +1147,64 @@ _TRIAGE_ERROR_CLASSES = (
 )
 _TRIAGE_NULL_WORKER_ATTEMPTS = 20_000
 _TRIAGE_BUSY_WORKER_ATTEMPTS = 4_000
+
+
+def _assert_history_branches_ride_error_class_seam_indexes(
+    plan: dict[str, object], *, cursor: bool = False
+) -> None:
+    """Both branches of the history UNION ALL must seek their seam-shaped
+    error_class indexes in display order without a per-branch Sort, Seq Scan,
+    or post-scan error_class filter. Cursor plans must also put the whole
+    seam tuple in the index condition, not filter-walk from the class's start."""
+    flat = _plan_nodes(plan)
+    assert not [node for node in flat if node.get("Node Type") == "Seq Scan"], (
+        f"history error_class page fell back to Seq Scan: {flat!r}"
+    )
+
+    branch_nodes = [node for node in flat if node.get("Node Type") == "Subquery Scan"]
+    expected_by_relation = {
+        "jobs_archive": "jobs_archive_error_class_seam_idx",
+        "jobs": "jobs_error_class_seam_idx",
+    }
+    seen_relations: set[str] = set()
+    for branch in branch_nodes:
+        sub_nodes = _plan_nodes(branch)
+        branch_sorts = [node for node in sub_nodes if "Sort" in str(node.get("Node Type", ""))]
+        assert not branch_sorts, (
+            f"a history branch still sorts instead of riding the error_class seam index: {sub_nodes!r}"
+        )
+        for relation, expected_index in expected_by_relation.items():
+            rel_nodes = [node for node in sub_nodes if node.get("Relation Name") == relation]
+            if not rel_nodes:
+                continue
+            seen_relations.add(relation)
+            index_scans = [
+                node
+                for node in rel_nodes
+                if node.get("Node Type") == "Index Scan"
+                and node.get("Index Name") == expected_index
+            ]
+            assert index_scans, (
+                f"{relation} branch did not use ordered Index Scan on {expected_index}: {sub_nodes!r}"
+            )
+            assert any(
+                "error_class =" in str(node.get("Index Cond", "")) for node in index_scans
+            ), f"error_class equality is not an Index Cond on {expected_index}: {index_scans!r}"
+            if cursor:
+                assert any(
+                    all(
+                        key in str(node.get("Index Cond", ""))
+                        for key in ("COALESCE", "created_at", "id")
+                    )
+                    for node in index_scans
+                ), f"the cursor seam is not an Index Cond on {expected_index}: {index_scans!r}"
+            assert not any("error_class" in str(node.get("Filter", "")) for node in rel_nodes), (
+                f"{relation} branch post-filtered error_class instead of seeking it: {rel_nodes!r}"
+            )
+
+    assert seen_relations == set(expected_by_relation), (
+        f"expected both history branches in plan, saw {seen_relations!r}: {flat!r}"
+    )
 
 
 def _assert_ordered_seek_rides_index(
@@ -1226,6 +1295,20 @@ async def triage_schema(pg_dsn: str) -> Any:
                 for i, job_id in enumerate(error_ids)
             ],
         )
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=live_columns,
+            records=[
+                live_row(
+                    new_uuid(),
+                    _TRIAGE_BACKGROUND_ROWS + 1_000 + i,
+                    "failed",
+                    _TRIAGE_RARE_ERROR_CLASS,
+                )
+                for i in range(_TRIAGE_RARE_ERROR_ROWS)
+            ],
+        )
 
         archive_columns = [
             "id",
@@ -1290,6 +1373,20 @@ async def triage_schema(pg_dsn: str) -> Any:
                     _TRIAGE_ERROR_CLASSES[i % len(_TRIAGE_ERROR_CLASSES)],
                 )
                 for i in range(_TRIAGE_ERROR_ROWS)
+            ],
+        )
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=archive_columns,
+            records=[
+                archive_row(
+                    new_uuid(),
+                    _TRIAGE_BACKGROUND_ROWS + 1_000 + i,
+                    "failed",
+                    _TRIAGE_RARE_ERROR_CLASS,
+                )
+                for i in range(_TRIAGE_RARE_ERROR_ROWS)
             ],
         )
 
@@ -1452,6 +1549,117 @@ async def test_worker_recent_attempts_ride_the_worker_started_index(
         _assert_ordered_seek_rides_index(
             plan, "job_attempts", "job_attempts_worker_started_idx", "worker_id"
         )
+    finally:
+        await conn.close()
+
+
+async def test_history_error_class_first_and_cursor_pages_ride_seam_indexes(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The history UNION ALL filtered by a sparse/deep error_class must seek
+    seam-shaped error_class indexes on both jobs_archive and jobs for first,
+    forward-cursor, and backward-cursor pages without per-branch sorting or
+    archive-depth filtering."""
+    schema, _ = triage_schema
+    statuses = sorted(_ALL_STATUSES)
+    first_sql = _history_list_sql(schema, cursor=False, limit=_FETCH_SIZE)
+    next_sql = _history_list_sql(schema, cursor=True, limit=_FETCH_SIZE, backward=False)
+    prev_sql = _history_list_sql(schema, cursor=True, limit=_FETCH_SIZE, backward=True)
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        first_plan = await _explain_json(
+            conn, first_sql, statuses, None, None, _TRIAGE_RARE_ERROR_CLASS, analyze=True
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(first_plan)
+
+        first_rows = await conn.fetch(first_sql, statuses, None, None, _TRIAGE_RARE_ERROR_CLASS)
+        assert len(first_rows) == _FETCH_SIZE
+        seam_row = first_rows[-2]
+
+        next_plan = await _explain_json(
+            conn,
+            next_sql,
+            statuses,
+            None,
+            None,
+            _TRIAGE_RARE_ERROR_CLASS,
+            seam_row["finished_at"],
+            seam_row["created_at"],
+            seam_row["id"],
+            analyze=True,
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(next_plan, cursor=True)
+
+        prev_plan = await _explain_json(
+            conn,
+            prev_sql,
+            statuses,
+            None,
+            None,
+            _TRIAGE_RARE_ERROR_CLASS,
+            seam_row["finished_at"],
+            seam_row["created_at"],
+            seam_row["id"],
+            analyze=True,
+        )
+        _assert_history_branches_ride_error_class_seam_indexes(prev_plan, cursor=True)
+    finally:
+        await conn.close()
+
+
+async def test_error_class_facet_rides_the_error_class_leading_partial_indexes(
+    triage_schema: Any, pg_dsn: str
+) -> None:
+    """The suggestion facet's DISTINCT error_class read must walk an
+    error_class-leading partial index index-only on BOTH branches - no Seq
+    Scan, Sort, or HashAggregate - whatever the distinct-class cardinality:
+    with fewer distinct classes than the limit, Unique inspects every
+    non-null index entry before concluding, so the access path (not the
+    group count) is what keeps that walk cheap. Either error_class-leading
+    partial index legitimately serves a branch, so the pin accepts both
+    per table rather than hard-coding one planner choice. The fixture's
+    VACUUM discipline (an all-visible heap) is what lets PostgreSQL choose
+    Index Only Scan: if this pin ever fails with an aggregate in the
+    trace, suspect the visibility map before the query."""
+    schema, _ = triage_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(conn, _ERROR_CLASS_FACET_SQL.format(schema=schema), analyze=True)
+        flat = _plan_nodes(plan)
+        assert not [node for node in flat if node.get("Node Type") == "Seq Scan"], (
+            f"the facet fell back to a table scan: {flat!r}"
+        )
+        assert not [node for node in flat if "Sort" in str(node.get("Node Type", ""))], (
+            f"the facet sorts instead of walking error_class order: {flat!r}"
+        )
+        # The DISTINCT-over-ordered-input shape uses Unique nodes; an
+        # Aggregate node of any strategy means the planner abandoned the
+        # ordered walk and hash/sort-aggregated the class population.
+        assert not [node for node in flat if "Aggregate" in str(node.get("Node Type", ""))], (
+            f"the facet aggregated instead of reading distinct groups in order: {flat!r}"
+        )
+        for relation, leading_indexes in (
+            ("jobs", ("jobs_error_class_created_idx", "jobs_error_class_seam_idx")),
+            (
+                "jobs_archive",
+                (
+                    "jobs_archive_error_class_finished_idx",
+                    "jobs_archive_error_class_seam_idx",
+                ),
+            ),
+        ):
+            index_only_scans = [
+                node
+                for node in flat
+                if node.get("Relation Name") == relation
+                and node.get("Index Name") in leading_indexes
+                and "Index Only Scan" in str(node.get("Node Type", ""))
+            ]
+            assert index_only_scans, (
+                f"the {relation} branch did not scan an error_class-leading "
+                f"partial index index-only: {flat!r}"
+            )
     finally:
         await conn.close()
 

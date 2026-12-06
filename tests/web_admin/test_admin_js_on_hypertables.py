@@ -697,12 +697,21 @@ global.document = {
             // The honest model of the served poll response: the HX partial
             // the route serves carries an element with the container id
             // ONLY if the template put one there — a real browser answers
-            // null otherwise, and the swap silently does not happen.
+            // null otherwise, and the swap silently does not happen. The
+            // returned element answers getAttribute from the same html, so
+            // data-total reads behave exactly as the browser's would.
             querySelector(sel) {
                 if (sel !== "#job-table-container") return null;
-                return /<div[^>]*id="job-table-container"/.test(this._html)
-                    ? { outerHTML: this._html }
-                    : null;
+                if (!/<div[^>]*id="job-table-container"/.test(this._html)) return null;
+                const html = this._html;
+                return {
+                    get outerHTML() { return html; },
+                    getAttribute(name) {
+                        if (name !== "data-total") return null;
+                        const m = html.match(/data-total="([^"]*)"/);
+                        return m ? m[1] : null;
+                    },
+                };
             },
         };
     },

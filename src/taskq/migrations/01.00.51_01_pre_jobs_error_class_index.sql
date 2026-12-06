@@ -23,12 +23,18 @@
 --
 -- OPS NOTE (locks): on a very large live jobs table, pre-build the same
 -- definition with CREATE INDEX CONCURRENTLY out of band and this file's
--- IF NOT EXISTS becomes a no-op. Do not put CREATE INDEX CONCURRENTLY in the
--- bundled file itself: the runner serializes migrators on pg_advisory_lock and
--- the waiting applier's open transaction makes a concurrent build wait on an
--- older snapshot, a structural deadlock (01.00.06_01 and 01.00.35_01 carry
--- the derivation). A concurrent DROP does not carry that cycle and is used
--- for retirement instead (01.00.51_04).
+-- IF NOT EXISTS becomes a no-op (jobs is never a TimescaleDB hypertable, so
+-- the concurrent pre-build is available on every deployment shape). Do not
+-- put CREATE INDEX CONCURRENTLY in the bundled file itself: the runner
+-- serializes migrators on pg_advisory_lock and the waiting applier's open
+-- transaction makes a concurrent build wait on an older snapshot, a
+-- structural deadlock (01.00.06_01 and 01.00.35_01 carry the derivation).
+-- A concurrent DROP does not carry that cycle and is used for retirement
+-- instead (01.00.51_04). A build longer than dispatcher_command_timeout
+-- (5.0 s by default) errors dispatch iterations rather than queueing them,
+-- so schedule a large hot table's upgrade inside a maintenance window;
+-- docs/guides/upgrading.md's "Admin triage indexes (01.00.51)" section
+-- carries the pre-build, verification, and revert DDL for the whole set.
 --
 -- Revert DDL:
 --   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_error_class_created_idx;

@@ -990,7 +990,7 @@ async def test_jobs_count_route_applies_the_tag_filter(
     )
 
 
-_U4_HARNESS = r"""
+_FRAGMENT_TOTAL_HARNESS = r"""
 const fs = require("fs");
 const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
 
@@ -1003,6 +1003,11 @@ const form = {
     requestSubmit() {},
     querySelector() { return null; },
 };
+const tableContainer = { outerHTML: "" };
+
+// The served poll response: the real fragment shape, carrying the filtered
+// total the server computed for those rows.
+const SERVED_FRAGMENT = '<div id="job-table-container" tabindex="-1" data-total="3210"></div>';
 
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin", totalCount: 0 }, htmx: {} };
 global.document = {
@@ -1010,11 +1015,33 @@ global.document = {
     body: { addEventListener() {}, removeEventListener() {} },
     getElementById(id) {
         if (id === "job-filters") return form;
-        if (id === "job-table-container") return { outerHTML: "" };
+        if (id === "job-table-container") return tableContainer;
         return null;
     },
     querySelector() { return null; },
-    createElement() { return { querySelector() { return null; } }; },
+    createElement() {
+        return {
+            _html: "",
+            set innerHTML(v) { this._html = v; },
+            get innerHTML() { return this._html; },
+            // An honest parsed fragment: the container exists only if the
+            // served html put one there, and getAttribute reads the same
+            // html a real DOM element would.
+            querySelector(sel) {
+                if (sel !== "#job-table-container") return null;
+                if (!/<div[^>]*id="job-table-container"/.test(this._html)) return null;
+                const html = this._html;
+                return {
+                    get outerHTML() { return html; },
+                    getAttribute(name) {
+                        if (name !== "data-total") return null;
+                        const m = html.match(/data-total="([^"]*)"/);
+                        return m ? m[1] : null;
+                    },
+                };
+            },
+        };
+    },
 };
 global.Alpine = { data(name, factory) { components[name] = factory; } };
 global.FormData = class { *[Symbol.iterator]() {} };
@@ -1025,8 +1052,7 @@ global.clearInterval = () => {};
 global.fetch = (url) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
-    const body = url.includes("/jobs/count") ? { count: 3210 } : {};
-    return { then(f1) { const v = f1({ text() { return ""; }, json() { return body; } }); return { then(f2) { if (f2) f2(v); return { catch() {} }; }, catch() { return { catch() {} }; } }; }, catch() { return { catch() {} }; } };
+    return { then(f1) { const v = f1({ text() { return SERVED_FRAGMENT; } }); return { then(f2) { if (f2) f2(v); return { catch() {} }; }, catch() { return { catch() {} }; } }; }, catch() { return { catch() {} }; } };
 };
 
 async function main() {
@@ -1043,24 +1069,27 @@ main();
 
 
 @requires_node
-def test_admin_js_refreshes_the_count_from_the_count_route() -> None:
-    """U4's live half: after every table refresh the header's count comes
-    from /jobs/count with the same filter query string, and the range
-    text renders "1-N of M" from it."""
+def test_admin_js_refreshes_the_total_from_the_swapped_fragment() -> None:
+    """The header-count contract's live-poll half: after every table refresh
+    the header's count comes from the swapped fragment's data-total (the
+    server's own filtered count for exactly those rows), with zero
+    /jobs/count requests, and the range text renders "1-N of M" from it."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and path are this file's own constants.
-        [node, "-e", _U4_HARNESS, "--", str(_ADMIN_JS)],
+        [node, "-e", _FRAGMENT_TOTAL_HARNESS, "--", str(_ADMIN_JS)],
         capture_output=True,
         text=True,
         check=True,
     )
     out = json.loads(result.stdout)
     log = out["log"]
-    assert "fetch:/admin/jobs/count" in log, log
-    idx = log.index("fetch:/admin/jobs/count")
-    assert "tab=" in log[idx + 1], "the count request must carry the same filters"
-    assert out["total"] == 3210, "the count response must land on the component"
+    assert "fetch:/admin/jobs" in log, log
+    assert "fetch:/admin/jobs/count" not in log, log
+    assert "tab=" in log[log.index("fetch:/admin/jobs") + 1], (
+        "the table poll must carry the same filters"
+    )
+    assert out["total"] == 3210, "the fragment's total must land on the component"
     assert out["range"] == "1\u20130 of 3,210", out["range"]
 
 
