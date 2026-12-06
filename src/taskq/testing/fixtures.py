@@ -88,7 +88,7 @@ import asyncio
 import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -445,12 +445,10 @@ async def pg_backend_on_throwaway_schema(
     finally:
         # Setup can fail after migrations but before the block yields, and pool
         # teardown can fail after it: neither path may strand the mutated schema.
-        try:
+        # A vanished database (the ``pg_dsn`` fixture's teardown ran first) took
+        # the schema with it, so there is nothing to drop.
+        with suppress(asyncpg.InvalidCatalogNameError):
             await drop_schema_bounded(pg_dsn, schema_name)
-        except asyncpg.InvalidCatalogNameError:
-            # The database itself is gone (the ``pg_dsn`` fixture's teardown ran
-            # first): the schema went with it, so there is nothing to drop.
-            return
 
 
 async def _open_pg_backend(

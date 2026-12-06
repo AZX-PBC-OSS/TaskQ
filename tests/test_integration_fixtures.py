@@ -12,12 +12,14 @@ schema_migrations intact.
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
+
 import asyncpg
 import pytest
 
 import taskq.testing.fixtures as fixture_helpers
 from taskq._ids import new_base62, new_uuid
-from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.fixtures import ModulePgSchema, pg_backend_on_throwaway_schema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
@@ -25,8 +27,6 @@ from taskq.testing.pg import (
     seed_actors,
     truncate_schema,
 )
-
-pytestmark = pytest.mark.integration
 
 _MOD_SEEN: set[str] = set()
 _REDIS_DB_SEEN: set[str] = set()
@@ -58,6 +58,7 @@ def redis_url_seen_at_setup(module_redis_url: str) -> str:
 # ── module_pg_schema is module-scoped ──────────────────────────
 
 
+@pytest.mark.integration
 @pytest.mark.xdist_group(name="fixtures")
 class TestModulePgSchema:
     """Schema name is stable across tests in the same module."""
@@ -91,6 +92,7 @@ class TestModulePgSchema:
             await conn.close()
 
 
+@pytest.mark.integration
 async def test_two_pg_workers_close_both_pods_before_schema_drop_when_one_close_fails(
     pg_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -140,6 +142,7 @@ async def test_two_pg_workers_close_both_pods_before_schema_drop_when_one_close_
 # ── module_redis_url is module-scoped ──────────────────────────
 
 
+@pytest.mark.integration
 @pytest.mark.xdist_group(name="fixtures")
 @pytest.mark.redis
 class TestModuleRedisUrl:
@@ -174,6 +177,7 @@ class TestModuleRedisUrl:
 # ── clean_pg_conn truncates between tests ──────────────────────
 
 
+@pytest.mark.integration
 class TestCleanPgConn:
     """clean_pg_conn ensures no cross-test PG state."""
 
@@ -228,6 +232,7 @@ class TestCleanPgConn:
 # ── clean_jobs_app provides working backend ───────────────────
 
 
+@pytest.mark.integration
 class TestCleanJobsApp:
     """clean_jobs_app provides WorkerDeps + PostgresBackend."""
 
@@ -256,6 +261,7 @@ class TestCleanJobsApp:
 # ── clean_redis_url flushdb between tests ──────────────────────
 
 
+@pytest.mark.integration
 @pytest.mark.redis
 class TestCleanRedisUrl:
     """clean_redis_url ensures no cross-test Redis state."""
@@ -283,6 +289,7 @@ class TestCleanRedisUrl:
 # ── clean_redis_client provides working client ─────────────────
 
 
+@pytest.mark.integration
 @pytest.mark.redis
 class TestCleanRedisClient:
     """clean_redis_client yields a working async Redis client."""
@@ -299,6 +306,7 @@ class TestCleanRedisClient:
 # ── seed_actors with custom actors ─────────────────────────────
 
 
+@pytest.mark.integration
 class TestCustomSeedActors:
     """seed_actors can produce custom actor sets."""
 
@@ -330,6 +338,7 @@ class TestCustomSeedActors:
 # ── truncate_schema leaves migration metadata intact ───────────
 
 
+@pytest.mark.integration
 class TestTruncateSchemaMetadata:
     async def test_migrations_preserved(self, module_pg_schema: ModulePgSchema) -> None:
         conn = await asyncpg.connect(module_pg_schema.pg_dsn)
@@ -354,6 +363,7 @@ class TestTruncateSchemaMetadata:
 # applies to catalog-sourced names exactly as to user-sourced ones.
 
 
+@pytest.mark.integration
 class TestTruncateSchemaTriggerReset:
     async def test_test_added_trigger_is_dropped(self, module_pg_schema: ModulePgSchema) -> None:
         """A trigger a test installed is gone after the reset - the DDL
@@ -423,3 +433,174 @@ class TestTruncateSchemaTriggerReset:
                 f'DROP FUNCTION IF EXISTS "{s}".trg_probe_unsafe()'
             )  # Why: schema is the test-fixture identifier; function name is a test-authored literal.
             await conn.close()
+
+
+# ── pg_backend_on_throwaway_schema teardown contract ─────────
+
+
+class TestThrowawaySchemaTeardown:
+    """Teardown suppresses exactly one failure: a vanished database.
+
+    A missing database (``InvalidCatalogNameError`` from the schema drop) is
+    clean to ignore — the schema went with it. Everything else propagates:
+    active exceptions from setup, the body, or pool close, and real drop
+    failures.
+    """
+
+    async def test_body_exception_propagates_when_schema_drop_sees_missing_database(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ExpectedBodyError(Exception):
+            pass
+
+        events: list[str] = []
+        opened_schema: list[str] = []
+        dropped: list[tuple[str, str]] = []
+
+        async def fake_open(
+            pg_dsn: str,
+            schema_name: str,
+            *,
+            settings_overrides: object = None,
+        ) -> tuple[AsyncExitStack, object, object]:
+            del pg_dsn, settings_overrides
+            opened_schema.append(schema_name)
+            stack = AsyncExitStack()
+            stack.callback(events.append, "stack_closed")
+            return stack, object(), object()
+
+        async def fake_drop(pg_dsn: str, schema_name: str) -> None:
+            events.append("drop_called")
+            dropped.append((pg_dsn, schema_name))
+            raise asyncpg.InvalidCatalogNameError('database "gone" does not exist')
+
+        monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
+        monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", fake_drop)
+
+        with pytest.raises(ExpectedBodyError, match="body failed"):
+            async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
+                raise ExpectedBodyError("body failed")
+
+        assert events == ["stack_closed", "drop_called"]
+        assert dropped == [("postgresql://unused/gone", opened_schema[0])]
+
+    async def test_setup_exception_propagates_when_schema_drop_sees_missing_database(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ExpectedSetupError(Exception):
+            pass
+
+        dropped: list[tuple[str, str]] = []
+
+        async def fake_open(
+            pg_dsn: str,
+            schema_name: str,
+            *,
+            settings_overrides: object = None,
+        ) -> tuple[AsyncExitStack, object, object]:
+            del pg_dsn, schema_name, settings_overrides
+            raise ExpectedSetupError("setup failed")
+
+        async def fake_drop(pg_dsn: str, schema_name: str) -> None:
+            dropped.append((pg_dsn, schema_name))
+            raise asyncpg.InvalidCatalogNameError('database "gone" does not exist')
+
+        monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
+        monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", fake_drop)
+
+        with pytest.raises(ExpectedSetupError, match="setup failed"):
+            async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
+                pytest.fail("setup failure must not yield")
+
+        assert len(dropped) == 1
+        assert dropped[0][0] == "postgresql://unused/gone"
+
+    async def test_pool_close_exception_propagates_when_schema_drop_sees_missing_database(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ExpectedCloseError(Exception):
+            pass
+
+        dropped: list[tuple[str, str]] = []
+
+        async def fail_close() -> None:
+            raise ExpectedCloseError("pool close failed")
+
+        async def fake_open(
+            pg_dsn: str,
+            schema_name: str,
+            *,
+            settings_overrides: object = None,
+        ) -> tuple[AsyncExitStack, object, object]:
+            del pg_dsn, schema_name, settings_overrides
+            stack = AsyncExitStack()
+            stack.push_async_callback(fail_close)
+            return stack, object(), object()
+
+        async def fake_drop(pg_dsn: str, schema_name: str) -> None:
+            dropped.append((pg_dsn, schema_name))
+            raise asyncpg.InvalidCatalogNameError('database "gone" does not exist')
+
+        monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
+        monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", fake_drop)
+
+        with pytest.raises(ExpectedCloseError, match="pool close failed"):
+            async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
+                pass
+
+        assert len(dropped) == 1
+        assert dropped[0][0] == "postgresql://unused/gone"
+
+    async def test_normal_exit_completes_when_schema_drop_sees_missing_database(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+
+        async def fake_open(
+            pg_dsn: str,
+            schema_name: str,
+            *,
+            settings_overrides: object = None,
+        ) -> tuple[AsyncExitStack, object, object]:
+            del pg_dsn, schema_name, settings_overrides
+            stack = AsyncExitStack()
+            stack.callback(events.append, "stack_closed")
+            return stack, object(), object()
+
+        async def fake_drop(pg_dsn: str, schema_name: str) -> None:
+            del pg_dsn, schema_name
+            events.append("drop_called")
+            raise asyncpg.InvalidCatalogNameError('database "gone" does not exist')
+
+        monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
+        monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", fake_drop)
+
+        async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
+            events.append("body_ran")
+
+        assert events == ["body_ran", "stack_closed", "drop_called"]
+
+    async def test_unrelated_schema_drop_error_propagates_on_normal_exit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a vanished database is clean to ignore; a cancelled drop is loud."""
+
+        async def fake_open(
+            pg_dsn: str,
+            schema_name: str,
+            *,
+            settings_overrides: object = None,
+        ) -> tuple[AsyncExitStack, object, object]:
+            del pg_dsn, schema_name, settings_overrides
+            return AsyncExitStack(), object(), object()
+
+        async def fake_drop(pg_dsn: str, schema_name: str) -> None:
+            del pg_dsn, schema_name
+            raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+
+        monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
+        monkeypatch.setattr(fixture_helpers, "drop_schema_bounded", fake_drop)
+
+        with pytest.raises(asyncpg.QueryCanceledError, match="statement timeout"):
+            async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
+                pass
