@@ -1175,6 +1175,105 @@ async def test_windowed_metrics_query_runs_on_vanilla(pg_dsn: str) -> None:
         await conn.close()
 
 
+# ── Lifecycle events: the startup anchor's ceiling probe prunes chunks ───
+
+
+async def test_startup_anchor_ceiling_probe_prunes_to_the_in_margin_chunks(
+    ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """The lifecycle feed's startup watermark (``latest_event_id``) carries
+    the poll's held-back ceiling, and on a chunked event log that ceiling's
+    probe must read only the chunks the visibility margin can touch.
+
+    The probe's cutoff is stable (``statement_timestamp()``), so TimescaleDB
+    can exclude chunks at plan time exactly as the windowed metrics queries
+    do; a probe that read the aged chunks would price every subscriber's
+    startup by the retained history instead of by the margin. The anchor's
+    own newest-id scan stays a backward walk of the per-chunk
+    ``(id, occurred_at)`` unique indexes - it stops at the first row older
+    than the margin at runtime, so its plan may still list every chunk.
+    """
+    from taskq.backend._sql_templates import render as sql_render
+
+    now = datetime.now(UTC)
+    # One event per aged chunk (1-day chunks, ages more than a chunk apart
+    # so the chunk count is alignment-proof) plus one fresh row inside the
+    # visibility margin: the anchor must hold the fresh row back while the
+    # aged rows answer.
+    for age_days in (4.5, 3.0, 1.5):
+        await _seed_parent_with_event(
+            ts_conn, ts_schema, occurred_at=now - timedelta(days=age_days)
+        )
+    await _seed_parent_with_event(ts_conn, ts_schema, occurred_at=now)
+    margin = timedelta(hours=2)
+
+    all_chunks = await _chunk_names(ts_conn, ts_schema, "job_events")
+    assert len(all_chunks) == 4, f"expected one chunk per seeded day: {all_chunks}"
+    ids = [
+        row["id"]
+        for row in await ts_conn.fetch(f'SELECT id FROM "{ts_schema}".job_events ORDER BY id')
+    ]
+    assert len(ids) == 4
+
+    statements = sql_render(ts_schema)
+
+    # Behaviour first: on the hypertable the statement answers exactly what
+    # it answers on vanilla PostgreSQL (see tests/test_events_poll_parity_pg.py).
+    holding = await ts_conn.fetchval(statements.latest_event_id, margin)
+    assert holding == ids[2], "the fresh row is held back; the newest aged row answers"
+    admitting = await ts_conn.fetchval(statements.latest_event_id, timedelta(0))
+    assert admitting == ids[3], "a zero margin admits the fresh row"
+
+    rows = await ts_conn.fetch(f"EXPLAIN (FORMAT JSON) {statements.latest_event_id}", margin)
+    plan = json.loads(rows[0]["QUERY PLAN"])[0]["Plan"]
+
+    def _nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+        found = [node]
+        for child in node.get("Plans", []):
+            found.extend(_nodes(child))
+        return found
+
+    def _chunks_under(node: dict[str, Any]) -> set[str]:
+        return {
+            str(sub["Relation Name"])
+            for sub in _nodes(node)
+            if "_hyper_" in str(sub.get("Relation Name", ""))
+        }
+
+    init_plans = [n for n in _nodes(plan) if n.get("Parent Relationship") == "InitPlan"]
+    # The ceiling probe is the aggregate InitPlan; the anchor's Limit
+    # InitPlan sits above it (its subtree nests both) and owns the
+    # per-chunk newest-id scan.
+    probes = [n for n in init_plans if n.get("Node Type") == "Aggregate"]
+    assert probes, f"the held-back ceiling probe never planned: {plan}"
+    probe_chunks = set().union(*(_chunks_under(probe) for probe in probes))
+    # show_chunks names carry the chunk schema; the plan's relation names
+    # do not (the metrics pin's split(".")[-1] normalization).
+    aged_chunks = {
+        row["ch"].split(".")[-1]
+        for row in await ts_conn.fetch(
+            f'SELECT show_chunks(\'"{ts_schema}"."job_events"\', older_than => $1::timestamptz) AS ch',
+            datetime.now(UTC) - margin,
+        )
+    }
+    all_chunk_tokens = {chunk.split(".")[-1] for chunk in all_chunks}
+    assert aged_chunks < all_chunk_tokens, "the fixture must own aged chunks to prune"
+    in_margin_chunks = all_chunk_tokens - aged_chunks
+    assert probe_chunks == in_margin_chunks, (
+        "the held-back ceiling probe must prune the aged chunks at plan time "
+        f"(probe read {sorted(probe_chunks)}, the margin reaches "
+        f"{sorted(in_margin_chunks)}); plan: {plan}"
+    )
+
+    anchors = [n for n in init_plans if n.get("Node Type") == "Limit" and _chunks_under(n)]
+    assert anchors, f"the startup anchor never planned a chunk scan: {plan}"
+    for anchor in anchors:
+        assert any(sub.get("Scan Direction") == "Backward" for sub in _nodes(anchor)), (
+            "the startup anchor must walk the per-chunk (id, occurred_at) "
+            f"indexes newest-first: {plan}"
+        )
+
+
 # ── Adversarial review edges: re-run convergence, mid-population conversion, failure
 #    atomicity, widened uniqueness, and the deliberately dropped FK ─────────
 

@@ -33,10 +33,11 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import pytest
 
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import (
     EVENT_KIND_CANCEL_REQUEST,
@@ -172,6 +173,16 @@ async def _both(seeded: Seeded, after_id: int, **filters: object) -> list[EventB
         after_id, visibility_delay=_VISIBILITY_DELAY, **filters
     )
     return [pg_page, memory_page]
+
+
+async def _both_latest(seeded: Seeded, **kwargs: object) -> list[int]:
+    """Read the startup anchor through both backends with the same request."""
+    return [
+        # Why the ignore: the parametrized keyword dict is unpacked into the
+        # typed signature, exactly as _both unpacks its filter dict.
+        await backend.latest_event_id(**kwargs)  # pyright: ignore[reportArgumentType]
+        for backend in (seeded.pg, seeded.memory)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -367,8 +378,8 @@ async def test_latest_event_id_is_zero_on_a_never_written_table(
     clean_jobs_app: JobsApp,
 ) -> None:
     """A schema that never stored an event and never pruned one answers 0 on
-    both: the ``GREATEST(COALESCE(MAX(id), 0), pruned_through_id)`` sentinel,
-    which a live tail snapshots as "start here"."""
+    both: no eligible id or prune horizon exists, so a live tail snapshots
+    the zero sentinel as "start here"."""
     assert await clean_jobs_app.backend.latest_event_id() == 0
     assert await InMemoryBackend(clock=FakeClock(_ENQUEUE_TIME)).latest_event_id() == 0
 
@@ -446,6 +457,151 @@ async def test_latest_event_id_reads_the_prune_watermark_past_the_stored_head(
     assert await seeded.memory.latest_event_id() == _LAST_EVENT_ID
 
 
+async def test_latest_event_id_anchors_behind_the_visibility_margin_on_both_backends(
+    seeded: Seeded,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The startup anchor applies the same visibility margin the poll does:
+    a fresh row inside the margin must not move it on either backend.
+
+    Each backend gets one fresh row stamped at its own clock's "now"
+    (PostgreSQL's server clock, the twin's injected ``FakeClock``), so the
+    same margin covers the same rows relative to each clock. A nonzero
+    margin holds the fresh row out of the anchor (strictly older rows
+    answer instead); a zero margin admits it on both - including on the
+    frozen FakeClock, whose inclusive boundary is exactly the case its
+    ``<=`` comparison exists for.
+    """
+    schema = module_pg_schema.schema_name
+    fresh_id = _LAST_EVENT_ID + 1
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".job_events (id, job_id, occurred_at, kind, detail) '
+        "VALUES ($1, $2, clock_timestamp(), $3, '{}'::jsonb)",
+        fresh_id,
+        seeded.jobs["alpha"],
+        EVENT_KIND_STATE_CHANGE,
+    )
+    seeded.memory._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: the twin's log is the fixture's write seam for a fresh row at its own clock.
+        EventRow(
+            event_id=fresh_id,
+            job_id=seeded.jobs["alpha"],
+            occurred_at=seeded.memory._clock.now(),  # pyright: ignore[reportPrivateUsage]  # Why: the injected FakeClock is the twin's "now", the fixture's age control.
+            kind=EVENT_KIND_STATE_CHANGE,
+            detail={},
+        )
+    )
+    seeded.memory._event_seq = fresh_id  # pyright: ignore[reportPrivateUsage]
+
+    withheld = await _both_latest(seeded, visibility_delay=timedelta(hours=1))
+    assert withheld == [_LAST_EVENT_ID, _LAST_EVENT_ID], (
+        "a fresh row inside the visibility margin moved the startup anchor: "
+        f"PG {withheld[0]}, mirror {withheld[1]} (expected {_LAST_EVENT_ID})"
+    )
+    admitted = await _both_latest(seeded, visibility_delay=timedelta(0))
+    assert admitted == [fresh_id, fresh_id], (
+        "a zero margin must anchor at the fresh row on both backends: "
+        f"PG {admitted[0]}, mirror {admitted[1]} (expected {fresh_id})"
+    )
+
+
+@pytest.mark.parametrize(
+    ("visibility_delay", "held_row_offset"),
+    [
+        pytest.param(timedelta(hours=1), timedelta(0), id="inside-nonzero-margin"),
+        pytest.param(timedelta(0), timedelta(seconds=1), id="future-row-at-zero-margin"),
+    ],
+)
+async def test_latest_event_id_does_not_advance_past_a_held_back_lower_id(
+    seeded: Seeded,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+    visibility_delay: timedelta,
+    held_row_offset: timedelta,
+) -> None:
+    """The startup anchor needs the poll's held-back ceiling, not just its age filter.
+
+    A backward clock step can stamp a lower-id row later than its higher-id
+    sibling. If the lower row is still inside the margin while the sibling is
+    eligible, anchoring at the sibling would skip the lower row forever. Zero
+    disables the ordinary trailing margin, not the ceiling for a future stamp.
+    """
+    await clean_pg_conn.execute(
+        f'DELETE FROM "{module_pg_schema.schema_name}".job_events WHERE id > 2'
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{module_pg_schema.schema_name}".job_events '
+        "SET occurred_at = clock_timestamp() + $1::interval WHERE id = 1",
+        held_row_offset,
+    )
+    seeded.memory._events = [  # pyright: ignore[reportPrivateUsage]  # Why: the stored log is the only seam for an inverted id/timestamp fixture.
+        replace(  # pyright: ignore[reportPrivateUsage]  # Why: the injected clock controls visibility.
+            event,
+            occurred_at=seeded.memory._clock.now() + held_row_offset,  # pyright: ignore[reportPrivateUsage]
+        )
+        if event.event_id == 1
+        else event
+        for event in seeded.memory._events[:2]  # pyright: ignore[reportPrivateUsage]
+    ]
+
+    anchors = await _both_latest(seeded, visibility_delay=visibility_delay)
+
+    assert anchors == [0, 0], (
+        "the startup anchor passed held-back id 1 and anchored at eligible id 2; "
+        "every later id > cursor poll would skip id 1"
+    )
+
+
+async def test_latest_event_id_uses_the_backend_configured_visibility_delay(
+    seeded: Seeded,
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An omitted per-call delay uses the margin supplied to the backend
+    constructor - the same knob ``poll_job_events`` reads - so a configured
+    wide margin keeps the anchor behind a row the shipped default would
+    admit."""
+    schema = module_pg_schema.schema_name
+    aged_id = _LAST_EVENT_ID + 1
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".job_events (id, job_id, occurred_at, kind, detail) '
+        "VALUES ($1, $2, clock_timestamp() - $3::interval, $4, '{}'::jsonb)",
+        aged_id,
+        seeded.jobs["alpha"],
+        timedelta(minutes=30),
+        EVENT_KIND_STATE_CHANGE,
+    )
+    default_margin = PostgresBackend(
+        clean_jobs_app.deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+        reclaim_event_visibility_delay=timedelta(seconds=2),
+    )
+    withholding = PostgresBackend(
+        clean_jobs_app.deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+        reclaim_event_visibility_delay=timedelta(hours=1),
+    )
+
+    assert await default_margin.latest_event_id() == aged_id
+    assert await withholding.latest_event_id() == _LAST_EVENT_ID
+
+
+async def test_latest_event_id_rejects_a_negative_visibility_delay_identically(
+    seeded: Seeded,
+) -> None:
+    """A negative margin would anchor ahead of every stored row; both
+    backends refuse it at the boundary with the field named, before storage
+    is touched."""
+    for backend in (seeded.pg, seeded.memory):
+        with pytest.raises(ValueError, match="visibility_delay"):
+            await backend.latest_event_id(visibility_delay=timedelta(seconds=-1))
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -467,6 +623,139 @@ async def test_invalid_requests_are_refused_identically(
     for backend in (seeded.pg, seeded.memory):
         with pytest.raises(ValueError, match=message):
             await backend.poll_job_events(**kwargs)  # pyright: ignore[reportArgumentType]  # Why: the parametrized request is deliberately malformed.
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["string-list", "bare-string", "bare-job-id", "bare-uuid"],
+    ids=["uuid-string-elements", "bare-uuid-string", "bare-job-id", "bare-uuid-object"],
+)
+async def test_poll_job_events_normalizes_string_and_bare_job_ids_identically(
+    seeded: Seeded,
+    shape: str,
+) -> None:
+    """UUID-string elements, a bare UUID string, a bare ``JobId``, and a bare
+    ``UUID`` must be normalized identically on PostgreSQL and InMemoryBackend
+    rather than diverging or character-splitting."""
+    alpha = seeded.jobs["alpha"]
+    if shape == "string-list":
+        job_ids_arg: object = [str(alpha)]
+    elif shape == "bare-string":
+        job_ids_arg = str(alpha)
+    elif shape == "bare-job-id":
+        job_ids_arg = alpha
+    else:
+        job_ids_arg = UUID(str(alpha))
+
+    pg_page, memory_page = await _both(seeded, 0, job_ids=job_ids_arg)
+
+    assert [event.event_id for event in pg_page.events] == [1, 2]
+    assert _page_signature(memory_page) == _page_signature(pg_page), (
+        f"InMemoryBackend diverged from PostgresBackend on job_ids ({shape}): "
+        f"mirror {_page_signature(memory_page)!r} vs PG {_page_signature(pg_page)!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_job_ids",
+    [
+        pytest.param(["not-a-uuid"], id="malformed-uuid-in-list"),
+        pytest.param("not-a-uuid", id="malformed-bare-string"),
+        pytest.param([123], id="non-uuid-element"),
+    ],
+)
+async def test_poll_job_events_rejects_malformed_job_ids_identically(
+    seeded: Seeded,
+    bad_job_ids: object,
+) -> None:
+    """Malformed ``job_ids`` inputs must raise ``ValueError`` before storage
+    is touched on both PostgreSQL and InMemoryBackend."""
+    for backend in (seeded.pg, seeded.memory):
+        with pytest.raises(ValueError, match="job_ids"):
+            await backend.poll_job_events(
+                0,
+                job_ids=bad_job_ids,  # type: ignore[arg-type]  # Why: intentionally malformed caller input.
+                visibility_delay=_VISIBILITY_DELAY,
+            )
+
+
+async def test_terminal_writer_event_detail_is_json_native_and_matches_between_backends(
+    clean_jobs_app: JobsApp,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Real terminal writers on both backends must produce identical,
+    JSON-serializable ``EventRow.detail`` payloads with ``worker_id`` stored
+    as ``str``, not raw ``UUID``."""
+    schema = module_pg_schema.schema_name
+    pg = clean_jobs_app.backend
+    memory = InMemoryBackend(clock=FakeClock(_ENQUEUE_TIME))
+    worker_id = new_uuid()
+    actor = "parity_terminal_actor"
+    queue = "parity_terminal_queue"
+
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',
+        worker_id,
+        "parity-host",
+        1234,
+        [queue],
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".actor_config (actor, max_concurrent, queue, metadata)
+            VALUES ($1, NULL, $2, '{{}}'::jsonb)""",
+        actor,
+        queue,
+    )
+    memory.register_actor_config(actor=actor, queue=queue)
+
+    args = replace(
+        make_enqueue_args(actor=actor, queue=queue, scheduled_at=_ENQUEUE_TIME),
+        id=new_job_id(),
+    )
+    await pg.enqueue(args)
+    await memory.enqueue(args)
+
+    pg_claimed = await pg.dispatch_batch(
+        worker_id, [queue], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    mem_claimed = await memory.dispatch_batch(
+        worker_id, [queue], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert len(pg_claimed) == 1 and len(mem_claimed) == 1
+
+    await pg.mark_succeeded(
+        args.id,
+        worker_id,
+        {"ok": True},
+        attempt=pg_claimed[0].attempt,
+        claim_epoch=pg_claimed[0].claim_epoch,
+    )
+    await memory.mark_succeeded(
+        args.id,
+        worker_id,
+        {"ok": True},
+        attempt=mem_claimed[0].attempt,
+        claim_epoch=mem_claimed[0].claim_epoch,
+    )
+
+    pg_events = (
+        await pg.poll_job_events(0, job_ids=[args.id], visibility_delay=timedelta(0))
+    ).events
+    mem_events = (
+        await memory.poll_job_events(0, job_ids=[args.id], visibility_delay=timedelta(0))
+    ).events
+    assert len(pg_events) == 1 and len(mem_events) == 1
+
+    pg_detail = pg_events[0].detail
+    mem_detail = mem_events[0].detail
+    assert isinstance(pg_detail["worker_id"], str)
+    assert isinstance(mem_detail["worker_id"], str), (
+        f"InMemoryBackend stored worker_id as {type(mem_detail['worker_id']).__name__} "
+        "instead of JSON-native str"
+    )
+    assert mem_detail == pg_detail
+    assert json.dumps(mem_detail, sort_keys=True) == json.dumps(pg_detail, sort_keys=True)
 
 
 # ── Index-plan pins (real PostgreSQL) ──────────────────────────────────
@@ -642,3 +931,111 @@ async def test_actor_filtered_page_plan_joins_jobs_inside_the_page_bound(
             "the jobs join must consume the bounded event_page CTE, never the "
             f"raw event log: {join}"
         )
+
+
+async def test_latest_event_id_anchor_scans_the_primary_key_backward_and_stops_at_the_margin(
+    seeded: Seeded,
+    clean_pg_conn: Any,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The startup anchor's newest-eligible-id subquery must be a backward
+    ``job_events_pkey`` scan that stops at the first row older than the
+    margin - never a walk of the retained backlog behind it, which would
+    make every subscriber's startup cost grow with retention.
+
+    The anchor's held-back ceiling probe is pinned apart from that scan:
+    its deletable-slice arm must be an occurred_at range scan bounded by
+    its ``Index Cond`` on ``job_events_occurred_at_idx`` (a volatile cutoff
+    or a min() rewrite would drop the boundary and read the whole retained
+    slice), and its outbox arm must stay on the outbox's own partial
+    indexes, which the outbox retention cap bounds either way. The
+    prune-state singleton read that GREATESTs with the anchor is outside
+    this pin: it is a one-row table, and how the planner reaches a
+    singleton says nothing about the anchor's cost.
+    """
+    extra_event_ids = range(_LAST_EVENT_ID + 1, 507)
+    await clean_pg_conn.executemany(
+        f'INSERT INTO "{module_pg_schema.schema_name}".job_events '
+        "(id, job_id, occurred_at, kind, detail) "
+        "VALUES ($1, $2, $3, $4, '{}'::jsonb)",
+        [
+            (event_id, seeded.jobs["alpha"], _EVENT_TIME, EVENT_KIND_STATE_CHANGE)
+            for event_id in extra_event_ids
+        ],
+    )
+    statements = sql_render(module_pg_schema.schema_name)
+
+    plan = await _explain(
+        clean_pg_conn,
+        statements.latest_event_id,
+        "'1 second'",
+        analyze=True,
+    )
+
+    def _rows_inspected(node: dict[str, Any]) -> int:
+        return (int(node.get("Actual Rows", 0)) + int(node.get("Rows Removed by Filter", 0))) * int(
+            node.get("Actual Loops", 1)
+        )
+
+    event_nodes = [node for node in _plan_nodes(plan) if node.get("Relation Name") == "job_events"]
+    assert event_nodes, f"the anchor never read job_events: {plan}"
+
+    anchor_nodes = [node for node in event_nodes if node.get("Index Name") == "job_events_pkey"]
+    assert anchor_nodes, f"the startup anchor is not served by job_events_pkey: {plan}"
+    for node in anchor_nodes:
+        assert node.get("Scan Direction") == "Backward", (
+            "the startup anchor must scan the primary key backward (newest "
+            f"first), or a wide margin reads the whole index forward: {plan}"
+        )
+    anchor_rows = [_rows_inspected(node) for node in anchor_nodes]
+    assert max(anchor_rows) <= 2, (
+        "the startup anchor walked the retained backlog instead of stopping "
+        "at the first row older than the margin: per-node rows inspected "
+        f"{anchor_rows}; plan: {plan}"
+    )
+
+    # The held-back ceiling probe: one arm per retention slice, each a
+    # heap-level scan of job_events. The deletable slice (where the
+    # retained backlog lives) must be an occurred_at range scan on
+    # job_events_occurred_at_idx - the Index Cond is the boundary that
+    # keeps it to the margin's rows, and a volatile cutoff or a min()
+    # rewrite would drop it and read the whole slice. The outbox arm must
+    # use one of its two partial indexes - both contain outbox rows only,
+    # so either is bounded by the outbox retention cap, the same bound
+    # poll_reclaim_events' own ceiling probe accepts. A primary-key or
+    # table scan in either arm is the retained backlog walking back into
+    # every subscriber's startup.
+    probe_arms = [node for node in event_nodes if node.get("Index Name") != "job_events_pkey"]
+    assert probe_arms, f"the held-back ceiling probe never read job_events: {plan}"
+    allowed_probe_indexes = {
+        "job_events_occurred_at_idx",
+        "job_events_reclaim_idx",
+        "job_events_reclaim_age_idx",
+    }
+    for arm in probe_arms:
+        assert _index_names(arm) <= allowed_probe_indexes, (
+            "the held-back ceiling probe left the per-slice partial indexes "
+            f"({_index_names(arm)}): {plan}"
+        )
+
+    deletable_arms = [
+        arm
+        for arm in probe_arms
+        if _node_holds(arm, lambda node: node.get("Index Name") == "job_events_occurred_at_idx")
+    ]
+    assert deletable_arms, (
+        f"the deletable slice's probe does not scan job_events_occurred_at_idx: {plan}"
+    )
+    assert any(
+        _node_holds(arm, lambda node: "occurred_at" in str(node.get("Index Cond", "")))
+        for arm in deletable_arms
+    ), (
+        "the deletable slice's probe lost its occurred_at index boundary and "
+        f"would read the whole retained slice: {plan}"
+    )
+
+    probe_rows = [_rows_inspected(node) for arm in probe_arms for node in _plan_nodes(arm)]
+    assert probe_rows and max(probe_rows) <= 2, (
+        "the held-back ceiling probe read past the in-margin rows: "
+        f"per-node rows inspected {probe_rows}; plan: {plan}"
+    )

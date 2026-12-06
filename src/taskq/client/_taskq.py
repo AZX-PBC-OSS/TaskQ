@@ -85,8 +85,8 @@ from taskq.batch import BatchHandle, BatchSummary, EnqueueItem
 from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._actors import ActorsClient
 from taskq.client._event_cursor import (
+    RetentionGapGate,
     maybe_probe_visibility_risk,
-    poll_durable_events,
 )
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
@@ -592,7 +592,8 @@ class TaskQ:
         :data:`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, default
         2s). It is passed through to the constructed backend as the
         default for ``poll_reclaim_events`` (where it also bounds the
-        NOTIFY catch-up retry) and ``poll_job_events``. Must match
+        NOTIFY catch-up retry), ``poll_job_events``, and
+        ``latest_event_id``. Must match
         whatever margin the worker fleet's sweep-adjacent backend uses:
         the margin's correctness depends on writer transaction duration,
         not reader preference, so a client that widens it alone only
@@ -740,8 +741,8 @@ class TaskQ:
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
         self._poll_timeout = poll_timeout
-        # Passed through as the constructed PostgresBackend's default for both
-        # poll_reclaim_events and poll_job_events. Must match the worker
+        # Passed through as the constructed PostgresBackend's default for
+        # poll_reclaim_events, poll_job_events, and latest_event_id. Must match the worker
         # fleet's margin: correctness depends on writer transaction duration,
         # not reader preference.
         self._reclaim_event_visibility_delay = reclaim_event_visibility_delay
@@ -1802,13 +1803,17 @@ class TaskQ:
         is incomplete, not which slice lost a row), and it closes the
         silent-loss hole -- a consumer lagging past the horizon
         would otherwise skip to live with no error on either side, free to
-        believe it saw everything.  A fresh watcher (``after_id=0``) is a
-        new tail and never raises; a cursor at or above the watermark
-        never raises, every deleted id was at or below a position the
-        consumer had already been delivered.  Size the retention period
-        against your slowest consumer's worst outage all the same: the
-        gate turns an over-long outage into a loud, actionable end, not
-        into a recovered feed.
+        believe it saw everything.  A fresh watcher (``after_id=0``) replays
+        from the oldest retained row and never raises at startup - the
+        watermark it first reads is its baseline - but a prune that lands
+        after the subscription started ends the stream even while its
+        cursor is still ``0``, the first post-startup event must not be
+        silently skipped; a cursor at or above the watermark never raises,
+        every deleted id was at or below a position the consumer had
+        already been delivered.  Size the retention
+        period against your slowest consumer's worst outage all the same: the
+        gate turns an over-long outage into a loud, actionable end, not into a
+        recovered feed.
 
         Shutdown and backpressure
         -------------------------
@@ -1888,7 +1893,7 @@ class TaskQ:
         kinds: Sequence[str] | None = None,
         actors: Sequence[str] | None = None,
         queues: Sequence[str] | None = None,
-        job_ids: Sequence[JobId] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
         poll_interval: float = 1.0,
         batch_size: int = DEFAULT_EVENT_POLL_LIMIT,
         visibility_delay: timedelta | None = None,
@@ -1901,9 +1906,12 @@ class TaskQ:
         documents heartbeat misses and progress for future or third-party
         writers), filterable by ``kinds``, ``actors``, ``queues`` and
         ``job_ids``, resumable from a persisted ``event_id``
-        (``0`` replays from the oldest retained event, ``"latest"`` tails
-        from now). Pure polling through the client's backend pool - no
-        ``LISTEN`` connection - with full batches drained immediately.
+        (``0`` replays from the oldest retained event; ``"latest"`` anchors
+        at the newest event id older than the visibility-delay margin — or
+        the prune watermark when higher — so startup may replay up to one
+        margin of recent events under the at-least-once contract). Pure
+        polling through the client's backend pool - no ``LISTEN``
+        connection - with full batches drained immediately.
 
         Delegates to :func:`taskq.events.watch_events`; see it for the
         delivery, retention-gap and visibility-delay contracts.
@@ -1914,7 +1922,9 @@ class TaskQ:
             Called before ``tq.open()`` or outside an ``async with`` block.
         ValueError
             ``after_id``, ``poll_interval``, ``batch_size`` or
-            ``visibility_delay`` is out of range; raised before any polling.
+            ``visibility_delay`` is out of range, or ``job_ids`` holds a
+            non-``UUID`` value or an unparseable UUID string; raised before
+            any polling.
         EventRetentionGapError
             The cursor sits behind the event-prune watermark.
         """
@@ -2069,19 +2079,19 @@ async def _watch_reclaims_poll(
     immediately (no sleep between pages), so a consumer resuming far
     behind catches up at query speed.
 
-    Every poll goes through
-    :func:`~taskq.client._event_cursor.poll_durable_events`, so the
+    Every poll goes through the subscription's
+    :class:`~taskq.client._event_cursor.RetentionGapGate`, so the
     retention-gap gate opens - and closes, against a sweep that commits
     mid-poll - around each scan: a cursor the event-prune watermark has
-    passed ends the stream with :class:`EventRetentionGapError` before
-    anything is delivered, never a silent skip to live.
+    passed ends the stream with
+    :class:`~taskq.exceptions.EventRetentionGapError` before anything is
+    delivered, never a silent skip to live.
     """
     cursor = after_id
     last_risk_probe = asyncio.get_running_loop().time()
+    gate = RetentionGapGate(client, stream_name=_RECLAIMS_STREAM_NAME)
     while True:
-        events = await poll_durable_events(
-            client, cursor, _reclaim_page_reader(client), stream_name=_RECLAIMS_STREAM_NAME
-        )
+        events = await gate.poll(cursor, _reclaim_page_reader(client))
         if events:
             for evt in events:
                 cursor = evt.event_id
@@ -2114,7 +2124,8 @@ immediately, see :func:`_watch_reclaims_pg`."""
 
 
 def _reclaim_page_reader(client: JobsClient) -> Callable[[int], Awaitable[list[EventRow]]]:
-    """The ``watch_reclaims`` page read, bound for ``poll_durable_events``.
+    """The ``watch_reclaims`` page read, bound for the retention-gap gate's
+    poll.
 
     The limit is passed explicitly (rather than relying on the protocol
     default) so every transport can detect a *full* batch and drain it by
@@ -2125,6 +2136,7 @@ def _reclaim_page_reader(client: JobsClient) -> Callable[[int], Awaitable[list[E
 
 async def _catch_up_after_notify(
     client: JobsClient,
+    gate: RetentionGapGate,
     cursor: int,
     visibility_delay: timedelta = RECLAIM_EVENT_VISIBILITY_DELAY,
 ) -> AsyncGenerator[EventRow, None]:
@@ -2137,25 +2149,21 @@ async def _catch_up_after_notify(
     transaction is taking longer than the margin assumes, in which case
     the caller's normal poll_timeout cadence takes back over.
 
+    *gate* is the caller's subscription gate, shared so the catch-up's
+    polls count on the same replay baseline the caller's own polls do.
     *visibility_delay* must match the value used by
     ``backend.poll_reclaim_events`` so the catch-up retries for exactly
     as long as the trailing watermark holds rows back. The default falls
     back to ``RECLAIM_EVENT_VISIBILITY_DELAY`` for standalone use.
 
     Every retry opens on the same retention-gap gate every other delivery
-    path runs (:func:`~taskq.client._event_cursor.poll_durable_events`), so a
-    NOTIFY wake cannot deliver past a horizon the caller's own next
-    iteration would have refused.
+    path runs, so a NOTIFY wake cannot deliver past a horizon the caller's
+    own next iteration would have refused.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + visibility_delay.total_seconds()
     while loop.time() < deadline:
-        events = await poll_durable_events(
-            client,
-            cursor,
-            partial(client.backend.poll_reclaim_events),
-            stream_name=_RECLAIMS_STREAM_NAME,
-        )
+        events = await gate.poll(cursor, _reclaim_page_reader(client))
         if events:
             for evt in events:
                 cursor = evt.event_id
@@ -2263,6 +2271,10 @@ async def _watch_reclaims_pg(
     wake = asyncio.Event()
     channel = wake_channel(schema)
     cursor = after_id
+    # One gate per subscription: the degraded poll loops and the NOTIFY
+    # catch-up below share it, so every delivery path of this generator
+    # counts on the same replay baseline.
+    gate = RetentionGapGate(client, stream_name=_RECLAIMS_STREAM_NAME)
     owns_conn = listen_conn is None
     last_risk_probe = asyncio.get_running_loop().time()
 
@@ -2326,12 +2338,7 @@ async def _watch_reclaims_pg(
                         last_risk_probe = await maybe_probe_visibility_risk(
                             client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
                         )
-                        events = await poll_durable_events(
-                            client,
-                            cursor,
-                            _reclaim_page_reader(client),
-                            stream_name=_RECLAIMS_STREAM_NAME,
-                        )
+                        events = await gate.poll(cursor, _reclaim_page_reader(client))
                         if events:
                             for evt in events:
                                 cursor = evt.event_id
@@ -2348,12 +2355,7 @@ async def _watch_reclaims_pg(
                     last_risk_probe = await maybe_probe_visibility_risk(
                         client, last_risk_probe, stream_name=_RECLAIMS_STREAM_NAME
                     )
-                    events = await poll_durable_events(
-                        client,
-                        cursor,
-                        _reclaim_page_reader(client),
-                        stream_name=_RECLAIMS_STREAM_NAME,
-                    )
+                    events = await gate.poll(cursor, _reclaim_page_reader(client))
                     if events:
                         for evt in events:
                             cursor = evt.event_id
@@ -2412,9 +2414,7 @@ async def _watch_reclaims_pg(
                     )
                     break
                 continue
-            events = await poll_durable_events(
-                client, cursor, _reclaim_page_reader(client), stream_name=_RECLAIMS_STREAM_NAME
-            )
+            events = await gate.poll(cursor, _reclaim_page_reader(client))
             if events:
                 for evt in events:
                     cursor = evt.event_id
@@ -2455,7 +2455,7 @@ async def _watch_reclaims_pg(
                 # ``async for`` would abandon the catch-up generator
                 # suspended at its yield for the GC's asyncgen finalizer.
                 async with contextlib.aclosing(
-                    _catch_up_after_notify(client, cursor, visibility_delay=visibility_delay)
+                    _catch_up_after_notify(client, gate, cursor, visibility_delay=visibility_delay)
                 ) as catch_up:
                     async for evt in catch_up:
                         cursor = evt.event_id

@@ -22,23 +22,33 @@ No ``LISTEN`` registration and no dedicated connection: every read goes
 through the client's existing backend pool, so any number of subscribers can
 sit behind a transaction-pooling proxy and a stopped subscriber returns its
 checkout immediately. When caught up the feed costs one bounded event-page
-scan per ``poll_interval``, plus two singleton prune-watermark reads once the
-cursor is above ``0`` on backends with the retention gate. A batch that fills
-``batch_size`` is re-polled immediately, so a consumer resuming far behind
-catches up at query speed instead of at one batch per interval.
+scan per ``poll_interval``, plus two singleton prune-watermark reads on
+backends with the retention gate - a replay at cursor ``0`` included, so a
+post-startup prune cannot pass its first undelivered event silently. A batch
+that fills ``batch_size`` is re-polled immediately, so a consumer resuming
+far behind catches up at query speed instead of at one batch per interval.
 
 Cursor modes
 ------------
-``after_id="latest"`` (the default) starts at the tail: the current
-``GREATEST(MAX(id), pruned_through_id)`` is snapshotted once when iteration
-starts, so only events written afterwards are delivered. ``after_id=0``
-replays from the oldest retained event. ``after_id=N > 0`` resumes a
-persisted cursor.
+``after_id="latest"`` (the default) starts at the tail: the newest event id
+older than the visibility-delay margin (or ``pruned_through_id`` when higher)
+is snapshotted once when iteration starts. Ids are allocated at INSERT time
+but commit out of order, so anchoring at the raw newest id would permanently
+skip a lower-id writer that commits after the snapshot; anchoring behind the
+same margin the scan applies keeps the startup cursor below that writer's
+row, at the cost of replaying up to one visibility margin (2 s by default) of
+recent history under the at-least-once contract. The anchor also carries the
+scan's held-back ceiling: it never advances past a still-held-back lower id,
+so a clock step-back that inverts a commit's ``(occurred_at, id)`` pair
+delays the anchor rather than skipping that row forever.
+``after_id=0`` replays from the oldest retained event. ``after_id=N > 0``
+resumes a persisted cursor.
 
 Filters
 -------
 ``kinds``, ``actors``, ``queues`` and ``job_ids`` narrow the feed; ``None``
-means unfiltered on that dimension, a bare string is one filter value, and an
+means unfiltered on that dimension, a bare value (a string, or for
+``job_ids`` a ``JobId``/``UUID`` or UUID string) is one filter value, and an
 empty collection matches nothing. ``actors``/``queues`` are attributes of the
 owning job, resolved through its
 ``jobs`` row by primary key on the bounded batch, and only when one of the
@@ -59,7 +69,10 @@ cascades them away with their job; both record the highest deleted id in the
 event-prune watermark. A cursor strictly behind that watermark has lost
 events no poll can refill, so the feed ends with
 :class:`~taskq.exceptions.EventRetentionGapError` before yielding anything
-rather than silently skipping to live.
+rather than silently skipping to live. A replay (``after_id=0``) is exempt
+only at startup: the watermark it first reads is its floor, and a prune that
+advances past that floor while the replay is still at cursor ``0`` - or past
+its advanced cursor later - ends the feed the same way.
 
 *Late-committing writers.* Ids are allocated at INSERT time but commit out of
 order, so a ``job_events`` writer transaction open longer than the
@@ -78,6 +91,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Literal
+from uuid import UUID
 
 from taskq.backend._protocol import (
     DEFAULT_EVENT_POLL_LIMIT,
@@ -88,9 +102,9 @@ from taskq.backend._protocol import (
     EVENT_KIND_STATE_CHANGE,
     EventKind,
     EventRow,
-    JobId,
+    normalize_event_job_id_filter,
 )
-from taskq.client._event_cursor import maybe_probe_visibility_risk, poll_durable_events
+from taskq.client._event_cursor import RetentionGapGate, maybe_probe_visibility_risk
 from taskq.exceptions import EventRetentionGapError
 
 if TYPE_CHECKING:
@@ -122,7 +136,7 @@ async def watch_events(
     kinds: Sequence[str] | None = None,
     actors: Sequence[str] | None = None,
     queues: Sequence[str] | None = None,
-    job_ids: Sequence[JobId] | None = None,
+    job_ids: Sequence[UUID | str] | UUID | str | None = None,
     poll_interval: float = 1.0,
     batch_size: int = DEFAULT_EVENT_POLL_LIMIT,
     visibility_delay: timedelta | None = None,
@@ -135,47 +149,70 @@ async def watch_events(
 
     Args:
         tq: The open client whose backend pool every poll reads through.
-        after_id: Where to start. ``"latest"`` snapshots the tail when
-            iteration starts and delivers only later events; ``0`` replays
-            from the oldest retained event; ``N > 0`` resumes a persisted
-            cursor.
+        after_id: Where to start. ``"latest"`` anchors at the newest event
+            id older than the visibility-delay margin (or the prune
+            watermark when higher) when iteration starts, so a
+            late-committing lower id is delivered rather than permanently
+            skipped — at the cost of replaying up to one margin of recent
+            history; ``0`` replays from the oldest retained event; ``N > 0``
+            resumes a persisted cursor.
         kinds: Accept only these ``job_events.kind`` values.
         actors: Accept only events of jobs owned by these actors.
         queues: Accept only events of jobs in these queues.
-        job_ids: Accept only events of these jobs.
+        job_ids: Accept only events of these jobs — a ``JobId``/``UUID``
+            or UUID string each, singly or as a sequence.
         poll_interval: Seconds to wait between polls while caught up.
         batch_size: Rows per poll; a full batch is drained immediately.
         visibility_delay: Trailing-watermark margin held back from the scan
-            (backend default, 2 s, when ``None``); see the module docstring.
+            and from the ``"latest"`` startup anchor (backend default, 2 s,
+            when ``None``); see the module docstring.
 
     Raises:
         RuntimeError: The client is not open (``await tq.open()`` /
             ``async with TaskQ(...)``).
         ValueError: *after_id* is not ``"latest"`` or a non-negative integer,
             *poll_interval* is not a positive finite number of seconds,
-            *batch_size* is not positive, or *visibility_delay* is negative.
-            Raised at the first iteration, before any polling.
+            *batch_size* is not positive, *visibility_delay* is negative, or
+            *job_ids* holds a non-``UUID`` value or an unparseable UUID
+            string. Raised at the first iteration, before any polling.
         EventRetentionGapError: The cursor fell behind the event-prune
-            watermark, so retention deleted events that were never delivered.
+            watermark, so retention deleted events that were never delivered
+            - for a replay (``after_id=0``) that includes a prune landing
+            after the subscription started while its cursor is still ``0``.
             Raised before the surviving events are yielded: the feed ends
             loudly instead of skipping to live.
     """
     start_cursor = _parse_start_cursor(after_id)
     _validate_poll_settings(poll_interval, batch_size, visibility_delay)
+    # Normalized once at entry, before the startup query: an invalid filter
+    # fails closed before any pool checkout, and the per-tick polls bind the
+    # already-typed values instead of re-parsing caller input every page.
+    job_id_filter = normalize_event_job_id_filter(job_ids)
     backend = tq.backend
-    cursor = await backend.latest_event_id() if start_cursor is None else start_cursor
+    cursor = (
+        await backend.latest_event_id(visibility_delay=visibility_delay)
+        if start_cursor is None
+        else start_cursor
+    )
     next_page = partial(
         backend.poll_job_events,
         kinds=kinds,
         actors=actors,
         queues=queues,
-        job_ids=job_ids,
+        job_ids=job_id_filter,
         limit=batch_size,
         visibility_delay=visibility_delay,
     )
     last_risk_probe = asyncio.get_running_loop().time()
+    gate = RetentionGapGate(
+        tq,
+        stream_name=_STREAM_NAME,
+        # A latest snapshot on a never-written log is cursor 0, but it is
+        # a subscribed tail, not replay: retention must still fail visible.
+        check_cursor_zero=start_cursor is None,
+    )
     while True:
-        page = await poll_durable_events(tq, cursor, next_page, stream_name=_STREAM_NAME)
+        page = await gate.poll(cursor, next_page)
         for event in page.events:
             yield event
         # The page's cursor covers the whole visible raw window (not just the

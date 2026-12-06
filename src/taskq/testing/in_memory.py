@@ -523,7 +523,7 @@ class InMemoryBackend:
         kinds: Sequence[str] | None = None,
         actors: Sequence[str] | None = None,
         queues: Sequence[str] | None = None,
-        job_ids: Sequence[JobId] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
         limit: int = DEFAULT_EVENT_POLL_LIMIT,
         visibility_delay: timedelta | None = None,
     ) -> EventBatch:
@@ -538,8 +538,8 @@ class InMemoryBackend:
             visibility_delay=visibility_delay,
         )
 
-    async def latest_event_id(self) -> int:
-        return await _latest_event_id(self)
+    async def latest_event_id(self, *, visibility_delay: timedelta | None = None) -> int:
+        return await _latest_event_id(self, visibility_delay=visibility_delay)
 
     async def event_prune_watermark(self) -> int:
         """The twin's event-prune watermark (PG:
@@ -547,8 +547,8 @@ class InMemoryBackend:
         the prune simulation's cascade arm
         (``testing._runner.archive_terminal_jobs``); no sweep on this
         backend deletes events any other way, so no other writer exists.
-        watch_reclaims' gap gate reads this through the same
-        getattr-probe it applies to the PG backend.
+        Both event streams' gap gates read this through the same
+        getattr-probe they apply to the PG backend.
         """
         return self._events_pruned_through
 
@@ -619,7 +619,10 @@ class InMemoryBackend:
         if error_class is not None:
             detail["error_class"] = error_class
         if worker_id is not None:
-            detail["worker_id"] = worker_id
+            # JSON-native, matching every PostgreSQL event writer (the
+            # detail column is jsonb; a raw UUID round-trips only on this
+            # backend and would diverge consumer serialization).
+            detail["worker_id"] = str(worker_id)
         detail.update(extra_detail)
         self._events.append(
             EventRow(

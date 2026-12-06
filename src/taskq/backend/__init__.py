@@ -44,6 +44,9 @@ from taskq.backend._protocol import (
     LongRunningJobEventsWriter,
     ScheduleRecord,
     SnoozeOutcome,
+    normalize_event_job_id_filter,
+    normalize_event_string_filter,
+    validate_event_poll_bounds,
 )
 from taskq.backend.statemachine import (
     ACTIVE_STATUSES,
@@ -117,4 +120,7 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "decode_cursor",
     "encode_batch_cursor",
     "encode_cursor",
+    "normalize_event_job_id_filter",
+    "normalize_event_string_filter",
+    "validate_event_poll_bounds",
 ]

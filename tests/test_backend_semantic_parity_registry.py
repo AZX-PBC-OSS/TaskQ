@@ -160,9 +160,12 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "tests/test_attack_retention_gap_events_pg.py"
     ),
     "latest_event_id": (
-        "scalar read: both backends answer GREATEST(max(id), pruned) as the "
-        "int startup watermark - no selection or ordering decision either "
-        "could make differently. The value is pinned end to end in "
+        "scalar read: both backends answer GREATEST(newest id older than "
+        "the visibility-delay margin and below the lowest still-held-back "
+        "row, pruned) as the int startup watermark - the same margin and "
+        "held-back ceiling poll_job_events applies, so no selection either "
+        "backend could make differently. The value, the margin cutoff, and "
+        "the ceiling are pinned end to end in "
         "tests/test_events_poll_parity_pg.py"
     ),
     "subscribe_wake": "notification plumbing; returns no rows",

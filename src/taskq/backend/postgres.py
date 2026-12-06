@@ -356,8 +356,9 @@ class PostgresBackend:
      ``timedelta`` values used by :meth:`reclaim_expired_locks`.
 
      ``reclaim_event_visibility_delay`` is the default trailing-watermark
-     margin :meth:`poll_reclaim_events` and :meth:`poll_job_events` apply when
-     a caller does not pass an explicit ``visibility_delay``, see
+     margin :meth:`poll_reclaim_events`, :meth:`poll_job_events`, and
+     :meth:`latest_event_id` apply when a caller does not pass an explicit
+     ``visibility_delay``, see
      ``taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`` and
      ``WorkerSettings.reclaim_event_visibility_delay`` for the correctness
      assumption this encodes.
@@ -1018,7 +1019,7 @@ class PostgresBackend:
         kinds: Sequence[str] | None = None,
         actors: Sequence[str] | None = None,
         queues: Sequence[str] | None = None,
-        job_ids: Sequence[JobId] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
         limit: int = DEFAULT_EVENT_POLL_LIMIT,
         visibility_delay: timedelta | None = None,
     ) -> EventBatch:
@@ -1041,8 +1042,20 @@ class PostgresBackend:
             ),
         )
 
-    async def latest_event_id(self) -> int:
-        return await _latest_event_id(self._worker_pool, self._sql)
+    async def latest_event_id(self, *, visibility_delay: timedelta | None = None) -> int:
+        # The startup anchor sits behind the same writer margin the poll
+        # applies (the class docstring's reclaim_event_visibility_delay), so
+        # a lower-id writer that commits after the snapshot is delivered
+        # rather than permanently skipped.
+        return await _latest_event_id(
+            self._worker_pool,
+            self._sql,
+            visibility_delay=(
+                visibility_delay
+                if visibility_delay is not None
+                else self._reclaim_event_visibility_delay
+            ),
+        )
 
     async def event_prune_watermark(self) -> int:
         """The event-prune watermark: the highest ``job_events`` id any
@@ -1052,7 +1065,7 @@ class PostgresBackend:
         in the same transaction as the deletes by both deleters (the
         event-retention sweep's ``watermark`` CTE, the terminal prune's
         ``event_watermark`` CTE for the events its ``DELETE FROM jobs``
-        cascades away). ``watch_reclaims``' transports read this on every
+        cascades away). Both event streams' transports read this on every
         poll and fail visible (:class:`~taskq.exceptions.EventRetentionGapError`)
         when the consumer's persisted cursor sits strictly behind it.
 

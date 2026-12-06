@@ -22,6 +22,7 @@ import pytest
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
     BatchFilter,
+    BatchRow,
     EnqueueArgs,
     ErrorInfo,
     IdentityKey,
@@ -461,6 +462,45 @@ async def test_list_batches_rows_do_not_alias_storage() -> None:
     assert "injected" not in reread[0][0].metadata
 
 
+async def test_batch_row_nested_metadata_does_not_alias_storage() -> None:
+    """Mutating a nested container inside ``BatchRow.metadata`` returned by
+    ``get_batch``/``list_batches`` must never leak into stored batches.
+
+    No production writer populates nested batch metadata (``create_batch``
+    stores ``{}`` on the twin and the PG batch SQL never writes the
+    column), so the twin's batch store is seeded directly - the same
+    fixture technique the parity suite uses - to pin the copy contract the
+    column's shape needs the day a writer appears."""
+    backend = _make_backend()
+    batch_id = new_uuid()
+    backend._batches[batch_id] = BatchRow(  # pyright: ignore[reportPrivateUsage]  # Why: no production writer seeds nested batch metadata; the store is the only seam that can.
+        id=batch_id,
+        queue="default",
+        status="active",
+        expected_size=2,
+        consecutive_failures=0,
+        failure_threshold=None,
+        finalizer_job_id=None,
+        originating_actor=None,
+        created_at=_START,
+        completed_at=None,
+        metadata={"nested": {"origin": "initial"}},
+    )
+
+    fetched = await backend.get_batch(batch_id)
+    assert fetched is not None
+    assert isinstance(fetched.metadata["nested"], dict)
+    fetched.metadata["nested"]["origin"] = "mutated"
+    listed = await backend.list_batches(BatchFilter())
+    assert listed
+    assert isinstance(listed[0][0].metadata["nested"], dict)
+    listed[0][0].metadata["nested"]["origin"] = "mutated"
+
+    reread = await backend.get_batch(batch_id)
+    assert reread is not None
+    assert reread.metadata == {"nested": {"origin": "initial"}}
+
+
 async def _failed_job_dead_letter(backend: InMemoryBackend) -> DeadLetterEntry:
     """Drive a real terminal failure so the capture seam creates the entry."""
     job = await backend.enqueue(_args())
@@ -509,3 +549,95 @@ async def test_list_dead_letters_rows_do_not_alias_storage() -> None:
 
     reread = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
     assert len(reread.entries) == 1
+
+
+async def test_job_row_nested_json_fields_do_not_alias_storage() -> None:
+    """PostgreSQL materialises a fresh JSON tree per read, so mutating a
+    nested container inside ``payload``, ``metadata``, ``progress_state``, or
+    ``result`` on a returned ``JobRow`` must never corrupt stored state."""
+    backend = _make_backend()
+    row = await backend.enqueue(
+        _args(
+            payload={"nested": {"value": 1}},
+            metadata={"nested": {"tag": "initial"}},
+        )
+    )
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    assert len(claimed) == 1
+    await backend.mark_succeeded(
+        row.id,
+        worker_id,
+        {"nested": {"items": [1, 2]}},
+        progress_seq=1,
+        progress_state={"nested": {"step": 1}},
+        attempt=1,
+        claim_epoch=1,
+    )
+
+    first = await backend.get(row.id)
+    assert first is not None
+    assert isinstance(first.payload["nested"], dict)
+    assert isinstance(first.metadata["nested"], dict)
+    assert isinstance(first.progress_state["nested"], dict)
+    assert first.result is not None and isinstance(first.result["nested"], dict)
+
+    first.payload["nested"]["value"] = 999
+    first.metadata["nested"]["tag"] = "mutated"
+    first.progress_state["nested"]["step"] = 999
+    first.result["nested"]["items"].append(999)
+
+    reread = await backend.get(row.id)
+    assert reread is not None
+    assert reread.payload == {"nested": {"value": 1}}
+    assert reread.metadata == {"nested": {"tag": "initial"}}
+    assert reread.progress_state == {"nested": {"step": 1}}
+    assert reread.result == {"nested": {"items": [1, 2]}}
+
+
+async def test_attempt_row_nested_metadata_does_not_alias_storage() -> None:
+    """Mutating a nested container inside ``AttemptRow.metadata`` returned by
+    ``get_attempts`` must never leak into stored attempts."""
+    from taskq.backend._protocol import AttemptRow
+
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+    worker_id = new_uuid()
+    await backend.write_attempt(
+        AttemptRow(
+            job_id=row.id,
+            attempt=1,
+            started_at=_START,
+            finished_at=_START,
+            outcome="succeeded",
+            error_class=None,
+            error_message=None,
+            error_traceback=None,
+            duration_ms=1,
+            worker_id=worker_id,
+            metadata={"nested": {"origin": "initial"}},
+        )
+    )
+
+    attempts = await backend.get_attempts(row.id)
+    assert len(attempts) == 1
+    assert isinstance(attempts[0].metadata["nested"], dict)
+    attempts[0].metadata["nested"]["origin"] = "mutated"
+
+    reread = await backend.get_attempts(row.id)
+    assert reread[0].metadata == {"nested": {"origin": "initial"}}
+
+
+async def test_schedule_record_nested_metadata_does_not_alias_storage() -> None:
+    """Mutating a nested container inside ``ScheduleRecord.metadata`` returned
+    by ``list_schedules`` must never leak into stored schedules."""
+    backend = _make_backend()
+    await backend.create_schedule(_schedule_args({"nested": {"origin": "initial"}}))
+
+    listed = await backend.list_schedules(actor="sched_actor")
+    assert len(listed) == 1
+    assert isinstance(listed[0].metadata["nested"], dict)
+    listed[0].metadata["nested"]["origin"] = "mutated"
+
+    reread = await backend.list_schedules(actor="sched_actor")
+    assert reread[0].metadata == {"nested": {"origin": "initial"}}

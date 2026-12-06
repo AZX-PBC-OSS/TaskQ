@@ -216,11 +216,15 @@ class Backend(Protocol):
         kinds: Sequence[str] | None = None,
         actors: Sequence[str] | None = None,
         queues: Sequence[str] | None = None,
-        job_ids: Sequence[JobId] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
         limit: int = 100,
         visibility_delay: timedelta | None = None,
     ) -> EventBatch: ...  # one bounded forward page; jobs joined only for actor/queue filters
-    async def latest_event_id(self) -> int: ...  # GREATEST(max(job_events.id), pruned_through_id)
+    async def latest_event_id(
+        self,
+        *,
+        visibility_delay: timedelta | None = None,
+    ) -> int: ...  # startup watermark: GREATEST(newest id older than the margin and below the lowest held-back row, pruned_through_id)
 
     # Cancel signals
     async def write_cancel_request(self, job_id: JobId, reason: str | None) -> bool: ...
@@ -618,8 +622,8 @@ cadence, logging `watch-events-visibility-delay-at-risk`.
 **Retention gaps, and why one check is not enough.** Event retention deletes
 by age and the terminal prune cascades events away with their job; both
 record the highest deleted id in `job_events_prune_state.pruned_through_id`,
-in the same transaction as the delete. A consumer cursor strictly below that
-bound has lost events no poll can refill, so the stream ends with
+in the same transaction as the delete. A resumed or live-tail cursor strictly
+below that bound has lost events no poll can refill, so the stream ends with
 `EventRetentionGapError` (`taskq.client._event_cursor`) rather than skipping
 to live. Checking the watermark once *before* the scan is not sufficient: a
 sweep committing between the check and the scan deletes rows the scan then
@@ -627,8 +631,14 @@ never sees, and the consumer advances its cursor over the hole with no error
 anywhere. The poll therefore reads the watermark again after the scan and
 compares it against the **pre-poll** cursor, refusing the page — before a
 single event is delivered or the cursor moves — when the horizon passed it.
-Both reads are single-row reads of the prune-state singleton, and a fresh
-tail (`cursor == 0`) never raises, because nothing was ever delivered to it.
+Both reads are single-row reads of the prune-state singleton. An explicit
+replay (`after_id=0`) reads them too: the watermark as of its first read is
+its baseline (whatever retention deleted before the subscription started
+took rows the consumer never asked for), and an advance above that baseline
+while the cursor is still `0` — a post-startup prune passing the replay's
+first undelivered event — ends the stream rather than skipping silently; a
+`"latest"` subscriber whose startup snapshot is `0` is gated the same way,
+because its zero is a subscribed tail, not a replay.
 
 **Worked example: fan-out completion.** The motivating use case: a
 producer fans out N jobs and must fire a callback when *all* of them

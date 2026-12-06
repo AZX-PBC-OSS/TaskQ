@@ -112,6 +112,7 @@ __all__ = [
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "normalize_event_job_id_filter",
     "normalize_event_string_filter",
     "parse_batch_status",
     "parse_cancel_phase",
@@ -119,6 +120,7 @@ __all__ = [
     "parse_retry_kind",
     "validate_denial_reason",
     "validate_event_poll_bounds",
+    "validate_event_visibility_delay",
     "validate_snooze_outcome",
 ]
 
@@ -209,10 +211,15 @@ __all__ = [
 #     the bump rule covers.
 #     poll_job_events and latest_event_id added (required), the general
 #     job_events cursor. A pre-v3 implementation lacks both, so a consumer
-#     call raises AttributeError (loud, not silent). EventRow.kind widened
-#     from a two-value Literal to the column's own ``text`` (EventKind = str)
-#     in the same change: a reader written against the old annotation is not
-#     misled, it simply knows less about the column than the column allows.
+#     call raises AttributeError (loud, not silent). latest_event_id gained
+#     the ``visibility_delay`` keyword (defaulting to the backend's own
+#     margin) in the same unreleased batch: the startup anchor sits behind
+#     the same visibility margin the poll applies, so a late-committing
+#     lower id is delivered rather than permanently skipped. EventRow.kind
+#     widened from a two-value Literal to the column's own ``text``
+#     (EventKind = str) in the same change: a reader written against the old
+#     annotation is not misled, it simply knows less about the column than
+#     the column allows.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1277,6 +1284,69 @@ def normalize_event_string_filter(values: Sequence[str]) -> Sequence[str]:
     return (values,) if isinstance(values, str) else values
 
 
+def normalize_event_job_id_filter(
+    job_ids: Sequence[UUID | str] | UUID | str | None,
+) -> tuple[JobId, ...] | None:
+    """Normalize a ``job_ids`` event filter to ``JobId`` values, or ``None``.
+
+    Shared by ``watch_events`` and both backends' ``poll_job_events`` so the
+    same caller input reaches storage as the same typed filter everywhere:
+    a bare ``UUID`` (including ``JobId``) or a bare UUID ``str`` is one
+    filter value — never character-split, and a bare ``JobId`` is exactly
+    as legal as its string form — and a sequence or iterable of them is
+    the filter set. An empty collection stays empty (matches nothing).
+    Everything else — ``bytes``/``bytearray``, a non-UUID/non-string
+    element, an unparseable UUID string, or a non-iterable such as ``int``
+    — raises ``ValueError`` naming ``job_ids`` before either backend
+    touches storage, instead of failing at driver bind time on PostgreSQL
+    while the in-memory mirror silently matches nothing.
+    """
+    if job_ids is None:
+        return None
+    if isinstance(job_ids, (bytes, bytearray)):
+        raise ValueError(
+            f"job_ids must be a UUID, a UUID string, or a sequence of them; "
+            f"bytes are not accepted, got {job_ids!r}"
+        )
+    if isinstance(job_ids, UUID):
+        return (JobId(job_ids),)
+    if isinstance(job_ids, str):
+        return (JobId(_parse_job_id_value(job_ids)),)
+    try:
+        values = tuple(job_ids)
+    except TypeError as exc:
+        raise ValueError(
+            f"job_ids must be a UUID, a UUID string, or a sequence of them; "
+            f"a single value must not be passed as {type(job_ids).__name__!r}"
+        ) from exc
+    return tuple(JobId(_parse_job_id_value(value)) for value in values)
+
+
+def _parse_job_id_value(value: object) -> UUID:
+    """One ``job_ids`` element as a ``UUID``, or the ValueError that names it."""
+    if isinstance(value, UUID):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"job_ids must contain UUID or UUID-string values, got {value!r}")
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise ValueError(f"job_ids contains a malformed UUID string: {value!r}") from exc
+
+
+def validate_event_visibility_delay(visibility_delay: timedelta | None) -> timedelta:
+    """Reject a negative *visibility_delay*; return the effective delay.
+
+    Shared by :func:`validate_event_poll_bounds` and both backends'
+    ``latest_event_id`` so an unusable margin is refused identically,
+    with the same :data:`DEFAULT_EVENT_VISIBILITY_DELAY` defaulting when
+    ``None``, before either backend touches storage.
+    """
+    if visibility_delay is not None and visibility_delay < timedelta(0):
+        raise ValueError(f"visibility_delay must be >= 0, got {visibility_delay}")
+    return DEFAULT_EVENT_VISIBILITY_DELAY if visibility_delay is None else visibility_delay
+
+
 def validate_event_poll_bounds(
     after_id: int,
     limit: int,
@@ -1294,9 +1364,7 @@ def validate_event_poll_bounds(
         raise ValueError(f"after_id must be >= 0, got {after_id}")
     if limit <= 0:
         raise ValueError(f"limit must be > 0, got {limit}")
-    if visibility_delay is not None and visibility_delay < timedelta(0):
-        raise ValueError(f"visibility_delay must be >= 0, got {visibility_delay}")
-    return DEFAULT_EVENT_VISIBILITY_DELAY if visibility_delay is None else visibility_delay
+    return validate_event_visibility_delay(visibility_delay)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2587,7 +2655,7 @@ class Backend(Protocol):
         kinds: Sequence[str] | None = None,
         actors: Sequence[str] | None = None,
         queues: Sequence[str] | None = None,
-        job_ids: Sequence[JobId] | None = None,
+        job_ids: Sequence[UUID | str] | UUID | str | None = None,
         limit: int = DEFAULT_EVENT_POLL_LIMIT,
         visibility_delay: timedelta | None = None,
     ) -> EventBatch:
@@ -2602,14 +2670,16 @@ class Backend(Protocol):
         delayed rather than skipped.
 
         Filters are ``None`` (unfiltered on that dimension) or a
-        collection of accepted values; a bare string is one value rather
-        than a sequence of characters, and an EMPTY collection matches
-        nothing on both backends, matching the rule the dispatch seams
-        already follow. *actors* and *queues* are attributes of the
-        owning job, so a filtered read resolves them through the ``jobs``
-        row; the join is confined to the bounded page, and calls that do
-        not filter on either (including ``kinds``/``job_ids``-only calls)
-        never touch ``jobs``.
+        collection of accepted values; a bare value — a string for
+        *kinds*/*actors*/*queues*, a ``UUID``/``JobId`` or UUID string
+        for *job_ids* — is one value rather than a sequence of
+        characters, and an EMPTY collection matches nothing on both
+        backends, matching the rule the dispatch seams already follow.
+        *actors* and *queues* are attributes of the owning job, so a
+        filtered read resolves them through the ``jobs`` row; the join is
+        confined to the bounded page, and calls that do not filter on
+        either (including ``kinds``/``job_ids``-only calls) never touch
+        ``jobs``.
 
         Returns an :class:`EventBatch` whose ``next_cursor`` advances by
         the visible raw scan (not by the delivered rows) and whose
@@ -2617,25 +2687,45 @@ class Backend(Protocol):
         window that matches nothing therefore still advances and still
         drains, while a held-back row instead leaves ``has_more`` false.
 
-        Raises ``ValueError`` for ``after_id < 0``, ``limit <= 0``, or a
-        negative *visibility_delay*. Retention gaps are not detected
-        here: a backend cannot know what a caller's cursor means, so the
-        durability cursor layer in ``taskq.client._event_cursor`` gates
-        every delivered stream (see ``EventRetentionGapError``).
+        Raises ``ValueError`` for ``after_id < 0``, ``limit <= 0``, a
+        negative *visibility_delay*, or malformed *job_ids* (a
+        non-``UUID``/non-string element or an unparseable UUID string).
+        Retention gaps are not detected here: a backend cannot know what
+        a caller's cursor means, so the durability cursor layer in
+        ``taskq.client._event_cursor`` gates every delivered stream (see
+        ``EventRetentionGapError``).
         """
         ...
 
-    async def latest_event_id(self) -> int:
-        """The newest durable event cursor: ``GREATEST(max(id), pruned)``.
+    async def latest_event_id(
+        self,
+        *,
+        visibility_delay: timedelta | None = None,
+    ) -> int:
+        """The startup watermark a live-tail subscriber snapshots from
+        (``after_id="latest"``): ``GREATEST(newest eligible id, pruned)``.
 
-        The startup watermark a live-tail subscriber snapshots from
-        (``after_id="latest"``): the highest ``job_events.id`` still
-        stored, or the event-prune watermark when retention has emptied
-        the table, so a fresh tail on an emptied schema starts at the
-        horizon instead of at 0 (which would mean "replay everything
-        retained"). Reads the events table and the prune-state singleton
-        in one statement, i.e. one snapshot, so a concurrent sweep cannot
-        land between the two halves.
+        The newest ``job_events.id`` whose ``occurred_at`` is older than
+        *visibility_delay* — the backend-configured default when ``None``
+        — and strictly below the lowest still-held-back row (the same
+        ceiling :meth:`poll_job_events` caps its pages by, so a clock
+        step-back that inverts a commit's ``(occurred_at, id)`` pair
+        delays the anchor instead of skipping that row forever) — or the
+        event-prune watermark when retention has emptied the table or the
+        margin covers every stored row, so a fresh tail on an emptied
+        schema starts at the horizon instead of at 0 (which would mean
+        "replay everything retained"). Ids are allocated at INSERT time
+        but commit out of order, so anchoring at the raw newest id would
+        permanently skip a lower-id writer that commits after the
+        snapshot; anchoring behind the same visibility margin
+        :meth:`poll_job_events` holds back keeps the startup cursor below
+        that writer's row, at the cost of replaying up to one margin of
+        recent history under the at-least-once contract. Reads the events
+        table and the prune-state singleton in one statement, i.e. one
+        snapshot, so a concurrent sweep cannot land between the two
+        halves.
+
+        Raises ``ValueError`` for a negative *visibility_delay*.
         """
         ...
 

@@ -87,6 +87,15 @@ class EventRetentionGapError(TaskQError):
     instead of silently skipping to live and letting the consumer believe it
     saw everything.
 
+    The watermark is a maximum deleted id, not a contiguous deletion
+    boundary: the crash-reclaim outbox carve-out
+    (``RECLAIM_OUTBOX_RETENTION_MULTIPLIER``) and terminal-job cascade
+    pruning can both leave surviving rows below it. Repositioning the
+    consumer to ``pruned_through_id`` skips those survivors too, while
+    replaying from ``after_id=0`` re-reads every surviving row - which of
+    the two losses to accept is the operator's call, and the error's
+    fields carry both bounds.
+
     This makes a loss loud that silent polling would hide:
     no error is raised on either side, the poll simply returns the
     surviving rows and the consumer's ``async for`` read like a quiet fleet.
@@ -104,8 +113,10 @@ class EventRetentionGapError(TaskQError):
             default names the signal generically for a direct caller.
 
     Remediation: reposition the consumer past the watermark (accepting the
-    recorded loss) or size ``event_retention_period`` against the slowest
-    consumer's worst outage so the horizon cannot pass a live cursor.
+    recorded loss, and skipping its surviving rows too) or replay from
+    ``after_id=0`` (every surviving row); or size ``event_retention_period``
+    against the slowest consumer's worst outage so the horizon cannot pass
+    a live cursor.
     """
 
     def __init__(
@@ -117,11 +128,15 @@ class EventRetentionGapError(TaskQError):
         super().__init__(
             f"{stream_name} cursor {cursor} sits behind the event-prune "
             f"watermark {pruned_through_id}: event retention deleted events "
-            f"between the cursor and the horizon before they were delivered, "
-            f"the stream cannot refill the gap and will not silently skip to "
-            f"live. Reposition the consumer past the watermark (accepting the "
-            f"loss) or raise event_retention_period to keep the horizon from "
-            f"passing your slowest consumer"
+            f"between the cursor and the watermark before they were delivered. "
+            f"The watermark is the highest deleted id, not a contiguous "
+            f"boundary - the reclaim-outbox carve-out and terminal-job "
+            f"cascades can leave surviving events below it - so repositioning "
+            f"past it skips those survivors too, while replaying from 0 "
+            f"re-reads every surviving row. The stream cannot refill the gap "
+            f"and will not silently skip to live; raise "
+            f"event_retention_period to keep the horizon from passing your "
+            f"slowest consumer"
         )
 
 

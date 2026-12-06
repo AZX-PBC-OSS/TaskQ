@@ -13,7 +13,7 @@ on the in-memory twin (the same gate code the PG transports run):
   ``EventRetentionGapError`` before anything is delivered (no partial
   delivery, no skip to live);
 * a caught-up cursor (at or above the watermark) never raises;
-* a fresh watcher (``after_id=0``) is a new tail and never raises;
+* a fresh replay (``after_id=0``) does not raise on its initial read;
 * the backend-level poll itself stays silent (the gate lives at the
   stream layer, the cursor protocol's owner);
 * the prune simulation's cascade arm advances the watermark exactly as
@@ -326,10 +326,10 @@ class TestRetentionGapFailVisible:
             )
 
     async def test_fresh_watcher_after_id_zero_never_raises(self) -> None:
-        """``after_id=0`` is a new tail: nothing was ever delivered to this
-        consumer, so no event it received is behind the horizon. Raising
-        here would make a fresh watcher impossible on any schema that has
-        ever pruned."""
+        """``after_id=0`` starts a replay: nothing was delivered to this
+        consumer before its initial read, so an already-pruned schema must
+        not refuse it. Raising here would make replay impossible on any
+        schema that has ever pruned."""
         backend = _make_backend()
         # Watermark advanced by a prune with no consumer ever attached.
         await _make_crashed_job_with_reclaim_event(backend)
@@ -356,12 +356,14 @@ class TestRetentionGapFailVisible:
         backend = _make_backend()
         tq = _inject_poll_only_tq(backend)
 
-        from taskq.client._event_cursor import assert_no_retention_gap
+        from taskq.client._event_cursor import RetentionGapGate
 
         saved = InMemoryBackend.event_prune_watermark  # pyright: ignore[reportAttributeAccessUsage]
         try:
             InMemoryBackend.event_prune_watermark = None  # type: ignore[assignment]  # pyright: ignore[reportAttributeAccessUsage]
-            await assert_no_retention_gap(tq._client, 12345)  # pyright: ignore[reportPrivateUsage]  # must not raise
+            await RetentionGapGate(tq._client, stream_name="watch_reclaims").assert_no_gap(  # pyright: ignore[reportPrivateUsage]  # must not raise
+                12345
+            )
         finally:
             InMemoryBackend.event_prune_watermark = saved  # pyright: ignore[reportAttributeAccessUsage]
 
@@ -376,10 +378,10 @@ class TestConcurrentSweepDuringAPoll:
     """
 
     async def test_poll_refuses_the_page_a_sweep_committed_behind_it(self) -> None:
-        """The primitive re-reads the watermark after the scan against the
+        """The gate re-reads the watermark after the scan against the
         PRE-POLL cursor, so a sweep committing inside the poll window
         raises before the page is returned."""
-        from taskq.client._event_cursor import poll_durable_events
+        from taskq.client._event_cursor import RetentionGapGate
 
         backend = _make_backend()
         await _make_crashed_job_with_reclaim_event(backend)
@@ -395,31 +397,25 @@ class TestConcurrentSweepDuringAPoll:
             return page
 
         tq = _inject_poll_only_tq(backend)
+        gate = RetentionGapGate(tq._client, stream_name="watch_reclaims")  # pyright: ignore[reportPrivateUsage]
         with pytest.raises(EventRetentionGapError) as exc_info:
-            await poll_durable_events(
-                tq._client,  # pyright: ignore[reportPrivateUsage]
-                cursor,
-                _sweep_commits_during_the_scan,
-                stream_name="watch_reclaims",
-            )
+            await gate.poll(cursor, _sweep_commits_during_the_scan)
         assert exc_info.value.cursor == cursor
         assert exc_info.value.pruned_through_id == events[-1].event_id
 
     async def test_poll_returns_the_page_when_the_horizon_did_not_move(self) -> None:
         """The re-read is a guard, not a second gate: an unmoved watermark
         returns the scanned page untouched."""
-        from taskq.client._event_cursor import poll_durable_events
+        from taskq.client._event_cursor import RetentionGapGate
 
         backend = _make_backend()
         await _make_crashed_job_with_reclaim_event(backend)
         tq = _inject_poll_only_tq(backend)
 
-        page = await poll_durable_events(
+        page = await RetentionGapGate(
             tq._client,  # pyright: ignore[reportPrivateUsage]
-            0,
-            backend.poll_reclaim_events,
             stream_name="watch_reclaims",
-        )
+        ).poll(0, backend.poll_reclaim_events)
         assert [event.event_id for event in page] == [
             event.event_id
             for event in backend._events  # pyright: ignore[reportPrivateUsage]
@@ -428,7 +424,7 @@ class TestConcurrentSweepDuringAPoll:
     async def test_pre_check_refuses_without_scanning(self) -> None:
         """A cursor already behind the horizon fails before the scan is
         paid for - the fail-fast half of the pair."""
-        from taskq.client._event_cursor import poll_durable_events
+        from taskq.client._event_cursor import RetentionGapGate
 
         backend = _make_backend()
         scans = 0
@@ -442,12 +438,10 @@ class TestConcurrentSweepDuringAPoll:
         tq = _inject_poll_only_tq(backend)
 
         with pytest.raises(EventRetentionGapError):
-            await poll_durable_events(
+            await RetentionGapGate(
                 tq._client,  # pyright: ignore[reportPrivateUsage]
-                10,
-                _counting_scan,
                 stream_name="watch_reclaims",
-            )
+            ).poll(10, _counting_scan)
         assert scans == 0, "a cursor behind the horizon must not cost a scan"
 
     async def test_watch_reclaims_rechecks_the_watermark_after_its_scan(self) -> None:

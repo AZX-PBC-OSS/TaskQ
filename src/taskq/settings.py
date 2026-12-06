@@ -1926,7 +1926,7 @@ class WorkerSettings(TaskQSettings):
         "the same sweep deletes it at 100x this period "
         "(RECLAIM_OUTBOX_RETENTION_MULTIPLIER), so a short retention period "
         "bounds how far behind a lagging watch_reclaims consumer may run "
-        "before it silently misses events. Negative "
+        "before the stream ends with EventRetentionGapError. Negative "
         "values raise at settings load.",
     )
     event_retention_batch_size: int = Field(

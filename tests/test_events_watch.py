@@ -43,10 +43,16 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
-_SCHEMA = "taskq_test"
 _GRACE_TIMEOUT = 2.0
 """Upper bound for an operation that completes in milliseconds: a bound, not
 a pace. A stream that paces a drain instead of re-polling breaches it."""
+
+_MARGIN_CLEARANCE = timedelta(seconds=5)
+"""How far a ``"latest"`` fixture advances ``FakeClock`` past the default
+2 s visibility margin after seeding pre-subscription history: the startup
+anchor then skips that history (it sits outside the margin) exactly as a
+real fleet's does, while post-subscription writes are stamped at the
+later clock time."""
 
 _ALPHA = "watch_alpha"
 _BETA = "watch_beta"
@@ -70,7 +76,8 @@ def _make_taskq(backend: InMemoryBackend) -> TaskQ:
     """
     tq = TaskQ.__new__(TaskQ)
     tq._client = JobsClient(  # pyright: ignore[reportPrivateUsage]  # Why: the injection seam above; TaskQ's constructor cannot take an in-memory backend.
-        backend, settings=TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA})
+        backend,
+        settings=TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq_test"}),
     )
     return tq
 
@@ -81,8 +88,17 @@ async def _enqueue_job(backend: InMemoryBackend, *, actor: str, queue: str) -> J
 
 
 def _append_event(backend: InMemoryBackend, event_id: int, job_id: JobId, kind: str) -> None:
+    # Stamped at the backend's own clock so a fixture that advances
+    # FakeClock past the visibility margin controls each row's age the way
+    # the startup anchor reads it.
     backend._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: the in-memory log is the seam under test; its writers mint ids in insertion order only.
-        EventRow(event_id=event_id, job_id=job_id, occurred_at=_START, kind=kind, detail={})
+        EventRow(
+            event_id=event_id,
+            job_id=job_id,
+            occurred_at=backend._clock.now(),  # pyright: ignore[reportPrivateUsage]  # Why: the injected clock is the fixture's age control.
+            kind=kind,
+            detail={},
+        )
     )
     backend._event_seq = event_id  # pyright: ignore[reportPrivateUsage]  # Why: keep the backend's own append counter in step with the seeded log.
 
@@ -105,18 +121,24 @@ def _seed_event_log(
 
 def _prune_inside_each_non_empty_scan(backend: InMemoryBackend, *, prune_through: int) -> None:
     """Model a retention sweep committing between a poll's scan and its
-    post-scan watermark re-read.
+    post-scan watermark re-read, behind a cursor that has already advanced
+    past zero.
 
     The page is built from the pre-sweep log, then the watermark jumps past
     the consumer's pre-poll cursor: the interleaving in which a poll would hand
     over survivors and advance the cursor over rows retention already deleted,
     with nothing raised anywhere unless the stream refuses the page.
+
+    Fires only on scans whose ``after_id`` is past zero: a sweep racing a
+    cursor-0 replay's first page is the post-startup gap the replay baseline
+    gate must refuse outright, and is pinned separately by
+    ``test_a_replay_cursor_at_zero_reports_a_post_startup_prune``.
     """
     scan = InMemoryBackend.poll_job_events
 
     async def _scan_then_prune(after_id: int, **kwargs: Any) -> EventBatch:
         page = await scan(backend, after_id, **kwargs)
-        if page.events:
+        if page.events and after_id > 0:
             backend._events_pruned_through = prune_through  # pyright: ignore[reportPrivateUsage]  # Why: the concurrent deleter's committed watermark.
         return page
 
@@ -133,8 +155,8 @@ def _signal_latest_snapshot(backend: InMemoryBackend) -> asyncio.Event:
     snapshotted = asyncio.Event()
     latest = InMemoryBackend.latest_event_id
 
-    async def _latest_then_signal() -> int:
-        value = await latest(backend)
+    async def _latest_then_signal(*args: Any, **kwargs: Any) -> int:
+        value = await latest(backend, *args, **kwargs)
         snapshotted.set()
         return value
 
@@ -227,9 +249,13 @@ async def test_resuming_from_a_persisted_cursor_skips_delivered_events() -> None
 async def test_latest_delivers_only_events_written_after_it_started() -> None:
     """``"latest"`` snapshots the tail once, then follows it: rows already
     stored when iteration starts are history the subscriber asked to skip."""
-    backend = _make_backend()
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
     job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
     _seed_event_log(backend, [(1, job, EVENT_KIND_STATE_CHANGE)])
+    # Pre-subscription history must sit outside the visibility margin the
+    # startup anchor applies, or the anchor replays it (by design).
+    clock.advance(_MARGIN_CLEARANCE)
     snapshotted = _signal_latest_snapshot(backend)
 
     async def _write_after_the_snapshot() -> None:
@@ -251,9 +277,11 @@ async def test_latest_keeps_tailing_from_the_delivered_cursor() -> None:
     """The startup snapshot is not refreshed after delivery begins: an event
     written after the first live delivery must be read from the established
     cursor, not skipped by taking a new tail snapshot."""
-    backend = _make_backend()
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
     job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
     _seed_event_log(backend, [(1, job, EVENT_KIND_STATE_CHANGE)])
+    clock.advance(_MARGIN_CLEARANCE)
     snapshotted = _signal_latest_snapshot(backend)
 
     async def _write_after_the_snapshot() -> None:
@@ -273,6 +301,94 @@ async def test_latest_keeps_tailing_from_the_delivered_cursor() -> None:
         await producer
 
     assert [first.event_id, second.event_id] == [2, 3]
+
+
+async def test_latest_startup_snapshot_delivers_a_late_committing_lower_id() -> None:
+    """``after_id="latest"`` must apply the visibility-delay margin at startup.
+
+    A writer can allocate a lower id before the startup snapshot and commit
+    immediately after it, while a higher-id sibling is already committed inside
+    the visibility window. Anchoring at raw ``max(id)`` skips that lower id
+    permanently; anchoring behind the visibility cutoff skips genuine older
+    history while delivering the in-margin window in ascending id order.
+    """
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
+
+    old_history_id = 999
+    late_lower_id = 1000
+    committed_sibling_id = 1001
+    control_id = 1002
+
+    backend._events.extend(  # pyright: ignore[reportPrivateUsage]  # Why: seed one older-than-margin history row and one fresh sibling inside the visibility window.
+        [
+            EventRow(
+                event_id=old_history_id,
+                job_id=job,
+                occurred_at=_START - timedelta(seconds=10),
+                kind=EVENT_KIND_STATE_CHANGE,
+                detail={},
+            ),
+            EventRow(
+                event_id=committed_sibling_id,
+                job_id=job,
+                occurred_at=_START,
+                kind=EVENT_KIND_STATE_CHANGE,
+                detail={},
+            ),
+        ]
+    )
+    backend._event_seq = committed_sibling_id  # pyright: ignore[reportPrivateUsage]
+
+    latest = InMemoryBackend.latest_event_id
+
+    async def _snapshot_then_commit_lower_id(*args: Any, **kwargs: Any) -> int:
+        value = await latest(backend, *args, **kwargs)
+        # Simulate the open lower-id writer committing immediately after the
+        # startup snapshot, followed by a positive-control tail event.
+        backend._events.insert(  # pyright: ignore[reportPrivateUsage]
+            1,
+            EventRow(
+                event_id=late_lower_id,
+                job_id=job,
+                occurred_at=_START,
+                kind=EVENT_KIND_STATE_CHANGE,
+                detail={},
+            ),
+        )
+        backend._events.append(  # pyright: ignore[reportPrivateUsage]
+            EventRow(
+                event_id=control_id,
+                job_id=job,
+                occurred_at=_START,
+                kind=EVENT_KIND_STATE_CHANGE,
+                detail={},
+            )
+        )
+        backend._event_seq = control_id  # pyright: ignore[reportPrivateUsage]
+        clock.advance(timedelta(seconds=5))
+        return value
+
+    backend.latest_event_id = _snapshot_then_commit_lower_id  # type: ignore[method-assign]  # Why: models the concurrent commit landing immediately after the startup snapshot.
+
+    delivered: list[int] = []
+
+    async def _read_until_control(stream: AsyncIterator[EventRow]) -> None:
+        async for event in stream:
+            delivered.append(event.event_id)
+            if event.event_id == control_id:
+                break
+
+    async with _opened(
+        _make_taskq(backend).watch_events(after_id="latest", poll_interval=0.01)
+    ) as stream:
+        await asyncio.wait_for(_read_until_control(stream), timeout=_GRACE_TIMEOUT)
+
+    assert delivered == [late_lower_id, committed_sibling_id, control_id], (
+        "after_id='latest' anchored without the visibility margin and skipped "
+        f"the late-committing lower id: delivered {delivered!r}"
+    )
 
 
 # ── Filters ────────────────────────────────────────────────────────
@@ -421,6 +537,8 @@ async def test_a_caught_up_feed_polls_once_per_poll_interval() -> None:
         pytest.param({"batch_size": 0}, id="zero-batch-size"),
         pytest.param({"batch_size": -5}, id="negative-batch-size"),
         pytest.param({"visibility_delay": timedelta(seconds=-1)}, id="negative-visibility-delay"),
+        pytest.param({"job_ids": "not-a-uuid"}, id="malformed-bare-job-id"),
+        pytest.param({"job_ids": [123]}, id="non-uuid-job-id-element"),
     ],
 )
 async def test_out_of_range_bounds_are_rejected_before_any_poll(
@@ -527,7 +645,8 @@ class TestRetentionGapIsFailVisible:
         """The post-startup ``"latest"`` case: a tail subscriber that stalls
         past retention ends with the gap error instead of quietly resuming at
         the new horizon."""
-        backend = _make_backend()
+        clock = FakeClock(start=_START)
+        backend = InMemoryBackend(clock=clock)
         job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
         _seed_event_log(
             backend,
@@ -537,6 +656,7 @@ class TestRetentionGapIsFailVisible:
                 (3, job, EVENT_KIND_STATE_CHANGE),
             ],
         )
+        clock.advance(_MARGIN_CLEARANCE)
         snapshotted = _signal_latest_snapshot(backend)
         _prune_inside_each_non_empty_scan(backend, prune_through=4)
         tq = _make_taskq(backend)
@@ -556,6 +676,70 @@ class TestRetentionGapIsFailVisible:
 
         assert exc_info.value.cursor == 3, "the snapshot, not the new tail, is the pre-poll cursor"
         assert exc_info.value.pruned_through_id == 4
+
+    async def test_a_latest_cursor_at_zero_still_reports_a_post_startup_prune(self) -> None:
+        """A never-written log gives ``"latest"`` a zero startup cursor.
+
+        That cursor is a subscribed tail, not an opt-in replay: if retention
+        deletes the first post-startup event before its first delivery, the
+        feed must refuse the later survivor rather than treating zero as the
+        replay-mode bypass and silently skipping the hole.
+        """
+        backend = _make_backend()
+        job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
+        latest = InMemoryBackend.latest_event_id
+
+        async def _snapshot_then_prune_first_event(*args: Any, **kwargs: Any) -> int:
+            cursor = await latest(backend, *args, **kwargs)
+            assert cursor == 0
+            _append_event(backend, 1, job, EVENT_KIND_STATE_CHANGE)
+            backend._events.clear()  # pyright: ignore[reportPrivateUsage]  # Why: the first post-startup event is pruned before delivery.
+            backend._events_pruned_through = 1  # pyright: ignore[reportPrivateUsage]  # Why: the concurrent deleter commits its watermark with the deletion.
+            _append_event(backend, 2, job, EVENT_KIND_STATE_CHANGE)
+            return cursor
+
+        backend.latest_event_id = _snapshot_then_prune_first_event  # type: ignore[method-assign]  # Why: models retention committing after the startup snapshot and before the first poll.
+
+        async with _opened(_make_taskq(backend).watch_events(after_id="latest")) as stream:
+            with pytest.raises(EventRetentionGapError) as exc_info:
+                await anext(stream)
+
+        assert exc_info.value.cursor == 0
+        assert exc_info.value.pruned_through_id == 1
+
+    async def test_a_replay_cursor_at_zero_reports_a_post_startup_prune(self) -> None:
+        """Replay bypasses the gate only for its initial read of retained rows.
+
+        If that read is empty, the cursor remains zero. A prune after the
+        subscription started must not turn the initial-replay exception into a
+        permanent bypass that silently skips the first post-startup event.
+        """
+        backend = _make_backend()
+        job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
+        scan = InMemoryBackend.poll_job_events
+        first_scan = True
+
+        async def _empty_scan_then_prune(after_id: int, **kwargs: Any) -> EventBatch:
+            nonlocal first_scan
+            page = await scan(backend, after_id, **kwargs)
+            if first_scan:
+                first_scan = False
+                _append_event(backend, 1, job, EVENT_KIND_STATE_CHANGE)
+                backend._events.clear()  # pyright: ignore[reportPrivateUsage]  # Why: the first post-startup event is pruned before delivery.
+                backend._events_pruned_through = 1  # pyright: ignore[reportPrivateUsage]  # Why: the concurrent deleter commits its watermark with the deletion.
+                _append_event(backend, 2, job, EVENT_KIND_STATE_CHANGE)
+            return page
+
+        backend.poll_job_events = _empty_scan_then_prune  # type: ignore[method-assign]  # Why: models retention committing after the first empty scan.
+
+        async with _opened(
+            _make_taskq(backend).watch_events(after_id=0, poll_interval=0.01)
+        ) as stream:
+            with pytest.raises(EventRetentionGapError) as exc_info:
+                await anext(stream)
+
+        assert exc_info.value.cursor == 0
+        assert exc_info.value.pruned_through_id == 1
 
     async def test_a_replayed_feed_is_gated_once_it_advances(self) -> None:
         """The post-advance ``after_id=0`` case: replay is ungated at
@@ -587,9 +771,9 @@ class TestRetentionGapIsFailVisible:
         assert exc_info.value.pruned_through_id == 4
 
     async def test_replay_from_zero_never_fails_at_startup(self) -> None:
-        """A fresh replay is a new tail: nothing was ever delivered to it, so
-        an already-pruned schema must not refuse it - otherwise replay would
-        be impossible on every schema retention has ever swept."""
+        """A fresh replay has delivered nothing yet, so an already-pruned
+        schema must not refuse its initial read - otherwise replay would be
+        impossible on every schema retention has ever swept."""
         backend = _make_backend()
         job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
         _seed_event_log(backend, [(3, job, EVENT_KIND_STATE_CHANGE)])
@@ -598,6 +782,39 @@ class TestRetentionGapIsFailVisible:
         events = await _collect(_make_taskq(backend), n=1, after_id=0, poll_interval=0.01)
 
         assert [event.event_id for event in events] == [3]
+
+    @pytest.mark.parametrize(
+        "survivor_ids",
+        [[3], [3, 6]],
+        ids=["only-below-watermark", "crosses-watermark-in-a-later-page"],
+    )
+    async def test_replay_reads_survivors_below_the_preexisting_watermark(
+        self, survivor_ids: list[int]
+    ) -> None:
+        """The prune watermark is a maximum deleted id, not a contiguous boundary.
+
+        Replay must not reinterpret its initial baseline as a new gap when a page
+        advances the cursor to a surviving id below that baseline. It drains every
+        survivor, then keeps waiting whether or not it eventually crosses the mark.
+        """
+        backend = _make_backend()
+        job = await _enqueue_job(backend, actor=_ALPHA, queue=_Q_ALPHA)
+        _seed_event_log(
+            backend,
+            [(event_id, job, EVENT_KIND_STATE_CHANGE) for event_id in survivor_ids],
+        )
+        backend._events_pruned_through = 5  # pyright: ignore[reportPrivateUsage]  # Why: retention deleted id 5 before subscription while leaving these survivors.
+
+        async with _opened(
+            _make_taskq(backend).watch_events(after_id=0, batch_size=1, poll_interval=0.01)
+        ) as stream:
+            delivered = [
+                await asyncio.wait_for(anext(stream), timeout=_GRACE_TIMEOUT) for _ in survivor_ids
+            ]
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(anext(stream), timeout=0.1)
+
+        assert [event.event_id for event in delivered] == survivor_ids
 
     async def test_a_caught_up_cursor_keeps_waiting_instead_of_failing(self) -> None:
         """A cursor at or above the watermark is safe by construction: every

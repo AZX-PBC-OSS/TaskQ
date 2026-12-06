@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from taskq.backend._cursor import ordering_for
 from taskq.backend._filter_sql import build_filter_conditions
@@ -21,8 +22,10 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    normalize_event_job_id_filter,
     normalize_event_string_filter,
     validate_event_poll_bounds,
+    validate_event_visibility_delay,
 )
 from taskq.backend._records import (
     _job_row_from_record,
@@ -314,7 +317,7 @@ async def _poll_job_events(
     kinds: Sequence[str] | None = None,
     actors: Sequence[str] | None = None,
     queues: Sequence[str] | None = None,
-    job_ids: Sequence[JobId] | None = None,
+    job_ids: Sequence[UUID | str] | UUID | str | None = None,
     limit: int = DEFAULT_EVENT_POLL_LIMIT,
     visibility_delay: timedelta | None = None,
 ) -> EventBatch:
@@ -326,6 +329,11 @@ async def _poll_job_events(
     ``job_events`` alone.
     """
     delay = validate_event_poll_bounds(after_id, limit, visibility_delay)
+    # Normalized before the checkout: a malformed filter must fail closed
+    # at the Python boundary (ValueError naming job_ids) rather than at
+    # driver bind time, and a bare UUID/string must be one value rather
+    # than a character-split array.
+    job_id_filter = normalize_event_job_id_filter(job_ids)
     joins_jobs = actors is not None or queues is not None
     statement = sql.poll_job_events_with_actor_queue_filter if joins_jobs else sql.poll_job_events
     params: list[object] = [
@@ -333,7 +341,7 @@ async def _poll_job_events(
         limit,
         delay,
         None if kinds is None else list(normalize_event_string_filter(kinds)),
-        None if job_ids is None else list(job_ids),
+        None if job_id_filter is None else list(job_id_filter),
     ]
     if joins_jobs:
         params.append(None if actors is None else list(normalize_event_string_filter(actors)))
@@ -351,9 +359,19 @@ async def _poll_job_events(
     )
 
 
-async def _latest_event_id(pool: "asyncpg.Pool", sql: SqlTemplates) -> int:
+async def _latest_event_id(
+    pool: "asyncpg.Pool",
+    sql: SqlTemplates,
+    *,
+    visibility_delay: timedelta | None = None,
+) -> int:
+    """The visibility-delay-anchored startup watermark (see
+    ``Backend.latest_event_id``). Validated and defaulted here so a
+    direct caller of the module function is refused identically to the
+    protocol entry point."""
+    delay = validate_event_visibility_delay(visibility_delay)
     async with _bounded_checkout(pool, "latest_event_id") as conn:
-        value = await conn.fetchval(sql.latest_event_id)
+        value = await conn.fetchval(sql.latest_event_id, delay)
     return int(value or 0)
 
 
@@ -371,7 +389,7 @@ async def _check_reclaim_visibility_risk(
     therefore has no equivalent, so a dedicated monitoring loop consuming
     this must branch on backend type (or ``getattr``-probe, as
     ``taskq.client._event_cursor.probe_visibility_risk`` does). Wired into
-    ``TaskQ.watch_reclaims`` on a slow cadence by default (see
+    ``TaskQ.watch_reclaims`` and ``TaskQ.watch_events`` on a slow cadence by default (see
     ``taskq.client._event_cursor.maybe_probe_visibility_risk``); also callable
     directly from a dedicated monitoring/alerting loop that wants a
     tighter cadence or its own sink. Deliberately not on the per-poll

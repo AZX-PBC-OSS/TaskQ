@@ -234,6 +234,19 @@ def test_events_reexports_the_packages_own_types() -> None:
     assert taskq.events.EventKind is taskq.backend.EventKind
 
 
+def test_backend_reexports_event_poll_validation_helpers() -> None:
+    """Backend implementers get the same filter and bounds rules as the built-ins."""
+    from taskq.backend import _protocol
+
+    for name in (
+        "normalize_event_job_id_filter",
+        "normalize_event_string_filter",
+        "validate_event_poll_bounds",
+    ):
+        assert name in taskq.backend.__all__
+        assert getattr(taskq.backend, name) is getattr(_protocol, name)
+
+
 def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     """``TaskQ.stream``'s ``JobEvent`` and the events feed's ``EventRow`` stay
     separate: folding one into the other would silently change ``stream()``'s

@@ -4,16 +4,14 @@
 ``get_events`` live here as module-level functions taking
 ``self: InMemoryBackend`` as the first parameter.
 
-Every read seam returns :func:`_read_copy` products: the stored row
-with its mutable dict fields copied, so top-level mutation of a
-freshly-read row can never reach the backend's stored state. Event detail
-is deep-copied so nested JSON mutation is isolated too; the other row
-carriers retain their established shallow field-copy contract. This is the
-same isolation contract
-``PostgresBackend`` gives for free by materialising a fresh ``JobRow``
-from the SQL record on every read; the in-memory mirror must match it
-or a test can pass over code that would corrupt on PG. The result-TTL
-view composes on top of that copy.
+Every read seam returns :func:`_read_copy` products: the stored row with
+its mutable JSON fields deep-copied, so mutation of a freshly-read row -
+top-level or nested, at any depth - can never reach the backend's stored
+state. This is the same isolation contract ``PostgresBackend`` gives for
+free by materialising a fresh ``JobRow`` (and a fresh jsonb tree per JSON
+column) from the SQL record on every read; the in-memory mirror must
+match it or a test can pass over code that would corrupt on PG. The
+result-TTL view composes on top of that copy.
 """
 
 from bisect import bisect_right
@@ -22,7 +20,8 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import cmp_to_key
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
+from uuid import UUID
 
 from taskq.backend._cursor import ordering_for
 from taskq.backend._protocol import (
@@ -35,8 +34,10 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     ScheduleRecord,
+    normalize_event_job_id_filter,
     normalize_event_string_filter,
     validate_event_poll_bounds,
+    validate_event_visibility_delay,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import DEFAULT_EVENT_POLL_LIMIT, DEFAULT_RECLAIM_POLL_LIMIT
@@ -64,82 +65,71 @@ __all__ = [
 ]
 
 
-def _copy_result_value(value: Any) -> Any:
-    """Copy the stored *result* value, severing the storage alias.
+def _copy_json_value[T](value: T) -> T:
+    """One detached copy of a stored JSON value, at any depth.
 
-    The ``result`` field is typed ``dict[str, object] | None`` (the actor
-    contract), but a direct ``mark_succeeded(result_bytes=...)`` caller
-    can store any single JSON value, exactly as PG's jsonb column holds
-    it and reads it back (``jsonb_to_value`` → ``loads`` returns the
-    array/bool/number/string verbatim), the mirror must read the same
-    bytes back the same way, so this copy cannot assume a dict. Mutable
-    container shapes get one new container (the shallow-copy line the
-    rest of this module takes); JSON scalars are immutable and pass
-    through unchanged.
+    PostgreSQL decodes a fresh jsonb tree on every read, so a shallow
+    container copy would still alias nested dicts and lists into
+    storage; ``deepcopy`` is the matching contract here. JSON scalars
+    (``str``/``int``/``float``/``bool``/``None``) are immutable and pass
+    through unchanged. The ``result`` field is typed
+    ``dict[str, object] | None`` (the actor contract), but a direct
+    ``mark_succeeded(result_bytes=...)`` caller can store any single
+    JSON value, exactly as PG's jsonb column holds it and reads it back,
+    so this copy cannot assume a dict.
     """
-    if isinstance(value, dict):
-        # Why cast: orjson.loads yields JSON objects as dict[str, object]
-        # (JSON object keys are strings by grammar), so the cast states
-        # what the runtime value already is and keeps the copy's type
-        # fully known.
-        return dict(cast("dict[str, object]", value))
-    if isinstance(value, list):
-        return list(cast("list[object]", value))
-    return value
+    return deepcopy(value)
 
 
 def _read_copy(row: JobRow) -> JobRow:
     """Return *row* as an isolated copy for a read result.
 
-    The copy is deliberately shallow, one new container per mutable
-    field, no deep-copy machinery, which is all a test backend needs:
-    top-level mutation of a read row (``row.result["injected"] = True``)
-    can never reach storage. Nested containers inside those fields are
-    still shared. ``JobRow`` is frozen, but its mutable fields are shared
-    by reference, so one new container per field severs that aliasing;
-    the ``result`` field goes through :func:`_copy_result_value` because
-    its runtime value is not always a dict.
+    Every mutable JSON field goes through :func:`_copy_json_value`, so
+    nested mutation of a freshly-read row can never reach stored state,
+    at any depth - the same contract PostgreSQL's per-read jsonb
+    materialisation gives. ``JobRow`` is frozen, but its mutable fields
+    are shared by reference, so each field needs the copy.
     """
     return replace(
         row,
-        payload=dict(row.payload),
-        progress_state=dict(row.progress_state),
-        result=None if row.result is None else _copy_result_value(row.result),
-        metadata=dict(row.metadata),
+        payload=_copy_json_value(row.payload),
+        progress_state=_copy_json_value(row.progress_state),
+        result=None if row.result is None else _copy_json_value(row.result),
+        metadata=_copy_json_value(row.metadata),
     )
 
 
 def _event_read_copy(event: EventRow) -> EventRow:
     """Return an event whose JSON detail tree is detached from storage.
 
-    PostgreSQL decodes a fresh JSON tree on every read; a shallow dict copy
-    would still let nested mutation through a returned event corrupt the
-    in-memory log and every later poll.
+    PostgreSQL decodes a fresh JSON tree on every read; sharing any level
+    of the stored tree would let nested mutation through a returned event
+    corrupt the in-memory log and every later poll.
     """
-    return replace(event, detail=deepcopy(event.detail))
+    return replace(event, detail=_copy_json_value(event.detail))
 
 
 def _attempt_read_copy(attempt: AttemptRow) -> AttemptRow:
-    """The AttemptRow analogue of :func:`_read_copy`, one new dict for
+    """The AttemptRow analogue of :func:`_read_copy`, one detached copy of
     the single mutable field, severing the alias a read result would
     otherwise carry into ``_attempts`` storage."""
-    return replace(attempt, metadata=dict(attempt.metadata))
+    return replace(attempt, metadata=_copy_json_value(attempt.metadata))
 
 
 def _schedule_read_copy(record: ScheduleRecord) -> ScheduleRecord:
-    """The ScheduleRecord analogue of :func:`_read_copy`, one new dict
-    for the single mutable field, severing the alias a read result would
+    """The ScheduleRecord analogue of :func:`_read_copy`, one detached copy
+    of the single mutable field, severing the alias a read result would
     otherwise carry into ``_schedules`` storage. Pydantic frozen model,
     so the copy goes through ``model_copy`` rather than
     :func:`dataclasses.replace`."""
-    return record.model_copy(update={"metadata": dict(record.metadata)})
+    return record.model_copy(update={"metadata": _copy_json_value(record.metadata)})
 
 
 def _batch_row_read_copy(row: BatchRow) -> BatchRow:
-    """The BatchRow analogue of :func:`_read_copy`, one new dict for the
-    single mutable field, severing the alias a read result would
+    """The BatchRow analogue of :func:`_read_copy`, one detached copy of
+    the single mutable field, severing the alias a read result would
     otherwise carry into ``_batches`` storage."""
-    return replace(row, metadata=dict(row.metadata))
+    return replace(row, metadata=_copy_json_value(row.metadata))
 
 
 def _post_sweep_result_view(row: JobRow, now: datetime) -> JobRow:
@@ -357,7 +347,7 @@ async def _poll_job_events(
     kinds: Sequence[str] | None = None,
     actors: Sequence[str] | None = None,
     queues: Sequence[str] | None = None,
-    job_ids: Sequence[JobId] | None = None,
+    job_ids: Sequence[UUID | str] | UUID | str | None = None,
     limit: int = DEFAULT_EVENT_POLL_LIMIT,
     visibility_delay: timedelta | None = None,
 ) -> EventBatch:
@@ -366,9 +356,12 @@ async def _poll_job_events(
     ``visibility_delay`` is validated and otherwise ignored for the reason
     :func:`_poll_reclaim_events` documents: this backend is single-threaded
     and synchronous, so ``event_id`` order is insertion order and there is no
-    concurrent-commit race for a margin to guard.
+    concurrent-commit race for a margin to guard. ``job_ids`` is normalized
+    through the same shared helper the PG path applies, so a malformed
+    filter fails closed here too instead of silently matching nothing.
     """
     validate_event_poll_bounds(after_id, limit, visibility_delay)
+    job_id_filter = normalize_event_job_id_filter(job_ids)
     # ``_events`` is append-ordered by the monotonic ``_event_seq`` (the prune
     # rebuilds it preserving that order), so the cursor's first successor is a
     # binary search, not a per-poll sort of the whole log.
@@ -376,7 +369,7 @@ async def _poll_job_events(
     window = self._events[start : start + limit]
 
     kind_set = None if kinds is None else frozenset(normalize_event_string_filter(kinds))
-    job_id_set = None if job_ids is None else frozenset(job_ids)
+    job_id_set = None if job_id_filter is None else frozenset(job_id_filter)
     actor_set = None if actors is None else frozenset(normalize_event_string_filter(actors))
     queue_set = None if queues is None else frozenset(normalize_event_string_filter(queues))
 
@@ -394,9 +387,50 @@ async def _poll_job_events(
     )
 
 
-async def _latest_event_id(self: "InMemoryBackend") -> int:
-    """The twin of ``latest_event_id``: ``GREATEST(max(id), pruned)``,
-    reading both in one synchronous step (one snapshot, so no retention tick
-    can land between them)."""
-    newest = max((event.event_id for event in self._events), default=0)
+async def _latest_event_id(
+    self: "InMemoryBackend",
+    *,
+    visibility_delay: timedelta | None = None,
+) -> int:
+    """Twin of ``latest_event_id`` in one synchronous snapshot.
+
+    The newest eligible id must also be below the lowest held-back id, so an
+    inverted ``(occurred_at, id)`` pair delays the anchor instead of being
+    skipped. With a zero margin, ``<= now`` mirrors PostgreSQL admitting a
+    previously stamped row even when ``FakeClock`` freezes append time at
+    exactly ``now``; a nonzero margin uses the strict ``< cutoff`` predicate.
+    The result is raised to the prune watermark.
+    """
+    effective_delay = validate_event_visibility_delay(visibility_delay)
+    now = self._clock.now()
+    if effective_delay > timedelta(0):
+        cutoff = now - effective_delay
+        ceiling = min(
+            (event.event_id for event in self._events if event.occurred_at >= cutoff),
+            default=None,
+        )
+        newest = next(
+            (
+                event.event_id
+                for event in reversed(self._events)
+                if event.occurred_at < cutoff and (ceiling is None or event.event_id < ceiling)
+            ),
+            0,
+        )
+    else:
+        # Zero removes the ordinary trailing margin, not the ceiling for a
+        # future-stamped lower id. Keep ``now`` itself eligible under the
+        # frozen clock, but never anchor above a row still in the future.
+        ceiling = min(
+            (event.event_id for event in self._events if event.occurred_at > now),
+            default=None,
+        )
+        newest = next(
+            (
+                event.event_id
+                for event in reversed(self._events)
+                if event.occurred_at <= now and (ceiling is None or event.event_id < ceiling)
+            ),
+            0,
+        )
     return max(newest, self._events_pruned_through)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the watermark is this backend's own state.

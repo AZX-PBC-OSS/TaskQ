@@ -273,8 +273,14 @@ class SqlTemplates:
     # actors/queues filters, joined on the bounded page only).
     poll_job_events: str
     poll_job_events_with_actor_queue_filter: str
-    # GREATEST(max(id), pruned_through_id): the startup watermark a live
-    # tail snapshots, in one statement (one snapshot) over both sources.
+    # The startup watermark: the newest id older than the visibility
+    # margin ($1) and below the lowest still-held-back row, or the prune
+    # horizon when retention emptied the table or the margin covers every
+    # stored row. One statement is one snapshot, so a concurrent sweep
+    # cannot land between the two reads.
+    # GREATEST ignores NULLs, so a schema with events but (impossibly) no
+    # prune-state row still answers its eligible max id; the outer
+    # COALESCE answers 0 when both are absent.
     latest_event_id: str
     check_reclaim_visibility_risk: str
     event_prune_watermark: str
@@ -2270,15 +2276,36 @@ LIMIT $2""",
             poll_job_events_with_actor_queue_filter=_poll_job_events_sql(
                 s, resolve_job_attributes=True
             ),
-            # The startup watermark: the newest id still stored, or the
-            # prune horizon when retention emptied the table. One statement
-            # is one snapshot, so a concurrent sweep cannot land between the
-            # two reads. GREATEST ignores NULLs, so a schema with events but
-            # (impossibly) no prune-state row still answers its max(id);
-            # the outer COALESCE answers 0 when both are absent.
+            # Startup anchor: newest eligible id below the lowest held-back
+            # id, raised to the prune horizon. The ceiling prevents a clock
+            # step-back from leaving an inverted lower-id row behind forever.
+            # Each union arm repeats its slice's partial-index predicate so
+            # PostgreSQL/TimescaleDB scans only in-margin rows. The stable
+            # statement_timestamp() cutoff is indexable and slightly earlier
+            # than clock_timestamp(), making the held set conservatively larger.
+            # Aggregating outside the union avoids a min() rewrite into an
+            # id-ordered full-log walk; the anchor itself remains a bounded
+            # backward primary-key scan. One statement gives one snapshot;
+            # GREATEST/COALESCE handle a missing prune row or empty log.
             latest_event_id=f"""\
 SELECT COALESCE(GREATEST(
-           (SELECT max(id) FROM "{s}".job_events),
+           (SELECT id
+            FROM "{s}".job_events
+            WHERE occurred_at < clock_timestamp() - $1::interval
+              AND id < COALESCE(
+                    (SELECT min(held.id)
+                     FROM (SELECT id FROM "{s}".job_events
+                            WHERE occurred_at >= statement_timestamp() - $1::interval
+                              AND NOT (kind = 'state_change'
+                                       AND COALESCE(detail->>'reason', '') = 'lock_expired')
+                           UNION ALL
+                           SELECT id FROM "{s}".job_events
+                            WHERE occurred_at >= statement_timestamp() - $1::interval
+                              AND kind = 'state_change'
+                              AND (detail->>'reason') = 'lock_expired') AS held),
+                    9223372036854775807::bigint)
+            ORDER BY id DESC
+            LIMIT 1),
            (SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = true)
        ), 0) AS latest_event_id""",
             check_reclaim_visibility_risk=f"""\
@@ -2307,7 +2334,7 @@ WHERE l.database = a.datid
 ORDER BY a.pid""",
             # The event-prune watermark (migration 01.00.20_02): the highest
             # job_events id any retention deleter has committed a delete below-or-at.
-            # watch_reclaims' transports compare the consumer's persisted cursor
+            # Both event streams' transports compare the consumer's persisted cursor
             # against this on every poll and fail visible (EventRetentionGapError)
             # when the cursor sits strictly behind it, instead of silently skipping
             # to live over events retention deleted before they were delivered. The

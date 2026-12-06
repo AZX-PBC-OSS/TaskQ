@@ -242,9 +242,9 @@ def _signal_latest_snapshots(
     reads = 0
     latest = backend.latest_event_id
 
-    async def _latest_then_signal() -> int:
+    async def _latest_then_signal(*args: Any, **kwargs: Any) -> int:
         nonlocal reads
-        value = await latest()
+        value = await latest(*args, **kwargs)
         reads += 1
         if reads >= expected:
             snapshotted.set()
@@ -429,6 +429,76 @@ async def test_a_late_committing_lower_id_writer_waits_for_its_sibling(
     )
 
 
+async def test_latest_startup_snapshot_delivers_a_late_committing_lower_id(
+    tq: TaskQ,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``after_id="latest"`` must honour the nonzero visibility delay at startup.
+
+    Connection 1 allocates a lower id inside an open transaction while
+    connection 2 commits a higher-id sibling. The subscriber starts with a
+    nonzero visibility delay, snapshots its startup cursor, and then
+    connection 1 commits followed by a positive-control tail event. The stream
+    must skip genuine older history while delivering the late-committing lower
+    id, its committed sibling, and the control event in ascending id order.
+    """
+    schema = module_pg_schema.schema_name
+    job = await _seed_job(clean_pg_conn, schema)
+    history = await _seed_event(clean_pg_conn, schema, job, age=_VISIBLE_AGE)
+    dsn = module_pg_schema.pg_dsn
+    lower_writer = await asyncpg.connect(dsn)
+    sibling_writer = await asyncpg.connect(dsn)
+    snapshotted = asyncio.Event()
+    latest = tq.backend.latest_event_id
+
+    async def _latest_then_signal(*args: Any, **kwargs: Any) -> int:
+        value = await latest(*args, **kwargs)
+        snapshotted.set()
+        return value
+
+    monkeypatch.setattr(tq.backend, "latest_event_id", _latest_then_signal)
+
+    delivered: list[int] = []
+    margin = timedelta(seconds=1)
+    try:
+        await lower_writer.execute("BEGIN")
+        in_flight = await _seed_event(lower_writer, schema, job, age=timedelta(0))
+        sibling = await _seed_event(sibling_writer, schema, job, age=timedelta(0))
+        assert history < in_flight < sibling, "fixture must allocate history < lower < sibling"
+
+        async def _drain(stream: AsyncIterator[EventRow]) -> None:
+            async for event in stream:
+                delivered.append(event.event_id)
+
+        async with _opened(
+            tq.watch_events(after_id="latest", poll_interval=0.02, visibility_delay=margin)
+        ) as stream:
+            consumer = asyncio.create_task(_drain(stream))
+            try:
+                await asyncio.wait_for(snapshotted.wait(), timeout=_GRACE)
+                await lower_writer.execute("COMMIT")
+                tail = await _seed_event(sibling_writer, schema, job, age=timedelta(0))
+                await wait_for_condition(
+                    lambda: tail in delivered,
+                    description="positive-control event written after commit to arrive",
+                    timeout=_GRACE,
+                )
+            finally:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+    finally:
+        await lower_writer.close()
+        await sibling_writer.close()
+
+    assert delivered == [in_flight, sibling, tail], (
+        "after_id='latest' anchored past an in-flight lower id instead of "
+        f"holding the startup cursor behind the visibility margin: delivered {delivered!r}, "
+        f"expected {[in_flight, sibling, tail]!r} (history={history})"
+    )
+
+
 # ── Retention gaps ─────────────────────────────────────────────────
 
 
@@ -466,8 +536,8 @@ async def test_a_resumed_cursor_behind_a_retention_sweep_fails_before_any_surviv
         == 1
     ), "the refused page must not have consumed the surviving event"
 
-    # A fresh replay is a new tail: it is ungated at startup and still
-    # delivers what retention left behind.
+    # A fresh replay is ungated at startup and still delivers what
+    # retention left behind.
     replayed = await _collect(tq, count=1, after_id=0, poll_interval=0.02)
 
     assert [event.event_id for event in replayed] == [survivor]

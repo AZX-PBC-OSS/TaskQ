@@ -59,8 +59,8 @@ the feed.
 
 | `after_id` | Starts at | Retention gate |
 |---|---|---|
-| `"latest"` (default) | the current tail: `GREATEST(max(job_events.id), pruned_through_id)` is snapshotted once when iteration begins | never fails at startup, even on an emptied or pruned table; fails if the consumer later stalls past retention |
-| `0` | the oldest retained event (replay) | never fails at startup; enforced once the consumer has advanced past `0` |
+| `"latest"` (default) | the newest event id older than the visibility margin and below the lowest still-held-back row: `GREATEST(newest eligible job_events.id, pruned_through_id)`, snapshotted once when iteration begins | pre-existing retention never fails at startup, even on an emptied or pruned table; a prune after the snapshot is gated from the first poll |
+| `0` | the oldest retained event (replay) | never fails at startup — the watermark it first reads is its baseline; that baseline follows the replay as its cursor advances, so surviving ids below it remain readable and only a later prune fails visible |
 | `N > 0` | just after event `N` (durable resume) | enforced from the first poll: raises before yielding anything if retention passed undelivered rows |
 
 `"latest"` is the right mode for a fresh deployment of a consumer: it does not
@@ -68,6 +68,20 @@ replay the fleet's whole history. Persist the last `event_id` you processed and
 switch to `N > 0` on restart. `0` is the "give me everything retention still
 has" mode — useful for backfills and for restarting a consumer whose cursor is
 known to be unrecoverable.
+
+Why `"latest"` anchors *behind* the visibility margin rather than at the raw
+newest id: `job_events.id` is allocated at INSERT time but transactions commit
+out of order, so a writer holding a lower id can commit right after your
+snapshot — anchoring at the raw newest id would skip that row permanently, and
+every later `WHERE id > cursor` poll would keep skipping it. The anchor
+therefore takes the newest id **older than the visibility margin** (2 s by
+default, `visibility_delay=` per call), the same margin the scan holds back
+rows by. It also carries the scan's held-back ceiling: the anchor never
+advances past a row still inside the margin, so a backward clock step that
+inverts a commit's `(occurred_at, id)` pair — an earlier-id row stamped later
+than its sibling — delays the anchor rather than skipping that row forever.
+The cost is up to one margin of recent history replayed at startup
+under the at-least-once contract — dedupe on `event_id` and it is free.
 
 ## What lands in the log
 
@@ -77,9 +91,12 @@ append:
 
 - `state_change` — a transition of record: a job's terminal state
   (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`), a retry or
-  `Snooze` re-schedule (`running → scheduled`), a shutdown release, and the
-  crash-reclaim / heartbeat-loss writes (`running → pending` / `crashed`, with
-  `detail.reason: "lock_expired"`);
+  `Snooze` re-schedule (`running → scheduled`), a shutdown release
+  (`running → pending`, with `detail.reason: "interrupted"`), the
+  crash-reclaim / heartbeat-loss writes (`running → pending` / `crashed`,
+  with `detail.reason: "lock_expired"`), and a forced-cancel escalation
+  (`from_state="running"`, `to_state="running"` — the row that records the
+  phase change itself, with `cancel_phase_from=1`, `cancel_phase_to=2`);
 - `cancel_request` — an accepted cancel, carrying its reason
   (`detail.reason`) when one was given. A cancel of a `running` job writes
   this row alone (the cooperative `cancel_phase = 1` request); a cancel of a
@@ -133,20 +150,24 @@ async for event in tq.watch_events(
 | Keyword | Selects on | Notes |
 |---|---|---|
 | `kinds` | `job_events.kind` | e.g. `EVENT_KIND_STATE_CHANGE`, `EVENT_KIND_CANCEL_REQUEST` |
-| `job_ids` | `job_events.job_id` | `Sequence[JobId]` |
+| `job_ids` | `job_events.job_id` | `JobId`/`UUID` values or UUID strings — a sequence of them, or a single bare value |
 | `actors` | the owning job's `jobs.actor` | resolved by joining `jobs` by primary key **on the bounded page only** |
 | `queues` | the owning job's `jobs.queue` | same bounded join |
 
 All filters are optional and AND-combined; `None` means "no filter on this
-dimension". A bare string is treated as one value (`actors="billing"`), not
-character-split, matching `Backend.subscribe_wake`'s single-value contract.
-An empty collection matches nothing (it is not "no filter").
+dimension". A bare value is treated as one filter value (`actors="billing"`,
+`job_ids=some_job_id` or `job_ids=str(some_job_id)`), never character-split,
+matching `Backend.subscribe_wake`'s single-value contract. An empty collection
+matches nothing (it is not "no filter"). A malformed `job_ids` value raises
+`ValueError` before any polling.
 
 Filtering never starves the cursor: the page is bounded by raw primary key
 *before* the filters run, so a window whose rows all fail the filter still
-advances the cursor past itself and triggers the next immediate poll. A sparse
-filter reaches the matching event at the end of a large backlog at query
-speed.
+advances the cursor past itself and triggers the next immediate poll. There is
+no secondary index for these filters, so a sparse filter scans bounded
+primary-key windows across the retained log — it reaches the matching event at
+the end of a large backlog at query speed, and costs one bounded scan per
+non-matching window while it gets there.
 
 `actors`/`queues` read the owning job's `jobs` row, joined by primary key on
 the bounded page. `actor` and `queue` are first-placement values, so the join
@@ -157,10 +178,10 @@ together with its events (the foreign key cascades).
 
 | Property | What it means |
 |---|---|
-| **Ordering** | ascending `event_id` within a subscription. Ids are allocated at INSERT and the scan holds back rows inside the visibility margin, so a late-committing lower id is delivered before its siblings rather than skipped. |
+| **Ordering** | ascending `event_id` within a subscription, for writers that commit within the visibility margin: ids are allocated at INSERT and the scan holds back rows inside the margin, so a late-committing lower id is delivered before its siblings rather than skipped. A writer that commits after the margin is missed — see below. |
 | **At-least-once** | a crash between processing and persisting the cursor re-delivers that event. Dedupe on `event_id`. |
 | **No `LISTEN`** | every read goes through the client's existing backend pool. Fifty subscribers hold fifty poll loops and one bounded pool — no dedicated connections, so the feed is compatible with PgBouncer transaction pooling. |
-| **Full-batch drain** | a page that fills `batch_size` is re-polled immediately; `poll_interval` is slept only when caught up. A consumer resuming far behind catches up at query speed, not at one batch per interval. |
+| **Full-batch drain** | a page that fills `batch_size` is re-polled immediately; `poll_interval` is slept only when caught up — or when a still-held-back row caps a page short of `batch_size` (`has_more=False`), since re-polling an immovable cursor immediately would busy-loop. A consumer resuming far behind catches up at query speed, not at one batch per interval. |
 | **Bounded polls** | each poll is one forward primary-key index scan of at most `batch_size` rows; the `jobs` join happens only for `actors`/`queues` filters, only on that bounded page. |
 
 **The visibility-delay assumption.** `job_events.id` is a `bigserial`
@@ -178,6 +199,18 @@ structured `watch-events-visibility-delay-at-risk` warning for every
 long-open `job_events` writer, without interrupting delivery. Alert on that
 event if you write to `job_events` yourself.
 
+!!! note "Testing against `InMemoryBackend` + `FakeClock`"
+    The in-memory test backend applies the same margin at the `"latest"`
+    startup anchor, but `FakeClock` does not advance between statements the
+    way PostgreSQL's `clock_timestamp()` does. History written at the frozen
+    clock's current instant therefore sits *inside* the default 2 s margin:
+    a `"latest"` stream anchors at the prune watermark (0) and replays it.
+    That is faithful to the real visibility window — on PostgreSQL those
+    rows would be under 2 s old too. Advance the clock past the margin
+    (`clock.advance(...)`) before starting the stream, or pass
+    `visibility_delay=timedelta(0)` when visibility lag is not what the test
+    is about.
+
 ## Retention, and how loss is reported
 
 `job_events` rows are deleted by two retention paths, and both advance the
@@ -190,8 +223,9 @@ event-prune watermark (`job_events_prune_state.pruned_through_id`):
 - the terminal-job prune deletes archived jobs, and `job_events` cascades
   away with them.
 
-A cursor strictly behind that watermark has lost events no poll can refill, so
-the feed **ends** with `EventRetentionGapError` before yielding anything else
+A resumed or live-tail cursor strictly behind that watermark has lost events
+no poll can refill, so the feed **ends** with `EventRetentionGapError` before
+yielding anything else
 — it never silently skips to live. The error carries `cursor`,
 `pruned_through_id`, and `stream_name`:
 
@@ -213,8 +247,16 @@ except EventRetentionGapError as exc:
 ```
 
 Recovery is a decision, not an automatic retry: the deleted events are gone.
-Either reposition the cursor past the watermark and accept the gap, or replay
-from `0` and accept that the replay starts at the oldest surviving event.
+`pruned_through_id` is the **highest deleted id, not a contiguous boundary** —
+the crash-reclaim outbox carve-out and the terminal-job cascade can both leave
+surviving rows *below* it — so each option loses something different:
+
+- reposition the cursor past the watermark (`after_id=exc.pruned_through_id`):
+  accepts the deleted events as lost, **and skips the surviving rows below the
+  watermark too**;
+- replay from `0`: re-reads **every surviving row**, including the survivors
+  below the watermark — at-least-once re-delivery, not a refill of the hole.
+
 Size `TASKQ_EVENT_RETENTION_PERIOD` against your slowest consumer's worst
 outage so the horizon cannot pass a live cursor in the first place.
 
@@ -226,14 +268,14 @@ letting a surviving later event advance the cursor over the hole.
 
 | Parameter | Default | Effect |
 |---|---|---|
-| `poll_interval` | `1.0` s | wait between polls while caught up. Each poll is one bounded event-page scan; on PostgreSQL, a cursor above `0` also pays two singleton prune-watermark reads for the race-free retention gate. |
+| `poll_interval` | `1.0` s | wait between polls while caught up. Each poll is one bounded event-page scan; on PostgreSQL, the race-free retention gate also pays two singleton prune-watermark reads — a replay that has not yet advanced past `0` included, so a post-startup prune cannot pass its first undelivered event silently. |
 | `batch_size` | `DEFAULT_EVENT_POLL_LIMIT` (100) | rows per poll. Raise it for high-volume backfills; a full batch is drained immediately, so this bounds memory per page, not throughput. |
 | `visibility_delay` | `None` → 2 s | trailing-watermark margin held back from the scan. Never lower it below your slowest `job_events` writer transaction; the per-client knob is `reclaim_event_visibility_delay`. |
 
 At the shipped defaults an idle PostgreSQL subscriber costs one bounded
-event-page scan per second, plus two singleton watermark reads once its cursor
-is above `0` — cheap, but not free: a thousand such subscribers means three
-thousand bounded reads per second. If you need fleet-wide fan-out, run **one**
+event-page scan per second, plus two singleton watermark reads — cheap, but
+not free: a thousand such subscribers means three thousand bounded reads per
+second. If you need fleet-wide fan-out, run **one**
 subscriber per process (or one per concern) and fan out in memory with
 `asyncio`/your broker, rather than one subscriber per consumer.
 
