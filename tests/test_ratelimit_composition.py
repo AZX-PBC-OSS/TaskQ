@@ -8,20 +8,21 @@ All tests use in-memory backends (``backend="memory"``) with ``FakeClock``
 import asyncio
 import contextlib
 import gc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
 import structlog
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from pydantic import BaseModel
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
-from taskq.constants import DEFAULT_RESERVATION_BACKOFF
+from taskq.constants import DEFAULT_RESERVATION_BACKOFF, RESERVATION_RETRY_HINT_MARGIN
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.composition import (
     AcquiredResource,
@@ -29,13 +30,19 @@ from taskq.ratelimit.composition import (
     ReservationHandle,
 )
 from taskq.ratelimit.decision import RateLimitDecision
+from taskq.ratelimit.refs import KeyedRateLimitRef
 from taskq.ratelimit.registry import RateLimitRegistry
-from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.ratelimit.reservation import ConcurrencyReservation, SlotLease
+from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.testing.clock import FakeClock
 from taskq.testing.otel import counter_data_points
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
+
+
+class _TenantPayload(BaseModel):
+    tenant_id: str
 
 
 def _token_bucket(
@@ -117,7 +124,7 @@ async def test_reservation_fails_no_rate_limits() -> None:
     reg.register(res)
     reg.register(tb)
 
-    with pytest.raises(ReservationUnavailable):
+    with pytest.raises(ReservationUnavailable) as exc_info:
         await reg.acquire_for_actor(
             rate_limits=["a"],
             reservations=["r"],
@@ -125,6 +132,10 @@ async def test_reservation_fails_no_rate_limits() -> None:
             worker_id=new_uuid(),
             clock=clock,
         )
+
+    assert exc_info.value.bucket_name == "r"
+    assert exc_info.value.source == "reservation"
+    assert exc_info.value.retry_after == timedelta(seconds=10) + RESERVATION_RETRY_HINT_MARGIN
 
 
 # ── First rate limit succeeds, second fails - rollback ──────────
@@ -352,10 +363,79 @@ class _HangingRefundBucket(TokenBucket):
         await asyncio.Event().wait()
 
 
-class _ParkedTokenBucket(TokenBucket):
-    """Token bucket whose acquire parks until the composition task is cancelled."""
+class _GatedAcquireBucket(_RecordingRefundBucket):
+    """Token bucket that commits its spend, then parks before returning.
 
-    __slots__ = ("_parked", "acquire_started")
+    Models a store write that commits just before the acquire returns: the
+    cancellation lands while the decision is still on its way back, so only
+    the returned decision can drive a refund. ``return_gate`` opens the
+    acquire after the test has delivered the cancellation.
+    """
+
+    __slots__ = ("acquire_started", "return_gate")
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        capacity: float,
+        refill_per_second: float,
+        release_log: list[str],
+    ) -> None:
+        super().__init__(
+            name,
+            capacity=capacity,
+            refill_per_second=refill_per_second,
+            release_log=release_log,
+        )
+        self.acquire_started = asyncio.Event()
+        self.return_gate = asyncio.Event()
+
+    async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
+        decision = await super().acquire(count, **kwargs)
+        self.acquire_started.set()
+        await self.return_gate.wait()
+        return decision
+
+
+class _GatedAcquireWindow(SlidingWindow):
+    """Sliding-window twin of :class:`_GatedAcquireBucket`."""
+
+    __slots__ = ("acquire_started", "release_log", "return_gate")
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        limit: int,
+        window: timedelta,
+        style: Literal["log", "gcra"],
+        release_log: list[str],
+    ) -> None:
+        super().__init__(name=name, limit=limit, window=window, backend="memory", style=style)
+        self.acquire_started = asyncio.Event()
+        self.return_gate = asyncio.Event()
+        self.release_log = release_log
+
+    async def acquire(self, **kwargs: Any) -> RateLimitDecision:
+        decision = await super().acquire(**kwargs)
+        self.acquire_started.set()
+        await self.return_gate.wait()
+        return decision
+
+    async def refund(self, decision: RateLimitDecision, **kwargs: Any) -> None:
+        self.release_log.append(self.name)
+        await super().refund(decision, **kwargs)
+
+
+class _FailedInFlightBucket(TokenBucket):
+    """Token bucket whose acquire parks, then fails on a store error.
+
+    ``task`` is the owned task running the acquire, so a test can drop its last
+    reference and observe whether the failure was retrieved.
+    """
+
+    __slots__ = ("acquire_started", "return_gate", "task")
 
     def __init__(self, name: str, *, capacity: float, refill_per_second: float) -> None:
         super().__init__(
@@ -365,12 +445,71 @@ class _ParkedTokenBucket(TokenBucket):
             backend="memory",
         )
         self.acquire_started = asyncio.Event()
-        self._parked = asyncio.Event()
+        self.return_gate = asyncio.Event()
+        self.task: asyncio.Task[object] | None = None
+
+    async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
+        self.task = asyncio.current_task()
+        self.acquire_started.set()
+        await self.return_gate.wait()
+        raise RuntimeError("bucket store read failed")
+
+
+class _DeniedInFlightBucket(TokenBucket):
+    """Token bucket whose acquire parks, then returns the store's denial.
+
+    An exhausted bucket denies without spending, the rate-limit counterpart of
+    a reservation denial: the settled decision carries ``allowed=False``.
+    """
+
+    __slots__ = ("acquire_started", "return_gate")
+
+    def __init__(self, name: str, *, capacity: float, refill_per_second: float) -> None:
+        super().__init__(
+            name=name,
+            capacity=capacity,
+            refill_per_second=refill_per_second,
+            backend="memory",
+        )
+        self.acquire_started = asyncio.Event()
+        self.return_gate = asyncio.Event()
 
     async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
         self.acquire_started.set()
-        await self._parked.wait()
+        await self.return_gate.wait()
         return await super().acquire(count, **kwargs)
+
+
+class _HungInFlightBucket(TokenBucket):
+    """Token bucket whose acquire commits, never returns, and fails on teardown.
+
+    The teardown failure stands for a connection torn down under the cancelled
+    statement: it must be retrieved, never left for asyncio to report. ``task``
+    is the owned task running the acquire, so a test can drop its last
+    reference and observe whether the outcome was retrieved.
+    """
+
+    __slots__ = ("acquire_started", "task")
+
+    def __init__(self, name: str, *, capacity: float, refill_per_second: float) -> None:
+        super().__init__(
+            name=name,
+            capacity=capacity,
+            refill_per_second=refill_per_second,
+            backend="memory",
+        )
+        self.acquire_started = asyncio.Event()
+        self.task: asyncio.Task[object] | None = None
+
+    async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
+        decision = await super().acquire(count, **kwargs)
+        self.task = asyncio.current_task()
+        self.acquire_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("store connection torn down mid-acquire") from None
+        return decision
 
 
 class _RecordingReservation(ConcurrencyReservation):
@@ -411,6 +550,83 @@ class _GatedReservation(ConcurrencyReservation):
         self.release_started.set()
         await self.release_gate.wait()
         await super().release(slot_index, worker_id, pool)
+
+
+class _GatedAcquireReservation(_RecordingReservation):
+    """Reservation that commits its slot, then parks before returning the lease."""
+
+    __slots__ = (
+        "acquire_started",
+        "acquired_lease",
+        "release_gate",
+        "release_started",
+        "return_gate",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        slots: int,
+        lease: timedelta,
+        clock: FakeClock,
+        release_log: list[str],
+    ) -> None:
+        super().__init__(name, slots=slots, lease=lease, clock=clock, release_log=release_log)
+        self.acquire_started = asyncio.Event()
+        self.acquired_lease: SlotLease | None = None
+        self.release_started = asyncio.Event()
+        self.release_gate = asyncio.Event()
+        self.release_gate.set()
+        self.return_gate = asyncio.Event()
+
+    async def acquire(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        pool: Any = None,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors ConcurrencyReservation.acquire's pool-acquire bound; this double never reaches a pool.
+    ) -> SlotLease:
+        slot_lease = await super().acquire(job_id, worker_id, pool, timeout=timeout)
+        self.acquired_lease = slot_lease
+        self.acquire_started.set()
+        await self.return_gate.wait()
+        return slot_lease
+
+    async def release(self, slot_index: int, worker_id: UUID, pool: Any = None) -> None:
+        self.release_started.set()
+        await self.release_gate.wait()
+        await super().release(slot_index, worker_id, pool)
+
+
+class _DeniedInFlightReservation(ConcurrencyReservation):
+    """Reservation whose acquire parks, then denies without taking a slot.
+
+    ``task`` is the owned task running the acquire, so a test can drop its last
+    reference and observe whether the denial was retrieved.
+    """
+
+    __slots__ = ("acquire_started", "return_gate", "task")
+
+    def __init__(self, name: str, *, slots: int, lease: timedelta, clock: FakeClock) -> None:
+        super().__init__(name=name, slots=slots, lease=lease, clock=clock)
+        self.acquire_started = asyncio.Event()
+        self.return_gate = asyncio.Event()
+        self.task: asyncio.Task[object] | None = None
+
+    async def acquire(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        pool: Any = None,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors ConcurrencyReservation.acquire's pool-acquire bound; this double never reaches a pool.
+    ) -> SlotLease:
+        self.task = asyncio.current_task()
+        self.acquire_started.set()
+        await self.return_gate.wait()
+        raise ReservationUnavailable(self.name, DEFAULT_RESERVATION_BACKOFF)
 
 
 class _RecordingHandle:
@@ -497,7 +713,9 @@ class _GatedFailHandle:
 
 
 @pytest.fixture
-def refund_failures_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+def refund_failures_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[InMemoryMetricReader]:
     """Per-test ``taskq.ratelimit.refund_failures`` counter.
 
     The instrument is created at import time, so redirecting ``get_meter`` is
@@ -512,13 +730,17 @@ def refund_failures_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricRea
         "_ratelimit_refund_failures",  # pyright: ignore[reportPrivateUsage]  # Why: the counter is a module-level instrument, the only observable this fixture isolates.
         meter.create_counter("taskq.ratelimit.refund_failures", unit="1"),
     )
+    was_enabled = otel_mod.otel_enabled()
     otel_mod.set_otel_enabled(True)
-    return reader
+    try:
+        yield reader
+    finally:
+        otel_mod.set_otel_enabled(was_enabled)
 
 
 @pytest.fixture
-def shrink_release_timeout(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
-    """Shrink the per-handle release bound so timeout paths stay fast.
+def shrink_cleanup_timeout(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Shrink the per-step cancellation-cleanup bound so timeout paths stay fast.
 
     The submodule is shadowed on the package by its ``registry`` singleton,
     so the module object is resolved directly rather than by attribute path.
@@ -526,13 +748,19 @@ def shrink_release_timeout(monkeypatch: pytest.MonkeyPatch) -> Callable[[float],
     registry_module = import_module("taskq.ratelimit.registry")
 
     def shrink(seconds: float) -> None:
-        monkeypatch.setattr(registry_module, "_HANDLE_RELEASE_TIMEOUT_SECS", seconds)
+        monkeypatch.setattr(registry_module, "_CANCELLATION_CLEANUP_TIMEOUT_SECS", seconds)
 
     return shrink
 
 
 def _capture_loop_exception_reports() -> tuple[list[dict[str, object]], Callable[[], None]]:
-    """Capture asyncio's loop exception reports; return them plus a restore hook."""
+    """Capture asyncio's loop exception reports; return them plus a restore hook.
+
+    Unreferenced tasks an earlier test left behind are collected first: their
+    reports would otherwise land in this test's window and be attributed to the
+    wrong code.
+    """
+    gc.collect()
     reports: list[dict[str, object]] = []
     loop = asyncio.get_running_loop()
     previous = loop.get_exception_handler()
@@ -544,11 +772,46 @@ def _capture_loop_exception_reports() -> tuple[list[dict[str, object]], Callable
     return reports, restore
 
 
-async def test_cancellation_rollback_releases_completed_acquires_in_reverse_order() -> None:
-    """Cancelled composition restores every spent token and slot, reverse order.
+async def _expect_cancellation[T](task: "asyncio.Task[T]", *, reason: str) -> None:
+    """Await a task that must end cancelled, dropping the traceback it raises.
 
-    A fixed-quota bucket (``refill_per_second=0``) is the worst case: a leaked
-    token is permanent quota loss, not something a refill recovers.
+    The traceback holds the cancelled task's frames, and through them every
+    task those frames referenced; releasing it is what lets a test observe an
+    unretrieved in-flight outcome by collecting in its own window.
+    """
+    try:
+        await task
+    except asyncio.CancelledError as cancellation:
+        assert cancellation.args == (reason,)
+        del cancellation
+    else:
+        pytest.fail("the task did not re-raise the cancellation")
+
+
+def _assert_no_unretrieved_outcome(reports: list[dict[str, object]]) -> None:
+    """Assert no task outcome was left for asyncio to report as never retrieved."""
+    offenders = [
+        report for report in reports if "never retrieved" in str(report.get("message", ""))
+    ]
+    assert not offenders, offenders
+
+
+@pytest.mark.parametrize(
+    "settlement_cancels", [0, 1], ids=["one-cancellation", "second-cancellation"]
+)
+async def test_cancelled_composition_refunds_inflight_and_completed_acquires(
+    settlement_cancels: int,
+) -> None:
+    """A cancellation refunds the in-flight committed acquire and earlier handles.
+
+    The in-flight bucket commits its spend and parks before returning its
+    decision: the shape a cancellation meets when the store write already
+    landed. Settlement recovers that decision and rollback refunds its handle
+    ahead of the earlier ones, in reverse acquisition order. A fixed-quota
+    bucket (``refill_per_second=0``) is the worst case: a leaked token is
+    permanent quota loss, not something a refill recovers. A second
+    cancellation delivered during the settlement neither shortens its bound
+    nor releases a handle twice.
     """
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
@@ -559,39 +822,461 @@ async def test_cancellation_rollback_releases_completed_acquires_in_reverse_orde
     fixed_quota = _RecordingRefundBucket(
         "fixed", capacity=4.0, refill_per_second=0.0, release_log=release_log
     )
-    parked = _ParkedTokenBucket("parked", capacity=4.0, refill_per_second=0.0)
-    reg.register(reservation)
-    reg.register(fixed_quota)
-    reg.register(parked)
+    inflight = _GatedAcquireBucket(
+        "inflight", capacity=4.0, refill_per_second=0.0, release_log=release_log
+    )
+    for primitive in (reservation, fixed_quota, inflight):
+        reg.register(primitive)
 
     acquire_task = asyncio.create_task(
         reg.acquire_for_actor(
-            rate_limits=["fixed", "parked"],
+            rate_limits=["fixed", "inflight"],
             reservations=["r"],
             job_id=new_uuid(),
             worker_id=new_uuid(),
             clock=clock,
         )
     )
-    await parked.acquire_started.wait()
-    acquire_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await acquire_task
+    await inflight.acquire_started.wait()
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    for _ in range(settlement_cancels):
+        acquire_task.cancel("settlement cancel")
+        await asyncio.sleep(0)
+    inflight.return_gate.set()
+    await _expect_cancellation(acquire_task, reason="composition cancel")
 
-    assert release_log == ["fixed", "r"]
-    state = await reg.peek("fixed", clock=clock)
-    assert state.tokens_remaining == 4.0
+    assert release_log == ["inflight", "fixed", "r"]
+    assert (await reg.peek("fixed", clock=clock)).tokens_remaining == 4.0
+    assert (await reg.peek("inflight", clock=clock)).tokens_remaining == 4.0
     slot = reservation.table.get_slot("r", 0)
     assert slot is not None
     assert slot.job_id is None
 
 
+@pytest.mark.parametrize("style", ["log", "gcra"])
+async def test_cancelled_composition_refunds_inflight_sliding_window_admission(
+    style: Literal["log", "gcra"],
+) -> None:
+    """The sliding-window arm recovers a committed in-flight admission too."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    window = _GatedAcquireWindow(
+        "sw",
+        limit=5,
+        window=timedelta(hours=1),
+        style=style,
+        release_log=release_log,
+    )
+    reg.register(window)
+
+    acquire_task = asyncio.create_task(
+        reg.acquire_for_actor(
+            rate_limits=["sw"],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            clock=clock,
+        )
+    )
+    await window.acquire_started.wait()
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    window.return_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await acquire_task
+
+    assert release_log == ["sw"]
+    assert (await reg.peek("sw", clock=clock)).remaining == 5.0
+
+
+async def test_cancelled_composition_refunds_inflight_variable_cost_acquire() -> None:
+    """The recovered handle refunds the cost the acquire charged, not 1.0."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    # The ref resolves to this statically registered concrete name, reusing it
+    # as-is, so the double's committed spend is the one under test.
+    bucket = _GatedAcquireBucket(
+        "api-per-tenant:acme",
+        capacity=10.0,
+        refill_per_second=0.0,
+        release_log=release_log,
+    )
+    reg.register(bucket)
+    ref = KeyedRateLimitRef.typed(
+        _TenantPayload,
+        base_name="api-per-tenant",
+        key_fn=lambda payload: payload.tenant_id,
+        capacity=10.0,
+        refill_per_second=0.0,
+        backend="memory",
+        cost_fn=lambda _payload: 3.0,
+    )
+
+    acquire_task = asyncio.create_task(
+        reg.acquire_for_actor(
+            rate_limits=[ref],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_TenantPayload(tenant_id="acme"),
+            clock=clock,
+        )
+    )
+    await bucket.acquire_started.wait()
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    bucket.return_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await acquire_task
+
+    assert release_log == ["api-per-tenant:acme"]
+    state = await reg.peek("api-per-tenant:acme", clock=clock)
+    assert state.tokens_remaining == 10.0, "refunded the default 1.0 instead of the charged 3.0"
+
+
+async def test_cancelled_composition_releases_inflight_reservation_lease() -> None:
+    """A slot write that commits while its acquire is in flight is released."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _GatedAcquireReservation(
+        "r",
+        slots=1,
+        lease=timedelta(seconds=10),
+        clock=clock,
+        release_log=release_log,
+    )
+    reg.register(reservation)
+
+    acquire_task = asyncio.create_task(
+        reg.acquire_for_actor(
+            rate_limits=[],
+            reservations=["r"],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            clock=clock,
+        )
+    )
+    await reservation.acquire_started.wait()
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    reservation.return_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await acquire_task
+
+    assert release_log == ["r"]
+    slot = reservation.table.get_slot("r", 0)
+    assert slot is not None
+    assert slot.job_id is None
+
+
+async def test_recovered_reservation_release_keeps_the_lease_fence() -> None:
+    """A stale recovered lease cannot free its live successor's slot."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    reservation = _GatedAcquireReservation(
+        "r",
+        slots=1,
+        lease=timedelta(seconds=10),
+        clock=clock,
+        release_log=[],
+    )
+    reservation.release_gate.clear()
+    reg.register(reservation)
+    worker_id = new_uuid()
+
+    acquire_task = asyncio.create_task(
+        reg.acquire_for_actor(
+            rate_limits=[],
+            reservations=["r"],
+            job_id=new_uuid(),
+            worker_id=worker_id,
+            clock=clock,
+        )
+    )
+    await reservation.acquire_started.wait()
+    assert isinstance(reservation.acquired_lease, SlotLease)
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    reservation.return_gate.set()
+    await reservation.release_started.wait()
+
+    # Let the recovered lease expire and be re-acquired by the same worker
+    # before its rollback release lands. An unfenced plain-int release would
+    # free this live successor; the preserved SlotLease must make it a no-op.
+    clock.advance(timedelta(seconds=11))
+    successor_job = new_uuid()
+    successor_lease = await reservation.acquire(successor_job, worker_id)
+    reservation.release_gate.set()
+    await _expect_cancellation(acquire_task, reason="composition cancel")
+
+    slot = reservation.table.get_slot("r", 0)
+    assert slot is not None
+    assert slot.job_id == successor_job
+    assert slot.acquired_at == successor_lease.acquired_at
+
+
+async def test_cancelled_composition_retrieves_inflight_denial_and_rolls_back() -> None:
+    """An in-flight denial acquired nothing: it is retrieved, not refunded."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _RecordingReservation(
+        "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
+    )
+    denied = _DeniedInFlightReservation("denied", slots=1, lease=timedelta(seconds=10), clock=clock)
+    reg.register(reservation)
+    reg.register(denied)
+
+    reports, restore = _capture_loop_exception_reports()
+    try:
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=[],
+                    reservations=["r", "denied"],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    clock=clock,
+                )
+            )
+            await denied.acquire_started.wait()
+            acquire_task.cancel("composition cancel")
+            await asyncio.sleep(0)
+            denied.return_gate.set()
+            await _expect_cancellation(acquire_task, reason="composition cancel")
+
+        assert release_log == ["r"]
+        slot = reservation.table.get_slot("r", 0)
+        assert slot is not None
+        assert slot.job_id is None
+        # An in-flight denial settled within the bound, so nothing was lost: it
+        # is neither a refund failure nor a settlement timeout.
+        assert [
+            event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
+        ] == []
+
+        assert denied.task is not None and denied.task.done()
+        denied.task = None
+        gc.collect()
+        await asyncio.sleep(0)
+        _assert_no_unretrieved_outcome(reports)
+    finally:
+        restore()
+
+
+async def test_cancelled_composition_retrieves_inflight_acquire_error_and_rolls_back() -> None:
+    """An in-flight acquire error is retrieved, not refunded or re-raised."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _RecordingReservation(
+        "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
+    )
+    failing = _FailedInFlightBucket("failing", capacity=4.0, refill_per_second=1.0)
+    reg.register(reservation)
+    reg.register(failing)
+
+    reports, restore = _capture_loop_exception_reports()
+    try:
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=["failing"],
+                    reservations=["r"],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    clock=clock,
+                )
+            )
+            await failing.acquire_started.wait()
+            acquire_task.cancel("composition cancel")
+            await asyncio.sleep(0)
+            failing.return_gate.set()
+            await _expect_cancellation(acquire_task, reason="composition cancel")
+
+        assert release_log == ["r"]
+        slot = reservation.table.get_slot("r", 0)
+        assert slot is not None
+        assert slot.job_id is None
+        # A settled error lost nothing, so it is neither a refund failure nor a
+        # settlement timeout.
+        assert [
+            event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
+        ] == []
+
+        assert failing.task is not None and failing.task.done()
+        failing.task = None
+        gc.collect()
+        await asyncio.sleep(0)
+        _assert_no_unretrieved_outcome(reports)
+    finally:
+        restore()
+
+
+async def test_acquire_error_propagates_and_rolls_back_without_cancellation() -> None:
+    """The owned-task wrapper preserves an ordinary store error and rollback."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _RecordingReservation(
+        "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
+    )
+    failing = _FailedInFlightBucket("failing", capacity=4.0, refill_per_second=1.0)
+    failing.return_gate.set()
+    reg.register(reservation)
+    reg.register(failing)
+
+    with pytest.raises(RuntimeError, match="bucket store read failed"):
+        await reg.acquire_for_actor(
+            rate_limits=["failing"],
+            reservations=["r"],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            clock=clock,
+        )
+
+    assert release_log == ["r"]
+    slot = reservation.table.get_slot("r", 0)
+    assert slot is not None
+    assert slot.job_id is None
+
+
+async def test_cancelled_composition_records_nothing_for_inflight_denied_decision() -> None:
+    """A settled denied rate-limit decision refunds nothing.
+
+    The bucket denied without spending, so recording its handle would credit
+    tokens the acquire never took. The composition still rolls back the earlier
+    reservation and propagates the cancellation.
+    """
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _RecordingReservation(
+        "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
+    )
+    tight = _DeniedInFlightBucket("tight", capacity=1.0, refill_per_second=0.0)
+    reg.register(reservation)
+    reg.register(tight)
+    # Exhaust the bucket through the double with its gate open, then re-arm it
+    # so the composition's own acquire is the one left in flight.
+    tight.return_gate.set()
+    assert (await tight.acquire(1.0, clock=clock)).allowed, "the bucket must be exhausted"
+    tight.acquire_started.clear()
+    tight.return_gate.clear()
+
+    acquire_task = asyncio.create_task(
+        reg.acquire_for_actor(
+            rate_limits=["tight"],
+            reservations=["r"],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            clock=clock,
+        )
+    )
+    await tight.acquire_started.wait()
+    acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    tight.return_gate.set()
+    await _expect_cancellation(acquire_task, reason="composition cancel")
+
+    assert release_log == ["r"]
+    slot = reservation.table.get_slot("r", 0)
+    assert slot is not None
+    assert slot.job_id is None
+    assert (await reg.peek("tight", clock=clock)).tokens_remaining == 0.0, (
+        "a denied decision was refunded"
+    )
+
+
+@pytest.mark.parametrize(
+    "settlement_cancels", [0, 1], ids=["one-cancellation", "second-cancellation"]
+)
+async def test_cancelled_composition_bounds_and_reports_hung_inflight_acquire(
+    shrink_cleanup_timeout: Callable[[float], None],
+    refund_failures_reader: InMemoryMetricReader,
+    settlement_cancels: int,
+) -> None:
+    """A hung in-flight acquire is cancelled, reported, and does not block rollback."""
+    shrink_cleanup_timeout(0.02)
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    release_log: list[str] = []
+    reservation = _RecordingReservation(
+        "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
+    )
+    fixed_quota = _RecordingRefundBucket(
+        "fixed", capacity=4.0, refill_per_second=0.0, release_log=release_log
+    )
+    hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
+    for primitive in (reservation, fixed_quota, hung):
+        reg.register(primitive)
+
+    reports, restore = _capture_loop_exception_reports()
+    try:
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=["fixed", "hung"],
+                    reservations=["r"],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    clock=clock,
+                )
+            )
+            await hung.acquire_started.wait()
+            acquire_task.cancel("composition cancel")
+            await asyncio.sleep(0)
+            for _ in range(settlement_cancels):
+                acquire_task.cancel("settlement cancel")
+                await asyncio.sleep(0)
+            await _expect_cancellation(acquire_task, reason="composition cancel")
+        assert release_log == ["fixed", "r"]
+        assert (await reg.peek("fixed", clock=clock)).tokens_remaining == 4.0
+        slot = reservation.table.get_slot("r", 0)
+        assert slot is not None
+        assert slot.job_id is None
+        # The residual is honest: the acquire never returned its decision, so
+        # its committed token cannot be refunded. The warning and the counter
+        # below are what make that loss visible.
+        assert (await reg.peek("hung", clock=clock)).tokens_remaining == 3.0
+
+        timeouts = [
+            event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
+        ]
+        assert len(timeouts) == 1
+        assert timeouts[0]["handle_name"] == "hung"
+        assert timeouts[0]["backend"] == "memory"
+        assert timeouts[0]["timeout_seconds"] == 0.02
+        points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+        assert len(points) == 1
+        assert points[0].attributes == {
+            "bucket": "hung",
+            "backend": "memory",
+            "error_type": "TimeoutError",
+        }
+
+        # Drop the cancelled acquire's last reference so an unretrieved teardown
+        # failure is reported inside this test's window rather than whenever a
+        # later garbage collection happens to collect it.
+        assert hung.task is not None and hung.task.done()
+        hung.task = None
+        gc.collect()
+        await asyncio.sleep(0)
+        _assert_no_unretrieved_outcome(reports)
+    finally:
+        restore()
+
+
 async def test_rollback_timeout_is_reported_and_controlling_exception_preserved(
-    shrink_release_timeout: Callable[[float], None],
+    shrink_cleanup_timeout: Callable[[float], None],
     refund_failures_reader: InMemoryMetricReader,
 ) -> None:
     """A hung handle release is bounded, reported, and does not stop siblings."""
-    shrink_release_timeout(0.02)
+    shrink_cleanup_timeout(0.02)
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
     reservation = _reservation("r", slots=1, clock=clock)
@@ -635,11 +1320,11 @@ async def test_rollback_timeout_is_reported_and_controlling_exception_preserved(
 
 
 async def test_release_timeout_is_best_effort_and_siblings_still_release(
-    shrink_release_timeout: Callable[[float], None],
+    shrink_cleanup_timeout: Callable[[float], None],
     refund_failures_reader: InMemoryMetricReader,
 ) -> None:
     """A timed-out post-actor release reports and keeps the no-raise contract."""
-    shrink_release_timeout(0.02)
+    shrink_cleanup_timeout(0.02)
     reg = RateLimitRegistry()
     order: list[str] = []
     hanging = _HangingHandle("hanging", order)
@@ -679,36 +1364,37 @@ async def test_rollback_absorbs_second_cancellation_and_reports_failure(
         "fixed", capacity=4.0, refill_per_second=0.0, release_log=release_log
     )
     failing = _GatedFailRefundBucket("failing", capacity=4.0, refill_per_second=0.0)
-    parked = _ParkedTokenBucket("parked", capacity=4.0, refill_per_second=0.0)
-    for primitive in (reservation, fixed, failing, parked):
+    inflight = _GatedAcquireBucket(
+        "inflight", capacity=4.0, refill_per_second=0.0, release_log=release_log
+    )
+    for primitive in (reservation, fixed, failing, inflight):
         reg.register(primitive)
 
     acquire_task = asyncio.create_task(
         reg.acquire_for_actor(
-            rate_limits=["fixed", "failing", "parked"],
+            rate_limits=["fixed", "failing", "inflight"],
             reservations=["r"],
             job_id=new_uuid(),
             worker_id=new_uuid(),
             clock=clock,
         )
     )
-    await parked.acquire_started.wait()
+    await inflight.acquire_started.wait()
     acquire_task.cancel("composition cancel")
+    await asyncio.sleep(0)
+    inflight.return_gate.set()
     await failing.release_started.wait()
     acquire_task.cancel("rollback cancel")
     await asyncio.sleep(0)
     assert failing.release_count == 1
     failing.release_gate.set()
-    with (
-        structlog.testing.capture_logs() as logs,
-        pytest.raises(asyncio.CancelledError) as exc_info,
-    ):
-        await acquire_task
+    with structlog.testing.capture_logs() as logs:
+        await _expect_cancellation(acquire_task, reason="composition cancel")
 
-    assert exc_info.value.args == ("composition cancel",)
     assert failing.release_count == 1
-    assert release_log == ["fixed", "r"]
+    assert release_log == ["inflight", "fixed", "r"]
     assert (await reg.peek("fixed", clock=clock)).tokens_remaining == 4.0
+    assert (await reg.peek("inflight", clock=clock)).tokens_remaining == 4.0
     slot = reservation.table.get_slot("r", 0)
     assert slot is not None
     assert slot.job_id is None
@@ -768,6 +1454,21 @@ async def test_cancellation_during_denial_rollback_wins_over_reservation_unavail
     slot = reservation.table.get_slot("r", 0)
     assert slot is not None
     assert slot.job_id is None
+
+
+async def test_release_failure_is_best_effort_without_cancellation() -> None:
+    """An ordinary post-actor release failure does not escape or skip siblings."""
+    reg = RateLimitRegistry()
+    order: list[str] = []
+    failing = _GatedFailHandle("failing", order, fail_with=RuntimeError("store down"))
+    failing.release_gate.set()
+    sibling = _RecordingHandle("sibling", order)
+
+    await reg.release_for_actor([sibling, failing])
+
+    assert order == ["failing", "sibling"]
+    assert failing.release_count == 1
+    assert sibling.release_count == 1
 
 
 async def test_release_absorbs_second_cancellation_and_reports_failure(
@@ -847,11 +1548,11 @@ async def test_release_propagates_handle_cancellation_after_releasing_siblings(
 
 
 async def test_release_repeated_cancellation_still_reports_timeout_and_releases_sibling(
-    shrink_release_timeout: Callable[[float], None],
+    shrink_cleanup_timeout: Callable[[float], None],
     refund_failures_reader: InMemoryMetricReader,
 ) -> None:
     """A timeout after repeated cancellation is retrieved, reported, and isolated."""
-    shrink_release_timeout(0.02)
+    shrink_cleanup_timeout(0.02)
     reg = RateLimitRegistry()
     order: list[str] = []
     hanging = _HangingHandle("hanging", order)
