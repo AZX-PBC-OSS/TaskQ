@@ -376,6 +376,7 @@ def _render_list(
     realtime_ctx: tuple[str, str],
     csrf_token: str,
     settings: TaskQSettings,
+    backend_configured: bool,
 ) -> HTMLResponse:
     realtime_mode, mode_label = realtime_ctx
     html = tmpl.get_template("dead_letters.html").render(
@@ -393,6 +394,7 @@ def _render_list(
         csrf_token=csrf_token,
         admin_actions_enabled=settings.admin_actions_enabled,
         dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
+        backend_configured=backend_configured,
         realtime_mode=realtime_mode,
         mode_label=mode_label,
     )
@@ -416,6 +418,7 @@ def register(router: APIRouter) -> None:
         limit: str | None = None,
         cursor: str | None = None,
         backend: Backend = Depends(get_read_backend),
+        mutation_backend: Backend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -456,12 +459,14 @@ def register(router: APIRouter) -> None:
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
             settings=settings,
+            backend_configured=mutation_backend is not None,
         )
 
     @router.get("/dead-letters/{dead_letter_id}", response_class=HTMLResponse)
     async def dead_letter_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         dead_letter_id: UUID,
         backend: Backend = Depends(get_read_backend),
+        mutation_backend: Backend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -498,6 +503,7 @@ def register(router: APIRouter) -> None:
             csrf_token=csrf_token,
             admin_actions_enabled=settings.admin_actions_enabled,
             dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
+            backend_configured=mutation_backend is not None,
             realtime_mode=realtime_mode,
             mode_label=mode_label,
         )
@@ -659,6 +665,7 @@ def register(router: APIRouter) -> None:
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
             settings=settings,
+            backend_configured=True,
         )
 
     @router.post("/dead-letters/discard", response_class=HTMLResponse)
@@ -727,6 +734,7 @@ def register(router: APIRouter) -> None:
             realtime_ctx=realtime_ctx,
             csrf_token=csrf_token,
             settings=settings,
+            backend_configured=True,
         )
 
 

@@ -1205,12 +1205,46 @@ shed load with `max_pending` before the wave forms.
     classifier, the advertised `Retry-After`, and `on_retry_exhausted` never engage. Raise, or
     translate to your typed retryable exception and raise that.
 
-There is also **no poison state and no dead-letter queue**. A job whose budget is exhausted lands
-in terminal `failed` with `error_class` `MaxAttemptsExceeded` / `DeadlineExceeded` / your
-exception's class, and stays queryable in `jobs` until retention prunes it. Routing to a real DLQ
-is your job, at the two designed hook points: `on_retry_exhausted` (per actor) and the
-`ErrorReporter` (per worker, e.g. Sentry forwarding). Note: `on_retry_exhausted` receives a bare
-`JobRow` with no DI scope: hooks must build their own connections and cannot inject. See
+There is no separate **`poison` job status**. A job whose budget is exhausted lands in terminal
+`failed` with
+`error_class` `MaxAttemptsExceeded` / `DeadlineExceeded` / your exception's class, and stays
+queryable in `jobs` (then `jobs_archive`) until retention prunes it.
+
+**Exhaustion is captured, not dropped.** TaskQ keeps a formal dead-letter queue: every transition
+into terminal `failed` or `crashed` — except a workflow run's `__flow__` root — opens an episode in
+`{schema}.dead_letter_entries` stamped with the source job's id and attempt, its actor and queue,
+the error class, and a structural `dlq_reason` evaluated top-down: `poison` (a corrupt,
+unvalidatable, oversized or unencodable payload or result), `deadline_exceeded`, `crashed`,
+`non_retryable`, `retries_exhausted`, `failed`. The episode is a *reference*: the payload,
+traceback and result stay in the job row, so there is one source of truth for job data. An operator redrive or discard, or a retry of the source
+row, closes it; a source that leaves `failed`/`crashed` closes its episode automatically as
+`source_reopened`, so the queue and the row can never disagree.
+
+Work it with `taskq dlq list` / `show` / `redrive` / `discard`
+([cli.md: `taskq dlq`](cli.md#taskq-dlq)), the [`/dead-letters` Admin UI pages](admin-ui.md#dead-letter-routes),
+or the [`JobsClient` / `TaskQ` dead-letter methods](jobs-clients.md#dead-letters):
+
+```shell
+taskq dlq list --reason retries_exhausted --limit 50
+taskq dlq redrive <dead_letter_id> --max-attempts 5 --time-budget 2h
+taskq dlq discard <dead_letter_id> --reason-text "provider contract retired"
+```
+
+A redrive queues a **fresh clone** of the source job (payload, tags and retry settings copied;
+attempt `0`; a new id) and leaves the source terminal. It refuses rather than guesses where another
+owner holds the verb: a workflow-owned node is retried with `taskq flows retry <flow_id>
+<step_key>`, a batch member by re-enqueuing its batch, an `indefinite` row whose deadline has
+elapsed only with an explicit time budget, and an active singleton by waiting for it to finish. The
+clone needs the source row, read from `jobs` with `jobs_archive` as the fallback: when the source
+has been purged from both tiers the episode fails closed as `source_unavailable` — nothing re-runs,
+and the episode is closed by discarding it with a recorded reason. Closed episodes are pruned by
+the leader after `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (default 90 days); open episodes are never
+age-deleted, however old they are.
+
+`on_retry_exhausted` (per actor) and the `ErrorReporter` (per worker, e.g. Sentry forwarding) remain
+the hooks for external alerting and fan-out: the queue is where failed work waits for a decision,
+the hooks are where the rest of your system hears about it. Note: `on_retry_exhausted` receives a
+bare `JobRow` with no DI scope: hooks must build their own connections and cannot inject. See
 [retries.md: `on_retry_exhausted`](retries.md#8-on_retry_exhausted-hook) and
 [observability.md: Error reporting](observability.md#9-error-reporting-errorreporter-protocol).
 
@@ -1454,6 +1488,7 @@ Every job emits an `enqueue` PRODUCER span, a `process` CONSUMER span (linked, w
 | `taskq.jobs.queue_wait_seconds` (histogram by actor and queue) | what dispatched jobs actually waited; a rising p99 with flat depth is dispatch starvation (priority/fairness, admission caps), not backlog |
 | `taskq.jobs.oldest_pending_age_seconds` (by actor and queue) | the same condition as a head-of-line age growing with wall clock; the series `TaskQQueueDepthHigh` fires on |
 | `taskq.jobs.oldest_due_age_seconds` | how long the oldest due `scheduled` job has waited for promotion |
+| `taskq.jobs.dead_letter_depth` / `taskq.jobs.dead_letter_oldest_age_seconds` | the dead-letter triage backlog: terminal failures the fleet gave up on that no operator has redriven or discarded; a depth that stops falling while the age climbs is triage that stopped ([§6](#6-classifying-failures-terminal-retryable-transient)) |
 | `taskq_maintenance_leader_sweep_last_success_seconds` (by sweep) | per-sweep stalls: a sweep that stops completing |
 | `taskq_maintenance_leader_sweep_timeouts_total` (by sweep) | batches aborted by deadlines or server-side cancels, and gauge-sampler reads that did not complete; an absent or frozen gauge beside a rising rate is a dead sampler, not a resolved alert |
 | `taskq_worker_loop_unexpected_errors_total` (by loop) | a long-lived loop's backstop (`UnexpectedLoopErrorGuard`) caught a non-transient error — the leader maintenance loops, the worker producer loop, the progress flush loop; anything above zero warrants investigation |
@@ -1591,7 +1626,7 @@ TaskQ's core concepts and their operational equivalents for teams moving from ba
 | Per-tenant fairness | `round_robin` mode + `fairness_key` | the mode must be set explicitly; see [§3](#starvation-priority-and-fairness) |
 | Worker labeling | `worker_label` (+ `worker_group` OTel label) | labels only; no routing semantics |
 | Scheduled job execution (cron) | `@cron(...)` | fires on schedule regardless of the previous fire; overlap suppression has traps; see [§5: Cron](#cron-and-scheduled-workloads) |
-| Dead-letter queue routing | `on_retry_exhausted` + `ErrorReporter` | no built-in queue; route where you want it |
+| Dead-letter queue | `dead_letter_entries` episodes, worked with `taskq dlq`, `/dead-letters`, or `JobsClient` / `TaskQ` | every terminal `failed`/`crashed` except a workflow `__flow__` root opens an episode; redrive clones the source; workflow-owned and batch-member rows refuse and name the verb that owns them ([§6](#6-classifying-failures-terminal-retryable-transient)) |
 
 ---
 
@@ -1724,8 +1759,12 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
 - [ ] **Observability**: exporter wired *in-process* and verified to arrive; the alert rules from
       [§8](#8-observability-and-alerting) imported **and scraped**; someone watches
       `taskq.queue.depth`, scheduled depth, and `taskq.backpressure.errors`
-- [ ] **DLQ routing** decided: `on_retry_exhausted` / `ErrorReporter` target chosen (there is no
-      built-in dead-letter queue)
+- [ ] **DLQ triage** owned: someone watches `taskq.jobs.dead_letter_depth` /
+      `taskq.jobs.dead_letter_oldest_age_seconds` and the `TaskQDeadLetterDepthHigh` /
+      `TaskQDeadLetterAgeHigh` alerts; who may redrive (CLI, `JobsClient` and `TaskQ` always, the Admin UI
+      only with `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=true`); `TASKQ_DLQ_CLOSED_RETENTION_PERIOD`
+      matches your evidence retention; `on_retry_exhausted` / `ErrorReporter` still own external
+      alert fan-out ([§6](#6-classifying-failures-terminal-retryable-transient))
 - [ ] **Idempotency of actor bodies** audited; delivery is at-least-once, including crash-reclaim
       re-dispatch
 

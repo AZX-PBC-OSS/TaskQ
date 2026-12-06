@@ -522,6 +522,76 @@ while it applies. The trigger, its `WHEN` clause, and the invoker-rights
 contract are untouched. Workers refuse to boot with a pending `pre` migration,
 so no new worker runs against the old function.
 
+## Formal dead-letter queue: table, capture triggers and retention (01.00.48)
+
+`01.00.48_01_pre_dead_letter_entries.sql` creates
+`{schema}.dead_letter_entries` and `01.00.48_02_pre_dead_letter_trigger.sql`
+installs two row triggers on `{schema}.jobs`. Both are `pre`-phase migrations:
+apply them before the roll. The round alters nothing on `jobs` and has no
+`post` phase.
+
+**What an entry is.** One row per unresolved terminal-failure episode: the
+source job's id and attempt, its actor, queue and error class, an `owner_kind`
+(`vanilla` / `workflow_node`), the `flow_id`/`step_key` of a workflow node, a
+`has_batch_id` flag, and the structural `dlq_reason` (`poison` →
+`deadline_exceeded` → `crashed` → `non_retryable` → `retries_exhausted` →
+`failed`, first match wins). It is a *reference*, not a copy: the payload,
+traceback and result stay in the job row, so there is one source of truth for
+job data and no payload duplication on a busy queue. A partial unique index
+keeps one open entry per source; a failure after an operator retry opens a
+fresh episode, and the retry itself closes the old one as `source_reopened`.
+
+**Why triggers.** Every terminal writer in the release — the consumer's
+failure write, the crash and deadline sweeps, the heartbeat isolation arm, the
+workflow finalize statements — and every binary of the previous release still
+running during the roll writes `jobs` directly. Capturing at the table is the
+only seam that sees all of them, and it keeps the capture atomic with the
+status change it describes. So this round needs **no capability fence and no
+two-stage rollout**: an old worker's failed job opens an episode that the new
+CLI, Admin UI and `JobsClient` can read, and the old worker ignores the table.
+
+**Lock behaviour.** The new table is a plain rowstore table — deliberately not
+a Timescale hypertable, so `TASKQ_TIMESCALEDB_HYPERTABLES=true` still converts
+only `job_events`, `jobs_archive` and `job_attempts_archive` — and its six
+indexes are built on that brand-new relation: no existing row is rewritten or
+scanned, and nothing takes a lock on `jobs`. Installing the two triggers is a
+catalog write; `CREATE TRIGGER` takes a brief lock on `jobs` that neither scans
+nor rewrites it. After commit, each captured transition into `failed`/`crashed`
+costs one extra insert.
+
+**What becomes available with the round:**
+
+- the `taskq dlq list | show | redrive | discard` commands
+  ([cli.md](cli.md#taskq-dlq)), the five `JobsClient` / `TaskQ` dead-letter
+  methods ([jobs-clients.md](jobs-clients.md#dead-letters)), and the Admin UI's
+  `/dead-letters` pages ([admin-ui.md](admin-ui.md#dead-letter-routes));
+- `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (default **90 days**): the leader's
+  `dlq_prune` sweep deletes closed episodes older than it in bounded committed
+  batches. **Open** episodes are never age-deleted, however old they are;
+  `0` disables the sweep ([configuration.md](configuration.md#the-0-convention));
+- `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` (default **`false`**): the second gate the
+  Admin UI's redrive routes need on top of `TASKQ_ADMIN_ACTIONS_ENABLED`.
+  Discard stays on the actions gate alone because it never runs work. The
+  audit vocabulary gains `dlq.redrive` and `dlq.discard` with target type
+  `dead_letter`; no existing action value changed, so existing audit queries
+  keep their meaning;
+- two gauges (`taskq.jobs.dead_letter_depth`,
+  `taskq.jobs.dead_letter_oldest_age_seconds`) and the bundled alerts
+  `TaskQDeadLetterDepthHigh` / `TaskQDeadLetterAgeHigh` — import the updated
+  rule files. `TaskQSweepTimeouts` also gains the `dead_letter` sampler name
+  and the `dlq_prune` sweep name.
+
+**If the round has not landed yet**, the new binary degrades rather than
+crashing — but one alert tells on it. The leader's DLQ gauge sampler fails each
+tick, clears both gauges to absent, and counts
+`taskq.maintenance_leader.sweep_timeouts{sweep_name="dead_letter"}`, so
+`TaskQSweepTimeouts` fires for as long as the table is missing. The `dlq_prune`
+sweep tolerates the missing table with a per-tick warning instead of counting
+unexpected errors, and `/dead-letters` renders a "not installed" notice instead
+of a `500`. Capture cannot backfill: a failure recorded before the trigger
+existed has no episode, and its `jobs` row remains the record of it. Apply the
+round before rolling the workers to keep the alert quiet.
+
 ## Run-level terminal hook (workflow schema 4)
 
 `on_terminal=` — a workflow's run-level terminal hook — requires **no table

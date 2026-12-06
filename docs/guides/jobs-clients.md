@@ -77,13 +77,14 @@ crash-vs-shutdown accounting.
 16. [`cancel()`](#cancel)
 17. [`cancel_where()`](#cancel_where)
 18. [`list()`](#list)
-19. [`backpressure()`](#backpressure)
-20. [`SubJobEnqueuer`](#subjobenqueuer)
-21. [Error handling](#error-handling)
-22. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-23. [Idempotency example](#idempotency-example)
-24. [Batch enqueue example](#batch-enqueue-example)
-25. [Tags](#tags)
+19. [Dead letters](#dead-letters)
+20. [`backpressure()`](#backpressure)
+21. [`SubJobEnqueuer`](#subjobenqueuer)
+22. [Error handling](#error-handling)
+23. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+24. [Idempotency example](#idempotency-example)
+25. [Batch enqueue example](#batch-enqueue-example)
+26. [Tags](#tags)
 
 ---
 
@@ -1572,6 +1573,132 @@ for job in page.jobs:
 if page.next_cursor:
     page2 = await client.list(JobFilter(queue="payments", limit=50, cursor=page.next_cursor))
 ```
+
+---
+
+## Dead letters
+
+Every transition of a job into terminal `failed` or `crashed` opens a dead-letter episode (a
+workflow run's `__flow__` root is excluded; its failure is the run's own). The episode is a
+*reference* — the source job's id and attempt, actor, queue, error class, owner kind, and the
+structural `dlq_reason` — so the payload stays in exactly one place, the job row. Work the queue
+through `JobsClient`'s dead-letter methods, the [`taskq dlq`](cli.md#taskq-dlq) commands, or the
+Admin UI's [`/dead-letters`](admin-ui.md#dead-letter-routes) pages; all three delegate to the same
+`Backend` verbs. An open `TaskQ` facade mirrors the five methods (`tq.list_dead_letters(...)`,
+`tq.redrive_dead_letter(...)`, and so on) and forwards them to its `JobsClient`, with the same
+signatures and outcomes shown here.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def list_dead_letters(
+    self, filters: DeadLetterFilter | None = None, *, limit: int = 50, cursor: str | None = None
+) -> DeadLetterPage: ...
+
+async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None: ...
+
+async def redrive_dead_letter(
+    self,
+    dead_letter_id: UUID,
+    *,
+    request_id: UUID | None = None,
+    actor_by: str | None = None,
+    max_attempts: int | None = None,
+    time_budget: timedelta | None = None,
+) -> RedriveOutcome: ...
+
+async def redrive_dead_letters(
+    self,
+    filters: DeadLetterFilter | None = None,
+    *,
+    limit: int = 100,
+    batch_size: int = 100,
+    request_id: UUID | None = None,
+    actor_by: str | None = None,
+    max_attempts: int | None = None,
+    time_budget: timedelta | None = None,
+    dry_run: bool = False,
+) -> RedriveBatchResult: ...
+
+async def discard_dead_letters(
+    self,
+    target: DeadLetterFilter | Sequence[UUID],
+    *,
+    reason: str,
+    actor_by: str | None = None,
+    limit: int = 100,
+    batch_size: int = 100,
+    dry_run: bool = False,
+) -> DiscardBatchResult: ...
+```
+
+**Reading.** `list_dead_letters` pages open episodes newest first; `filters=None` means every open
+entry (the read is open-set scoped, so no empty-filter guard applies), and `cursor` is the token a
+previous page returned in `DeadLetterPage.next_cursor` — page until it comes back `None`. Closed
+episodes are history while retained: read one with `get_dead_letter`, which answers `None` when no
+episode with that id remains — either because it never existed or because `dlq_prune` deleted a
+closed episode after its retention window.
+
+**`DeadLetterFilter`** (frozen dataclass; every field optional) — `actor`, `queue`, `error_class`,
+`dlq_reason`, `owner_kind` (`vanilla` / `workflow_node`), `source_job_id`. The same predicate set
+drives a paginated read and an unpaginated bulk write, exactly as `JobFilter` does for `list()` and
+`cancel_where()`.
+
+**`DeadLetterEntry`** carries the episode's scalars (`dead_letter_id`, `source_job_id`,
+`source_attempt`, `source_finished_at`, `actor`, `queue`, `error_class`, `original_status`,
+`dlq_reason`, `owner_kind`, `flow_id`, `step_key`, `has_batch_id`, `entered_at`, `state`) plus the
+closure fields (`request_id`, `redriven_job_id`, `closed_at`, `closed_by`, `close_reason`). It
+carries no payload or traceback by design: read the source row with `get_row(entry.source_job_id)`,
+which falls back to `jobs_archive`.
+
+**Redriving** queues a fresh clone of the source job (a new id, `pending`, attempt `0`, the source's
+payload, tags and retry settings; `max_attempts` defaults to the actor's stored ceiling, and
+`time_budget` replaces the source's deadline — without it the source's deadline is kept unless it
+has already elapsed). The source row stays terminal, and the episode closes as `redriven` with the
+clone linked in `redriven_job_id`. `request_id` is the idempotency token for a single redrive:
+replaying it returns `already_redriven` with the recorded clone. On a bulk run it is recorded as
+audit provenance only. `redrive_dead_letters` examines up to `limit` entries in bounded committed
+batches of `batch_size`. A completed call returns one `RedriveOutcome` per examined entry; an
+exception after an earlier batch commits that batch but returns no aggregate result. Refused entries
+stay open and can be selected again newest-first, so resolve or exclude them before re-running to
+reach older entries. `dry_run=True` previews with `would_redrive` and writes nothing.
+
+**A refusal is a value, never an exception and never success.** `RedriveOutcome.status` is one of
+`redriven`, `already_redriven`, `would_redrive`, `not_found`, `not_open`, `source_unavailable`,
+`skipped_workflow_owned`, `skipped_batch_member`, `skipped_deadline_required`,
+`skipped_singleton_active`; `RedriveOutcome.ok` is true only for `redriven` / `already_redriven`.
+Workflow-owned entries carry `flow_id` and `step_key` so the caller can name the verb that owns the
+retry (`taskq flows retry <flow_id> <step_key>`); [cli.md's status table](cli.md#taskq-dlq-redrive)
+maps each status to that next step. `source_unavailable` means the source is gone from both `jobs`
+and `jobs_archive`: nothing can be cloned, and the episode can only be discarded.
+
+**Discarding** closes the targeted episodes with the caller's `reason` recorded as `close_reason`
+and `actor_by` as `closed_by`; it never touches the source row and never runs anything.
+`DiscardBatchResult.dead_letter_ids` lists the episodes a write actually closed (`.discarded` is
+the count); a dry run instead lists the ids it would close. An id the target named that was already
+closed does not appear in either form.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from datetime import timedelta
+
+from taskq import DeadLetterFilter
+
+page = await client.list_dead_letters(DeadLetterFilter(dlq_reason="retries_exhausted"), limit=20)
+first = page.entries[0]
+
+outcome = await client.redrive_dead_letter(
+    first.dead_letter_id, max_attempts=5, time_budget=timedelta(hours=2)
+)
+if not outcome.ok:
+    print(outcome.status)  # e.g. skipped_workflow_owned, source_unavailable
+
+closed = await client.discard_dead_letters(
+    [first.dead_letter_id], reason="provider contract retired", actor_by="ops@example.com"
+)
+print(closed.discarded)
+```
+
+The vocabulary is importable from `taskq`: `DeadLetterEntry`, `DeadLetterFilter`,
+`DeadLetterOwnerKind`, `DeadLetterPage`, `DeadLetterReason`, `DeadLetterSourceStatus`,
+`DeadLetterState`, `DiscardBatchResult`, `RedriveBatchResult`, `RedriveOutcome`, `RedriveStatus`.
 
 ---
 

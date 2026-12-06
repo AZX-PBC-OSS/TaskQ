@@ -19,9 +19,10 @@ with the hot source row on ``jobs_idempotency_scope_key_uniq``.
 **Bounded and non-atomic.** A bulk redrive/discard walks open entries as
 keyset batches, one committed transaction per batch (``batch_size`` rows),
 mirroring ``_cancel_bulk.py``. A failure part-way leaves earlier batches
-committed and a re-run continues where it stopped. The returned
-``RedriveBatchResult``/``DiscardBatchResult`` report every entry examined,
-so a partial run is observable rather than looking complete.
+committed and raises without an aggregate result. A completed call's
+``RedriveBatchResult``/``DiscardBatchResult`` reports every entry examined.
+Refused redrives stay open and can be selected again newest-first, so a
+re-run reaches older entries only after they are resolved or filtered out.
 
 **Fail closed.** An entry whose source is missing from both ``jobs`` and
 ``jobs_archive`` (or whose current episode no longer matches the recorded

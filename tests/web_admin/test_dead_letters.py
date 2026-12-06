@@ -307,6 +307,30 @@ async def test_read_pages_render_with_a_configured_backend(
     assert f"/jobs/{entry.source_job_id}" in detail.text
 
 
+async def test_standalone_read_pages_hide_unavailable_mutation_controls(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standalone reads work, but their backend-mediated writes must not be advertised."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    entry_id = await _insert_entry(clean_pg_conn, schema)
+    app = admin_app(module_pg_pool, schema)
+
+    listing = await _get(app, "/dead-letters")
+    detail = await _get(app, f"/dead-letters/{entry_id}")
+
+    for response in (listing, detail):
+        assert response.status_code == 200
+        assert str(entry_id) in response.text
+        assert 'method="post" action="/dead-letters' not in response.text
+        assert "Redrive dead letter" not in response.text
+        assert "Discard dead letter" not in response.text
+    assert "Bulk actions" not in listing.text
+
+
 async def test_read_pages_follow_a_rotated_admin_pool(
     pg_dsn: str,
     module_pg_schema: ModulePgSchema,
@@ -1216,6 +1240,7 @@ async def test_bulk_redrive_mid_stream_failure_is_reported_partial(
 
 
 async def test_row_action_buttons_have_unique_action_plus_entry_names(
+    clean_jobs_app: JobsApp,
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -1226,7 +1251,9 @@ async def test_row_action_buttons_have_unique_action_plus_entry_names(
     first = await _insert_entry(clean_pg_conn, schema, dlq_reason="poison")
     second = await _insert_entry(clean_pg_conn, schema, dlq_reason="deadline_exceeded")
 
-    resp = await _get(admin_app(module_pg_pool, schema), "/dead-letters")
+    resp = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend), "/dead-letters"
+    )
 
     assert resp.status_code == 200
     labels = re.findall(r'aria-label="((?:Redrive|Discard) dead letter [0-9a-f-]+)"', resp.text)

@@ -170,7 +170,7 @@
     </div>
     {% endif %}
 
-    {% if entry.state == "open" and admin_actions_enabled %}
+    {% if entry.state == "open" and admin_actions_enabled and backend_configured %}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4">
         <h3 class="text-sm font-semibold mb-3">Actions</h3>
         <div class="flex flex-wrap items-end gap-6">

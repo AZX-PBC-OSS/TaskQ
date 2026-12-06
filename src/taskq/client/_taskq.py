@@ -1491,8 +1491,8 @@ class TaskQ:
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         """One dead-letter episode by id, open or closed.
 
-        See :meth:`JobsClient.get_dead_letter`; ``None`` when the id never
-        existed.
+        See :meth:`JobsClient.get_dead_letter`; ``None`` when no retained
+        episode has that id (unknown, or pruned after closure).
         """
         return await self._require_open().get_dead_letter(dead_letter_id)
 

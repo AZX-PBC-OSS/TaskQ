@@ -126,6 +126,18 @@ class TestJobsClientInMemory:
         _backend, client = _client()
         assert await client.get_dead_letter(new_uuid()) is None
 
+    async def test_get_returns_none_after_a_closed_episode_is_pruned(self) -> None:
+        backend, client = _client()
+        source_id, _ = await _failed_job(backend)
+        entry = await _entry_for(backend, source_id)
+        await client.discard_dead_letters([entry.dead_letter_id], reason="obsolete")
+        assert await client.get_dead_letter(entry.dead_letter_id) is not None
+
+        backend.advance_clock_to(_START + timedelta(days=91))
+        assert await backend.prune_closed_dead_letters(timedelta(days=90)) == 1
+
+        assert await client.get_dead_letter(entry.dead_letter_id) is None
+
     async def test_redrive_clones_the_source_and_replays_the_request_id(self) -> None:
         backend, client = _client()
         source_id, _ = await _failed_job(backend)

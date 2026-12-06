@@ -1049,7 +1049,7 @@ The series is ABSENT when no episode is open — there is no age to report. It i
 **How to confirm.**
 
 - Metric: `taskq_jobs_dead_letter_oldest_age_seconds` beside `taskq_jobs_dead_letter_depth`; a climbing age with a flat depth is triage that stopped, not an arrival burst.
-- CLI: `taskq dlq list --limit 50` — the listing is newest first, so page to the end (`--cursor`) or sort by the displayed age to find the oldest entries; `taskq dlq show <dead_letter_id>` shows one episode's source job and error.
+- CLI: `taskq dlq list --limit 50` — the listing is newest first and prints `entered_at`, so page with `--cursor` to reach the oldest entries, or use the oldest-first SQL below; `taskq dlq show <dead_letter_id>` shows one episode's source job and error.
 - SQL (oldest first): `SELECT dead_letter_id, actor, queue, dlq_reason, entered_at FROM taskq.dead_letter_entries WHERE state = 'open' ORDER BY entered_at LIMIT 20;`
 
 **How to remediate.**

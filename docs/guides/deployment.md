@@ -22,7 +22,7 @@ TaskQ is an async-native, Postgres-backed background job library for Python 3.12
 - [ ] **Shutdown budget**: `termination_grace_period` > `cancellation_grace_period + cleanup_grace_period + 5`, and the platform stop grace (Kubernetes `terminationGracePeriodSeconds`, Compose `stop_grace_period`, systemd `TimeoutStopSec`) above the worker's whole worst case, not just this setting: see the [grace warning](#health-probes)
 - [ ] **Job timeouts**: `TASKQ_DEFAULT_START_TO_CLOSE` set as a fleet safety net; every long-running actor declares its own `start_to_close`; every `kind="indefinite"` actor has a `retry.time_budget` (see [ops.md](ops.md#2-timeouts-start_to_close-and-schedule_to_close))
 - [ ] **Connection budget**: fleet connection count computed against Postgres `max_connections` including application pools (see [ops.md](ops.md#4-sizing-workers-and-postgres-connections))
-- [ ] **DLQ routing**: `on_retry_exhausted` / `ErrorReporter` target chosen; there is no built-in dead-letter queue
+- [ ] **DLQ triage**: `taskq.jobs.dead_letter_depth` / `taskq.jobs.dead_letter_oldest_age_seconds` scraped and the `TaskQDeadLetterDepthHigh` / `TaskQDeadLetterAgeHigh` rules imported; redrive access decided (CLI / `JobsClient` / `TaskQ` always, the Admin UI only with `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=true`); `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` sized to your evidence retention; `on_retry_exhausted` / `ErrorReporter` still own external alert fan-out (see [ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient))
 - [ ] **Admin UI auth**: `auth_dependency` hook or reverse proxy with auth; `TASKQ_ADMIN_UI_REQUIRE_AUTH` left at default (`true`)
 - [ ] **Progress router auth**: `auth_dependency` on `taskq.web.progress.create_router` (the admin UI forwards its own); `TASKQ_PROGRESS_REQUIRE_AUTH` left at default (`true`)
 - [ ] **Admin actions**: `TASKQ_ADMIN_ACTIONS_ENABLED` left at `false` unless operators need cancel/retry/run-now
@@ -464,6 +464,7 @@ The admin UI (`taskq ui serve`) is a FastAPI + Jinja2 dashboard on `TASKQ_ADMIN_
 | `TASKQ_PROGRESS_REQUIRE_AUTH` | `true` | Raises `RuntimeError` at startup if the progress router has no `auth_dependency` in non-dev (the admin UI forwards its own `auth_dependency`, so this only bites standalone mounts and fully unauthenticated `taskq ui serve`) |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `false`, cancel/retry/run-now return `403` |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | Gates the rate-limit reset endpoint |
+| `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | Second opt-in for the `/dead-letters` redrive and bulk-redrive routes on top of `TASKQ_ADMIN_ACTIONS_ENABLED`; discard rides the actions gate alone because it never runs work |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for the health/metrics endpoints `taskq ui serve` exposes; the worker's TCP health listener and scrape endpoint never check it |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | Fails closed if `TASKQ_HEALTH_TOKEN` empty in non-dev |
 

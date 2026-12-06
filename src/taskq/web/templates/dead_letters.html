@@ -128,7 +128,7 @@
                 <a href="{{ base_path }}/jobs/{{ entry.source_job_id }}" class="text-blue-600 dark:text-blue-400 hover:underline" title="{{ entry.source_job_id }}">{{ entry.source_job_id }}</a>
             </td>
             <td class="px-4 py-2.5">
-                {% if admin_actions_enabled %}
+                {% if admin_actions_enabled and backend_configured %}
                 <div class="flex flex-wrap items-center gap-2">
                     {% if dlq_redrive_enabled %}
                     <form method="post" action="{{ base_path }}/dead-letters/{{ entry.dead_letter_id }}/redrive" class="inline">
@@ -159,7 +159,7 @@
 {# Bulk actions target exactly the filters above (the hidden fields carry
    them), or every open entry when the operator explicitly confirms it -- the
    same fail-closed target discipline the CLI's --all flag applies. #}
-{% if admin_actions_enabled %}
+{% if admin_actions_enabled and backend_configured %}
 <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 mt-4" aria-labelledby="dead-letters-bulk-heading">
     <h3 id="dead-letters-bulk-heading" class="text-sm font-semibold mb-3">Bulk actions</h3>
     {# The bound is the newest N open entries matching these filters, not

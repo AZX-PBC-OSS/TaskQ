@@ -962,6 +962,220 @@ A long detail is truncated with the dropped-character count named. The job must 
 
 ---
 
+## `taskq dlq`
+
+The operator verb for the formal dead-letter queue. Every transition into terminal `failed` or
+`crashed` opens an episode in `{schema}.dead_letter_entries` (a workflow run's `__flow__` root
+excepted; its failure is the run's own). The episode stores a *reference* to the source job (its
+id and attempt, actor, queue, error class, owner kind, and the structural `dlq_reason`), never a
+copy of the payload. The source's stored error text is read through `taskq dlq show`, which falls
+back to `jobs_archive`. See
+[ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient) for the reason ladder, and
+[jobs-clients.md: Dead letters](jobs-clients.md#dead-letters) for the same operations on
+`JobsClient` and `TaskQ`.
+
+Every command takes `--json`, and `list` plus the bulk forms of `redrive` and `discard` share the
+filter flags below. Two rules hold across the group:
+
+- **Everything is validated before the first round trip.** Closed-set values go through the
+  domain parsers, cursors and UUIDs are decoded up front, and `--limit` is bounded, so a mistyped
+  command costs a usage error rather than a connection, a lock, or a mutation.
+- **A refusal is a failure.** A redrive outcome that did not clone (or preview a clone), or a named
+  discard id that was not closed, exits `1` with the reason on stderr, so no script can read a
+  refusal as success. A bulk filter that matched nothing is an answer rather than a refusal: it
+  prints `no open dead letters match` in text mode and exits `0` (`--json` returns an empty result
+  document).
+
+**Shared filter flags** (`list`, and the bulk forms of `redrive` and `discard`):
+
+| Option | Description |
+|---|---|
+| `--actor NAME` | Only episodes for this actor. |
+| `--queue NAME` | Only episodes whose source ran on this queue. |
+| `--error-class CLASS` | Only episodes whose source failed with this error class. |
+| `--reason REASON` | Only episodes with this `dlq_reason` (`poison`, `deadline_exceeded`, `crashed`, `non_retryable`, `retries_exhausted`, `failed`). |
+| `--owner-kind KIND` | Only episodes owned by `vanilla` or `workflow_node`. |
+
+A filter is a target only when it carries at least one of these predicates; `--limit` and
+`--dry-run` narrow *what happens*, not *what is selected*.
+
+### `taskq dlq list`
+
+Lists open dead-letter episodes, newest first.
+
+```shell
+taskq dlq list [--actor NAME] [--queue NAME] [--error-class CLASS] [--reason REASON]
+               [--owner-kind KIND] [--limit N] [--cursor TOKEN] [--json]
+```
+
+One line per episode: dead-letter id, `dlq_reason`, owner kind, `actor/queue`, error class, state,
+and the entry timestamp. `--limit` is the page size (`1`-`1000`, default `50`); a deeper backlog is
+traversed with the `--cursor` token the previous page printed in its `next page:` hint, which
+repeats the page's own filters because a cursor is only meaningful against the filter set that
+produced it. A page that matches nothing prints `no open dead letters match`. Closed episodes are
+not listed: read one through `show`.
+
+**`--json`** prints one document on stdout:
+
+```json
+{
+  "entries": [
+    {"dead_letter_id": "...", "source_job_id": "...", "source_attempt": 3,
+     "source_finished_at": "...", "actor": "send_email", "queue": "default",
+     "error_class": "MaxAttemptsExceeded", "original_status": "failed",
+     "dlq_reason": "retries_exhausted", "owner_kind": "vanilla", "flow_id": null,
+     "step_key": null, "has_batch_id": false, "entered_at": "...", "state": "open",
+     "request_id": null, "redriven_job_id": null, "closed_at": null, "closed_by": null,
+     "close_reason": null}
+  ],
+  "next_cursor": null
+}
+```
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Page printed (possibly empty), in text or `--json` |
+| `1` | An invalid `--reason` / `--owner-kind` value, an unparseable `--cursor`, or a `--limit` outside `1`-`1000` |
+
+### `taskq dlq show`
+
+Shows one episode — open or closed — and the source job's stored facts.
+
+```shell
+taskq dlq show DEAD_LETTER_ID [--json]
+```
+
+Prints the episode's id, state, reason, owner kind, actor and queue, error class, original status,
+source job id/attempt/finished-at, entry timestamp, whether the source was a batch member, the
+workflow identifiers (plus the exact `taskq flows retry <flow_id> <step_key>` command when the row
+is workflow-owned), the redrive request id, and — for a closed episode — its `redriven_job_id`,
+`closed_at`, `closed_by`, and `close_reason`.
+
+The source row is read from `jobs` with `jobs_archive` as the fallback; a row found in the archive
+is marked `archived`. When the source has been purged from **both** tiers the command prints
+`source: unavailable (source_unavailable — purged from both jobs and jobs_archive)` and the rest
+of the episode. Only an episode that does not exist at all is an error.
+
+**`--json`** prints `{"entry": {...}, "source": {...} | null}`: the episode as in `list`, and
+the source summary (`job_id`, `archived`, `actor`, `queue`, `status`, `attempt`, `max_attempts`,
+`retry_kind`, `error_class`, `error_message`, `finished_at`) or `null` when the source is gone.
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Episode found (the source may be unavailable: that is a state, not an error) |
+| `1` | The id is not a UUID, or no episode with that id exists |
+
+### `taskq dlq redrive`
+
+Queues a fresh clone of the source job, for one episode or a bounded filtered set.
+
+```shell
+taskq dlq redrive [DEAD_LETTER_ID] [--actor NAME] [--queue NAME] [--error-class CLASS]
+                  [--reason REASON] [--owner-kind KIND] [--all] [--limit N]
+                  [--max-attempts N] [--time-budget DURATION] [--request-id UUID]
+                  [--dry-run] [--json]
+```
+
+The clone is a new job (`pending`, attempt `0`, a new id) carrying the source's payload, tags and
+retry settings; the source row stays terminal. `--max-attempts` sets the clone's ceiling (default:
+the actor's stored `actor_config.max_attempts`, else the source's), and `--time-budget` gives it a
+new `schedule_to_close` (formats: `45`, `30m`, `2h`, `7d`). Without `--time-budget` the source's
+deadline is kept — unless it has already elapsed, in which case the clone gets none. Episode-owned
+metadata (a `batch_id`, workflow deferral marks, a previous `cancel_phase`) is stripped from the
+clone; its metadata records `redriven_from_job_id` and `dead_letter_id` instead, and its
+`idempotency_key` is cleared, so a redrive is never suppressed by a dedupe hit. The clone is
+assignment-routed — dispatched by the actor's *current* queue rather than the source's queue label
+— and the redrive wakes that queue, so a source that ran on a queue the actor has since left is
+still picked up.
+
+**Exactly one target, never a mixture.** Supply either one `DEAD_LETTER_ID` or a bulk target (at
+least one filter, or `--all`). `--all` is a confirmation, not a filter: on its own it names every
+open entry, and beside filters it only satisfies the "name a target" rule — the filters still
+narrow. Supplying an id alongside any bulk flag (`--actor`, `--queue`, `--error-class`, `--reason`,
+`--owner-kind`, `--all`, `--limit`, `--dry-run`) is refused naming the offending flags, and so is a
+bare invocation with no target at all. `--limit` bounds a bulk run (`1`-`1000`, default `100`);
+entries it does not reach stay open for the next run.
+
+`--request-id` is the caller's idempotency token for a **single** redrive: replaying it against an
+episode it already redrove returns `already_redriven` with the recorded clone id instead of a
+second clone. On a bulk run it is recorded on each entry as audit provenance, not a replay token
+(one id cannot say which entries an earlier filtered run covered; a re-run needs none because
+redriven entries have left the open set).
+
+**Refusals are outcomes, not exceptions.** Every examined entry reports one status, and any status
+other than a completed (or previewed) redrive exits `1`:
+
+| Status | Meaning | Next verb |
+|---|---|---|
+| `redriven` | A fresh clone was queued (`redriven_job_id` names it). | — |
+| `already_redriven` | A redrive carrying this same `--request-id` already happened; the recorded clone id is returned instead of a second clone. | — |
+| `would_redrive` | `--dry-run` preview: nothing was written. | — |
+| `not_found` | No episode with that id. | `taskq dlq list` |
+| `not_open` | The episode is already closed: redriven (by another request or with no request id), discarded, or reopened by a source retry. | `taskq dlq show <id>` |
+| `source_unavailable` | The source is gone from `jobs` and `jobs_archive`; there is nothing to clone. | `taskq dlq discard <id> --reason-text ...` |
+| `skipped_workflow_owned` | A workflow node: its run owns the retry, so the redrive refuses instead of cloning a node. The output names the exact workflow retry command. | `taskq flows retry <flow_id> <step_key>` |
+| `skipped_batch_member` | A batch member: the batch owner retries members together. | Re-enqueue or retry the batch |
+| `skipped_deadline_required` | The source retries `indefinite` and its deadline has already elapsed, so the clone needs a new budget. | `taskq dlq redrive <id> --time-budget 30m` |
+| `skipped_singleton_active` | An active singleton of the same actor blocks the clone. | Wait for it, then redrive |
+
+A bulk run that redrove some entries and refused others prints both counts and still exits `1`,
+and one stderr line names every refusal count and each workflow retry command at the end.
+
+**`--json`** prints `{"dry_run": false, "outcomes": [...]}` — one outcome document per examined
+entry (`dead_letter_id`, `status`, `redriven_job_id`, `flow_id`, `step_key`, plus a derived
+`retry_command`) — so single and bulk runs share one shape.
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Every examined entry was `redriven` / `already_redriven`, or a `--dry-run` previewed `would_redrive` |
+| `1` | Any blocking outcome (`not_found`, `not_open`, `source_unavailable`, `skipped_*`), missing or mixed target, invalid UUID / closed-set value / limit / duration, or an unenqueuable `--max-attempts` |
+
+### `taskq dlq discard`
+
+Closes episodes **without** redriving them: the escape hatch for work that can never be re-run (the
+source was purged, the data is poison, the work is obsolete).
+
+```shell
+taskq dlq discard [DEAD_LETTER_ID ...] [--actor NAME] [--queue NAME] [--error-class CLASS]
+                  [--reason REASON] [--owner-kind KIND] [--all] --reason-text TEXT [--limit N]
+                  [--dry-run] [--json]
+```
+
+`--reason-text` is required and must not be blank after trimming: it is recorded on every closed
+entry as `close_reason` (with `closed_by` carrying the operator principal) and an unattributable
+closure is refused. The target is one or more ids, or a bulk filter / `--all`; mixing ids with
+bulk flags is refused, as is a bare invocation, and `--dry-run` is accepted with either form.
+Discarding by explicit ids bounds the run by the number of ids given, so every named episode is
+closed in one call; a named id that was not closed (it does not exist, or was already closed) is
+reported and the command exits `1`. A filtered run closes up to `--limit` newest matching open
+episodes (`1`-`1000`, default `100`) and, in text mode, prints `no open dead letters match` when
+nothing matched.
+
+The source job is untouched by a discard — only the episode closes — so a discard is not a
+cancellation and never re-runs anything.
+
+**Text output:** `discarded: N` followed by one indented id per line; with `--dry-run`,
+`dry run (nothing written): N entry(s) would be discarded`.
+
+**`--json`** prints `{"dry_run": false, "dead_letter_ids": ["..."]}` — including the ids a
+discard did close before reporting a missing one, so a parser never sees an empty document for a
+partially applied run.
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Every targeted episode was discarded (or the dry run completed) |
+| `1` | Missing/blank `--reason-text`, no target or a mixed one, an invalid UUID / closed-set value / limit, or a named id that was not closed |
+
+---
+
 ## `taskq queues`
 
 Read the stored `queues` rows and tune the settings they hold: the dispatch ordering mode, the fleet-wide leased-slot concurrency cap, and the pause state. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes, [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics, and [ops.md: Pausing a queue](ops.md#pausing-a-queue) for the pause contract.

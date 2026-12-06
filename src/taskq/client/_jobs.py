@@ -1988,10 +1988,11 @@ class JobsClient:
             )
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
-        """One dead-letter episode by id, ``None`` when it never existed.
+        """One dead-letter episode by id, ``None`` when no retained episode has that id.
 
-        Delegates to :meth:`Backend.get_dead_letter`; unlike
-        :meth:`list_dead_letters` this answers closed episodes too, so an
+        The id may be unknown, or its closed episode may have been pruned after
+        its retention window. Delegates to :meth:`Backend.get_dead_letter`;
+        unlike :meth:`list_dead_letters` this answers closed episodes too, so an
         operator can inspect what happened after a redrive or discard.
         """
         with self._translate_schema_errors():
@@ -2048,9 +2049,11 @@ class JobsClient:
         Delegates to :meth:`Backend.redrive_dead_letters`; *filters* defaults
         to the empty :class:`DeadLetterFilter` (every open entry). The work
         runs as bounded committed batches of *batch_size*, so a mid-operation
-        failure leaves earlier batches committed and a re-run continues where
-        it stopped; every examined entry gets one :class:`RedriveOutcome`, so
-        a partial run is observable rather than looking complete.
+        failure leaves earlier batches committed and raises without an
+        aggregate result. A completed call gives every examined entry one
+        :class:`RedriveOutcome`. Refused entries stay open and can be selected
+        again newest-first; resolve or exclude them before a re-run to reach
+        older entries.
 
         *request_id* is audit provenance recorded on the entries this call
         redrives, not a bulk replay token: one id cannot say which entries an
