@@ -1,0 +1,857 @@
+"""Dead-letter queue admin pages: browse open episodes, inspect one, act on it.
+
+The page-level contract: the list and detail views are read-only and render on
+every deployment, while redrive and discard are opt-in mutations. Redrive
+carries a second gate (``TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE``) because re-queuing
+failed work is not the same act as cancelling a job; discard only closes an
+episode and never runs anything, so it rides the shared actions gate alone.
+
+Every mutation delegates to the ``Backend`` dead-letter verbs. The domain
+vocabulary -- refusal statuses, filter predicates, the cursor codec -- comes
+from :mod:`taskq.dlq`, so this module maps outcomes onto HTTP and the audit
+trail and never re-derives what a refusal is. The one rule it owns: a refusal
+is reported as a refusal (a ``409`` naming the operator's correct next step),
+never as a bare success redirect.
+"""
+
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+from urllib.parse import urlencode
+from uuid import UUID
+
+import structlog
+from asyncpg.exceptions import UndefinedTableError
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from jinja2 import Environment
+
+from taskq.backend._protocol import Backend, JobRow
+from taskq.dlq import (
+    DEAD_LETTER_OWNER_KINDS,
+    DEAD_LETTER_REASONS,
+    DeadLetterEntry,
+    DeadLetterFilter,
+    RedriveBatchResult,
+    RedriveOutcome,
+    RedriveStatus,
+    decode_dead_letter_cursor,
+    parse_dead_letter_owner_kind,
+    parse_dead_letter_reason,
+)
+from taskq.settings import TaskQSettings
+from taskq.web._pool import BoundedPool
+from taskq.web.admin._audit import (
+    ACTION_DLQ_DISCARD,
+    ACTION_DLQ_REDRIVE,
+    TARGET_TYPE_DEAD_LETTER,
+    principal_subject,
+    record_admin_action_safe,
+)
+from taskq.web.admin._constants import parse_text_filter, reject_unknown_query_params
+from taskq.web.admin._factory import (
+    get_admin_pool,
+    get_backend,
+    get_base_path,
+    get_csrf_token,
+    get_principal,
+    get_read_backend,
+    get_realtime_ctx,
+    get_schema,
+    get_settings,
+    get_templates,
+    require_actions_enabled,
+    require_dlq_redrive_enabled,
+    validate_csrf,
+)
+
+logger = structlog.get_logger("taskq.web.admin.dead_letters")
+
+_PAGE_SIZE_DEFAULT = 50
+_PAGE_SIZE_MAX = 200
+_BULK_LIMIT_DEFAULT = 100
+_BULK_LIMIT_MAX = 1000
+
+_DLQ_NOT_INSTALLED_TEXT = (
+    "The dead-letter queue is not installed in this schema: run taskq migrate up "
+    "to add it (migration 01.00.48)."
+)
+
+# The filter fields the pages declare, in the order the forms render them. The
+# list query, the bulk form bodies, and the audit rows' criteria all derive from
+# this one tuple, so a filter the UI offers is a filter the audit records.
+_FILTER_FIELDS: tuple[str, ...] = ("actor", "queue", "error_class", "dlq_reason", "owner_kind")
+
+# Every form field each bulk operation accepts. A typo in a filter name would
+# otherwise be dropped by the parser and the operation would silently run
+# against a wider set than the operator asked for; the fail-closed target
+# contract refuses the submission instead.
+_BULK_REDRIVE_FIELDS: frozenset[str] = frozenset(
+    {"csrf_token", "confirm_all_open", "limit", *_FILTER_FIELDS}
+)
+_BULK_DISCARD_FIELDS: frozenset[str] = frozenset(
+    {"csrf_token", "confirm_all_open", "limit", "reason", *_FILTER_FIELDS}
+)
+
+# The single-entry redrive refusals, keyed by the backend's closed vocabulary
+# (``RedriveStatus``). Each names the operator's correct next step; a refusal
+# that only said "no" would leave them guessing.
+_REFUSAL_MESSAGES: dict[RedriveStatus, str] = {
+    "not_open": (
+        "This dead letter is already closed, so it cannot be redriven. "
+        "Only open episodes are redrivable."
+    ),
+    "source_unavailable": (
+        "The source job is missing from both jobs and jobs_archive (purged), so there is "
+        "nothing to clone. Discard the episode to close it."
+    ),
+    "skipped_batch_member": (
+        "This episode belongs to a batch. Its members are retried together by the batch "
+        "owner, so re-enqueue the batch rather than redriving one member."
+    ),
+    "skipped_deadline_required": (
+        "The source retries indefinitely and its deadline has already elapsed, so the "
+        "redrive needs a new deadline budget: run "
+        "taskq dlq redrive <dead_letter_id> --time-budget 30m."
+    ),
+    "skipped_singleton_active": (
+        "An active singleton job for this actor blocks the redrive. Wait for it to finish, "
+        "then redrive again."
+    ),
+}
+
+_DISCARD_NOT_APPLIED = (
+    "Nothing was discarded: no open episode matched that id (it does not exist, or it was "
+    "already closed)."
+)
+
+_NO_BULK_TARGET = (
+    "A bulk operation must name its target: set at least one filter "
+    "(actor, queue, error class, reason, owner kind) or confirm that every open entry "
+    "should be targeted."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _RedriveSummary:
+    """One bulk redrive's visible outcome: what landed and what was refused."""
+
+    examined: int
+    redriven: int
+    already_redriven: int
+    refused: int
+    refusals: tuple[tuple[str, int], ...]
+    retry_commands: tuple[str, ...]
+    action: Literal["redrive"] = "redrive"
+
+
+@dataclass(frozen=True, slots=True)
+class _DiscardSummary:
+    """One bulk discard's visible outcome."""
+
+    discarded: int
+    action: Literal["discard"] = "discard"
+
+
+@dataclass(frozen=True, slots=True)
+class _ListView:
+    """Everything the list template renders, read through one backend call."""
+
+    entries: list[DeadLetterEntry]
+    next_page_url: str | None
+    installed: bool
+
+
+# ── input narrowing ────────────────────────────────────────────────────
+
+
+def _text(value: object, field: str) -> str | None:
+    """One form/query text value, blank normalized to ``None``.
+
+    NUL bytes are refused by :func:`parse_text_filter` (the shared boundary
+    guard every admin filter uses), so a poisoned value is a clean 400 rather
+    than an opaque driver error.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"{field} must be a text field")
+    return value if value.strip() else None
+
+
+def _closed_choice[T](value: str | None, parse: Callable[[str], T], field: str) -> T | None:
+    """Narrow a closed-set value through the domain parser that owns it."""
+    if value is None:
+        return None
+    try:
+        return parse(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{field}: {exc}") from exc
+
+
+def _dead_letter_filter(values: Mapping[str, str | None]) -> DeadLetterFilter:
+    """Build the filter the list and the bulk forms share.
+
+    One parse for both surfaces: the rows the page shows and the set a bulk
+    action targets are the same predicate set by construction.
+    """
+    return DeadLetterFilter(
+        actor=parse_text_filter(values.get("actor"), "actor"),
+        queue=parse_text_filter(values.get("queue"), "queue"),
+        error_class=parse_text_filter(values.get("error_class"), "error_class"),
+        dlq_reason=_closed_choice(values.get("dlq_reason"), parse_dead_letter_reason, "dlq_reason"),
+        owner_kind=_closed_choice(
+            values.get("owner_kind"), parse_dead_letter_owner_kind, "owner_kind"
+        ),
+    )
+
+
+def _filter_criteria(filters: DeadLetterFilter) -> dict[str, str]:
+    """The non-empty predicates, as the audit row and the hidden form carry them."""
+    criteria: dict[str, str | None] = {
+        "actor": filters.actor,
+        "queue": filters.queue,
+        "error_class": filters.error_class,
+        "dlq_reason": filters.dlq_reason,
+        "owner_kind": filters.owner_kind,
+    }
+    return {field: value for field, value in criteria.items() if value is not None}
+
+
+def _bounded_int(raw: str | None, *, field: str, default: int, maximum: int) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"{field} must be an integer, got {raw!r}"
+        ) from None
+    if not 1 <= value <= maximum:
+        raise HTTPException(
+            status_code=400, detail=f"{field} must be between 1 and {maximum}, got {value}"
+        )
+    return value
+
+
+def _reject_unknown_form_fields(form: Mapping[str, object], allowed: frozenset[str]) -> None:
+    """Refuse form fields the operation does not declare.
+
+    Mirrors :func:`taskq.web.admin._constants.reject_unknown_query_params`: a
+    mistyped filter would be dropped by the parser and the bulk operation would
+    run against a wider set than the operator asked for, so the submission
+    fails closed instead.
+    """
+    unknown = sorted(set(form) - allowed)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"unknown form field(s): {unknown!r}; accepted: {sorted(allowed)!r}. "
+                "A field the operation does not declare is refused, never silently ignored."
+            ),
+        )
+
+
+def _target_id(criteria: dict[str, str], *, all_open: bool) -> str:
+    """The audit row's target: which open set the operation aimed at."""
+    if all_open:
+        return "all-open"
+    return ",".join(f"{field}={value}" for field, value in criteria.items())
+
+
+def _list_url(
+    base_path: str, filters: DeadLetterFilter, *, limit: int, cursor: str | None = None
+) -> str:
+    """A page URL that carries the filters and the keyset cursor."""
+    params = _filter_criteria(filters)
+    params["limit"] = str(limit)
+    if cursor is not None:
+        params["cursor"] = cursor
+    return f"{base_path}/dead-letters?{urlencode(params)}"
+
+
+# ── outcome rendering ──────────────────────────────────────────────────
+
+
+def _workflow_retry_command(flow_id: str | None, step_key: str | None) -> str | None:
+    if flow_id is None or step_key is None:
+        return None
+    return f"taskq flows retry {flow_id} {step_key}"
+
+
+def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
+    """The 409 body for a hard refusal: what happened and what to do instead."""
+    if outcome.status == "skipped_workflow_owned":
+        parts = [
+            "This episode belongs to a workflow node, whose retry is owned by the workflow "
+            "engine so its ledger claim and run state stay coherent."
+        ]
+        if outcome.flow_id is None:
+            parts.append(
+                "Retry the node through the workflow engine: "
+                "taskq flows retry <flow_id> <step_key>."
+            )
+            return " ".join(parts)
+        parts.append(f"The run is at {base_path}/workflows/{outcome.flow_id}.")
+        command = _workflow_retry_command(outcome.flow_id, outcome.step_key)
+        if command is not None:
+            parts.append(f"Retry the node with: {command}.")
+        return " ".join(parts)
+    return _REFUSAL_MESSAGES.get(
+        outcome.status,
+        f"The redrive was refused ({outcome.status}); the queue is unchanged.",
+    )
+
+
+def _redrive_summary(result: RedriveBatchResult) -> _RedriveSummary:
+    statuses = Counter(outcome.status for outcome in result.outcomes)
+    refusals = {
+        status: count
+        for status, count in statuses.items()
+        if status not in ("redriven", "already_redriven", "would_redrive")
+    }
+    commands = sorted(
+        {
+            command
+            for command in (
+                _workflow_retry_command(outcome.flow_id, outcome.step_key)
+                for outcome in result.outcomes
+            )
+            if command is not None
+        }
+    )
+    return _RedriveSummary(
+        examined=len(result.outcomes),
+        redriven=statuses.get("redriven", 0),
+        already_redriven=statuses.get("already_redriven", 0),
+        refused=sum(refusals.values()),
+        refusals=tuple(sorted(refusals.items())),
+        retry_commands=tuple(commands),
+    )
+
+
+def _bulk_failure_detail(action: str) -> str:
+    verb = "redriven" if action == "redrive" else "discarded"
+    return (
+        f"The bulk {action} failed part-way through. Earlier batches may already have been "
+        f"{verb}, and this response cannot tell you how far it got: re-check the list before "
+        "retrying. This failure was logged."
+    )
+
+
+# ── shared reads and renders ───────────────────────────────────────────
+
+
+async def _read_list(
+    backend: Backend,
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    cursor: str | None,
+    base_path: str,
+) -> _ListView:
+    """Read one open page; ``installed=False`` on a pre-``01.00.48`` schema."""
+    try:
+        page = await backend.list_dead_letters(filters, limit=limit, cursor=cursor)
+    except UndefinedTableError:
+        logger.debug("dead-letter-entries-table-missing")
+        return _ListView(entries=[], next_page_url=None, installed=False)
+    next_page_url = (
+        None
+        if page.next_cursor is None
+        else _list_url(base_path, filters, limit=limit, cursor=page.next_cursor)
+    )
+    return _ListView(entries=page.entries, next_page_url=next_page_url, installed=True)
+
+
+def _render_list(
+    tmpl: Environment,
+    *,
+    view: _ListView,
+    filter_values: dict[str, str],
+    limit: int,
+    summary: _RedriveSummary | _DiscardSummary | None,
+    realtime_ctx: tuple[str, str],
+    csrf_token: str,
+    settings: TaskQSettings,
+) -> HTMLResponse:
+    realtime_mode, mode_label = realtime_ctx
+    html = tmpl.get_template("dead_letters.html").render(
+        entries=view.entries,
+        filter_values=filter_values,
+        limit=limit,
+        page_limit_max=_PAGE_SIZE_MAX,
+        next_page_url=view.next_page_url,
+        dlq_installed=view.installed,
+        dlq_not_installed_text=_DLQ_NOT_INSTALLED_TEXT,
+        dlq_reasons=sorted(DEAD_LETTER_REASONS),
+        owner_kinds=sorted(DEAD_LETTER_OWNER_KINDS),
+        filter_fields=_FILTER_FIELDS,
+        summary=summary,
+        csrf_token=csrf_token,
+        admin_actions_enabled=settings.admin_actions_enabled,
+        dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
+        realtime_mode=realtime_mode,
+        mode_label=mode_label,
+    )
+    return HTMLResponse(content=html)
+
+
+# ── routes ─────────────────────────────────────────────────────────────
+
+
+def register(router: APIRouter) -> None:
+    """Attach the dead-letter pages and mutation routes to *router*."""
+
+    @router.get("/dead-letters", response_class=HTMLResponse)
+    async def dead_letters_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        request: Request,
+        actor: str | None = None,
+        queue: str | None = None,
+        error_class: str | None = None,
+        dlq_reason: str | None = None,
+        owner_kind: str | None = None,
+        limit: str | None = None,
+        cursor: str | None = None,
+        backend: Backend = Depends(get_read_backend),
+        tmpl: Environment = Depends(get_templates),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        csrf_token: str = Depends(get_csrf_token),
+        settings: TaskQSettings = Depends(get_settings),
+        base_path: str = Depends(get_base_path),
+    ) -> HTMLResponse:
+        reject_unknown_query_params(request, (*_FILTER_FIELDS, "limit", "cursor"))
+        filters = _dead_letter_filter(
+            {
+                "actor": _text(actor, "actor"),
+                "queue": _text(queue, "queue"),
+                "error_class": _text(error_class, "error_class"),
+                "dlq_reason": _text(dlq_reason, "dlq_reason"),
+                "owner_kind": _text(owner_kind, "owner_kind"),
+            }
+        )
+        page_limit = _bounded_int(
+            _text(limit, "limit"),
+            field="limit",
+            default=_PAGE_SIZE_DEFAULT,
+            maximum=_PAGE_SIZE_MAX,
+        )
+        if cursor is not None:
+            try:
+                decode_dead_letter_cursor(cursor)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"cursor: {exc}") from exc
+
+        view = await _read_list(
+            backend, filters, limit=page_limit, cursor=cursor, base_path=base_path
+        )
+        return _render_list(
+            tmpl,
+            view=view,
+            filter_values=_filter_criteria(filters),
+            limit=page_limit,
+            summary=None,
+            realtime_ctx=realtime_ctx,
+            csrf_token=csrf_token,
+            settings=settings,
+        )
+
+    @router.get("/dead-letters/{dead_letter_id}", response_class=HTMLResponse)
+    async def dead_letter_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        dead_letter_id: UUID,
+        backend: Backend = Depends(get_read_backend),
+        tmpl: Environment = Depends(get_templates),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        csrf_token: str = Depends(get_csrf_token),
+        settings: TaskQSettings = Depends(get_settings),
+    ) -> HTMLResponse:
+        installed = True
+        entry: DeadLetterEntry | None = None
+        source: JobRow | None = None
+        try:
+            entry = await backend.get_dead_letter(dead_letter_id)
+            if entry is not None:
+                # get() falls back to jobs_archive, so a pruned source still
+                # reads here when the archive tier kept it; None means both
+                # tiers are gone -- the condition the source_unavailable banner
+                # names.
+                source = await backend.get(entry.source_job_id)
+        except UndefinedTableError:
+            logger.debug("dead-letter-entries-table-missing")
+            installed = False
+
+        if installed and entry is None:
+            raise HTTPException(status_code=404, detail=f"Dead letter {dead_letter_id} not found")
+
+        realtime_mode, mode_label = realtime_ctx
+        html = tmpl.get_template("dead_letter_detail.html").render(
+            entry=entry,
+            source=source,
+            source_unavailable=installed and entry is not None and source is None,
+            workflow_retry_command=(
+                None if entry is None else _workflow_retry_command(entry.flow_id, entry.step_key)
+            ),
+            dlq_installed=installed,
+            dlq_not_installed_text=_DLQ_NOT_INSTALLED_TEXT,
+            csrf_token=csrf_token,
+            admin_actions_enabled=settings.admin_actions_enabled,
+            dlq_redrive_enabled=settings.admin_ui_allow_dlq_redrive,
+            realtime_mode=realtime_mode,
+            mode_label=mode_label,
+        )
+        return HTMLResponse(content=html)
+
+    @router.post("/dead-letters/{dead_letter_id}/redrive")
+    async def dead_letter_redrive(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        dead_letter_id: UUID,
+        _actions: None = Depends(require_actions_enabled),
+        _redrive_gate: None = Depends(require_dlq_redrive_enabled),
+        _csrf: None = Depends(validate_csrf),
+        backend: Backend | None = Depends(get_backend),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+
+        outcome = await backend.redrive_dead_letter(
+            dead_letter_id, actor_by=principal_subject(principal)
+        )
+        if outcome.status == "not_found":
+            raise HTTPException(status_code=404, detail=f"Dead letter {dead_letter_id} not found")
+        if outcome.status == "redriven":
+            audit_detail: dict[str, Any] = {"status": outcome.status}
+            if outcome.redriven_job_id is not None:
+                audit_detail["redriven_job_id"] = str(outcome.redriven_job_id)
+            await record_admin_action_safe(
+                pool,
+                schema=schema,
+                principal=principal,
+                action=ACTION_DLQ_REDRIVE,
+                target_type=TARGET_TYPE_DEAD_LETTER,
+                target_id=str(dead_letter_id),
+                detail=audit_detail,
+            )
+            return RedirectResponse(
+                url=f"{base_path}/dead-letters/{dead_letter_id}", status_code=303
+            )
+        if outcome.status == "already_redriven":
+            # Nothing landed in this call, so there is nothing new to audit: the
+            # row and its linkage belong to the request that actually redrove it.
+            return RedirectResponse(
+                url=f"{base_path}/dead-letters/{dead_letter_id}", status_code=303
+            )
+        # Every other status is a hard refusal: the source and the entry are
+        # untouched, so no success audit row is written and the operator is
+        # told which verb owns the row instead.
+        raise HTTPException(status_code=409, detail=_refusal_detail(outcome, base_path=base_path))
+
+    @router.post("/dead-letters/{dead_letter_id}/discard")
+    async def dead_letter_discard(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        dead_letter_id: UUID,
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        backend: Backend | None = Depends(get_backend),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+        reason = _discard_reason(await request.form())
+
+        result = await backend.discard_dead_letters(
+            [dead_letter_id], reason=reason, actor_by=principal_subject(principal)
+        )
+        if result.discarded == 0:
+            raise HTTPException(status_code=409, detail=_DISCARD_NOT_APPLIED)
+
+        await record_admin_action_safe(
+            pool,
+            schema=schema,
+            principal=principal,
+            action=ACTION_DLQ_DISCARD,
+            target_type=TARGET_TYPE_DEAD_LETTER,
+            target_id=str(dead_letter_id),
+            reason=reason,
+        )
+        return RedirectResponse(url=f"{base_path}/dead-letters/{dead_letter_id}", status_code=303)
+
+    @router.post("/dead-letters/redrive", response_class=HTMLResponse)
+    async def dead_letters_redrive_bulk(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _redrive_gate: None = Depends(require_dlq_redrive_enabled),
+        _csrf: None = Depends(validate_csrf),
+        backend: Backend | None = Depends(get_backend),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+        tmpl: Environment = Depends(get_templates),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        csrf_token: str = Depends(get_csrf_token),
+        settings: TaskQSettings = Depends(get_settings),
+    ) -> HTMLResponse:
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+        filters, all_open, limit = _bulk_target(await request.form(), _BULK_REDRIVE_FIELDS)
+
+        try:
+            result = await backend.redrive_dead_letters(
+                filters, limit=limit, actor_by=principal_subject(principal)
+            )
+        except Exception as exc:
+            await _record_bulk_failure(
+                pool,
+                schema=schema,
+                principal=principal,
+                action=ACTION_DLQ_REDRIVE,
+                filters=filters,
+                all_open=all_open,
+                limit=limit,
+                log_event="admin-dlq-bulk-redrive-failed",
+                error=exc,
+            )
+            raise HTTPException(status_code=503, detail=_bulk_failure_detail("redrive")) from exc
+
+        summary = _redrive_summary(result)
+        if summary.redriven:
+            await _record_bulk_audit(
+                pool,
+                schema=schema,
+                principal=principal,
+                action=ACTION_DLQ_REDRIVE,
+                filters=filters,
+                all_open=all_open,
+                detail={
+                    "limit": limit,
+                    "examined": summary.examined,
+                    "redriven": summary.redriven,
+                    "already_redriven": summary.already_redriven,
+                    "refused": dict(summary.refusals),
+                },
+            )
+        # The bulk bound is deliberately wider than the browsable page cap.
+        # Keep the response's filter controls and cursor links valid for GET.
+        page_limit = min(limit, _PAGE_SIZE_MAX)
+        view = await _read_list(
+            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        )
+        return _render_list(
+            tmpl,
+            view=view,
+            filter_values=_filter_criteria(filters),
+            limit=page_limit,
+            summary=summary,
+            realtime_ctx=realtime_ctx,
+            csrf_token=csrf_token,
+            settings=settings,
+        )
+
+    @router.post("/dead-letters/discard", response_class=HTMLResponse)
+    async def dead_letters_discard_bulk(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        backend: Backend | None = Depends(get_backend),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+        tmpl: Environment = Depends(get_templates),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        csrf_token: str = Depends(get_csrf_token),
+        settings: TaskQSettings = Depends(get_settings),
+    ) -> HTMLResponse:
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+        form = await request.form()
+        filters, all_open, limit = _bulk_target(form, _BULK_DISCARD_FIELDS)
+        reason = _discard_reason(form)
+
+        try:
+            result = await backend.discard_dead_letters(
+                filters, reason=reason, actor_by=principal_subject(principal), limit=limit
+            )
+        except Exception as exc:
+            await _record_bulk_failure(
+                pool,
+                schema=schema,
+                principal=principal,
+                action=ACTION_DLQ_DISCARD,
+                filters=filters,
+                all_open=all_open,
+                limit=limit,
+                reason=reason,
+                log_event="admin-dlq-bulk-discard-failed",
+                error=exc,
+            )
+            raise HTTPException(status_code=503, detail=_bulk_failure_detail("discard")) from exc
+
+        if result.discarded:
+            await _record_bulk_audit(
+                pool,
+                schema=schema,
+                principal=principal,
+                action=ACTION_DLQ_DISCARD,
+                filters=filters,
+                all_open=all_open,
+                reason=reason,
+                detail={"limit": limit, "discarded": result.discarded},
+            )
+        page_limit = min(limit, _PAGE_SIZE_MAX)
+        view = await _read_list(
+            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        )
+        return _render_list(
+            tmpl,
+            view=view,
+            filter_values=_filter_criteria(filters),
+            limit=page_limit,
+            summary=_DiscardSummary(discarded=result.discarded),
+            realtime_ctx=realtime_ctx,
+            csrf_token=csrf_token,
+            settings=settings,
+        )
+
+
+# ── bulk helpers (module level: the handlers stay one story each) ───────
+
+
+def _bulk_target(
+    form: Mapping[str, object], allowed: frozenset[str]
+) -> tuple[DeadLetterFilter, bool, int]:
+    """Parse and fail-closed-validate a bulk operation's target.
+
+    The target is either at least one filter predicate or the explicit all-open
+    confirmation (the UI's twin of the CLI's ``--all``). Anything else --
+    including an undeclared field -- is refused before the backend is invoked,
+    so a typo can never widen a bulk operation into an unfiltered sweep.
+    """
+    _reject_unknown_form_fields(form, allowed)
+    # HTML checkboxes omit an unchecked control and send this exact value when
+    # checked. Other values (notably a form serializer's "false") are not
+    # consent to widen the operation beyond its filters.
+    all_open = _text(form.get("confirm_all_open"), "confirm_all_open") == "on"
+    # The all-open confirmation names its own target ("every open entry,
+    # ignoring the page's filters"), so it replaces the submitted filters
+    # rather than combining with them: a checkbox that said "ignore filters"
+    # while the filters still narrowed the sweep would be a lie in the form.
+    filters = _dead_letter_filter(
+        {} if all_open else {field: _text(form.get(field), field) for field in _FILTER_FIELDS}
+    )
+    if not all_open and not filters.has_predicates():
+        raise HTTPException(status_code=400, detail=_NO_BULK_TARGET)
+    limit = _bounded_int(
+        _text(form.get("limit"), "limit"),
+        field="limit",
+        default=_BULK_LIMIT_DEFAULT,
+        maximum=_BULK_LIMIT_MAX,
+    )
+    return filters, all_open, limit
+
+
+def _discard_reason(form: Mapping[str, object]) -> str:
+    """The operator's required reason for closing an episode.
+
+    Blank is a 422 (there would be nothing attributable to record); a NUL byte
+    is the shared boundary guard's clean 400. Every closed entry carries this
+    text, so an empty one would make the closure unattributable.
+    """
+    raw = form.get("reason")
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "A reason is required to discard a dead letter: it is recorded on the "
+                "closed entry and in the audit trail."
+            ),
+        )
+    reason = raw.strip()
+    parse_text_filter(reason, "reason")
+    return reason
+
+
+async def _record_bulk_audit(
+    pool: BoundedPool,
+    *,
+    schema: str,
+    principal: Any,
+    action: str,
+    filters: DeadLetterFilter,
+    all_open: bool,
+    detail: dict[str, Any],
+    reason: str | None = None,
+) -> None:
+    """One summary row per bulk operation, carrying the target it ran against.
+
+    Post-commit by construction (each backend batch commits itself), so the row
+    rides ``record_admin_action_safe``: an audit insert failure logs and counts,
+    it never reports the already-committed mutation as failed.
+    """
+    criteria = _filter_criteria(filters)
+    await record_admin_action_safe(
+        pool,
+        schema=schema,
+        principal=principal,
+        action=action,
+        target_type=TARGET_TYPE_DEAD_LETTER,
+        target_id=_target_id(criteria, all_open=all_open),
+        reason=reason,
+        detail={"filters": criteria, "all_open": all_open, **detail},
+    )
+
+
+async def _record_bulk_failure(
+    pool: BoundedPool,
+    *,
+    schema: str,
+    principal: Any,
+    action: str,
+    filters: DeadLetterFilter,
+    all_open: bool,
+    limit: int,
+    log_event: str,
+    error: BaseException,
+    reason: str | None = None,
+) -> None:
+    """Record a mid-stream bulk failure truthfully, with no fabricated counts.
+
+    The backend commits bounded batches non-atomically, so a failure after the
+    first batch may have left mutations committed. Only the facts this call
+    holds are recorded -- the request context and the error type. The counters
+    are deliberately absent: an invented count would be worse than "unknown".
+    """
+    logger.warning(
+        log_event,
+        action=action,
+        target_id=_target_id(_filter_criteria(filters), all_open=all_open),
+        limit=limit,
+        error_type=type(error).__name__,
+        error=str(error)[:200],
+    )
+    await _record_bulk_audit(
+        pool,
+        schema=schema,
+        principal=principal,
+        action=action,
+        filters=filters,
+        all_open=all_open,
+        reason=reason,
+        detail={"limit": limit, "status": "failed_partial", "error_type": type(error).__name__},
+    )

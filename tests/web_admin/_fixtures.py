@@ -15,12 +15,16 @@ The one autouse fixture here is path-gated: it mutates process env, so it
 applies only to tests under ``tests/web_admin/``, not suite-wide.
 
 Shared stub classes live in the package ``__init__.py`` so they can be
-imported explicitly where type annotations need them.
+imported explicitly where type annotations need them, and the real-PostgreSQL
+app/client helpers at the bottom of this module are the one construction of
+"mount the admin router over a migrated schema" for the suites that drive the
+served pages.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -175,23 +179,47 @@ async def get_csrf_then_post(
         return await client.post(post_url, data={"csrf_token": csrf_token, **(data or {})})
 
 
-def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
-    """An admin app bound to *pool* and *schema*: router, state, routes.
+# ── Shared real-PostgreSQL app/client helpers ───────────────────────────
+#
+# The real-PG admin suites mount the router the way a host does. These three
+# helpers are that construction, once: a suite that drives the served pages
+# over a migrated schema should not grow its own copy of the mount or of the
+# CSRF round trip.
 
-    The real-PG admin modules each grew their own copy of these five lines;
-    this is the shared source they can move to (migrated here for the queue
-    suite). Environment stays the caller's business -
-    the module's autouse ``_dev_env`` fixture already sets the dev defaults
-    for the whole suite, and a test that needs a different toggle (admin
-    actions disabled, say) sets it *before* the call, because
-    ``create_router`` loads ``TaskQSettings`` internally.
+
+def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
+    """Build the admin app over *pool* exactly as a host mounts it.
+
+    Environment stays the caller's business: a test that needs a different
+    setting (such as disabling admin actions or enabling DLQ redrive) sets
+    it before calling this helper because ``create_router`` loads
+    ``TaskQSettings`` internally.
     """
     from fastapi import FastAPI
 
     from taskq.web.admin import create_router, setup_admin_state
 
-    bundle = create_router(pool, schema=schema, base_path="", **router_kwargs)
+    bundle = create_router(pool, schema=schema, **router_kwargs)
     app = FastAPI()
     setup_admin_state(app, bundle)
-    app.include_router(bundle.router)
+    app.include_router(bundle.router, prefix=bundle.base_path)
     return app
+
+
+@asynccontextmanager
+async def admin_client(app: FastAPI) -> AsyncGenerator[httpx.AsyncClient]:
+    """An httpx client bound to *app* (redirects surfaced, not followed)."""
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
+
+
+async def admin_csrf_token(pool: Any, schema: str) -> str:
+    """Mint a CSRF token the way a browser does: one GET on a plain app."""
+    async with admin_client(admin_app(pool, schema=schema)) as client:
+        resp = await client.get("/queues")
+        assert resp.status_code == 200
+        token = client.cookies.get("taskq_csrf_token", "")
+    assert token, "the queues page never minted a taskq_csrf_token cookie"
+    return token

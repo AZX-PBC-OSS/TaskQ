@@ -539,6 +539,16 @@ class TaskQSettings(DotEnvConfig):
         "POST /rate-limits/{bucket_name}/reset endpoint. Default False "
         "for safety - prevents accidental resets in production.",
     )
+    admin_ui_allow_dlq_redrive: bool = Field(
+        default=False,
+        description="TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE. When True, the admin UI "
+        "shows Redrive controls on the dead-letters pages and serves the "
+        "POST /dead-letters/{id}/redrive and POST /dead-letters/redrive "
+        "endpoints. Default False for safety - a redrive re-queues failed "
+        "work, so it is a second opt-in on top of TASKQ_ADMIN_ACTIONS_ENABLED "
+        "(both must be true). Discard stays available whenever admin actions "
+        "are enabled: it only closes episodes and never re-runs work.",
+    )
     admin_ui_require_auth: bool = Field(
         default=True,
         description="TASKQ_ADMIN_UI_REQUIRE_AUTH. When True (the default), "

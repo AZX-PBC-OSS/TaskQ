@@ -17,6 +17,8 @@ that bites every audit writer in the process. See :mod:`taskq.audit`.
 
 from taskq.audit import (
     ACTION_ACTOR_DEREGISTER,
+    ACTION_DLQ_DISCARD,
+    ACTION_DLQ_REDRIVE,
     ACTION_JOB_CANCEL,
     ACTION_JOB_RETRY,
     ACTION_QUEUE_PAUSE,
@@ -29,6 +31,7 @@ from taskq.audit import (
     ANONYMOUS_SUBJECT,
     SUBJECT_MAX_LENGTH,
     TARGET_TYPE_ACTOR,
+    TARGET_TYPE_DEAD_LETTER,
     TARGET_TYPE_JOB,
     TARGET_TYPE_QUEUE,
     TARGET_TYPE_RATE_LIMIT_BUCKET,
@@ -45,6 +48,8 @@ from taskq.audit import (
 
 __all__ = [
     "ACTION_ACTOR_DEREGISTER",
+    "ACTION_DLQ_DISCARD",
+    "ACTION_DLQ_REDRIVE",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
     "ACTION_QUEUE_PAUSE",
@@ -57,6 +62,7 @@ __all__ = [
     "ANONYMOUS_SUBJECT",
     "SUBJECT_MAX_LENGTH",
     "TARGET_TYPE_ACTOR",
+    "TARGET_TYPE_DEAD_LETTER",
     "TARGET_TYPE_JOB",
     "TARGET_TYPE_QUEUE",
     "TARGET_TYPE_RATE_LIMIT_BUCKET",

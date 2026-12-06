@@ -29,6 +29,7 @@ _PREFIX = "/taskq"
 _PAGES: tuple[str, ...] = (
     "queues",
     "jobs",
+    "dead-letters",
     "history",
     "workers",
     "actors",
