@@ -116,11 +116,18 @@ async def _dispatch_batch(
                 if slot.job_id is None or (
                     slot.lease_expires_at is not None and slot.lease_expires_at < now
                 ):
-                    free += 1
+                    # A free-but-draining row is not capacity: a task would
+                    # never be admitted into it (PG: NOT rs.draining in
+                    # reservation_headroom / queue_cap_headroom).
+                    if not slot.draining:
+                        free += 1
                     continue
                 # The keyed mark excludes the row from the holder
                 # derivation (PG: reservation_holdings' not rs.keyed);
                 # free-slot counting above still covers the whole bucket.
+                # A HELD draining row stays a holding: it is not capacity,
+                # but the bucket must still gate its holder actor, and the
+                # free count it is gated against already excludes it.
                 if slot.keyed:
                     continue
                 # Durable non-worker holds take no consumer slot and stay

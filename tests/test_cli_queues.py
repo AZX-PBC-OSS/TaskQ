@@ -21,6 +21,7 @@ run against the fake connection, so the commands' rendering and error paths
 are pinned end-to-end while Postgres behavior stays out of scope.
 """
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -46,8 +47,16 @@ class _FakeConn:
         self._rows = rows or []
         self._stored_row = stored_row
 
+    def transaction(self) -> Any:
+        """The cap setter opens one to keep the row and its slot bucket
+        together; the stand-in's scope has nothing to commit."""
+        return nullcontext()
+
     async def fetch(self, query: str, *args: object) -> list[dict[str, Any]]:
         self.executed.append(query)
+        if "generate_series" in query:
+            # The queue-cap slot reconcile's report row.
+            return [{"existing": [], "inserted": [], "deleted": []}]
         return list(self._rows)
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:

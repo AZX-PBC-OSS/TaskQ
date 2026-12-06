@@ -430,9 +430,10 @@ async def test_release_landing_between_window_and_delete_loses_the_freshly_relea
         try:
             async with conn_a.transaction():
                 # The real release statement, held open: it frees slot 0
-                # and stamps it fresh, uncommitted.
+                # and stamps it fresh, uncommitted. No lease fence (a plain
+                # slot index is an unfenced release).
                 await conn_a.execute(
-                    _RELEASE_SQL_TEMPLATE.format(schema=_schema()), bucket, 0, worker_id
+                    _RELEASE_SQL_TEMPLATE.format(schema=_schema()), bucket, 0, worker_id, None
                 )
                 sweep_task = asyncio.create_task(_sweep(pg_dsn))
                 await _await_lock_waiter(pool)

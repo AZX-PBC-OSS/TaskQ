@@ -14,6 +14,7 @@ the uncapped state; an emergency drain to 0 belongs to
 it.
 """
 
+from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -27,19 +28,32 @@ runner = CliRunner()
 
 
 class _RecordingConn:
-    """Stub connection: any statement execution is a test failure."""
+    """Stub connection: records every statement a call issues and answers it
+    plausibly, so a guard that fails to fire shows up as a write here rather
+    than as a downstream error.
+
+    The ``queues`` upsert (``fetchrow``) and the slot reconcile
+    (``fetch``) are the two shapes the operator setters reach.
+    """
 
     def __init__(self) -> None:
         self.statements: list[str] = []
 
+    def transaction(self) -> Any:
+        """The real setters open one; a stub transaction is a no-op scope."""
+        return nullcontext()
+
     async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
-        assert "max_concurrent" in query, (
-            f"_RecordingConn models the stored-queue read only; got {query[:120]!r}"
-        )
         self.statements.append(query)
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.
         return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0, "paused_at": None}
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        self.statements.append(query)
+        # The slot reconcile: one row, no pre-existing indices, nothing
+        # inserted or deleted.
+        return [{"existing": [], "inserted": [], "deleted": []}]
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────
@@ -76,7 +90,7 @@ async def test_one_and_none_pass_validation() -> None:
     conn = _RecordingConn()
     await set_queue_max_concurrent(conn, "q", 1)
     await set_queue_max_concurrent(conn, "q", None)
-    assert len(conn.statements) == 2
+    assert len(conn.statements) == 4, conn.statements
 
 
 # ── queue name charset ───────────────────────────────────────────────────
@@ -122,7 +136,7 @@ async def test_relaxed_charset_still_passes() -> None:
     conn = _RecordingConn()
     await set_queue_mode(conn, "2024-backfill.eu", "round_robin")
     await set_queue_max_concurrent(conn, "_default", 4)
-    assert len(conn.statements) == 2
+    assert len(conn.statements) == 3
 
 
 # ── CLI tier ─────────────────────────────────────────────────────────────

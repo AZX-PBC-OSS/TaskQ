@@ -24,12 +24,21 @@ PG and mirrors the slot-row model as a ``dict[str, dict[int, _SlotState]]``
 where each ``(bucket_name, slot_index)`` pair is a persistent key, matching
 the PG primary key. Thread-safe via ``threading.Lock`` with ``Clock``
 injection for deterministic lease expiry.
+
+A queue's ``max_concurrent`` cap is stored as one reserved bucket of these
+rows, so shrinking or clearing it is a slot reconciliation like any other:
+rows the cap no longer covers are marked ``draining`` (DB-authoritative, so a
+stale worker that still believes the old slot count honours it) and are
+deleted when their holder finishes or their lease expires, while a cap that
+grows back over them clears the mark. Every reader that decides capacity -
+the acquire, the retry hint, ``peek``, the dispatch headroom fold and the
+crash-expiry sweep - treats ``draining`` as "not capacity".
 """
 
 import asyncio
 import threading
 from collections.abc import Container, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -94,30 +103,43 @@ WHERE reservation_slots.keyed OR EXCLUDED.keyed"""
 # that row instead of issuing a second statement.
 #
 # The acquirability predicate below, ``job_id is NULL or
-# lease_expires_at < clock_timestamp()``, is the definition of a free
-# slot, and it has coupled readers: the dispatch claim's
-# reservation-headroom gate (taskq/backend/_dispatch_sql.py's
-# reservation_holdings / reservation_headroom CTEs) clamps an actor's
-# admission to the free count of the buckets its running jobs hold,
-# using this same predicate (on statement_timestamp(), the claim's
-# two-clock doctrine) - though reservation_holdings counts a holder only
-# when it is worker-leased (``held_by_worker_id IS NOT NULL``), since a
-# durable non-worker hold is not something a claim can ever compete for;
-# ``sync_slots``' statement deletes the excess rows
-# it admits (``_SYNC_SLOTS_SQL_TEMPLATE``) and its in-memory twin
-# (``_SlotState.is_free``) classifies the same way; and ``peek`` counts
-# free rows with it. If this definition ever changes, those copies must
-# change with it or the claim's damper drifts from the acquire's
-# authority and a shrink's report drifts from the cap it enforces.
+# lease_expires_at < clock_timestamp()`` AND ``NOT draining``, is the
+# definition of a free slot, and it has coupled readers: the dispatch
+# claim's reservation-headroom gate (taskq/backend/_dispatch_sql.py's
+# reservation_holdings / reservation_headroom / queue_cap_headroom
+# CTEs) clamps an actor's admission to the acquirable count of the
+# buckets its running jobs hold, using this same predicate (on
+# statement_timestamp(), the claim's two-clock doctrine) - though
+# reservation_holdings counts a holder only when it is worker-leased
+# (``held_by_worker_id IS NOT NULL``), since a durable non-worker hold is
+# not something a claim can ever compete for; ``sync_slots``' statement
+# classifies excess rows with the holder half of it
+# (``_SYNC_SLOTS_SQL_TEMPLATE``) and its in-memory twin
+# (``_SlotState.is_free`` / ``is_acquirable``) splits the same two
+# questions; and ``peek`` counts free rows with it. If this definition
+# ever changes, those copies must change with it or the claim's damper
+# drifts from the acquire's authority and a shrink's report drifts from
+# the cap it enforces.
+#
+# ``draining`` is the cap's own verdict on a row (a shrink below its slot
+# index, or a cleared cap): the slot is no longer part of the queue's
+# capacity even though the row persists until its current holder releases
+# it. Excluding it here is what makes a cap change bind a STALE worker -
+# one whose registered reservation still believes the old slot count -
+# because the truth lives on the row, not in the process.
 #
 # The hint is computed server-side (``clock_timestamp()``, the same
 # clock the leases are stamped with and the free-slot predicate reads)
 # so app↔DB clock skew cannot stretch or shrink it. It is NULL when no
 # live-held row exists, every row free but row-locked by a peer acquire
-# (the skip locked case), or the anomalous held-without-lease state ,
-# and the caller substitutes the flat constant. greatest clamps the
+# (the skip locked case), or a durable run-coupled hold, and the caller
+# substitutes the flat constant. greatest clamps the
 # microsecond skew between the WHERE's and the SELECT's own
-# ``clock_timestamp()`` evaluations inside this one statement.
+# ``clock_timestamp()`` evaluations inside this one statement. Draining
+# rows are excluded from the hint for the same reason they are excluded
+# from the acquire: their holder releases into deletion, so its expiry
+# frees no capacity and a hint computed from it would promise a retry
+# that cannot succeed.
 #
 # The last_used_at stamp rides the acquired arm's UPDATE, the same
 # statement that modifies the row also refreshes its staleness mark,
@@ -129,6 +151,7 @@ _ACQUIRE_SQL_TEMPLATE = """\
 WITH free_slot AS (
     SELECT slot_index FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
+      AND NOT draining
       AND (job_id IS NULL OR lease_expires_at < clock_timestamp())
     ORDER BY slot_index
     LIMIT 1
@@ -149,6 +172,7 @@ earliest_held AS (
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
       AND job_id IS NOT NULL
+      AND NOT draining
       AND lease_expires_at >= clock_timestamp()
 )
 SELECT a.slot_index,
@@ -161,36 +185,62 @@ FROM earliest_held h LEFT JOIN acquired a ON true"""
 
 # The last_used_at stamp rides the release exactly as it rides the
 # acquire: the row the release frees is the row whose staleness must
-# reset (a just-released bucket is mid-workflow, not idle), and the
-# UPDATE already touches it.
+# reset (a just-released bucket is mid-workflow, not idle).
+#
+# A draining row is the cap's surplus: the release DELETES it instead of
+# freeing it, so a shrink that ran while the row was held leaves no
+# reacquirable residue once its holder finishes (the cap cannot grow back
+# behind the operator's back). ``locked`` classifies the row under its row
+# lock: when a concurrent shrink commits while the release waits, EPQ returns
+# the marked version and the delete arm runs. The two write arms are disjoint
+# on that locked classification, so one statement safely carries both.
+#
+# The lease fence is a bound value, not a second statement: $4 is the
+# lease's ``acquired_at`` when the caller holds a :class:`SlotLease` and
+# NULL for a hand-rolled release (a plain ``int`` carries no fence). The
+# locked selection tests it before either arm, so a zombie release can
+# neither free its old slot nor delete a draining slot another worker has
+# since re-acquired, and the fenced and unfenced cases cannot drift apart.
 _RELEASE_SQL_TEMPLATE = """\
-UPDATE "{schema}".reservation_slots
+WITH locked AS MATERIALIZED (
+    SELECT slot_index, draining
+    FROM "{schema}".reservation_slots
+    WHERE bucket_name       = $1
+      AND slot_index        = $2
+      AND held_by_worker_id = $3
+      AND ($4::timestamptz IS NULL OR acquired_at = $4)
+    FOR UPDATE
+),
+purged AS (
+    DELETE FROM "{schema}".reservation_slots r
+    USING locked l
+    WHERE r.bucket_name = $1
+      AND r.slot_index = l.slot_index
+      AND l.draining
+    RETURNING r.slot_index
+)
+UPDATE "{schema}".reservation_slots r
 SET job_id            = NULL,
     held_by_worker_id = NULL,
     acquired_at       = NULL,
     lease_expires_at  = NULL,
     last_used_at      = clock_timestamp()
-WHERE bucket_name       = $1
-  AND slot_index        = $2
-  AND held_by_worker_id = $3"""
-
-# Fenced form: only the lease that stamped ``acquired_at`` may free the slot.
-# Built from the unfenced template so the two can never drift apart.
-_RELEASE_FENCED_SQL_TEMPLATE = (
-    _RELEASE_SQL_TEMPLATE
-    + """
-  AND acquired_at       = $4"""
-)
+FROM locked l
+WHERE r.bucket_name = $1
+  AND r.slot_index = l.slot_index
+  AND NOT l.draining"""
 
 _SYNC_EXISTING_SQL_TEMPLATE = """\
 SELECT slot_index FROM "{schema}".reservation_slots
 WHERE bucket_name = $1
 ORDER BY slot_index"""
 
-# One statement, one bucket, three row sets: pre-statement rows, true inserts,
-# and deleted excess rows. The upsert attempts EVERY desired row in slot order,
-# matching ensure_slots: it reports inserts, converges ``keyed`` toward false,
-# and refreshes staleness whenever either side is keyed.
+# One statement, one bucket, four row sets: pre-statement rows, true inserts,
+# marked (draining) excess rows, and deleted excess rows. The upsert attempts
+# EVERY desired row in slot order, matching ensure_slots: it reports inserts,
+# converges ``keyed`` toward false, clears a stale ``draining`` mark when the
+# cap grows back over a row (held or free), and refreshes staleness whenever
+# either side is keyed.
 #
 # The conflict arm is also the concurrency guard. Every production grower (this
 # statement and ensure_slots) locks existing rows, so a grower either commits
@@ -198,30 +248,72 @@ ORDER BY slot_index"""
 # waits behind reclaim and re-inserts the complete configured set afterwards.
 # A snapshot-only UPDATE or DO-NOTHING insert cannot provide that invariant.
 #
-# Desired-row upserts and excess-row deletes are disjoint. The delete uses one
-# statement_timestamp() for consistent EPQ re-checks; ``existing`` remains the
-# pre-statement snapshot used for the held-excess report.
+# ``excess`` takes the row lock on every excess row BEFORE classifying it, and
+# that is what makes a shrink race-safe: an acquire that commits while this
+# statement waits is re-read under the lock as HELD, so it is marked
+# (``marked``) rather than deleted, and survives as held AND draining. Doing
+# the mark and the delete as two arms of one statement is safe because the
+# classification makes them disjoint - a row is either releasable or not - so
+# their execution order (which SQL does not promise) cannot change the
+# outcome; two unconditional arms over the same rows could not, because a
+# DELETE that finds a row this same command already updated is silently
+# skipped. ``ORDER BY slot_index`` takes the locks in ascending slot order,
+# the same order the upsert arm walks the desired indices, so two concurrent
+# reconcilers of one bucket cannot deadlock each other.
+#
+# ``$2 = 0`` is the cleared-cap state: no desired row exists, so every row is
+# excess, all oversize rows are marked draining and the free ones deleted.
+# Desired-row upserts and excess rows are disjoint by index, so the upsert
+# never contends with the two excess arms.
 _SYNC_SLOTS_SQL_TEMPLATE = """\
 WITH snapshot AS (
     SELECT coalesce(array_agg(slot_index), array[]::int[]) AS existing
     FROM "{schema}".reservation_slots
     WHERE bucket_name = $1
 ),
+excess AS MATERIALIZED (
+    SELECT slot_index,
+           -- Releasable = the row holds nothing a survivor needs: unheld, or a
+           -- lease that has expired (expiry is abandonment, the acquire hands
+           -- that row to the next job). A holder with NO lease is a durable
+           -- run-coupled hold, and ``NULL < now`` must not read as "expired"
+           -- here: that is what kept a shrunken bucket's run holds unmarked
+           -- and reacquirable after their release.
+           job_id IS NULL
+             OR (lease_expires_at IS NOT NULL
+                 AND lease_expires_at < statement_timestamp()) AS releasable
+    FROM "{schema}".reservation_slots
+    WHERE bucket_name = $1
+      AND slot_index >= $2::int
+    ORDER BY slot_index
+    FOR UPDATE
+),
+marked AS (
+    UPDATE "{schema}".reservation_slots r
+    SET draining = true
+    FROM excess e
+    WHERE r.bucket_name = $1
+      AND r.slot_index = e.slot_index
+      AND NOT e.releasable
+      AND NOT r.draining
+),
+deleted AS (
+    DELETE FROM "{schema}".reservation_slots r
+    USING excess e
+    WHERE r.bucket_name = $1
+      AND r.slot_index = e.slot_index
+      AND e.releasable
+    RETURNING r.slot_index
+),
 upserted AS (
     INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index, keyed, last_used_at)
     SELECT $1, generate_series(0, $2::int - 1), $3::bool, clock_timestamp()
     ON CONFLICT (bucket_name, slot_index) DO UPDATE SET
         keyed = reservation_slots.keyed AND EXCLUDED.keyed,
+        draining = false,
         last_used_at = clock_timestamp()
-    WHERE reservation_slots.keyed OR EXCLUDED.keyed
+    WHERE reservation_slots.keyed OR EXCLUDED.keyed OR reservation_slots.draining
     RETURNING slot_index, OLD.slot_index IS NULL AS was_inserted
-),
-deleted AS (
-    DELETE FROM "{schema}".reservation_slots
-    WHERE bucket_name = $1
-      AND slot_index >= $2
-      AND (job_id IS NULL OR lease_expires_at < statement_timestamp())
-    RETURNING slot_index
 )
 SELECT snapshot.existing,
        (SELECT coalesce(array_agg(slot_index), array[]::int[])
@@ -391,6 +483,10 @@ def plan_slot_sync(
     excess boundary, what counts as excess at all, and the report the caller
     gets - is this function's, so the two backends cannot drift apart on
     which rows a shrink leaves alone.
+
+    ``skipped_held`` is what the caller marks ``draining``: a live holder is
+    never preempted, but its slot stops being capacity the moment the cap
+    dropped below it. ``delete`` rows need no mark - they leave the table.
     """
     indices = set(existing)
     excess = _excess_indices(indices, desired_slots)
@@ -420,6 +516,44 @@ def skipped_held_after_delete(
 
 
 @dataclass(frozen=True, slots=True)
+class SlotSyncTarget:
+    """One bucket's desired slot set for a reconcile pass.
+
+    The reconcile's input, and deliberately not a
+    :class:`ConcurrencyReservation`: an operator clears a queue's cap with
+    ``max_concurrent = NULL``, and the drained state that leaves behind has
+    no reservation to acquire from (``slots=0`` is rejected at construction
+    because a limiter that can never admit is a configuration bug, while a
+    cleared capability is a legitimate operator action).
+
+    ``slots=0`` therefore means "drained": every existing row is excess, so
+    a reconcile marks the held ones non-reacquirable and deletes the free
+    ones. It is the same statement path a shrink takes, and it keeps the
+    persistent slot keys while dropping their capacity.
+    """
+
+    name: str
+    slots: int
+    keyed: bool = False
+
+    @classmethod
+    def of(cls, reservation: "ConcurrencyReservation") -> "SlotSyncTarget":
+        """The target a registered reservation asks its bucket to hold."""
+        return cls(name=reservation.name, slots=reservation.slots, keyed=reservation.keyed)
+
+    @classmethod
+    def drained(cls, name: str) -> "SlotSyncTarget":
+        """The target for a bucket whose cap was cleared: it keeps no slot.
+
+        The explicit clear-to-unlimited path: no ``ConcurrencyReservation``
+        can express it (``slots >= 1`` is a construction invariant), and the
+        reconcile it feeds marks every row draining and deletes the free
+        ones.
+        """
+        return cls(name=name, slots=0)
+
+
+@dataclass(frozen=True, slots=True)
 class _SlotState:
     """Single slot row in the in-memory table.
 
@@ -429,6 +563,12 @@ class _SlotState:
     below exactly as PG's statements preserve it, acquire/release/extend
     never flip the mark, only ``ensure_slots(keyed=...)`` stamps it at
     materialisation.
+
+    ``draining`` mirrors ``reservation_slots.draining`` (migration
+    01.00.50_01): the row is surplus to a cap that shrank below its slot
+    index, or to a cap that was cleared. It stays occupied until its holder
+    releases it, and the release then deletes it rather than freeing it, so
+    the old larger cap cannot creep back.
     """
 
     job_id: UUID | None = None
@@ -436,19 +576,31 @@ class _SlotState:
     acquired_at: datetime | None = None
     lease_expires_at: datetime | None = None
     keyed: bool = False
+    draining: bool = False
 
     def is_free(self, now: datetime) -> bool:
-        """Whether the acquire statement's free predicate admits this row.
+        """Whether the row holds no live claim: unheld, or lease expired.
 
         The one in-memory definition of "free": no holder, or a lease that
         has expired (expiry is abandonment, the acquire CTE hands the same
-        row to the next job). ``acquire``, ``peek_slots`` and
-        ``sync_slots`` all read it, so the three cannot disagree about
-        which rows the bucket can still admit work from.
+        row to the next job). ``sync_slots`` reads it to classify excess
+        rows, and it deliberately ignores ``draining`` - a draining row that
+        lost its holder is still free, so a reconcile deletes it instead of
+        preserving it forever. Whether a free row can actually be acquired
+        is :meth:`is_acquirable`'s question, and the two cannot disagree
+        about which rows the bucket can still admit work from.
         """
         if self.job_id is None:
             return True
         return self.lease_expires_at is not None and self.lease_expires_at < now
+
+    def is_acquirable(self, now: datetime) -> bool:
+        """Whether the acquire statement's free-slot predicate admits this row.
+
+        Free AND not draining, exactly the PG acquire CTE's
+        ``NOT draining AND (job_id IS NULL OR lease_expires_at < ...)``.
+        """
+        return not self.draining and self.is_free(now)
 
 
 class _InMemorySlotTable:
@@ -494,7 +646,7 @@ class _InMemorySlotTable:
 
             for i in sorted(bucket):
                 slot = bucket[i]
-                if slot.is_free(now):
+                if slot.is_acquirable(now):
                     bucket[i] = _SlotState(
                         job_id=job_id,
                         worker_id=worker_id,
@@ -504,23 +656,25 @@ class _InMemorySlotTable:
                     )
                     return SlotLease(i, now)
 
-            # Every slot is held with a live lease: the honest re-attempt
-            # time is the earliest expiry, the capacity that can actually
-            # free, plus the safety margin, mirroring the PG arm's
-            # denial-branch hint. A slot whose job_id is set but whose
-            # lease is NULL (no production path stamps this) or past (an
-            # expired lease is acquirable above, so it never reaches the
-            # denial) contributes no expiry; with none at all the flat
-            # constant is the fallback, as it is on PG for the skip
-            # locked case. The live filter guarantees expiry >= now, so
-            # no clamp is needed here, the PG statement's greatest
-            # covers the microsecond skew between its own two
-            # clock_timestamp() reads, which a single clock read has none
-            # of.
+            # Every slot is held with a live lease, or draining: the honest
+            # re-attempt time is the earliest expiry among the holders whose
+            # release can actually free capacity, plus the safety margin,
+            # mirroring the PG arm's denial-branch hint. A draining row's
+            # release deletes it instead of freeing it, so its expiry can
+            # never admit a new job and contributes no hint (PG excludes the
+            # same rows from ``earliest_held``). A durable workflow run hold
+            # has no lease, and an expired lease is acquirable above, so
+            # neither contributes an expiry; with none at all the
+            # flat constant is the fallback, as it is on PG for the skip
+            # locked case. The live filter guarantees expiry >= now, so no
+            # clamp is needed here, the PG statement's greatest covers the
+            # microsecond skew between its own two clock_timestamp() reads,
+            # which a single clock read has none of.
             live_expiries = [
                 slot.lease_expires_at
                 for slot in bucket.values()
                 if slot.job_id is not None
+                and not slot.draining
                 and slot.lease_expires_at is not None
                 and slot.lease_expires_at >= now
             ]
@@ -536,8 +690,13 @@ class _InMemorySlotTable:
         slot_index: int,
         worker_id: UUID,
     ) -> bool:
-        """Free the slot held by *worker_id*.  Fenced when *slot_index* is a
-        :class:`SlotLease`: a stale lease's release frees nothing.
+        """Free the slot held by *worker_id*, deleting it when it drains.
+
+        Fenced when *slot_index* is a :class:`SlotLease`: a stale lease's
+        release frees (and deletes) nothing. A draining row is surplus to a
+        cap that shrank below it, so freeing it would hand the old cap back
+        one slot at a time; it leaves the table instead, exactly as the PG
+        release's delete arm does.
         """
         fence = _fence_of(slot_index)
         with self._lock:
@@ -549,6 +708,9 @@ class _InMemorySlotTable:
                 return False
             if fence is not None and slot.acquired_at != fence:
                 return False
+            if slot.draining:
+                del bucket[slot_index]
+                return True
             bucket[slot_index] = _SlotState(keyed=slot.keyed)
             return True
 
@@ -559,13 +721,11 @@ class _InMemorySlotTable:
             for bucket in self._buckets.values():
                 for i, slot in bucket.items():
                     if slot.worker_id == worker_id and slot.job_id is not None:
-                        bucket[i] = _SlotState(
-                            job_id=slot.job_id,
-                            worker_id=slot.worker_id,
-                            acquired_at=slot.acquired_at,
-                            lease_expires_at=now + lock_lease,
-                            keyed=slot.keyed,
-                        )
+                        # A draining slot keeps its mark across a heartbeat: an
+                        # extended lease must not turn surplus capacity back
+                        # into capacity (the mirror of the PG lease UPDATE,
+                        # which touches no other column).
+                        bucket[i] = replace(slot, lease_expires_at=now + lock_lease)
                         count += 1
         return count
 
@@ -583,6 +743,11 @@ class _InMemorySlotTable:
                 return 0
             return len(bucket)
 
+    def bucket_exists(self, bucket_name: str) -> bool:
+        """Whether the bucket exists, including an explicitly drained empty one."""
+        with self._lock:
+            return bucket_name in self._buckets
+
     def get_slot_indices(self, bucket_name: str) -> list[int]:
         with self._lock:
             bucket = self._buckets.get(bucket_name)
@@ -591,20 +756,20 @@ class _InMemorySlotTable:
             return sorted(bucket)
 
     def peek_slots(self, bucket_name: str) -> tuple[int, int]:
-        """Return ``(free_count, held_count)`` for *bucket_name*."""
+        """Return ``(free_count, held_count)`` for *bucket_name*.
+
+        ``free_count`` is the acquirable count (draining rows excluded) and
+        ``held_count`` its complement, so the two always sum to the row
+        count: a row held out by the drain is capacity the bucket is not
+        offering, which is what an operator reading the two needs to see.
+        """
         now = self._clock.now()
         with self._lock:
             bucket = self._buckets.get(bucket_name)
             if bucket is None:
                 return (0, 0)
-            free = 0
-            held = 0
-            for slot in bucket.values():
-                if slot.is_free(now):
-                    free += 1
-                else:
-                    held += 1
-            return (free, held)
+            free = sum(1 for slot in bucket.values() if slot.is_acquirable(now))
+            return (free, len(bucket) - free)
 
     def sync_slots(
         self,
@@ -617,12 +782,18 @@ class _InMemorySlotTable:
 
         Same plan as the PG statement (:func:`plan_slot_sync`): insert the
         desired indices the bucket is missing (filling gaps from prior
-        held-slot-preserving shrinks), delete excess free slots, and report
-        the excess rows a live lease holds. Slot indices are persistent
-        keys and never shift, matching the PG model. *keyed* is the bucket's
-        lifecycle class, stamped on every slot this call creates. Existing
-        rows below the cap keep their mark on a keyed sync and converge to
-        false on every static sync, matching the PG upsert.
+        held-slot-preserving shrinks), delete excess free slots, and mark
+        the excess rows a live lease holds ``draining``. Slot indices are
+        persistent keys and never shift, matching the PG model. *keyed* is
+        the bucket's lifecycle class, stamped on every slot this call
+        creates. Existing rows below the cap keep their mark on a keyed sync
+        and converge to false on every static sync, matching the PG upsert,
+        and a cap that grows back over a row clears its ``draining`` mark
+        whether the row is held or free.
+
+        ``desired_slots=0`` is the cleared-cap state, exactly as in the PG
+        statement: every row is excess, so the held ones are marked and the
+        free ones deleted.
         """
         now = self._clock.now()
         with self._lock:
@@ -632,21 +803,17 @@ class _InMemorySlotTable:
                 {i for i, slot in bucket.items() if not slot.is_free(now)},
                 desired_slots,
             )
-            if not keyed:
-                for i in range(desired_slots):
-                    slot = bucket.get(i)
-                    if slot is not None and slot.keyed:
-                        bucket[i] = _SlotState(
-                            job_id=slot.job_id,
-                            worker_id=slot.worker_id,
-                            acquired_at=slot.acquired_at,
-                            lease_expires_at=slot.lease_expires_at,
-                            keyed=False,
-                        )
-            for i in plan.insert:
-                bucket[i] = _SlotState(keyed=keyed)
+            # Held rows the cap no longer covers stay allocated and stop
+            # being capacity; their release deletes them.
+            for i in plan.skipped_held:
+                bucket[i] = replace(bucket[i], draining=True)
             for i in plan.delete:
                 del bucket[i]
+            for i in plan.insert:
+                bucket[i] = _SlotState(keyed=keyed)
+            for i, slot in list(bucket.items()):
+                if i < desired_slots and (slot.draining or slot.keyed != keyed):
+                    bucket[i] = replace(slot, draining=False, keyed=slot.keyed and keyed)
 
         return SyncResult(
             inserted=[(bucket_name, i) for i in plan.insert],
@@ -685,7 +852,6 @@ class ConcurrencyReservation:
         "_lease",
         "_lock_lease",
         "_name",
-        "_release_fenced_sql",
         "_release_sql",
         "_schema",
         "_slots",
@@ -734,7 +900,6 @@ class ConcurrencyReservation:
         self._ensure_sql = _ENSURE_SLOTS_SQL_TEMPLATE.format(schema=schema)
         self._acquire_sql = _ACQUIRE_SQL_TEMPLATE.format(schema=schema)
         self._release_sql = _RELEASE_SQL_TEMPLATE.format(schema=schema)
-        self._release_fenced_sql = _RELEASE_FENCED_SQL_TEMPLATE.format(schema=schema)
 
         if clock is not None:
             self._table: _InMemorySlotTable | None = _InMemorySlotTable(clock)
@@ -943,10 +1108,17 @@ class ConcurrencyReservation:
                     "pool=None but no in-memory table, pass clock= at "
                     "construction for in-memory acquire, or supply a PG pool"
                 )
-            # The keyed mark rides the materialisation exactly as the PG
-            # ensure_slots statement stamps it (the fleet-reclaimable mark
-            # is born on the rows the keyed lifecycle creates).
-            self._table.ensure_slots(self._name, self._slots, keyed=self._keyed)
+            # Materialise a static bucket on first use only. Re-ensuring an
+            # existing bucket would recreate rows deleted by a shrink and
+            # resurrect capacity a stale caller no longer owns. Keyed buckets
+            # retain their empty-bucket self-heal, matching the registry's PG
+            # recovery path after fleet reclamation.
+            if (
+                self._table.get_slot_count(self._name) == 0
+                if self._keyed
+                else not self._table.bucket_exists(self._name)
+            ):
+                self._table.ensure_slots(self._name, self._slots, keyed=self._keyed)
             slot_index = self._table.acquire(
                 self._name,
                 job_id,
@@ -1043,21 +1215,13 @@ class ConcurrencyReservation:
 
         fence = _fence_of(slot_index)
         async with pool.acquire() as conn:
-            if fence is None:
-                await conn.execute(
-                    self._release_sql,
-                    self._name,
-                    slot_index,
-                    worker_id,
-                )
-            else:
-                await conn.execute(
-                    self._release_fenced_sql,
-                    self._name,
-                    int(slot_index),
-                    worker_id,
-                    fence,
-                )
+            await conn.execute(
+                self._release_sql,
+                self._name,
+                int(slot_index),
+                worker_id,
+                fence,
+            )
         logger.debug(
             "reservation-released",
             bucket_name=self._name,
@@ -1066,9 +1230,12 @@ class ConcurrencyReservation:
         )
 
     async def peek(self, pool: "asyncpg.Pool | None" = None) -> dict[str, object]:
-        """Return ``{"free_count": int, "total_slots": int}`` for the bucket.
+        """Return ``{"free_count": int, "total_slots": int, "held_count": int}``.
 
-        When *pool* is ``None``, the in-memory table is used.
+        ``free_count`` is what the bucket can still admit (draining rows
+        excluded) and ``held_count`` is every other row, so the two always
+        sum to the stored row count. When *pool* is ``None``, the in-memory
+        table is used.
         """
         if pool is None:
             if self._table is None:
@@ -1077,7 +1244,7 @@ class ConcurrencyReservation:
                     "construction for in-memory peek, or supply a PG pool"
                 )
             free, held = self._table.peek_slots(self._name)
-            return {"free_count": free, "total_slots": self._slots, "held_count": held}
+            return {"free_count": free, "total_slots": free + held, "held_count": held}
 
         require_schema(self._schema)
         schema = self._schema
@@ -1085,9 +1252,9 @@ class ConcurrencyReservation:
         # Schema-name interpolation ; schema_name is
         # pre-validated against _IDENT_RE at WorkerSettings load time.
         peek_sql = (
-            f"SELECT count(*) FILTER (WHERE job_id IS NULL OR lease_expires_at < clock_timestamp()) AS free_count, "  # noqa: S608
+            f"SELECT count(*) FILTER (WHERE NOT draining AND (job_id IS NULL OR lease_expires_at < clock_timestamp())) AS free_count, "  # noqa: S608
             f"count(*) AS total_slots, "
-            f"count(*) FILTER (WHERE job_id IS NOT NULL AND (lease_expires_at IS NULL OR lease_expires_at >= clock_timestamp())) AS held_count "
+            f"count(*) FILTER (WHERE draining OR (job_id IS NOT NULL AND (lease_expires_at IS NULL OR lease_expires_at >= clock_timestamp()))) AS held_count "
             f'FROM "{schema}".reservation_slots WHERE bucket_name = $1'
         )
         async with pool.acquire() as conn:
@@ -1103,6 +1270,85 @@ class ConcurrencyReservation:
         }
 
 
+async def sync_slots_with_conn(
+    conn: "asyncpg.Connection | ConnLike",
+    targets: Iterable[SlotSyncTarget],
+    *,
+    schema: str = "taskq",
+) -> SyncResult:
+    """Reconcile each target bucket's slot rows on a connection the caller owns.
+
+    The one slot-reconciliation seam: the operator setters run it in the same
+    transaction as the ``queues`` write they belong to, the bootstrap runs it
+    on a checked-out connection, and :func:`sync_slots` is the pool-shaped
+    wrapper. One statement per bucket (see ``_SYNC_SLOTS_SQL_TEMPLATE``),
+    each atomic on its own, so a caller inside a transaction gets the whole
+    pass in that transaction and a concurrent reader never observes a
+    half-reconciled bucket.
+
+    A *target* with ``slots=0`` drains its bucket (a cleared cap): every
+    existing row is excess, so held rows are marked ``draining`` and free
+    ones leave. Empty *targets* mean no database work at all.
+
+    "Free" / "held" use the same definition as the acquire CTE: a slot row
+    with an EXPIRED lease is acquirable, hence deletable; rows with a live
+    lease or a durable run-coupled hold are marked ``draining`` and reported
+    as ``skipped_held``. Such a hold (``job_id`` set,
+    ``lease_expires_at IS NULL``) is kept and marked rather than deleted,
+    matching the in-memory table. Treating expired-lease rows as held would
+    let a dead worker's
+    leaked slots defeat a shrink indefinitely, the rows stay acquirable, so
+    the old larger cap would keep being honored.
+
+    ``skipped_held`` therefore names the excess rows THIS call marked and
+    left in place: a row an acquire won under the statement's row lock (it
+    is reported held, and marked draining, so it can never be re-acquired
+    once released), and also - transiently, until the next sync reports the
+    clean table - one a concurrent reconcile of the same bucket had already
+    removed. The report never hides a row that is genuinely holding capacity
+    back, which is the direction an operator acts on.
+    """
+    targets = list(targets)
+    if not targets:
+        return SyncResult(inserted=[], deleted=[], skipped_held=[])
+    _validate_schema(schema)
+    sync_sql = _SYNC_SLOTS_SQL_TEMPLATE.format(schema=schema)
+    all_inserted: list[tuple[str, int]] = []
+    all_deleted: list[tuple[str, int]] = []
+    all_skipped: list[tuple[str, int]] = []
+    for target in targets:
+        # Exactly one row: the snapshot CTE is an ungrouped aggregate.
+        (row,) = await conn.fetch(sync_sql, target.name, target.slots, target.keyed)
+
+        existing = [int(i) for i in row["existing"]]
+        inserted = sorted(int(i) for i in row["inserted"])
+        deleted = sorted(int(i) for i in row["deleted"])
+        # The statement applied the delete, so what survived it is the
+        # shrink's report: the excess rows this call left in place. The insert
+        # list is the statement's own outcome too, so the PG path needs none of
+        # the planner's tuple (only its excess boundary, via
+        # skipped_held_after_delete).
+        skipped = list(skipped_held_after_delete(existing, deleted, target.slots))
+
+        all_inserted.extend((target.name, i) for i in inserted)
+        all_deleted.extend((target.name, i) for i in deleted)
+        all_skipped.extend((target.name, i) for i in skipped)
+
+        logger.debug(
+            "reservation-sync-slots",
+            bucket_name=target.name,
+            inserted=len(inserted),
+            deleted=len(deleted),
+            skipped=len(skipped),
+        )
+
+    return SyncResult(
+        inserted=all_inserted,
+        deleted=all_deleted,
+        skipped_held=all_skipped,
+    )
+
+
 async def sync_slots(
     reservations: list[ConcurrencyReservation],
     pool: "asyncpg.Pool",
@@ -1112,92 +1358,33 @@ async def sync_slots(
 ) -> SyncResult:
     """Synchronise slot rows to match the registered reservation config.
 
-    For each reservation: insert missing slots (filling gaps from prior
-    held-slot-preserving shrinks), delete excess free slots, and report
-    held slots that could not be deleted.
+    The pool-shaped wrapper around :func:`sync_slots_with_conn`, for callers
+    that own no connection: one checkout for the whole pass.
 
-    *timeout* bounds the WHOLE pass, one connection checkout and ONE
+    *timeout* bounds the WHOLE pass, one connection checkout and one
     statement per reservation, so a call costs O(reservations) round trips
     and a wedged store must not park the caller past the bound. Raises
     :class:`TimeoutError` when it fires (a reservation whose statement
     already committed stays synced; the pass is safe to re-run). ``None``
     (the default) keeps the unbounded shape for callers that manage their
     own deadline.
-
-    "Free" / "held" use the same definition as the acquire CTE: a slot row
-    with an EXPIRED lease is acquirable, hence deletable; only rows with a
-    live (unexpired) lease are reported as ``skipped_held``. The anomalous
-    ``job_id not NULL / lease_expires_at NULL`` state (no code path
-    produces it, but the nullable schema permits it) is conservatively
-    reported as held rather than deleted, matching the in-memory table.
-    Treating expired-lease rows as held would let a dead worker's leaked slots
-    defeat a shrink indefinitely, the rows stay acquirable, so the old
-    larger cap would keep being honored. Deleting an expired-lease row is
-    safe: lease expiry is the design's abandonment signal (the acquire CTE
-    would hand the same slot to a new job anyway), and a late release by
-    the old holder is a harmless no-op (``worker_id`` mismatch or missing
-    row). A row acquired concurrently with the delete is protected by its
-    row lock: the delete blocks, then re-evaluates its predicate against
-    the post-acquire row (``job_id`` now set, lease in the future) and
-    skips it, reported as ``skipped_held`` rather than silently dropped.
-
-    ``skipped_held`` therefore names the excess rows THIS call left in
-    place, which is the statement's own outcome: a row an acquire won
-    under the delete, and also - transiently, until the next sync reports
-    the clean table - one a concurrent reconcile of the same bucket had
-    already removed. The report never hides a row that is genuinely
-    holding capacity back, which is the direction an operator acts on.
     """
     _validate_schema(schema)
-    sync_sql = _SYNC_SLOTS_SQL_TEMPLATE.format(schema=schema)
+    targets = [SlotSyncTarget.of(res) for res in reservations]
 
     async def _sync_all() -> SyncResult:
-        if not reservations:
+        if not targets:
             # Bootstrap calls this unconditionally, including workers with no
             # reservations. Zero buckets means zero database work (and no new
             # startup dependency on a pool checkout), exactly as the per-bucket
             # loop provided before the shared-checkout optimization.
             return SyncResult(inserted=[], deleted=[], skipped_held=[])
-        all_inserted: list[tuple[str, int]] = []
-        all_deleted: list[tuple[str, int]] = []
-        all_skipped: list[tuple[str, int]] = []
-
         # One checkout for the whole pass. Each statement is its own implicit
         # transaction, so holding the connection across the loop costs nothing
         # and saves the pool's per-acquire reset round trip on every
         # reservation but the first.
         async with pool.acquire() as conn:
-            for res in reservations:
-                # Exactly one row: the snapshot CTE is an ungrouped aggregate.
-                (row,) = await conn.fetch(sync_sql, res.name, res.slots, res.keyed)
-
-                existing = [int(i) for i in row["existing"]]
-                inserted = sorted(int(i) for i in row["inserted"])
-                deleted = sorted(int(i) for i in row["deleted"])
-                # The statement applied the delete, so what survived it is the
-                # shrink's report: the excess rows this call left in place. The
-                # insert list is the statement's own outcome too, so the PG path
-                # needs none of the planner's tuple (only its excess boundary,
-                # via skipped_held_after_delete).
-                skipped = list(skipped_held_after_delete(existing, deleted, res.slots))
-
-                all_inserted.extend((res.name, i) for i in inserted)
-                all_deleted.extend((res.name, i) for i in deleted)
-                all_skipped.extend((res.name, i) for i in skipped)
-
-                logger.debug(
-                    "reservation-sync-slots",
-                    bucket_name=res.name,
-                    inserted=len(inserted),
-                    deleted=len(deleted),
-                    skipped=len(skipped),
-                )
-
-        return SyncResult(
-            inserted=all_inserted,
-            deleted=all_deleted,
-            skipped_held=all_skipped,
-        )
+            return await sync_slots_with_conn(conn, targets, schema=schema)
 
     if timeout is not None:
         return await asyncio.wait_for(_sync_all(), timeout=timeout)

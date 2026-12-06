@@ -1430,6 +1430,13 @@ outright: `FlowRunner.drive(execute=True)` on a guarded run raises
 declaration. Ordinary runs are unaffected. The rollout order is in
 [Upgrading](upgrading.md#workflow-run-scoped-strict-reservations-workflow-schema-3).
 
+**A shrinking cap binds run seats too.** Lowering a run-reservation bucket's
+slot count marks the surplus rows `draining`: a run already holding one
+keeps using it for the rest of its graph, but the seat is never handed to another
+run and its release DELETES the row instead of freeing it, so the larger cap
+cannot creep back one finished run at a time. Re-entry by the run that already
+holds the row is unaffected.
+
 **Honest handoff latency.** The seat's release has no cross-worker wake channel:
 the run's bucket is handed to the next waiter at the waiter's NEXT claim, and a
 denied waiter parks on a capped, jittered ladder keyed on its row's

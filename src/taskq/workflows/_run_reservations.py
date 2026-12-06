@@ -102,10 +102,10 @@ async def blocking_ancestor_roots(
     Walks this flow's ``parent_flow_id`` chain upward (see
     ``RUN_RESERVATION_ANCESTOR_DEADLOCK_SQL``): non-terminal ancestors, each
     waiting on the child below it through an active unbounded child-join hold,
-    between them holding EVERY slot of *bucket_name*. Anything short of all
-    three facts — a fire-and-forget spawn, a bounded or expired wait, a released
-    ancestor, a non-ancestor holder, a free row — is capacity contention the
-    waiter outlives, and returns empty.
+    between them holding EVERY non-draining slot of *bucket_name*. Anything
+    short of all three facts — a fire-and-forget spawn, a bounded or expired
+    wait, a released ancestor, an unrelated covered holder, an acquirable free
+    row — is capacity contention the waiter outlives, and returns empty.
 
     Read-only and lock-free: the probe runs inside a denial, and taking locks
     here would invert the canonical ``jobs -> reservation_slots`` order against
@@ -194,10 +194,18 @@ async def acquire_run_reservations(
 
     *buckets* are the reservation instances the shared registry carries for the
     run's declared buckets (one per concrete bucket name); each supplies the
-    bucket's name, its configured ``slots`` count for the shortfall heal, and
-    the keyed mark its rows were materialised with. The list is walked in bucket
-    name order inside ONE transaction, so a denial in any bucket rolls the whole
-    acquisition back and the run never holds a partial set.
+    bucket's name, the keyed mark its rows were materialised with, and the
+    ``slots`` count that prices the steal's attempt budget. The list is walked in
+    bucket name order inside ONE transaction, so a denial in any bucket rolls the
+    whole acquisition back and the run never holds a partial set.
+
+    A ``draining`` row (surplus to a cap that shrank below its slot index, or was
+    cleared) is not capacity: the free arm and the dead-root steal skip it, so a
+    run whose registration still declares the old count cannot consume a seat the
+    operator removed. A bucket holding no row at all is the fleet's idle-row
+    reclaim shape and is materialised before the denial is pronounced; a bucket
+    that merely holds fewer rows than the caller declares is a shrunken cap, and
+    healing it would recreate the very indices the shrink deleted.
 
     The run's own ``__flow__`` root row is locked first. That is the canonical
     lock order's first seat and it is also what makes parallel entry nodes of
@@ -211,11 +219,11 @@ async def acquire_run_reservations(
     *acquire_timeout* bounds the whole acquisition, including pool checkout,
     the root-lock wait and every statement: the caller's admission window is a
     bound the acquire must not outlive. Every statement it issues (including the
-    shortfall heal) runs on that one connection, so a saturated pool can never
+    empty-bucket heal) runs on that one connection, so a saturated pool can never
     deadlock against a connection this call holds.
 
     Raises :class:`ReservationUnavailable` when a bucket denies after its own
-    shortfall heal — the admitting caller owns the backoff it then applies.
+    empty-bucket heal — the admitting caller owns the backoff it then applies.
     """
     ordered = sorted(buckets, key=lambda bucket: bucket.name)
     if not ordered:
@@ -246,13 +254,19 @@ async def acquire_run_reservations(
             ):
                 continue
             # The denial's own verdict: ordinary contention (the bucket is full)
-            # denies as-is; only a bucket holding FEWER rows than its
-            # registration declares is a shortfall, and only a shortfall is
-            # healed. The heal runs on THIS connection, inside this transaction —
-            # a second checkout from the same pool while holding one turns pool
-            # saturation into a self-deadlock.
+            # denies as-is; only a bucket holding NO row at all is healed. Those
+            # rows were reclaimed whole by the fleet's idle-row sweep once every
+            # holder was gone, and the registry alone never materialises a
+            # registered bucket again. A bucket that still holds rows while
+            # holding FEWER than ``bucket.slots`` is a cap that shrank under this
+            # caller's stale registration (or a concurrent sync mid-flight): its
+            # deleted indices are the operator's decision, so healing them would
+            # hand this run a seat the cap no longer has. The heal runs on THIS
+            # connection, inside this transaction — a second checkout from the
+            # same pool while holding one turns pool saturation into a
+            # self-deadlock.
             slot_rows = int(await conn.fetchval(wsql.run_reservation_slot_count, bucket.name) or 0)
-            if slot_rows >= bucket.slots:
+            if slot_rows:
                 logger.info(
                     "run-reservation-denied",
                     flow_id=str(flow_id),

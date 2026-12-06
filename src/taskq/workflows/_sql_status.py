@@ -174,10 +174,17 @@ def _released_run_slots_cte(terminalized_flows_sql: str, victims_sql: str) -> st
     reclaim seat never blocks behind a peer (and cannot form a lock cycle with
     one). Every target is fenced on the row's own ``job_id``: a release from a
     dead run can never clear a seat a newer run has since acquired.
+
+    The two write arms split on the ``draining`` value the locking read returned
+    and are therefore disjoint: a row the shrunken cap no longer counts is
+    DELETED, every other row is freed. Freeing a surplus row instead would make
+    it reacquirable by the next run, which is how a cap creeps back up behind the
+    operator's back; the door's round trip is unchanged, since the delete rides
+    the same WITH list as the update.
     """
     return (
         "released_run_slots AS MATERIALIZED (\n"
-        "    SELECT rs.bucket_name, rs.slot_index\n"
+        "    SELECT rs.bucket_name, rs.slot_index, rs.draining\n"
         "    FROM {schema}.reservation_slots rs\n"
         f"    WHERE rs.job_id IN ({terminalized_flows_sql})\n"
         f"      AND {victims_sql}\n"
@@ -194,6 +201,14 @@ def _released_run_slots_cte(terminalized_flows_sql: str, victims_sql: str) -> st
         "    FROM released_run_slots v\n"
         "    WHERE rs.bucket_name = v.bucket_name\n"
         "      AND rs.slot_index = v.slot_index\n"
+        "      AND NOT v.draining\n"
+        "),\n"
+        "purged_run_slot_rows AS (\n"
+        "    DELETE FROM {schema}.reservation_slots rs\n"
+        "    USING released_run_slots v\n"
+        "    WHERE rs.bucket_name = v.bucket_name\n"
+        "      AND rs.slot_index = v.slot_index\n"
+        "      AND v.draining\n"
         ")"
     )
 

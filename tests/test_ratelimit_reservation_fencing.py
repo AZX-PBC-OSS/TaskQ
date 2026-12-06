@@ -26,6 +26,7 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.exceptions import ReservationUnavailable
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.testing._slots import _SlotTable
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 
@@ -106,6 +107,33 @@ async def test_zombie_release_cannot_free_a_live_slot_in_memory() -> None:
 
     await res.release(live_lease, worker_id, pool=None)
     await res.acquire(new_uuid(), new_uuid(), pool=None)
+
+
+async def test_backend_slot_table_rejects_a_zombie_release_after_drain_and_grow() -> None:
+    """The InMemoryBackend slot twin carries the same lease fence as PG.
+
+    The redispatched attempt commonly runs on the same worker, so the worker
+    gate alone cannot stop the original attempt's late release from deleting
+    the live, currently draining row.
+    """
+    table = _SlotTable()
+    table.ensure_slots("gpu", 1)
+    worker = new_uuid()
+    job = new_uuid()
+    zombie = table.acquire("gpu", job, worker, _SHORT_LEASE, _NOW)
+
+    later = _NOW + timedelta(seconds=1)
+    live = table.acquire("gpu", job, worker, timedelta(seconds=30), later)
+    assert int(live) == int(zombie)
+    table.sync_slots("gpu", 0, later)
+
+    assert table.release("gpu", zombie, worker) is False
+
+    table.sync_slots("gpu", 1, later)
+    assert table.acquire("gpu", new_uuid(), new_uuid(), _SHORT_LEASE, later) == -1, (
+        "the stale release deleted the live attempt's slot"
+    )
+    assert table.release("gpu", live, worker) is True
 
 
 async def test_double_release_of_one_lease_is_still_a_no_op_pg(

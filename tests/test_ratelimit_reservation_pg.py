@@ -21,7 +21,12 @@ from taskq.backend._sql import build_heartbeat_sql as _build_heartbeat_sql
 from taskq.backend.postgres import PostgresBackend
 from taskq.clock import FakeClock
 from taskq.exceptions import ReservationUnavailable
-from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
+from taskq.ratelimit.reservation import (
+    ConcurrencyReservation,
+    SlotSyncTarget,
+    sync_slots,
+    sync_slots_with_conn,
+)
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
@@ -290,6 +295,71 @@ async def test_sweep_4_reclaims_expired_slots(
         assert row["held_by_worker_id"] is None
 
 
+async def test_sweep_does_not_delete_a_draining_slot_renewed_under_its_row_lock(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A heartbeat that commits under the sweep keeps its renewed lease."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    worker = new_uuid()
+    job = new_uuid()
+    # Own the sweep's schema-wide input: the statement carries no bucket filter,
+    # and a sibling's held slot that expired on its own ``_LEASE`` wall clock
+    # would land in the count. Deleting them disturbs no sibling — every test in
+    # this module builds its own uniquely named buckets.
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(f'DELETE FROM "{schema}".reservation_slots')
+    reservation = ConcurrencyReservation(name=bucket, slots=1, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await create_worker(conn, schema, worker)
+        await create_running_job(conn, schema, worker, job_id=job)
+    await reservation.acquire(job, worker, module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await sync_slots_with_conn(conn, [SlotSyncTarget.drained(bucket)], schema=schema)
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '
+            "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+
+    _, _, renew_reservations_sql = _build_heartbeat_sql(schema)
+    peer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    sweep_task: asyncio.Task[int] | None = None
+
+    async def sweep() -> int:
+        async with module_pg_pool.acquire() as conn:
+            return await PostgresBackend.sweep_leaked_reservation_slots(conn, schema=schema)
+
+    try:
+        async with peer.transaction():
+            await peer.execute(renew_reservations_sql, worker, _LEASE, [])
+            sweep_task = asyncio.create_task(sweep())
+            await wait_for_condition(
+                lambda: _another_backend_waits_on_a_lock(peer),
+                description="the expiry sweep to wait behind the heartbeat's row lock",
+                timeout=10.0,
+            )
+        assert await asyncio.wait_for(sweep_task, timeout=10.0) == 0
+    finally:
+        if sweep_task is not None and not sweep_task.done():
+            sweep_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sweep_task
+        await peer.close()
+
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT job_id, draining, lease_expires_at > clock_timestamp() AS live "
+            f'FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+    assert row is not None, "the sweep deleted a lease the heartbeat had renewed"
+    assert row["job_id"] == job and row["draining"] is True and row["live"] is True
+
+
 # ── sync_slots() insertion ────────────────────────────────────────
 
 
@@ -395,9 +465,8 @@ async def test_sync_slots_all_excess_live_held_shrink_deletes_nothing_pg(
     module_pg_pool: asyncpg.Pool,
 ) -> None:
     """Shrink below current in-flight against real PG: ALL excess rows
-    live-held → nothing deleted, both reported skipped_held, and the
-    acquire CTE still admits the above-cap rows (the new cap takes effect
-    as holders drain - a live holder is never preempted)."""
+    live-held → nothing deleted, both reported skipped_held and marked
+    draining, so their release deletes them rather than restoring capacity."""
     schema = module_pg_schema.schema_name
     bucket = _unique_name()
 
@@ -528,6 +597,57 @@ async def test_sync_slots_skips_live_held_but_deletes_expired_pg(
 # ── sync_slots() parity with the in-memory twin ────────────────────
 
 
+async def test_sync_slots_marks_a_holder_that_carries_no_lease(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A holder with NO lease is a durable run-coupled seat, not an expired one.
+
+    PostgreSQL reads ``lease_expires_at < now()`` as NULL for a NULL lease, so
+    the shrink's release-vs-mark classification has to say "held" explicitly.
+    Left implicit, an excess run seat is neither deleted (its ``job_id`` is set)
+    nor marked ``draining``, and the shrunken cap grows back the moment the run
+    releases it - the leak the whole draining mechanism exists to close, on the
+    one surface (workflow run reservations) that never carries a lease.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    run_id = new_uuid()
+
+    res_original = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    await res_original.ensure_slots(module_pg_pool)
+    # The run-coupled hold shape (workflows/_sql_run_reservation): holder set,
+    # no worker, no lease. The workflow module owns its statements; this is the
+    # row shape they leave behind.
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots '  # Why: fixture's validated schema; values are $n-bound.
+            "SET job_id = $2, held_by_worker_id = NULL, acquired_at = clock_timestamp(), "
+            "lease_expires_at = NULL, last_used_at = clock_timestamp() "
+            "WHERE bucket_name = $1 AND slot_index = 1",
+            bucket,
+            run_id,
+        )
+
+    res_reduced = ConcurrencyReservation(name=bucket, slots=1, lease=_LEASE, schema=schema)
+    result = await sync_slots([res_reduced], module_pg_pool, schema=schema)
+
+    assert result.deleted == [], "a live run's seat must never be deleted by a shrink"
+    assert [i for _, i in result.skipped_held] == [1]
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f'SELECT job_id, draining FROM "{schema}".reservation_slots '  # Why: the fixture's validated schema name; the value is $1-bound.
+            "WHERE bucket_name = $1 AND slot_index = 1",
+            bucket,
+        )
+    assert row is not None
+    assert row["job_id"] == run_id, "the shrink preempted a live run's seat"
+    assert row["draining"] is True, "the excess run seat was left reacquirable"
+
+
+# ── sync_slots() parity with the in-memory twin ────────────────────
+
+
 async def test_sync_slots_matches_the_in_memory_twin(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,
@@ -603,12 +723,12 @@ async def test_a_slot_acquired_under_the_sync_delete_survives_and_is_reported(
     is taking it must not lose that lease.
 
     The acquire's uncommitted row is locked before the sync runs, so the
-    shrink's DELETE parks on it and re-evaluates its predicate once the
-    acquire commits (EPQ): the row the delete classified as free is held by
-    the time the lock is granted, so it survives with its new holder, and
-    the caller is told ``skipped_held`` rather than being handed a deletion
-    that never happened. The cap still takes effect as holders drain: once
-    the holder releases, the next shrink drops the row.
+    shrink's locking classification parks on it and re-reads the row once the
+    acquire commits (EPQ): the row the shrink saw as free is held by the time
+    the lock is granted, so it survives with its new holder AND carries the
+    ``draining`` mark, and the caller is told ``skipped_held`` rather than
+    being handed a deletion that never happened. The cap still takes effect
+    as holders drain: the holder's own release deletes the row.
     """
     schema = module_pg_schema.schema_name
     bucket = _unique_name()
@@ -682,12 +802,71 @@ async def test_a_slot_acquired_under_the_sync_delete_survives_and_is_reported(
     assert row["held_by_worker_id"] == winner_worker
     assert row["live"] is True
 
-    # The holder's lease is the only thing keeping the row: once released,
-    # the same shrink drops it.
+    # The row the acquire won is now surplus to the cap, so its holder's
+    # release deletes it (no further shrink is needed): a draining row must
+    # never hand the old, larger cap back one slot at a time.
     await res_reduced.release(3, winner_worker, module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        released = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = 3",
+            bucket,
+        )
+    assert released == 0, "the release of a draining slot must delete the row"
     drained = await sync_slots([res_reduced], module_pg_pool, schema=schema)
-    assert [i for _, i in drained.deleted] == [3]
+    assert drained.deleted == []
     assert drained.skipped_held == []
+
+
+async def test_release_deletes_a_row_marked_by_a_concurrently_committing_shrink(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A release that waited behind a shrink still deletes the drained row.
+
+    The shrink's transaction is open while the release starts, so the release's
+    statement snapshot predates the mark. Once the shrink commits, the release
+    must classify the row from its locked, current version rather than leaving
+    a finished holder behind until lease expiry.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=1, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    worker = new_uuid()
+    lease = await reservation.acquire(new_uuid(), worker, module_pg_pool)
+
+    peer = await asyncpg.connect(module_pg_schema.pg_dsn)
+    release_task: asyncio.Task[None] | None = None
+    try:
+        async with peer.transaction():
+            await sync_slots_with_conn(
+                peer,
+                [SlotSyncTarget.drained(bucket)],
+                schema=schema,
+            )
+            release_task = asyncio.create_task(reservation.release(lease, worker, module_pg_pool))
+            await wait_for_condition(
+                lambda: _another_backend_waits_on_a_lock(peer),
+                description="the release to wait behind the shrink's row lock",
+                timeout=10.0,
+            )
+        await asyncio.wait_for(release_task, timeout=10.0)
+    finally:
+        if release_task is not None and not release_task.done():
+            release_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await release_task
+        await peer.close()
+
+    async with module_pg_pool.acquire() as conn:
+        remaining = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1 AND slot_index = $2",
+            bucket,
+            int(lease),
+        )
+    assert remaining == 0, "the finished holder's draining row survived its release"
 
 
 async def test_a_lease_renewed_under_the_sync_delete_survives_and_is_reported(
@@ -762,7 +941,7 @@ async def test_a_lease_renewed_under_the_sync_delete_survives_and_is_reported(
     assert [i for _, i in result.skipped_held] == [3]
     async with module_pg_pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT job_id, lease_expires_at > clock_timestamp() AS live "
+            "SELECT job_id, lease_expires_at > clock_timestamp() AS live, draining "
             f'FROM "{schema}".reservation_slots '
             "WHERE bucket_name = $1 AND slot_index = 3",
             bucket,
@@ -770,6 +949,11 @@ async def test_a_lease_renewed_under_the_sync_delete_survives_and_is_reported(
     assert row is not None, "the shrink deleted a lease the heartbeat had renewed"
     assert row["job_id"] == renewed_job
     assert row["live"] is True
+    assert row["draining"] is True, (
+        "a lease the heartbeat renewed under the shrink survives, but the cap no "
+        "longer covers its slot: it must be marked draining so its release cannot "
+        "return the surplus capacity"
+    )
 
 
 async def test_an_expired_slot_reclaimed_under_the_sync_delete_is_deleted_once(

@@ -1713,8 +1713,8 @@ class RateLimitRegistry:
         - the bucket is STATIC (untracked), no keyed lifecycle, no
           cross-worker row-deletion hazard, and the hot path pays only
           one dict lookup;
-        - no PG pool, the in-memory backend's acquire already re-ensures
-          its rows on every call;
+        - no PG pool, the in-memory backend's acquire already heals an empty
+          keyed bucket;
         - inside ``_KEYED_RECLAIM_HEAL_WINDOW`` of the last attempt, a
           genuinely busy bucket denies constantly, and probing it per
           denial would put a PG round trip on the hottest path; the

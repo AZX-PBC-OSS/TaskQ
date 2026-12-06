@@ -373,6 +373,19 @@ class TestExtendLeasesForJobCount:
         )
         assert count == 2
 
+    def test_extending_a_draining_lease_does_not_restore_capacity(self) -> None:
+        """The backend slot twin preserves draining across heartbeat renewal."""
+        from taskq.testing._slots import _SlotTable
+
+        table = _SlotTable()
+        table.ensure_slots("bucket", 1)
+        job, worker = new_uuid(), new_uuid()
+        table.acquire("bucket", job, worker, timedelta(seconds=30), _START)
+        table.sync_slots("bucket", 0, _START)
+
+        assert table.extend_leases_for_job(job, _START, timedelta(seconds=60)) == 1
+        assert table.acquire("bucket", new_uuid(), new_uuid(), _GRACE, _START) == -1
+
 
 # ── Terminal writes ────────────────────────────────────────────────────
 

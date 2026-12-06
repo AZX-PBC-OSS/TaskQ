@@ -13,12 +13,20 @@ exclude keyed buckets from the per-actor fold, the same exclusion the
 PG claim's ``reservation_holdings`` CTE applies (a keyed bucket's
 concrete name is payload-derived per job, so claim time cannot know
 which pending row needs it).
+
+The ``draining`` mark mirrors the PG ``draining`` column (migration
+01.00.50_01): a row surplus to a cap that shrank below its slot index (or
+was cleared). Acquire skips it, the dispatch twin's headroom gate counts
+it as no capacity, and the release deletes it instead of freeing it, so
+the shrunken cap cannot creep back one released slot at a time.
 """
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
+
+from taskq.ratelimit.reservation import SlotLease, _fence_of, plan_slot_sync
 
 __all__ = ["_SlotState", "_SlotTable"]
 
@@ -32,6 +40,13 @@ class _SlotState:
     acquired_at: datetime | None = None
     lease_expires_at: datetime | None = None
     keyed: bool = False
+    draining: bool = False
+
+    def is_free(self, now: datetime) -> bool:
+        """No live claim: unheld, or a lease that has expired."""
+        if self.job_id is None:
+            return True
+        return self.lease_expires_at is not None and self.lease_expires_at < now
 
 
 class _SlotTable:
@@ -74,6 +89,8 @@ class _SlotTable:
 
             for i in sorted(bucket):
                 slot = bucket[i]
+                if slot.draining:
+                    continue
                 free = slot.job_id is None
                 expired = slot.lease_expires_at is not None and slot.lease_expires_at < now
                 if free or expired:
@@ -84,7 +101,7 @@ class _SlotTable:
                         lease_expires_at=now + lease,
                         keyed=slot.keyed,
                     )
-                    return i
+                    return SlotLease(i, now)
 
             return -1
 
@@ -101,8 +118,49 @@ class _SlotTable:
             slot = bucket.get(slot_index)
             if slot is None or slot.worker_id != worker_id:
                 return False
+            fence = _fence_of(slot_index)
+            if fence is not None and slot.acquired_at != fence:
+                return False
+            if slot.draining:
+                del bucket[slot_index]
+                return True
             bucket[slot_index] = _SlotState(keyed=slot.keyed)
             return True
+
+    def sync_slots(
+        self,
+        bucket_name: str,
+        desired_slots: int,
+        now: datetime,
+        *,
+        keyed: bool = False,
+    ) -> None:
+        """Reconcile *bucket_name* to *desired_slots*, the twin of the PG
+        ``sync_slots`` statement (the ``ConcurrencyReservation`` twin,
+        ``_InMemorySlotTable.sync_slots``, also owns the report).
+
+        Held rows the cap no longer covers stay allocated and are marked
+        ``draining``; free excess rows are deleted; a cap that grows back
+        clears the mark from the rows below it and materialises the missing
+        indices without shifting existing ones. ``desired_slots=0`` is the
+        cleared-cap state.
+        """
+        with self._lock:
+            bucket = self._buckets.setdefault(bucket_name, {})
+            plan = plan_slot_sync(
+                bucket.keys(),
+                {i for i, slot in bucket.items() if not slot.is_free(now)},
+                desired_slots,
+            )
+            for i in plan.skipped_held:
+                bucket[i] = replace(bucket[i], draining=True)
+            for i in plan.delete:
+                del bucket[i]
+            for i in plan.insert:
+                bucket[i] = _SlotState(keyed=keyed)
+            for i, slot in list(bucket.items()):
+                if i < desired_slots and (slot.draining or slot.keyed != keyed):
+                    bucket[i] = replace(slot, draining=False, keyed=slot.keyed and keyed)
 
     def extend_leases_for_job(
         self,
@@ -120,12 +178,6 @@ class _SlotTable:
             for bucket in self._buckets.values():
                 for i, slot in bucket.items():
                     if slot.job_id == job_id and slot.worker_id is not None:
-                        bucket[i] = _SlotState(
-                            job_id=slot.job_id,
-                            worker_id=slot.worker_id,
-                            acquired_at=slot.acquired_at,
-                            lease_expires_at=now + lock_lease,
-                            keyed=slot.keyed,
-                        )
+                        bucket[i] = replace(slot, lease_expires_at=now + lock_lease)
                         count += 1
         return count

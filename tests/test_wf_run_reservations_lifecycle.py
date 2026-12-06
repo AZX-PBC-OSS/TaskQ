@@ -24,7 +24,7 @@ from taskq._ids import new_uuid
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL, dispatch_batch
 from taskq.backend._protocol import JobId
 from taskq.exceptions import ReservationUnavailable
-from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.settings import WorkerSettings
 from taskq.worker.run import register_worker
 from taskq.workflows import (
@@ -183,6 +183,17 @@ async def _held_row(conn: asyncpg.Connection, schema: str, bucket: str) -> async
     )
 
 
+async def _bucket_rows(conn: asyncpg.Connection, schema: str, bucket: str) -> list[asyncpg.Record]:
+    """Every row of *bucket* in slot order — what a release left behind."""
+    return list(
+        await conn.fetch(
+            f'SELECT slot_index, job_id, draining FROM "{schema}".reservation_slots '  # noqa: S608
+            "WHERE bucket_name = $1 ORDER BY slot_index",
+            bucket,
+        )
+    )
+
+
 async def _cleared_row(conn: asyncpg.Connection, schema: str, bucket: str) -> bool:
     """Whether every hold column of the bucket's first row reads NULL."""
     row = await _held_row(conn, schema, bucket)
@@ -259,6 +270,38 @@ async def _drop_buckets(conn: asyncpg.Connection, schema: str, *buckets: str) ->
     )
 
 
+async def _hold_a_marked_surplus_seat(
+    conn: asyncpg.Connection,
+    pool: asyncpg.Pool,
+    schema: str,
+    *,
+    bucket: str,
+    keeper: JobId,
+    occupant: JobId,
+) -> ConcurrencyReservation:
+    """Give *keeper* the covered seat and *occupant* the surplus one.
+
+    A two-slot bucket, two run seats, then the operator's shrink to one: the cap
+    stops counting *occupant*'s row and marks it ``draining`` while leaving it
+    held. That is the shape every release owner and every acquire arm has to
+    agree about, so the scenarios below build it once. *occupant*'s root must
+    already exist (a real claim roots it; a seeded run needs ``_seed_root``
+    first). Returns the caller's own registration, now stale (it still declares
+    two slots).
+    """
+    stale_reservation = _bucket(schema, bucket, slots=2)
+    await stale_reservation.ensure_slots(pool)
+    await _seed_root(conn, schema, keeper)
+    # A live body keeps the keeper's root from being finalized by a sweep in the
+    # scenarios that run one, so the covered seat stays held.
+    await _seed_running_node(conn, schema, keeper)
+    wsql = _wsql(schema)
+    await acquire_run_reservations(pool, wsql, flow_id=keeper, buckets=[stale_reservation])
+    await acquire_run_reservations(pool, wsql, flow_id=occupant, buckets=[stale_reservation])
+    await sync_slots([_bucket(schema, bucket, slots=1)], pool, schema=schema)
+    return stale_reservation
+
+
 # ── acquisition ────────────────────────────────────────────────────────
 
 
@@ -329,6 +372,48 @@ async def test_a_denied_bucket_rolls_the_whole_acquisition_back(
         await _drop_buckets(wf_conn, wf_schema, bucket_a, bucket_b)
 
 
+async def test_a_released_draining_run_slot_stays_out_of_a_stale_callers_capacity(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A run-level consumer honours the same shrink as a job-level consumer.
+
+    The stale registration still declares two slots after the bucket shrinks to
+    one. The surplus run's release must delete its marked row, and the next run
+    must neither acquire that row nor heal it back from the stale declaration.
+    """
+    suffix = _suffix()
+    bucket = f"draining-{suffix}"
+    stale_reservation = _bucket(wf_schema, bucket, slots=2)
+    covered, surplus, contender = JobId(new_uuid()), JobId(new_uuid()), JobId(new_uuid())
+    await stale_reservation.ensure_slots(wf_pool)
+    for flow_id in (covered, surplus, contender):
+        await _seed_root(wf_conn, wf_schema, flow_id)
+    try:
+        wsql = _wsql(wf_schema)
+        await acquire_run_reservations(wf_pool, wsql, flow_id=covered, buckets=[stale_reservation])
+        await acquire_run_reservations(wf_pool, wsql, flow_id=surplus, buckets=[stale_reservation])
+        await sync_slots([_bucket(wf_schema, bucket, slots=1)], wf_pool, schema=wf_schema)
+        await _finish_root(wf_conn, wf_schema, surplus)
+        assert await reclaim_dead_run_slots(wf_pool, wsql, batch_size=10) == 1
+
+        with pytest.raises(ReservationUnavailable):
+            await acquire_run_reservations(
+                wf_pool, wsql, flow_id=contender, buckets=[stale_reservation]
+            )
+
+        assert await _run_shape(wf_conn, wf_schema, contender) == []
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".reservation_slots '  # noqa: S608
+                "WHERE bucket_name = $1 AND slot_index = 1",
+                bucket,
+            )
+            == 0
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
 @pytest.mark.parametrize("slots", [1, 2])
 async def test_re_entrant_acquisition_keeps_one_seat_and_its_original_stamp(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, slots: int
@@ -366,6 +451,73 @@ async def test_re_entrant_acquisition_keeps_one_seat_and_its_original_stamp(
         assert second["last_used_at"] > first["last_used_at"], (
             "re-entry refreshes the staleness stamp"
         )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_a_run_re_entering_its_own_draining_seat_keeps_it_marked(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """Re-entry is not a new acquisition: a run whose seat the cap marked keeps
+    using it, and the mark survives so its release retires the row.
+
+    The re-entrant arm is deliberately unfiltered by ``draining`` — the run
+    already owns the seat, and denying its own row would strand a live run above
+    a cap it is legitimately still running under.
+    """
+    suffix = _suffix()
+    bucket = f"reentry-draining-{suffix}"
+    keeper, reenterer = JobId(new_uuid()), JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, reenterer)
+    try:
+        stale_reservation = await _hold_a_marked_surplus_seat(
+            wf_conn, wf_pool, wf_schema, bucket=bucket, keeper=keeper, occupant=reenterer
+        )
+        assert await _run_shape(wf_conn, wf_schema, reenterer) == [f"{bucket}:1"]
+
+        await acquire_run_reservations(
+            wf_pool, _wsql(wf_schema), flow_id=reenterer, buckets=[stale_reservation]
+        )
+
+        assert await _run_shape(wf_conn, wf_schema, reenterer) == [f"{bucket}:1"], (
+            "re-entry consumed a second seat, or lost the one it already held"
+        )
+        row = (await _bucket_rows(wf_conn, wf_schema, bucket))[1]
+        assert row["job_id"] == reenterer
+        assert row["draining"] is True, (
+            "re-entry cleared the mark, so the release would hand the shrunken cap a seat back"
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_a_free_marked_row_is_not_capacity(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A row a pre-upgrade release freed without knowing the column stays out.
+
+    A worker still running the older release clears ``job_id`` and leaves the
+    ``draining`` mark in place — the row looks free to that statement and to any
+    consumer that ignores the mark. The free arm honours it, so the surplus the
+    operator removed cannot be handed out during a rollout window; the next
+    boot's reconcile deletes the row.
+    """
+    suffix = _suffix()
+    bucket = f"stale-free-{suffix}"
+    flow_id = JobId(new_uuid())
+    await _bucket(wf_schema, bucket).ensure_slots(wf_pool)
+    await _seed_root(wf_conn, wf_schema, flow_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".reservation_slots SET draining = true '  # noqa: S608
+        "WHERE bucket_name = $1",
+        bucket,
+    )
+    try:
+        with pytest.raises(ReservationUnavailable):
+            await acquire_run_reservations(
+                wf_pool, _wsql(wf_schema), flow_id=flow_id, buckets=[_bucket(wf_schema, bucket)]
+            )
+        assert await _run_shape(wf_conn, wf_schema, flow_id) == []
     finally:
         await _drop_buckets(wf_conn, wf_schema, bucket)
 
@@ -501,6 +653,43 @@ async def test_a_finished_runs_seat_is_stolen_by_the_next_run(
         assert stolen["job_id"] == live
         assert stolen["acquired_at"] > orphan["acquired_at"], (
             "a steal stamps the new run's own acquisition instant"
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_the_steal_never_takes_a_draining_seat(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A dead run's surplus seat is not an orphan to steal: it is the cap's
+    retired capacity, so stealing it would hand a new run a seat the operator
+    removed and keep the row from the deletion its release owes.
+
+    The denial is the right answer even though the dead run's row looks like a
+    stealable orphan: the bucket still holds a row, so the empty-bucket heal must
+    not resurrect the cap either.
+    """
+    suffix = _suffix()
+    bucket = f"steal-draining-{suffix}"
+    keeper, dead, contender = JobId(new_uuid()), JobId(new_uuid()), JobId(new_uuid())
+    await _seed_root(wf_conn, wf_schema, dead)
+    try:
+        stale_reservation = await _hold_a_marked_surplus_seat(
+            wf_conn, wf_pool, wf_schema, bucket=bucket, keeper=keeper, occupant=dead
+        )
+        # The dead run is now a genuine steal candidate — terminal root, drained
+        # graph — whose only disqualifier is the drain mark.
+        await _finish_root(wf_conn, wf_schema, dead)
+        await _seed_root(wf_conn, wf_schema, contender)
+
+        with pytest.raises(ReservationUnavailable):
+            await acquire_run_reservations(
+                wf_pool, _wsql(wf_schema), flow_id=contender, buckets=[stale_reservation]
+            )
+
+        assert await _run_shape(wf_conn, wf_schema, contender) == []
+        assert (await _bucket_rows(wf_conn, wf_schema, bucket))[1]["job_id"] == dead, (
+            "the steal took a seat the shrunk cap had retired"
         )
     finally:
         await _drop_buckets(wf_conn, wf_schema, bucket)
@@ -749,6 +938,35 @@ async def test_cancelling_a_resting_run_releases_its_seat_in_the_cancel_transact
         await _drop_buckets(wf_conn, wf_schema, bucket)
 
 
+async def test_a_cancel_retires_a_draining_seat_instead_of_freeing_it(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The root-locked cancel door is a release owner too: cancelling a run
+    whose seat is surplus to a shrunken cap deletes the row, so the seat cannot
+    be reacquired afterwards."""
+    suffix = _suffix()
+    bucket = f"cancel-surplus-{suffix}"
+    name = f"run_reservation_cancel_surplus_{suffix}"
+    app = _guarded_app(name, (bucket,))
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    keeper = JobId(new_uuid())
+    try:
+        await _hold_a_marked_surplus_seat(
+            wf_conn, wf_pool, wf_schema, bucket=bucket, keeper=keeper, occupant=claim.flow_id
+        )
+        assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == [f"{bucket}:1"]
+
+        await cancel_workflow_run(wf_pool, schema=wf_schema, flow_id=claim.flow_id)
+
+        assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == []
+        assert [row["slot_index"] for row in await _bucket_rows(wf_conn, wf_schema, bucket)] == [
+            0
+        ], "the cancel freed the surplus row, so the next run can take the removed seat back"
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
 async def test_a_cancel_leaves_the_seat_until_the_last_body_unwinds(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
 ) -> None:
@@ -926,6 +1144,48 @@ async def test_the_maintenance_derivation_frees_the_seat_of_a_crashed_window_run
         assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == [], (
             "the maintenance door terminalized the root without freeing its seat"
         )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
+
+
+async def test_the_maintenance_door_retires_a_draining_seat_instead_of_freeing_it(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The shared root-terminalization release rides every maintenance door, so
+    it carries the same delete-vs-free split: a run the derivation ends while
+    its seat is surplus leaves no reacquirable row behind."""
+    from taskq.workflows._sweep import sweep_join_rederive
+
+    suffix = _suffix()
+    bucket = f"maintain-surplus-{suffix}"
+    name = f"run_reservation_maintain_surplus_{suffix}"
+    app = _guarded_app(name, (bucket,))
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    keeper = JobId(new_uuid())
+    try:
+        await _hold_a_marked_surplus_seat(
+            wf_conn, wf_pool, wf_schema, bucket=bucket, keeper=keeper, occupant=claim.flow_id
+        )
+        leaf = await wf_conn.fetchrow(
+            f"SELECT id FROM \"{wf_schema}\".jobs WHERE step_key = 'leaf' "  # noqa: S608
+            "AND (metadata->>'flow_id')::uuid = $1",
+            claim.flow_id,
+        )
+        assert leaf is not None, "the guarded seed has no leaf node"
+        await wf_conn.execute(
+            f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', "  # noqa: S608
+            "finished_at = clock_timestamp() WHERE id = $1",
+            leaf["id"],
+        )
+
+        await sweep_join_rederive(wf_pool, _wsql(wf_schema))
+
+        assert await _root_status(wf_conn, wf_schema, claim.flow_id) == "succeeded"
+        assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == []
+        assert [row["slot_index"] for row in await _bucket_rows(wf_conn, wf_schema, bucket)] == [
+            0
+        ], "the maintenance door freed the surplus row instead of retiring it"
     finally:
         await _drop_buckets(wf_conn, wf_schema, bucket)
 
@@ -1850,6 +2110,54 @@ async def test_ancestor_chain_sql_handles_null_and_scalar_run_reservations(
     rows = await wf_conn.fetch(_ANCESTOR_CHAIN_SQL.format(schema=wf_schema), child_id, 16)
     assert len(rows) == 2
     assert all(list(row["run_reservations"]) == [] for row in rows)
+
+
+async def test_deadlock_detection_ignores_draining_slots_outside_the_ancestor_chain(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """Surplus held by an unrelated run cannot resolve an ancestor deadlock.
+
+    The parent holds the only seat still covered by the shrunken cap and waits
+    for its child. Another run's draining seat will be deleted, not freed, so
+    it must not make the child's denial look like ordinary capacity contention.
+    """
+    suffix = _suffix()
+    bucket = f"deadlock-draining-{suffix}"
+    parent, child, unrelated = (JobId(new_uuid()) for _ in range(3))
+    reservation = _bucket(wf_schema, bucket, slots=2)
+    await reservation.ensure_slots(wf_pool)
+    for flow_id in (parent, child, unrelated):
+        await _seed_root(wf_conn, wf_schema, flow_id)
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '  # noqa: S608
+        "SET metadata = metadata || jsonb_build_object('parent_flow_id', $2::text) "
+        "WHERE id = $1::uuid",
+        child,
+        str(parent),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_signals '  # noqa: S608
+        "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status, expires_at) "
+        "VALUES ($1::uuid, $2::uuid, 'parent_step', $3, 1, $4, 'held', NULL)",
+        JobId(new_uuid()),
+        parent,
+        f"__child__:{child}",
+        str(new_uuid()),
+    )
+    try:
+        wsql = _wsql(wf_schema)
+        await acquire_run_reservations(wf_pool, wsql, flow_id=parent, buckets=[reservation])
+        await acquire_run_reservations(wf_pool, wsql, flow_id=unrelated, buckets=[reservation])
+        await sync_slots([_bucket(wf_schema, bucket, slots=1)], wf_pool, schema=wf_schema)
+
+        with pytest.raises(ReservationUnavailable):
+            await acquire_run_reservations(wf_pool, wsql, flow_id=child, buckets=[reservation])
+
+        assert await blocking_ancestor_roots(wf_pool, wsql, flow_id=child, bucket_name=bucket) == (
+            parent,
+        )
+    finally:
+        await _drop_buckets(wf_conn, wf_schema, bucket)
 
 
 async def test_deadlock_probe_excludes_child_self_and_requires_root_coupled_shape(
