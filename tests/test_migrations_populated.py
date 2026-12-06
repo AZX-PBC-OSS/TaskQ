@@ -707,9 +707,29 @@ async def _check_keyed_row_fleet_reclaim_pre(conn: asyncpg.Connection, schema: s
     )
 
 
+async def _check_reservation_slots_draining_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.50_01:pre``: every PRE-EXISTING reservation slot reads
+    draining=false — the ADD COLUMN with a constant default must be
+    metadata-only, marking nothing draining on arrival (a populated
+    deployment's live slots are owned by their caps; marking them draining
+    would strand every held slot's release on the delete-on-drain path).
+    """
+    total = await conn.fetchval(f'SELECT count(*) FROM "{schema}".reservation_slots')
+    assert total > 0, "precondition: earlier slices must have seeded reservation slots"
+    draining = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".reservation_slots WHERE draining'
+    )
+    assert draining == 0, (
+        "reservation_slots: pre-existing rows must read draining=false after "
+        "01.00.50_01:pre - the metadata-only ADD COLUMN marks no existing "
+        f"slot; {draining}/{total} rows arrived marked"
+    )
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
+    "01.00.50_01:pre": _check_reservation_slots_draining_pre,
 }
 
 

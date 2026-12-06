@@ -535,6 +535,92 @@ async def test_queues_has_paused_at_column(
     )
 
 
+async def test_reservation_slots_has_draining_column(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.50_01_pre_reservation_slots_draining`` adds a ``draining
+    boolean NOT NULL DEFAULT false`` column to ``reservation_slots``.
+
+    NOT NULL with a constant default is the shape the shrink path needs:
+    every slot is owned by the cap unless it is explicitly marked
+    draining, and a constant default keeps the ADD COLUMN metadata-only
+    (no table rewrite on PostgreSQL 11+).
+    """
+    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
+
+    rows = await pg_conn.fetch(
+        """
+        SELECT column_name, data_type, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = $1
+            AND table_name = 'reservation_slots'
+            AND column_name = 'draining'
+        """,
+        settings.schema_name,
+    )
+    assert len(rows) == 1, "draining column missing from reservation_slots"
+    col = rows[0]
+    assert col["data_type"] == "boolean"
+    assert col["is_nullable"] == "NO"
+    assert col["column_default"] == "false"
+
+
+async def test_new_reservation_slots_default_to_draining_false(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A slot inserted without naming ``draining`` reads ``false``: the
+    column default, not the writer, is the single source of the
+    not-draining state."""
+    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
+
+    await pg_conn.execute(
+        f'INSERT INTO "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(bucket_name, slot_index) VALUES ($1, 0)",
+        "draining_default_probe",
+    )
+    draining = await pg_conn.fetchval(
+        f'SELECT draining FROM "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " WHERE bucket_name = $1 AND slot_index = 0",
+        "draining_default_probe",
+    )
+    assert draining is False
+
+
+async def test_draining_migration_does_not_backfill_existing_reservation_slots(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Upgrading a populated schema adds the default without rewriting rows."""
+    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name, target="01.00.49_02")
+    await pg_conn.execute(
+        f'INSERT INTO "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "(bucket_name, slot_index) VALUES ($1, 0)",
+        "draining_upgrade_probe",
+    )
+    before = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid FROM "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " WHERE bucket_name = $1 AND slot_index = 0",
+        "draining_upgrade_probe",
+    )
+    assert before is not None
+
+    applied = await migrate_mod.apply_pending(
+        pg_conn, schema=settings.schema_name, target="01.00.50_01"
+    )
+
+    assert [migration.key for migration in applied] == ["01.00.50_01:pre"]
+    after = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid, draining FROM "{settings.schema_name}".reservation_slots'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " WHERE bucket_name = $1 AND slot_index = 0",
+        "draining_upgrade_probe",
+    )
+    assert after is not None
+    assert after["draining"] is False
+    assert after["ctid"] == before["ctid"], (
+        "the upgrade rewrote an existing slot; a constant-default ADD COLUMN "
+        "must leave its row version untouched"
+    )
+
+
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────
 
 

@@ -598,7 +598,9 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # installs the capture/reopen triggers (catalog-only, no jobs scan);
         # 49_01 adds the queue pause timestamp (a metadata-only ADD COLUMN on
         # the tiny queues table), 49_02 installs the queue-control notify
-        # trigger (catalog-only, no jobs scan).
+        # trigger (catalog-only, no jobs scan); 50_01 adds the reservation-slot
+        # drain marker (a metadata-only ADD COLUMN on reservation_slots, no
+        # jobs scan).
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -631,6 +633,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.48_02:pre",
             "01.00.49_01:pre",
             "01.00.49_02:pre",
+            "01.00.50_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
