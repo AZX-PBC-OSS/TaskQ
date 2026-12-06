@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, cast
+from urllib.parse import urlsplit
 
 import asyncpg
 import structlog
@@ -229,6 +230,20 @@ async def get_realtime_mode(
 _STATIC_DIR: Path = Path(__file__).resolve().parent.parent / "static"
 
 
+def _resolve_state_attr(state: Any, namespaced: str, legacy: str) -> Any:
+    """Read TaskQ's namespaced ``app.state`` key, falling back to the legacy key only when absent."""
+    if hasattr(state, namespaced):
+        return getattr(state, namespaced)
+    return getattr(state, legacy)
+
+
+def _resolve_state_optional(state: Any, namespaced: str, legacy: str, default: Any = None) -> Any:
+    """Read an optional TaskQ-namespaced ``app.state`` key with legacy fallback when absent."""
+    if hasattr(state, namespaced):
+        return getattr(state, namespaced)
+    return getattr(state, legacy, default)
+
+
 def get_pg_pool(request: Request) -> asyncpg.Pool:
     """Dependency: yields the asyncpg pool from ``app.state``.
 
@@ -237,14 +252,29 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
     through :func:`get_admin_pool` instead, whose every checkout is
     bounded.
     """
-    pool: asyncpg.Pool = request.app.state.pg_pool
+    pool: asyncpg.Pool = _resolve_state_attr(request.app.state, "taskq_pg_pool", "pg_pool")
     return pool
 
 
 def get_settings(request: Request) -> TaskQSettings:
-    """Dependency: yields the TaskQSettings from ``app.state``."""
-    s: TaskQSettings = request.app.state.settings
-    return s
+    """Dependency: yields the TaskQSettings from ``app.state``.
+
+    Reads ``app.state.taskq_settings`` first so a host application's own
+    ``app.state.settings`` is never clobbered or misread. Falls back to
+    ``app.state.settings`` only when ``taskq_settings`` is absent and the
+    legacy attribute is actually a :class:`TaskQSettings` instance.
+    """
+    state = request.app.state
+    if hasattr(state, "taskq_settings"):
+        s: TaskQSettings = state.taskq_settings
+        return s
+    legacy: Any = getattr(state, "settings", None)
+    if isinstance(legacy, TaskQSettings):
+        return legacy
+    raise AttributeError(
+        "TaskQ admin settings not found on app.state.taskq_settings "
+        "(call setup_admin_state(app, bundle) before serving admin requests)"
+    )
 
 
 def get_admin_pool(
@@ -274,7 +304,7 @@ async def _refresh_clock_offset(
 
 def get_backend(request: Request) -> Backend | None:
     """Dependency: yields the Backend from ``app.state`` if configured."""
-    return getattr(request.app.state, "backend", None)
+    return _resolve_state_optional(request.app.state, "taskq_backend", "backend", None)
 
 
 class ActorFirePolicyLike(Protocol):
@@ -298,23 +328,24 @@ class ActorFirePolicyLike(Protocol):
 def get_actor_fire_policies(request: Request) -> Mapping[str, ActorFirePolicyLike] | None:
     """Dependency: the host's actor fire policies, if it supplied any.
 
-    ``setup_admin_state`` always sets the key when the bundle carried a
-    mapping; the ``getattr`` fallback keeps hand-assembled ``app.state``
-    setups (which never set the key) working exactly as before: no
-    policies, no stamping, the documented residual.
+    ``setup_admin_state`` always sets the namespaced key; the fallback keeps
+    hand-assembled ``app.state`` setups working identically.
     """
-    return getattr(request.app.state, "actor_fire_policies", None)
+    return _resolve_state_optional(
+        request.app.state, "taskq_actor_fire_policies", "actor_fire_policies", None
+    )
 
 
 def get_rl_registry(request: Request) -> RateLimitRegistry:
     """Dependency: yields the RateLimitRegistry from ``app.state``.
 
-    ``setup_admin_state`` always sets the key (bundle instance or
-    singleton). The ``getattr`` fallback keeps hand-assembled
-    ``app.state`` setups (which never set the key) working exactly as
-    today: the module singleton. Internal, deliberately not exported.
+    ``setup_admin_state`` always sets the namespaced key (bundle instance or
+    singleton). The fallback keeps hand-assembled ``app.state`` setups working
+    with the module singleton. Internal, deliberately not exported.
     """
-    rl: RateLimitRegistry | None = getattr(request.app.state, "rate_limit_registry", None)
+    rl: RateLimitRegistry | None = _resolve_state_optional(
+        request.app.state, "taskq_rate_limit_registry", "rate_limit_registry", None
+    )
     return rl if rl is not None else _rl_singleton
 
 
@@ -323,10 +354,10 @@ def get_schema(request: Request) -> str:
 
     Re-validates against :data:`_IDENT_RE` as defence-in-depth, the schema
     was validated at ``create_router`` construction time, but this ensures a
-    runtime mutation of ``app.state.schema`` (e.g. by a misconfigured test
-    fixture) cannot reach SQL interpolation.
+    runtime mutation of ``app.state.taskq_schema`` (or legacy
+    ``app.state.schema``) cannot reach SQL interpolation.
     """
-    s: str = request.app.state.schema
+    s: str = _resolve_state_attr(request.app.state, "taskq_schema", "schema")
     if not _IDENT_RE.match(s):
         raise HTTPException(status_code=500, detail="invalid schema configuration")
     return s
@@ -347,43 +378,45 @@ def get_read_backend(
     client and CLI use rather than a second query implementation.
 
     The adapter borrows this app's pool and owns nothing, so it is built once
-    and cached on ``app.state``. It resolves ``app.state.pg_pool`` on every
-    checkout rather than capturing it: ``taskq ui serve`` swaps the pool on a
-    credential rotation, and a cached adapter holding the old one would keep
-    reading from a closed pool. A first-request race builds two equivalent
-    adapters and the last writer wins, which is harmless (neither holds a
-    resource). ``getattr`` rather than an attribute read keeps a hand-assembled
-    ``app.state`` (never through ``setup_admin_state``) working.
+    and cached on ``app.state.taskq_pool_backend``. It resolves the live admin
+    pool on every checkout rather than capturing it: ``taskq ui serve`` swaps
+    the pool on a credential rotation, and a cached adapter holding the old
+    one would keep reading from a closed pool. A first-request race builds two
+    equivalent adapters and the last writer wins, which is harmless (neither
+    holds a resource).
     """
     configured: Backend | None = get_backend(request)
     if configured is not None:
         return configured
-    cached: AdminReadBackend | None = getattr(request.app.state, "pool_backend", None)
+    cached: AdminReadBackend | None = _resolve_state_optional(
+        request.app.state, "taskq_pool_backend", "pool_backend", None
+    )
     if cached is not None:
         return cached
     app = request.app
     built = read_backend_over_pool(
-        lambda: app.state.pg_pool,
+        lambda: _resolve_state_attr(app.state, "taskq_pg_pool", "pg_pool"),
         schema=schema,
         acquire_timeout=settings.admin_acquire_timeout,
     )
-    request.app.state.pool_backend = built
+    request.app.state.taskq_pool_backend = built
     return built
 
 
 def get_workflow_app(request: Request) -> Any | None:
     """Dependency: the host's WorkflowApp (the typed door), or None.
 
-    ``getattr`` fallback: a host assembled before the workflow surface
-    existed (or one that deliberately mounts without definitions) keeps
-    working — the doors answer their honest 501 residual.
+    Falls back to ``None`` when no workflow definitions were mounted — the
+    doors answer their honest 501 residual.
     """
-    return getattr(request.app.state, "workflow_app", None)
+    return _resolve_state_optional(request.app.state, "taskq_workflow_app", "workflow_app", None)
 
 
 def get_redis_client(request: Request) -> Any | None:
     """Dependency: yields the redis client from ``app.state``."""
-    client: Any | None = request.app.state.redis_client
+    client: Any | None = _resolve_state_attr(
+        request.app.state, "taskq_redis_client", "redis_client"
+    )
     return client
 
 
@@ -403,7 +436,7 @@ def get_session_verifier(request: Request) -> Callable[[Request], Awaitable[bool
 
 def get_templates(request: Request) -> Environment:
     """Dependency: yields the Jinja2 Environment from ``app.state``."""
-    env: Environment = request.app.state.templates
+    env: Environment = _resolve_state_attr(request.app.state, "taskq_templates", "templates")
     return env
 
 
@@ -416,7 +449,7 @@ async def get_realtime_ctx(
 
 def get_base_path(request: Request) -> str:
     """Dependency: yields the admin UI base path from ``app.state``."""
-    s: str = request.app.state.base_path
+    s: str = _resolve_state_attr(request.app.state, "taskq_base_path", "base_path")
     return s
 
 
@@ -709,12 +742,15 @@ class AdminBundle:
 
 
 def setup_admin_state(app: _AppLike, bundle: AdminBundle) -> None:
-    """Populate ``app.state`` from *bundle* so route handler dependencies resolve.
+    """Populate TaskQ-namespaced ``app.state`` attributes from *bundle*.
 
     Call this in your FastAPI lifespan after creating the bundle and before
-    the first request arrives.
+    the first request arrives. All attributes are stored under ``taskq_*``
+    names (such as ``app.state.taskq_settings`` and ``app.state.taskq_pg_pool``)
+    so embedding TaskQ admin inside a host FastAPI app never clobbers generic
+    host state like ``app.state.settings`` or ``app.state.templates``.
 
-    This also installs the admin error handlers on the host app (U1/U2):
+    This also installs the admin error handlers on the host app:
     the Postgres-connection failure family becomes a 503 (the JSON
     envelope ``{"detail": "postgres_unavailable"}`` with ``Retry-After``
     for the machine routes, a branded self-retrying HTML page for the
@@ -724,19 +760,19 @@ def setup_admin_state(app: _AppLike, bundle: AdminBundle) -> None:
     ``/jobs/count``, ``/sse/*``) always keep JSON, and a host route
     outside the admin base path is never touched.
     """
-    app.state.pg_pool = bundle.pg_pool
-    app.state.schema = bundle.schema
-    app.state.redis_client = bundle.redis_client
-    app.state.templates = bundle.templates
-    app.state.settings = bundle.settings
-    app.state.base_path = bundle.base_path
-    app.state.backend = bundle.backend
-    app.state.rate_limit_registry = (
+    app.state.taskq_pg_pool = bundle.pg_pool
+    app.state.taskq_schema = bundle.schema
+    app.state.taskq_redis_client = bundle.redis_client
+    app.state.taskq_templates = bundle.templates
+    app.state.taskq_settings = bundle.settings
+    app.state.taskq_base_path = bundle.base_path
+    app.state.taskq_backend = bundle.backend
+    app.state.taskq_rate_limit_registry = (
         bundle.rate_limit_registry if bundle.rate_limit_registry is not None else _rl_singleton
     )
-    app.state.actor_fire_policies = bundle.actor_fire_policies
+    app.state.taskq_actor_fire_policies = bundle.actor_fire_policies
     app.state.taskq_session_verifier = bundle.session_verifier
-    app.state.workflow_app = bundle.workflow_app
+    app.state.taskq_workflow_app = bundle.workflow_app
     _install_admin_error_handlers(app, bundle)
 
 
@@ -920,6 +956,37 @@ def get_principal(request: Request) -> Any:
     return getattr(request.state, "principal", None)
 
 
+def _validate_redirect_base_path(base_path: str) -> str:
+    """Validate *base_path* as a safe relative same-origin mount prefix.
+
+    Rejects scheme-bearing URLs, protocol-relative ``//host`` prefixes,
+    backslashes, query/fragment delimiters, control/whitespace characters, and
+    trailing slashes so bare-prefix redirects can never produce an open
+    redirect or header injection.
+    """
+    if (
+        not base_path.startswith("/")
+        or base_path.startswith("//")
+        or base_path.endswith("/")
+        or "\\" in base_path
+        or "?" in base_path
+        or "#" in base_path
+        or "://" in base_path
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in base_path)
+    ):
+        raise ValueError(
+            f"invalid base_path for redirect_bare_prefix: {base_path!r} "
+            "(must be a relative path starting with a single '/' and no trailing '/')"
+        )
+    parsed = urlsplit(base_path)
+    if parsed.scheme or parsed.netloc or parsed.path != base_path:
+        raise ValueError(
+            f"invalid base_path for redirect_bare_prefix: {base_path!r} "
+            "(must be a relative same-origin path)"
+        )
+    return base_path
+
+
 def create_router(
     pg_pool: asyncpg.Pool,
     *,
@@ -933,6 +1000,8 @@ def create_router(
     actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     workflow_app: Any = None,
+    include_in_schema: bool = False,
+    redirect_bare_prefix: bool = False,
 ) -> AdminBundle:
     """Create the admin UI FastAPI router.
 
@@ -1079,6 +1148,7 @@ def create_router(
     router_kwargs: dict[str, Any] = {
         "route_class": _csrf_route_class(settings),
         "dependencies": router_dependencies,
+        "include_in_schema": include_in_schema,
     }
 
     router = APIRouter(**router_kwargs)
@@ -1117,6 +1187,17 @@ def create_router(
             ),
         )
 
+    if redirect_bare_prefix and base_path:
+        safe_prefix = _validate_redirect_base_path(base_path)
+
+        @router.get("")
+        async def bare_prefix_redirect(request: Request) -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+            target = f"{safe_prefix}/"
+            query = request.url.query
+            if query and "\r" not in query and "\n" not in query:
+                target = f"{target}?{query}"
+            return RedirectResponse(url=target, status_code=307)
+
     @router.get("/")
     async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         return RedirectResponse(url="queues", status_code=302)
@@ -1144,8 +1225,13 @@ def create_router(
         resolve_pg_pool=get_pg_pool,
         resolve_redis_client=get_redis_client,
         session_verifier=session_verifier,
+        include_in_schema=include_in_schema,
     )
-    router.include_router(progress_router, prefix="/jobs")
+    router.include_router(
+        progress_router,
+        prefix="/jobs",
+        include_in_schema=include_in_schema,
+    )
 
     return AdminBundle(
         router=router,

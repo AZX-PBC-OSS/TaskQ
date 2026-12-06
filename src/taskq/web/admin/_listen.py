@@ -25,6 +25,7 @@ async def listen_with_reconnect(
     backoff_initial: float = 1.0,
     backoff_max: float = 30.0,
     acquire_timeout: float = 5.0,
+    max_consecutive_failures: int | None = None,
 ) -> AsyncGenerator[str | None, None]:
     """Yield NOTIFY payloads from *channel* with automatic reconnection.
 
@@ -70,6 +71,7 @@ async def listen_with_reconnect(
         overflow_log=_log,
         closed_message="LISTEN connection was closed underneath the stream",
         on_reconnect=_log_reconnect,
+        max_consecutive_failures=max_consecutive_failures,
     )
     # The adapter's own finally closes the inner pump: a bare ``async
     # for`` abandons the inner generator to the GC finalizer when this

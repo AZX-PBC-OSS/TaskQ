@@ -23,6 +23,7 @@ mid-stream verifier bound every streaming generator shares, beside the
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from typing import Any
 
 import structlog
 from fastapi import HTTPException
@@ -35,11 +36,24 @@ from taskq.obs import (
 )
 
 __all__ = [
+    "ADMIN_SSE_BUDGET_KEY",
+    "ADMIN_SSE_RETRY_AFTER",
     "SESSION_RECHECK_TIMEOUT_SECS",
+    "acquire_pool_listen_slot",
     "acquire_sse_slot",
+    "pool_is_saturated",
+    "pool_listen_limit",
     "release_after",
+    "release_semaphore_after",
     "session_gate",
 ]
+
+#: Shared global budget key for all admin UI SSE endpoints (/sse/{topic},
+#: /api/flow/{flow_id}/progress/stream, /api/runs/{run_id}/stream).
+ADMIN_SSE_BUDGET_KEY: str = "admin-sse"
+
+#: Retry-After header value sent on fast-fail 503 SSE budget rejections.
+ADMIN_SSE_RETRY_AFTER: str = "2"
 
 #: The progress stream's one endpoint-family key (the constant
 #: ``web/progress.py`` passes ``acquire_sse_slot``); also the default
@@ -135,37 +149,147 @@ def _semaphore(key: str, limit: int) -> asyncio.Semaphore:
 
 
 async def acquire_sse_slot(
-    key: str, limit: int, *, surface: SseSurface = "progress"
+    key: str,
+    limit: int,
+    *,
+    surface: SseSurface = "progress",
+    status_code: int = 429,
+    headers: Mapping[str, str] | None = None,
+    metric_topic: str | None = None,
 ) -> asyncio.Semaphore:
-    """Take an SSE slot for *key* or raise 429.
+    """Take an SSE slot for *key* or fail fast with *status_code* (default 429).
 
     Returns the semaphore so the caller can release it when its stream ends.
     Callers MUST release exactly once, in a ``finally`` inside the streaming
     generator -- releasing in the route handler would free the slot while the
     stream is still open. *surface* names the endpoint family for the SSE
-    gauges (the closed SseSurface vocabulary); the default keeps the
-    original progress-stream callers' labels.
-
-    Instrumentation (the progress surface's SSE health): the rejection is
-    counted AT the 429 (one of the two 429 sites; the admin topic endpoint
-    raises its own), and the level gauge moves at the same sites the slot
-    itself moves — the caller's acquire-success here counts +1 via
-    ``record_sse_connection_opened`` and the generator's release counts it
-    back. ``key`` is the endpoint family constant ("progress-stream"), the
-    closed topic vocabulary the connection gauge's description names —
-    never caller-supplied text, so the series set stays bounded.
+    gauges (the closed SseSurface vocabulary); *metric_topic* overrides the
+    metric label when multiple topics share one global budget key (such as
+    :data:`ADMIN_SSE_BUDGET_KEY`).
     """
+    topic = metric_topic if metric_topic is not None else key
     semaphore = _semaphore(key, limit)
     try:
         await asyncio.wait_for(semaphore.acquire(), timeout=_ACQUIRE_TIMEOUT)
     except TimeoutError:
-        record_sse_rejection(surface, key)
+        record_sse_rejection(surface, topic)
         raise HTTPException(
-            status_code=429,
-            detail=f"too many concurrent SSE connections for {key!r}",
+            status_code=status_code,
+            detail=f"too many concurrent SSE connections for {topic!r}",
+            headers=dict(headers) if headers is not None else None,
         ) from None
-    record_sse_connection_opened(surface, key)
+    record_sse_connection_opened(surface, topic)
     return semaphore
+
+
+def pool_listen_limit(pool: Any) -> int | None:
+    """Return max dedicated LISTEN connections safe for *pool*, or ``None`` if unknown.
+
+    Reserves at least half of the pool for page renders and host queries so
+    long-lived ``LISTEN`` streams cannot starve a modestly sized host pool.
+    A pool with ``max_size <= 1`` cannot spare a dedicated LISTEN slot (0).
+    """
+    get_max_size = getattr(pool, "get_max_size", None)
+    if not callable(get_max_size):
+        return None
+    max_size = get_max_size()
+    if not isinstance(max_size, int) or isinstance(max_size, bool):
+        return None
+    return max(0, max_size // 2)
+
+
+def pool_is_saturated(pool: Any) -> bool:
+    """Return ``True`` when *pool* is at ``max_size`` with zero idle connections."""
+    get_max_size = getattr(pool, "get_max_size", None)
+    get_size = getattr(pool, "get_size", None)
+    get_idle = getattr(pool, "get_idle_size", None)
+    if not (callable(get_max_size) and callable(get_size) and callable(get_idle)):
+        return False
+    max_size = get_max_size()
+    size = get_size()
+    idle = get_idle()
+    if not (
+        isinstance(max_size, int)
+        and not isinstance(max_size, bool)
+        and isinstance(size, int)
+        and not isinstance(size, bool)
+        and isinstance(idle, int)
+        and not isinstance(idle, bool)
+    ):
+        return False
+    return max_size > 0 and size >= max_size and idle <= 0
+
+
+def _app_listen_semaphore(state: Any, pool: Any, limit: int) -> asyncio.Semaphore:
+    """Return the app-scoped LISTEN semaphore for *(pool, limit)*.
+
+    Stored on ``app.state.taskq_listen_budget`` (never a module-global dict)
+    so rotated pools reset automatically and tests/apps never leak entries.
+    """
+    cached: Any = getattr(state, "taskq_listen_budget", None)
+    if cached is not None:
+        cached_pool, cached_limit, cached_sem = cached
+        if cached_pool is pool and cached_limit == limit:
+            sem: asyncio.Semaphore = cached_sem
+            return sem
+    fresh = asyncio.Semaphore(limit)
+    state.taskq_listen_budget = (pool, limit, fresh)
+    return fresh
+
+
+async def acquire_pool_listen_slot(
+    state: Any,
+    pool: Any,
+    *,
+    topic: str,
+    fail_fast: bool = True,
+) -> asyncio.Semaphore | None:
+    """Reserve one dedicated PG LISTEN slot from *pool*'s safe SSE budget.
+
+    Returns ``None`` when *pool* does not expose ``get_max_size()`` (test
+    stubs), or when *fail_fast* is ``False`` and no LISTEN capacity is
+    available (allowing callers to degrade to short-lived polling). When
+    *fail_fast* is ``True`` and capacity is unavailable or the pool is already
+    saturated, records a rejection and raises HTTP 503 with ``Retry-After``.
+    """
+    limit = pool_listen_limit(pool)
+    if limit is None:
+        return None
+    if limit <= 0 or pool_is_saturated(pool):
+        if not fail_fast:
+            return None
+        record_sse_rejection("admin", topic)
+        raise HTTPException(
+            status_code=503,
+            detail="database pool has no available capacity for SSE LISTEN streams",
+            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+        )
+    semaphore = _app_listen_semaphore(state, pool, limit)
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=_ACQUIRE_TIMEOUT)
+    except TimeoutError:
+        if not fail_fast:
+            return None
+        record_sse_rejection("admin", topic)
+        raise HTTPException(
+            status_code=503,
+            detail="database pool SSE LISTEN budget exhausted",
+            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+        ) from None
+    return semaphore
+
+
+async def release_semaphore_after[GenT](
+    semaphore: asyncio.Semaphore,
+    gen: AsyncGenerator[GenT, None],
+) -> AsyncGenerator[GenT, None]:
+    """Wrap *gen*, deterministically closing it and releasing *semaphore* on any exit."""
+    try:
+        async with contextlib.aclosing(gen):
+            async for chunk in gen:
+                yield chunk
+    finally:
+        semaphore.release()
 
 
 async def release_after[GenT](

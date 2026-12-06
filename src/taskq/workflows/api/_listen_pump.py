@@ -163,6 +163,7 @@ async def pump(
     closed_message: str = "the LISTEN connection was closed underneath the pump",
     closing: Callable[[], bool] | None = None,
     on_reconnect: Callable[[Exception, float], None] | None = None,
+    max_consecutive_failures: int | None = None,
 ) -> AsyncGenerator[tuple[str, str] | None, None]:
     """The reconnect loop every LISTEN tail rides: acquire a dedicated
     connection (LISTEN is session-scoped — a pooled round-robin would
@@ -197,6 +198,7 @@ async def pump(
     dedicated connection.
     """
     backoff = backoff_initial
+    consecutive_failures = 0
     while closing is None or not closing():
         queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(maxsize=queue_maxsize)
         conn: _Conn | None = None
@@ -217,6 +219,7 @@ async def pump(
             if on_connect is not None:
                 await on_connect(conn)
             backoff = backoff_initial
+            consecutive_failures = 0
             while closing is None or not closing():
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=keepalive)
@@ -231,8 +234,14 @@ async def pump(
         except Exception as exc:
             if closing is not None and closing():
                 return
+            consecutive_failures += 1
             if on_reconnect is not None:
                 on_reconnect(exc, backoff)
+            if (
+                max_consecutive_failures is not None
+                and consecutive_failures >= max_consecutive_failures
+            ):
+                return
             yield None
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, backoff_max)
@@ -344,6 +353,7 @@ class _BroadcastListener[EventT]:
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
+        max_consecutive_failures: int | None = None,
     ) -> None:
         self._pool = pool
         self._schema = schema
@@ -351,6 +361,7 @@ class _BroadcastListener[EventT]:
         self._backoff_initial = backoff_initial
         self._backoff_max = backoff_max
         self._acquire_timeout = acquire_timeout
+        self._max_consecutive_failures = max_consecutive_failures
         self._fanout: _FanOut[EventT] = _FanOut(self._queue_maxsize())
         self._pump: asyncio.Task[None] | None = None
 
@@ -476,6 +487,7 @@ class _BroadcastListener[EventT]:
                 closed_message=self._closed_message,
                 closing=lambda: self._fanout.closing,
                 on_reconnect=self._log_reconnect,
+                max_consecutive_failures=self._max_consecutive_failures,
             ):
                 if item is None:
                     continue
@@ -483,6 +495,11 @@ class _BroadcastListener[EventT]:
                 event = self._decode(channel, payload)
                 if event is not None:
                     self._emit(event)
+            # When the pump stops on its own (for example after exhausting
+            # max_consecutive_failures), end active subscribers so SSE streams
+            # close cleanly instead of spinning on keepalives indefinitely.
+            self._fanout.closing = True
+            self._fanout.end()
         except asyncio.CancelledError:
             # The stop request: the pump generator's finally has already
             # released the dedicated connection (shielded). The task ends

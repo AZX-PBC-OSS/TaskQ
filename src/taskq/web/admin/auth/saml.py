@@ -382,14 +382,19 @@ class _PostgresSamlReplayStore:
 def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlReplayStore:
     """The shared Postgres store when the app carries the admin pool, else *fallback*.
 
-    The admin app always populates ``app.state.pg_pool`` and
-    ``app.state.schema`` (``setup_admin_state``) before its first request, so
-    every SAML callback served through it shares one store. Bare apps --
-    embedders and the test fixtures -- carry neither key and keep the
-    bundle's in-process store.
+    The admin app populates ``app.state.taskq_pg_pool`` and
+    ``app.state.taskq_schema`` via ``setup_admin_state`` (falling back to
+    legacy ``pg_pool`` / ``schema`` attributes when absent), so every SAML
+    callback served through it shares one store. Bare apps carry neither key
+    and keep the bundle's in-process store.
     """
-    pool = getattr(request.app.state, "pg_pool", None)
-    schema = getattr(request.app.state, "schema", None)
+    state = request.app.state
+    pool = (
+        state.taskq_pg_pool if hasattr(state, "taskq_pg_pool") else getattr(state, "pg_pool", None)
+    )
+    schema = (
+        state.taskq_schema if hasattr(state, "taskq_schema") else getattr(state, "schema", None)
+    )
     if pool is not None and isinstance(schema, str):
         return _PostgresSamlReplayStore(pool, schema)
     return fallback
@@ -467,7 +472,9 @@ class _PendingAuthnRequests:
         self._issued.discard(request_id)
 
 
-def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBundle:
+def create_saml_auth(
+    config: SAMLAuthConfig, *, base_path: str = "", include_in_schema: bool = False
+) -> AuthBundle:
     """Build a SAML :class:`AuthBundle` (login/callback/metadata/logout + dependency)."""
     try:
         from onelogin.saml2.auth import OneLogin_Saml2_Auth
@@ -500,7 +507,7 @@ def create_saml_auth(config: SAMLAuthConfig, *, base_path: str = "") -> AuthBund
     # apps without one. The pending map below is in-process by design.
     in_process_replay_store = _InProcessSamlReplayStore()
     pending_requests = _PendingAuthnRequests()
-    router = APIRouter(tags=["sso-saml"])
+    router = APIRouter(tags=["sso-saml"], include_in_schema=include_in_schema)
 
     @router.get("/login")
     async def login(request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.

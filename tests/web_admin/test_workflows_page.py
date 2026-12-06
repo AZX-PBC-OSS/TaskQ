@@ -1001,7 +1001,7 @@ async def test_rerun_routes_are_csrf_guarded_and_actions_gated(
             assert forged.status_code == 403, f"{post_url} with a wrong token must refuse"
             # fail-closed. the disabled deployment refuses.
         disabled_app = _make_admin_app(module_pg_pool, schema)
-        disabled_app.state.settings.admin_actions_enabled = False
+        disabled_app.state.taskq_settings.admin_actions_enabled = False
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=disabled_app),
             base_url="http://test",
@@ -1219,7 +1219,7 @@ async def test_the_rerun_forms_render_on_the_failed_rows(
     assert "rerun-node" not in src_row
     # The actions-disabled deployment renders no rerun affordance at all.
     disabled_app = _make_admin_app(module_pg_pool, schema)
-    disabled_app.state.settings.admin_actions_enabled = False
+    disabled_app.state.taskq_settings.admin_actions_enabled = False
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=disabled_app), base_url="http://test"
     ) as client:

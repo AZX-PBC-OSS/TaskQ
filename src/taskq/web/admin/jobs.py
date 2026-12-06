@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 import asyncpg
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
@@ -25,7 +26,13 @@ from taskq.backend._sql_fragments import (
 from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
-from taskq.web._sse_limit import acquire_sse_slot, release_after
+from taskq.web._sse_limit import (
+    ADMIN_SSE_BUDGET_KEY,
+    ADMIN_SSE_RETRY_AFTER,
+    acquire_pool_listen_slot,
+    acquire_sse_slot,
+    release_after,
+)
 from taskq.web.admin._audit import (
     ACTION_JOB_CANCEL,
     TARGET_TYPE_JOB,
@@ -1137,47 +1144,78 @@ def register(router: APIRouter) -> None:
 
         wsql = render_workflow_sql(schema)
 
-        # each stream pins a poll loop + a socket for as long as the client
-        # holds it — the uncapped scan's guard (the SSE-cap law) refuses an
-        # endpoint without this, and a burst of open streams would exhaust
-        # exactly what the cap bounds. The slot is taken here (after the cheap
-        # 400 guards) and ownership transfers to the wrapped generator on the
-        # success path only; release_after releases exactly once, in the
-        # generator's own finally.
+        # All admin SSE routes share one global concurrency budget so concurrent
+        # streams cannot multiply across endpoints. Acquire here (after the
+        # cheap 400 guards); release_after releases once in the generator's
+        # finally on every exit.
         sse_slot = await acquire_sse_slot(
-            "flow-progress-stream", settings.admin_max_sse_connections, surface="admin"
+            ADMIN_SSE_BUDGET_KEY,
+            settings.admin_max_sse_connections,
+            surface="admin",
+            status_code=503,
+            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+            metric_topic="flow-progress-stream",
         )
+        listen_slot: Any = None
+        try:
+            # ProgressListener is an optional latency accelerator on top of
+            # progress_stream_generator's 1s bounded poll. Only reserve a
+            # dedicated LISTEN connection when the pool has safe headroom;
+            # otherwise degrade cleanly to short-lived BoundedPool reads with
+            # zero held connections across idle ticks.
+            listen_slot = await acquire_pool_listen_slot(
+                request.app.state,
+                pool.pool,
+                topic="flow-progress-stream",
+                fail_fast=False,
+            )
+            _jobs_log = structlog.get_logger("taskq.web.admin.jobs")
 
-        # The long-lived stream manages its OWN checkouts (bounded polls —
-        # the guard's stream-resolver exception), so the generator takes
-        # the raw pool the BoundedPool wraps: the bound stays on every
-        # handler-side checkout, the stream's own poll acquire is its own.
-        #
-        # the ProgressListener (the HitlListener's sibling) rides the same
-        # LISTEN/NOTIFY transport — the write's own knock wakes the replay,
-        # sub-poll latency; the 1s poll stays as the fallback belt. the
-        # capacity tax (the listener's own docstring): this stream now holds
-        # two connections for its life — the poll/belt checkouts + the
-        # listener's dedicated LISTEN connection; the SSE cap above bounds both
-        # faces.
-        async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
-            from taskq.workflows.api._progress_listen import ProgressListener
+            async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
+                listener: Any = None
+                try:
+                    if listen_slot is not None:
+                        from taskq.workflows.api._progress_listen import ProgressListener
 
-            listener = ProgressListener(pool.pool, schema, flow_id=JobId(flow_id))
-            await listener.start()
-            try:
-                async for frame in progress_stream_generator(
-                    pool.pool,
-                    wsql,
-                    flow_id=JobId(flow_id),
-                    last_event_id=cursor,
-                    listener=listener,
-                ):
-                    yield ServerSentEvent(event=frame["event"], id=frame["id"], data=frame["data"])
-            finally:
-                await listener.stop()
+                        listener = ProgressListener(
+                            pool.pool,
+                            schema,
+                            flow_id=JobId(flow_id),
+                            max_consecutive_failures=3,
+                        )
+                        await listener.start()
+                    async for frame in progress_stream_generator(
+                        cast("asyncpg.Pool", pool),
+                        wsql,
+                        flow_id=JobId(flow_id),
+                        last_event_id=cursor,
+                        listener=listener,
+                    ):
+                        yield ServerSentEvent(
+                            event=frame["event"], id=frame["id"], data=frame["data"]
+                        )
+                except HTTPException as exc:
+                    if exc.status_code == 503:
+                        _jobs_log.warning(
+                            "flow-progress-stream-pool-exhausted", flow_id=str(flow_id)
+                        )
+                        return
+                    raise
+                finally:
+                    if listener is not None:
+                        await listener.stop()
+                    if listen_slot is not None:
+                        listen_slot.release()
 
-        return _EventSourceResponse(
-            release_after(sse_slot, _frames(), "flow-progress-stream", surface="admin"),
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-        )
+            return _EventSourceResponse(
+                release_after(sse_slot, _frames(), "flow-progress-stream", surface="admin"),
+                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+            )
+        except BaseException:
+            if listen_slot is not None:
+                listen_slot.release()
+            sse_slot.release()
+            from taskq.obs import record_sse_connection_closed
+
+            record_sse_connection_closed("admin", "flow-progress-stream")
+            raise

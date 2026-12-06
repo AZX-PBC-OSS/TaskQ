@@ -382,7 +382,7 @@ async def test_read_pages_follow_a_rotated_admin_pool(
         app = admin_app(first_pool, schema)
         assert (await _get(app, "/dead-letters")).status_code == 200
 
-        app.state.pg_pool = rotated_pool
+        app.state.taskq_pg_pool = rotated_pool
         await first_pool.close()
 
         resp = await _get(app, "/dead-letters")
@@ -398,7 +398,7 @@ async def test_standalone_read_pages_answer_503_when_pool_checkout_fails(
     """Pool-backed reads keep the admin's bounded-checkout failure contract."""
     app = admin_app(module_pg_pool, module_pg_schema.schema_name)
     exhausted = _ExhaustedPool()
-    app.state.pg_pool = exhausted
+    app.state.taskq_pg_pool = exhausted
 
     resp = await _get(app, "/dead-letters")
 

@@ -276,14 +276,15 @@ def test_warning_in_dev_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(warnings) == 1
 
 
-# ── SSE 429 on concurrency exhaustion ──────────────────────────
+# ── SSE 503 on concurrency exhaustion ──────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_sse_429_on_concurrency_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify SSE 429 on concurrency exhaustion. Set
-    TASKQ_ADMIN_MAX_SSE_CONNECTIONS=1; make two concurrent requests to /sse/queues;
-    one returns HTTP 200 and the other returns HTTP 429."""
+async def test_sse_503_on_concurrency_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SSE 503 with Retry-After on global admin concurrency exhaustion. Set
+    TASKQ_ADMIN_MAX_SSE_CONNECTIONS=1; make two concurrent requests across topics;
+    one returns HTTP 200 and the other returns HTTP 503."""
+    from taskq.web import _sse_limit as sse_limit_mod
     from taskq.web.admin import sse as sse_mod
 
     # Signature mirrors taskq.web.admin.sse._sse_generator exactly - a double
@@ -308,7 +309,7 @@ async def test_sse_429_on_concurrency_exhaustion(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
 
-    monkeypatch.setattr(sse_mod, "_TOPIC_SEMAPHORES", {})
+    monkeypatch.setattr(sse_limit_mod, "_SEMAPHORES", {})
 
     pool = _StubPool()
     bundle = create_router(
@@ -322,21 +323,22 @@ async def test_sse_429_on_concurrency_exhaustion(monkeypatch: pytest.MonkeyPatch
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        results: list[int] = []
+        results: list[tuple[int, str | None]] = []
 
-        async def _request() -> None:
+        async def _request(path: str) -> None:
             try:
-                resp = await client.get("/admin/sse/queues", timeout=5.0)
-                results.append(resp.status_code)
+                resp = await client.get(path, timeout=5.0)
+                results.append((resp.status_code, resp.headers.get("retry-after")))
             except Exception:
-                results.append(0)
+                results.append((0, None))
 
-        task1 = asyncio.create_task(_request())
-        task2 = asyncio.create_task(_request())
+        task1 = asyncio.create_task(_request("/admin/sse/queues"))
+        task2 = asyncio.create_task(_request("/admin/sse/jobs"))
         await asyncio.gather(task1, task2)
 
-        assert 200 in results, f"expected at least one 200, got {results}"
-        assert 429 in results, f"expected at least one 429, got {results}"
+        statuses = [code for code, _ in results]
+        assert 200 in statuses, f"expected at least one 200, got {results}"
+        assert (503, "2") in results, f"expected a 503 with Retry-After: 2, got {results}"
 
 
 # ── CSRF token missing from POST returns 403 ────────────────────

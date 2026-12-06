@@ -26,52 +26,32 @@ cron_mod = importlib.import_module("taskq.cron")
 pytest.importorskip("fastapi")
 
 
-# ── taskq.web.admin.sse._TOPIC_SEMAPHORES ────────────────────────────────
+# ── taskq.web._sse_limit global admin budget ─────────────────────────────
 
 
-def test_topic_semaphores_bounded_by_topic_vocabulary(
+def test_admin_sse_budget_bounded_to_single_global_key_per_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """N mount/lookups over the closed topic set -> map length == 4.
+    """All admin SSE topics share one global budget key per configured limit."""
+    from taskq.web import _sse_limit
 
-    The map is keyed ``(topic, limit)``; *topic* is validated against the
-    endpoint's closed four-value vocabulary before the lookup, and *limit*
-    comes from the process's own settings, so the map cannot exceed
-    4 x (number of distinct limits the process ever ran with). A topic
-    string from outside the vocabulary raises HTTPException(400) in the
-    endpoint before reaching this lookup, never a new key.
-    """
-    import taskq.web.admin.sse as sse_mod
-
-    monkeypatch.setattr(
-        sse_mod, "_TOPIC_SEMAPHORES", {}
-    )  # Why: module-global map, a sibling test's keys must not bleed in.
-    topics = ["queues", "jobs", "workers", "history"]
+    monkeypatch.setattr(_sse_limit, "_SEMAPHORES", {})
     for _ in range(10_000):
-        for topic in topics:
-            sse_mod._get_semaphore(topic, 10)
-    assert len(sse_mod._TOPIC_SEMAPHORES) == len(topics)
+        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 10)
+    assert len(_sse_limit._SEMAPHORES) == 1
 
 
-def test_topic_semaphores_keyed_by_limit_does_not_leak_shared_topics(
+def test_admin_sse_budget_keyed_by_limit_does_not_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two limits on one topic get two semaphores, and no more appear.
+    """Two limits on the global admin SSE budget create two semaphores and no more."""
+    from taskq.web import _sse_limit
 
-    The limit is part of the key (a later mount must enforce the limit it
-    was given), so the map's worst case is the cross product of the topic
-    vocabulary and the distinct limits seen, both closed sets.
-    """
-    import taskq.web.admin.sse as sse_mod
-
-    monkeypatch.setattr(
-        sse_mod, "_TOPIC_SEMAPHORES", {}
-    )  # Why: module-global map, a sibling test's keys must not bleed in.
+    monkeypatch.setattr(_sse_limit, "_SEMAPHORES", {})
     for _ in range(1_000):
-        for topic in ["queues", "jobs", "workers", "history"]:
-            sse_mod._get_semaphore(topic, 10)
-            sse_mod._get_semaphore(topic, 20)
-    assert len(sse_mod._TOPIC_SEMAPHORES) == 8
+        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 10)
+        _sse_limit._semaphore(_sse_limit.ADMIN_SSE_BUDGET_KEY, 20)
+    assert len(_sse_limit._SEMAPHORES) == 2
 
 
 # ── taskq.web._sse_limit._SEMAPHORES ─────────────────────────────────────

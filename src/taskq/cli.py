@@ -2106,6 +2106,8 @@ async def _ui_credential_rotation(
             raise
         old_pool = _ui_live_pool(application)
         application.state.pg_pool = new_pool
+        if hasattr(application.state, "taskq_pg_pool"):
+            application.state.taskq_pg_pool = new_pool
         await close_pool_bounded(old_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
 
     loop = asyncio.get_running_loop()

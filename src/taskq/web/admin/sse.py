@@ -2,8 +2,10 @@
 
 Wires PG LISTEN/NOTIFY to SSE so the admin UI receives real-time
 state_change events. Falls back to keepalive-only when no PG pool
-or schema is available. Connection count is bounded per-topic by an
-asyncio.Semaphore sized from settings.admin_max_sse_connections.
+or schema is available. Total concurrent admin SSE connections are
+bounded globally by ``settings.admin_max_sse_connections`` (and
+dedicated PG LISTEN connections are further bounded by pool capacity)
+returning HTTP 503 with ``Retry-After`` when exhausted.
 
 Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
@@ -20,13 +22,16 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq._shield import shield_with_retrieval
 from taskq.constants import events_channel
-from taskq.obs import (
-    record_sse_connection_closed,
-    record_sse_connection_opened,
-    record_sse_rejection,
-)
+from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
-from taskq.web._sse_limit import session_gate
+from taskq.web._sse_limit import (
+    ADMIN_SSE_BUDGET_KEY,
+    ADMIN_SSE_RETRY_AFTER,
+    acquire_pool_listen_slot,
+    acquire_sse_slot,
+    release_semaphore_after,
+    session_gate,
+)
 from taskq.web.admin._factory import (
     get_pg_pool,
     get_realtime_mode,
@@ -39,32 +44,20 @@ from taskq.web.admin._listen import listen_with_reconnect
 
 logger = structlog.get_logger("taskq.web.admin.sse")
 
-_TOPIC_SEMAPHORES: dict[tuple[str, int], asyncio.Semaphore] = {}
-
 _KEEPALIVE_INTERVAL: float = 30.0
 
 _RECONNECT_BACKOFF_INITIAL: float = 1.0
 
 _RECONNECT_BACKOFF_MAX: float = 30.0
 
+#: Consecutive LISTEN acquire/connect failures before terminating the stream
+#: instead of spinning indefinitely on keepalives while holding an SSE slot.
+_MAX_LISTEN_FAILURES: int = 3
+
 _SSE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
 }
-
-
-def _get_semaphore(topic: str, max_connections: int) -> asyncio.Semaphore:
-    # The limit is part of the key, the same mechanism
-    # taskq.web._sse_limit applies: the map is module-global and outlives
-    # any one mount, so keying by topic alone let the first mount's limit
-    # silently govern every later mount of the same topic at a different
-    # ``admin_max_sse_connections`` (the test suite mounts the admin
-    # router repeatedly with different settings). A mount that disagrees
-    # on the limit gets its own budget; mounts that agree share one.
-    scoped = (topic, max_connections)
-    if scoped not in _TOPIC_SEMAPHORES:
-        _TOPIC_SEMAPHORES[scoped] = asyncio.Semaphore(max_connections)
-    return _TOPIC_SEMAPHORES[scoped]
 
 
 async def _sse_generator(
@@ -119,6 +112,7 @@ async def _sse_generator(
                 keepalive_interval=_KEEPALIVE_INTERVAL,
                 backoff_initial=_RECONNECT_BACKOFF_INITIAL,
                 backoff_max=_RECONNECT_BACKOFF_MAX,
+                max_consecutive_failures=_MAX_LISTEN_FAILURES,
             )
             try:
                 async for payload in feed:
@@ -261,7 +255,12 @@ async def _holds_generator(
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
-        listener = HitlListener(pool, schema=schema, keepalive_interval=_KEEPALIVE_INTERVAL)
+        listener = HitlListener(
+            pool,
+            schema=schema,
+            keepalive_interval=_KEEPALIVE_INTERVAL,
+            max_consecutive_failures=_MAX_LISTEN_FAILURES,
+        )
         frames = listener.frames()
         try:
             await listener.start()
@@ -359,48 +358,62 @@ def register(router: APIRouter) -> None:
         _valid_topics = frozenset({"queues", "jobs", "workers", "history", "holds"})
         if topic not in _valid_topics:
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")
-        semaphore = _get_semaphore(topic, settings.admin_max_sse_connections)
+        semaphore = await acquire_sse_slot(
+            ADMIN_SSE_BUDGET_KEY,
+            settings.admin_max_sse_connections,
+            surface="admin",
+            status_code=503,
+            headers={"Retry-After": ADMIN_SSE_RETRY_AFTER},
+            metric_topic=topic,
+        )
+        listen_semaphore: asyncio.Semaphore | None = None
         try:
-            await asyncio.wait_for(semaphore.acquire(), timeout=0.001)
-        except TimeoutError:
-            # The 429 site (the admin surface's half of the SSE-health
-            # pair): the cap's refusals were invisible in metrics — a
-            # client-side error only. topic is the closed vocabulary the
-            # 400 guard above validated, so the label set stays bounded.
-            record_sse_rejection("admin", topic)
-            raise HTTPException(
-                status_code=429,
-                detail="too many SSE connections for this topic",
-            ) from None
-        record_sse_connection_opened("admin", topic)
-        # Bind the request into the re-check once: the verifier reads the same
-        # session cookie the request arrived with, and a session revoked
-        # mid-stream fails the re-check even though those bytes are unchanged
-        # . None when the host wired no verifier: the stream then
-        # authenticates once at subscribe only, with no mid-stream re-check.
-        _session_verifier: Callable[[], Awaitable[bool]] | None = (
-            (lambda: session_verifier(request)) if session_verifier is not None else None
-        )
-        if topic == "holds":
-            # the typed listener's events — backfilled at subscribe, then the
-            # live NOTIFYs.
-            gen = _holds_generator(
-                semaphore,
-                lambda: get_pg_pool(request),
-                schema,
-                _session_verifier,
-                topic=topic,
+            if schema is not None:
+                listen_semaphore = await acquire_pool_listen_slot(
+                    request.app.state,
+                    get_pg_pool(request),
+                    topic=topic,
+                    fail_fast=True,
+                )
+            # Bind the request into the re-check once: the verifier reads the same
+            # session cookie the request arrived with, and a session revoked
+            # mid-stream fails the re-check even though those bytes are unchanged.
+            # None when the host wired no verifier: the stream then
+            # authenticates once at subscribe only, with no mid-stream re-check.
+            _session_verifier: Callable[[], Awaitable[bool]] | None = (
+                (lambda: session_verifier(request)) if session_verifier is not None else None
             )
-        else:
-            gen = _sse_generator(
-                semaphore,
-                lambda: get_pg_pool(request),
-                schema,
-                _session_verifier,
-                topic=topic,
+            if topic == "holds":
+                # the typed listener's events — backfilled at subscribe, then the
+                # live NOTIFYs.
+                gen = _holds_generator(
+                    semaphore,
+                    lambda: get_pg_pool(request),
+                    schema,
+                    _session_verifier,
+                    topic=topic,
+                )
+            else:
+                gen = _sse_generator(
+                    semaphore,
+                    lambda: get_pg_pool(request),
+                    schema,
+                    _session_verifier,
+                    topic=topic,
+                )
+            stream = (
+                release_semaphore_after(listen_semaphore, gen)
+                if listen_semaphore is not None
+                else gen
             )
-        return StreamingResponse(
-            content=gen,
-            media_type="text/event-stream; charset=utf-8",
-            headers=_SSE_HEADERS,
-        )
+            return StreamingResponse(
+                content=stream,
+                media_type="text/event-stream; charset=utf-8",
+                headers=_SSE_HEADERS,
+            )
+        except BaseException:
+            if listen_semaphore is not None:
+                listen_semaphore.release()
+            semaphore.release()
+            record_sse_connection_closed("admin", topic)
+            raise

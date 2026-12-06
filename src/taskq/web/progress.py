@@ -502,6 +502,7 @@ def create_router(
     resolve_pg_pool: Callable[[Request], asyncpg.Pool] | None = None,
     resolve_redis_client: Callable[[Request], Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
+    include_in_schema: bool = False,
 ) -> APIRouter:
     """Return a FastAPI ``APIRouter`` exposing the SSE progress bridge.
 
@@ -602,9 +603,8 @@ def create_router(
 
     router_kwargs: dict[str, Any] = {
         "tags": ["progress"],
-        # F6: the monitor's HEAD check against the stream/state routes
-        # must not 405 (the same route class the admin router's pages use).
         "route_class": HeadForGetRoute,
+        "include_in_schema": include_in_schema,
     }
     if auth_dependency is not None:
         router_kwargs["dependencies"] = [Depends(auth_dependency)]
