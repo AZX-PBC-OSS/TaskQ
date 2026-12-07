@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from html import escape
 from typing import Annotated, Any
 
 import asyncpg
@@ -44,6 +45,7 @@ from taskq.web.admin import (
     AdminBundle,
     create_router,
     get_base_path,
+    get_csrf_token,
     get_pg_pool,
     get_redis_client,
     get_schema,
@@ -51,6 +53,7 @@ from taskq.web.admin import (
     get_stream_pool,
     get_templates,
     setup_admin_state,
+    validate_csrf,
 )
 from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract and the backend dependency.
     get_actor_fire_policies,
@@ -895,6 +898,209 @@ async def test_switching_bundle_modes_clears_the_opposite_state_keys() -> None:
         assert app.state.taskq_schema == "other_schema"
     finally:
         await tq.close()
+
+
+# ── Custom CSRF-protected host routes ─────────────────────────────────
+# A host adds its own form routes to the embedded admin by registering them
+# on ``bundle.router`` before ``app.include_router(...)``: every route on the
+# admin router is served through the admin's CSRF route class, so the first
+# GET mints the synchronizer token and its HttpOnly cookie, and the host's
+# POST validates the pair with the public ``validate_csrf`` dependency. The
+# CSRF check is protection only: it is independent of authentication and of
+# ``TASKQ_ADMIN_ACTIONS_ENABLED`` (a host route's policy is the host's own).
+
+
+_CSRF_COOKIE_NAME = "taskq_csrf_token"
+
+# The host auth gate's own refusal status, distinct from the CSRF 403 so a
+# test can tell which boundary answered.
+_HOST_AUTH_STATUS = 401
+
+
+def _custom_csrf_form_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """A host app whose admin mount carries a custom GET→POST form route.
+
+    Builds the bundle the deferred way (no pool yet), registers the custom
+    routes on ``bundle.router`` before the include, and mounts at ``/admin``.
+    The bundle also carries the host's own auth gate (a header check
+    answering 401), so the tests can prove the auth boundary and the CSRF
+    boundary refuse independently of each other on routes registered after
+    ``create_router``.
+    """
+    # The custom POST must succeed with actions disabled: its policy is the
+    # host's own, never the admin's ``TASKQ_ADMIN_ACTIONS_ENABLED``.
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
+
+    def require_host_session(request: Request) -> None:
+        if request.headers.get("X-Host-Session") != "secret":
+            raise HTTPException(status_code=_HOST_AUTH_STATUS, detail="host auth required")
+
+    bundle = create_router(base_path="/admin", auth_dependency=require_host_session)
+
+    @bundle.router.get("/broadcast")
+    def broadcast_form(token: Annotated[str, Depends(get_csrf_token)]) -> HTMLResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        return HTMLResponse(
+            '<form method="post" action="/admin/broadcast">'
+            f'<input type="hidden" name="csrf_token" value="{escape(token)}">'
+            '<label for="broadcast-message">Message</label>'
+            '<input id="broadcast-message" name="message">'
+            '<button type="submit">Send</button></form>'
+        )
+
+    @bundle.router.post("/broadcast")
+    async def broadcast(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        _csrf: Annotated[None, Depends(validate_csrf)],
+    ) -> PlainTextResponse:
+        return PlainTextResponse("broadcast accepted")
+
+    app = FastAPI()
+    setup_admin_state(app, bundle, pg_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app.include_router(bundle.router, prefix="/admin")
+    return TestClient(app, headers={"X-Host-Session": "secret"})
+
+
+def _rendered_token(form_html: str) -> str:
+    """The token the form's hidden field carries."""
+    return form_html.split('name="csrf_token" value="', 1)[1].split('"', 1)[0]
+
+
+def test_custom_csrf_form_route_mints_matching_token_and_cookie_on_first_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first GET on a custom admin-router route mints the CSRF cookie and
+    renders a token that matches it, via the public ``get_csrf_token``."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.get("/admin/broadcast")
+
+    assert response.status_code == 200
+    assert _rendered_token(response.text) == response.cookies[_CSRF_COOKIE_NAME]
+
+
+def test_custom_csrf_form_escapes_an_existing_cookie_before_rendering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-supplied CSRF cookie is untrusted input to the HTML attribute;
+    the form must render its escaped text, never markup from the cookie."""
+    client = _custom_csrf_form_app(monkeypatch)
+    client.cookies.set(_CSRF_COOKIE_NAME, '"><script>alert(1)</script>')
+
+    response = client.get("/admin/broadcast")
+
+    assert response.status_code == 200
+    assert "<script>alert(1)</script>" not in response.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
+
+
+def test_custom_csrf_post_with_matching_token_succeeds_while_actions_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST carrying the minted token and cookie is accepted even with
+    ``TASKQ_ADMIN_ACTIONS_ENABLED=false``: the actions gate governs the
+    admin's own mutation routes, never a host's custom CSRF-protected one."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": token},
+        headers={"X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 200
+    assert response.text == "broadcast accepted"
+
+
+@pytest.mark.parametrize(
+    "submission",
+    [
+        pytest.param({}, id="missing-form-token"),
+        pytest.param({"csrf_token": "stale"}, id="token-not-the-minted-one"),
+    ],
+)
+def test_custom_csrf_post_without_the_minted_token_is_refused(
+    monkeypatch: pytest.MonkeyPatch, submission: dict[str, str]
+) -> None:
+    """A POST whose form token is missing or does not match the cookie is a
+    403, even from an authenticated caller: passing the host's auth gate
+    never vouches for the CSRF token."""
+    client = _custom_csrf_form_app(monkeypatch)
+    client.get("/admin/broadcast")  # mint the cookie; submit a token that isn't its pair
+
+    response = client.post(
+        "/admin/broadcast", data=submission, headers={"X-Host-Session": "secret"}
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_without_the_cookie_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST with a valid-shaped token but no CSRF cookie is a 403: the
+    synchronizer pattern needs both halves."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+    client.cookies.clear()
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": token},
+        headers={"X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_empty_token_halves_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty cookie and empty form field are missing tokens, not a
+    matching pair that should pass the synchronizer check."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": ""},
+        headers={"Cookie": "taskq_csrf_token=", "X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_a_non_ascii_cookie_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed non-ASCII cookie is a CSRF refusal, not a 500 from the
+    constant-time comparison's ASCII-only string input contract."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": "é"},
+        # Raw bytes reach Starlette without the client's ASCII header guard;
+        # a malformed cookie is still untrusted input to the validator.
+        headers=[(b"Cookie", b"taskq_csrf_token=\xe9"), (b"X-Host-Session", b"secret")],
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_invalid_authentication_gets_the_auth_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST with the minted token but an invalid host credential gets the
+    host auth gate's own refusal: a valid CSRF token never vouches for the
+    caller's identity, so the two boundaries stay independent."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+
+    response = client.post(
+        "/admin/broadcast", data={"csrf_token": token}, headers={"X-Host-Session": "invalid"}
+    )
+
+    assert response.status_code == _HOST_AUTH_STATUS
+    assert response.text != "broadcast accepted"
 
 
 # ── Host exception handling outside the admin mount ──────────────────────

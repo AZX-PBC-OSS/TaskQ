@@ -587,14 +587,16 @@ def get_csrf_token(request: Request) -> str:
 async def validate_csrf(request: Request) -> None:
     """Dependency: validates the synchronizer-token CSRF on POST requests.
 
-    A refusal names the
-    fix — the cookie and the form token drift when the page sat while
-    the session rotated (or the cookie was lost outright), and the
-    operator's only fix is a fresh page; the detail says so, so the 403
-    self-describes its remedy instead of reading as a bug (the
-    cookie-loss 403 loop: submit → 403 → submit → 403, forever)."""
+    Compares the ``taskq_csrf_token`` cookie against the submitted
+    ``csrf_token`` form field and raises a 403 when either half is missing or
+    they disagree. CSRF protection only: it performs no authentication (pair
+    it with the host's own auth dependency) and consults no configuration
+    gate. A refusal's detail names the remedy — the two token halves drift
+    when the page sat while the session rotated, so reloading the page and
+    submitting again is the fix — keeping the 403 from reading as a bug.
+    """
     cookie_token = request.cookies.get(_CSRF_COOKIE_NAME)
-    if cookie_token is None:
+    if not cookie_token:
         raise HTTPException(
             status_code=403,
             detail="CSRF token missing from cookies — the page's token is "
@@ -602,13 +604,21 @@ async def validate_csrf(request: Request) -> None:
         )
     form = await request.form()
     form_token = form.get("csrf_token")
-    if not isinstance(form_token, str):
+    if not isinstance(form_token, str) or not form_token:
         raise HTTPException(
             status_code=403,
             detail="CSRF token missing from form — the page's token is stale "
             "— reload the page and submit again",
         )
-    if not hmac.compare_digest(cookie_token, form_token):
+    # Minted tokens are ASCII hex. Reject other Unicode before
+    # ``compare_digest``: its ``str`` form raises ``TypeError`` for non-ASCII
+    # input, which would turn a malformed, caller-supplied cookie into a 500
+    # instead of the CSRF refusal this dependency promises.
+    if (
+        not cookie_token.isascii()
+        or not form_token.isascii()
+        or not hmac.compare_digest(cookie_token, form_token)
+    ):
         raise HTTPException(
             status_code=403,
             detail="CSRF token mismatch — the page's token is stale — reload "

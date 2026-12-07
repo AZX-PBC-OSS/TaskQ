@@ -42,7 +42,10 @@ from taskq.web.admin._factory import (
     get_stream_pool,
     has_dedicated_stream_pool,
 )
-from taskq.web.admin._listen import listen_with_reconnect
+
+# Re-exported for the SSE generator tests, which patch this module's binding
+# as their seam; the ``as`` spelling marks it a deliberate re-export.
+from taskq.web.admin._listen import listen_with_reconnect as listen_with_reconnect
 from taskq.web.admin._state import AdminPoolUnavailableError
 
 logger = structlog.get_logger("taskq.web.admin.sse")

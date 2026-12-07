@@ -353,7 +353,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists.
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf` — see [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound: a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -1229,3 +1229,95 @@ When your host app registers an SPA catch-all route such as
 slash) redirects (`307`) to `/admin/` (preserving any query string) instead of
 falling through to the SPA 404.
 
+### Adding your own CSRF-protected form routes
+
+The admin's CSRF machinery is public: `validate_csrf` and `get_csrf_token` are
+exported from `taskq.web.admin` alongside `create_router`, `setup_admin_state`,
+and `get_stream_pool`, so a host's custom form routes never import from a
+private module.
+
+**`validate_csrf` is CSRF protection only.** It compares the `taskq_csrf_token`
+cookie against the submitted `csrf_token` form field and refuses a missing or
+mismatched pair with a self-describing `403` (reload the page and submit
+again). It is independent of `auth_dependency`, which stays the boundary for
+who may reach the route at all, and independent of `TASKQ_ADMIN_ACTIONS_ENABLED`,
+which gates the admin's own mutation routes only — a host's custom route runs
+by the host's own policy, and a deployment with actions disabled still serves
+its CSRF-protected custom forms.
+
+Register custom routes on `bundle.router` **before** `app.include_router(...)`:
+every route registered on the admin router is served through its CSRF route
+class, so the first `GET` issues the synchronizer token — as an `HttpOnly`,
+`Secure` (per `TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and
+the same value to the page through the `get_csrf_token` dependency for the
+hidden form field. The `POST` then declares `validate_csrf` and compares the
+halves:
+
+```python no-exec — not executed: needs a live pool and a running server; the behaviour is pinned end-to-end by the embedded-mount tests
+import asyncpg
+import uvicorn
+from contextlib import asynccontextmanager
+from html import escape
+
+from fastapi import Depends, FastAPI
+from fastapi.responses import HTMLResponse, PlainTextResponse
+
+from taskq.web.admin import (
+    create_router,
+    get_csrf_token,
+    setup_admin_state,
+    validate_csrf,
+)
+
+bundle = create_router(
+    base_path="/admin",
+    auth_dependency=None,  # dev only; pass a FastAPI dependency outside dev
+)
+
+
+@bundle.router.get("/broadcast")
+def broadcast_form(token=Depends(get_csrf_token)) -> HTMLResponse:
+    # The admin's route class minted the token for this GET: `get_csrf_token`
+    # returns the same value the response is setting as the cookie.
+    return HTMLResponse(
+        '<form method="post" action="/admin/broadcast">'
+        f'<input type="hidden" name="csrf_token" value="{escape(token)}">'
+        '<label for="broadcast-message">Message</label>'
+        '<input id="broadcast-message" name="message">'
+        '<button type="submit">Announce</button></form>'
+    )
+
+
+@bundle.router.post("/broadcast")
+async def broadcast(_csrf=Depends(validate_csrf)) -> PlainTextResponse:
+    return PlainTextResponse("announced")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pool = await asyncpg.create_pool("postgresql://user:pass@localhost:5432/taskq")
+    try:
+        setup_admin_state(app, bundle, pg_pool=pool)
+        # Included only after the custom routes above are registered, so the
+        # admin's CSRF route class serves them.
+        app.include_router(bundle.router, prefix="/admin")
+        yield
+    finally:
+        await pool.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8090)
+```
+
+When building HTML directly, escape the token for its attribute context as
+above (Jinja's autoescape does this for template-rendered forms): an existing
+cookie is request-controlled input.
+
+Declare the host's own authentication on the custom routes exactly as on any
+other host route (a route dependency, or `auth_dependency` on the bundle): the
+two boundaries stay independent. A caller who passes authentication still needs
+the minted cookie-and-form pair, and a valid token pair never vouches for the
+caller's identity.

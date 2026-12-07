@@ -22,8 +22,10 @@ from taskq.web.admin import (
     ActorFirePolicyLike,
     AdminBundle,
     create_router,
+    get_csrf_token,
     project_actor_fire_policy,
     setup_admin_state,
+    validate_csrf,
 )
 
 from . import StubBackend, _StubPool
@@ -410,6 +412,26 @@ def test_public_surface_get_stream_pool() -> None:
 
     assert callable(get_stream_pool)
     assert "get_stream_pool" in admin.__all__
+
+
+def test_public_surface_get_csrf_token() -> None:
+    """from taskq.web.admin import get_csrf_token works: the dependency a
+    host's custom form route takes to render the synchronizer token the
+    admin's route class minted, without reaching into ``_factory``."""
+    import taskq.web.admin as admin
+
+    assert callable(get_csrf_token)
+    assert "get_csrf_token" in admin.__all__
+
+
+def test_public_surface_validate_csrf() -> None:
+    """from taskq.web.admin import validate_csrf works: the dependency a
+    host's custom POST route declares to enforce the CSRF boundary, without
+    reaching into ``_factory``."""
+    import taskq.web.admin as admin
+
+    assert callable(validate_csrf)
+    assert "validate_csrf" in admin.__all__
 
 
 def test_public_surface_actor_fire_policy() -> None:

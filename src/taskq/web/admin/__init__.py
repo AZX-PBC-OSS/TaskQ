@@ -8,6 +8,7 @@ from taskq.web.admin._factory import (
     AdminBundle,
     create_router,
     get_base_path,
+    get_csrf_token,
     get_pg_pool,
     get_principal,
     get_redis_client,
@@ -17,6 +18,7 @@ from taskq.web.admin._factory import (
     get_templates,
     get_workflow_app,
     setup_admin_state,
+    validate_csrf,
 )
 
 __all__ = [
@@ -25,6 +27,7 @@ __all__ = [
     "AdminBundle",
     "create_router",
     "get_base_path",
+    "get_csrf_token",
     "get_pg_pool",
     "get_principal",
     "get_redis_client",
@@ -35,4 +38,5 @@ __all__ = [
     "get_workflow_app",
     "project_actor_fire_policy",
     "setup_admin_state",
+    "validate_csrf",
 ]
