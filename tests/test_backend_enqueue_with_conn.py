@@ -778,7 +778,7 @@ class TestClientEnqueueWithConnectionIntegration:
 
             assert not clean_pg_conn.is_in_transaction()
             winner, _ = await self._assert_one_wins_one_refused(results)
-            for handle in winner:
+            for handle in winner.item_handles:
                 assert await backend.get(handle.job_id) is not None
         finally:
             await stack.aclose()

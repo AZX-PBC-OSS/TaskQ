@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 from taskq._ids import new_job_id
 from taskq.actor import ActorRef
 from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import (
     SubJobEnqueuer,
     _parent_job_id_var,
@@ -182,6 +183,35 @@ async def test_sub_job_enqueuer_without_context_stamps_nothing() -> None:
     row = await backend.get(handle.job_id)
     assert row is not None
     assert row.parent_id is None
+
+
+async def test_sub_job_managed_batch_stamps_members_and_finalizer() -> None:
+    """The managed-batch arm preserves the fan-out ledger on every job,
+    including the finalizer that deliberately carries no batch metadata."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),
+        backend=backend,
+        clock=FakeClock(_NOW),
+    )
+    parent_id = new_job_id()
+
+    token = _parent_job_id_var.set(parent_id)
+    try:
+        batch = await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=_make_actor_ref(), payload=_Payload())],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(actor_ref=_make_actor_ref(name="finalizer"), payload=_Payload()),
+        )
+    finally:
+        _parent_job_id_var.reset(token)
+
+    assert batch.finalizer_handle is not None
+    for handle in batch.job_handles:
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.parent_id == parent_id
 
 
 async def test_stamp_is_independent_of_tag_inheritance() -> None:

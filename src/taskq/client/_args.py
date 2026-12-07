@@ -1,11 +1,14 @@
-"""Pure helper for constructing EnqueueArgs from caller-facing parameters.
+"""Pure helpers for turning caller-facing parameters into enqueue rows.
 
-Extracted from :meth:`JobsClient.enqueue` so that both ``JobsClient`` and
-the future ``SubJobEnqueuer`` share the same validation and argument-assembly
-logic. The helper is pure: no I/O, no global state.
-Neither helper takes a clock: "immediate" is expressed as
+Extracted from :meth:`JobsClient.enqueue` and
+:meth:`JobsClient.enqueue_batch` so that ``JobsClient`` and
+``SubJobEnqueuer`` share the same validation and argument-assembly
+logic. Everything here is pure: no I/O, no global state, no awaits.
+Nothing reads a clock: "immediate" is expressed as
 ``scheduled_at=None`` and the backend's server stamps it and decides the
 status, so there is no app-clock value to inject (single clock arbiter).
+The one builder that needs a timestamp — the ``batches`` row a batch with
+extras carries — takes ``created_at`` from its caller.
 """
 
 import contextlib
@@ -26,6 +29,7 @@ from pydantic import BaseModel
 from taskq._ids import new_job_id
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
+    BatchRow,
     EnqueueArgs,
     IdempotencyKey,
     IdentityKey,
@@ -43,10 +47,14 @@ from taskq.retry import time_budget_as_interval
 
 if TYPE_CHECKING:
     from taskq.batch import EnqueueItem
+    from taskq.batch_policy import BatchFailurePolicy
 
 __all__ = [
     "UniqueForNoIdentityWarner",
+    "build_batch_args",
     "build_enqueue_args",
+    "build_extras_batch_row",
+    "build_finalizer_args",
     "enqueue_span",
     "validate_idempotency",
 ]
@@ -453,6 +461,82 @@ def build_batch_args(
         )
         args_list.append(args)
     return args_list
+
+
+def build_finalizer_args(
+    finalizer: "EnqueueItem[Any]",
+    *,
+    parent_id: "JobId | None" = None,
+    idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
+) -> EnqueueArgs:
+    """Build the args for the finalizer job of a batch that has extras.
+
+    Shared by every batch arm that accepts a ``finalizer``
+    (:class:`~taskq.client.JobsClient`'s materialized and streaming
+    forms, and :class:`~taskq.client.SubJobEnqueuer`) so the one rule
+    they must agree on lives in a single place: the finalizer is
+    deliberately left **unstamped** with ``batch_id``. Stamped, the
+    finalizer would count as a member of its own batch, ``wait_for_batch``
+    would include it in the completion counts, and an in-actor
+    ``wait_for_batch`` would wait on the job that waits for it.
+    """
+    return build_enqueue_args(
+        finalizer.actor_ref,
+        finalizer.payload,
+        scheduled_at=finalizer.scheduled_at,
+        priority=finalizer.priority,
+        fairness_key=finalizer.fairness_key,
+        identity_key=finalizer.identity_key,
+        idempotency_key=finalizer.idempotency_key,
+        idempotency_scope=finalizer.idempotency_scope,
+        metadata=dict(finalizer.metadata),
+        start_to_close=finalizer.start_to_close,
+        tags=finalizer.tags,
+        idempotency_max_bytes=idempotency_max_bytes,
+        parent_id=parent_id,
+    )
+
+
+def build_extras_batch_row(
+    *,
+    batch_id: UUID,
+    queue: str,
+    expected_size: int,
+    failure_policy: "BatchFailurePolicy | None",
+    finalizer_args: EnqueueArgs | None,
+    created_at: datetime,
+) -> BatchRow:
+    """Build the ``batches`` row for a batch that carries extras.
+
+    A batch with a ``finalizer`` needs the row even when no
+    ``failure_policy`` is set: the row is what makes the batch
+    discoverable through ``list_batches`` and is where
+    ``finalizer_job_id`` records the finalizer, which
+    ``wait_for_batch`` excludes from the member counts. Shared by every
+    arm that writes such a row (:class:`~taskq.client.JobsClient`'s
+    materialized and streaming forms and
+    :class:`~taskq.client.SubJobEnqueuer`) so they cannot drift on the
+    fields ``wait_for_batch`` depends on.
+
+    ``expected_size`` is the member count the caller already knows; the
+    streaming arm passes the ``0`` sentinel because the backend computes
+    the real size as it drains the iterable.
+    """
+    return BatchRow(
+        id=batch_id,
+        queue=queue,
+        status="active",
+        expected_size=expected_size,
+        consecutive_failures=0,
+        failure_threshold=(
+            failure_policy.failure_threshold if failure_policy is not None else None
+        ),
+        finalizer_job_id=finalizer_args.id if finalizer_args is not None else None,
+        originating_actor=None,
+        created_at=created_at,
+        completed_at=None,
+        metadata={},
+    )
 
 
 @contextlib.contextmanager

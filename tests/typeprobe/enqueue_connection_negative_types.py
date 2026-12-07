@@ -6,8 +6,9 @@ Run:  uv run --isolated --locked --offline --group typeprobe python tests/typepr
 ``SubJobEnqueuer.enqueue_batch`` accept a keyword-only
 ``connection: ConnLike | None = None`` parameter (an ``asyncpg.Connection``
 or a pool-acquired ``asyncpg.pool.PoolConnectionProxy``) while preserving
-the actor's generic ``JobHandle[R]`` return type. Passing a valid
-connection, proxy, or ``None`` checks cleanly; passing a non-connection
+the actor's generic result type (``JobHandle[R]`` or ``BatchHandle[R]``).
+Passing a valid connection, proxy, or ``None`` checks cleanly; passing a
+non-connection
 value or supplying ``connection`` positionally must fail on both Pyright
 and ``ty``.
 """
@@ -82,8 +83,9 @@ async def sub_job_enqueuer_doors_accept_pool_connection_proxy(
     conn: asyncpg.Connection,
     proxy: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
 ) -> None:
-    """``SubJobEnqueuer.enqueue`` / ``enqueue_batch`` preserve ``JobHandle[ResultA]``
-    for ``asyncpg.Connection``, ``PoolConnectionProxy``, and ``None``."""
+    """``SubJobEnqueuer.enqueue`` preserves ``JobHandle[ResultA]`` and
+    ``SubJobEnqueuer.enqueue_batch`` a ``BatchHandle[ResultA]`` for
+    ``asyncpg.Connection``, ``PoolConnectionProxy``, and ``None``."""
     with_conn = await enqueuer.enqueue(produce_a, Payload(), connection=conn)
     assert_type(with_conn, JobHandle[ResultA])
 
@@ -98,10 +100,10 @@ async def sub_job_enqueuer_doors_accept_pool_connection_proxy(
     # ``ty`` with an unsolved type parameter.
     items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
     batch_via_conn = await enqueuer.enqueue_batch(items, connection=conn)
-    assert_type(batch_via_conn, list[JobHandle[ResultA]])
+    assert_type(batch_via_conn, BatchHandle[ResultA])
 
     batch_via_proxy = await enqueuer.enqueue_batch(items, connection=proxy)
-    assert_type(batch_via_proxy, list[JobHandle[ResultA]])
+    assert_type(batch_via_proxy, BatchHandle[ResultA])
 
 
 async def batch_doors_accept_pool_connection_proxy(

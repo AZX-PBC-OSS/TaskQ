@@ -54,6 +54,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
 from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client import JobsClient, SubJobEnqueuer
 from taskq.exceptions import TaskQError, UnknownQueueError
 from taskq.retry import RetryPolicy
@@ -378,6 +379,36 @@ async def test_sub_enqueuer_fanout_escape() -> None:
     ref = _make_ref(queue="shard_7_dyn")
     handle = await enqueuer.enqueue(ref, _Payload(), allow_unregistered=True)
     assert handle.row.status == "pending"
+
+
+@pytest.mark.parametrize("unknown_job", ["member", "finalizer"])
+async def test_sub_enqueuer_managed_batch_refuses_unknown_queue(unknown_job: str) -> None:
+    """A managed sub-job batch applies strict routing to its finalizer as
+    well as its members, and a refusal leaves nothing buffered or stored."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    served = _make_ref(name="served", queue="email")
+    unknown = _make_ref(name="unknown", queue="emial")
+    _configure(backend, served)
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),  # type: ignore[arg-type]  # Why: the autonomous arm only None-checks the pool; the in-memory backend performs the write.
+        backend=backend,
+        queues_strict=True,
+    )
+
+    with pytest.raises(UnknownQueueError):
+        await enqueuer.enqueue_batch(
+            [_item(unknown if unknown_job == "member" else served)],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=(
+                EnqueueItem(actor_ref=unknown, payload=_Payload())
+                if unknown_job == "finalizer"
+                else None
+            ),
+        )
+
+    assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refusal must include the finalizer's otherwise-unstamped row.
+    assert enqueuer.drain_for_re_enqueue() == []
 
 
 async def test_sub_enqueuer_without_strict_stays_silent() -> None:

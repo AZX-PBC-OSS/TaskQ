@@ -62,6 +62,8 @@ from taskq.client._args import (
     UniqueForNoIdentityWarner,
     build_batch_args,
     build_enqueue_args,
+    build_extras_batch_row,
+    build_finalizer_args,
     enqueue_span,
     validate_idempotency,
 )
@@ -867,8 +869,8 @@ class JobsClient:
         all child jobs + finalizer) is inserted in a single transaction
         via :meth:`Backend.enqueue_batch_atomic`. If any insert fails,
         no rows are committed. When a ``connection`` is provided, the
-        caller controls the transaction boundary; the batch row and
-        finalizer are created as the last statements on that connection.
+        caller controls the transaction boundary; the finalizer, batch row,
+        and children are written on that connection in the caller's scope.
 
         **Validation rules:**
 
@@ -1016,18 +1018,8 @@ class JobsClient:
             self._capacity_cache.maybe_warn_unserved_queue(
                 finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
             )
-            finalizer_args = build_enqueue_args(
-                finalizer.actor_ref,
-                finalizer.payload,
-                scheduled_at=finalizer.scheduled_at,
-                priority=finalizer.priority,
-                fairness_key=finalizer.fairness_key,
-                identity_key=finalizer.identity_key,
-                idempotency_key=finalizer.idempotency_key,
-                idempotency_scope=finalizer.idempotency_scope,
-                metadata=dict(finalizer.metadata),
-                start_to_close=finalizer.start_to_close,
-                tags=finalizer.tags,
+            finalizer_args = build_finalizer_args(
+                finalizer,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=current_parent_id(),
             )
@@ -1038,19 +1030,13 @@ class JobsClient:
         # wait_for_batch). When only finalizer is set, failure_threshold=None.
         batch_row: BatchRow | None = None
         if failure_policy is not None or finalizer is not None:
-            threshold = failure_policy.failure_threshold if failure_policy is not None else None
-            batch_row = BatchRow(
-                id=resolved_batch_id,
+            batch_row = build_extras_batch_row(
+                batch_id=resolved_batch_id,
                 queue=queue,
-                status="active",
                 expected_size=len(items),
-                consecutive_failures=0,
-                failure_threshold=threshold,
-                finalizer_job_id=finalizer_args.id if finalizer_args is not None else None,
-                originating_actor=None,
+                failure_policy=failure_policy,
+                finalizer_args=finalizer_args,
                 created_at=self._clock.now(),
-                completed_at=None,
-                metadata={},
             )
 
         if has_batch_extras and connection is None:
@@ -1070,8 +1056,8 @@ class JobsClient:
             # when the first terminal write triggers the batch hook (on an
             # autocommit conn, jobs can dispatch and fail before the row
             # exists otherwise). Insert the finalizer first so its returned
-            # row id is known for finalizer_job_id (an idempotency collision
-            # may return a different id than finalizer_args.id).
+            # row id is known for finalizer_job_id: an idempotency collision
+            # may return a different id than finalizer_args.id.
             # The guard spans the finalizer + batch-row + children writes as
             # ONE in-flight unit: they share the caller's transaction, and
             # the internal sequential calls must not self-collide.
@@ -1244,18 +1230,8 @@ class JobsClient:
         # Build finalizer args (without batch_id stamping).
         finalizer_args: EnqueueArgs | None = None
         if finalizer is not None:
-            finalizer_args = build_enqueue_args(
-                finalizer.actor_ref,
-                finalizer.payload,
-                scheduled_at=finalizer.scheduled_at,
-                priority=finalizer.priority,
-                fairness_key=finalizer.fairness_key,
-                identity_key=finalizer.identity_key,
-                idempotency_key=finalizer.idempotency_key,
-                idempotency_scope=finalizer.idempotency_scope,
-                metadata=dict(finalizer.metadata),
-                start_to_close=finalizer.start_to_close,
-                tags=finalizer.tags,
+            finalizer_args = build_finalizer_args(
+                finalizer,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=current_parent_id(),
             )
@@ -1352,19 +1328,15 @@ class JobsClient:
         # from the iterable (no materialization).
         batch_row: BatchRow | None = None
         if failure_policy is not None or finalizer is not None:
-            threshold = failure_policy.failure_threshold if failure_policy is not None else None
-            batch_row = BatchRow(
-                id=resolved_batch_id,
+            batch_row = build_extras_batch_row(
+                batch_id=resolved_batch_id,
                 queue=queue,
-                status="active",
+                # 0 is a sentinel, the backend computes the real count from
+                # the iterable (no materialization).
                 expected_size=0,
-                consecutive_failures=0,
-                failure_threshold=threshold,
-                finalizer_job_id=finalizer_args.id if finalizer_args is not None else None,
-                originating_actor=None,
+                failure_policy=failure_policy,
+                finalizer_args=finalizer_args,
                 created_at=self._clock.now(),
-                completed_at=None,
-                metadata={},
             )
 
         all_handles: list[JobHandle[R]] = []

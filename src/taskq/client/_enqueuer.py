@@ -28,10 +28,10 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Generator, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import structlog
@@ -40,6 +40,7 @@ from pydantic import BaseModel
 from taskq._ids import new_job_id
 from taskq.backend._protocol import (
     Backend,
+    BatchRow,
     CancelPhase,
     ConnLike,
     EnqueueArgs,
@@ -50,12 +51,16 @@ from taskq.backend._protocol import (
     JobStatus,
 )
 from taskq.backend.clock import Clock, SystemClock
-from taskq.batch import MAX_BATCH_SIZE, EnqueueItem
+from taskq.batch import MAX_BATCH_SIZE, BatchHandle, EnqueueItem
+from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._args import (
     UniqueForNoIdentityWarner,
     build_batch_args,
     build_enqueue_args,
+    build_extras_batch_row,
+    build_finalizer_args,
     enqueue_span,
+    validate_idempotency,
 )
 from taskq.client._backpressure import read_backpressure
 from taskq.client._capacity import (
@@ -83,6 +88,7 @@ __all__ = [
     "SubJobEnqueuer",
     "current_parent_id",
     "parent_tags",
+    "replay_pending_operations",
     "set_parent_job_id",
     "set_parent_tags",
 ]
@@ -183,6 +189,76 @@ def parent_tags(tags: tuple[str, ...], job_id: JobId | None = None) -> Generator
             _parent_job_id_var.reset(id_token)
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingBatch:
+    """One managed batch (``failure_policy`` / ``finalizer``) in the
+    per-job ordered operation log.
+
+    Carries everything the write needs, so both transactional lifecycles
+    replay it identically: the in-memory simulation defers it until
+    ``flush_buffer()``, and a real transaction writes it immediately and
+    replays it only after a ``Snooze`` / ``RetryAfter`` savepoint
+    rollback discarded the writes. The batch's own ``batch_row`` carries
+    the id, the queue and the failure threshold, so nothing is restated
+    here.
+    """
+
+    members: tuple[EnqueueArgs, ...]
+    batch_row: BatchRow
+    finalizer_args: EnqueueArgs | None
+
+
+# One entry in a per-job ordered operation log: a single sub-job write, or a
+# managed batch that writes as one atomic unit.
+type _EnqueueOperation = EnqueueArgs | _PendingBatch
+
+
+async def replay_pending_operations(
+    backend: Backend, operations: Iterable[_EnqueueOperation]
+) -> list[tuple[EnqueueArgs, Exception]]:
+    """Write deferred sub-jobs in the order the actor made them, returning
+    the args that were lost.
+
+    A single job replays through ``backend.enqueue``; a managed batch
+    replays through one ``backend.enqueue_batch_atomic`` call, so its
+    members, batch row and finalizer land all-or-nothing exactly as they
+    would have at call time. Replay order is the actor's own call order:
+    a rolled-back attempt's sub-jobs must not overtake one another.
+
+    Every failure is reported per lost job — a failed batch contributes
+    each of its members and its finalizer, all paired with the batch's
+    exception — so callers keep one error shape and one log event line
+    per lost job whether or not the job was part of a batch.
+    """
+    failures: list[tuple[EnqueueArgs, Exception]] = []
+    for operation in operations:
+        if isinstance(operation, _PendingBatch):
+            try:
+                await backend.enqueue_batch_atomic(
+                    operation.members,
+                    batch_id=operation.batch_row.id,
+                    queue=operation.batch_row.queue,
+                    batch_row=operation.batch_row,
+                    finalizer_args=operation.finalizer_args,
+                )
+            except Exception as exc:
+                failures.extend((lost, exc) for lost in _lost_batch_args(operation))
+        else:
+            try:
+                await backend.enqueue(operation)
+            except Exception as exc:
+                failures.append((operation, exc))
+    return failures
+
+
+def _lost_batch_args(operation: _PendingBatch) -> tuple[EnqueueArgs, ...]:
+    """The jobs a failed batch replay did not write: every member, then the
+    finalizer when there is one."""
+    if operation.finalizer_args is None:
+        return operation.members
+    return (*operation.members, operation.finalizer_args)
+
+
 class SubJobEnqueuer:
     """Enqueue sub-jobs from within an actor body.
 
@@ -226,8 +302,14 @@ class SubJobEnqueuer:
             else ActorCapacityCache(backend, queues_strict=queues_strict, env_queues=env_queues)
         )
         self._transaction_conn = transaction_conn
-        self._pending_buffer: list[EnqueueArgs] = []
-        self._loop_enqueue_args: list[EnqueueArgs] = []
+        # Two ordered logs, one per transactional lifecycle. A backend
+        # either simulates transactions (deferred writes land in
+        # ``_pending_buffer``) or not (writes happen immediately inside
+        # the caller's transaction and land in ``_loop_enqueue_args`` as
+        # the recipe a ``Snooze`` / ``RetryAfter`` rollback replays), so
+        # only one of them is ever populated on a given enqueuer.
+        self._pending_buffer: list[_EnqueueOperation] = []
+        self._loop_enqueue_args: list[_EnqueueOperation] = []
         self._autonomous_enqueue_count: int = 0
         self._unique_for_warner = UniqueForNoIdentityWarner()
 
@@ -509,46 +591,78 @@ class SubJobEnqueuer:
         *,
         batch_id: UUID | None = None,
         connection: ConnLike | None = None,
-    ) -> list[JobHandle[R]]:
+        failure_policy: BatchFailurePolicy | None = None,
+        finalizer: EnqueueItem[Any] | None = None,
+    ) -> BatchHandle[R]:
         """Enqueue a batch of sub-jobs sharing a single ``batch_id``.
 
-        Returns one :class:`~taskq.client.JobHandle` per item, typed by
-        the items' result model ``R`` (or the union of result models when
-        the batch mixes actors).
+        Returns a :class:`~taskq.batch.BatchHandle` typed by the items'
+        result model ``R`` (the union of result models when the batch
+        mixes actors), holding one handle per item in ``item_handles``.
+        This is the same signature and return type as
+        :meth:`~taskq.client.JobsClient.enqueue_batch`, one call site
+        down: the actor body's fan-out and the client's are one
+        operation.
 
         All ``items`` share a single ``batch_id`` UUID written into each
         job's ``metadata.batch_id`` field (as a string). When ``batch_id``
         is not supplied it is auto-generated as a UUIDv7 via
-        :func:`~taskq._ids.new_job_id`, mirrors
-        :meth:`~taskq.client.JobsClient.enqueue_batch`. Pass an explicit
-        ``batch_id`` to correlate this batch with a caller-constructed
-        identifier (e.g. a finalizer job enqueued separately that needs to
-        reference the same batch). An explicit ``batch_id`` naming an
-        existing TERMINAL batch row raises
-        :class:`~taskq.exceptions.BatchIdExistsError`, the same refusal
-        the create_batch arms give a collision, a terminal batch must not
-        gain a member. An ACTIVE row keeps accepting appends (resumption).
+        :func:`~taskq._ids.new_job_id`. Pass an explicit ``batch_id`` to
+        correlate this batch with a caller-constructed identifier (e.g. a
+        finalizer job enqueued separately that needs to reference the
+        same batch).
+
+        **Batch lifecycle (``failure_policy`` / ``finalizer``):**
+
+        With either given, a ``batches`` row is written and the row, its
+        members and the finalizer are inserted as one atomic unit through
+        :meth:`Backend.enqueue_batch_atomic` — all-or-nothing on every
+        arm, a cap refusal included. ``failure_policy`` drives the
+        consecutive-failure abort; the ``finalizer`` job is appended last
+        in ``job_handles`` and exposed as ``finalizer_handle``, is not
+        stamped with ``batch_id`` metadata (a stamped finalizer would be
+        counted as its own batch's member, deadlocking ``wait_for_batch``),
+        and is linked from the batch row's ``finalizer_job_id`` instead.
+
+        **Transactional enqueue:**
+
+        On a connection owned by the worker's transaction the batch joins
+        that transaction. A backend with transactional simulation buffers
+        it and writes on the parent's commit; a real database writes it
+        immediately inside the parent's transaction and records how to
+        write it again, so a ``Snooze`` / ``RetryAfter`` savepoint
+        rollback is replayed as the same atomic unit in the same call
+        order as the other sub-jobs the actor enqueued.
+
+        **``batch_id`` reuse:** the no-extras arms keep the historical
+        behavior — an existing ACTIVE batch row keeps accepting appends
+        (resumption) and an existing TERMINAL row raises
+        :class:`~taskq.exceptions.BatchIdExistsError`. The arms that carry
+        a ``batches`` row (``failure_policy`` / ``finalizer``) create it,
+        so there any existing batch row raises
+        :class:`~taskq.exceptions.BatchIdExistsError`, exactly as
+        :meth:`~taskq.client.JobsClient.enqueue_batch` does.
 
         Raises ``ValueError`` when ``items`` is empty or exceeds
-        ``MAX_BATCH_SIZE``, the same guardrails
-        :meth:`~taskq.client.JobsClient.enqueue_batch` applies to the
-        identical operation one layer up. Without the empty check the
-        no-connection fallback loop would iterate zero items and return
-        ``[]`` silently. The backend binds every item
-        as 26 parallel array parameters to a single ``unnest`` INSERT in one
-        transaction, so an uncapped batch enqueued from inside a job body is
-        unbounded fan-out that bypasses the client-side guardrail.
+        ``MAX_BATCH_SIZE`` — before any connection is resolved, so the
+        refusal costs nothing. The backend binds every item as 26
+        parallel array parameters to a single ``unnest`` INSERT in one
+        transaction, so an uncapped batch enqueued from inside a job body
+        is unbounded fan-out that bypasses the client-side guardrail.
 
-        ``max_pending``: the connection arm gets the backend's per-actor
-        partition admission, over-cap actors' items are refused after
-        the within-cap actors' items are inserted, and converts the
+        **max_pending:** the no-extras connection arm gets the backend's
+        per-actor partition admission, over-cap actors' items are refused
+        after the within-cap actors' items are inserted, and converts the
         refusal to :class:`~taskq.exceptions.PartialBatchError` so this
         method speaks one error contract across all connection modes
-        (the no-connection fallback already raises it per item). On a
-        LOOP-scope connection the inserted items ride the parent's
-        transaction: catching the error inside the actor body and
-        returning normally commits them; letting it propagate rolls
-        everything back.
+        (the no-connection fallback already raises it per item). The
+        extras arms are all-or-nothing instead and surface the backend's
+        plain :class:`~taskq.exceptions.MaxPendingExceededError` with
+        nothing written, matching
+        :meth:`~taskq.client.JobsClient.enqueue_batch`. On a LOOP-scope
+        connection the inserted items ride the parent's transaction:
+        catching the error inside the actor body and returning normally
+        commits them; letting it propagate rolls everything back.
         """
         if len(items) == 0:
             raise ValueError("items must not be empty")
@@ -557,45 +671,140 @@ class SubJobEnqueuer:
                 f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}"
             )
 
+        # Match JobsClient's validate-all phase before either arm can resolve
+        # capacity, read batch membership, buffer, or write.
+        for item in items:
+            item.actor_ref.payload_type.model_validate(item.payload)
+            validate_idempotency(item.idempotency_key, item.idempotency_scope)
+        if finalizer is not None:
+            finalizer.actor_ref.payload_type.model_validate(finalizer.payload)
+            validate_idempotency(finalizer.idempotency_key, finalizer.idempotency_scope)
+
         resolved_batch_id = batch_id if batch_id is not None else UUID(bytes=new_job_id().bytes)
 
+        if failure_policy is not None or finalizer is not None:
+            return await self._enqueue_extras_batch(
+                items,
+                resolved_batch_id,
+                connection=connection,
+                failure_policy=failure_policy,
+                finalizer=finalizer,
+            )
+        return await self._enqueue_plain_batch(items, resolved_batch_id, connection=connection)
+
+    async def _enqueue_extras_batch[R: BaseModel | None](
+        self,
+        items: Sequence[EnqueueItem[R]],
+        resolved_batch_id: UUID,
+        *,
+        connection: ConnLike | None,
+        failure_policy: BatchFailurePolicy | None,
+        finalizer: EnqueueItem[Any] | None,
+    ) -> BatchHandle[R]:
+        """Enqueue a batch that also writes a ``batches`` row, i.e. one
+        carrying ``failure_policy`` and/or a ``finalizer``.
+
+        The row, the members and the finalizer are one atomic unit on
+        every arm, so all four resolve through
+        :meth:`Backend.enqueue_batch_atomic`; which transactional
+        lifecycle the unit joins is ``_resolve_connection``'s decision,
+        exactly as a single sub-job's write is.
+        """
+        conn, in_transaction = self._resolve_connection(connection)
+        if conn is None and self._worker_pool is None:
+            raise RuntimeError("ctx.jobs is only available inside an actor body")
+
+        args_list = await self._batch_args_for(items, resolved_batch_id, finalizer=finalizer)
+        finalizer_args = (
+            build_finalizer_args(finalizer, parent_id=current_parent_id())
+            if finalizer is not None
+            else None
+        )
+        batch_row = build_extras_batch_row(
+            batch_id=resolved_batch_id,
+            queue=items[0].actor_ref.queue,
+            expected_size=len(items),
+            failure_policy=failure_policy,
+            finalizer_args=finalizer_args,
+            created_at=self._clock.now(),
+        )
+        pending_batch = _PendingBatch(
+            members=tuple(args_list),
+            batch_row=batch_row,
+            finalizer_args=finalizer_args,
+        )
+
+        if conn is None:
+            rows = await self._backend.enqueue_batch_atomic(
+                args_list,
+                batch_id=resolved_batch_id,
+                queue=batch_row.queue,
+                batch_row=batch_row,
+                finalizer_args=finalizer_args,
+            )
+        elif in_transaction and self._backend.supports_transactional_simulation:
+            # Deferred: the batch joins the parent's transaction without
+            # touching storage, and lands on the parent's commit.
+            self._pending_buffer.append(pending_batch)
+            rows = [self._synthesize_row(args) for args in args_list]
+            if finalizer_args is not None:
+                rows.append(self._synthesize_row(finalizer_args))
+        else:
+            # One in-flight write per connection — see _do_enqueue. The
+            # batch is written inside the caller's transaction here; on a
+            # real database the log entry is the recipe a rolled-back
+            # savepoint replays, never a second write on commit.
+            async with _guard_caller_conn(conn, refuse=ConcurrentConnectionError):
+                rows = await self._backend.enqueue_batch_atomic(
+                    args_list,
+                    batch_id=resolved_batch_id,
+                    queue=batch_row.queue,
+                    batch_row=batch_row,
+                    finalizer_args=finalizer_args,
+                    connection=conn,
+                )
+            if in_transaction:
+                self._loop_enqueue_args.append(pending_batch)
+
+        return self._batch_handle_from_rows(
+            items,
+            args_list,
+            rows,
+            resolved_batch_id,
+            finalizer=finalizer,
+            finalizer_args=finalizer_args,
+        )
+
+    async def _enqueue_plain_batch[R: BaseModel | None](
+        self,
+        items: Sequence[EnqueueItem[R]],
+        resolved_batch_id: UUID,
+        *,
+        connection: ConnLike | None,
+    ) -> BatchHandle[R]:
+        """Enqueue a batch with no ``failure_policy`` and no ``finalizer``.
+
+        Keeps the historical behavior of the three arms: the autonomous
+        arm writes each item on its own and raises
+        :class:`~taskq.exceptions.PartialBatchError` naming the items that
+        failed, the connection arm inserts the partitioned bulk batch and
+        converts a cap refusal to the same error, and the transactional
+        arms buffer (or track) the members for flush/replay.
+        """
         conn, in_transaction = self._resolve_connection(connection)
 
         if conn is not None:
-            effective_mp: dict[str, int | None] = {}
-            # Memoized by actor name (verdict per new name only): the
-            # name -> queue function assumption — enforced at the registry
-            # boundary (worker/_bootstrap refuses keys that disagree with
-            # ref.name; sync_actor_config CardinalityViolations on
-            # duplicates) — so per-name memoization cannot hide a second
-            # queue behind one actor.
-            for item in items:
-                ref = item.actor_ref
-                if ref.name not in effective_mp:
-                    effective_mp[ref.name] = await self._capacity_cache.effective_max_pending(
-                        ref.name, ref.max_pending
-                    )
-                    self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
-            args_list = build_batch_args(
-                items,
-                resolved_batch_id,
-                max_pending_by_actor=effective_mp,
-                parent_id=current_parent_id(),
-            )
+            args_list = await self._batch_args_for(items, resolved_batch_id)
 
             if in_transaction and self._backend.supports_transactional_simulation:
                 for args in args_list:
                     self._pending_buffer.append(args)
-                return [
-                    JobHandle(
-                        row=self._synthesize_row(args),
-                        result_adapter=item.actor_ref.result_adapter,
-                        was_existing=False,
-                        backend=self._backend,
-                        client=None,
-                    )
-                    for args, item in zip(args_list, items, strict=True)
-                ]
+                return self._batch_handle_from_rows(
+                    items,
+                    args_list,
+                    [self._synthesize_row(args) for args in args_list],
+                    resolved_batch_id,
+                )
 
             # One in-flight write per connection — see _do_enqueue. The
             # buffered in-memory arm above never touches the connection
@@ -634,19 +843,7 @@ class SubJobEnqueuer:
                     ) from exc
             if in_transaction:
                 self._loop_enqueue_args.extend(args_list)
-            handles: list[JobHandle[R]] = []
-            for i, row in enumerate(rows):
-                args = args_list[i]
-                handles.append(
-                    JobHandle(
-                        row=row,
-                        result_adapter=items[i].actor_ref.result_adapter,
-                        was_existing=(row.id != args.id),
-                        backend=self._backend,
-                        client=None,
-                    )
-                )
-            return handles
+            return self._batch_handle_from_rows(items, args_list, rows, resolved_batch_id)
 
         if self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
@@ -691,65 +888,184 @@ class SubJobEnqueuer:
                 total=len(items),
             )
 
-        return autonomous_handles
+        return BatchHandle(
+            batch_id=resolved_batch_id,
+            job_handles=list(autonomous_handles),
+            size=len(items),
+            finalizer_handle=None,
+        )
+
+    async def _batch_args_for(
+        self,
+        items: Sequence[EnqueueItem[Any]],
+        resolved_batch_id: UUID,
+        *,
+        finalizer: EnqueueItem[Any] | None = None,
+    ) -> list[EnqueueArgs]:
+        """Resolve the per-actor caps and build every item's args.
+
+        The one path both batch arms take, so payload and idempotency
+        validation and the unserved-queue verdict cannot diverge between
+        them. The finalizer's actor gets the same verdict as the items':
+        its args write through the same arms, and the per-item loop never
+        sees them.
+        """
+        effective_mp: dict[str, int | None] = {}
+        # Memoized by actor name (verdict per new name only): the
+        # name -> queue function assumption — enforced at the registry
+        # boundary (worker/_bootstrap refuses keys that disagree with
+        # ref.name; sync_actor_config CardinalityViolations on
+        # duplicates) — so per-name memoization cannot hide a second
+        # queue behind one actor.
+        for item in items:
+            ref = item.actor_ref
+            if ref.name not in effective_mp:
+                effective_mp[ref.name] = await self._capacity_cache.effective_max_pending(
+                    ref.name, ref.max_pending
+                )
+                self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        if finalizer is not None:
+            # The awaited resolution above warmed the snapshot, so this
+            # verdict is a pure lookup. One verdict covers both write
+            # sites (the atomic arm and the caller-connection arm).
+            self._capacity_cache.maybe_warn_unserved_queue(
+                finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
+            )
+        return build_batch_args(
+            items,
+            resolved_batch_id,
+            max_pending_by_actor=effective_mp,
+            parent_id=current_parent_id(),
+        )
+
+    def _batch_handle_from_rows[R: BaseModel | None](
+        self,
+        items: Sequence[EnqueueItem[R]],
+        args_list: Sequence[EnqueueArgs],
+        rows: Sequence[JobRow],
+        batch_id: UUID,
+        *,
+        finalizer: EnqueueItem[Any] | None = None,
+        finalizer_args: EnqueueArgs | None = None,
+    ) -> BatchHandle[R]:
+        """Pair the written rows with the items that produced them.
+
+        *rows* is the backend's ``[*members, finalizer]`` positional
+        contract, or the same shape synthesized for a buffered batch.
+        The finalizer handle is appended last in ``job_handles`` and also
+        set as ``finalizer_handle``, the shape
+        :class:`~taskq.batch.BatchHandle` documents.
+        """
+        handles: list[JobHandle[R]] = [
+            JobHandle(
+                row=row,
+                result_adapter=item.actor_ref.result_adapter,
+                was_existing=(row.id != args.id),
+                backend=self._backend,
+                client=None,
+            )
+            for item, args, row in zip(items, args_list, rows[: len(items)], strict=True)
+        ]
+        finalizer_handle: JobHandle[Any] | None = None
+        if finalizer is not None:
+            finalizer_row = rows[len(items)]
+            finalizer_handle = JobHandle(
+                row=finalizer_row,
+                result_adapter=finalizer.actor_ref.result_adapter,
+                was_existing=(finalizer_args is not None and finalizer_row.id != finalizer_args.id),
+                backend=self._backend,
+                client=None,
+            )
+            handles.append(finalizer_handle)
+        return BatchHandle(
+            batch_id=batch_id,
+            job_handles=handles,
+            size=len(items),
+            finalizer_handle=finalizer_handle,
+        )
 
     async def flush_buffer(self) -> None:
-        """Flush buffered EnqueueArgs to the backend (in-memory simulation).
+        """Write the buffered sub-jobs, for a backend that simulates
+        transactions.
 
         Called by the consumer on actor success, after the LOOP-scope
-        transaction has committed. Per-item flush failures are collected
-        and re-raised as :class:`~taskq.exceptions.SubEnqueueError` after
-        the loop completes so callers can detect lost sub-jobs.
+        transaction has committed. Operations keep the order the actor
+        made them in, scalars and managed batches alike; per-job flush
+        failures are collected and re-raised as
+        :class:`~taskq.exceptions.SubEnqueueError` after the whole buffer
+        has been attempted, so callers can detect lost sub-jobs. A failed
+        managed batch reports every member and its finalizer.
+
+        On a real database this is only the log clear: those writes
+        already happened inside the parent's transaction, and replaying
+        them on commit would double-write them.
 
         A batch row that went terminal while the parent's transaction was
-        in flight refuses its members at the backend's single-enqueue write
-        site (the terminal-batch guard, the twin of the PG single path's
-        membership lock), so a terminal batch's buffered members surface
-        here, per item, through that same SubEnqueueError collection - not
-        as a wholesale preflight raise, which would speak no documented
-        error contract, discard the buffered args with no handle to them,
-        and block the flush of unrelated batches' buffered members. The
-        refusal itself is not negotiable: nothing from a terminal batch
-        lands, the bulk arms refuse it the same way.
+        in flight refuses its members at the backend's write site (the
+        terminal-batch guard, the twin of the PG single path's membership
+        lock), so a terminal batch's buffered members surface here as that
+        same SubEnqueueError collection - not as a wholesale preflight
+        raise, which would speak no documented error contract, discard the
+        buffered args with no handle to them, and block the flush of
+        unrelated batches' buffered members. The refusal itself is not
+        negotiable: nothing from a terminal batch lands, the bulk arms
+        refuse it the same way.
         """
         snapshot = self._pending_buffer
         self._pending_buffer = []
         self._loop_enqueue_args.clear()
-        failed_items: list[tuple[EnqueueArgs, Exception]] = []
-        for args in snapshot:
-            try:
-                await self._backend.enqueue(args)
-            except Exception as exc:
-                failed_items.append((args, exc))
-                _log.warning(
-                    "sub_enqueue_flush_error",
-                    kind="sub_enqueue_flush_error",
-                    job_id=str(args.id),
-                    error_class=type(exc).__name__,
-                    error_message=str(exc),
-                )
+        failed_items = await replay_pending_operations(self._backend, snapshot)
+        for args, exc in failed_items:
+            _log.warning(
+                "sub_enqueue_flush_error",
+                kind="sub_enqueue_flush_error",
+                job_id=str(args.id),
+                error_class=type(exc).__name__,
+                error_message=str(exc),
+            )
         if failed_items:
             raise SubEnqueueError(failed_items=failed_items)
 
     def discard_buffer(self) -> None:
-        """Clear the pending buffer without flushing."""
+        """Clear both operation logs without writing anything."""
         self._pending_buffer.clear()
         self._loop_enqueue_args.clear()
 
-    def drain_for_re_enqueue(self) -> list[EnqueueArgs]:
-        """Return and clear both loop-scope and pending buffers for re-enqueue."""
-        items = self._loop_enqueue_args + list(self._pending_buffer)
+    def drain_for_re_enqueue(self) -> list[_EnqueueOperation]:
+        """Return and clear both operation logs, for replay after a rollback.
+
+        Entries keep the actor's call order. Only one log is ever
+        populated — the backend either simulates transactions or writes
+        immediately inside the caller's — so concatenating them cannot
+        interleave two lifecycles.
+        """
+        operations = [*self._loop_enqueue_args, *self._pending_buffer]
         self._loop_enqueue_args = []
         self._pending_buffer = []
-        return items
+        return operations
 
     @property
     def pending_count(self) -> int:
-        return len(self._pending_buffer)
+        """How many sub-jobs are buffered for a deferred write."""
+        return len(self.pending_items)
 
     @property
     def pending_items(self) -> Sequence[EnqueueArgs]:
-        return tuple(self._pending_buffer)
+        """The buffered sub-jobs, flattened in call order.
+
+        A buffered managed batch contributes its members followed by its
+        finalizer, matching the returned handle's order, so introspection
+        sees every job the flush will write.
+        """
+        flattened: list[EnqueueArgs] = []
+        for operation in self._pending_buffer:
+            if isinstance(operation, _PendingBatch):
+                flattened.extend(operation.members)
+                if operation.finalizer_args is not None:
+                    flattened.append(operation.finalizer_args)
+            else:
+                flattened.append(operation)
+        return tuple(flattened)
 
     def _synthesize_row(self, args: EnqueueArgs) -> JobRow:
         """Build a synthetic JobRow from EnqueueArgs for the in-memory buffer path.

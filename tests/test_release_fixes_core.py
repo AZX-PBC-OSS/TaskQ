@@ -469,10 +469,11 @@ async def test_sub_job_enqueuer_enqueue_batch_uses_supplied_batch_id() -> None:
 
     items = [EnqueueItem(actor_ref=counter, payload=CounterPayload(n=1))]
 
-    handles = await enqueuer.enqueue_batch(items, batch_id=supplied_batch_id)
+    batch = await enqueuer.enqueue_batch(items, batch_id=supplied_batch_id)
 
-    assert len(handles) == 1
-    row = handles[0]._row
+    assert len(batch.item_handles) == 1
+    row = batch.item_handles[0]._row
+    assert batch.batch_id == supplied_batch_id
     assert row.metadata is not None
     assert row.metadata.get("batch_id") == str(supplied_batch_id)
     # The fallback arm's terminal-batch preflight queried this id: the

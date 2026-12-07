@@ -9,6 +9,7 @@ Scenarios:
   Transactional sub-job: parent succeeds, child visible
   Transactional sub-job: parent raises, child not in PG
   Snooze: child re-enqueued outside tx; parent transitions to scheduled
+  Snooze: managed batch rolled back with the savepoint and replayed outside it
   Autonomous fallback: child persists even if parent fails
   Explicit connection override: child enqueued independently
   Startup warning fires when no LOOP-scope DB connection registered
@@ -32,6 +33,8 @@ from taskq.backend._protocol import (
     JobRow,
 )
 from taskq.backend.clock import Clock, SystemClock
+from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.exceptions import Snooze
@@ -167,7 +170,7 @@ async def _get_job_status(
 # ── Transactional sub-job: parent succeeds, child visible ──────
 
 
-async def test_ti1_parent_succeeds_child_visible(
+async def test_parent_succeeds_child_visible(
     jobs_app: JobsApp,
 ) -> None:
     """Parent succeeds with LOOP-scope conn; child row is visible in PG."""
@@ -228,7 +231,7 @@ async def test_ti1_parent_succeeds_child_visible(
 # ── Transactional sub-job: parent raises, child not in PG ──────
 
 
-async def test_ti2_parent_raises_child_not_in_pg(
+async def test_parent_raises_child_not_in_pg(
     jobs_app: JobsApp,
 ) -> None:
     """Parent raises after enqueueing child; child not in PG (rolled back)."""
@@ -288,7 +291,7 @@ async def test_ti2_parent_raises_child_not_in_pg(
 # ── Snooze: savepoint rollback + child re-enqueue; parent transitions to scheduled ──
 
 
-async def test_ti3_snooze_re_enqueues_child(
+async def test_snooze_re_enqueues_child(
     jobs_app: JobsApp,
 ) -> None:
     """Parent enqueues child then raises Snooze; child re-enqueued outside tx, parent scheduled."""
@@ -349,10 +352,105 @@ async def test_ti3_snooze_re_enqueues_child(
     )
 
 
+# ── Snooze: a managed batch is rolled back and replayed as one unit ──
+
+
+async def test_snooze_replays_a_managed_batch_outside_the_rolled_back_savepoint(
+    jobs_app: JobsApp,
+) -> None:
+    """A managed batch written inside the parent's transaction is discarded by
+    the savepoint rollback and replayed outside it, so after the Snooze the
+    batch row, its members and the finalizer exist exactly once."""
+
+    deps = jobs_app.deps
+    backend = jobs_app.backend
+    schema = deps.settings.schema_name
+    worker_id = new_uuid()
+    batch_id = new_uuid()
+
+    parent_job = await _enqueue_parent(backend)
+
+    async with deps.worker_pool.acquire() as conn:
+        await create_worker(conn, schema, worker_id)
+        await _dispatch_job(conn, schema, worker_id, parent_job.id)
+
+    async with deps.worker_pool.acquire() as transaction_conn:
+        enqueuer = SubJobEnqueuer(
+            loop_scope_resolved={asyncpg.Connection: transaction_conn},
+            worker_pool=deps.worker_pool,
+            backend=backend,
+        )
+
+        job_row = _dc_replace(
+            make_job_row(actor="parent_actor", payload={"name": "parent"}),
+            id=parent_job.id,
+            locked_by_worker=worker_id,
+        )
+
+        async def run_actor(_job: JobRow, _ctx: JobContext[BaseModel]) -> object:
+            await enqueuer.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=_CHILD_REF, payload=_ChildPayload()),
+                    EnqueueItem(actor_ref=_CHILD_REF, payload=_ChildPayload()),
+                ],
+                batch_id=batch_id,
+                failure_policy=AbortBatchAfter(2),
+                finalizer=EnqueueItem(
+                    actor_ref=_child_actor_ref(name="batch_finalizer"),
+                    payload=_ChildPayload(),
+                ),
+            )
+            raise Snooze(timedelta(seconds=60))
+
+        clk: Clock = SystemClock()
+        with suppress(asyncio.CancelledError):
+            await consume_one_job(
+                backend,
+                job_row,
+                worker_id,
+                run_actor=run_actor,
+                actor_config=default_actor_config(),
+                payload_type=_ParentPayload,
+                clock=clk,
+                enqueuer=enqueuer,
+                transaction_conn=transaction_conn,
+            )
+
+    async with deps.worker_pool.acquire() as check_conn:
+        members = await check_conn.fetch(
+            f"SELECT id FROM \"{schema}\".jobs WHERE metadata->>'batch_id' = $1",  # noqa: S608 # Why: test-only; schema validated by WorkerSettings
+            str(batch_id),
+        )
+        finalizer = await check_conn.fetchrow(
+            f"SELECT id FROM \"{schema}\".jobs WHERE actor = 'batch_finalizer'",  # noqa: S608 # Why: test-only; the actor name is a literal
+        )
+        batch_row = await check_conn.fetchrow(
+            f'SELECT expected_size, finalizer_job_id FROM "{schema}".batches WHERE id = $1',  # noqa: S608 # Why: test-only; schema validated by WorkerSettings
+            batch_id,
+        )
+        parent_row = await check_conn.fetchrow(
+            f'SELECT status, error_class FROM "{schema}".jobs WHERE id = $1',  # noqa: S608 # Why: test-only; schema validated by WorkerSettings
+            parent_job.id,
+        )
+
+    assert len(members) == 2, "both members replayed exactly once outside the rollback"
+    assert finalizer is not None, "the finalizer was replayed with its batch"
+    assert batch_row is not None
+    assert batch_row["expected_size"] == 2
+    assert batch_row["finalizer_job_id"] == finalizer["id"]
+    # The Snooze was honoured: a replay failure (what a batch written outside
+    # the savepoint would cause: the row survives the rollback and the replay
+    # refuses the duplicate batch id) would have routed the attempt to the
+    # failure handler instead and stamped error_class.
+    assert parent_row is not None
+    assert parent_row["status"] == "scheduled"
+    assert parent_row["error_class"] is None
+
+
 # ── Autonomous fallback: child persists even if parent fails ──
 
 
-async def test_ti4_autonomous_fallback_child_persists(
+async def test_autonomous_fallback_child_persists(
     jobs_app: JobsApp,
 ) -> None:
     """No LOOP-scope conn; child is committed autonomously even if parent raises."""
@@ -409,7 +507,7 @@ async def test_ti4_autonomous_fallback_child_persists(
 # ── Explicit connection override: child enqueued independently ──
 
 
-async def test_ti5_explicit_connection_override_child_persists(
+async def test_explicit_connection_override_child_persists(
     jobs_app: JobsApp,
 ) -> None:
     """Parent passes connection= to enqueue; child commits independently."""
@@ -472,7 +570,7 @@ async def test_ti5_explicit_connection_override_child_persists(
 # ── Startup warning fires when no loop-scope DB connection registered ──
 
 
-async def test_ti6_startup_warning_no_loop_scope_conn(pg_dsn: str) -> None:
+async def test_startup_warning_no_loop_scope_conn(pg_dsn: str) -> None:
     """Starting a worker with no LOOP-scope Connection emits the startup warning."""
     from taskq._di.scopes import LoopScope
     from taskq.worker.run import _emit_sub_enqueue_startup_warnings

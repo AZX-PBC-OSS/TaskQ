@@ -115,10 +115,10 @@ _CORPUS: tuple[str, ...] = (
     "wf_emit_transaction_and_barrier_negative_types.py",
     # the batch result typing: ``EnqueueItem``'s covariant result parameter,
     # ``BatchHandle``'s invariant one, and ``SubJobEnqueuer.enqueue_batch``'s
-    # ``list[JobHandle[R]]`` return are real (not Pydantic-erased) — the
-    # uniform and mixed inference faces stay clean, a result outside the
-    # ``BaseModel | None`` bound and a handle used for another result model
-    # red on both checkers.
+    # ``BatchHandle[R]`` return are real (not Pydantic-erased) — the uniform and
+    # mixed inference faces stay clean, a result outside the ``BaseModel | None``
+    # bound, a handle used for another result model, and the sub-job batch's
+    # ``failure_policy`` / ``finalizer`` doors red on both checkers.
     "batch_negative_types.py",
     # ``JobContext.for_each`` and ``ItemOutcomes[T]``: both None-returning and
     # value-returning async callables plus valid ``abort_on`` exception classes
