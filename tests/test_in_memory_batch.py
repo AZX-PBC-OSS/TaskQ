@@ -21,8 +21,10 @@ from taskq.backend._protocol import (
     JobRow,
 )
 from taskq.exceptions import (
+    BatchIdExistsError,
     BatchMaxPendingExceededError,
     IdempotencyKeyActorMismatchError,
+    MaxPendingExceededError,
     SingletonCollisionError,
 )
 from taskq.testing.clock import FakeClock
@@ -533,7 +535,7 @@ class TestInMemoryEnqueueBatchAtomic:
     async def test_inserts_batch_row_when_provided(self) -> None:
         backend = _make_backend()
         bid = new_uuid()
-        batch_row = _make_batch_row(id=bid, queue="default", expected_size=3)
+        batch_row = _make_batch_row(id=bid, queue="batch-queue", expected_size=3)
 
         items: list[EnqueueArgs] = [
             make_enqueue_args(actor="a1", queue="default", metadata={"batch_id": str(bid)}),
@@ -543,7 +545,7 @@ class TestInMemoryEnqueueBatchAtomic:
         await backend.enqueue_batch_atomic(
             items,
             batch_id=bid,
-            queue="default",
+            queue="protocol-queue",
             batch_row=batch_row,
             finalizer_args=None,
         )
@@ -551,6 +553,7 @@ class TestInMemoryEnqueueBatchAtomic:
         stored = backend._batches.get(bid)
         assert stored is not None
         assert stored.id == bid
+        assert stored.queue == "batch-queue", "PG reads the row's queue, not the protocol argument"
         assert stored.expected_size == 3
 
     async def test_inserts_finalizer_last(self) -> None:
@@ -644,6 +647,227 @@ class TestInMemoryEnqueueBatchAtomic:
         assert await backend.get(item_a.id) is None, "the refused batch must leave no rows behind"
         assert await backend.get(item_b.id) is None
         assert bid not in backend._batches
+
+    async def test_sized_duplicate_batch_id_refuses_before_member_cap_admission(
+        self,
+    ) -> None:
+        """A sized batch's duplicate ``batch_id`` outranks a member that would
+        fail ``max_pending`` admission, the PG arm's write order.
+
+        Sized batches write the finalizer, then the batch row, then the
+        members; with members first the capped member chunk would refuse
+        first and this would raise ``MaxPendingExceededError`` instead.
+        """
+        backend = _make_backend()
+        bid = new_uuid()
+        await _create_test_batch(backend, batch_id=bid, expected_size=1)
+        await backend.enqueue(make_enqueue_args(actor="capped-member", scheduled_at=_START))
+        items = [
+            replace(make_enqueue_args(actor="capped-member", scheduled_at=_START), max_pending=1)
+            for _ in range(2)
+        ]
+        finalizer = make_enqueue_args(actor="finalizer", scheduled_at=_START)
+
+        with pytest.raises(BatchIdExistsError) as exc_info:
+            await backend.enqueue_batch_atomic(
+                items,
+                batch_id=bid,
+                queue="default",
+                batch_row=_make_batch_row(id=bid, expected_size=2),
+                finalizer_args=finalizer,
+            )
+
+        assert exc_info.value.reason == "exists"
+        assert await backend.get(finalizer.id) is None, (
+            "the finalizer written ahead of the batch row rides the rollback"
+        )
+        for item in items:
+            assert await backend.get(item.id) is None
+        stored = backend._batches[bid]
+        assert stored.expected_size == 1, "the pre-existing batch row must be untouched"
+
+    async def test_rollback_withdraws_the_batch_row_by_its_stored_id(self) -> None:
+        """The row id, not the independent metadata-stamping id, owns rollback."""
+        backend = _make_backend()
+        batch_id = new_uuid()
+        batch_row_id = new_uuid()
+        item = make_enqueue_args(actor="member", scheduled_at=_START)
+
+        def stream() -> Iterable[EnqueueArgs]:
+            yield item
+            raise ValueError("stream failed after the batch row write")
+
+        with pytest.raises(ValueError, match="stream failed"):
+            await backend.enqueue_batch_atomic(
+                stream(),
+                batch_id=batch_id,
+                queue="default",
+                batch_row=_make_batch_row(id=batch_row_id, expected_size=1),
+                finalizer_args=None,
+            )
+
+        assert await backend.get(item.id) is None
+        assert await backend.get_batch(batch_row_id) is None
+
+    async def test_finalizer_dedup_links_the_preexisting_holder(self) -> None:
+        """A finalizer hit returns and links its holder without stamping membership on it."""
+        backend = _make_backend()
+        holder = await backend.enqueue(
+            make_enqueue_args(actor="finalizer", idempotency_key="shared", scheduled_at=_START)
+        )
+        finalizer = make_enqueue_args(
+            actor="finalizer", idempotency_key="shared", scheduled_at=_START
+        )
+        member = make_enqueue_args(actor="member", scheduled_at=_START)
+        batch_id = new_uuid()
+
+        rows = await backend.enqueue_batch_atomic(
+            [member],
+            batch_id=batch_id,
+            queue="default",
+            batch_row=_make_batch_row(id=batch_id, expected_size=1),
+            finalizer_args=finalizer,
+        )
+
+        assert [row.id for row in rows] == [member.id, holder.id]
+        stored_batch = await backend.get_batch(batch_id)
+        assert stored_batch is not None
+        assert stored_batch.finalizer_job_id == holder.id
+        assert await backend.get(finalizer.id) is None
+        stored_holder = await backend.get(holder.id)
+        assert stored_holder is not None
+        assert "batch_id" not in stored_holder.metadata
+
+    async def test_sized_batch_returns_members_then_finalizer(self) -> None:
+        """The return order is members then finalizer even though a sized
+        batch WRITES the finalizer first: ``JobsClient`` slices member
+        handles off the front and the finalizer off the end."""
+        backend = _make_backend()
+        bid = new_uuid()
+        items = [make_enqueue_args(actor=f"member-{i}", scheduled_at=_START) for i in range(2)]
+        finalizer = make_enqueue_args(actor="finalizer", scheduled_at=_START)
+
+        rows = await backend.enqueue_batch_atomic(
+            items,
+            batch_id=bid,
+            queue="default",
+            batch_row=_make_batch_row(id=bid, expected_size=2),
+            finalizer_args=finalizer,
+        )
+
+        assert [row.id for row in rows] == [item.id for item in items] + [finalizer.id]
+        assert backend._batches[bid].finalizer_job_id == finalizer.id
+
+
+class TestInMemoryEnqueueBatchAtomicAdmissionParity:
+    """The atomic arm admits exactly as Postgres' does.
+
+    Postgres runs every atomic chunk through the bulk tier: one aggregate
+    cap check per actor that discounts stored and in-batch idempotency
+    pairs, all-or-nothing refusal, and no ``unique_for`` preflight (a bulk
+    statement cannot take a per-identity lock per item). The mirror drives
+    the same shared kernel, so a batch admitted there is admitted here.
+    """
+
+    async def test_keyed_retry_at_the_cap_is_admitted_as_a_dedup_hit(self) -> None:
+        """Retrying a stored key consumes no capacity, so a capped actor admits
+        it: the pair writes nothing, and counting it would refuse a batch
+        PG's bulk tier admits."""
+        backend = _make_backend()
+        holder = await backend.enqueue(
+            make_enqueue_args(actor="capped", idempotency_key="k1", scheduled_at=_START)
+        )
+        retry = replace(
+            make_enqueue_args(actor="capped", idempotency_key="k1", scheduled_at=_START),
+            max_pending=1,
+        )
+
+        rows = await backend.enqueue_batch_atomic(
+            [retry],
+            batch_id=new_uuid(),
+            queue="default",
+            batch_row=None,
+            finalizer_args=None,
+        )
+
+        assert [row.id for row in rows] == [holder.id]
+        assert len(backend._jobs) == 1, "the retry must not write a second row"
+
+    async def test_repeated_in_batch_keys_consume_one_slot(self) -> None:
+        """Three single-item chunks sharing one fresh key against a cap of one:
+        the first writes, later chunks discount to dedup hits, so the actor
+        consumes a single slot and the batch is admitted."""
+        backend = _make_backend()
+        items = [
+            replace(
+                make_enqueue_args(actor="capped", idempotency_key="k1", scheduled_at=_START),
+                max_pending=1,
+            )
+            for _ in range(3)
+        ]
+
+        rows = await backend.enqueue_batch_atomic(
+            items,
+            batch_id=new_uuid(),
+            queue="default",
+            batch_row=None,
+            finalizer_args=None,
+            chunk_size=1,
+        )
+
+        assert len(rows) == 3
+        assert len({row.id for row in rows}) == 1, "one row per item, all aliasing the writer"
+        assert len(backend._jobs) == 1
+
+    async def test_unique_for_item_still_writes(self) -> None:
+        """A bulk tier never runs the ``unique_for`` preflight: PG's batch
+        INSERT writes the row even when an earlier job for the identity is
+        inside the window, so the mirror must not dedup it here."""
+        backend = _make_backend()
+        await backend.enqueue(
+            make_enqueue_args(actor="worker", identity_key="identity-1", scheduled_at=_START)
+        )
+        repeat = replace(
+            make_enqueue_args(actor="worker", identity_key="identity-1", scheduled_at=_START),
+            unique_for=timedelta(minutes=5),
+        )
+
+        rows = await backend.enqueue_batch_atomic(
+            [repeat],
+            batch_id=new_uuid(),
+            queue="default",
+            batch_row=None,
+            finalizer_args=None,
+        )
+
+        assert [row.id for row in rows] == [repeat.id]
+        assert await backend.get(repeat.id) is not None, (
+            "the batch wrote its own row instead of deduping on the identity window"
+        )
+
+    async def test_cap_refusal_across_chunks_is_whole_batch_and_plain(self) -> None:
+        """Chunks share the call's admission accounting: the first chunk fills
+        the cap, the second's aggregate refuses, and the refusal is the PLAIN
+        error with nothing stored - never the partition error, whose contract
+        says part of the batch is already stored."""
+        backend = _make_backend()
+        items = [
+            replace(make_enqueue_args(actor="capped", scheduled_at=_START), max_pending=2)
+            for _ in range(4)
+        ]
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await backend.enqueue_batch_atomic(
+                items,
+                batch_id=new_uuid(),
+                queue="default",
+                batch_row=None,
+                finalizer_args=None,
+                chunk_size=2,
+            )
+
+        assert not isinstance(exc_info.value, BatchMaxPendingExceededError)
+        assert backend._jobs == {}, "the refused batch must store nothing, first chunk included"
 
 
 class TestEnqueueBatchAtomicRollbackSparesDedupHits:
@@ -833,6 +1057,66 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             "dedup hit and let both rows store past the cap"
         )
         assert await backend.get(refilled[1].id) is None
+
+    async def test_capped_finalizer_withdraws_the_streamed_member_prefix(self) -> None:
+        """A streaming batch (``expected_size == 0``) writes its members before
+        the finalizer, so a capped finalizer refuses only after the member
+        chunks landed. The rollback must withdraw them and leave no batch row,
+        while the job occupying the finalizer's cap stays put."""
+        backend = _make_backend()
+        occupying = await backend.enqueue(make_enqueue_args(actor="finalizer", scheduled_at=_START))
+        bid = new_uuid()
+        items = [make_enqueue_args(actor=f"member-{i}", scheduled_at=_START) for i in range(4)]
+        finalizer = replace(
+            make_enqueue_args(actor="finalizer", scheduled_at=_START), max_pending=1
+        )
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await backend.enqueue_batch_atomic(
+                iter(items),
+                batch_id=bid,
+                queue="default",
+                batch_row=_make_batch_row(id=bid, expected_size=0),
+                finalizer_args=finalizer,
+                chunk_size=2,
+            )
+
+        assert not isinstance(exc_info.value, BatchMaxPendingExceededError)
+        assert set(backend._jobs) == {occupying.id}, (
+            "the streamed member chunks were inserted before the finalizer's "
+            "cap refusal; only the rollback removes them"
+        )
+        assert bid not in backend._batches
+
+    async def test_member_refusal_after_the_batch_writes_withdraws_row_and_finalizer(
+        self,
+    ) -> None:
+        """A sized batch writes its finalizer and batch row before the member
+        chunks, so a member refusal must withdraw both - and must leave a
+        pre-existing dedup holder and its index entry alone."""
+        backend = _make_backend()
+        holder = await backend.enqueue(
+            make_enqueue_args(actor="holder-actor", idempotency_key="shared", scheduled_at=_START)
+        )
+        bid = new_uuid()
+        finalizer = make_enqueue_args(actor="finalizer", scheduled_at=_START)
+        item = make_enqueue_args(actor="worker", idempotency_key="shared", scheduled_at=_START)
+
+        with pytest.raises(IdempotencyKeyActorMismatchError):
+            await backend.enqueue_batch_atomic(
+                [item],
+                batch_id=bid,
+                queue="default",
+                batch_row=_make_batch_row(id=bid, expected_size=1),
+                finalizer_args=finalizer,
+            )
+
+        assert await backend.get(finalizer.id) is None, (
+            "the finalizer was inserted before the member refusal; it rides the rollback"
+        )
+        assert bid not in backend._batches, "no orphan batch row may survive the refusal"
+        assert await backend.get(holder.id) is not None
+        assert backend._idempotency_index == {("", "shared"): holder.id}
 
 
 # ── TestInMemoryPruneOldBatches ─────────────────────────────────────────

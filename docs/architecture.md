@@ -285,6 +285,7 @@ class Backend(Protocol):
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = 1000,
+        connection: ConnLike | None = None,
     ) -> list[JobRow]: ...
     async def create_batch(
         self,

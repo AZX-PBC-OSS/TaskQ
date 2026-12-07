@@ -1615,9 +1615,10 @@ async def _lock_batch_membership(conn: ConnLike, schema: str, batch_ids: list[UU
     thing that can make a READ COMMITTED completion guard aware of an
     uncommitted member INSERT it cannot see, so the completer delays (see
     ``_COMPLETE_BATCH_SQL``'s comment in _batch_sql.py). Rows that do not
-    exist yet (the atomic path inserts members before create_batch, and
-    the bulk-import paths never create one) lock nothing, a batch that
-    does not exist cannot be completed, so there is no race to close.
+    exist yet (a streaming atomic batch inserts its members before
+    create_batch, and the bulk-import paths never create one) lock
+    nothing, a batch that does not exist cannot be completed, so there is
+    no race to close.
 
     The same locked read refuses a TERMINAL batch row: a member append
     against a row whose status is ``'complete'`` or ``'aborted'`` raises

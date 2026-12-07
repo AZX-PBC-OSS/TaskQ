@@ -1,47 +1,56 @@
 # ruff: noqa: S608  # Why: schema is a fixed test identifier, not user input; every value is $-bound.
-"""Adversarial review pins: the client-facing observables of the atomic batch path.
+"""Client-facing observables of the atomic batch path.
 
-Three observables of ``JobsClient.enqueue_batch``'s single-transaction
-arm (``Backend.enqueue_batch_atomic``, src/taskq/backend/_batch_sql.py::
-enqueue_batch_atomic) that no existing test drives end-to-end through
-the CLIENT:
+Five observables of ``JobsClient.enqueue_batch`` / ``enqueue_batch_streaming``
+on the single-transaction arm (``Backend.enqueue_batch_atomic``,
+src/taskq/backend/_batch_sql.py::enqueue_batch_atomic) that no other test
+drives end-to-end through the CLIENT:
 
 1. **Duplicate batch_id rolls back the whole second call.** The backend-
    level rollback pin (tests/test_batch_pg.py::
    TestPostgresEnqueueBatchAtomicRollback) fails the transaction via a
    raising GENERATOR mid-stream; the duplicate-batch_id failure is a
-   different mid-transaction failure point - every member chunk and the
-   finalizer INSERT succeed, then ``create_batch`` hits the
-   ``batches`` primary key (src/taskq/backend/_batch_sql.py:613-626) -
-   and it is the failure a real caller produces by retrying a batch_id.
-   The client docstring promises "If any insert fails, no rows are
-   committed" (src/taskq/client/_jobs.py:516-518); this pins that the
-   promise holds for the LATE failure too, not just mid-stream ones.
+   different mid-transaction failure point - the finalizer INSERT and (in
+   the streaming shape) the member chunks succeed, then ``create_batch``
+   hits the ``batches`` primary key - and it is the failure a real caller
+   produces by retrying a batch_id. The client docstring promises "If any
+   insert fails, no rows are committed"; this pins that the promise holds
+   for the LATE failure too, not just mid-stream ones.
 
 2. **A capped FINALIZER actor refuses the whole atomic batch.** The
-   atomic arm documents "a capped finalizer actor must abort the whole
-   atomic batch, not raise a one-item partition refusal"
-   (src/taskq/backend/_batch_sql.py:595-599, ``refuse_whole_batch_on_cap=True``).
+   atomic chunk arm pins ``refuse_whole_batch_on_cap=True``
+   (src/taskq/backend/_batch_sql.py::_enqueue_atomic_chunk).
    Unpinned anywhere: the observable is a PLAIN
    :class:`~taskq.exceptions.MaxPendingExceededError` (all-or-nothing,
-   matching the client docstring at src/taskq/client/_jobs.py:550-555)
-   with zero member rows committed - not
+   matching the client docstring) with zero member rows committed - not
    :class:`~taskq.exceptions.BatchMaxPendingExceededError` (the
    partition error whose contract assumes "part of the batch is already
-   stored", which would be a lie inside one transaction).
+   stored", which would be a lie inside one transaction). A sized batch
+   refuses before any member insert; a streaming batch has already
+   inserted its member prefix, so that arm pins the rollback.
 
-3. **A finalizer idempotency collision records the EXISTING row's id
-   (M4).** The atomic wrapper inserts the finalizer before creating the
-   batch row "so the returned row's id can be used for
-   finalizer_job_id (M4: idempotency collision may return a different
-   id than finalizer_args.id)" (src/taskq/backend/_batch_sql.py:584-586).
-   The happy-path finalizer stamping is pinned in-memory
+3. **A finalizer idempotency collision records the EXISTING row's id.**
+   The atomic wrapper inserts the finalizer before creating the
+   batch row so the returned row's id can be used for
+   ``finalizer_job_id`` (an idempotency collision may return a different
+   id than ``finalizer_args.id``). The happy-path finalizer stamping is
+   pinned in-memory
    (tests/test_batch_enqueue.py::test_finalizer_job_id_on_batch_row);
    the collision arm - batch row must name the collided row, the
    finalizer handle must report ``was_existing=True``, and the collided
    row must not be retro-stamped with ``batch_id`` metadata - is not.
 
-All three are expected GREEN (documented behavior); any RED here is a
+4. **A streaming batch keeps its late ``create_batch``.** A sized batch
+   writes its row first; a streaming one cannot, because its final size
+   is unknown until the iterable drains. The discriminator is error
+   identity: a duplicate ``batch_id`` plus a member actor already at its
+   cap reports the member refusal when the members run first.
+
+5. **A streaming capped finalizer rolls back the member prefix.** The
+   members were written before the finalizer's cap check, so this is the
+   post-insert rollback the sized order cannot reach.
+
+All five are expected GREEN (documented behavior); any RED here is a
 real defect in the atomic arm. PG tier because each observable turns on
 real SQL semantics - one transaction's rollback, ON CONFLICT idempotency
 dedup, and the cap admission count. Every wait is bounded.
@@ -52,7 +61,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -93,6 +102,12 @@ async def _plain_member(_payload: _Payload) -> None:
 @actor(name="rt_cs_capped_finalizer", max_pending=1)
 async def _capped_finalizer(_payload: _Payload) -> None:
     """Finalizer actor whose max_pending=1 cap is one job deep."""
+
+
+@actor(name="rt_cs_capped_member", max_pending=1)
+async def _capped_member(_payload: _Payload) -> None:
+    """Member actor whose max_pending=1 cap is one job deep, so a member
+    chunk refuses admission as soon as the budget is spent."""
 
 
 @dataclass
@@ -144,16 +159,17 @@ def _member(payload_value: int = 0, **kwargs: Any) -> EnqueueItem[None]:
 
 async def test_duplicate_batch_id_rolls_back_the_whole_second_call(tcs_app: _TcsApp) -> None:
     """PIN: retrying a caller-chosen batch_id raises BatchIdExistsError and
-    commits NOTHING from the second call - not even the rows its member
-    chunks already inserted inside the still-open transaction.
+    commits NOTHING from the second call - not the member rows, not the
+    finalizer inserted ahead of the batch row.
 
-    The client contract (src/taskq/client/_jobs.py:516-518): 'the entire
-    operation (batch row + all child jobs + finalizer) is inserted in a
-    single transaction ... If any insert fails, no rows are committed.'
-    The duplicate-batch_id failure fires at create_batch - after all
-    member and finalizer inserts succeeded (src/taskq/backend/
-    _batch_sql.py:604-626) - so this is the arm where a rollback bug
-    would strand an orphaned member set under a foreign batch id."""
+    The client docstring promises 'the entire operation (batch row + all
+    child jobs + finalizer) is inserted in a single transaction ... If any
+    insert fails, no rows are committed.' The duplicate-batch_id failure
+    fires at ``create_batch`` - after this sized batch already wrote its
+    finalizer (``_create_atomic_batch_row`` in
+    src/taskq/backend/_batch_sql.py) - so this is the arm where a rollback
+    bug would strand an orphaned finalizer or member set under a foreign
+    batch id."""
     app = tcs_app
     batch_id = new_uuid()
 
@@ -207,11 +223,10 @@ async def test_capped_finalizer_actor_refuses_the_whole_atomic_batch(tcs_app: _T
     (BatchMaxPendingExceededError) whose contract says 'part of the
     batch is already stored'.
 
-    src/taskq/backend/_batch_sql.py:595-599 documents the intent; the
-    member chunks insert before the finalizer's cap check runs
-    (src/taskq/backend/_batch_sql.py:549-582 vs :587-601), so this is
-    exactly the shape where a missing rollback or a partition-style
-    refusal would corrupt the all-or-nothing contract."""
+    A sized batch writes the finalizer before the members
+    (``[*members, finalizer]`` on the way out), so this arm refuses
+    before any row is inserted; the streaming sibling covers post-insert
+    rollback."""
     app = tcs_app
 
     # Fill the capped finalizer actor's max_pending=1 budget.
@@ -245,10 +260,9 @@ async def test_capped_finalizer_actor_refuses_the_whole_atomic_batch(tcs_app: _T
         capped_jobs = await app.count_actor_jobs(conn, "rt_cs_capped_finalizer")
 
     assert plain_jobs == 0, (
-        f"CONTRACT: both member rows were inserted BEFORE the finalizer's cap "
-        f"refusal; only the transaction rollback can remove them. Found "
-        f"{plain_jobs} member rows after the refusal - the atomic path leaked "
-        f"a partially-admitted batch."
+        f"CONTRACT: the finalizer's cap refusal must abort the members too; "
+        f"found {plain_jobs} member rows after the refusal - the atomic path "
+        f"leaked a partially-admitted batch."
     )
     assert capped_jobs == 1, (
         f"the capped actor must hold exactly its one occupying job; found "
@@ -259,19 +273,142 @@ async def test_capped_finalizer_actor_refuses_the_whole_atomic_batch(tcs_app: _T
     assert batch_row is None, "no batches row may survive the refused atomic call"
 
 
+async def test_streaming_capped_finalizer_rolls_back_the_member_prefix(
+    tcs_app: _TcsApp,
+) -> None:
+    """PIN: a STREAMING batch (``expected_size=0``) writes its members before
+    the finalizer, because the final size is unknown until the iterable is
+    drained. So when the capped finalizer refuses, member chunks have
+    already inserted - and only the transaction rollback removes them
+    together with the never-created batch row.
+
+    This is the post-insert rollback arm the sized order cannot reach: it
+    fails if the atomic wrapper lets a member prefix survive a late
+    finalizer refusal, or if it creates the batch row first.
+
+    That the members really are written before this refusal (rather than
+    merely rolled back) is the sibling
+    ``test_streaming_batch_writes_members_before_the_batch_row`` pin.
+    """
+    app = tcs_app
+    # Fill the capped finalizer actor's max_pending=1 budget, so its chunk
+    # refuses after the members have been inserted.
+    await asyncio.wait_for(
+        app.client.enqueue(_capped_finalizer, _Payload()),
+        timeout=_CALL_BOUND,
+    )
+    batch_id = new_uuid()
+
+    def _stream() -> Iterator[EnqueueItem[None]]:
+        # Four members against chunk_size=2: chunks complete before the
+        # finalizer's cap check runs.
+        for value in range(4):
+            yield _member(value)
+
+    from taskq.exceptions import BatchMaxPendingExceededError
+
+    with pytest.raises(MaxPendingExceededError) as excinfo:
+        await asyncio.wait_for(
+            app.client.enqueue_batch_streaming(
+                _stream(),
+                batch_id=batch_id,
+                finalizer=EnqueueItem(actor_ref=_capped_finalizer, payload=_Payload()),
+                chunk_size=2,
+            ),
+            timeout=_CALL_BOUND,
+        )
+    assert not isinstance(excinfo.value, BatchMaxPendingExceededError)
+
+    async with app.deps.worker_pool.acquire() as conn:
+        plain_jobs = await app.count_actor_jobs(conn, "rt_cs_plain_member")
+        capped_jobs = await app.count_actor_jobs(conn, "rt_cs_capped_finalizer")
+
+    assert plain_jobs == 0, (
+        f"CONTRACT: the streamed member chunks were inserted before the "
+        f"finalizer's cap refusal; only the transaction rollback can remove "
+        f"them. Found {plain_jobs} member rows after the refusal."
+    )
+    assert capped_jobs == 1, (
+        f"the capped actor must hold exactly its one occupying job; found "
+        f"{capped_jobs} - the refused finalizer must not have written"
+    )
+    assert await asyncio.wait_for(app.backend.get_batch(batch_id), timeout=_CALL_BOUND) is None, (
+        "no batches row may survive the refused streaming atomic call"
+    )
+
+
+async def test_streaming_batch_writes_members_before_the_batch_row(tcs_app: _TcsApp) -> None:
+    """PIN: the streaming arm keeps its late ``create_batch``.
+
+    A streaming batch's final size is unknown until the iterable drains, so
+    the member chunks must run first and the batch row last - the sized
+    order (row first) is exactly what a streaming batch must not do. The
+    discriminator is error identity: with a duplicate ``batch_id`` AND a
+    member actor already at its cap, members-first reports the member
+    chunk's ``MaxPendingExceededError`` while row-first would report
+    ``BatchIdExistsError``.
+    """
+    app = tcs_app
+    existing_batch_id = new_uuid()
+    await asyncio.wait_for(
+        app.client.enqueue_batch(
+            [_member(1)],
+            batch_id=existing_batch_id,
+            failure_policy=AbortBatchAfter(2),
+        ),
+        timeout=_CALL_BOUND,
+    )
+    # Fill the member actor's max_pending=1 budget so its chunk refuses.
+    await asyncio.wait_for(
+        app.client.enqueue(_capped_member, _Payload()),
+        timeout=_CALL_BOUND,
+    )
+
+    def _stream() -> Iterator[EnqueueItem[None]]:
+        for value in range(2):
+            yield EnqueueItem(actor_ref=_capped_member, payload=_Payload(value=value))
+
+    with pytest.raises(MaxPendingExceededError):
+        await asyncio.wait_for(
+            app.client.enqueue_batch_streaming(
+                _stream(),
+                batch_id=existing_batch_id,
+                failure_policy=AbortBatchAfter(2),
+            ),
+            timeout=_CALL_BOUND,
+        )
+
+    async with app.deps.worker_pool.acquire() as conn:
+        capped_jobs = await app.count_actor_jobs(conn, "rt_cs_capped_member")
+
+    assert capped_jobs == 1, (
+        f"the pre-existing capped job must be the only one of its actor; found "
+        f"{capped_jobs} - the refused members must not have written"
+    )
+    batch_row = await asyncio.wait_for(
+        app.backend.get_batch(existing_batch_id), timeout=_CALL_BOUND
+    )
+    assert batch_row is not None and batch_row.expected_size == 1, (
+        "CONTRACT: the streaming arm must not touch a pre-existing batch row "
+        "before its members are admitted; a consumed duplicate batch_id here "
+        "means create_batch ran first"
+    )
+
+
 async def test_finalizer_idempotency_collision_records_the_existing_row(tcs_app: _TcsApp) -> None:
-    """PIN (M4): a finalizer whose idempotency_key collides with an existing
+    """PIN: a finalizer whose idempotency_key collides with an existing
     job dedups onto that row - the batch row's finalizer_job_id names the
     EXISTING row (not the never-inserted args id), the finalizer handle
     reports was_existing=True, and the existing row is not retro-stamped
     with batch_id metadata.
 
-    src/taskq/backend/_batch_sql.py:584-586 inserts the finalizer before
-    creating the batch row precisely so the collided id can be recorded;
-    this drives that arm through the client, which no existing test
-    does (the in-memory pins cover the no-collision happy path only)."""
+    The atomic wrapper writes the finalizer before the batch row
+    (``_create_atomic_batch_row`` in src/taskq/backend/_batch_sql.py)
+    precisely so the collided id can be recorded; this drives that arm
+    through the client, which no other test does (the in-memory pins
+    cover the no-collision happy path only)."""
     app = tcs_app
-    fin_key = "rt-cs-m4-finalizer-key"
+    fin_key = "client-atomic-finalizer-key"
 
     existing = await asyncio.wait_for(
         app.client.enqueue(_plain_member, _Payload(value=7), idempotency_key=fin_key),
@@ -292,21 +429,21 @@ async def test_finalizer_idempotency_collision_records_the_existing_row(tcs_app:
     fin = handle.finalizer_handle
     assert fin is not None, "finalizer-only enqueue_batch must return a finalizer handle"
     assert fin.was_existing is True, (
-        "CONTRACT (M4): a finalizer deduping onto an existing idempotency_key "
-        "must report was_existing=True - a False here means the handle was "
-        "paired against the never-inserted args id"
+        "CONTRACT: a finalizer deduping onto an existing idempotency_key must "
+        "report was_existing=True - a False here means the handle was paired "
+        "against the never-inserted args id"
     )
     assert fin.job_id == existing.job_id, (
-        f"CONTRACT (M4): the finalizer handle must carry the EXISTING row's id "
-        f"{existing.job_id}, got {fin.job_id} - src/taskq/backend/_batch_sql.py:"
-        f"584-586 inserts the finalizer first precisely so the collided id "
-        f"can be recorded"
+        f"CONTRACT: the finalizer handle must carry the EXISTING row's id "
+        f"{existing.job_id}, got {fin.job_id} - the atomic wrapper writes the "
+        f"finalizer before the batch row precisely so the collided id can be "
+        f"recorded"
     )
 
     batch_row = await asyncio.wait_for(app.backend.get_batch(handle.batch_id), timeout=_CALL_BOUND)
     assert batch_row is not None
     assert batch_row.finalizer_job_id == existing.job_id, (
-        f"CONTRACT (M4): the batches row's finalizer_job_id must name the "
+        f"CONTRACT: the batches row's finalizer_job_id must name the "
         f"existing collided row {existing.job_id}, got "
         f"{batch_row.finalizer_job_id} - wait_for_batch's auto-exclusion "
         f"keys off this column, so a wrong id makes the finalizer count "

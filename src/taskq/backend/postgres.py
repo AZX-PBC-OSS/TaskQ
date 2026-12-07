@@ -1819,6 +1819,7 @@ class PostgresBackend:
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
+        connection: ConnLike | None = None,
     ) -> list[JobRow]:
         return await _enqueue_batch_atomic(
             self._worker_pool,
@@ -1831,6 +1832,7 @@ class PostgresBackend:
             batch_row=batch_row,
             finalizer_args=finalizer_args,
             chunk_size=chunk_size,
+            connection=connection,
         )
 
     async def create_batch(

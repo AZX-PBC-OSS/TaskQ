@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
 __all__ = [
+    "_InsertedRow",
     "_enqueue",
     "_enqueue_batch",
     "_enqueue_batch_fast",
@@ -45,6 +46,11 @@ __all__ = [
 ]
 
 logger = structlog.get_logger("taskq.testing.in_memory")
+
+type _InsertedRow = tuple[JobId, tuple[str, str] | None]
+"""One compensating-rollback record: the job id this call inserted and its
+``(idempotency_scope, idempotency_key)`` pair when it carried one, exactly as
+the insert discriminator documented on :func:`_enqueue_with_conn` produces."""
 
 
 def _refuse_terminal_batch_members(self: "InMemoryBackend", args_list: list[EnqueueArgs]) -> None:
@@ -61,8 +67,8 @@ def _refuse_terminal_batch_members(self: "InMemoryBackend", args_list: list[Enqu
     so the batch's failure policy is dead and the sweep (active rows
     only) can never reconcile. An ACTIVE row keeps appending
     (resumption), only a terminal one refuses. Rows that do not exist
-    (the atomic arm inserts members before create_batch, the bulk-import
-    paths never create one) refuse nothing.
+    (a streaming atomic batch inserts its members before create_batch,
+    the bulk-import paths never create one) refuse nothing.
     """
     from taskq.exceptions import BatchIdExistsError
 
@@ -418,6 +424,9 @@ async def _enqueue_batch(
     *,
     connection: object = None,
     enforce_max_pending: bool = True,
+    refuse_whole_batch_on_cap: bool = False,
+    index_base: int = 0,
+    rollback_journal: list[_InsertedRow] | None = None,
 ) -> list[JobRow]:
     """The bulk tier's mirror, atomic for every whole-call refusal.
 
@@ -463,6 +472,21 @@ async def _enqueue_batch(
     over-cap actors' items are refused as a group, the rest are stored,
     and :class:`~taskq.exceptions.BatchMaxPendingExceededError` raises
     after the admitted rows are stored.
+
+    ``refuse_whole_batch_on_cap`` swaps that partition for the atomic
+    arm's all-or-nothing contract: the first over-cap actor's plain
+    :class:`~taskq.exceptions.MaxPendingExceededError` raises before any
+    INSERT, matching the PG bulk tier's flag of the same name.
+
+    ``index_base`` is the position of ``args_list[0]`` in the caller's
+    coordinate space (the PG bulk tier's parameter of the same name), so
+    the atomic arm's chunk preflights annotate stream-global indices.
+
+    ``rollback_journal`` is the atomic arm's call-wide record: when
+    given, the rows this call inserted are appended to it and the caller
+    owns the compensating rollback (it must withdraw the whole journal,
+    this call's rows included), because only the caller knows the rows
+    its earlier chunks inserted. ``None`` keeps the per-call rollback.
     """
     if not args_list:
         raise ValueError("args_list must not be empty")
@@ -474,7 +498,7 @@ async def _enqueue_batch(
     # a bare, unattributed ValueError -- diverging from PG on both
     # attribution and admission. Runs before the cap preflight to match
     # the PG statement order (build loop precedes the cap count).
-    _check_batch_jsonb(args_list)
+    _check_batch_jsonb(args_list, index_base=index_base)
     # Membership check before the cap preflight, the PG chunk wrapper's
     # statement order (the membership lock runs first).
     _refuse_terminal_batch_members(self, args_list)
@@ -488,6 +512,13 @@ async def _enqueue_batch(
         # rows are stored, matching what PostgresBackend.enqueue_batch
         # enforces (there: after the admitting transaction commits).
         refusals = await _batch_cap_refusals(self, args_list)
+        if refusals and refuse_whole_batch_on_cap:
+            # The atomic arm: its chunks share one transaction equivalent,
+            # so a partial admission would betray the all-or-nothing
+            # contract. ``refusals[0]`` preserves the PG arm's plain
+            # MaxPendingExceededError (the first violating actor in group
+            # order) raised before any INSERT.
+            raise refusals[0]
         if refusals:
             refused_indices = {
                 r.actor: [i for i, a in enumerate(args_list) if a.actor == r.actor]
@@ -538,7 +569,7 @@ async def _enqueue_batch(
     # recorded by the insert discriminator documented on
     # _enqueue_with_conn. The compensating rollback below withdraws
     # exactly these.
-    inserted: list[tuple[JobId, tuple[str, str] | None]] = []
+    inserted: list[_InsertedRow] = []
     # The per-call dedup warning budget, mirroring the PG bulk
     # tier's result-assembly scope: this loop is where the mirror logs
     # its batch dedup hits (inside _enqueue, via the shared helper), so a
@@ -592,6 +623,11 @@ async def _enqueue_batch(
     finally:
         _dedup_warn_budget.reset(dedup_budget_token)
         _log_enqueue_dedup_warn_summary(dedup_budget, dedup_reason="idempotency_key")
+    if rollback_journal is not None:
+        # The atomic arm's call-wide record: its rows are withdrawn with
+        # the rows its earlier chunks inserted, so the whole call is
+        # all-or-nothing the way one transaction would make it.
+        rollback_journal.extend(inserted)
     if refusals:
         raise BatchMaxPendingExceededError(
             refusals=refusals,
@@ -603,7 +639,7 @@ async def _enqueue_batch(
 
 def _rollback_inserted_rows(
     self: "InMemoryBackend",
-    inserted: list[tuple[JobId, tuple[str, str] | None]],
+    inserted: list[_InsertedRow],
 ) -> None:
     """Withdraw exactly the rows a failed batch call inserted - the
     compensating rollback both batch arms share.

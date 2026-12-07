@@ -3212,7 +3212,18 @@ class Backend(Protocol):
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-    ) -> list[JobRow]: ...
+        connection: "ConnLike | None" = None,
+    ) -> list[JobRow]:
+        """Enqueue every item plus the optional batch row and finalizer in
+        one atomic scope, returning ``[*members, finalizer]``.
+
+        With *connection* the writes join the caller's transaction: a
+        backend that supports nested transactions (PostgreSQL savepoints)
+        must leave the caller's transaction usable after a refusal, and
+        must open a top-level transaction when the caller's connection is
+        bare. Without *connection* the backend owns the scope.
+        """
+        ...
 
     async def create_batch(
         self,
