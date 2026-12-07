@@ -710,6 +710,41 @@ async def test_release_stops_the_rotation_then_closes_the_pool_then_the_provider
 
 
 @pytest.mark.asyncio
+async def test_release_closes_resources_when_the_rotation_task_has_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed rotation task must not strand the live pool and provider.
+
+    Reaping an already-failed task re-raises its exception. That failure still
+    has to unwind the resources the supervisor owns before it reaches the
+    caller; otherwise a reporting failure during rotation skips every close.
+    """
+    rotation_reported = asyncio.Event()
+
+    def fail_success_report(event: str, **_fields: Any) -> None:
+        assert event == "credentials-reloaded"
+        rotation_reported.set()
+        raise RuntimeError("rotation completion reporting failed")
+
+    monkeypatch.setattr("taskq._reload_loop.logger", SimpleNamespace(info=fail_success_report))
+    health_pool, recorder = await _open_health_pool(monkeypatch, provider_ref=_SUPERVISOR_REF)
+    try:
+        health_pool.request_reload()
+        await asyncio.wait_for(rotation_reported.wait(), timeout=5.0)
+
+        with pytest.raises(RuntimeError, match="rotation completion reporting failed"):
+            await health_pool.aclose()
+
+        assert recorder.events == ["pool-close", "pool-close", "provider-close"]
+        assert all(pool.closed for pool in recorder.pools)
+        assert health_pool.pool is None
+        assert SUPERVISOR_PROVIDER.close_calls == 1
+    finally:
+        if health_pool.pool is not None:
+            await health_pool.aclose()
+
+
+@pytest.mark.asyncio
 async def test_refused_startup_pool_is_released_before_its_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

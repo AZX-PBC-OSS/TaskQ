@@ -470,15 +470,23 @@ class SupervisorHealthPool:
     async def _release(self) -> None:
         """The body of :meth:`aclose`; runs on a task cancellation cannot reach."""
         task, self._reload_task = self._reload_task, None
+        task_failure: BaseException | None = None
         if task is not None:
             task.cancel()
-            await reap_cancelled_child(task)
+            try:
+                await reap_cancelled_child(task)
+            except BaseException as exc:
+                # Reaping the rotation's failure must not skip the remaining
+                # LIFO releases; propagate it after the pool and provider close.
+                task_failure = exc
         pool, self._pool = self._pool, None
         if pool is not None:
             await close_pool_bounded(pool, _POOL_LABEL, CLOSE_TIMEOUT_SECS)
         provider, self._provider = self._provider, None
         if provider is not None:
             await close_provider_bounded(provider, _POOL_LABEL, CLOSE_TIMEOUT_SECS)
+        if task_failure is not None:
+            raise task_failure
 
 
 async def open_supervisor_health_pool(

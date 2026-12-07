@@ -853,12 +853,15 @@ extraPaths = [".", "src"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-# Why: the package root belongs on the test import path. A shared `.venv` binds
-# `taskq` through whichever checkout last installed it (see the pyright
-# `tests` extraPaths note above), so without this a test run can import the
-# primary checkout's package - a different commit - and every
-# result describes code that is not under test. In a normal checkout the entry
-# is a no-op; it makes the tree that owns `src` the tree the suite exercises.
+# Why: the suite exercises the tree that owns `src` — the same import-root
+# policy the pyright environments above pin (`taskq.*` binds to THIS tree,
+# never to whatever the venv's editable install happens to carry). The
+# checkout-shared `.venv` is the concrete failure this prevents: it binds
+# `taskq` to whichever tree last installed it, so without this a run imports
+# another commit's package and every result describes code that is not
+# under test; in a normal checkout the entry is a no-op. Trade-off: test
+# imports exercise `src`, never the installed artifact — packaging is proven
+# by the publish workflow's install-from-wheel smoke test, not by this suite.
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "module"

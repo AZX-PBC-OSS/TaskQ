@@ -21,8 +21,8 @@ import asyncio
 import contextlib
 import json
 import shlex
-from collections.abc import Iterator
-from datetime import timedelta
+from collections.abc import AsyncGenerator, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
@@ -37,7 +37,7 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend._protocol import JobId
 from taskq.cli import app
 from taskq.client import TaskQ
-from taskq.dlq import DeadLetterEntry, DeadLetterFilter
+from taskq.dlq import DeadLetterEntry, DeadLetterFilter, DeadLetterPage
 from taskq.exceptions import SchemaNotMigratedError
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
@@ -383,6 +383,54 @@ def test_discard_rejects_a_malformed_id(no_io: None) -> None:
 
 
 # ── list ───────────────────────────────────────────────────────────────
+
+
+def test_next_page_hint_preserves_an_explicit_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The suggested follow-up keeps the auth selected for the first page."""
+
+    class _Client:
+        async def list_dead_letters(
+            self, _filters: DeadLetterFilter, *, limit: int, cursor: str | None
+        ) -> DeadLetterPage:
+            assert limit == 50
+            assert cursor is None
+            entry = DeadLetterEntry(
+                dead_letter_id=new_uuid(),
+                source_job_id=JobId(new_uuid()),
+                source_attempt=1,
+                source_finished_at=None,
+                actor="actor",
+                queue="default",
+                error_class=None,
+                original_status="failed",
+                dlq_reason="retries_exceeded",
+                owner_kind="vanilla",
+                flow_id=None,
+                step_key=None,
+                has_batch_id=False,
+                entered_at=datetime.now(UTC),
+                state="open",
+            )
+            return DeadLetterPage(entries=[entry], next_cursor="next-cursor")
+
+    @contextlib.asynccontextmanager
+    async def _fake_client(_settings: TaskQSettings, **_kwargs: object) -> AsyncGenerator[_Client]:
+        yield _Client()
+
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", _fake_client)
+
+    result = runner.invoke(
+        app,
+        ["dlq", "list", "--pg-credential-provider", "myapp.auth:provider"],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert (
+        "next page: taskq dlq list --pg-credential-provider myapp.auth:provider "
+        "--limit 50 --cursor next-cursor"
+    ) in plain_cli_output(result.stdout)
 
 
 @pytest.mark.integration

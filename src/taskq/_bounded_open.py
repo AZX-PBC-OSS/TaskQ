@@ -10,9 +10,9 @@ asyncpg's own ``timeout=`` therefore covers only the TCP/TLS handshake that
 follows, and a credential source that never answers (a black-holed token
 endpoint, a wedged Vault agent) parks the caller for as long as it takes -
 startup, or a credential rotation that should be invisible, never returns.
-Every consumer that opens through a provider applies the same
-``TASKQ_PG_CONNECT_TIMEOUT`` budget here so the credential fetch is bounded
-exactly like the handshake after it.
+The CLI adapters and the workgroup supervisor call this helper so the
+credential fetch is bounded by the same ``TASKQ_PG_CONNECT_TIMEOUT`` budget
+as the handshake after it.
 """
 
 from __future__ import annotations

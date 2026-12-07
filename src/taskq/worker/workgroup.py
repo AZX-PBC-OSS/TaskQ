@@ -1271,24 +1271,26 @@ async def run_forever(config_path: Path) -> None:
             safe_err = re.sub(r"Value:\s*'[^']*'", "Value: '***'", mask_credentials(str(exc)))
             logger.critical("workgroup.health_pool_failed", error=safe_err)
             sys.exit(1)
-        logger.info(
-            "workgroup.health_pool_ready",
-            schema=health_pool.schema,
-            workers=[w.name for w in health_workers],
-            provider_backed=health_pool.provider_backed,
-        )
 
     # ── Supervise the children, then release the health pool ──────────
     #
-    # The release covers the whole supervision body, so every exit lands on
-    # it: normal shutdown, a background-task failure, a runtime error during
-    # startup (a loop that cannot install signal handlers, a platform without
-    # them), and cancellation of the supervisor itself. The supervision body
-    # stops and reaps its children on each of those exits; ``aclose`` then
-    # holds this release against cancellation too: the rotation is stopped,
-    # the pool is bounded-closed and the credential provider released in LIFO
-    # order on this loop.
+    # The release covers the whole body after acquisition, so every exit
+    # lands on it: normal shutdown, a background-task failure, a runtime
+    # error during startup (a loop that cannot install signal handlers, a
+    # platform without them, the readiness event itself), and cancellation
+    # of the supervisor itself. The supervision body stops and reaps its
+    # children on each of those exits; ``aclose`` then holds this release
+    # against cancellation too: the rotation is stopped, the pool is
+    # bounded-closed and the credential provider released in LIFO order on
+    # this loop.
     try:
+        if health_pool is not None:
+            logger.info(
+                "workgroup.health_pool_ready",
+                schema=health_pool.schema,
+                workers=[w.name for w in health_workers],
+                provider_backed=health_pool.provider_backed,
+            )
         await _supervise(config, wg_instance=wg_instance, health_pool=health_pool)
     finally:
         if health_pool is not None:

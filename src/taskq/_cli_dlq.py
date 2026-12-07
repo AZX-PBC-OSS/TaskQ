@@ -367,19 +367,29 @@ def _entry_line(entry: DeadLetterEntry) -> str:
     return "  ".join(cells)
 
 
-def _next_page_command(filters: DeadLetterFilter, *, limit: int, cursor: str) -> str:
-    """The copy-pastable next-page command, carrying this page's filters.
+def _next_page_command(
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    cursor: str,
+    pg_provider_ref: str | None = None,
+) -> str:
+    """The copy-pastable next-page command, carrying this page's filters and auth.
 
     A cursor is only meaningful against the filter set that produced it, so
     the hint repeats the flags instead of leaving the operator to re-derive
-    them. The cursor itself carries ``|``, which the shell would read as a
-    pipe, hence the quoting.
+    them. An explicit provider flag must survive too: the next invocation
+    otherwise falls back to whatever the environment happens to select. The
+    cursor itself carries ``|``, which the shell would read as a pipe, hence
+    the quoting.
     """
     parts = ["taskq", "dlq", "list"]
     for spec in _FILTER_FLAGS:
         value = getattr(filters, spec.field)
         if value is not None:
             parts.extend((spec.flag, shlex.quote(str(value))))
+    if pg_provider_ref is not None:
+        parts.extend(("--pg-credential-provider", shlex.quote(pg_provider_ref)))
     parts.extend(("--limit", str(limit), "--cursor", shlex.quote(cursor)))
     return " ".join(parts)
 
@@ -449,9 +459,13 @@ async def _list(
     for entry in page.entries:
         typer.echo(_entry_line(entry))
     if page.next_cursor is not None:
-        typer.echo(
-            f"next page: {_next_page_command(filters, limit=limit, cursor=page.next_cursor)}"
+        next_command = _next_page_command(
+            filters,
+            limit=limit,
+            cursor=page.next_cursor,
+            pg_provider_ref=pg_provider_ref,
         )
+        typer.echo(f"next page: {next_command}")
 
 
 # ── show ───────────────────────────────────────────────────────────────

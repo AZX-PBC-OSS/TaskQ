@@ -1265,6 +1265,59 @@ async def test_run_forever_releases_the_health_pool_when_signal_setup_fails(
 
 
 @pytest.mark.asyncio
+async def test_run_forever_releases_the_health_pool_when_the_readiness_log_fails(
+    _health_pool_provider: HealthProviderDouble,
+) -> None:
+    """The readiness log fails after acquisition, and still releases the pool.
+
+    ``workgroup.health_pool_ready`` is the first step after the health pool
+    opens - it reads the pool's schema and auth mode, so a failing log
+    processor exits right between the acquisition and the release. That exit
+    is a runtime exit like any other: without the release, the pool and its
+    credential provider outlive a supervisor that is already failing.
+    """
+    config = _make_health_enabled_config()
+    config.supervisor.health_pg_credential_provider = _HEALTH_POOL_PROVIDER_REF
+    pools: list[HealthPoolDouble] = []
+
+    async def recording_create_pool(*args: Any, **kwargs: Any) -> HealthPoolDouble:
+        pool = HealthPoolDouble()
+        pools.append(pool)
+        return pool
+
+    def refuse_readiness(event: str, **fields: Any) -> None:
+        if event == "workgroup.health_pool_ready":
+            raise RuntimeError("the readiness log failed")
+
+    spawn_calls = 0
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return FakeProcess(returncode=None)
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("taskq.worker._supervisor_health_pool.asyncpg.create_pool", recording_create_pool),
+        patch("taskq.worker.workgroup.logger") as logger_mock,
+        pytest.raises(RuntimeError, match="the readiness log failed"),
+    ):
+        logger_mock.info.side_effect = refuse_readiness
+
+        from taskq.worker.workgroup import run_forever
+
+        await asyncio.wait_for(run_forever(Path("/tmp/fake_wg_readiness_log.toml")), timeout=5.0)
+
+    assert pools, "the health pool was never opened, so this proves nothing"
+    assert pools[0].closed is True, "the health pool outlived the failed readiness log"
+    assert _health_pool_provider.close_calls == 1, (
+        "the health provider outlived the failed readiness log"
+    )
+    assert spawn_calls == 0, "a child was spawned before the readiness log even succeeded"
+
+
+@pytest.mark.asyncio
 async def test_run_forever_survives_sighup_and_forwards_to_children() -> None:
     """SIGHUP is credential rotation, not a stop signal: the supervisor must
     survive it and forward it to every living child (each child's own
