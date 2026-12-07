@@ -506,6 +506,7 @@ def create_router(
     resolve_redis_client: Callable[[Request], Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     include_in_schema: bool = False,
+    route_class: type[HeadForGetRoute] = HeadForGetRoute,
 ) -> APIRouter:
     """Return a FastAPI ``APIRouter`` exposing the SSE progress bridge.
 
@@ -574,6 +575,12 @@ def create_router(
         (the SSE wire shape is not expressible as a JSON schema), so the
         routes stay out of the schema unless an embedding host explicitly
         opts in.
+    route_class:
+        The ``APIRoute`` subclass every route is built with (default
+        :class:`~taskq.web._routing.HeadForGetRoute`). The admin bundle
+        passes its own subclass, which renders the admin's error surfaces
+        from inside the route so a host's more specific exception handler
+        cannot answer an admin request before the admin's boundary.
     """
     require_schema(schema)
 
@@ -612,7 +619,7 @@ def create_router(
 
     router_kwargs: dict[str, Any] = {
         "tags": ["progress"],
-        "route_class": HeadForGetRoute,
+        "route_class": route_class,
         "include_in_schema": include_in_schema,
     }
     if auth_dependency is not None:

@@ -1031,9 +1031,33 @@ superclass (`OSError` for a `TimeoutError`), sync or async, still answer, as doe
 `Exception`/`500` handler, and an exception the host does not handle reaches Starlette's
 `ServerErrorMiddleware` as a 500. A host route's database failure is therefore never
 reported as the admin's 503 `postgres_unavailable`, and never logged as an admin Postgres
-outage. `setup_admin_state()` snapshots the host's handlers on
-`app.state.taskq_exception_handlers`, so calling it again (for example with a rebuilt
-bundle, or at a new base path) neither loses them nor stacks a second set of handlers.
+outage. This holds for host handlers registered before **or after** `setup_admin_state()`:
+delegation outside the mount resolves them live with Starlette's own lookup order, and the
+admin's branded surfaces (with the headers their exceptions carry — `Allow` on a `405`,
+`Retry-After` on a `503`) stay in force on the admin router's routes either way. Starlette
+selects a handler by walking the raised exception's MRO, so a host handler registered for a
+more specific subclass (FastAPI's `HTTPException` below Starlette's, or an asyncpg connection
+subclass below `PostgresConnectionError`) cannot pre-empt the admin surface inside the
+mount: the admin's routes render their own errors from inside the route, before that
+app-level dispatch. Outside the mount the more specific host handler still answers its own
+routes. A host's integer status-code handler (registered with `add_exception_handler(404,
+...)`) keeps Starlette's own precedence for the errors no route handler sees — the router's
+`404`/`405` — because `ExceptionMiddleware` applies status codes ahead of every
+exception-type handler; the admin registers none, so its branded page covers the statuses
+the host has not claimed. If a host overwrites one of the admin's exception keys and
+rebuilds `app.middleware_stack` itself, calling `setup_admin_state()` again reclaims that
+slot for the admin mount.
+
+Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-run lifespan)
+update the active base path and templates in place, without reinstalling anything or
+touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates
+every host middleware, which would discard a stateful middleware instance's accumulated
+state. The stack is rebuilt only when a handler slot must be installed for the first time
+after the stack is already built, or reclaimed after the host overwrote one of the admin's
+exception keys. Calling `setup_admin_state()` while constructing the app, before the
+server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below
+instead performs the first-install rebuild, because Starlette has already built the
+stack for the lifespan scope.
 
 Every GET route answers `HEAD` as well: a monitor's `HEAD` check against a serving page
 or endpoint reads 200, never 405.
@@ -1111,9 +1135,13 @@ attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
 `taskq_redis_health_cache`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
-without clobbering any host attributes. `taskq_exception_handlers` is its own
-internal bookkeeping (the host's snapshot of exception handlers, see
-[Error pages](#error-pages)) and is not read by any route.
+without clobbering any host attributes. `taskq_exception_handlers` is internal
+bookkeeping, not a supported host configuration surface: the error-handler
+installation's record (the active admin base path and renderers, the wrappers
+this module installed, and the pre-setup host handlers the admin's slots
+displaced; post-setup host registrations are resolved live from
+`app.exception_handlers` and retained if a later setup shadows their slots —
+see [Error pages](#error-pages)).
 
 `taskq_db_clock_offset` and `taskq_redis_health_cache` are the active bundle's
 live per-app caches themselves, not copies: the app-to-database clock offset its

@@ -1802,7 +1802,7 @@ async def test_bulk_post_refreshes_the_offset_under_legacy_app_state_wiring(
 ) -> None:
     """A host that wires ``app.state`` by hand - no ``setup_admin_state`` -
     still re-measures the offset its own filter renders with before the bulk
-    response, so the re-rendered ages are not stale"""
+    response, so the re-rendered ages are not stale."""
     _enable_redrive(monkeypatch)
     schema = module_pg_schema.schema_name
     backend = clean_jobs_app.backend

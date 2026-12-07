@@ -34,14 +34,17 @@ from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as _rl_singleton
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
-from taskq.web._routing import HeadForGetRoute
 from taskq.web.admin import _static
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
     STATUS_CHIP_CLASSES,
     STATUS_TEXT_CLASSES,
 )
-from taskq.web.admin._error_handling import HostApplication, install_admin_error_handlers
+from taskq.web.admin._error_handling import (
+    AdminErrorBoundaryRoute,
+    HostApplication,
+    install_admin_error_handlers,
+)
 from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
 from taskq.web.admin._state import resolve_state_attr, resolve_state_optional
 from taskq.web.admin.auth._session import current_sso_logout_token
@@ -602,8 +605,12 @@ async def require_dlq_redrive_enabled(
         raise HTTPException(status_code=403, detail=_DLQ_REDRIVE_DISABLED_DETAIL)
 
 
-class _CsrfRoute(HeadForGetRoute):
+class _CsrfRoute(AdminErrorBoundaryRoute):
     """Custom APIRoute that sets the CSRF cookie and the security headers.
+
+    Derives from :class:`AdminErrorBoundaryRoute` so an admin route's failure
+    renders the admin's error surface from inside the route, before a host's
+    more specific exception handler can claim it.
 
     Uses the *synchronizer-token* pattern: the cookie is ``HttpOnly`` (JS
     cannot read it), and the server embeds the same token value in a hidden
@@ -838,13 +845,30 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
     for the machine routes, a branded self-retrying HTML page for the
     operator routes) and the HTML-wanting 4xxs (a missing job's 404, a
     refused filter's 400, an unparseable parameter's 422) render the
-    error page instead of a JSON wall. The API-ish routes (``/api/*``,
-    ``/jobs/api/*``, ``/jobs/count``, ``/sse/*``) always keep JSON. Those
-    handlers answer only requests inside the admin base path: outside it the host's own
-    exception handlers stay in force, and an exception the host does not
-    handle reaches ``ServerErrorMiddleware`` as a 500. The host's handlers
-    are snapshotted on ``app.state.taskq_exception_handlers``, so calling
-    this again neither loses them nor stacks a second set of wrappers.
+    error page instead of a JSON wall, preserving any headers the
+    exception carries (``Allow`` on a 405, ``Retry-After`` on a 503). The
+    API-ish routes (``/api/*``, ``/jobs/api/*``, ``/jobs/count``,
+    ``/sse/*``) always keep JSON. Those handlers answer only requests
+    inside the admin base path: outside it the host's own exception
+    handlers stay in force - including ones it registers after this call,
+    answered with Starlette's own lookup order (a superclass ``OSError``
+    handler still answers a ``TimeoutError``) - and an exception the host
+    does not handle reaches ``ServerErrorMiddleware`` as a 500. Admin routes
+    render their own errors before that app-level dispatch, so even a host
+    handler for a more specific subclass (FastAPI's ``HTTPException``,
+    an asyncpg connection subclass) cannot pre-empt the admin surface inside
+    the mount.
+
+    Calling this again (a rebuilt bundle, a new base path, a re-run
+    lifespan) updates the active base path, templates, and handlers in
+    place: the wrappers already installed read them at dispatch time, so
+    host middleware state is never reconstructed. If the host overwrote
+    one of the admin's exception keys and rebuilt ``app.middleware_stack``
+    itself, this call reclaims that slot for the admin mount (rebuilding
+    the stack once); ``app.state.taskq_exception_handlers`` is that
+    installation's internal bookkeeping (active base path, admin
+    renderers, installed wrappers, and the host handlers those slots
+    displaced), not a supported host configuration surface.
     """
     shadowed = _legacy_taskq_keys_being_shadowed(app.state, bundle)
     if shadowed:
@@ -1227,6 +1251,10 @@ def create_router(
         resolve_redis_client=get_redis_client,
         session_verifier=session_verifier,
         include_in_schema=include_in_schema,
+        # The progress routes share the admin mount, so they share its error
+        # boundary: a host handler for a more specific exception class must
+        # not answer an admin progress request before the admin's surface.
+        route_class=AdminErrorBoundaryRoute,
     )
     router.include_router(
         progress_router,

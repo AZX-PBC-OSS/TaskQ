@@ -199,8 +199,10 @@ async def get_csrf_then_post(
 #
 # The admin's branded 503 is proven by making every checkout fail the way a
 # stopped Postgres does, and the branded-page registration is proven by
-# booting the app in a server's order rather than TestClient's. Both shapes
-# are needed by more than one suite, so they live here once.
+# booting the app in a server's order: the lifespan scope delivered through
+# ``app.__call__`` (``TestClient``'s context manager for sync tests,
+# ``live_lifespan`` for ``httpx.ASGITransport`` ones). Both shapes are
+# needed by more than one suite, so they live here once.
 
 
 class UnreachablePgPool:
@@ -224,35 +226,68 @@ class UnreachablePgPool:
         return self._Connection()
 
 
-def drive_lifespan_scope(app: FastAPI) -> None:
-    """Deliver the lifespan scope through ``app.__call__`` the way uvicorn does.
+@asynccontextmanager
+async def live_lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    """Drive *app*'s ASGI lifespan scope through ``app.__call__``, held open.
 
-    A real server hands the app the lifespan scope before the host's lifespan
-    body runs, so Starlette builds the middleware stack before the handlers
-    ``setup_admin_state`` registers exist; TestClient instead drives the
-    lifespan on entry and would hide a stack that missed them. Sync callers
-    use this wrapper; an async test awaits
-    :func:`drive_lifespan_scope_async` directly.
+    A real server (uvicorn) hands the app the ``lifespan`` scope before the
+    host's lifespan body runs, so Starlette builds the middleware stack
+    before the handlers ``setup_admin_state`` registers exist; driving the
+    scope through ``app.__call__`` reproduces that boot order for
+    ``httpx.ASGITransport`` tests, which never run a lifespan on their own
+    (the way ``TestClient``'s context manager does for sync tests). The
+    lifespan stays open across ``yield``: requests inside the ``async with``
+    block execute against the live startup state, and the block's exit
+    signals shutdown and awaits its completion, so the drive task ends
+    deterministically on normal exit, a body failure, or cancellation -
+    never mid-shutdown, and never after the test.
     """
-    asyncio.run(drive_lifespan_scope_async(app))
-
-
-async def drive_lifespan_scope_async(app: FastAPI) -> None:
-    """The lifespan-scope drive itself, for a test already running a loop."""
     sent: list[dict[str, str]] = []
+    shutdown_requested = asyncio.Event()
+    startup_settled = asyncio.Event()
 
     async def receive() -> dict[str, str]:
         if not any(m["type"].startswith("lifespan.startup") for m in sent):
             return {"type": "lifespan.startup"}
+        await shutdown_requested.wait()
         return {"type": "lifespan.shutdown"}
 
     async def send(message: dict[str, str]) -> None:
         sent.append(message)
+        if message["type"].startswith("lifespan.startup."):
+            startup_settled.set()
 
-    await app({"type": "lifespan"}, receive, send)
-    assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
-        f"the lifespan did not complete: {sent}"
-    )
+    async with asyncio.TaskGroup() as tg:
+        drive = tg.create_task(
+            app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send)
+        )
+        # Startup must settle before the caller gets control. A lifespan that
+        # fails sends lifespan.startup.failed first; a drive that dies before
+        # sending anything cancels this wait through the TaskGroup, which
+        # surfaces its error instead of parking the caller forever.
+        await startup_settled.wait()
+        if not any(m["type"] == "lifespan.startup.complete" for m in sent):
+            # Starlette sends startup.failed and then re-raises the original
+            # exception. Observe that drive without re-raising in the parent:
+            # the TaskGroup owns its propagation. A drive that returns after
+            # startup.failed without raising still fails loudly here.
+            try:
+                await drive
+            except Exception as exc:
+                startup_failure: Exception | None = exc
+            else:
+                startup_failure = None
+            if startup_failure is None:
+                raise AssertionError(f"the lifespan failed to start: {[m['type'] for m in sent]}")
+        else:
+            try:
+                yield
+            finally:
+                # Signal shutdown and await the drive before anything else
+                # propagates, so the app's teardown always runs and the TaskGroup
+                # exit never has to cancel a still-running drive.
+                shutdown_requested.set()
+                await drive
 
 
 # ── Shared real-PostgreSQL app/client helpers ───────────────────────────
