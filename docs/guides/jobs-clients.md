@@ -649,12 +649,12 @@ async def main() -> None:
             async with conn.transaction():
                 await conn.execute(
                     f'INSERT INTO "{schema}".orders (order_id) VALUES ($1)',
-                    "order-101",
+                    "ord_101",
                 )
                 handle = await tq.enqueue(
                     send_receipt,
-                    ReceiptPayload(order_id="order-101"),
-                    idempotency_key="receipt:order-101",
+                    ReceiptPayload(order_id="ord_101"),
+                    idempotency_key="receipt:ord_101",
                     connection=conn,
                 )
 

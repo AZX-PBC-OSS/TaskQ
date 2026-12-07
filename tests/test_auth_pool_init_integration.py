@@ -85,7 +85,8 @@ async def test_init_hook_registers_codec_on_every_physical_connection(pg_dsn: st
 
             async def _old_backends_closed() -> bool:
                 return await observer.fetchval(
-                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = ANY($1))",
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE pid = ANY($1) AND datname = current_database())",
                     [pid1, pid2],
                 )
 
