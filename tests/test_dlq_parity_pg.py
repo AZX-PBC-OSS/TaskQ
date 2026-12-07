@@ -35,6 +35,9 @@ from ._dlq_fixtures import (
     failed_job as _pg_failed_job,
 )
 from ._dlq_memory import (
+    evict_hot_source_job as evict_memory_hot_source,
+)
+from ._dlq_memory import (
     failed_job as memory_failed_job,
 )
 from ._dlq_memory import (
@@ -204,7 +207,9 @@ async def test_source_unavailable_parity(
         )
     finally:
         await conn.close()
-    memory_backend._jobs.pop(memory_job, None)  # pyright: ignore[reportPrivateUsage]  # Why: simulates the same expired source in the twin.
+    evict_memory_hot_source(
+        memory_backend, memory_job
+    )  # simulates the same expired source in the twin.
 
     pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
     memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
@@ -395,7 +400,9 @@ async def test_prune_retention_parity(
         )
     finally:
         await conn.close()
-    memory_backend._jobs.pop(memory_redriven_job, None)  # pyright: ignore[reportPrivateUsage]  # Why: simulates the same departure in the twin.
+    evict_memory_hot_source(
+        memory_backend, memory_redriven_job
+    )  # simulates the same departure in the twin.
 
     pg_after = await pg_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)
     memory_after = await memory_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)

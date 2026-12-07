@@ -71,6 +71,51 @@ def _rendered(filename: str) -> str:
     return by_name[filename].render("taskq")
 
 
+async def _installed_index_shape(
+    conn: asyncpg.Connection, schema: str, index_name: str
+) -> asyncpg.Record | None:
+    """``(indisvalid, is_partial, key_columns)`` of one installed index.
+
+    Catalog inspection, not source text: the shape asserted is the database
+    state the planner actually serves queries from, so a behaviour-preserving
+    rewrite of the migration file cannot break it while a genuinely different
+    index fails it.
+    """
+    return await conn.fetchrow(
+        """
+        SELECT i.indisvalid,
+               i.indpred IS NOT NULL AS is_partial,
+               (SELECT array_agg(a.attname ORDER BY k.ord)
+                  FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                  JOIN pg_attribute a
+                    ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                 WHERE a.attnum > 0) AS key_columns
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2
+        """,
+        schema,
+        index_name,
+    )
+
+
+async def _installed_column_shape(
+    conn: asyncpg.Connection, schema: str, table: str, column: str
+) -> asyncpg.Record | None:
+    """``(data_type, is_nullable, column_default)`` of one installed column."""
+    return await conn.fetchrow(
+        """
+        SELECT data_type, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = $2 AND column_name = $3
+        """,
+        schema,
+        table,
+        column,
+    )
+
+
 def test_schema_file_creates_only_the_table_and_its_indexes() -> None:
     """48_01 must not touch ``jobs``: its whole transaction is new-relation
     DDL, so the only locks it takes are on the new table and its indexes."""
@@ -115,9 +160,12 @@ def test_both_files_are_transactional() -> None:
             assert migration.use_transaction
 
 
-def test_redriven_episode_index_is_a_transactional_partial_index() -> None:
-    """52_01 is a plain CREATE INDEX so it rides the runner's transaction;
-    the partial predicate is the guard's own 'redriven' arm."""
+async def test_redriven_episode_index_is_a_transactional_partial_index(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """52_01 is a plain CREATE INDEX so it rides the runner's transaction, and
+    the installed index is a VALID PARTIAL index keyed on the source job —
+    the guard's own 'redriven' arm."""
     migration = {m.filename: m for m in discover()}[_REDRIVEN_INDEX_FILE]
     assert migration.use_transaction
 
@@ -126,17 +174,28 @@ def test_redriven_episode_index_is_a_transactional_partial_index() -> None:
     statement = bodies[0]
     assert statement.lstrip().upper().startswith("CREATE INDEX IF NOT EXISTS")
     assert "dead_letter_entries_redriven_source_idx" in statement
-    assert "(source_job_id)" in statement
-    assert "WHERE state = 'redriven'" in statement
     for forbidden in ("ALTER TABLE", "DROP INDEX", "CONCURRENTLY"):
         assert forbidden not in statement.upper()
 
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        shape = await _installed_index_shape(
+            conn, module_pg_schema.schema_name, "dead_letter_entries_redriven_source_idx"
+        )
+    finally:
+        await conn.close()
+    assert shape is not None, "the index the guard's redriven arm rides is missing"
+    assert shape["indisvalid"], dict(shape)
+    assert shape["is_partial"], dict(shape)
+    assert list(shape["key_columns"]) == ["source_job_id"], dict(shape)
 
-def test_exclusion_guard_file_is_catalog_only_and_qualified() -> None:
-    """52_02 installs both halves of the redrive/retry exclusion contract, one
-    invoker-rights function and trigger per side; every operator it evaluates
-    resolves through ``pg_catalog`` explicitly, in the function bodies and in
-    the WHEN clauses alike."""
+
+def test_exclusion_guard_file_is_catalog_only() -> None:
+    """52_02 installs both halves of the redrive/retry exclusion contract as
+    catalog-only statements (functions and triggers, no data or index work).
+    That the operators resolve through ``pg_catalog`` even under a hostile
+    ``search_path`` is pinned behaviourally by the decoy-search-path tests
+    below, not by re-asserting the SQL spelling here."""
     migration = {m.filename: m for m in discover()}[_EXCLUSION_GUARD_FILE]
     assert migration.use_transaction
 
@@ -148,20 +207,6 @@ def test_exclusion_guard_file_is_catalog_only_and_qualified() -> None:
         ), stripped.splitlines()[0]
 
     joined = "\n".join(bodies)
-    for fragment in (
-        "OPERATOR(pg_catalog.=)",
-        "OPERATOR(pg_catalog.<>)",
-        "ORDER BY dle.dead_letter_id",
-        "FOR UPDATE",
-        "RETURN NULL",
-        "BEFORE UPDATE OF status",
-        "BEFORE DELETE ON",
-        "dead_letter_source_retry_guard",
-        "dead_letter_redriven_hot_delete_guard",
-        "dead_letter_entries",
-        "__flow__",
-    ):
-        assert fragment in joined, fragment
     for forbidden in ("INSERT INTO", "DELETE FROM", "ALTER TABLE"):
         assert forbidden not in joined.upper(), forbidden
 
@@ -378,14 +423,18 @@ async def test_second_episode_opens_a_new_entry_at_the_same_attempt(
 # ── Migration structure: the prune-readiness round ────────────────────
 
 
-def test_source_hot_jobs_column_file_is_a_catalog_only_alter() -> None:
-    """52_03 adds the tri-state column without touching a row."""
+async def test_source_hot_jobs_column_file_is_a_catalog_only_alter(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """52_03 adds the tri-state column without touching a row: the file is a
+    metadata-only ALTER + COMMENT, and the installed column is a nullable
+    ``boolean`` with no default — the shape that makes the change
+    rewrite-free."""
     migration = {m.filename: m for m in discover()}[_SOURCE_HOT_JOBS_FILE]
     assert migration.use_transaction
 
     bodies = _statement_bodies(migration.render("taskq"))
     assert bodies[0].lstrip().upper().startswith("ALTER TABLE")
-    assert "ADD COLUMN IF NOT EXISTS source_in_hot_jobs boolean" in bodies[0]
     assert bodies[1].lstrip().upper().startswith("COMMENT ON COLUMN")
     joined = " ".join(" ".join(bodies).split()).upper()
     # A nullable column with no default is metadata-only: no rewrite, no scan,
@@ -393,9 +442,29 @@ def test_source_hot_jobs_column_file_is_a_catalog_only_alter() -> None:
     for forbidden in ("DEFAULT", "CREATE INDEX", "UPDATE ", "DELETE "):
         assert forbidden not in joined, forbidden
 
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        shape = await _installed_column_shape(
+            conn, module_pg_schema.schema_name, "dead_letter_entries", "source_in_hot_jobs"
+        )
+    finally:
+        await conn.close()
+    assert shape is not None, "the prune-readiness verdict column is missing"
+    assert (shape["data_type"], shape["is_nullable"], shape["column_default"]) == (
+        "boolean",
+        "YES",
+        None,
+    ), dict(shape)
 
-def test_prune_readiness_index_file_builds_the_two_candidate_indexes() -> None:
-    """52_04's predicates are the populations the two prune arms select."""
+
+async def test_prune_readiness_index_file_builds_the_two_candidate_indexes(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """52_04 builds the two candidate indexes transactionally, and both
+    installed indexes are VALID PARTIAL indexes keyed on ``closed_at`` —
+    the populations the two prune arms select. That the planner serves the
+    production prune statements from them is pinned at runtime by
+    ``tests/test_dlq_redrive_pg.py``'s plan tests."""
     migration = {m.filename: m for m in discover()}[_PRUNE_INDEX_FILE]
     assert migration.use_transaction
 
@@ -405,23 +474,37 @@ def test_prune_readiness_index_file_builds_the_two_candidate_indexes() -> None:
         assert body.lstrip().upper().startswith("CREATE INDEX IF NOT EXISTS")
     joined = " ".join(" ".join(bodies).split())
     assert "dead_letter_entries_closed_ready_prune_idx" in joined
-    assert "(closed_at) WHERE state IN ('discarded', 'source_reopened')" in joined
-    assert "OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)" in joined
     assert "dead_letter_entries_redriven_unverified_prune_idx" in joined
-    assert "(closed_at) WHERE state = 'redriven' AND source_in_hot_jobs IS NULL" in joined
     assert "CONCURRENTLY" not in joined.upper()
     assert "ALTER TABLE" not in joined.upper()
 
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        shapes = {
+            name: await _installed_index_shape(conn, module_pg_schema.schema_name, name)
+            for name in (
+                "dead_letter_entries_closed_ready_prune_idx",
+                "dead_letter_entries_redriven_unverified_prune_idx",
+            )
+        }
+    finally:
+        await conn.close()
+    for name, shape in shapes.items():
+        assert shape is not None, f"{name} is missing"
+        assert shape["indisvalid"], (name, dict(shape))
+        assert shape["is_partial"], (name, dict(shape))
+        assert list(shape["key_columns"]) == ["closed_at"], (name, dict(shape))
 
-def test_prune_readiness_trigger_file_is_catalog_only_and_qualified() -> None:
-    """52_05 installs two invoker-rights functions and their triggers, and
-    narrows 52_02's delete guard to the verdict it now maintains."""
+
+def test_prune_readiness_trigger_file_is_catalog_only() -> None:
+    """52_05 installs two invoker-rights functions and their triggers
+    (catalog-only, no data or index work) and narrows 52_02's delete guard.
+    The triggers' operator qualification under a hostile ``search_path`` is
+    pinned behaviourally by the decoy-search-path test below."""
     migration = {m.filename: m for m in discover()}[_PRUNE_TRIGGER_FILE]
     assert migration.use_transaction
 
     bodies = _statement_bodies(migration.render("taskq"))
-    kinds = [body.lstrip().upper().split(" ", 3)[:3] for body in bodies]
-    assert [kind[:2] for kind in kinds[:1]] == [["CREATE", "OR"]]
     for body in bodies:
         stripped = body.lstrip().upper()
         assert stripped.startswith(
@@ -429,20 +512,6 @@ def test_prune_readiness_trigger_file_is_catalog_only_and_qualified() -> None:
         ), stripped.splitlines()[0]
 
     joined = " ".join(" ".join(bodies).split())
-    for fragment in (
-        "OPERATOR(pg_catalog.=)",
-        "ORDER BY dle.dead_letter_id",
-        "FOR UPDATE",
-        "RETURN NULL",
-        "IS DISTINCT FROM FALSE",
-        "AFTER DELETE ON",
-        "BEFORE INSERT OR UPDATE OF state",
-        "BEFORE DELETE ON",
-        "dead_letter_source_deleted_unblock",
-        "dead_letter_redriven_hot_source_stamp",
-        "dead_letter_redriven_hot_delete_guard",
-    ):
-        assert fragment in joined, fragment
     # Catalog-only: no data statement and no index work in this file.
     for forbidden in ("ALTER TABLE", "CREATE INDEX", "DROP INDEX", "DROP COLUMN"):
         assert forbidden not in joined.upper(), forbidden

@@ -70,6 +70,12 @@ _LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
         "_dead_letter_oldest_age_gauge",
         "s",
     ),
+    ("taskq.jobs.dead_letter_prune_backlog", "_dead_letter_prune_backlog_gauge", "1"),
+    (
+        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+        "_dead_letter_oldest_prune_eligible_age_gauge",
+        "s",
+    ),
     (
         "taskq.maintenance_leader.lease_expires_in_seconds",
         "_leader_lease_expires_in_seconds_gauge",
@@ -91,6 +97,10 @@ _CALLBACKS: dict[str, str] = {
     "taskq.jobs.stranded": "_observe_stranded_jobs",
     "taskq.jobs.dead_letter_depth": "_observe_dead_letter_depth",
     "taskq.jobs.dead_letter_oldest_age_seconds": "_observe_dead_letter_oldest_age",
+    "taskq.jobs.dead_letter_prune_backlog": "_observe_dead_letter_prune_backlog",
+    "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds": (
+        "_observe_dead_letter_oldest_prune_eligible_age"
+    ),
     "taskq.maintenance_leader.lease_expires_in_seconds": "_observe_leader_lease_expires_in_seconds",
 }
 
@@ -168,6 +178,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_run_reservations_cache(live=0, reclaimable=0, oldest_reclaimable_age_seconds=0.0)
     obs_mod.update_stranded_jobs_cache({})
     obs_mod.update_dead_letter_cache(None, None)
+    obs_mod.update_dead_letter_prune_backlog_cache(None, None)
     otel_mod.clear_leader_lease_expires_in_seconds()
 
 
@@ -189,6 +200,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     )
     obs_mod.update_stranded_jobs_cache({("ghost_actor", "no_actor_config"): 2})
     obs_mod.update_dead_letter_cache(4, 90.0)
+    obs_mod.update_dead_letter_prune_backlog_cache({"ready": 2, "unverified": 1}, 3_600.0)
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
 
     # Sanity: while leading, the values are exported.
@@ -205,6 +217,13 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     assert [p.value for p in _points(reader, "taskq.jobs.stranded")] == [2]
     assert [p.value for p in _points(reader, "taskq.jobs.dead_letter_depth")] == [4]
     assert [p.value for p in _points(reader, "taskq.jobs.dead_letter_oldest_age_seconds")] == [90.0]
+    assert sorted(p.value for p in _points(reader, "taskq.jobs.dead_letter_prune_backlog")) == [
+        1,
+        2,
+    ]
+    assert [
+        p.value for p in _points(reader, "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds")
+    ] == [3_600.0]
     assert [
         p.value for p in _points(reader, "taskq.maintenance_leader.lease_expires_in_seconds")
     ] == [30.0]

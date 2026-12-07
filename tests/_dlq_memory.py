@@ -25,6 +25,18 @@ def make_backend() -> InMemoryBackend:
     return backend
 
 
+def evict_hot_source_job(backend: InMemoryBackend, job_id: JobId) -> None:
+    """Remove one source job from the twin's hot store.
+
+    The in-memory mirror of a source row leaving hot ``jobs`` on PostgreSQL
+    (an archive move, a prune, or an operator's delete). No public backend
+    seam removes a row, so the dead-letter suites reach into the private
+    store through this one helper instead of repeating the access at every
+    call site.
+    """
+    backend._jobs.pop(job_id, None)  # pyright: ignore[reportPrivateUsage]  # Why: the twin's hot store is the only representation of "still in jobs"; there is no public removal seam to use instead.
+
+
 def args(
     *,
     metadata: dict[str, object] | None = None,

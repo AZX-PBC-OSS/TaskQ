@@ -96,6 +96,7 @@ __all__ = [
     "record_consumed_message",
     "record_cron_failure",
     "record_cron_skipped_slots",
+    "record_dead_letter_classified",
     "record_deadline_exceeded_swept",
     "record_dispatch_duration",
     "record_election_attempt",
@@ -137,6 +138,7 @@ __all__ = [
     "update_chain_barriers_armed_cache",
     "update_cron_slots_behind",
     "update_dead_letter_cache",
+    "update_dead_letter_prune_backlog_cache",
     "update_disabled_schedules_count",
     "update_heartbeat_consecutive_failures",
     "update_jobs_retry_headroom_cache",
@@ -3967,6 +3969,135 @@ _dead_letter_oldest_age_gauge = get_meter().create_observable_gauge(
     ),
     unit="s",
     callbacks=[_observe_dead_letter_oldest_age],
+)
+
+
+_dead_letter_classified = get_meter().create_counter(
+    "taskq.jobs.dead_letter_classified",
+    description=(
+        "Legacy dead-letter episodes the closed-episode prune resolved to a "
+        "source_in_hot_jobs verdict, by verdict: 'prune_ready' (the source "
+        "row has left hot jobs, so the episode is deleted this batch) or "
+        "'retained' (the source is still hot, so the episode is parked TRUE "
+        "and stays out of both candidate indexes until the source leaves). "
+        "Counted only after the prune's transaction commits, so a rolled-"
+        "back batch never reports progress. A steady 'retained' rate beside "
+        "a taskq.jobs.dead_letter_prune_backlog{state='unverified'} that "
+        "never falls is a legacy estate draining at the batch bound; a "
+        "'retained' rate with no falling backlog is episodes whose sources "
+        "never leave hot jobs. The verdicts are the code-fixed pair "
+        "'prune_ready' / 'retained'."
+    ),
+    unit="1",
+)
+
+
+def record_dead_letter_classified(verdict: Literal["retained", "prune_ready"], count: int) -> None:
+    """Count legacy episodes one prune batch resolved, by verdict.
+
+    Unconditional (not gated by ``_otel_enabled``), for the same reason as
+    :func:`record_reclaimed_jobs`: classification is a maintenance-loop
+    outcome that must be visible even when OTel exporters are off. Recorded
+    aggregated per verdict after the prune's transaction, from the batch's
+    classified row set.
+    """
+    try:
+        _dead_letter_classified.add(count, {"verdict": verdict})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.jobs.dead_letter_classified"
+        )
+
+
+# The prune-readiness backlog, sampled by the leader in the same queue-depth
+# tick as the open dead-letter pair but on its own statement: 'ready' counts
+# aged closed episodes the dlq_prune sweep may delete (discarded /
+# source_reopened, or redriven with the source gone), 'unverified' the aged
+# legacy rows whose verdict is still NULL. The open-triage pair cannot tell
+# an operator the prune is falling behind — depth 0 with a growing ready
+# backlog is a prune that has stopped while the queue looks worked — which
+# is exactly the silence this pair closes.
+_dead_letter_prune_backlog_cache: dict[str, int] = {}
+_dead_letter_oldest_prune_eligible_age_seconds: float | None = None
+
+
+def update_dead_letter_prune_backlog_cache(
+    counts: Mapping[str, int] | None, oldest_age_seconds: float | None
+) -> None:
+    """Replace the closed-episode prune-backlog sample (copy-on-write, like
+    the sibling gauge caches: the OTel reader thread iterates them while the
+    leader writes them).
+
+    Both operands come from ONE statement in the leader's queue-depth tick,
+    so the counts and the age describe the same instant. Each count is a
+    LOWER BOUND at saturation: the sampler reads at most
+    ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1`` rows per state through that state's
+    ``01.00.52_04`` partial index, so a deep backlog still costs one tick
+    O(cap) per state and the gauge reads ``cap + 1`` at or above that bound.
+
+    ``None`` for *counts* means the sample did not happen (dlq_prune
+    disabled, demotion, a failed read, or an earlier queue-read failure):
+    every state's series goes stale rather than exporting a healthy-looking
+    zero, the same empty-not-zero discipline the open pair follows. A
+    non-None mapping with ``oldest_age_seconds`` ``None`` is the honest
+    "nothing is prune-eligible yet" state — there is no age to report.
+    """
+    global _dead_letter_prune_backlog_cache, _dead_letter_oldest_prune_eligible_age_seconds
+    _dead_letter_prune_backlog_cache = {} if counts is None else dict(counts)
+    _dead_letter_oldest_prune_eligible_age_seconds = oldest_age_seconds
+
+
+def _observe_dead_letter_prune_backlog(options: CallbackOptions) -> Iterable[Observation]:
+    for state, count in _dead_letter_prune_backlog_cache.items():
+        yield Observation(count, {"state": state})
+
+
+def _observe_dead_letter_oldest_prune_eligible_age(
+    options: CallbackOptions,
+) -> Iterable[Observation]:
+    if _dead_letter_oldest_prune_eligible_age_seconds is not None:
+        yield Observation(_dead_letter_oldest_prune_eligible_age_seconds)
+
+
+_dead_letter_prune_backlog_gauge = get_meter().create_observable_gauge(
+    name="taskq.jobs.dead_letter_prune_backlog",
+    description=(
+        "Aged closed dead-letter episodes the dlq_prune sweep owes a delete, "
+        "by state: 'ready' (discarded / source_reopened, or redriven with the "
+        "source gone from hot jobs — deletable on the next sweep tick) or "
+        "'unverified' (a pre-01.00.52 row whose source_in_hot_jobs verdict is "
+        "still NULL, resolved in bounded batches; a classification-only batch "
+        "ends that tick's drain). Sampled by "
+        "the leader with taskq.queue.depth. Bounded: each state reads at most "
+        f"{DEAD_LETTER_DEPTH_SAMPLE_CAP + 1} rows through its own 01.00.52_04 "
+        "partial index, so the value saturates there and a value of "
+        f"{DEAD_LETTER_DEPTH_SAMPLE_CAP + 1} means at least that many. Absent "
+        "when the closed-episode retention is disabled (zero means off), on "
+        "demotion, or when the read fails — counted under "
+        'sweep_name="dead_letter" beside the open pair. Read beside '
+        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds: a backlog "
+        "that never falls beside an age that climbs is a prune that has "
+        "stopped, not a queue that is worked."
+    ),
+    unit="1",
+    callbacks=[_observe_dead_letter_prune_backlog],
+)
+
+_dead_letter_oldest_prune_eligible_age_gauge = get_meter().create_observable_gauge(
+    name="taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+    description=(
+        "Age in seconds of the OLDEST episode the dlq_prune sweep owes work "
+        "(statement_timestamp() - the oldest aged closed_at across both "
+        "candidate states), from the same sample as "
+        "taskq.jobs.dead_letter_prune_backlog. Exact and computed on the "
+        "database clock. Absent - no data point - when nothing is yet "
+        "prune-eligible (no age to report, the empty-not-zero convention), "
+        "when the closed-episode retention is disabled, on demotion, or when "
+        "the read fails. A climbing age beside a backlog that never falls is "
+        "a prune sweep that is not landing."
+    ),
+    unit="s",
+    callbacks=[_observe_dead_letter_oldest_prune_eligible_age],
 )
 
 

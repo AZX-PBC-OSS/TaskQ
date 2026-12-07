@@ -986,10 +986,13 @@ hot-source `'redriven'` row — including legacy rows whose verdict is still
 window can still be filled by retained rows, so its prune reports `0` and its
 drain stops until those sources leave hot `jobs` or it is upgraded: it stays
 index-served and safe, but only a `01.00.52` leader gets the starvation-free
-ready window. A `01.00.52` leader running briefly against a schema that has not
-applied this round warns once per tick (`UndefinedColumnError` is in the
-`dlq_prune` tolerance set) instead of counting toward the fatal
-unexpected-error streak.
+ready window. A worker on this release cannot run against a schema that has
+not applied the round at all: boot refuses to start while any `pre`-phase
+migration is pending, so the "leader prunes a column that does not exist"
+state is not reachable through a rolling deploy. If schema drift or a broken
+half-revert produces a missing table or column after boot, the `dlq_prune`
+sweep counts it toward the deliberately-fatal unexpected-error streak instead
+of warning per tick with pruning silently disabled.
 
 **Lock behaviour, stated honestly.** Every object this round adds lives on
 `dead_letter_entries` (a plain rowstore table, never a TimescaleDB hypertable,
@@ -1004,15 +1007,28 @@ a catalog-only trigger install:
   `ACCESS EXCLUSIVE` on the table: no row is rewritten, no index built, no
   table scanned.
 - `01.00.52_02` and `01.00.52_05`'s `pre` file create or replace functions and
-  install triggers. Both are catalog writes; each `CREATE TRIGGER` takes a brief
-  `SHARE ROW EXCLUSIVE` lock on its target (`01.00.52_02` on `jobs` and
-  `dead_letter_entries`, `01.00.52_05` on both again), and neither table is
+  install triggers. Both are catalog writes; each file first runs
+  `DROP TRIGGER IF EXISTS` on the triggers it reinstalls, and a `DROP TRIGGER`
+  takes a brief `ACCESS EXCLUSIVE` lock on the target table (`jobs` for the
+  retry guard, `dead_letter_entries` for the episode triggers) in the same
+  transaction as the `CREATE TRIGGER` that follows it (`SHARE ROW EXCLUSIVE`),
+  with the whole wait bounded by `ddl_lock_timeout`. Neither table is
   scanned or rewritten.
 - `01.00.52_05`'s `post` file carries `-- taskq:no-transaction`
   (`DROP INDEX CONCURRENTLY` takes `ShareUpdateExclusive`, never blocks
   writers, and waits only on transactions holding a lock on the table or index).
   It is a single statement, so nothing earlier can commit independently, and
   `IF EXISTS` makes a re-run after an interrupted drop idempotent.
+
+One of these locks is durable, not a one-time migration cost:
+`dead_letter_source_deleted_unblock` fires on every row `DELETE` from `jobs`
+that leaves a terminal status, for the lifetime of the round. Each firing runs
+one bounded `BitmapOr` index probe on `dead_letter_entries` (the `'open'` and
+`'redriven'` partial indexes) and stamps matching episodes, so terminal-row
+deletes — including every row of an archive or prune batch — carry that small
+per-row cost permanently; a row with no episode pays the probe and matches
+nothing. `TRUNCATE jobs` fires no row triggers and bypasses this maintenance
+entirely.
 
 Pre-build DDL for a large live `dead_letter_entries` (substitute the schema).
 Run it out of band and each migration's `IF NOT EXISTS` becomes a no-op. Every
@@ -1048,9 +1064,12 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_unverified_
 An interrupted `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index that
 `IF NOT EXISTS` would accept by name; check for one before retrying.
 
-Revert DDL, per migration (each file's header repeats it). For a whole-round
-revert, use this dependency order; dropping the column before its dependent
-triggers or indexes would fail:
+Revert DDL, per migration (each file's header repeats it). Run these
+statements **individually in autocommit mode** — never wrapped in `psql -1`
+or an explicit `BEGIN`/`COMMIT` transaction: the block contains `CREATE INDEX
+CONCURRENTLY` and `DROP INDEX CONCURRENTLY`, which refuse to run inside a
+transaction. For a whole-round revert, use this dependency order; dropping
+the column before its dependent triggers or indexes would fail:
 
 ```sql
 -- 01.00.52_05:post
@@ -1097,8 +1116,9 @@ prune runs again, or revert the whole round together.
 `source_in_hot_jobs IS NULL`. Each prune call resolves at most `batch_size` of
 them — deleting the ones whose source is already gone and stamping the rest
 `TRUE`, which takes them out of both candidate indexes until the source leaves
-hot `jobs` — so the backlog drains a bounded batch per tick rather than in one
-unbounded pass.
+hot `jobs`. Each call is bounded; when it deletes rows, the leader's bounded
+drain can classify another batch in the same tick, while a classification-only
+call returns zero deleted rows and ends that tick's drain.
 
 **Verifying:**
 

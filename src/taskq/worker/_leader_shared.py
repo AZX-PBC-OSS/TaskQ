@@ -401,6 +401,68 @@ _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE = (
     "WHERE state = 'open')))::float8 AS oldest_age_seconds"
 )
 
+#: The closed-episode prune backlog, one statement so the two states and the
+#: oldest age describe the same moment (``$1`` is
+#: ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1``, ``$2`` the closed-episode retention).
+#:
+#: Deliberately its own statement, not folded into the open sample above: the
+#: open pair is the triage queue every deployment owes, while this pair reads
+#: 01.00.52's verdict column and the retention parameter — folding them would
+#: blank out ``TaskQDeadLetterDepthHigh`` / ``TaskQDeadLetterAgeHigh`` whenever
+#: this additional read failed (for example, on post-boot schema drift).
+#:
+#: Each count arm rides its own 01.00.52_04 partial index and stops at the
+#: ``LIMIT``, so a deep backlog costs one tick O(cap) per state and the gauge
+#: saturates at ``cap + 1``. The ``ORDER BY closed_at`` mirrors the prune's
+#: own candidate window (oldest first), and the state predicates are repeated
+#: from the index definitions exactly: the planner can only use a partial
+#: index when it proves this query's quals imply its predicate, so the two
+#: must stay the same expression (the lockstep note
+#: ``backend/_dlq.py::_prune_ready_sql`` carries).
+#:
+#: The age arm is ``LEAST`` over two bare ``min(closed_at)`` scalar
+#: subqueries — the MIN/MAX index optimization only applies to a bare
+#: aggregate target — so each is one index tuple. ``LEAST`` ignores NULL
+#: operands and returns NULL when both populations are empty, which the
+#: caller publishes as no data point: "nothing is owed a prune" is the
+#: absent state, never a fabricated age (the empty-not-zero convention the
+#: open pair follows).
+_QUERY_DEAD_LETTER_PRUNE_BACKLOG_SQL_TEMPLATE = (
+    "SELECT "
+    "(SELECT count(*) FROM ("
+    'SELECT 1 FROM "{schema}".dead_letter_entries '
+    "WHERE ("
+    "state IN ('discarded', 'source_reopened') "
+    "OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)"
+    ") "
+    "AND closed_at IS NOT NULL "
+    "AND closed_at < statement_timestamp() - $2::interval "
+    "ORDER BY closed_at "
+    "LIMIT $1) AS capped) AS ready, "
+    "(SELECT count(*) FROM ("
+    'SELECT 1 FROM "{schema}".dead_letter_entries '
+    "WHERE state = 'redriven' "
+    "AND source_in_hot_jobs IS NULL "
+    "AND closed_at IS NOT NULL "
+    "AND closed_at < statement_timestamp() - $2::interval "
+    "ORDER BY closed_at "
+    "LIMIT $1) AS capped) AS unverified, "
+    "EXTRACT(EPOCH FROM (statement_timestamp() - LEAST("
+    "(SELECT min(closed_at) FROM "
+    '"{schema}".dead_letter_entries '
+    "WHERE ("
+    "state IN ('discarded', 'source_reopened') "
+    "OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)"
+    ") "
+    "AND closed_at < statement_timestamp() - $2::interval), "
+    "(SELECT min(closed_at) FROM "
+    '"{schema}".dead_letter_entries '
+    "WHERE state = 'redriven' "
+    "AND source_in_hot_jobs IS NULL "
+    "AND closed_at < statement_timestamp() - $2::interval)"
+    ")))::float8 AS oldest_age_seconds"
+)
+
 # Explicit (not `j.*` / `ja.*`) column lists for the jobs -> jobs_archive and
 # job_attempts -> job_attempts_archive INSERTs below. `jobs_archive` mirrors
 # every `jobs` column plus two archive-only trailing columns (archived_at,

@@ -328,6 +328,28 @@ async def test_redrive_reads_the_archived_source(
     clone = await backend.get(outcome.redriven_job_id)
     assert clone is not None and clone.status == "pending" and clone.attempt == 0
 
+    # Archiving already verified the source absent. Redriving from the archive
+    # must preserve that verdict rather than retaining the closed episode
+    # forever behind a fresh hot-jobs probe.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert (
+            await _episode_verdict(conn, module_pg_schema.schema_name, entry.dead_letter_id)
+        ) == (
+            "redriven",
+            False,
+        )
+        await age_closed_episodes(
+            conn,
+            module_pg_schema.schema_name,
+            age=timedelta(days=10),
+            dead_letter_ids=[entry.dead_letter_id],
+        )
+    finally:
+        await conn.close()
+    assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await backend.get_dead_letter(entry.dead_letter_id) is None
+
 
 async def test_redrive_fails_closed_when_the_source_is_gone(
     clean_jobs_app: JobsApp,
@@ -1051,11 +1073,15 @@ async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_ro
         await conn.close()
 
     counts: list[int] = []
-    while True:
+    # Bounded so a drain that never reaches an empty batch fails here with
+    # the collected counts instead of hanging until the suite timeout.
+    for _ in range(10):
         deleted = await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=3)
         counts.append(deleted)
         if deleted == 0:
             break
+    else:
+        pytest.fail(f"the prune drain never reached an empty batch: {counts}")
     assert counts == [3, 1, 0], (
         "every batch must reach eligible rows, oldest first, and the drain must not "
         f"stop on an empty batch while any remain: {counts}"
@@ -1275,6 +1301,76 @@ async def test_unblock_survives_a_redrive_holding_the_episode_rows_lock(
             "redriven",
             False,
         ), "the delete's unblock wakeup must land after the redrive's TRUE stamp"
+    finally:
+        await conn.close()
+
+
+async def test_unblock_trigger_probes_dead_letter_entries_once_per_deleted_job(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Deleting a terminal job executes ONE statement against dead_letter_entries.
+
+    The AFTER DELETE trigger runs per deleted terminal row in ``jobs``,
+    including archive/prune batches where most rows have no episode. Folding
+    ordered episode locking and the ``source_in_hot_jobs = FALSE`` update into
+    a single statement avoids paying two indexed lookups on every deleted row.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    redriven_source_id, episode_id, _clone_id = await _redrive_failed_job(backend, worker_id)
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        no_episode_source_id = await _seed_terminal_source(conn, schema, status="succeeded")
+
+        await conn.execute("LOAD 'auto_explain'")
+        await conn.execute("SET auto_explain.log_nested_statements = on")
+        await conn.execute("SET auto_explain.log_min_duration = 0")
+        await conn.execute("SET auto_explain.log_format = 'json'")
+        await conn.execute("SET client_min_messages = 'log'")
+
+        dle_plans: list[dict[str, Any]] = []
+
+        def _capture_dle_plan(_conn: Any, msg: Any) -> None:
+            text = str(msg.message)
+            if "plan:\n" not in text:
+                return
+            payload = json.loads(text.split("plan:\n", 1)[1])
+            plan = payload.get("Plan")
+            if isinstance(plan, dict) and any(
+                node.get("Relation Name") == "dead_letter_entries" for node in _plan_nodes(plan)
+            ):
+                dle_plans.append(payload)
+
+        conn.add_log_listener(_capture_dle_plan)
+
+        # Case 1: terminal source job with a hot 'redriven' episode.
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            redriven_source_id,
+        )
+        delete_with_episode_plans = list(dle_plans)
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", False)
+        assert len(delete_with_episode_plans) == 1, (
+            "unblock_dead_letter_source_delete must lock and update dead_letter_entries "
+            f"in one statement per deleted job, got {len(delete_with_episode_plans)}: "
+            f"{[p.get('Query Text') for p in delete_with_episode_plans]}"
+        )
+
+        # Case 2: terminal job with no dead-letter episode (the common archive/prune case).
+        dle_plans.clear()
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            no_episode_source_id,
+        )
+        assert len(dle_plans) == 1, (
+            "deleting a terminal job with no episode must execute at most one "
+            f"dead_letter_entries probe, got {len(dle_plans)}: "
+            f"{[p.get('Query Text') for p in dle_plans]}"
+        )
     finally:
         await conn.close()
 
@@ -1865,7 +1961,13 @@ async def _wait_for_relation_waiter(
     schema: str,
     relation: str,
 ) -> None:
-    """Block until a session queues for a lock on one relation."""
+    """Block until a session queues for a lock on one relation.
+
+    The database filter keeps a co-tenant database on a shared cluster from
+    satisfying the barrier: ``pg_locks`` lists ungranted relation locks from
+    every database, so without it another tenant's waiter on an identically
+    named relation would release this barrier early.
+    """
     async with asyncio.timeout(_BARRIER_TIMEOUT_S):
         while True:
             waiting = await monitor.fetchval(
@@ -1875,6 +1977,8 @@ async def _wait_for_relation_waiter(
                 JOIN pg_class c ON c.oid = l.relation
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 WHERE n.nspname = $1 AND c.relname = $2
+                  AND l.database = (SELECT oid FROM pg_database
+                                     WHERE datname = current_database())
                   AND l.locktype = 'relation' AND NOT l.granted
                 """,
                 schema,

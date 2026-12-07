@@ -218,6 +218,21 @@ _NAME_MAP: list[tuple[str, str, str]] = [
         "gauge",
     ),  # ends in the unit word "seconds"
     (
+        "taskq.jobs.dead_letter_classified",
+        "taskq_jobs_dead_letter_classified_total",
+        "counter",
+    ),
+    (
+        "taskq.jobs.dead_letter_prune_backlog",
+        "taskq_jobs_dead_letter_prune_backlog",
+        "gauge",
+    ),
+    (
+        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+        "taskq_jobs_dead_letter_oldest_prune_eligible_age_seconds",
+        "gauge",
+    ),  # ends in the unit word "seconds"
+    (
         "taskq.jobs.caller_page_deferrals",
         "taskq_jobs_caller_page_deferrals_total",
         "counter",
@@ -465,6 +480,19 @@ def _populate_all_instruments(meter: Any) -> None:
         "taskq.jobs.dead_letter_oldest_age_seconds",
         unit="s",
         callbacks=[lambda _: [Observation(120.0)]],
+    )
+    meter.create_counter("taskq.jobs.dead_letter_classified", unit="1").add(
+        1, {"verdict": "prune_ready"}
+    )
+    meter.create_observable_gauge(
+        "taskq.jobs.dead_letter_prune_backlog",
+        unit="1",
+        callbacks=[lambda _: [Observation(2, {"state": "ready"})]],
+    )
+    meter.create_observable_gauge(
+        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+        unit="s",
+        callbacks=[lambda _: [Observation(3600.0)]],
     )
     meter.create_counter("taskq.jobs.caller_page_deferrals", unit="{row}").add(1, {"actor": "a"})
     meter.create_counter("taskq.workflows.chain_barrier.settled", unit="1").add(

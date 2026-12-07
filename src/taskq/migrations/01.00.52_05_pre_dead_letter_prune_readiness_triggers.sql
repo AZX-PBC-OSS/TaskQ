@@ -7,10 +7,10 @@
 -- WHY. 01.00.52_03 records, per closed episode, whether its source job is
 -- still in the hot jobs table, and 01.00.52_04's prune indexes read that
 -- verdict. The verdict has to be maintained where every writer meets it: the
--- jobs table (any delete, including an archive move and an operator's raw
--- SQL) and the episode table (any redrive, old binary or new). Keeping it in
--- application code would leave the other writers, and every rolling-deploy
--- binary, able to break it.
+-- jobs table (any row DELETE, including an archive move and an operator's
+-- raw SQL) and the episode table (any redrive, old binary or new). Keeping
+-- it in application code would leave the other writers, and every
+-- rolling-deploy binary, able to break it.
 --
 -- THE TWO WRITERS
 -- ----------------
@@ -98,20 +98,28 @@ RETURNS pg_catalog.trigger
 LANGUAGE plpgsql
 AS $unblock$
 BEGIN
-    PERFORM dle.dead_letter_id
-    FROM "{schema}".dead_letter_entries AS dle
-    WHERE dle.source_job_id OPERATOR(pg_catalog.=) OLD.id
-      AND (
-          dle.state OPERATOR(pg_catalog.=) 'open'
-          OR dle.state OPERATOR(pg_catalog.=) 'redriven'
-      )
-      AND dle.source_in_hot_jobs IS DISTINCT FROM FALSE
-    ORDER BY dle.dead_letter_id
-    FOR UPDATE;
-
+    -- One statement, not a locking probe followed by an UPDATE: the ordered
+    -- episode lock and the FALSE stamp share one snapshot (a row that turns
+    -- 'redriven' while this waits is stamped by the EvalPlanQual re-check,
+    -- never outside dead_letter_id order), and a deleted terminal row with
+    -- no episode - the archive/prune majority - pays one index probe, not
+    -- two. An empty locked CTE skips the inner primary-key lookups entirely.
+    WITH locked AS (
+        SELECT dle.dead_letter_id
+        FROM "{schema}".dead_letter_entries AS dle
+        WHERE dle.source_job_id OPERATOR(pg_catalog.=) OLD.id
+          AND (
+              dle.state OPERATOR(pg_catalog.=) 'open'
+              OR dle.state OPERATOR(pg_catalog.=) 'redriven'
+          )
+          AND dle.source_in_hot_jobs IS DISTINCT FROM FALSE
+        ORDER BY dle.dead_letter_id
+        FOR UPDATE
+    )
     UPDATE "{schema}".dead_letter_entries AS dle
     SET source_in_hot_jobs = FALSE
-    WHERE dle.source_job_id OPERATOR(pg_catalog.=) OLD.id
+    FROM locked
+    WHERE dle.dead_letter_id OPERATOR(pg_catalog.=) locked.dead_letter_id
       AND (
           dle.state OPERATOR(pg_catalog.=) 'open'
           OR dle.state OPERATOR(pg_catalog.=) 'redriven'

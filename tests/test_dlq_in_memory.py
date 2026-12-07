@@ -14,6 +14,8 @@ from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
 
+import pytest
+
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ErrorInfo, JobId
 from taskq.dlq import DeadLetterFilter
@@ -27,6 +29,9 @@ from ._dlq_memory import (
 )
 from ._dlq_memory import (
     entry_for as _entry_for,
+)
+from ._dlq_memory import (
+    evict_hot_source_job as _evict_hot_source_job,
 )
 from ._dlq_memory import (
     failed_job as _failed_job,
@@ -184,7 +189,9 @@ async def test_redrive_refusals_and_unavailable_source() -> None:
     deadline_entry = await _entry_for(backend, deadline_job)
     missing_job, _ = await _failed_job(backend)
     missing_entry = await _entry_for(backend, missing_job)
-    backend._jobs.pop(missing_job, None)  # pyright: ignore[reportPrivateUsage]  # Why: simulates the archive expiry that leaves only the entry.
+    _evict_hot_source_job(
+        backend, missing_job
+    )  # simulates the archive expiry that leaves only the entry.
     assert batch_entry.source_job_id == batch_job
 
     assert (
@@ -442,7 +449,7 @@ async def test_prune_retains_a_redriven_episode_while_its_source_is_queued() -> 
     assert await backend.retry_job(source) is False
 
     # The source leaves the hot store, so nothing can re-pend it any more.
-    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: the hot store is where "left hot jobs" happens; no public seam removes a row.
+    _evict_hot_source_job(backend, source)
     assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
     assert await backend.get_dead_letter(entry.dead_letter_id) is None
 
@@ -464,7 +471,7 @@ async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_ro
     source, _ = await _failed_job(backend, queue="unblocked_old")
     entry = await _single_open_entry(backend)
     assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
-    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: same as above.
+    _evict_hot_source_job(backend, source)
     eligible.append(entry.dead_letter_id)
 
     retained: list[tuple[JobId, UUID]] = []
@@ -485,16 +492,20 @@ async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_ro
     source, _ = await _failed_job(backend, queue="unblocked_new")
     entry = await _single_open_entry(backend)
     assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
-    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: same as above.
+    _evict_hot_source_job(backend, source)
     eligible.append(entry.dead_letter_id)
 
     at(30)
     counts: list[int] = []
-    while True:
+    # Bounded so a drain that never reaches an empty batch fails here with
+    # the collected counts instead of hanging until the suite timeout.
+    for _ in range(10):
         deleted = await backend.prune_closed_dead_letters(timedelta(days=5), batch_size=3)
         counts.append(deleted)
         if deleted == 0:
             break
+    else:
+        pytest.fail(f"the prune drain never reached an empty batch: {counts}")
     assert counts == [3, 1, 0], (
         "retained rows must never fill the window: every batch reaches eligible "
         f"rows until none remain, got {counts}"

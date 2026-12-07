@@ -200,6 +200,7 @@ _INSTRUMENTS: tuple[tuple[str, str, str, str], ...] = (
     ("_archived_jobs", "taskq.archived.jobs", "counter", "1"),
     ("_expired_archive_jobs", "taskq.expired_archive.jobs", "counter", "1"),
     ("_error_reporter_failures", "taskq.error_reporter.failures", "counter", "1"),
+    ("_dead_letter_classified", "taskq.jobs.dead_letter_classified", "counter", "1"),
 )
 
 
@@ -621,7 +622,8 @@ def test_remaining_emit_sites_record_their_exact_documented_labels(
     """The single-instrument emit sites whose labels had no pin: the
     pool-acquire histogram, the corrupt-dispatch-row counter, the
     queue-wait histogram, the ratelimit dependency-failure counter, and
-    the keyed-reclaim drain trio (failure / duration / rows).
+    the keyed-reclaim drain trio (failure / duration / rows), and the
+    dead-letter classification counter.
 
     Regression caught: each attribute dict is compared EXACTLY - a new
     unbounded label value (a queue name skipping ``_bounded_queue``), a
@@ -636,6 +638,7 @@ def test_remaining_emit_sites_record_their_exact_documented_labels(
     otel_mod.record_reservation_reclaim_drain_failure("TimeoutError")
     otel_mod.record_reservation_reclaim_drain_duration(0.75)
     otel_mod.record_reservation_reclaim_drain_rows(7)
+    otel_mod.record_dead_letter_classified("prune_ready", 3)
 
     acquire_points = histogram_points(meter_reader, "taskq.dispatch.pool_acquire_duration")
     assert len(acquire_points) == 1
@@ -666,6 +669,14 @@ def test_remaining_emit_sites_record_their_exact_documented_labels(
     assert len(drain_rows) == 1
     assert drain_rows[0].attributes == {}, "the rows counter carries no labels"
     assert drain_rows[0].value == 7
+
+    classified = counter_data_points(meter_reader, "taskq.jobs.dead_letter_classified")
+    assert len(classified) == 1
+    assert classified[0].attributes == {"verdict": "prune_ready"}, (
+        "the classification counter's only label is the code-fixed verdict pair; "
+        "anything else spills episode identity into the metric store"
+    )
+    assert classified[0].value == 3
 
 
 def test_reservation_reclaim_heal_failure_records_its_exact_label(
