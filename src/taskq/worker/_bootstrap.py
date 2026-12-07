@@ -30,6 +30,7 @@ import structlog
 
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
+    RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
     close_pool_bounded,
     close_provider_bounded,
     worst_case_teardown_tail,
@@ -1495,6 +1496,7 @@ def _emit_startup_warnings(settings: WorkerSettings) -> None:
             cancellation_grace_period=settings.cancellation_grace_period,
             cleanup_grace_period=settings.cleanup_grace_period,
             close_tail_seconds=worst_case_teardown_tail(),
+            rate_limit_cleanup_tail_seconds=RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
             remedy=(
                 "Set the pod/container termination grace to at least "
                 f"{settings.worst_case_shutdown_seconds}s (Kubernetes "

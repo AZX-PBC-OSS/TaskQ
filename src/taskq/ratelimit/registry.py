@@ -8,8 +8,14 @@ the ``acquire()`` async context manager for non-job code.
 and-composition (``acquire_for_actor`` / ``release_for_actor``) implements
 reservations first in declaration order, then
 rate limits in declaration order; rollback on failure in reverse acquisition
-order; best-effort release with per-handle error catching; post-actor release
-where reservation slots are released but rate-limit tokens are consumed
+order; bounded, cancellation-safe release where each handle gets one attempt
+from a shared per-composition cleanup envelope (per-handle failures logged
+and counted, siblings still released); recovery of
+an acquire that commits while its caller is being cancelled (bounded
+settlement against the same envelope, its handle joins the rollback, a hung
+acquire reported as ``ratelimit-cancel-inflight-timeout``, a settled store
+error as ``ratelimit-cancel-inflight-error``); post-actor
+release where reservation slots are released but rate-limit tokens are consumed
 permanently. Both ``reservations`` and ``rate_limits`` entries may be plain
 names (statically pre-registered) or :class:`KeyedReservationRef` /
 :class:`KeyedRateLimitRef` instances that lazily materialize a per-key
@@ -56,15 +62,18 @@ Over-acquisition window on rollback failure:
 """
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Final, TypeVar
 
 import structlog
 from pydantic import BaseModel, ValidationError
 
+from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS
 from taskq._validation import CURRENT_PAYLOAD_SCHEMA_VER
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the eviction drain and the fleet sweep must agree exactly on which rows still hold consumed quota, one predicate, no second hand-maintained copy.
     _no_consumed_quota_sql,
@@ -84,13 +93,18 @@ from taskq.exceptions import (
     ReservationUnavailable,
 )
 from taskq.obs import (
+    record_ratelimit_acquire_dependency_failure,
     record_ratelimit_refund_failure,
     record_reservation_reclaim_drain_duration,
     record_reservation_reclaim_drain_failure,
     record_reservation_reclaim_drain_rows,
     record_reservation_reclaim_heal_failure,
+    safe_exception_message,
+    safe_type_name,
     update_keyed_reclaim_pending,
 )
+from taskq.ratelimit._dependency_guards import is_rate_limit_dependency_exception
+from taskq.ratelimit._redis_utils import ActiveAcquireBackend, active_acquire_backend
 from taskq.ratelimit.composition import (
     AcquiredResource,
     RateLimitHandle,
@@ -328,6 +342,428 @@ def _preserves_fixed_quota_state(prim: TokenBucket | SlidingWindow) -> bool:
     losing it hands back a budget the tenant already spent.
     """
     return isinstance(prim, TokenBucket) and prim.holds_consumed_quota()
+
+
+#: Total budget for one composition's cancellation cleanup: settling an
+#: in-flight acquire whose caller was cancelled plus releasing every handle
+#: the composition holds, ONE shared monotonic envelope (see
+#: :class:`_CleanupBudget` for the split). Exported from ``taskq._close`` as
+#: :data:`~taskq._close.RATE_LIMIT_CLEANUP_TIMEOUT_SECS` because the
+#: worker's shutdown model counts it as its own additive term; it matches
+#: the teardown close budget so one wedged store cleanup cannot hold a
+#: cancellation open longer than a wedged close.
+_CANCELLATION_CLEANUP_TIMEOUT_SECS: float = RATE_LIMIT_CLEANUP_TIMEOUT_SECS
+
+
+@dataclass(slots=True)
+class _CleanupBudget:
+    """One composition's shared cancellation-cleanup deadline.
+
+    Instantiated per ``acquire_for_actor`` / ``release_for_actor`` call with
+    ``deadline=None`` and passed to every cleanup step that call can run;
+    the monotonic deadline is started lazily by the first step that actually
+    needs it (an in-flight acquire settlement after cancellation, or a
+    rollback/release), never at acquisition entry, so a slow-but-successful
+    acquisition consumes none of it. Settlement and the rollback that
+    follows therefore share one envelope instead of each starting their
+    own, which is what bounds the whole cleanup instead of letting it
+    scale with handle count.
+
+    The split inside the envelope: an in-flight acquire settlement is
+    capped at half the budget when the composition already holds handles
+    that must roll back (reserving the other half for them), and gets all
+    of it when it holds none; the rollback divides whatever remains
+    proportionally across the handles still to release, so a hung handle
+    consumes at most its slice and healthy siblings keep a real budget.
+    """
+
+    budget: float
+    deadline: float | None = None
+
+    def start_or_get(self) -> float:
+        """Return the deadline, starting it lazily on the first call."""
+        if self.deadline is None:
+            self.deadline = monotonic() + self.budget
+        return self.deadline
+
+
+def _report_release_failure(
+    handle: AcquiredResource,
+    exc: BaseException,
+    *,
+    acquired_count: int,
+    step_timeout: float,
+    cleanup_budget: float,
+) -> None:
+    """Report one failed handle release: structured log plus refund counter.
+
+    The message and exception go through the project's redaction helpers, so a
+    store error cannot leak connection details. ``error_class`` is passed
+    explicitly rather than read from ambient ``sys.exception()`` state.
+    ``timeout_seconds`` is the per-step slice the failed attempt actually
+    ran under and ``cleanup_budget_seconds`` the shared envelope it was
+    sliced from, so a timeout line is actionable without reading this
+    module's constants.
+    """
+    error_class = safe_type_name(exc)
+    if isinstance(handle, RateLimitHandle):
+        backend = handle.decision.backend
+    elif isinstance(handle, ReservationHandle):
+        backend = "postgres" if handle.pool is not None else "memory"
+    else:
+        # A custom AcquiredResource implementation: its store is unknown
+        # here, and blaming a specific one would misdirect the operator.
+        backend = "unknown"
+    logger.error(
+        "ratelimit-rollback-failure",
+        handle_name=handle.name,
+        operation="release",
+        error_class=error_class,
+        error=safe_exception_message(exc),
+        exc_info=exc,
+        acquired_count=acquired_count,
+        timeout_seconds=step_timeout,
+        cleanup_budget_seconds=cleanup_budget,
+    )
+    record_ratelimit_refund_failure(handle.name, backend, error_type=error_class)
+
+
+async def _release_once_bounded(handle: AcquiredResource, step_timeout: float) -> None:
+    """Run one handle release under its slice of the cleanup budget."""
+    async with asyncio.timeout(step_timeout):
+        await handle.release()
+
+
+async def _release_handles_bounded(
+    acquired: Sequence["AcquiredResource"],
+    *,
+    budget: _CleanupBudget,
+    on_released: Callable[[AcquiredResource], None] | None = None,
+) -> asyncio.CancelledError | None:
+    """Release *acquired* in reverse order, one bounded attempt per handle.
+
+    Each ``release()`` runs in an owned task, so a cancellation of the caller
+    neither aborts a release already in flight nor lets a second attempt run:
+    every handle gets exactly one attempt, which keeps a non-idempotent token
+    refund from being applied twice. The attempts all draw on the one shared
+    deadline in *budget* (started here when no settlement started it
+    earlier): each step gets the remaining deadline divided by the handles
+    still to release, so fast handles return in microseconds and roll their
+    unused budget forward, a hung handle consumes at most its proportional
+    slice, and every healthy sibling behind it keeps a real non-zero budget.
+    A failure or timeout is retrieved here, reported with the slice it ran
+    under, and the loop continues with the remaining handles instead of
+    skipping them.
+
+    Cancellations are absorbed until every handle has had its attempt, then
+    the first is returned so the caller can re-raise it unchanged; ``on_released``
+    runs after each successful release (the reservation release-wake hook).
+    """
+    cancellation: asyncio.CancelledError | None = None
+    deadline = budget.start_or_get()
+    acquired_count = len(acquired)
+    remaining_steps = acquired_count
+    for handle in reversed(acquired):
+        # The floor at 0.0: once the envelope is spent, a healthy sibling
+        # still gets its one attempt (asyncio.timeout(0.0) expires on the
+        # first suspension, a release that never suspends completes), and
+        # the failure line reports the 0.0 slice honestly.
+        step_timeout = max(0.0, (deadline - monotonic()) / remaining_steps)
+        release_task = asyncio.ensure_future(_release_once_bounded(handle, step_timeout))
+        while True:
+            # Why wait() and not shield(): wait never propagates the release
+            # task's outcome, so a failure cannot replace the caller's
+            # controlling exception, and it leaves the task running when this
+            # await is cancelled, giving the loop another pass.
+            try:
+                await asyncio.wait({release_task})
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+                continue
+            break
+        try:
+            release_task.result()
+        except asyncio.CancelledError as exc:
+            # A handle can be cancelled independently of its caller. Preserve that
+            # control signal after sibling cleanup instead of treating it as success.
+            cancellation = cancellation or exc
+            _report_release_failure(
+                handle,
+                exc,
+                acquired_count=acquired_count,
+                step_timeout=step_timeout,
+                cleanup_budget=budget.budget,
+            )
+        except Exception as exc:
+            _report_release_failure(
+                handle,
+                exc,
+                acquired_count=acquired_count,
+                step_timeout=step_timeout,
+                cleanup_budget=budget.budget,
+            )
+        else:
+            if on_released is not None:
+                on_released(handle)
+        remaining_steps -= 1
+    return cancellation
+
+
+def _retrieve_abandoned_acquire(task: "asyncio.Task[object]") -> None:
+    """Retrieve a cancelled acquire's late outcome.
+
+    The acquire was cancelled after its settlement bound expired and nothing
+    awaits it any more, so its outcome is retrieved here or asyncio reports
+    "Task exception was never retrieved" once the task is collected. The
+    failure itself is not re-reported: the ``ratelimit-cancel-inflight-timeout``
+    warning and its refund-failure counter already record that this acquire's
+    spend may have been lost, and a store error raised while unwinding the
+    cancellation adds nothing an operator can act on.
+    """
+    if task.cancelled():
+        return
+    task.exception()
+
+
+async def _settle_cancelled_acquire[T](
+    task: asyncio.Task[T],
+    *,
+    name: str,
+    backend_cell: ActiveAcquireBackend,
+    budget: _CleanupBudget,
+    acquired: Sequence[AcquiredResource],
+) -> T | None:
+    """Wait out an in-flight store acquire whose caller was cancelled.
+
+    The acquire runs in its own task so the caller's cancellation never
+    reaches it: a store write that committed just before the acquire would
+    have returned still delivers its decision here, so the spend can be
+    refunded instead of lost. The wait draws on the shared cleanup
+    envelope in *budget* (starting its deadline here) and absorbs a second
+    cancellation without letting it shorten the bound. Settlement is
+    capped at half the envelope when the composition already holds
+    handles that must roll back — their release is guaranteed the other
+    half — and gets all of it when it holds none.
+
+    Returns the acquire's outcome when it settled with one. ``None`` means
+    no handle can be recovered: the acquire settled cancelled, hung past
+    its settlement bound (cancelled now, its late outcome retrieved by
+    :func:`_retrieve_abandoned_acquire`, the residual reported on the
+    ``ratelimit-cancel-inflight-timeout`` warning and the
+    ``taskq.ratelimit.refund_failures`` counter), settled with a
+    reservation denial (an ordinary ``ReservationUnavailable``, retrieved
+    quietly), or settled with a store error (retrieved, reported on the
+    ``ratelimit-cancel-inflight-error`` warning and the
+    ``taskq.ratelimit.refund_failures`` counter because any committed
+    spend is unrecoverable without a decision; a store dependency failure
+    also increments ``taskq.ratelimit.acquire_dependency_failures``).
+    Rate-limit denials are not filtered here: they settle as decisions and
+    :func:`_allowed_rate_limit_handle` drops the denied ones.
+    """
+    started_at = monotonic()
+    settlement_cap = budget.budget if not acquired else budget.budget / 2
+    # ``bound`` is derived first (not as ``deadline - started_at``) so the
+    # common case — the cap binding on a freshly started envelope — is the
+    # exact cap float rather than a subtraction that can round a hair past
+    # it and misreport the bound the wait actually ran under. The 0.0 floor
+    # mirrors the release loop's: an already-spent envelope reports that,
+    # never a negative bound.
+    bound = max(0.0, min(settlement_cap, budget.start_or_get() - started_at))
+    deadline = started_at + bound
+    while not task.done():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            # A second cancellation must not cut the bound short: this
+            # acquire's spend is either recovered or reported, never abandoned.
+            continue
+    if not task.done():
+        task.cancel()
+        task.add_done_callback(_retrieve_abandoned_acquire)
+        logger.warning(
+            "ratelimit-cancel-inflight-timeout",
+            handle_name=name,
+            backend=backend_cell.backend,
+            timeout_seconds=bound,
+            cleanup_budget_seconds=budget.budget,
+        )
+        record_ratelimit_refund_failure(name, backend_cell.backend, error_type="TimeoutError")
+        return None
+    if task.cancelled():
+        return None
+    exc = task.exception()
+    if exc is None:
+        return task.result()
+    if isinstance(exc, ReservationUnavailable):
+        # An ordinary reservation denial, not a store failure: retrieved
+        # (this call) and dropped quietly, exactly as a non-cancelled
+        # denial path would.
+        return None
+    error_type = safe_type_name(exc)
+    logger.warning(
+        "ratelimit-cancel-inflight-error",
+        handle_name=name,
+        backend=backend_cell.backend,
+        error_type=error_type,
+        error=safe_exception_message(exc),
+    )
+    # The response is in doubt: a store can commit and then lose the
+    # connection before returning its decision. With no decision there is
+    # no handle to refund, so record the same residual as an abandonment.
+    record_ratelimit_refund_failure(name, backend_cell.backend, error_type=error_type)
+    if is_rate_limit_dependency_exception(exc):
+        # The same outage family the active dispatch path fails closed on;
+        # a store error that settled during cancellation is the same
+        # availability signal, or it stays invisible until the outage
+        # spreads to a caller that survives to report it.
+        record_ratelimit_acquire_dependency_failure(error_type)
+    return None
+
+
+async def _acquire_in_owned_task[T](
+    acquire: Awaitable[T],
+    *,
+    name: str,
+    backend: str,
+    build_handle: Callable[[T], AcquiredResource | None],
+    acquired: list[AcquiredResource],
+    budget: _CleanupBudget,
+) -> T:
+    """Run one store acquire in its own task and record the handle it yields.
+
+    The acquire runs in its own task, so a caller cancellation never reaches
+    it. On cancellation the task is settled through
+    :func:`_settle_cancelled_acquire` (against the composition's shared
+    *budget*) and a settled outcome, unchanged, is converted by
+    *build_handle* and recorded in *acquired*: an acquire whose store write
+    committed just before it would have returned is refunded in the same
+    reverse-order rollback as every handle recorded before it.
+    *build_handle* returns ``None`` for an outcome that acquired nothing (a
+    denied rate-limit decision); *name* and *backend* identify the bucket on
+    the settlement warnings, *backend* seeding the active-backend cell
+    :func:`with_pg_fallback` updates when this acquire moves to its PG
+    fallback.
+
+    A denial or failure the acquire raises re-raises unchanged, so callers
+    keep their existing control flow, ``ReservationUnavailable`` and its retry
+    hint included. The caller's cancellation is re-raised unchanged after the
+    settlement.
+    """
+
+    def _record(outcome: T) -> None:
+        handle = build_handle(outcome)
+        if handle is not None:
+            acquired.append(handle)
+
+    # The active-backend cell is set immediately around the owned task's
+    # creation so exactly that task's copied context inherits the reference;
+    # the parent context resets it at once, and every other context (a
+    # concurrent composition, a direct acquire call) sees the default None
+    # and the fallback update is a no-op there.
+    backend_cell = ActiveAcquireBackend(backend)
+    cell_token = active_acquire_backend.set(backend_cell)
+    try:
+        task = asyncio.ensure_future(acquire)
+    finally:
+        active_acquire_backend.reset(cell_token)
+    try:
+        # Why wait() and not shield(): wait never propagates the acquire's own
+        # outcome, and shield would mark a late exception retrieved on its own
+        # once its outer await is cancelled. Here the settlement owns that
+        # retrieval explicitly (:func:`_retrieve_abandoned_acquire`), so the
+        # ownership is visible at the site that created the task.
+        await asyncio.wait({task})
+    except asyncio.CancelledError:
+        settled = await _settle_cancelled_acquire(
+            task,
+            name=name,
+            backend_cell=backend_cell,
+            budget=budget,
+            acquired=acquired,
+        )
+        if settled is not None:
+            _record(settled)
+        raise
+    try:
+        outcome = task.result()
+    except ReservationUnavailable:
+        raise
+    except Exception as exc:
+        # As on the cancellation-settlement path, the store may have
+        # committed before its response failed. The exception propagates to
+        # the caller; the counter records the spend no handle can refund.
+        record_ratelimit_refund_failure(name, backend_cell.backend, error_type=safe_type_name(exc))
+        raise
+    _record(outcome)
+    return outcome
+
+
+def _reservation_handle_builder(
+    res_name: str,
+    reservation: ConcurrencyReservation,
+    *,
+    job_id: "UUID",
+    worker_id: "UUID",
+    pool: "asyncpg.Pool | None",
+) -> Callable[[SlotLease], AcquiredResource | None]:
+    """Build the composition's handle for a settled reservation lease.
+
+    One definition for both the normal acquire path and a settlement that
+    recovers a lease after its caller was cancelled, mirroring
+    :func:`_allowed_rate_limit_handle`. A factory (not a ``partial`` over
+    ``ReservationHandle``) so every field binds by keyword: the
+    construction is immune to dataclass field reordering, and
+    ``slot_index`` receives the lease exactly as ``acquire()`` returned it
+    (see :class:`ReservationHandle`'s docstring for why that fence must
+    pass through unchanged).
+    """
+
+    def build(lease: SlotLease) -> AcquiredResource | None:
+        return ReservationHandle(
+            name=res_name,
+            reservation=reservation,
+            slot_index=lease,
+            job_id=job_id,
+            worker_id=worker_id,
+            pool=pool,
+        )
+
+    return build
+
+
+def _allowed_rate_limit_handle(
+    name: str,
+    primitive: TokenBucket | SlidingWindow,
+    count: float,
+    decision: RateLimitDecision,
+    *,
+    redis_client: "redis_async.Redis | None",
+    pg_pool: "asyncpg.Pool | None",
+    clock: "Clock | None",
+    settings: "WorkerSettings | None",
+) -> RateLimitHandle | None:
+    """The composition's handle for an allowed decision, ``None`` when denied.
+
+    One definition serves both the normal acquire path and the settlement of
+    an acquire that committed while its caller was cancelled, so a recovered
+    handle refunds the same decision, cost and store clients the acquire used.
+    """
+    if not decision.allowed:
+        return None
+    return RateLimitHandle(
+        name=name,
+        primitive=primitive,
+        decision=decision,
+        redis_client=redis_client,
+        pg_pool=pg_pool,
+        clock=clock,
+        settings=settings,
+        count=count,
+        refund_on_release=True,
+    )
 
 
 class RateLimitRegistry:
@@ -1576,9 +2012,35 @@ class RateLimitRegistry:
         at classification. ``SlidingWindow`` remains fixed-cost.
 
         Returns the list of ``AcquiredResource`` handles on full success.
-        Raises ``ReservationUnavailable`` on any denial, rollback is performed
-        internally before re-raising (already-acquired resources released in
-        reverse order, each failure logged at ERROR).
+        Raises ``ReservationUnavailable`` on any denial. Rollback runs
+        internally before re-raising: every handle acquired so far is
+        released in reverse order through
+        :func:`_release_handles_bounded` (one attempt per handle, the
+        attempts drawing on one shared
+        :data:`_CANCELLATION_CLEANUP_TIMEOUT_SECS` envelope, each failure
+        logged and counted). Cancellation takes the same rollback path:
+        ``CancelledError`` is caught explicitly because it derives from
+        ``BaseException``, and the controlling exception or cancellation is
+        then re-raised unchanged. A cancellation that lands while unwinding
+        an ordinary denial is re-raised rather than swallowed, so it wins
+        over the denial.
+
+        Each store acquire runs in its own task (see
+        :func:`_acquire_in_owned_task`), so a cancellation that arrives while
+        a reservation-slot or rate-limit write is in flight does not abandon
+        a write that commits just before returning: the acquire is settled
+        within the shared envelope (capped at half of it when earlier
+        handles already hold slots or tokens, so their rollback is
+        guaranteed the rest), its handle joins the rollback ahead of the
+        earlier ones (reverse acquisition order), and the spend is refunded.
+        A denied or failed in-flight acquire yields no handle to roll back
+        and its outcome is retrieved — an ordinary ``ReservationUnavailable``
+        quietly, a store error reported on ``ratelimit-cancel-inflight-error``
+        and, for a store dependency failure, the
+        ``taskq.ratelimit.acquire_dependency_failures`` counter; one still
+        running at the settlement bound is cancelled, logged as
+        ``ratelimit-cancel-inflight-timeout`` and counted on
+        ``taskq.ratelimit.refund_failures`` as the honest residual.
         """
         # Normalize primitive instances to their names before any use ,
         # _ref_display (below) only handles str | keyed refs and would
@@ -1593,6 +2055,10 @@ class RateLimitRegistry:
             res.name if isinstance(res, ConcurrencyReservation) else res for res in reservations
         ]
         acquired: list[AcquiredResource] = []
+        # The shared cleanup envelope for this whole composition: started
+        # lazily by a cancellation settlement or the rollback below, never
+        # here, so successful acquisitions consume none of it.
+        budget = _CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS)
         try:
             for res_ref in res_seq:
                 res_name = await self._resolve_reservation_name(
@@ -1610,21 +2076,27 @@ class RateLimitRegistry:
                         # no longer constrains this job, acquire the rest.
                         continue
                     raise KeyError(res_name)
-                slot_index = await self._acquire_reservation_slot_with_heal(
-                    reservation,
-                    job_id=job_id,
-                    worker_id=worker_id,
-                    pg_pool=pg_pool,
-                )
-                acquired.append(
-                    ReservationHandle(
-                        name=res_name,
-                        reservation=reservation,
-                        slot_index=slot_index,
+
+                await _acquire_in_owned_task(
+                    self._acquire_reservation_slot_with_heal(
+                        reservation,
+                        job_id=job_id,
+                        worker_id=worker_id,
+                        pg_pool=pg_pool,
+                    ),
+                    name=res_name,
+                    # No pool means the in-memory slot table serves the
+                    # acquire; the warning's backend label names that store.
+                    backend="postgres" if pg_pool is not None else "memory",
+                    build_handle=_reservation_handle_builder(
+                        res_name,
+                        reservation,
                         job_id=job_id,
                         worker_id=worker_id,
                         pool=pg_pool,
-                    )
+                    ),
+                    acquired=acquired,
+                    budget=budget,
                 )
 
             for rl_ref in rl_seq:
@@ -1654,7 +2126,7 @@ class RateLimitRegistry:
                         raise RateLimitCostExceededError(
                             bucket_name=rl_name, requested=cost, capacity=rl.capacity
                         )
-                    result = await rl.acquire(
+                    acquire = rl.acquire(
                         cost,
                         redis_client=redis_client,
                         pg_pool=pg_pool,
@@ -1676,12 +2148,29 @@ class RateLimitRegistry:
                             f"with a statically registered SlidingWindow; choose a "
                             f"distinct base_name or register the name as a TokenBucket"
                         )
-                    result = await rl.acquire(
+                    acquire = rl.acquire(
                         redis_client=redis_client,
                         pg_pool=pg_pool,
                         clock=clock,
                         settings=settings,
                     )
+                result = await _acquire_in_owned_task(
+                    acquire,
+                    name=rl_name,
+                    backend=rl.backend,
+                    build_handle=partial(
+                        _allowed_rate_limit_handle,
+                        rl_name,
+                        rl,
+                        cost,
+                        redis_client=redis_client,
+                        pg_pool=pg_pool,
+                        clock=clock,
+                        settings=settings,
+                    ),
+                    acquired=acquired,
+                    budget=budget,
+                )
                 if not result.allowed:
                     retry_td = (
                         result.retry_after
@@ -1702,19 +2191,6 @@ class RateLimitRegistry:
                         retry_after=retry_td,
                         source="rate_limit",
                     )
-                acquired.append(
-                    RateLimitHandle(
-                        name=rl_name,
-                        primitive=rl,
-                        decision=result,
-                        redis_client=redis_client,
-                        pg_pool=pg_pool,
-                        clock=clock,
-                        settings=settings,
-                        count=cost,
-                        refund_on_release=True,
-                    )
-                )
 
             logger.debug(
                 "composition-acquired",
@@ -1726,36 +2202,20 @@ class RateLimitRegistry:
                 handle_count=len(acquired),
             )
             return acquired
-        except Exception:
-            # CancelledError deliberately bypasses this rollback:
-            # asyncio.CancelledError derives from BaseException, not
-            # Exception, so a cancellation landing mid-composition leaves
-            # any already-acquired handles in place. That is an accepted,
-            # bounded, self-healing leak, not an oversight: leaked
-            # reservation slots are reclaimed by lease expiry (the
-            # lock-expiry sweep, within ~30s), and consumed rate-limit
-            # tokens are bounded by the bucket's Redis expire TTL. Rolling
-            # back here would mean network I/O (handle.release()) while the
-            # task is being torn down, delaying cancellation, with a
-            # second cancel able to interrupt the release itself, which is
-            # worse than a leak with an existing reclaim path.
-            for handle in reversed(acquired):
-                try:
-                    await handle.release()
-                except Exception as exc:
-                    backend = (
-                        handle.decision.backend
-                        if isinstance(handle, RateLimitHandle)
-                        else "postgres"
-                    )
-                    logger.error(
-                        "ratelimit-rollback-failure",
-                        handle_name=handle.name,
-                        operation="release",
-                        error=str(exc),
-                        acquired_count=len(acquired),
-                    )
-                    record_ratelimit_refund_failure(handle.name, backend)
+        except (Exception, asyncio.CancelledError) as exc:
+            # CancelledError derives from BaseException, so an ``except Exception``
+            # rollback would leak already-spent tokens (permanent for a
+            # fixed-quota bucket) and reservation slots. The list includes a
+            # handle recovered from an acquire that was settled after this
+            # cancellation, and the helper absorbs any cancellation that
+            # lands during the release.
+            rollback_cancellation = await _release_handles_bounded(acquired, budget=budget)
+            if rollback_cancellation is not None and not isinstance(exc, asyncio.CancelledError):
+                # A cancellation arriving while unwinding an ordinary denial is a
+                # live control signal, so it wins over the denial rather than
+                # being swallowed; when the composition itself was cancelled,
+                # the bare raise below preserves that original cancellation.
+                raise rollback_cancellation from exc
             raise
 
     async def _acquire_reservation_slot_with_heal(
@@ -2018,9 +2478,20 @@ class RateLimitRegistry:
         """Release acquired resources after actor completion.
 
         Sets ``refund_on_release=False`` on all ``RateLimitHandle`` instances
-        before iterating (token consumption is permanent after actor ran).
-        Releases in reverse acquisition order.  Each release failure is caught,
-        logged at ERROR, and loop continues (same pattern as rollback).
+        before any release starts (token consumption is permanent after the
+        actor ran). Handles then release in reverse acquisition order through
+        the shared bounded helper: each release gets one attempt, the
+        attempts dividing one shared
+        :data:`_CANCELLATION_CLEANUP_TIMEOUT_SECS` envelope proportionally
+        across the handles still to release (so the whole release is bounded
+        by that envelope no matter how many handles it holds), a failed or
+        timed-out release is logged and counted while its siblings still
+        release, and a cancellation is held until every handle has had that
+        attempt and then re-raised unchanged. A non-cancellation failure
+        stays best-effort: this method does not raise for it.
+
+        A successful ``ReservationHandle`` release wakes local retries parked
+        on that bucket (see :meth:`_notify_bucket_release`).
 
         Why *pg_pool* is unused: each handle captured the pool it needs at
         acquisition time, so ``handle.release()`` is self-contained. The
@@ -2033,23 +2504,18 @@ class RateLimitRegistry:
             if isinstance(handle, RateLimitHandle):
                 handle.refund_on_release = False
 
-        for handle in reversed(acquired):
-            try:
-                await handle.release()
-                if isinstance(handle, ReservationHandle):
-                    self._notify_bucket_release(handle.name)
-            except Exception as exc:
-                backend = (
-                    handle.decision.backend if isinstance(handle, RateLimitHandle) else "postgres"
-                )
-                logger.error(
-                    "ratelimit-rollback-failure",
-                    handle_name=handle.name,
-                    operation="release",
-                    error=str(exc),
-                    acquired_count=len(acquired),
-                )
-                record_ratelimit_refund_failure(handle.name, backend)
+        cancellation = await _release_handles_bounded(
+            acquired,
+            budget=_CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS),
+            on_released=self._notify_released_handle,
+        )
+        if cancellation is not None:
+            raise cancellation
+
+    def _notify_released_handle(self, handle: AcquiredResource) -> None:
+        """Wake retries parked on a reservation slot this release freed."""
+        if isinstance(handle, ReservationHandle):
+            self._notify_bucket_release(handle.name)
 
     def _notify_bucket_release(self, bucket_name: str) -> None:
         """Wake every local retry parked on *bucket_name*'s release event.

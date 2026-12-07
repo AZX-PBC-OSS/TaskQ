@@ -1,4 +1,6 @@
-"""Bounded graceful-close helpers shared by worker, client, and CLI teardown.
+"""Bounded graceful-close helpers shared by worker, client, and CLI teardown,
+plus the rate-limit cancellation-cleanup budget the worker's shutdown model
+and the rate-limit registry both size against.
 
 Leaf module by design: imports nothing from taskq's worker/client/cli/
 migrate packages, so every layer can depend on it without the client→worker
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CLOSE_TIMEOUT_SECS",
     "PUBLISH_DRAIN_TIMEOUT_SECS",
+    "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
     "close_conn_bounded",
     "close_pool_bounded",
     "close_provider_bounded",
@@ -45,6 +48,17 @@ type CloseEventFamily = Literal["teardown", "mid_run", "drain"]
 # them. WorkerSettings surfaces the consequence at startup
 # (`shutdown-budget-exceeds-termination-grace`).
 CLOSE_TIMEOUT_SECS: float = 5.0
+
+# Total budget for one rate-limit composition's cancellation cleanup: settling
+# an in-flight store acquire whose caller was cancelled plus rolling back every
+# handle the composition already holds, one shared monotonic envelope (the
+# ratelimit registry owns the split; see its _CleanupBudget). It matches the
+# close bound so one wedged store cleanup cannot hold a shutdown open longer
+# than a wedged close, and the worker's shutdown model counts it as its own
+# additive term beside worst_case_teardown_tail() — a consumer cancelled
+# mid-admission during the exit-stack unwind pays it sequentially after the
+# grace phases, before the bounded closes.
+RATE_LIMIT_CLEANUP_TIMEOUT_SECS: float = CLOSE_TIMEOUT_SECS
 
 # Bounded closes that unwind sequentially on the worker's AsyncExitStack:
 # up to 4 pools (dispatcher, heartbeat, worker, and the conditional

@@ -1,9 +1,12 @@
 """Shared helpers for Redis rate-limit primitives: PG fallback, script caching,
-and the store-clock read."""
+the store-clock read, and the active-serving-backend tracker the fallback
+updates."""
 
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import structlog
@@ -24,10 +27,42 @@ if TYPE_CHECKING:
 logger = structlog.get_logger("taskq.ratelimit._redis_utils")
 
 __all__ = [
+    "ActiveAcquireBackend",
+    "active_acquire_backend",
     "ensure_redis_script",
     "redis_time_seconds",
     "with_pg_fallback",
 ]
+
+
+@dataclass(slots=True)
+class ActiveAcquireBackend:
+    """The store actually serving one acquire, mutable across the fallback.
+
+    Created by the registry's owned-task acquire wrapper with the
+    configured backend, published to the acquire through
+    :data:`active_acquire_backend`, and updated by
+    :func:`with_pg_fallback` when the acquire moves to its PG fallback.
+    Settlement and failure reporting read the final value, so a
+    Redis-configured acquire cancelled on a hung Postgres fallback is
+    attributed to Postgres — the store that actually holds the abandoned
+    spend — rather than to the configured preference.
+    """
+
+    backend: str
+
+
+active_acquire_backend: ContextVar[ActiveAcquireBackend | None] = ContextVar(
+    "taskq_active_acquire_backend", default=None
+)
+"""The active-backend cell for the acquire the CURRENT task is running.
+
+Set only inside the registry's owned-task wrapper, immediately around the
+owned task's creation so exactly that task's copied context inherits the
+cell reference; every other context (including the wrapper's caller) sees
+the default ``None`` and the fallback update below is a no-op there. A
+ContextVar rather than a parameter so the public ``acquire()`` signatures
+of both primitives stay untouched for subclasses and doubles."""
 
 
 async def redis_time_seconds(redis_client: "redis_async.Redis") -> float:
@@ -134,6 +169,11 @@ async def with_pg_fallback(
     INFO in the captured stream. Each transient retry logs its own
     ``rate-limit-redis-transient-retry`` WARNING before the backoff sleep.
 
+    On fallback the active-serving-backend cell for the current acquire
+    (see :data:`active_acquire_backend`) is updated to ``"postgres"`` so
+    cancellation settlement and failure reporting name the store that is
+    actually serving, not the configured preference.
+
     Raises :class:`ImportError` if the ``[redis]`` extra is not installed
     and the caller somehow reaches this path (should not happen when
     ``register_redis_pool`` is used, which silently skips when redis is
@@ -164,6 +204,14 @@ async def with_pg_fallback(
         if style is not None:
             log_kwargs["style"] = style
         logger.warning("rate-limit-redis-fallback", **log_kwargs)
+        # The acquire is now being served by Postgres: update the active-
+        # backend cell BEFORE the PG call so an abandonment or failure
+        # inside it attributes to the store actually holding the spend.
+        # No cell when no registry owned-task wrapper is in play (a direct
+        # acquire call): nothing downstream reads a tracking cell there.
+        cell = active_acquire_backend.get()
+        if cell is not None:
+            cell.backend = "postgres"
         return await pg_call()
 
     # *redis_call* is a factory (not an awaited coroutine) exactly so the

@@ -1,12 +1,15 @@
 """Unit tests for RateLimitRef, ReservationRef, and keyed ref ``.typed()``.
 
 Tests pydantic model construction, field defaults, the ratelimit
-re-exports for the ref types, and the ``.typed()`` classmethod +
+re-exports for the ref types, the ``.typed()`` classmethod +
 required ``payload_type`` field on ``KeyedRateLimitRef`` /
-``KeyedReservationRef``.
+``KeyedReservationRef``, and the fail-fast numeric contract on
+``RateLimitRef.count`` and ``KeyedRateLimitRef.capacity`` /
+``refill_per_second``.
 """
 
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -23,6 +26,9 @@ from taskq.ratelimit.refs import (
 from taskq.ratelimit.refs import (
     ReservationRef as ReservationRefDirect,
 )
+
+nan = float("nan")
+inf = float("inf")
 
 
 class TestRateLimitRef:
@@ -47,6 +53,56 @@ class TestRateLimitRef:
     def test_rejects_non_string_name(self) -> None:
         with pytest.raises(ValidationError):
             RateLimitRef(name=42)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_count",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(nan, id="nan"),
+        pytest.param(inf, id="inf"),
+        pytest.param(-inf, id="neg-inf"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+        pytest.param("not-a-number", id="string"),
+        pytest.param("2", id="numeric-string"),
+        pytest.param(Decimal("2"), id="decimal"),
+        pytest.param(None, id="none"),
+        pytest.param(10**400, id="overflow-int"),
+    ],
+)
+class TestRateLimitRefCountValidation:
+    """``count`` must be a finite number > 0: booleans would silently coerce
+    to 1/0 tokens, NaN defeats every ``> 0`` comparison, and ints past the
+    float range must fail as a ValidationError, not an OverflowError. The
+    numeric-string and Decimal cases are the discriminating ones: Pydantic's
+    default coercion accepted both as a count, so a revert to permissive
+    coercion would trip exactly here."""
+
+    def test_rejects_invalid_count(self, bad_count: object) -> None:
+        with pytest.raises(ValidationError, match="count") as exc_info:
+            RateLimitRef(name="openai", count=bad_count)  # type: ignore[arg-type]  # Why: invalid runtime inputs deliberately bypass the static field type.
+        assert exc_info.value.errors()[0]["loc"] == ("count",)
+
+    def test_rejects_invalid_count_via_model_validate(self, bad_count: object) -> None:
+        with pytest.raises(ValidationError, match="count"):
+            RateLimitRef.model_validate({"name": "openai", "count": bad_count})
+
+
+@pytest.mark.parametrize(
+    "valid_count",
+    [
+        pytest.param(1.0, id="float"),
+        pytest.param(5, id="int"),
+        pytest.param(0.5, id="fractional"),
+    ],
+)
+def test_accepts_positive_finite_count(valid_count: float) -> None:
+    assert RateLimitRef(name="openai", count=valid_count).count == valid_count
+    assert (
+        RateLimitRef.model_validate({"name": "openai", "count": valid_count}).count == valid_count
+    )
 
 
 class TestReservationRef:
@@ -195,6 +251,114 @@ class TestKeyedRateLimitRefTyped:
                 payload={"tenant_id": "acme", "unexpected": "field"},
                 settings=None,
             )
+
+
+# ── KeyedRateLimitRef numeric field validation ──────────────
+
+
+_BAD_NUMBERS = [
+    pytest.param(nan, id="nan"),
+    pytest.param(inf, id="inf"),
+    pytest.param(-inf, id="neg-inf"),
+    pytest.param(True, id="bool-true"),
+    pytest.param(False, id="bool-false"),
+    pytest.param("not-a-number", id="string"),
+    pytest.param("10", id="numeric-string"),
+    pytest.param(Decimal("2"), id="decimal"),
+    pytest.param(None, id="none"),
+    pytest.param(10**400, id="overflow-int"),
+]
+"""Numeric-field rejections, including the discriminating cases Pydantic's
+default coercion used to accept (``"10"``, ``Decimal("2")``): a revert to
+permissive coercion fails exactly on those, not on the always-invalid ones."""
+
+
+def _keyed_rate_limit_ref_kwargs(**overrides: object) -> dict[str, object]:
+    kwargs: dict[str, object] = {
+        "base_name": "api-per-tenant",
+        "key_fn": lambda p: p.tenant_id,
+        "payload_type": _TenantPayload,
+        "capacity": 10.0,
+        "refill_per_second": 1.0,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+class TestKeyedRateLimitRefNumericValidation:
+    """``capacity``/``refill_per_second`` must be finite numbers in range,
+    rejected pre-coercion so ``True`` never becomes a 1.0-token bucket and
+    NaN never defeats the ``> 0``/``>= 0`` comparisons."""
+
+    @pytest.mark.parametrize("bad_number", _BAD_NUMBERS)
+    def test_rejects_invalid_capacity(self, bad_number: object) -> None:
+        with pytest.raises(ValidationError, match="capacity") as exc_info:
+            KeyedRateLimitRef(**_keyed_rate_limit_ref_kwargs(capacity=bad_number))
+        assert exc_info.value.errors()[0]["loc"] == ("capacity",)
+
+    @pytest.mark.parametrize("bad_number", _BAD_NUMBERS)
+    def test_rejects_invalid_refill_per_second(self, bad_number: object) -> None:
+        with pytest.raises(ValidationError, match="refill_per_second") as exc_info:
+            KeyedRateLimitRef(**_keyed_rate_limit_ref_kwargs(refill_per_second=bad_number))
+        assert exc_info.value.errors()[0]["loc"] == ("refill_per_second",)
+
+    @pytest.mark.parametrize("out_of_range", [0, -1, 0.0, -1.5])
+    def test_rejects_non_positive_capacity(self, out_of_range: float) -> None:
+        with pytest.raises(ValidationError, match="capacity must be > 0"):
+            KeyedRateLimitRef(**_keyed_rate_limit_ref_kwargs(capacity=out_of_range))
+
+    @pytest.mark.parametrize("out_of_range", [-1, -1.5])
+    def test_rejects_negative_refill_per_second(self, out_of_range: float) -> None:
+        with pytest.raises(ValidationError, match="refill_per_second must be >= 0"):
+            KeyedRateLimitRef(**_keyed_rate_limit_ref_kwargs(refill_per_second=out_of_range))
+
+    @pytest.mark.parametrize("bad_number", [*_BAD_NUMBERS, 0, -1])
+    def test_rejects_invalid_capacity_via_typed(self, bad_number: object) -> None:
+        with pytest.raises(ValidationError, match="capacity"):
+            KeyedRateLimitRef.typed(
+                _TenantPayload,
+                base_name="api-per-tenant",
+                key_fn=lambda p: p.tenant_id,
+                capacity=bad_number,  # type: ignore[arg-type]  # Why: invalid runtime inputs deliberately bypass the static field type.
+                refill_per_second=1.0,
+            )
+
+    @pytest.mark.parametrize("bad_number", [*_BAD_NUMBERS, -1])
+    def test_rejects_invalid_refill_per_second_via_typed(self, bad_number: object) -> None:
+        with pytest.raises(ValidationError, match="refill_per_second"):
+            KeyedRateLimitRef.typed(
+                _TenantPayload,
+                base_name="api-per-tenant",
+                key_fn=lambda p: p.tenant_id,
+                capacity=10.0,
+                refill_per_second=bad_number,  # type: ignore[arg-type]  # Why: invalid runtime inputs deliberately bypass the static field type.
+            )
+
+    @pytest.mark.parametrize("bad_number", [*_BAD_NUMBERS, 0, -1])
+    def test_rejects_invalid_capacity_via_model_validate(self, bad_number: object) -> None:
+        raw = _keyed_rate_limit_ref_kwargs(capacity=bad_number)
+        with pytest.raises(ValidationError, match="capacity"):
+            KeyedRateLimitRef.model_validate(raw)
+
+    @pytest.mark.parametrize("bad_number", [*_BAD_NUMBERS, -1])
+    def test_rejects_invalid_refill_per_second_via_model_validate(self, bad_number: object) -> None:
+        raw = _keyed_rate_limit_ref_kwargs(refill_per_second=bad_number)
+        with pytest.raises(ValidationError, match="refill_per_second"):
+            KeyedRateLimitRef.model_validate(raw)
+
+    @pytest.mark.parametrize(
+        "valid_fields",
+        [
+            pytest.param({"capacity": 10.0, "refill_per_second": 0.0}, id="fixed-quota"),
+            pytest.param({"capacity": 10.0, "refill_per_second": 1e-15}, id="tiny-refill"),
+            pytest.param({"capacity": 10, "refill_per_second": 1}, id="ints"),
+        ],
+    )
+    def test_accepts_valid_numeric_fields(self, valid_fields: dict[str, float]) -> None:
+        raw = _keyed_rate_limit_ref_kwargs(**valid_fields)
+        for ref in (KeyedRateLimitRef(**raw), KeyedRateLimitRef.model_validate(raw)):
+            assert ref.capacity == valid_fields["capacity"]
+            assert ref.refill_per_second == valid_fields["refill_per_second"]
 
 
 # ── KeyedReservationRef.typed() ──────────────────────────────────

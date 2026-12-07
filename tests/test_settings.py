@@ -16,7 +16,7 @@ from dotenvmodel.types import RedisDsn, SecretStr
 from hypothesis import given
 from hypothesis import strategies as st
 
-from taskq._close import worst_case_teardown_tail
+from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS, worst_case_teardown_tail
 from taskq.connections import (
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
     DEFAULT_STATEMENT_CACHE_SIZE,
@@ -534,7 +534,7 @@ def test_default_values() -> None:
     assert s.heartbeat_interval == 10.0
     assert s.lock_lease == 60.0
     assert s.max_heartbeat_failures == 3
-    assert s.termination_grace_period == 85.0
+    assert s.termination_grace_period == 90.0
     assert s.cancellation_grace_period == 30.0
     assert s.cleanup_grace_period == 10.0
     assert s.pool_max_inactive_lifetime == 300.0
@@ -2446,8 +2446,9 @@ def test_shutdown_budget_flag_tracks_the_model(
     """The budget-sufficiency flag means exactly 'the model fits the grace'.
 
     ``worst_case_shutdown_seconds`` conserves the additive model (graces
-    plus the bounded-close tail, the tail taken from its owner in
-    taskq._close, never restated), and ``shutdown_budget_is_sufficient``
+    plus the bounded-close tail plus the rate-limit cancellation-cleanup
+    tail, both tails taken from their owner in taskq._close, never
+    restated), and ``shutdown_budget_is_sufficient``
     is the flag the startup warning consumes, so a re-derivation of either
     cannot drift from the other. Monotonicity pins the model's direction:
     a larger cancellation grace never shrinks the modelled worst case and
@@ -2459,7 +2460,9 @@ def test_shutdown_budget_flag_tracks_the_model(
     lock_lease = max(_cascade_floor(heartbeat), 4 * heartbeat + 16) + lease_slack
     s = _remedy_settings(termination, cancellation, cleanup, lock_lease, heartbeat)
 
-    assert s.worst_case_shutdown_seconds == (cancellation + cleanup + worst_case_teardown_tail())
+    assert s.worst_case_shutdown_seconds == (
+        cancellation + cleanup + worst_case_teardown_tail() + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
+    )
     assert s.shutdown_budget_is_sufficient == (
         s.worst_case_shutdown_seconds <= s.termination_grace_period
     )

@@ -22,7 +22,6 @@ to give each tenant its own independent token budget, with each tenant's
 bucket materializing on first use.
 """
 
-import math
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -35,6 +34,12 @@ from taskq.constants import (
     base_name_collides_with_reserved_prefix,
 )
 from taskq.exceptions import RateLimitCostError
+from taskq.ratelimit._config_validation import (
+    require_non_negative_float,
+    require_positive_duration,
+    require_positive_float,
+    require_positive_int,
+)
 
 __all__ = ["KeyedRateLimitRef", "KeyedReservationRef", "RateLimitRef", "ReservationRef"]
 
@@ -92,10 +97,30 @@ def _validate_concrete_payload_type(v: type[BaseModel]) -> type[BaseModel]:
 
 
 class RateLimitRef(BaseModel):
-    """Typed reference to a rate-limit primitive by name."""
+    """Typed reference to a rate-limit primitive by name.
+
+    ``count`` (the token multiplier a caller resolving the primitive
+    manually passes to ``acquire()``) must be a finite number ``> 0``:
+    booleans, ``nan``/``±inf``, non-numeric values, and integers past the
+    float range are rejected at construction with a
+    :class:`~pydantic.ValidationError`, matching the fail-fast contract of
+    the underlying rate-limit primitives.
+
+    Why strictly ``> 0`` here while a dynamic ``KeyedRateLimitRef.cost_fn``
+    and a direct ``TokenBucket.acquire(count=0)`` allow ``0`` as a no-op
+    spend: a static zero-token declaration would impose no limit and
+    usually hides a configuration mistake, so it fails at construction;
+    a dynamic or per-call zero is a legitimate "this particular job costs
+    nothing" outcome.
+    """
 
     name: str
     count: float = 1.0
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def _validate_count(cls, v: object) -> float:
+        return require_positive_float(v, field="count")
 
 
 class ReservationRef(BaseModel):
@@ -124,7 +149,11 @@ class KeyedReservationRef(BaseModel):
     ``slots`` and ``lease`` configure every reservation derived from this
     ref identically (all keys share the same per-key cap and lease
     duration); use a separate ``KeyedReservationRef`` if different keys
-    need different caps.
+    need different caps. Both fail fast at construction with a
+    :class:`~pydantic.ValidationError`: ``slots`` must be a strictly
+    integral ``int >= 1`` (booleans and floats rejected) and ``lease`` a
+    positive ``timedelta`` or finite number of seconds, mirroring
+    :class:`~taskq.ratelimit.reservation.ConcurrencyReservation`.
 
     Concrete per-key reservations are registered lazily on first
     acquisition and are not automatically removed, see
@@ -186,19 +215,21 @@ class KeyedReservationRef(BaseModel):
     def _validate_base_name(cls, v: str) -> str:
         return _validate_keyed_base_name(v)
 
-    @field_validator("slots")
+    @field_validator("slots", mode="before")
     @classmethod
-    def _validate_slots(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"slots must be >= 1, got {v}")
-        return v
+    def _validate_slots(cls, v: object) -> int:
+        # Why mode="before": Pydantic would coerce ``True`` to 1 and ``1.5``
+        # to 1 before an after-validator could see them; the shared helper
+        # rejects bools and non-integral floats pre-coercion, matching
+        # ConcurrencyReservation's contract.
+        return require_positive_int(v, field="slots")
 
-    @field_validator("lease")
+    @field_validator("lease", mode="before")
     @classmethod
-    def _validate_lease(cls, v: timedelta) -> timedelta:
-        if v <= timedelta(0):
-            raise ValueError(f"lease must be > 0, got {v!r}")
-        return v
+    def _validate_lease(cls, v: object) -> timedelta:
+        # Accepts positive timedelta or numeric seconds; rejects bool,
+        # non-finite values, overflow ints, and out-of-range magnitudes.
+        return require_positive_duration(v, field="lease")
 
     @field_validator("payload_type")
     @classmethod
@@ -214,6 +245,11 @@ class KeyedRateLimitRef(BaseModel):
     ``key_fn`` derives the key from the actor's validated payload, and
     ``capacity`` / ``refill_per_second`` configure every bucket derived
     from this ref identically (all keys share the same per-key budget).
+    Both fail fast at construction with a
+    :class:`~pydantic.ValidationError`: ``capacity`` must be a finite
+    number ``> 0`` and ``refill_per_second`` a finite number ``>= 0``
+    (booleans, ``nan``/``±inf``, and overflow ints rejected), mirroring
+    :class:`~taskq.ratelimit.token_bucket.TokenBucket`.
 
     ``payload_type`` is the :class:`~pydantic.BaseModel` subclass that the
     payload will be validated against. Use :meth:`typed` for type-safe
@@ -344,60 +380,49 @@ class KeyedRateLimitRef(BaseModel):
 
         Returns ``1.0`` when no ``cost_fn`` is declared, the fixed-cost
         default. Otherwise calls ``cost_fn(payload)`` and validates its
-        return value strictly: a ``bool`` (an ``int`` subclass whose
-        ``True``/``False`` would silently become 1/0 tokens), any
-        non-numeric value, a non-finite value (``nan``/``inf``), a value
-        past the float range, and a negative value are all rejected with
+        return value through the shared configuration validator
+        (:func:`taskq.ratelimit._config_validation.require_non_negative_float`,
+        the same contract ``TokenBucket.acquire`` enforces on a count): a
+        ``bool`` (an ``int`` subclass whose ``True``/``False`` would
+        silently become 1/0 tokens), any non-numeric value, a non-finite
+        value (``nan``/``inf``), a value past the float range, and a
+        negative value are all rejected with
         :class:`~taskq.exceptions.RateLimitCostError`. The error names the
-        ref type and ``base_name`` only, never a payload value or the
-        derived number: it is persisted as the job's ``error_message`` and
-        payloads are caller-controlled.
+        ref type, ``base_name``, and the returned type only, never a
+        payload value or the derived number: it is persisted as the job's
+        ``error_message`` and payloads are caller-controlled.
         """
         if self.cost_fn is None:
             return 1.0
         raw = self.cost_fn(payload)
-        # Why the isinstance checks despite the ``float`` return annotation: the
-        # annotation is the caller contract, the guard is its runtime
-        # enforcement (untyped callers, a dict-returning lambda).
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: cost_fn is caller code; its declared float return is verified at runtime, never trusted.
-            raise RateLimitCostError(
-                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                f"returned {type(raw).__name__}, not a number: the per-job cost "
-                "must be a finite float >= 0"
-            )
         try:
-            cost = float(raw)
-        except OverflowError as exc:
+            return require_non_negative_float(raw, field="cost")
+        except ValueError:
+            # from None: the shared validator's message names the rejected
+            # value, which is exactly the payload-derived number this error
+            # must not persist into the job's error_message.
             raise RateLimitCostError(
                 f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                "returned a value past the float range: the per-job cost must "
-                "be a finite float >= 0"
-            ) from exc
-        if not math.isfinite(cost) or cost < 0.0:
-            raise RateLimitCostError(
-                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                "returned a value that is not a finite float >= 0"
-            )
-        return cost
+                f"returned {type(raw).__name__}; expected a finite float >= 0"
+            ) from None
 
     @field_validator("base_name")
     @classmethod
     def _validate_base_name(cls, v: str) -> str:
         return _validate_keyed_base_name(v)
 
-    @field_validator("capacity")
+    @field_validator("capacity", mode="before")
     @classmethod
-    def _validate_capacity(cls, v: float) -> float:
-        if v <= 0:
-            raise ValueError(f"capacity must be > 0, got {v}")
-        return v
+    def _validate_capacity(cls, v: object) -> float:
+        # Pre-coercion so ``True``/``False``, ``nan``/``±inf``, and ints past
+        # the float range fail with a ValidationError, not a silently coerced
+        # 1.0/0.0 or an unbounded bucket, matching TokenBucket's contract.
+        return require_positive_float(v, field="capacity")
 
-    @field_validator("refill_per_second")
+    @field_validator("refill_per_second", mode="before")
     @classmethod
-    def _validate_refill_per_second(cls, v: float) -> float:
-        if v < 0:
-            raise ValueError(f"refill_per_second must be >= 0, got {v}")
-        return v
+    def _validate_refill_per_second(cls, v: object) -> float:
+        return require_non_negative_float(v, field="refill_per_second")
 
     @field_validator("payload_type")
     @classmethod

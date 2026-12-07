@@ -114,7 +114,7 @@ def test_cost_for_accepts_finite_non_negative_numbers_as_float(raw: int | float)
     ids=["bool", "str", "none"],
 )
 def test_cost_for_rejects_non_numeric_and_bool_values(raw: object) -> None:
-    with pytest.raises(RateLimitCostError, match="not a number"):
+    with pytest.raises(RateLimitCostError, match="finite float >= 0"):
         _cost_ref(cost_fn=lambda _p: raw).cost_for(_CostPayload(tenant_id="acme"))
 
 

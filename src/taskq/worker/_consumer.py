@@ -65,7 +65,6 @@ from taskq.constants import (
 )
 from taskq.context import CancelOrigin, JobContext
 from taskq.exceptions import (
-    RateLimitDependencyUnavailable,
     ReservationUnavailable,
     ResultTooLarge,
     RetryAfter,
@@ -93,6 +92,7 @@ from taskq.progress._buffer import (
 )
 from taskq.progress._flush import _flush_buffer, _flush_buffer_immediate
 from taskq.progress._publish import _publish_state_change_event
+from taskq.ratelimit._dependency_guards import rate_limit_dependency_exceptions
 from taskq.ratelimit.composition import AcquiredResource
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
@@ -123,7 +123,6 @@ from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.worker.cancel import ActiveJobRegistry, _ActiveJob
 from taskq.worker.deps import (
-    POOL_INFRA_EXCEPTIONS,
     WorkerDeps,
     _track_detached_body,  # pyright: ignore[reportPrivateImportUsage]  # Why: the deadline detachment is the workflow pool gate's designated task-lifetime writer; the gate itself lives beside WorkerDeps.
 )
@@ -170,25 +169,18 @@ def _rate_limit_dependency_exceptions() -> tuple[type[BaseException], ...]:
     failed to answer, Redis dead, or the PG fallback behind it dead or
     never wired.
 
-    The PG members are the shared pool-infra classification
-    (:data:`POOL_INFRA_EXCEPTIONS`, owned by worker.deps) plus the typed
-    no-pool error the ratelimit PG delegates raise when the fallback is
-    reached without an injected pool (a store that cannot answer, not a
-    job defect, a ``RuntimeError`` subclass so the fail-loud pins hold);
-    Redis joins only when the extra is installed, without redis-py no
-    Redis error can occur on this path, so the ImportError narrows the
-    family rather than weakening it.
+    Delegates to
+    :func:`taskq.ratelimit._dependency_guards.rate_limit_dependency_exceptions`,
+    the single source of the store-infrastructure classification (also the
+    base of :data:`taskq.worker.deps.POOL_INFRA_EXCEPTIONS`): the PG
+    members plus the typed no-pool error the ratelimit PG delegates raise
+    when the fallback is reached without an injected pool (a store that
+    cannot answer, not a job defect, a ``RuntimeError`` subclass so the
+    fail-loud pins hold); Redis joins only when the extra is installed,
+    without redis-py no Redis error can occur on this path, so the
+    ImportError narrows the family rather than weakening it.
     """
-    family: list[type[BaseException]] = [
-        *POOL_INFRA_EXCEPTIONS,
-        RateLimitDependencyUnavailable,
-    ]
-    try:
-        import redis as _redis_mod
-    except ImportError:
-        return tuple(family)
-    family.append(_redis_mod.RedisError)
-    return tuple(family)
+    return rate_limit_dependency_exceptions()
 
 
 _RATE_LIMIT_DEPENDENCY_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
@@ -1325,8 +1317,11 @@ async def consume_one_job(
     snoozed and the actor body is not invoked.  After the actor body
     completes (success, failure, cancellation, or shutdown),
     :meth:`RateLimitRegistry.release_for_actor` is called in the
-    ``finally`` block.  Release is best-effort (not shielded) per
-    "Cancellation and shutdown boundary".
+    ``finally`` block. Release is best-effort within one shared bounded
+    envelope and is awaited directly: the registry absorbs a teardown
+    cancellation until every handle has had one attempt, then re-raises it,
+    so pool teardown stays behind the release rather than racing a detached
+    task that still needs the pool.
     """
     consumer_span = trace.get_current_span()
     if job_log is None:
@@ -2010,9 +2005,10 @@ async def consume_one_job(
         # slot.
         if acquired and rate_limit_registry is not None:
             try:
-                await shield_with_retrieval(
-                    rate_limit_registry.release_for_actor(acquired, pg_pool=worker_pool)
-                )
+                # The registry owns bounded, cancellation-safe release. Awaiting it
+                # directly keeps this consumer (and therefore pool teardown) behind
+                # the release; shielding it here would detach that work on cancel.
+                await rate_limit_registry.release_for_actor(acquired, pg_pool=worker_pool)
             except Exception as exc:
                 _log.warning(
                     "rate_limit_release_failed",

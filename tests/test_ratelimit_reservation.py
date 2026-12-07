@@ -196,6 +196,35 @@ def test_slots_zero_raises() -> None:
         ConcurrencyReservation(name="gpu", slots=0, lease=_LEASE, clock=FakeClock(_START))
 
 
+@pytest.mark.parametrize(
+    "slots",
+    [float("nan"), float("inf"), float("-inf"), True, False, 1.0, 1.5, "4", None, 10**400],
+    ids=[
+        "nan",
+        "inf",
+        "-inf",
+        "bool-true",
+        "bool-false",
+        "whole-float",
+        "fractional-float",
+        "str",
+        "none",
+        "int-past-float-range",
+    ],
+)
+def test_slots_must_be_a_strict_integer(slots: object) -> None:
+    """A non-integral, bool, non-finite, or overflowing slot count is
+    rejected rather than coerced: a fractional cap would silently floor or
+    exceed the configured concurrency."""
+    with pytest.raises(ValueError, match="slots must be an integer >= 1"):
+        ConcurrencyReservation(
+            name="gpu",
+            slots=slots,  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+            lease=_LEASE,
+            clock=FakeClock(_START),
+        )
+
+
 # ── lease=0 raises ValueError ────────────────────────────────────
 
 
@@ -203,6 +232,48 @@ def test_lease_zero_raises() -> None:
     """lease=0 raises ValueError at construction."""
     with pytest.raises(ValueError, match="lease must be > 0"):
         ConcurrencyReservation(name="gpu", slots=4, lease=0, clock=FakeClock(_START))
+
+
+@pytest.mark.parametrize(
+    "lease",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "5",
+        None,
+        10**400,
+        1e308,
+        1e-10,
+        -1.0,
+    ],
+    ids=[
+        "nan",
+        "inf",
+        "-inf",
+        "bool-true",
+        "bool-false",
+        "str",
+        "none",
+        "int-past-float-range",
+        "float-past-timedelta-range",
+        "rounds-to-zero",
+        "negative",
+    ],
+)
+def test_lease_must_be_a_positive_finite_duration(lease: object) -> None:
+    """A non-numeric, bool, non-finite, out-of-range, or zero-rounding lease
+    is rejected instead of escaping validation or leaking ``OverflowError``
+    from the ``timedelta`` conversion."""
+    with pytest.raises(ValueError, match="lease must be"):
+        ConcurrencyReservation(
+            name="gpu",
+            slots=4,
+            lease=lease,  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
+            clock=FakeClock(_START),
+        )
 
 
 # ── sync_slots unit tests ──────────────────────────────────────────────

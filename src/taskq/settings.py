@@ -33,7 +33,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 
-from taskq._close import worst_case_teardown_tail
+from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS, worst_case_teardown_tail
 from taskq._json import check_no_nul_str
 from taskq.backend._protocol import (
     # Cycle-safe by import direction: nothing in _protocol's own chain
@@ -2012,16 +2012,17 @@ class WorkerSettings(TaskQSettings):
 
     # ── Cancellation and cleanup grace periods ───────────
     termination_grace_period: float = Field(
-        default=85.0,
+        default=90.0,
         ge=5.0,
         description="TASKQ_TERMINATION_GRACE_PERIOD (seconds). Total wall-clock "
         "budget from SIGTERM to forced exit; the shutdown watchdog counts "
         "it down from the first shutdown signal. Must satisfy "
         "cancellation_grace + cleanup_grace < termination_grace - 5, and "
         "should cover the modelled worst case cancellation_grace + "
-        "cleanup_grace + the ~42s bounded-close teardown tail (see "
+        "cleanup_grace + the ~42s bounded-close teardown tail + the 5s "
+        "rate-limit cancellation-cleanup tail (see "
         "WorkerSettings.worst_case_shutdown_seconds), the default does: "
-        "30 + 10 + 42 = 82s. The ~87s sibling-crash path (nine closes, "
+        "30 + 10 + 42 + 5 = 87s. The ~92s sibling-crash path (nine closes, "
         "including the conditional per-slot pool) exceeds the default by "
         "2s on per-slot workers, that path is the documented caveat the "
         "model understates; raise this setting when per-slot workers need "
@@ -3381,10 +3382,16 @@ class WorkerSettings(TaskQSettings):
     def worst_case_shutdown_seconds(self) -> float:
         """Modelled worst-case wall clock from SIGTERM to process exit.
 
-        The shutdown phase graces plus the bounded-close tail that unwinds
-        after them (see :func:`taskq._close.worst_case_teardown_tail`).
-        Declaration-dependent workflow deps releases are added by the worker
-        bootstrap's own budget warning, which can see the live app bindings.
+        The shutdown phase graces, the bounded-close tail that unwinds after
+        them (see :func:`taskq._close.worst_case_teardown_tail`), and the
+        rate-limit cancellation-cleanup budget
+        (:data:`taskq._close.RATE_LIMIT_CLEANUP_TIMEOUT_SECS`): a consumer
+        cancelled mid-admission during the exit-stack unwind — after the
+        TaskGroup tears down the unregistered admission task, before the
+        stack's own closes — pays that bounded cleanup sequentially, so it
+        is additive exactly like the close tail. Declaration-dependent
+        workflow deps releases are added by the worker bootstrap's own
+        budget warning, which can see the live app bindings.
 
         This is deliberately not enforced by ``post_load``. The cross-field
         validator there rejects a config outright, and a budget below this
@@ -3396,7 +3403,10 @@ class WorkerSettings(TaskQSettings):
         and ``docs/guides/deployment.md`` documents the pod-grace formula.
         """
         return (
-            self.cancellation_grace_period + self.cleanup_grace_period + worst_case_teardown_tail()
+            self.cancellation_grace_period
+            + self.cleanup_grace_period
+            + worst_case_teardown_tail()
+            + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
         )
 
     @property
@@ -3472,8 +3482,8 @@ class WorkerSettings(TaskQSettings):
         whenever ``lock_lease < termination - cancellation - cleanup +
         heartbeat``, and that is the inequality the
         ``release-park-lease-capped`` startup warning surfaces with its
-        arithmetic. At the shipped defaults (60 vs 55) the budget bound
-        binds and the park runs its full remaining budget.
+        arithmetic. At the shipped defaults (45 vs 45) the two bounds meet
+        and the park runs its full remaining budget.
         """
         return (
             self.termination_grace_period
@@ -3485,7 +3495,7 @@ class WorkerSettings(TaskQSettings):
     @property
     def release_disown_lease_floor(self) -> float:
         """The ``lock_lease`` the disown path needs (warning floor; the
-        shipped default is 63 vs lock_lease 60 and marginally fails).
+        shipped default is 68 vs lock_lease 60 and marginally fails).
 
         When both release writers fail their writes (the RELEASING phase's
         and the consumer's: the consumer's exhaustion disowns the row),
@@ -3499,11 +3509,11 @@ class WorkerSettings(TaskQSettings):
         ``lock_lease >= termination - cancellation - cleanup + heartbeat
         + release_exit_tail_seconds``
 
-        At the shipped defaults that is 63 against ``lock_lease`` 60: a
-        residue of ~3s that requires the double write failure and a sweep
+        At the shipped defaults that is 68 against ``lock_lease`` 60: a
+        residue of ~8s that requires the double write failure and a sweep
         tick landing inside it. Surfaced as a startup warning, not a hard
         fail: the shipped default would not load otherwise, and whether to
-        spend 3 more seconds of lease on a double-failure residue is a
+        spend 8 more seconds of lease on a double-failure residue is a
         maintainer/operator call (see
         ``_emit_startup_warnings`` in taskq.worker._bootstrap).
         """

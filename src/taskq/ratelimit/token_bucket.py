@@ -62,6 +62,11 @@ from taskq.backend._protocol import RateLimitBackend
 from taskq.backend._records import jsonb_param, jsonb_to_dict
 from taskq.backend.clock import Clock
 from taskq.exceptions import RateLimitStoreCorrupt
+from taskq.ratelimit._config_validation import (
+    require_non_negative_float,
+    require_positive_float,
+    require_positive_timedelta,
+)
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg, _require_redis
 from taskq.ratelimit._lock_budget import resolve_token_bucket_lock_timeout_ms
@@ -163,23 +168,12 @@ def _validate_count(count: float, *, operation: str) -> float:
     stored state (NaN compares false against every balance, wedging the
     bucket). A ``bool`` is an ``int`` subclass whose ``True``/``False`` would
     silently become one or zero tokens, so it is rejected rather than coerced.
-    Returns the value as a plain ``float``.
+    Routes through the shared configuration validator
+    (:func:`taskq.ratelimit._config_validation.require_non_negative_float`)
+    so the count contract and every other numeric field share one
+    implementation, and returns the value as a plain ``float``.
     """
-    # Why the isinstance checks despite the ``float`` annotation: the
-    # annotation is the caller contract, the guard is its enforcement, and
-    # both untyped Python callers and the registry's evaluated cost reach
-    # here.
-    if isinstance(count, bool) or not isinstance(count, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime callers are untyped; the annotation does not enforce the guard's subject.
-        raise ValueError(f"{operation} count must be a number, got {type(count).__name__}")
-    try:
-        value = float(count)
-    except OverflowError as exc:
-        raise ValueError(
-            f"{operation} count must be finite, got an int past the float range"
-        ) from exc
-    if not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"{operation} count must be a finite float >= 0, got {value!r}")
-    return value
+    return require_non_negative_float(count, field=f"{operation} count")
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,8 +365,10 @@ class _InMemoryBucket:
 class TokenBucket:
     """Token-bucket rate limiter with pluggable backends.
 
-    Raises :class:`ValueError` if ``capacity <= 0`` or
-    ``refill_per_second < 0``.
+    Raises :class:`ValueError` if ``capacity`` is not a finite number
+    ``> 0`` or ``refill_per_second`` is not a finite number ``>= 0``;
+    ``bool``, non-numeric, and ``nan``/``inf`` values are rejected rather
+    than coerced.
 
     ``keyed`` (default ``False``) marks a bucket materialised from a
     :class:`~taskq.ratelimit.refs.KeyedRateLimitRef` whose
@@ -424,10 +420,23 @@ class TokenBucket:
         *,
         keyed: bool = False,
     ) -> None:
-        if capacity <= 0:
-            raise ValueError(f"capacity must be > 0, got {capacity}")
-        if refill_per_second < 0:
-            raise ValueError(f"refill_per_second must be >= 0, got {refill_per_second}")
+        # Validate without replacing: a caller's int capacity feeds the
+        # registry's operator-facing conflict message ("capacity: 10 vs 20"),
+        # where storing 10.0 would change an otherwise identical config's
+        # diagnostic.
+        require_positive_float(capacity, field="capacity")
+        require_non_negative_float(refill_per_second, field="refill_per_second")
+
+        if ttl is not None:
+            # Redis EXPIRE operates in whole seconds and _compute_ttl_seconds
+            # truncates with int(), so a sub-second or fractional-second ttl
+            # would be silently reinterpreted (a fixed-quota bucket expiring
+            # and re-preseeding full capacity every second). Reject rather
+            # than clamp, the same never-silently-reinterpret rule
+            # require_positive_int applies to other configured values.
+            require_positive_timedelta(ttl, field="ttl")
+            if ttl < timedelta(seconds=1) or ttl.microseconds != 0:
+                raise ValueError(f"ttl must be whole seconds >= timedelta(seconds=1), got {ttl!r}")
 
         self._name = name
         self._capacity = capacity
@@ -960,9 +969,10 @@ class TokenBucket:
         refund look like a completed one (the tokens stay spent; for a
         fixed-quota bucket nothing ever puts them back). The raise surfaces
         one level up as the release path's rollback-failure ERROR and
-        ``ratelimit.refund_failures`` counter. ``lock_timeout_ms <= 0``
-        waits indefinitely, the ``lock_timeout`` GUC convention shared
-        with migrate.py and ``taskq._advisory``.
+        ``ratelimit.refund_failures`` counter. A zero resolved
+        ``lock_timeout_ms`` waits indefinitely; negative values retain that
+        meaning only when sourced from worker settings, while an explicit
+        negative override is rejected by the lock-budget resolver.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend refund")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(
@@ -1238,9 +1248,10 @@ class TokenBucket:
         budget, never an exception, never an admission: a racer that
         could not write the bucket spent and admitted nothing, because
         the whole spend was one statement that either landed or raised.
-        ``lock_timeout_ms <= 0`` waits indefinitely (one autocommit
-        statement, no transaction and no GUC), the ``lock_timeout`` GUC
-        convention shared with migrate.py and ``taskq._advisory``.
+        A zero resolved ``lock_timeout_ms`` waits indefinitely (one
+        autocommit statement, no transaction and no GUC). Negative values
+        retain that meaning only when sourced from worker settings; an
+        explicit negative override is rejected by the lock-budget resolver.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(

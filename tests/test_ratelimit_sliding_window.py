@@ -583,6 +583,30 @@ async def test_refund_gcra_memory_reverts_tat() -> None:
     assert r4.allowed is True
 
 
+@pytest.mark.parametrize("style", ["log", "gcra"])
+@pytest.mark.parametrize("count", [0.0, 2.0], ids=["zero", "multiple"])
+async def test_refund_ignores_count_and_releases_one_admission(style: str, count: float) -> None:
+    """The legacy count argument stays unused: a sliding-window refund
+    removes exactly the one admission carried by its decision."""
+    sw = SlidingWindow(
+        name="refund-count",
+        limit=1,
+        window=timedelta(seconds=60),
+        backend="memory",
+        style=style,
+    )
+    clock = FakeClock(_START)
+    first = await sw.acquire(clock=clock)
+    denied = await sw.acquire(clock=clock)
+    assert first.allowed is True
+    assert denied.allowed is False
+
+    await sw.refund(first, count=count)
+
+    allowed = await sw.acquire(clock=clock)
+    assert allowed.allowed is True
+
+
 async def test_refund_gcra_memory_cas_skips_if_tat_advanced() -> None:
     """GCRA memory refund skips revert when TAT has been advanced by another acquire."""
     sw = _sw_gcra(limit=3, window=timedelta(seconds=60))
@@ -620,16 +644,20 @@ async def test_refund_gcra_no_previous_state_is_noop() -> None:
     await sw.refund(decision)
 
 
-async def test_refund_log_memory_is_noop() -> None:
-    """Memory log-style refund is a no-op (deque entries cannot be removed by request_id)."""
+async def test_refund_log_memory_without_request_id_is_noop() -> None:
+    """A memory log-style refund without an admission id has nothing to remove."""
+    from taskq.ratelimit.decision import RateLimitDecision
+
     sw = _sw()
-    clock = FakeClock(_START)
+    decision = RateLimitDecision(
+        allowed=True,
+        remaining=1.0,
+        retry_after=timedelta(0),
+        bucket_name=sw.name,
+        backend="memory",
+    )
 
-    r = await sw.acquire(clock=clock)
-    assert r.allowed is True
-    assert r.request_id is not None
-
-    await sw.refund(r)
+    await sw.refund(decision)
 
 
 # ── SlidingWindow acquire/peek/reset dispatch: assert_never arms ────────
@@ -693,8 +721,8 @@ async def test_peek_without_clock_raises() -> None:
 # ── SlidingWindow refund: postgres/redis dispatch arms ──────────────────
 
 
-async def test_refund_postgres_log_is_noop() -> None:
-    """refund() on postgres/log backend is a no-op (no pg_pool required)."""
+async def test_refund_postgres_log_without_request_id_is_noop() -> None:
+    """A Postgres log-style refund without an admission id needs no pool."""
     sw = SlidingWindow(
         name="refund-pg-log",
         limit=10,

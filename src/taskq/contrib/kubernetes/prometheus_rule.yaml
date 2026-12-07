@@ -385,9 +385,12 @@ spec:
             summary: "TaskQ rate-limit acquires are failing on their store dependency"
             description: >-
               Rate-limit acquires are failing because the limiter's store
-              (Redis, or the PG fallback behind it) could not answer, and the
-              worker failed the acquire closed as a denial — every
-              rate-limited dispatch is snoozing while the outage lasts. Read
+              (Redis, or the PG fallback behind it) could not answer. The
+              worker fails the acquire closed as a denial — every
+              rate-limited dispatch is snoozing while the outage lasts — and
+              an in-flight acquire that settles with a store error during a
+              cancellation counts here too (a ratelimit-cancel-inflight-error
+              warning beside it names the bucket). Read
               beside taskq_reservation_denials_total: a denial rate with this
               counter rising is an outage masquerading as contention. Runbook:
               docs/guides/runbooks.md#taskqratelimitdependencyoutage.

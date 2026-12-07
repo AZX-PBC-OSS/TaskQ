@@ -120,7 +120,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=120
 ```
 
-`TimeoutStopSec` must exceed `TASKQ_TERMINATION_GRACE_PERIOD` so systemd does not SIGKILL the worker before it finishes its drain/cancel/abandon sequence. For custom bootstrap (DI providers, ErrorReporter), use `worker_main` programmatically; see [workers.md](workers.md#programmatically-via-worker_main).
+`TimeoutStopSec` must exceed the worker's whole modelled shutdown worst case (the phase graces plus the bounded-close and rate-limit cleanup tails; see the [grace warning](#health-probes)), not merely `TASKQ_TERMINATION_GRACE_PERIOD`, so systemd does not SIGKILL the worker mid-teardown. For custom bootstrap (DI providers, ErrorReporter), use `worker_main` programmatically; see [workers.md](workers.md#programmatically-via-worker_main).
 
 ### Concurrency tuning
 
@@ -781,7 +781,9 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
     the conditional per-slot transaction pool; plus `notify_conn`, the
     Redis client, and the two credential-provider closes a managed-identity
     deployment resolves) can take `CLOSE_TIMEOUT_SECS` (5s), plus a 2s
-    progress-publish drain: **42s of tail**.
+    progress-publish drain: **42s of close tail**, plus a **5s rate-limit
+    cancellation-cleanup tail** (a consumer cancelled mid-admission during the
+    unwind pays its bounded rollback before the closes start).
 
     Size the pod grace from the whole budget:
 
@@ -790,12 +792,13 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
         >= TASKQ_CANCELLATION_GRACE_PERIOD
          + TASKQ_CLEANUP_GRACE_PERIOD
          + 42      # 8 bounded closes x 5s + 2s publish drain
+         + 5       # rate-limit cancellation-cleanup tail
     ```
 
-    At TaskQ's defaults (85 / 30 / 10) the modelled worst case is **82s**, so
-    `terminationGracePeriodSeconds: 90` is a safe value at defaults; a
+    At TaskQ's defaults (90 / 30 / 10) the modelled worst case is **87s**, so
+    `terminationGracePeriodSeconds: 95` is a safe value at defaults; a
     `60`-ish figure under-counts the modelled closes. (The default grace covers the model with
-    3s to spare, but the ~87s sibling-crash path, nine sequential closes
+    3s to spare, but the ~92s sibling-crash path, nine sequential closes
     where the orchestrated leader-conn close never ran, including the
     conditional per-slot pool, now exceeds the default by 2s on per-slot
     workers. Deployments running the per-slot path with tight crash budgets
@@ -957,7 +960,7 @@ services:
       TASKQ_ENVIRONMENT: production
       TASKQ_MAX_CONCURRENCY: "16"
       TASKQ_QUEUES: default,priority
-      TASKQ_TERMINATION_GRACE_PERIOD: "120"
+      TASKQ_TERMINATION_GRACE_PERIOD: "130"
       TASKQ_CANCELLATION_GRACE_PERIOD: "60"
       TASKQ_CLEANUP_GRACE_PERIOD: "20"
       TASKQ_LOCK_LEASE: "90"
@@ -974,7 +977,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
-    stop_grace_period: 130s
+    stop_grace_period: 135s
     deploy:
       resources:
         limits:
@@ -987,9 +990,13 @@ The admin UI service follows the same pattern with `command: ["taskq", "ui", "se
 !!! warning "stop_grace_period must exceed termination_grace_period"
     Docker's `stop_grace_period` (default 10s) controls how long Compose waits
     between SIGTERM and SIGKILL. Set it above `TASKQ_TERMINATION_GRACE_PERIOD`
-    **plus the ~42s bounded-close tail** (see the terminationGracePeriodSeconds
+    **plus the ~42s bounded-close tail plus the 5s rate-limit
+    cancellation-cleanup tail** (see the terminationGracePeriodSeconds
     warning above)
-    so the worker can complete its shutdown sequence.
+    so the worker can complete its shutdown sequence. The sample above
+    carries that arithmetic: `60 + 20 + 42 + 5 = 127s`, so
+    `TASKQ_TERMINATION_GRACE_PERIOD: "130"` and
+    `stop_grace_period: 135s` boot warning-free.
 
 ---
 

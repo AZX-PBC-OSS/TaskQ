@@ -411,7 +411,7 @@ Each consumer loop iteration follows this sequence:
 
 9. **TRANSIENT scope teardown.** Runs unconditionally after each invocation regardless of outcome.
 
-10. **Rate-limit release.** `release_for_actor` is called in the `finally` block (best-effort, not shielded).
+10. **Rate-limit release.** `release_for_actor` is awaited directly in the `finally` block. Its shared 5-second cleanup envelope gives every handle one attempt, logs and counts each failure, and releases the remaining handles. A teardown cancellation is absorbed until those attempts finish and then re-raised, so the consumer cannot unwind into pool teardown while a detached release still needs the pool.
 
 ---
 
@@ -606,8 +606,8 @@ The exit tail exists because the deadline trip is not instantaneous: the watchdo
 
 **The platform-grace window.** What the platform does around SIGTERM must fit the worker's own timing, and it is a window, not a single number:
 
-- **Floor**: the platform's SIGTERM→SIGKILL patience must exceed the shutdown phases or no release lands at all: at least `cancellation_grace_period + cleanup_grace_period` (40s at the defaults), and for a *clean* exit (not just the release write) `worst_case_shutdown_seconds` (82s at the defaults: the graces plus the bounded-close tail). Kubernetes `terminationGracePeriodSeconds`, Docker `stop_grace_period`, and the workgroup's `supervisor.shutdown_grace` (default 100s, sized from that 82s worst case plus margin, so a default workgroup now lets a child's held release and clean exit land; a startup warning names the computed numbers when a configured grace falls below the release floor (40s) or the clean-exit floor (82s)) are the three knobs that hold this end.
-- **Ceiling**: matters only when `watchdog_enabled=false`: with no deadline trip to bound the process, the platform SIGKILL must land by `termination_grace_period + exit tail` (93s at the defaults) or a lingering executor thread can outlive a released row's hold. With the watchdog enabled there is no ceiling: the process polices its own exit, and a platform grace larger than the trip bound never engages.
+- **Floor**: the platform's SIGTERM→SIGKILL patience must exceed the shutdown phases or no release lands at all: at least `cancellation_grace_period + cleanup_grace_period` (40s at the defaults), and for a *clean* exit (not just the release write) `worst_case_shutdown_seconds` (87s at the defaults: the graces plus the bounded-close tail plus the 5s rate-limit cancellation-cleanup tail). Kubernetes `terminationGracePeriodSeconds`, Docker `stop_grace_period`, and the workgroup's `supervisor.shutdown_grace` (default 100s, sized from that 87s worst case plus margin, so a default workgroup now lets a child's held release and clean exit land; a startup warning names the computed numbers when a configured grace falls below the release floor (40s) or the clean-exit floor (87s)) are the three knobs that hold this end.
+- **Ceiling**: matters only when `watchdog_enabled=false`: with no deadline trip to bound the process, the platform SIGKILL must land by `termination_grace_period + exit tail` (98s at the defaults) or a lingering executor thread can outlive a released row's hold. With the watchdog enabled there is no ceiling: the process polices its own exit, and a platform grace larger than the trip bound never engages.
 
 The no-concurrent-run promise is scoped accordingly: it holds when the watchdog is enabled, or when the platform SIGKILL lands by `termination_grace_period + exit tail`.
 
@@ -622,7 +622,7 @@ cancellation_grace_period + cleanup_grace_period < termination_grace_period - 5.
 cancellation_grace_period + cleanup_grace_period < lock_lease
 ```
 
-Defaults: `cancellation_grace_period=30.0`, `cleanup_grace_period=10.0`, `termination_grace_period=85.0`, `lock_lease=60.0`. The releasing hold additionally covers the watchdog's exit tail past the deadline (`watchdog_dump_interval` + ~2s flush + ~1s render slack ≈ 8s at the defaults): the process's own exit is enforced to that bound (see the exit paragraph above), so size the platform grace (`terminationGracePeriodSeconds` / `stop_grace_period`) from the same worst case, not from the hold. Two lease relationships are surfaced as startup warnings rather than validated: `lock_lease` below `termination - cancellation - cleanup + heartbeat` caps the release park short of the full budget (safe: the cap is what keeps the parked release write ahead of the lease reclaim, but interrupted sync actors release earlier with longer holds), and `lock_lease` below `termination - cancellation - cleanup + heartbeat + exit tail` (~63 vs 60 at the defaults) leaves a ~3s double-write-failure residue in which the reclaim sweep can take a disowned row before the deadline trip ends its actor.
+Defaults: `cancellation_grace_period=30.0`, `cleanup_grace_period=10.0`, `termination_grace_period=90.0`, `lock_lease=60.0`. The releasing hold additionally covers the watchdog's exit tail past the deadline (`watchdog_dump_interval` + ~2s flush + ~1s render slack ≈ 8s at the defaults): the process's own exit is enforced to that bound (see the exit paragraph above), so size the platform grace (`terminationGracePeriodSeconds` / `stop_grace_period`) from the same worst case, not from the hold. Two lease relationships are surfaced as startup warnings rather than validated: `lock_lease` below `termination - cancellation - cleanup + heartbeat` caps the release park short of the full budget (safe: the cap is what keeps the parked release write ahead of the lease reclaim, but interrupted sync actors release earlier with longer holds), and `lock_lease` below `termination - cancellation - cleanup + heartbeat + exit tail` (~68 vs 60 at the defaults) leaves a ~8s double-write-failure residue in which the reclaim sweep can take a disowned row before the deadline trip ends its actor.
 
 ---
 
@@ -1051,7 +1051,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_HEARTBEAT_INTERVAL` | `float` | `10.0` | Seconds between heartbeat ticks |
 | `TASKQ_LOCK_LEASE` | `float` | `60.0` | Seconds before a lock is reclaimed; must be `>= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)` (58 at the defaults) |
 | `TASKQ_MAX_HEARTBEAT_FAILURES` | `int` | `3` | Consecutive heartbeat failures before `isolate_self` |
-| `TASKQ_TERMINATION_GRACE_PERIOD` | `float` | `85.0` | Total seconds from SIGTERM to forced exit; sized to cover the default shutdown worst case (82s) |
+| `TASKQ_TERMINATION_GRACE_PERIOD` | `float` | `90.0` | Total seconds from SIGTERM to forced exit; sized to cover the default shutdown worst case (87s: the graces plus the 42s close tail plus the 5s rate-limit cancellation-cleanup tail) |
 | `TASKQ_CANCELLATION_GRACE_PERIOD` | `float` | `30.0` | Seconds for cooperative cancel phase |
 | `TASKQ_CLEANUP_GRACE_PERIOD` | `float` | `10.0` | Seconds for force-cancel cleanup phase |
 | `TASKQ_MAX_RETRY_BACKOFF` | `timedelta` | `PT24H` | Global ceiling on per-attempt retry backoff |
