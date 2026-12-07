@@ -331,6 +331,7 @@ def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
 #: optional extra, so this contract holds in the fast non-integration lane.
 _TESTING_TEMPLATE_EXPORTS = [
     "DEFAULT_TEMPLATE_PREFIX",
+    "clone_scratch_db",
     "create_migrated_scratch_db",
     "drop_scratch_db",
     "drop_template_db",

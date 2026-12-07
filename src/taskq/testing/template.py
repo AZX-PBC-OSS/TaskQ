@@ -65,8 +65,13 @@ Requirements and contracts:
   from the name that advertises them.
 * PostgreSQL does not copy database-level ``ALTER DATABASE ... SET``
   settings or database-level ``GRANT``s from a template. Cluster-level
-  state (roles, tablespaces) is shared; per-database settings must be
-  re-applied by the clone's consumer.
+  state (roles, tablespaces) is shared, so a per-database setting has to be
+  re-applied to each clone: :func:`clone_scratch_db` and
+  :func:`create_migrated_scratch_db` take ``post_clone_setup``, which runs
+  on the administrative connection once the clone exists.
+* Suites that build their templates once per session clone from a sealed
+  name with :func:`clone_scratch_db` instead of re-passing every
+  template-build input; its ``owner`` sets the scratch database's owner.
 
 This module is importable without the ``asyncpg`` driver: the driver and the
 migration runner are imported lazily inside the functions that need them, so
@@ -104,6 +109,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_TEMPLATE_PREFIX",
+    "clone_scratch_db",
     "create_migrated_scratch_db",
     "drop_scratch_db",
     "drop_template_db",
@@ -143,6 +149,11 @@ key pair."""
 _UNLOCK_TIMEOUT_SECS: Final[float] = 5.0
 """Bound on the advisory unlock. A session-level lock is also released by
 closing the connection, so this wait is only a courtesy."""
+
+_SETUP_CLEANUP_TIMEOUT_SECS: Final[float] = 30.0
+"""Bound on dropping a clone whose post-clone setup failed. Never longer
+than the operation bound, so a stuck cleanup cannot outlive the caller's own
+timeout by much."""
 
 _CLONE_RETRY_BASE_DELAY_SECS: Final[float] = 0.1
 _CLONE_RETRY_MAX_DELAY_SECS: Final[float] = 2.0
@@ -348,7 +359,7 @@ async def ensure_migrated_template_db(
         # sealed fails the build, so discarding the target first would throw
         # away state that nothing could have been built to replace.
         if resolved_base != _BASE_TEMPLATE:
-            await _require_sealed_base_template(admin_conn, resolved_base)
+            await _require_sealed_template(admin_conn, resolved_base, what="base_template")
         if state is not None:
             await _discard_template(admin_conn, tpl_db)
         try:
@@ -397,6 +408,83 @@ async def ensure_migrated_template_db(
             await _close_connection(admin_conn, label=tpl_db, primary_error=primary_error)
 
 
+async def clone_scratch_db(
+    admin_dsn: str,
+    db_name: str,
+    *,
+    template_db: str,
+    template_prefix: str = DEFAULT_TEMPLATE_PREFIX,
+    owner: str | None = None,
+    post_clone_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
+    clone_attempts: int = _DEFAULT_CLONE_ATTEMPTS,
+    operation_timeout_secs: float = 120.0,
+) -> str:
+    """Clone an existing sealed template into ``db_name`` and return its DSN.
+
+    The narrow entry point for a suite that built its templates once: pass
+    the sealed name from :func:`ensure_migrated_template_db` and nothing else
+    template-related. ``template_db`` must exist sealed
+    (``IS_TEMPLATE = true``, ``ALLOW_CONNECTIONS = false``), which is what
+    guarantees the clone is never a partial build. Fails closed: an existing
+    ``db_name`` is never dropped or reused, so a stale target surfaces as
+    PostgreSQL's duplicate-database error.
+
+    ``owner`` becomes the scratch database's owner. ``post_clone_setup`` runs
+    on the administrative connection once the clone exists, so the
+    database-level state PostgreSQL does not copy from a template - a
+    ``GRANT ... ON DATABASE``, an ``ALTER DATABASE ... SET`` - is re-applied
+    to each clone. If it fails or is cancelled, the new scratch database is
+    dropped through a fresh bounded connection and the original error
+    propagates; that cleanup is best effort, and its own failure is logged
+    rather than raised in place of the cause.
+
+    Every connection and statement is bounded by ``operation_timeout_secs``.
+    Concurrent clones are retried only on SQLSTATE 55006 (``object_in_use``,
+    the template has an open session), with bounded jittered exponential
+    backoff. Foreign sessions are never terminated.
+    """
+    _require_pg_identifier(template_prefix, what="template_prefix")
+    _require_scratch_db_name(db_name, template_prefix=template_prefix)
+    resolved_template_db = _require_clone_template_db(template_db, db_name=db_name)
+    resolved_owner = _require_owner(owner, what="owner")
+    attempts = _require_clone_attempts(clone_attempts)
+    operation_timeout = _require_positive_seconds(
+        operation_timeout_secs, what="operation_timeout_secs"
+    )
+    scratch_dsn = _replace_database_in_dsn(admin_dsn, db_name)
+    host = dsn_host(admin_dsn)
+    admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
+    primary_error: BaseException | None = None
+    clone_created = False
+    try:
+        await _require_sealed_template(admin_conn, resolved_template_db, what="template_db")
+        await _create_clone(
+            admin_conn,
+            db_name=db_name,
+            tpl_db=resolved_template_db,
+            clone_attempts=attempts,
+            host=host,
+            owner=resolved_owner,
+        )
+        clone_created = True
+        if post_clone_setup is not None:
+            await post_clone_setup(admin_conn, db_name)
+    except BaseException as exc:
+        primary_error = exc
+        if clone_created:
+            await _drop_setup_failed_clone(
+                admin_dsn,
+                db_name,
+                template_prefix=template_prefix,
+                operation_timeout_secs=operation_timeout,
+                host=host,
+            )
+        raise
+    finally:
+        await _close_connection(admin_conn, label=db_name, primary_error=primary_error)
+    return scratch_dsn
+
+
 async def create_migrated_scratch_db(
     admin_dsn: str,
     db_name: str,
@@ -412,38 +500,45 @@ async def create_migrated_scratch_db(
     migrate_dsn: str | None = None,
     migrate_role: str | None = None,
     pre_migrate_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
+    scratch_owner: str | None = None,
+    post_clone_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     clone_attempts: int = _DEFAULT_CLONE_ATTEMPTS,
     lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
 ) -> str:
-    """Clone the migrated template into ``db_name`` and return its DSN.
+    """Ensure the migrated template, clone it into ``db_name``, return its DSN.
 
     ``phase`` and ``base_template`` select the template to build (see
     :func:`ensure_migrated_template_db`); they describe the template's
     contents, never the scratch database, which is always a plain clone.
     ``template_owner``, ``migrate_dsn``, ``migrate_role`` and
     ``pre_migrate_setup`` are likewise template-build inputs and are passed
-    through unchanged.
-    Fails closed: an existing ``db_name`` is never dropped or reused, so a
-    stale target surfaces as PostgreSQL's duplicate-database error. The
-    template must be sealed before the clone is attempted (this function
-    ensures it), which is what guarantees a clone is never partial. The lock
-    wait for the template build is bounded by ``lock_timeout_secs`` and every
-    connection and statement by ``operation_timeout_secs``.
+    through unchanged. ``scratch_owner`` and ``post_clone_setup`` describe
+    the clone: the resulting database's owner, and a hook that runs on the
+    administrative connection after the clone exists for the database-level
+    state PostgreSQL does not copy from a template.
 
-    Concurrent clones are retried only on SQLSTATE 55006
-    (``object_in_use``, the template has an open session), with bounded
-    jittered exponential backoff. Foreign sessions are never terminated.
+    Fails closed like :func:`clone_scratch_db`: an existing ``db_name`` is
+    never dropped or reused, and concurrent clones retry only transient
+    SQLSTATE 55006 without terminating foreign sessions.
+
+    Every scratch argument is validated before the template is built or any
+    connection is opened; cloning, ``post_clone_setup`` and its failure
+    cleanup then delegate to :func:`clone_scratch_db`, so both entry points
+    share one clone contract. The template build's lock wait is bounded by
+    ``lock_timeout_secs`` and every connection and statement by
+    ``operation_timeout_secs``.
     """
     _require_pg_identifier(template_prefix, what="template_prefix")
     _require_scratch_db_name(db_name, template_prefix=template_prefix)
     resolved_template_owner = _require_owner(template_owner, what="template_owner")
+    resolved_scratch_owner = _require_owner(scratch_owner, what="scratch_owner")
     attempts = _require_clone_attempts(clone_attempts)
     lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
     )
-    scratch_dsn = _replace_database_in_dsn(admin_dsn, db_name)
+    _split_uri_dsn(admin_dsn)
     tpl_db = await ensure_migrated_template_db(
         admin_dsn,
         schema=schema,
@@ -460,23 +555,16 @@ async def create_migrated_scratch_db(
         lock_timeout_secs=lock_timeout,
         operation_timeout_secs=operation_timeout,
     )
-    host = dsn_host(admin_dsn)
-    admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
-    primary_error: BaseException | None = None
-    try:
-        await _create_clone(
-            admin_conn,
-            db_name=db_name,
-            tpl_db=tpl_db,
-            clone_attempts=attempts,
-            host=host,
-        )
-    except BaseException as exc:
-        primary_error = exc
-        raise
-    finally:
-        await _close_connection(admin_conn, label=db_name, primary_error=primary_error)
-    return scratch_dsn
+    return await clone_scratch_db(
+        admin_dsn,
+        db_name,
+        template_db=tpl_db,
+        template_prefix=template_prefix,
+        owner=resolved_scratch_owner,
+        post_clone_setup=post_clone_setup,
+        clone_attempts=attempts,
+        operation_timeout_secs=operation_timeout,
+    )
 
 
 async def drop_scratch_db(
@@ -728,21 +816,23 @@ async def _require_migrate_identity(conn: asyncpg.Connection, migrate_role: str)
         )
 
 
-async def _require_sealed_base_template(admin_conn: asyncpg.Connection, base_template: str) -> None:
-    """Refuse to build on a base that is not an existing sealed template."""
+async def _require_sealed_template(
+    admin_conn: asyncpg.Connection, template_db: str, *, what: str
+) -> None:
+    """Refuse a build or clone whose source database is not a sealed template."""
     state = await admin_conn.fetchrow(
-        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1", base_template
+        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1", template_db
     )
     if state is None:
         raise ValueError(
-            f"base_template {base_template!r} does not exist on this cluster: a chained "
-            "template can only be built on an existing sealed template"
+            f"{what} {template_db!r} does not exist on this cluster: only an existing "
+            "sealed template can be used as a source"
         )
     if not bool(state["datistemplate"]) or bool(state["datallowconn"]):
         raise ValueError(
-            f"base_template {base_template!r} is not a sealed template "
+            f"{what} {template_db!r} is not a sealed template "
             "(IS_TEMPLATE = true, ALLOW_CONNECTIONS = false): an unsealed or ordinary "
-            "database may be a crashed partial build and cannot be a reproducible base"
+            "database may be a crashed partial build and cannot be a reproducible source"
         )
 
 
@@ -831,6 +921,40 @@ def _clone_retry_delay(attempt: int) -> float:
         _CLONE_RETRY_BASE_DELAY_SECS * 2 ** min(attempt - 1, max_exponent),
     )
     return exponential * random.uniform(0.5, 1.0)  # noqa: S311  # Why: retry jitter, not a security-sensitive random value.
+
+
+async def _drop_setup_failed_clone(
+    admin_dsn: str,
+    db_name: str,
+    *,
+    template_prefix: str,
+    operation_timeout_secs: float,
+    host: str,
+) -> None:
+    """Drop a clone whose post-clone setup failed, without masking that failure.
+
+    A fresh bounded connection is used on purpose: the caller's ``admin_conn``
+    may be aborted or broken by the very failure being handled, and teardown
+    must not depend on it. Any cleanup failure is reported and swallowed - the
+    caller's primary exception is what it must see - and the fields name only
+    non-sensitive values.
+    """
+    cleanup_timeout = min(_SETUP_CLEANUP_TIMEOUT_SECS, operation_timeout_secs)
+    try:
+        async with asyncio.timeout(cleanup_timeout):
+            await drop_scratch_db(
+                admin_dsn,
+                db_name,
+                protected_prefixes=(template_prefix,),
+                operation_timeout_secs=cleanup_timeout,
+            )
+    except BaseException as exc:
+        logger.warning(
+            "scratch-db-setup-cleanup-failed",
+            database=db_name,
+            host=host,
+            error_type=type(exc).__name__,
+        )
 
 
 async def _discard_template(
@@ -1122,6 +1246,22 @@ def _protected_template_prefixes(*caller_prefixes: str) -> tuple[str, ...]:
     set rather than replace it.
     """
     return tuple(dict.fromkeys((DEFAULT_TEMPLATE_PREFIX, *caller_prefixes)))
+
+
+def _require_clone_template_db(template_db: object, *, db_name: str) -> str:
+    """Narrow the sealed template :func:`clone_scratch_db` may clone from."""
+    if not isinstance(template_db, str):
+        raise TypeError(
+            f"template_db must be a PostgreSQL database name, got {type(template_db).__name__}"
+        )
+    name = _require_pg_identifier(template_db, what="template_db")
+    if name in _BUILTIN_DATABASES:
+        raise ValueError(
+            f"template_db must be an existing sealed template, not the built-in database {name!r}"
+        )
+    if name == db_name:
+        raise ValueError(f"template_db must not be the scratch database itself: both are {name!r}")
+    return name
 
 
 def _require_scratch_db_name(

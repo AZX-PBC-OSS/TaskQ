@@ -48,6 +48,7 @@ from taskq.testing._shared_containers import (
 from taskq.testing.fixtures import RUN_TOKEN_ENV_VAR, run_isolation_token
 from taskq.testing.template import (
     DEFAULT_TEMPLATE_PREFIX,
+    clone_scratch_db,
     create_migrated_scratch_db,
     drop_scratch_db,
     drop_template_db,
@@ -161,6 +162,19 @@ class _TemplateHarness:
         self.scratch.append(db_name)
         return dsn
 
+    async def clone_from_template(self, db_name: str, *, template_db: str, **kwargs: Any) -> str:
+        """Clone an already-sealed template directly, registering its teardown."""
+        await drop_scratch_db(self.admin_dsn, db_name)
+        dsn = await clone_scratch_db(
+            self.admin_dsn,
+            db_name,
+            template_db=template_db,
+            template_prefix=_template_prefix(),
+            **kwargs,
+        )
+        self.scratch.append(db_name)
+        return dsn
+
     async def drop_scratch(self, db_name: str) -> None:
         await drop_scratch_db(self.admin_dsn, db_name)
         with contextlib.suppress(ValueError):
@@ -210,6 +224,20 @@ async def _fetchval(admin_dsn: str, query: str, *args: object) -> Any:
     conn = await asyncpg.connect(admin_dsn)
     try:
         return await conn.fetchval(query, *args)
+    finally:
+        await conn.close()
+
+
+async def _session_count(dsn: str) -> int:
+    """Sessions attached to ``dsn``'s own database, including this query's."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        return int(
+            await conn.fetchval(
+                "SELECT count(*) FROM pg_catalog.pg_stat_activity "
+                "WHERE datname = current_database()"
+            )
+        )
     finally:
         await conn.close()
 
@@ -599,6 +627,27 @@ async def test_create_rejects_an_invalid_template_owner_before_connecting(
 
 
 @pytest.mark.parametrize(
+    "scratch_owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_create_rejects_invalid_scratch_owners_before_connecting(
+    forbid_connections: None, scratch_owner: str
+) -> None:
+    with pytest.raises(ValueError, match="scratch_owner must be"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", scratch_owner=scratch_owner
+        )
+
+
+async def test_create_rejects_a_non_string_scratch_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="scratch_owner must be a PostgreSQL role name"):
+        await create_migrated_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", scratch_owner=7)
+
+
+@pytest.mark.parametrize(
     "migrate_role",
     [1, 1.5, ["role"], object()],
     ids=["int", "float", "list", "object"],
@@ -878,6 +927,156 @@ async def test_create_rejects_persistent_template_namespace_names_under_a_custom
             persistent_template,
             template_prefix="tq_recipe_deadbeef_w0_",
         )
+
+
+@pytest.mark.parametrize(
+    "db_name",
+    [
+        "",
+        "1leading_digit",
+        "has space",
+        'has"quote',
+        "has\ttab",
+        "x" * 64,
+        "postgres",
+        "template0",
+        "template1",
+        DEFAULT_TEMPLATE_PREFIX + "0123456789abcdef0123456789abcdef",
+    ],
+    ids=[
+        "empty",
+        "leading-digit",
+        "space",
+        "quote",
+        "tab",
+        "overlong",
+        "postgres",
+        "template0",
+        "template1",
+        "template-prefix",
+    ],
+)
+async def test_clone_rejects_invalid_or_protected_scratch_names(
+    forbid_connections: None, db_name: str
+) -> None:
+    with pytest.raises(ValueError):
+        await clone_scratch_db(_NEVER_DIALED_DSN, db_name, template_db="tq_sealed_template")
+
+
+@pytest.mark.parametrize(
+    "template_db",
+    ["", "not a name", "1leading", "x" * 64, "postgres", "template0", "template1"],
+    ids=[
+        "empty",
+        "space",
+        "leading-digit",
+        "overlong",
+        "postgres",
+        "template0",
+        "template1",
+    ],
+)
+async def test_clone_rejects_invalid_and_builtin_template_databases(
+    forbid_connections: None, template_db: str
+) -> None:
+    with pytest.raises(ValueError, match="template_db"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", template_db=template_db)
+
+
+async def test_clone_rejects_a_non_string_template_database(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="template_db must be a PostgreSQL database name"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", template_db=7)
+
+
+async def test_clone_refuses_to_clone_onto_its_own_template(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="must not be the scratch database itself"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_self_clone", template_db="tq_self_clone")
+
+
+@pytest.mark.parametrize(
+    "owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_clone_rejects_invalid_owners_before_connecting(
+    forbid_connections: None, owner: str
+) -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_db="tq_sealed_template", owner=owner
+        )
+
+
+async def test_clone_rejects_a_non_string_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="owner must be a PostgreSQL role name"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_db="tq_sealed_template", owner=7
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -3, True, 1.5, "2", None],
+    ids=["zero", "negative", "bool", "float", "string", "none"],
+)
+async def test_clone_rejects_invalid_clone_attempts(
+    forbid_connections: None, value: object
+) -> None:
+    with pytest.raises(ValueError, match="clone_attempts"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            clone_attempts=value,
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, 0.0, -1.0, float("nan"), float("inf"), True, "1.0", None],
+    ids=["zero", "zero-float", "negative", "nan", "inf", "bool", "string", "none"],
+)
+async def test_clone_rejects_invalid_operation_timeouts(
+    forbid_connections: None, value: object
+) -> None:
+    with pytest.raises(ValueError, match="operation_timeout_secs"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            operation_timeout_secs=value,
+        )
+
+
+async def test_clone_rejects_an_invalid_template_prefix(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="template_prefix"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            template_prefix="bad-prefix",
+        )
+
+
+async def test_clone_rejects_a_non_uri_admin_dsn_without_echoing_credentials(
+    forbid_connections: None,
+) -> None:
+    secret = "do-not-echo-this-password"
+    dsn = f"host=127.0.0.1 user=taskq password={secret} dbname=taskq"
+
+    with pytest.raises(ValueError) as excinfo:
+        await clone_scratch_db(dsn, "tq_valid_scratch", template_db="tq_sealed_template")
+
+    assert "PostgreSQL URI" in str(excinfo.value)
+    assert secret not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -2265,6 +2464,410 @@ async def test_scratch_dsn_preserves_every_uri_component(
     await templates.drop_scratch(scratch_name)
 
 
+# ── Narrow scratch cloning and post-clone setup ──────────────────────────
+
+
+async def test_clone_scratch_db_clones_a_sealed_template_directly(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {"schema": "tq_direct_clone", "extra_fingerprint": "direct-clone"}
+    tpl_db = await templates.ensure(**params)
+    before = await _template_state(pg_dsn, tpl_db)
+    assert before is not None
+    scratch_name = _scratch_name("direct_clone")
+    setup: dict[str, object] = {}
+    admin_database = str(await _fetchval(pg_dsn, "SELECT current_database()"))
+
+    async def _record_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        setup["database"] = await conn.fetchval("SELECT current_database()")
+        setup["clone_exists"] = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", db_name
+        )
+
+    returned = await templates.clone_from_template(
+        scratch_name, template_db=tpl_db, post_clone_setup=_record_setup
+    )
+    try:
+        assert urlsplit(returned).path == f"/{scratch_name}", (
+            "the returned DSN must be admin_dsn rewritten to the scratch database"
+        )
+        assert setup["database"] == admin_database, (
+            "post_clone_setup must run on the administrative connection, not a new one"
+        )
+        assert setup["clone_exists"] is True, "post_clone_setup must run after the clone exists"
+
+        conn = await asyncpg.connect(returned)
+        try:
+            assert await conn.fetchval("SELECT current_database()") == scratch_name
+            assert await conn.fetchval("SELECT to_regclass($1)", "tq_direct_clone.jobs") is not None
+        finally:
+            await conn.close()
+
+        after = await _template_state(pg_dsn, tpl_db)
+        assert after is not None
+        assert int(after["oid"]) == int(before["oid"]), "cloning must never rebuild the template"
+    finally:
+        await templates.drop_scratch(scratch_name)
+
+
+async def test_clone_scratch_db_retries_object_in_use_without_terminating_sessions(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    params: dict[str, Any] = {"schema": "tq_direct_retry", "extra_fingerprint": "direct-retry"}
+    tpl_db = await templates.ensure(**params)
+    connections = _install_failing_clone_connection(monkeypatch, failures=2)
+    scratch_name = _scratch_name("direct_retry")
+
+    await templates.clone_from_template(scratch_name, template_db=tpl_db, clone_attempts=5)
+    try:
+        assert _create_database_attempts(connections) == 3, (
+            "a direct clone must retry the transient 55006 clone failure"
+        )
+        assert [
+            event["attempt"]
+            for event in structlog_capture
+            if event["event"] == "template-clone-retry"
+        ] == [1, 2]
+        assert not any(
+            "pg_terminate_backend" in statement.lower()
+            for connection in connections
+            for statement in connection.statements
+        ), "a direct clone must never terminate foreign sessions"
+    finally:
+        await templates.drop_scratch(scratch_name)
+
+
+@pytest.mark.parametrize(
+    "source_state",
+    ["missing", "ordinary-database", "marked-but-connectable"],
+    ids=["missing", "ordinary-database", "unsealed"],
+)
+async def test_clone_scratch_db_requires_a_sealed_template(pg_dsn: str, source_state: str) -> None:
+    label = source_state.replace("-", "_")
+    source_name = f"tq_source_{_run_token()}_{label}"
+    scratch_name = _scratch_name(f"rejected_source_{label}")
+    await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{source_name}" WITH (FORCE)')
+    try:
+        if source_state != "missing":
+            await _create_database(pg_dsn, source_name)
+        if source_state == "marked-but-connectable":
+            await _execute(pg_dsn, f'ALTER DATABASE "{source_name}" WITH IS_TEMPLATE = true')
+
+        with pytest.raises(ValueError) as excinfo:
+            await clone_scratch_db(
+                pg_dsn,
+                scratch_name,
+                template_db=source_name,
+                template_prefix=_template_prefix(),
+            )
+
+        assert source_name in str(excinfo.value), "the refusal must name the rejected source"
+        assert await _template_state(pg_dsn, scratch_name) is None, (
+            "a rejected source must not create the scratch database"
+        )
+    finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+        if source_state != "missing":
+            with contextlib.suppress(Exception):
+                await _execute(pg_dsn, f'ALTER DATABASE "{source_name}" WITH IS_TEMPLATE = false')
+            await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{source_name}" WITH (FORCE)')
+
+
+async def test_failed_post_clone_setup_removes_the_new_scratch_database(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_failure",
+        "extra_fingerprint": "post-setup-failure",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_failure")
+    failure = RuntimeError("database grant failed")
+
+    async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        raise failure
+
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            await clone_scratch_db(
+                pg_dsn,
+                scratch_name,
+                template_db=tpl_db,
+                template_prefix=_template_prefix(),
+                post_clone_setup=_failing_setup,
+            )
+
+        assert excinfo.value is failure, "the setup failure must not be masked"
+        assert await _template_state(pg_dsn, scratch_name) is None, (
+            "a failed post_clone_setup must drop the clone it created"
+        )
+
+        reusable = await templates.clone_from_template(scratch_name, template_db=tpl_db)
+        assert urlsplit(reusable).path == f"/{scratch_name}", (
+            "the cleaned-up name must be immediately cloneable again"
+        )
+        await templates.drop_scratch(scratch_name)
+    finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_cancelled_post_clone_setup_removes_the_new_scratch_database(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_cancel",
+        "extra_fingerprint": "post-setup-cancel",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_cancel")
+
+    async def _cancel_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
+
+    clone = asyncio.create_task(
+        clone_scratch_db(
+            pg_dsn,
+            scratch_name,
+            template_db=tpl_db,
+            template_prefix=_template_prefix(),
+            post_clone_setup=_cancel_setup,
+        )
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await clone
+
+        assert await _template_state(pg_dsn, scratch_name) is None, (
+            "cancellation during post_clone_setup must drop the clone it created"
+        )
+    finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_failed_post_clone_setup_cleans_up_after_closing_the_admin_connection(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_closed_admin",
+        "extra_fingerprint": "post-setup-closed-admin",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_closed_admin")
+    failure = RuntimeError("post-clone setup failed after closing its connection")
+
+    async def _close_admin_and_fail(conn: asyncpg.Connection, db_name: str) -> None:
+        await conn.close()
+        raise failure
+
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            await clone_scratch_db(
+                pg_dsn,
+                scratch_name,
+                template_db=tpl_db,
+                template_prefix=_template_prefix(),
+                post_clone_setup=_close_admin_and_fail,
+            )
+
+        assert excinfo.value is failure
+        assert await _template_state(pg_dsn, scratch_name) is None, (
+            "cleanup must use a fresh connection when post_clone_setup broke the admin session"
+        )
+    finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_cancelled_cleanup_keeps_the_post_clone_setup_error_and_closes_sessions(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_cleanup_cancel",
+        "extra_fingerprint": "post-setup-cleanup-cancel",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_cleanup_cancel")
+    failure = RuntimeError("post-clone setup failed before cleanup was cancelled")
+    real_connect = asyncpg.connect
+    connections: list[asyncpg.Connection] = []
+
+    async def _connect_cancelling_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        connections.append(inner)
+        return _CancellingConnection(inner, cancel_on="drop")
+
+    async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        raise failure
+
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect_cancelling_drop)
+            clone = asyncio.create_task(
+                clone_scratch_db(
+                    pg_dsn,
+                    scratch_name,
+                    template_db=tpl_db,
+                    template_prefix=_template_prefix(),
+                    post_clone_setup=_failing_setup,
+                )
+            )
+            with pytest.raises(RuntimeError) as excinfo:
+                await clone
+
+        assert excinfo.value is failure, (
+            "cancelling cleanup must not replace the original post_clone_setup failure"
+        )
+        assert connections and all(conn.is_closed() for conn in connections), (
+            "both the clone session and the cancelled cleanup session must be closed"
+        )
+        events = [
+            event
+            for event in structlog_capture
+            if event["event"] == "scratch-db-setup-cleanup-failed"
+        ]
+        assert len(events) == 1
+        assert events[0]["database"] == scratch_name
+        assert events[0]["error_type"] == "CancelledError"
+    finally:
+        for conn in connections:
+            await conn.close()
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_failed_cleanup_keeps_the_post_clone_setup_error_and_reports_it(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_cleanup",
+        "extra_fingerprint": "post-setup-cleanup",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_cleanup")
+    setup_failure = RuntimeError("post-clone grant failed")
+    cleanup_failure = RuntimeError("database is still in use")
+    real_connect = asyncpg.connect
+
+    async def _connect_failing_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _DropFailingConnection(inner, error=cleanup_failure)
+
+    async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        raise setup_failure
+
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect_failing_drop)
+            with pytest.raises(RuntimeError) as excinfo:
+                await clone_scratch_db(
+                    pg_dsn,
+                    scratch_name,
+                    template_db=tpl_db,
+                    template_prefix=_template_prefix(),
+                    post_clone_setup=_failing_setup,
+                )
+        assert excinfo.value is setup_failure, (
+            "a cleanup failure must not replace the post_clone_setup error"
+        )
+
+        events = [
+            event
+            for event in structlog_capture
+            if event["event"] == "scratch-db-setup-cleanup-failed"
+        ]
+        assert len(events) == 1
+        event = events[0]
+        assert event["database"] == scratch_name
+        assert event["host"] == urlsplit(pg_dsn).hostname
+        assert event["error_type"] == "RuntimeError"
+        password = urlsplit(pg_dsn).password
+        if password:
+            assert password not in repr(events), "cleanup logging must never echo the DSN password"
+    finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_clone_and_its_failure_paths_leak_no_postgresql_sessions(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {"schema": "tq_clone_sessions", "extra_fingerprint": "clone-sessions"}
+    tpl_db = await templates.ensure(**params)
+    baseline = await _session_count(pg_dsn)
+    # Why: a counter that can never move would make every later assertion vacuous.
+    live_session = await asyncpg.connect(pg_dsn)
+    try:
+        assert await _session_count(pg_dsn) == baseline + 1
+    finally:
+        await live_session.close()
+    assert await _session_count(pg_dsn) == baseline
+
+    for index in range(3):
+        scratch_name = _scratch_name(f"sessions_ok_{index}")
+        await templates.clone_from_template(scratch_name, template_db=tpl_db)
+        await templates.drop_scratch(scratch_name)
+        assert await _session_count(pg_dsn) == baseline, (
+            "a successful clone must close every session it opened"
+        )
+
+    async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        raise RuntimeError("post-clone setup failed")
+
+    for index in range(3):
+        scratch_name = _scratch_name(f"sessions_error_{index}")
+        try:
+            with pytest.raises(RuntimeError):
+                await clone_scratch_db(
+                    pg_dsn,
+                    scratch_name,
+                    template_db=tpl_db,
+                    template_prefix=_template_prefix(),
+                    post_clone_setup=_failing_setup,
+                )
+            assert await _template_state(pg_dsn, scratch_name) is None
+            assert await _session_count(pg_dsn) == baseline, (
+                "the post_clone_setup error path must close its sessions and cleanup session"
+            )
+        finally:
+            await _drop_quietly(pg_dsn, scratch_name)
+
+    async def _cancel_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
+
+    for index in range(3):
+        scratch_name = _scratch_name(f"sessions_cancel_{index}")
+        clone = asyncio.create_task(
+            clone_scratch_db(
+                pg_dsn,
+                scratch_name,
+                template_db=tpl_db,
+                template_prefix=_template_prefix(),
+                post_clone_setup=_cancel_setup,
+            )
+        )
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await clone
+            assert await _template_state(pg_dsn, scratch_name) is None
+            assert await _session_count(pg_dsn) == baseline, (
+                "the cancellation path must close its sessions and cleanup session"
+            )
+        finally:
+            await _drop_quietly(pg_dsn, scratch_name)
+
+
 # ── Multi-role template builds ───────────────────────────────────────────
 
 _MIGRATE_ROLE = "tq_app_migrate"
@@ -2548,6 +3151,121 @@ async def test_chained_multi_role_template_keeps_ownership_and_clones_cleanly(
         for name in (child_db, base_db):
             with contextlib.suppress(Exception):
                 await drop_template_db(role_admin_dsn, name)
+
+
+# ── Scratch database ownership and post-clone setup ────────────────────
+
+_SCRATCH_DATABASE_OWNER = "tq_scratch_db_owner"
+_SCRATCH_READER_ROLE = "tq_scratch_reader"
+_SCRATCH_PEER_ROLE = "tq_scratch_peer"
+
+
+@pytest_asyncio.fixture(scope="module")
+async def scratch_role_admin_dsn(role_admin_dsn: str) -> AsyncIterator[str]:
+    """The roles a cloned scratch database's owner, grants and peers name."""
+    conn = await asyncpg.connect(role_admin_dsn)
+    try:
+        for role in (_SCRATCH_DATABASE_OWNER, _SCRATCH_READER_ROLE, _SCRATCH_PEER_ROLE):
+            statement = await conn.fetchval(
+                "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
+                role,
+                _ROLE_PASSWORD,
+            )
+            await conn.execute(str(statement))
+    finally:
+        await conn.close()
+    yield role_admin_dsn
+
+
+async def test_scratch_owner_and_post_clone_setup_apply_database_level_state(
+    scratch_role_admin_dsn: str,
+) -> None:
+    """The clone's owner and database-only state are applied per clone.
+
+    PostgreSQL copies a template's contents, never its database owner or its
+    database-level grants/settings, so both entry points must offer a way to
+    set them per clone and the effect must be visible to a later connection.
+    """
+    admin_dsn = scratch_role_admin_dsn
+    schema = "tq_scratch_database_state"
+    direct_scratch = "tq_scratch_direct_state"
+    composed_scratch = "tq_scratch_composed_state"
+    admin_database = str(await _fetchval(admin_dsn, "SELECT current_database()"))
+    setup_databases: list[str] = []
+
+    async def _apply_database_state(conn: asyncpg.Connection, db_name: str) -> None:
+        assert await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", db_name
+        ), "post_clone_setup must run after the clone exists"
+        setup_databases.append(str(await conn.fetchval("SELECT current_database()")))
+        revoke = await conn.fetchval(
+            "SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', $1::text)", db_name
+        )
+        await conn.execute(str(revoke))
+        grant = await conn.fetchval(
+            "SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)",
+            db_name,
+            _SCRATCH_READER_ROLE,
+        )
+        await conn.execute(str(grant))
+        setting = await conn.fetchval(
+            "SELECT format('ALTER DATABASE %I SET search_path = %I, public', $1::text, $2::text)",
+            db_name,
+            schema,
+        )
+        await conn.execute(str(setting))
+
+    tpl_db = await ensure_migrated_template_db(
+        admin_dsn, schema=schema, extra_fingerprint="scratch-database-state"
+    )
+    try:
+        direct_dsn = await clone_scratch_db(
+            admin_dsn,
+            direct_scratch,
+            template_db=tpl_db,
+            owner=_SCRATCH_DATABASE_OWNER,
+            post_clone_setup=_apply_database_state,
+        )
+        composed_dsn = await create_migrated_scratch_db(
+            admin_dsn,
+            composed_scratch,
+            schema=schema,
+            extra_fingerprint="scratch-database-state",
+            scratch_owner=_SCRATCH_DATABASE_OWNER,
+            post_clone_setup=_apply_database_state,
+        )
+
+        for dsn, name in ((direct_dsn, direct_scratch), (composed_dsn, composed_scratch)):
+            assert await _database_owner(admin_dsn, name) == _SCRATCH_DATABASE_OWNER, (
+                "the scratch database must be owned by the configured owner"
+            )
+
+            reader_dsn = _dsn_for_role(dsn, _SCRATCH_READER_ROLE, _ROLE_PASSWORD)
+            reader_conn = await asyncpg.connect(reader_dsn)
+            try:
+                assert await reader_conn.fetchval("SELECT current_database()") == name
+                search_path = str(
+                    await reader_conn.fetchval("SELECT current_setting('search_path')")
+                )
+            finally:
+                await reader_conn.close()
+            first_schema = search_path.split(",")[0].strip().strip('"')
+            assert first_schema == schema, (
+                "the ALTER DATABASE ... SET search_path applied by post_clone_setup "
+                "must be visible to a subsequent connection"
+            )
+
+            with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
+                await asyncpg.connect(_dsn_for_role(dsn, _SCRATCH_PEER_ROLE, _ROLE_PASSWORD))
+
+        assert setup_databases == [admin_database, admin_database], (
+            "post_clone_setup must run on the administrative connection"
+        )
+    finally:
+        for name in (direct_scratch, composed_scratch):
+            await _drop_quietly(admin_dsn, name)
+        with contextlib.suppress(Exception):
+            await drop_template_db(admin_dsn, tpl_db)
 
 
 # ── Least-privilege CREATEDB roles ───────────────────────────────────────
