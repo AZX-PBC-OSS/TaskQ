@@ -3,6 +3,7 @@
 Runs against real Postgres (testcontainers) with seeded data.
 """
 
+import os
 import signal
 import socket
 import subprocess
@@ -10,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import asyncpg
@@ -208,12 +209,23 @@ async def _seed_jobs(
     count: int,
     status: str = "pending",
     payload: str = '{"key": "value"}',
+    scheduled_at_base: datetime | None = None,
 ) -> list[uuid.UUID]:
+    """Seed *count* jobs; with *scheduled_at_base*, one per minute from it.
+
+    Explicit instants (instead of the all-identical ``now()`` default) give
+    the keyset walk a deterministic scheduled_at ordering to traverse, so a
+    page turn that binds the wrong instant skips or duplicates visibly.
+    """
     ids: list[uuid.UUID] = []
-    for _ in range(count):
+    for i in range(count):
         jid = new_job_id()
         ids.append(jid)
-        sa = datetime.now(UTC)
+        sa = (
+            scheduled_at_base + timedelta(minutes=i)
+            if scheduled_at_base is not None
+            else datetime.now(UTC)
+        )
         stc = sa + timedelta(seconds=60)
         await conn.execute(
             f"""INSERT INTO {_SCHEMA_LABEL}.jobs (
@@ -809,6 +821,186 @@ async def test_queue_detail_pagination(pool: asyncpg.Pool, conn: asyncpg.Connect
     ids2 = set(uuid_re.findall(html2))
     overlap = ids1 & ids2
     assert not overlap, f"Pages share {len(overlap)} job IDs - pagination is not disjoint"
+
+
+async def _new_york_session(conn: asyncpg.Connection) -> None:
+    """Pool init callback: put every pooled connection in a non-UTC zone."""
+    await conn.execute("SET TIME ZONE 'America/New_York'")
+
+
+# The cursor the page renders is always UTC-aware (asyncpg decodes
+# timestamptz to UTC), but a caller can also hand-craft a cursor: a
+# bookmarked or shared URL carries whatever spelling produced it. Those are
+# the spellings the keyset bind must survive - naive (no offset) and an
+# explicit non-UTC offset - here against a session zone that is not UTC.
+_QUEUE_WALK_QUEUE = "nywalk"
+_QUEUE_WALK_COUNT = 150
+_QUEUE_WALK_BASE = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+_QUEUE_WALK_PAGE_SIZE = 100
+
+
+def _next_page_href(html: str) -> str | None:
+    """The rendered Next-page anchor's href, or None when the walk is done.
+
+    Prev and Next anchors both carry cursor_at; only the Prev anchor spells
+    cursor_dir=prev, so the Next href is the cursor link without it.
+    """
+    import html as html_lib
+    import re
+
+    hrefs = re.findall(r'href="([^"]*cursor_at=[^"]*)"', html)
+    next_hrefs = [html_lib.unescape(h) for h in hrefs if "cursor_dir=prev" not in h]
+    return next_hrefs[0] if next_hrefs else None
+
+
+async def _walk_queue_pages(
+    app: FastAPI, *, first_path: str, first_params: Mapping[str, str]
+) -> list[set[str]]:
+    """Follow the rendered Next-page links from the first page, collecting
+    each page's job-id set.
+
+    Cursor params are re-driven through a params dict (never the raw href)
+    so httpx re-encodes '+' correctly, the same idiom the two-page walk
+    above uses.
+    """
+    import re
+    from urllib.parse import parse_qs, urlsplit
+
+    uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    pages: list[set[str]] = []
+    path, params = first_path, first_params
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        while path is not None:
+            assert len(pages) < 10, "queue pagination did not terminate within 10 pages"
+            resp = await client.get(path, params=params)
+            assert resp.status_code == 200, f"{path} returned {resp.status_code}"
+            pages.append(set(uuid_re.findall(resp.text)))
+            href = _next_page_href(resp.text)
+            path = None
+            params = {}
+            if href is not None:
+                path = str(urlsplit(href).path)
+                params = {k: v[0] for k, v in parse_qs(urlsplit(href).query).items()}
+    return pages
+
+
+@pytest.mark.asyncio
+async def test_queue_detail_keyset_walk_survives_non_utc_zones(
+    pg_dsn: str, conn: asyncpg.Connection
+) -> None:
+    """The queue detail walk covers every row exactly once when neither the
+    session nor the serving process runs in UTC.
+
+    Two zones bite a keyset cursor bind against the TIMESTAMPTZ column:
+    the pooled connections' session zone (SET TIME ZONE) and the serving
+    process's local zone, which asyncpg uses for a naive datetime bind.
+    A cursor parsed without an explicit UTC read keys the wrong seam on
+    any non-UTC host - page 2 silently skips or re-serves rows. The walk
+    here runs with BOTH zones on America/New_York and asserts the pages
+    partition the seeded rows; hand-crafted cursors exercise naive and
+    explicit-offset spellings directly.
+    """
+    old_tz = os.environ.get("TZ")
+    if not hasattr(time, "tzset"):
+        pytest.skip("process-zone control (time.tzset) requires POSIX")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    ny_pool: asyncpg.Pool | None = None
+    try:
+        assert datetime.now(UTC).astimezone().utcoffset() != timedelta(0), (
+            "the process zone must actually be non-UTC for this pin to bite"
+        )
+        ny_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2, init=_new_york_session)
+        async with ny_pool.acquire() as session_connection:
+            assert await session_connection.fetchval("SHOW TIME ZONE") == "America/New_York"
+
+        ids = await _seed_jobs(
+            conn,
+            queue=_QUEUE_WALK_QUEUE,
+            count=_QUEUE_WALK_COUNT,
+            scheduled_at_base=_QUEUE_WALK_BASE,
+        )
+        seeded = {str(jid) for jid in ids}
+        app = _make_app(ny_pool)
+
+        # The rendered-cursor walk: two pages, disjoint, covering all rows.
+        pages = await _walk_queue_pages(
+            app,
+            first_path=f"/admin/queues/{_QUEUE_WALK_QUEUE}",
+            first_params={"status": "pending"},
+        )
+        assert len(pages) == 2, f"150 rows over a 100-row page must walk 2 pages, got {len(pages)}"
+        seen = pages[0] & seeded
+        assert len(pages[0] & seeded) == _QUEUE_WALK_PAGE_SIZE, (
+            "page 1 must show exactly the page size"
+        )
+        for page in pages[1:]:
+            overlap = seen & (page & seeded)
+            assert not overlap, f"pages share {len(overlap)} rows - pagination is not disjoint"
+            seen |= page & seeded
+        assert seen == seeded, (
+            f"the walk missed {len(seeded - seen)} rows - keyset pagination skipped rows"
+        )
+
+        # Hand-crafted cursors for one instant, each spelling it a different
+        # way; every spelling must serve the same seam (rows after it).
+        seam_instant = _QUEUE_WALK_BASE + timedelta(minutes=_QUEUE_WALK_PAGE_SIZE - 1)
+        seam_id = str(ids[_QUEUE_WALK_PAGE_SIZE - 1])
+        expected_after_seam = {str(jid) for jid in ids[_QUEUE_WALK_PAGE_SIZE:]}
+        spellings = {
+            "naive": seam_instant.replace(tzinfo=None).isoformat(),
+            "utc": seam_instant.astimezone(UTC).isoformat(),
+            "non-utc-offset": seam_instant.astimezone(
+                timezone(timedelta(hours=5, minutes=30))
+            ).isoformat(),
+        }
+        for spelling, cursor_at in spellings.items():
+            pages = await _walk_queue_pages(
+                app,
+                first_path=f"/admin/queues/{_QUEUE_WALK_QUEUE}",
+                first_params={
+                    "status": "pending",
+                    "cursor_at": cursor_at,
+                    "cursor_id": seam_id,
+                },
+            )
+            got = pages[0] & seeded
+            assert got == expected_after_seam, (
+                f"the {spelling} cursor spelled seam served {len(got)} rows, "
+                f"expected {len(expected_after_seam)}"
+            )
+
+        # A naive backward cursor returns the complete first page, whose
+        # rendered Next link then walks forward over the same UTC seam.
+        second_page_id = ids[_QUEUE_WALK_PAGE_SIZE]
+        second_page_at = _QUEUE_WALK_BASE + timedelta(minutes=_QUEUE_WALK_PAGE_SIZE)
+        round_trip = await _walk_queue_pages(
+            app,
+            first_path=f"/admin/queues/{_QUEUE_WALK_QUEUE}",
+            first_params={
+                "status": "pending",
+                "cursor_at": second_page_at.replace(tzinfo=None).isoformat(),
+                "cursor_id": str(second_page_id),
+                "cursor_dir": "prev",
+            },
+        )
+        assert len(round_trip) == 2
+        assert round_trip[0] & seeded == {str(jid) for jid in ids[:_QUEUE_WALK_PAGE_SIZE]}
+        assert round_trip[1] & seeded == expected_after_seam
+    finally:
+        try:
+            if ny_pool is not None:
+                await ny_pool.close()
+        finally:
+            # Restore the process zone even if pool teardown fails: TZ is
+            # process-wide state shared by every later test in this worker.
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
 
 
 # ── Polling badge with no Redis ───────────────────────────────────

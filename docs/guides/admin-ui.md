@@ -386,11 +386,11 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 | Parameter | Required | Description |
 |---|---|---|
 | `status` | No (default `pending`) | Filter by job status. |
-| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
+| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. Read as UTC: a timestamp without an offset is taken as UTC and any explicit offset is normalized, so the page turn keys the same rows regardless of the server's local zone. |
 | `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
+Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, if a non-empty `cursor_at` is not a valid ISO 8601 timestamp (whitespace-only values included), or if the request carries a query parameter the page does not declare (the declared set is exactly the table above). An empty `cursor_at` retains its clearing behaviour; a whitespace-only cursor paired with `cursor_id` never falls back to page 1.
 
 **The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The routes that share this contract — including the jobs list and count, history page, queues overview and detail, batches pages, and workers overview and detail — refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
 
@@ -448,12 +448,12 @@ The **Error** column carries the job's `error_class` as a monospace badge (`—`
 | `actor` | No | Substring match on actor name (case-insensitive `ILIKE '%...%'`), the same match the jobs page applies. |
 | `queue` | No | Exact match on queue name. |
 | `error_class` | No | Exact match on the job's `error_class`. Blank means no filter; over 128 characters is `422`. |
-| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. |
+| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. Read as UTC, offsets normalized — the same rule the queue detail page applies. |
 | `cursor_created` | No | ISO 8601 `created_at` cursor — the sort key's middle column. |
 | `cursor_id` | No | UUID cursor — the sort key's final tie-breaker. |
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a cursor value does not parse, or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored.
+Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a non-empty cursor timestamp does not parse as ISO 8601 (whitespace-only values included), or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored. Empty cursor parameters retain their clearing behaviour; whitespace-only timestamps in a complete cursor never fall back to page 1.
 
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 

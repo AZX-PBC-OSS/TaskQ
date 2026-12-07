@@ -282,6 +282,35 @@ def test_history_invalid_cursor_id_returns_400(
     assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
 
 
+@pytest.mark.parametrize(
+    ("cursor_at", "cursor_created"),
+    [
+        ("   ", "2025-01-01T00:00:00Z"),
+        ("2025-01-01T00:00:00Z", "   "),
+    ],
+    ids=["whitespace-cursor_at", "whitespace-cursor_created"],
+)
+def test_history_whitespace_only_cursor_timestamp_returns_400_not_page_one(
+    monkeypatch: pytest.MonkeyPatch, cursor_at: str, cursor_created: str
+) -> None:
+    """A whitespace-only cursor timestamp (cursor halves otherwise valid)
+    is a clean 400, never a silent page-1 reset.
+
+    parse_time_filter reads blank/whitespace as "absent"; a cursor half the
+    pairing check just accepted is never absent, so falling through would
+    drop the seam and serve the first page as if the operator had asked for
+    it (queues.py's cursor branch carries the same guard).
+    """
+    client = _build_history_app(_StubPool(), monkeypatch)
+    response = client.get(  # pyright: ignore[reportUnknownMemberType]
+        f"/history?cursor_at={quote(cursor_at)}"
+        f"&cursor_created={quote(cursor_created)}"
+        "&cursor_id=00000000-0000-0000-0000-000000000000"
+    )
+    assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
+    assert "not a valid ISO 8601 timestamp" in response.text  # pyright: ignore[reportUnknownMemberType]
+
+
 def test_history_empty_cursor_params_normalized_to_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

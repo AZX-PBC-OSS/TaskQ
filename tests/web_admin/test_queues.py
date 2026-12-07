@@ -8,7 +8,8 @@ import json
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Self
 
 import asyncpg
 import httpx
@@ -28,7 +29,7 @@ from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
 
-from . import _StubPool
+from . import StubConnection, StubRecord, _StubPool
 from ._fixtures import (
     QUEUE_DRAINING_BADGE_RE,
     admin_app,
@@ -152,6 +153,158 @@ def test_queue_detail_cursor_id_only_returns_400(
     client = make_app()
     response = client.get("/queues/default?cursor_id=00000000-0000-0000-0000-000000000000")  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
     assert response.status_code == 400  # pyright: ignore[reportUnknownVariableType]
+
+
+# ── Queue detail: cursor timestamp normalization ───────────────────────────
+
+
+class _CursorRecordingConn(StubConnection):
+    """Fail-closed connection double recording the cursor-page bind.
+
+    The queue-detail cursor branch's contract lives at the driver boundary -
+    the datetime handed to PostgreSQL for ``(scheduled_at, id) > ($3, $4)`` -
+    so the tests below assert on exactly that bind, never on internals.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fetch_queries: list[str] = []
+        self.cursor_fetch_args: tuple[object, ...] | None = None
+
+    async def fetch(self, query: str, *args: object) -> list[StubRecord]:
+        self.fetch_queries.append(query)
+        if "(scheduled_at, id) > " in query or "(scheduled_at, id) < " in query:
+            self.cursor_fetch_args = args
+        return await super().fetch(query, *args)
+
+
+class _CursorRecordingPool:
+    """Pool double yielding one recording connection per checkout."""
+
+    def __init__(self, conn: _CursorRecordingConn) -> None:
+        self._conn = conn
+
+    def acquire(self, *, timeout: float | None = None) -> Self:
+        return self
+
+    async def __aenter__(self) -> _CursorRecordingConn:
+        return self._conn
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+def test_queue_detail_naive_cursor_at_binds_as_utc(
+    make_app: Callable[..., Any],
+) -> None:
+    """A naive ISO cursor_at binds as a timezone-aware UTC datetime.
+
+    asyncpg's timestamptz encoder reads a naive datetime in the serving
+    process's local zone, so an unnormalized bind would shift the keyset
+    seam by the host's own offset against the TIMESTAMPTZ column.
+    """
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+    response = client.get(  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
+        "/queues/default?cursor_at=2025-06-01T12:00:00"
+        "&cursor_id=00000000-0000-0000-0000-000000000001"
+    )
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
+    assert conn.cursor_fetch_args is not None, "the cursor SQL path must run"
+    queue, _status, bound_at, _cursor_id = conn.cursor_fetch_args
+    assert queue == "default"
+    assert bound_at == datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
+    assert getattr(bound_at, "tzinfo", None) == UTC, (
+        "a naive cursor_at must bind timezone-aware UTC, not the local zone"
+    )
+
+
+def test_queue_detail_offset_bearing_cursor_at_binds_normalized_to_utc(
+    make_app: Callable[..., Any],
+) -> None:
+    """An offset-bearing cursor_at binds at its instant, normalized to UTC.
+
+    07:30+05:30 is 02:00Z - the same seam either way - but the bind must
+    carry the UTC zone so the cursor's instant never depends on how the
+    offset was spelled in the URL.
+    """
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+    response = client.get(  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
+        "/queues/default?cursor_at=2025-06-01T07%3A30%3A00%2B05%3A30"
+        "&cursor_id=00000000-0000-0000-0000-000000000001"
+    )
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
+    assert conn.cursor_fetch_args is not None, "the cursor SQL path must run"
+    _queue, _status, bound_at, _cursor_id = conn.cursor_fetch_args
+    assert bound_at == datetime(2025, 6, 1, 2, 0, tzinfo=UTC)
+    assert getattr(bound_at, "tzinfo", None) == UTC, (
+        "an offset-bearing cursor_at must bind normalized to UTC"
+    )
+
+
+@pytest.mark.parametrize(
+    "cursor_at",
+    [
+        "0001-01-01T00:00:00+05:30",
+        "9999-12-31T23:59:59-05:30",
+    ],
+    ids=["utc-underflow", "utc-overflow"],
+)
+def test_queue_detail_cursor_at_outside_utc_datetime_range_returns_400(
+    make_app: Callable[..., Any], cursor_at: str
+) -> None:
+    """An ISO timestamp whose UTC instant is unrepresentable is a clean 400."""
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+
+    response = client.get(
+        "/queues/default",
+        params={
+            "cursor_at": cursor_at,
+            "cursor_id": "00000000-0000-0000-0000-000000000001",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "cursor_at" in response.text
+    assert conn.fetch_queries == [], "a refused cursor must not run a list query"
+
+
+def test_queue_detail_whitespace_cursor_at_returns_400_not_page_one(
+    make_app: Callable[..., Any],
+) -> None:
+    """A whitespace-only cursor_at (with a valid cursor_id) is a clean 400.
+
+    parse_time_filter reads blank/whitespace as "absent"; a cursor is never
+    absent here, so the request must fail closed before any read rather
+    than silently reset pagination to page 1.
+    """
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+    response = client.get(  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
+        "/queues/default?cursor_at=%20%20%20&cursor_id=00000000-0000-0000-0000-000000000001"
+    )
+    assert response.status_code == 400  # pyright: ignore[reportUnknownVariableType]
+    assert "cursor_at" in response.text  # pyright: ignore[reportUnknownVariableType]
+    assert conn.fetch_queries == [], "a refused cursor must not run a list query"
+
+
+def test_queue_detail_empty_cursor_at_still_clears_to_first_page(
+    make_app: Callable[..., Any],
+) -> None:
+    """An empty cursor_at stays "absent" - the first page, not a 400.
+
+    The whitespace rejection above is deliberately narrower than the
+    blank-normalization contract: an EMPTY cursor_at (a cleared or never-
+    set form field) normalizes to None and serves page 1 as before. Only
+    present-but-whitespace text is refused.
+    """
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+    response = client.get("/queues/default?cursor_at=")  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
+    assert conn.cursor_fetch_args is None, "no cursor params must take the first-page SQL path"
 
 
 # ── Queue detail: no cursor on first page ──────────────────────────────

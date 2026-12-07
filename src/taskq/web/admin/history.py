@@ -481,6 +481,21 @@ def register(router: APIRouter) -> None:
             else:
                 parsed_at = parse_time_filter(cursor_at, "cursor_at")
             parsed_created = parse_time_filter(cursor_created, "cursor_created")
+            # parse_time_filter reads blank/whitespace as "absent" (the
+            # filters' blank-normalization convention); a cursor here is
+            # present - the pairing check above just saw it - so a None
+            # result must be a clean 400, never a silent page-1 reset
+            # (queues.py's cursor branch carries the same guard).
+            if parsed_at is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
+                )
+            if parsed_created is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"cursor_created is not a valid ISO 8601 timestamp: {cursor_created!r}",
+                )
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

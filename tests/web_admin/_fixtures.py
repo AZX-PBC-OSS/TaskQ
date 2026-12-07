@@ -132,14 +132,18 @@ def make_app(stub_pool: _StubPool) -> Callable[..., Any]:
         def test_foo(make_app: Callable[..., TestClient]) -> None:
             client = make_app()                      # default
             client = make_app(auth_dependency=deny)   # with kwargs
+            client = make_app(pool=recording_pool)    # a test-specific pool double
     """
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     from taskq.web.admin import create_router, setup_admin_state
 
-    def _factory(**router_kwargs: object) -> TestClient:
-        bundle = create_router(stub_pool, **router_kwargs)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; asyncpg.Pool is a protocol, _StubPool satisfies it at runtime.
+    def _factory(*, pool: Any | None = None, **router_kwargs: object) -> TestClient:
+        bundle = create_router(
+            stub_pool if pool is None else pool,
+            **router_kwargs,
+        )
         app = FastAPI()
         setup_admin_state(app, bundle)
         app.include_router(bundle.router)

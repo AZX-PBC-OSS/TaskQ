@@ -131,23 +131,26 @@ def parse_time_filter(raw: str | None, what: str) -> datetime | None:
      filters take the same path: a well-formed window binds as
      datetimes, a malformed one is a clean 400 input error. An empty
      value means no filter (the family's blank-normalization convention
-    , a submitted-but-empty form field is not garbage). A timestamp
-     without an offset is read as UTC: asyncpg binds a naive datetime in
-     the client process's local zone, so an implicit-local read would
-     shift the window by whatever machine happens to serve the page.
+    , a submitted-but-empty form field is not garbage). The result is
+     always a timezone-aware UTC datetime: a timestamp without an offset
+     is read as UTC (asyncpg binds a naive datetime in the client
+     process's local zone, so an implicit-local read would shift the
+     window by whatever machine happens to serve the page), and an
+     offset-bearing one is converted to UTC so every bind in the family
+     carries the same zone regardless of how the caller spelled it.
     """
     if raw is None or not raw.strip():
         return None
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError as exc:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError) as exc:
         raise HTTPException(
             status_code=400,
             detail=f"{what} is not a valid ISO 8601 timestamp: {raw!r}",
         ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed
 
 
 def parse_job_tags(raw: str | None) -> list[str] | None:
