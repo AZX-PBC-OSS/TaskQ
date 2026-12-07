@@ -38,6 +38,7 @@ from taskq._close import (
 from taskq._di import ProviderRegistry, Scope
 from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope, make_resolver
 from taskq._dsn import dsn_host as _dsn_host
+from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._reaper import reap_cancelled_child
 from taskq.actor import ActorRef
@@ -105,7 +106,6 @@ from taskq.worker._watchdog import (
     loop_watchdog_loop,
 )
 from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
-from taskq.worker.cron_loop import ActorFirePolicy
 from taskq.worker.deps import (
     WorkerDeps,
     _probe_pool_capabilities,  # pyright: ignore[reportPrivateUsage]  # Why: the slot pool is a worker role pool and must share the role probes' checkout/query bound, not grow a second timeout policy.
@@ -2784,17 +2784,15 @@ async def _main(
                 shutdown_started_event=deps.producer_stop_event,
                 dump_after_fraction=settings.watchdog_dump_after_fraction,
             )
-            # Cron parity: singleton / max_pending reach client
-            # enqueues via the ActorRef stamps in client/_args.py; the cron
-            # tick builds its EnqueueArgs directly, so it needs the flags
-            # here or its fires silently bypass both. Derived once, at the
-            # one site holding the registry; None (no registry) keeps the
-            # tick's no-stamping behavior.
+            # Cron parity: declared fire defaults reach client enqueues via
+            # the ActorRef stamps in client/_args.py; the cron
+            # tick builds its EnqueueArgs from the shared fire builder, so it
+            # needs the actor's whole declared fire policy (flags, priority and
+            # deadlines) here or its fires silently drop every one of them.
+            # Derived once, at the one site holding the registry; None (no
+            # registry) keeps the tick's no-stamping behavior.
             actor_fire_policies: Mapping[str, ActorFirePolicy] | None = (
-                {
-                    name: ActorFirePolicy(singleton=ref.singleton, max_pending=ref.max_pending)
-                    for name, ref in actor_registry.items()
-                }
+                {name: project_actor_fire_policy(ref) for name, ref in actor_registry.items()}
                 if actor_registry is not None
                 else None
             )

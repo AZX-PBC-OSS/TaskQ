@@ -23,10 +23,16 @@ from asyncpg.exceptions import UniqueViolationError
 from opentelemetry import trace
 from opentelemetry.trace import Span, SpanKind, StatusCode
 
+from taskq._fire_policy import (
+    ActorFireConfig,
+    ActorFirePolicy,
+    _resolve_max_pending,
+    build_fire_enqueue_args,
+)
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
-from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey, parse_retry_kind
+from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey
 from taskq.backend._records import parse_rowcount
 from taskq.connections import unwrap_physical_conn
 from taskq.constants import (
@@ -67,74 +73,21 @@ from taskq.worker._transient import TRANSIENT_PG_ERRORS
 log: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class ActorFirePolicy:
-    """The singleton / max_pending flags one actor declares, carried from
-    the worker bootstrap's ``actor_registry`` into the cron tick.
-
-    The client enqueue path stamps both onto :class:`EnqueueArgs` at build
-    time (``client/_args.py``); the tick builds its own args directly, so
-    it needs the flags here to reach parity, a cron fire for a singleton
-    actor must carry ``metadata["singleton"]`` (the ``jobs_singleton_uniq``
-    partial index keys on exactly that flag) and respect ``max_pending``
-    like any client enqueue.
-    """
-
-    singleton: bool = False
-    max_pending: int | None = None
-
-
-# The enqueue defaults for the NULL curve columns (rows predating
-# migration 01.00.18). Pinned to EnqueueArgs's own defaults by
-# test_cron_retry_curve.py, so a default change there fails that pin
-# instead of drifting the server-side fire paths silently.
-_DEFAULT_RETRY_BASE = timedelta(seconds=5)
-_DEFAULT_RETRY_CAP = timedelta(hours=1)
-_DEFAULT_RETRY_BACKOFF = "exponential"
-_DEFAULT_RETRY_JITTER = 0.2
+# ``ActorFirePolicy`` (re-exported for the worker modules and callers that
+# name it here) and the fire-default resolution now live in the neutral
+# ``taskq._fire_policy`` module, which the Admin run-now path can import
+# without importing the worker.
 
 
 @dataclass(frozen=True, slots=True)
-class _RetryCurve:
-    base: timedelta
-    cap: timedelta
-    backoff: Literal["exponential", "linear", "fixed"]
-    jitter: float
+class _ActorConfig(ActorFireConfig):
+    """The stored ``actor_config`` values the tick reads for one actor, plus
+    the queue-pause flag the fire report needs."""
 
-
-def _fire_default_curve() -> _RetryCurve:
-    """The curve the server-side fire paths apply when the stored
-    actor_config row predates migration 01.00.18 (NULL columns)."""
-    return _RetryCurve(
-        base=_DEFAULT_RETRY_BASE,
-        cap=_DEFAULT_RETRY_CAP,
-        backoff=_DEFAULT_RETRY_BACKOFF,
-        jitter=_DEFAULT_RETRY_JITTER,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ActorConfig:
-    """The actor_config columns the tick reads for one actor.  ``max_pending``
-    is the OPERATOR-stored cap, NULL stored means no stored override, so the
-    registry literal stands (the seed-resolution rule); a non-NULL stored
-    value is authoritative over it, exactly as it is for every client
-    enqueue arm (``client/_capacity.py``)."""
-
-    queue: str
-    max_attempts: int
-    retry_kind: str
-    max_pending: int | None
-    # The actor's declared retry curve (migration 01.00.18): NULL on rows
-    # that predate it, meaning the enqueue default stands.
-    retry_base: timedelta | None = None
-    retry_cap: timedelta | None = None
-    retry_backoff: str | None = None
     # Whether the actor's queue is paused at plan time. A paused queue still
     # receives cron fires (pause holds claims, not production); the flag only
     # decides whether the fire is reported as fired-to-paused-queue.
     queue_paused: bool = False
-    retry_jitter: float | None = None
 
 
 _TICK_WRITE_RESERVE_FRACTION: Final = 0.1
@@ -672,17 +625,6 @@ def _factory_deadline(settings: WorkerSettings, elapsed_s: float) -> float | Non
     # tight-configured fleet of every grant).
     min_fundable = min(funded * _MIN_FACTORY_GRANT_FRACTION, settings.cron_payload_factory_timeout)
     return budget if budget >= min_fundable else None
-
-
-def _resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
-    """The capacity resolution rule as one pure function: a non-NULL
-    operator-stored ``actor_config.max_pending`` wins over the registry
-    literal, tightening or loosening it, while a NULL stored value
-    leaves the literal as the cap and neither means no cap.  The same rule
-    the client path's ``ActorCapacityCache`` applies to every client
-    enqueue, applied here so the tick's admission control answers the
-    same question with the same precedence."""
-    return stored if stored is not None else literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -1355,11 +1297,11 @@ async def tick_cron(
     the app↔DB skew and can recompute ``next_fire_at`` into the server's
     past (a fire loop).
 
-    *actor_policies* carries the worker's ``actor_registry`` singleton /
-    ``max_pending`` flags (``None``, the default, and every pre-plumbing
-    caller, stamps nothing and enforces nothing, exactly the previous
-    behavior).  With flags present, planned fires carry the same stamps a
-    client enqueue would get, and a fire blocked by an active singleton
+    *actor_policies* carries the worker's ``actor_registry`` fire defaults
+    (``None``, the default, and every pre-plumbing caller, stamps no declared
+    defaults and enforces no policy, exactly the previous behavior). With a
+    policy present, planned fires carry the same declared defaults a client
+    enqueue would get, and a fire blocked by an active singleton
     job or a full pending cap is SUPPRESSED: dropped from the batch,
     ``next_fire_at`` advanced, neither a fire nor a failure (suppressed
     slots are absent from the return count).  A factory-backed schedule
@@ -1431,7 +1373,7 @@ async def tick_cron(
     # hold on claims, not on production), but the emission reports it.
     ac_rows: list[asyncpg.Record] = await conn.fetch(
         f"SELECT ac.actor, ac.queue, ac.max_attempts, ac.retry_kind, ac.max_pending, "
-        f"ac.retry_base, ac.retry_cap, ac.retry_backoff, ac.retry_jitter, "
+        f"ac.retry_base, ac.retry_cap, ac.retry_backoff, ac.retry_jitter, ac.result_ttl, "
         f"(qs.paused_at IS NOT NULL) AS queue_paused "
         f'FROM "{schema}".actor_config ac '
         f'LEFT JOIN "{schema}".queues qs ON qs.name = ac.queue '
@@ -1448,6 +1390,7 @@ async def tick_cron(
             retry_cap=ac_row["retry_cap"],
             retry_backoff=ac_row["retry_backoff"],
             retry_jitter=ac_row["retry_jitter"],
+            result_ttl_seconds=ac_row["result_ttl"],
             queue_paused=bool(ac_row["queue_paused"]),
         )
         for ac_row in ac_rows
@@ -2055,13 +1998,15 @@ async def _plan_fire(
     no evidence against the schedule).  Static-payload schedules pay no
     factory wait and plan regardless.
 
-    *actor_policies* stamps the planned args with the actor's singleton /
-    ``max_pending`` flags exactly the way the client enqueue path stamps
-    its own (``client/_args.py``); ``None`` stamps nothing.  The
-    ``max_pending`` stamp is the stored-over-literal RESOLUTION against
-    the actor's ``actor_config`` row (the client path passes its
-    capacity-cache-resolved value, not the raw literal), so the args
-    carry the same effective cap a client enqueue's would.
+    *actor_policies* supplies the actor's declared fire defaults (singleton,
+    the ``max_pending`` literal, priority and the deadlines) that the shared
+    :func:`taskq._fire_policy.build_fire_enqueue_args` stamps onto the planned
+    args exactly the way the client enqueue path stamps its own
+    (``client/_args.py``); ``None`` stamps none of them.  The ``max_pending``
+    stamp is the stored-over-literal RESOLUTION against the actor's
+    ``actor_config`` row (the client path passes its capacity-cache-resolved
+    value, not the raw literal), so the args carry the same effective cap a
+    client enqueue's would.
     """
     catch_up_cutoff = server_now - settings.cron_catch_up_window
     fire_at: datetime = row["next_fire_at"]
@@ -2132,23 +2077,6 @@ async def _plan_fire(
     policy: ActorFirePolicy | None = (
         actor_policies.get(actor) if actor_policies is not None else None
     )
-    # Parity stamps: the client path sets metadata["singleton"] from the
-    # ActorRef and passes its capacity-cache-resolved max_pending (a
-    # non-NULL stored actor_config value over the ref literal); the tick
-    # resolves the same rule from its own ac-rows read, so a cron fire's
-    # args never carry a stale literal.  Without them the
-    # jobs_singleton_uniq partial index (keyed on the flag) never covers a
-    # cron fire and no cap applies.  "cron_schedule_id" is provenance: the
-    # twin-coverage walk scopes delivered instants to the schedule that
-    # enqueued them, identity_key cannot serve that scope (it defaults to
-    # NULL and is a user-facing dedup handle shared with on-demand jobs).
-    stamped_metadata: dict[str, object] = {"cron_schedule_id": str(row["id"])}
-    if policy is not None and policy.singleton:
-        stamped_metadata["singleton"] = True
-    stamped_max_pending: int | None = _resolve_max_pending(
-        ac.max_pending,
-        policy.max_pending if policy is not None else None,
-    )
 
     identity_key_raw: object = row["identity_key"]
     schedule_identity_key: IdentityKey | None = (
@@ -2164,26 +2092,16 @@ async def _plan_fire(
         )
     payload = await resolve_payload(row, timeout_s=payload_budget)
 
-    defaults = _fire_default_curve()
+    # The tick's provenance stamp: the twin-coverage walk scopes delivered
+    # instants to the schedule that enqueued them, identity_key cannot serve
+    # that scope (it defaults to NULL and is a user-facing dedup handle shared
+    # with on-demand jobs). The shared builder adds the actor's singleton flag.
     enqueue_args = [
-        EnqueueArgs(
-            id=new_job_id(),
+        build_fire_enqueue_args(
             actor=actor,
-            queue=ac.queue,
             payload=payload,
-            max_attempts=ac.max_attempts,
-            retry_kind=parse_retry_kind(ac.retry_kind),
-            # The actor's declared curve, seeded from the @actor literal
-            # (migration 01.00.18); NULL rows keep the enqueue defaults
-            # (see _fire_default_curve).
-            retry_base=ac.retry_base or defaults.base,
-            retry_cap=ac.retry_cap or defaults.cap,
-            retry_backoff=(
-                ac.retry_backoff
-                if ac.retry_backoff in ("exponential", "linear", "fixed")
-                else defaults.backoff
-            ),
-            retry_jitter=(ac.retry_jitter if ac.retry_jitter is not None else defaults.jitter),
+            config=ac,
+            policy=policy,
             # None = immediate: the enqueue SQL stamps the server clock
             # (COALESCE($n, now())) and decides status in the same
             # statement. Passing a Python-clock stamp here would shift
@@ -2191,10 +2109,8 @@ async def _plan_fire(
             # skewed ahead lands every cron fire 'scheduled' and
             # dispatch-ineligible for the skew duration.
             scheduled_at=None,
-            payload_schema_ver=1,
+            metadata={"cron_schedule_id": str(row["id"])},
             identity_key=schedule_identity_key,
-            metadata=dict(stamped_metadata),
-            max_pending=stamped_max_pending,
         )
     ]
 
@@ -2223,18 +2139,17 @@ async def _plan_fire(
             )
         else:
             enqueue_args.append(
-                EnqueueArgs(
+                # The twin inherits the primary's complete fire contract
+                # (retry curve, priority, timeouts, result TTL, singleton
+                # flag) from one builder instead of a second hand-written
+                # constructor; only its identity, instant and metadata
+                # differ. The dict copy keeps the two rows' metadata
+                # unaliased.
+                replace(
+                    enqueue_args[0],
                     id=new_job_id(),
-                    actor=actor,
-                    queue=ac.queue,
-                    payload=payload,
-                    max_attempts=ac.max_attempts,
-                    retry_kind=parse_retry_kind(ac.retry_kind),
                     scheduled_at=next_fires[1],
-                    payload_schema_ver=1,
-                    identity_key=schedule_identity_key,
-                    metadata=dict(stamped_metadata),
-                    max_pending=stamped_max_pending,
+                    metadata=dict(enqueue_args[0].metadata),
                 )
             )
             log.info(

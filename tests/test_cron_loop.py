@@ -33,6 +33,7 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from taskq._ids import new_uuid
+from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.constants import cron_commit_gate_channel
 from taskq.cron import _factory_cache
 from taskq.settings import WorkerSettings
@@ -109,11 +110,15 @@ class _FakeCronConn(FakeConn):
         schedule_rows: list[_FakeCronRecord] | None = None,
         actor_config_rows: list[_FakeCronRecord] | None = None,
         disabled_count: int = 0,
+        server_now: datetime | None = None,
     ) -> None:
         super().__init__()
         self.schedule_rows = schedule_rows if schedule_rows is not None else []
         self.actor_config_rows = actor_config_rows if actor_config_rows is not None else []
         self._disabled_count = disabled_count
+        # None reads the module's ``_NOW`` per tick, so a test that moves
+        # the planning clock for a DST overlap case sees its override.
+        self.server_now = server_now
         self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
         self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
         self.read_due_schedules = False
@@ -164,7 +169,11 @@ class _FakeCronConn(FakeConn):
             self.read_due_schedules = True
             if not self.schedule_rows:
                 return []
-            return [_FakeCronRecord({**row.data, "server_now": _NOW}) for row in self.schedule_rows]
+            planning_clock = self.server_now if self.server_now is not None else _NOW
+            return [
+                _FakeCronRecord({**row.data, "server_now": planning_clock})
+                for row in self.schedule_rows
+            ]
         if '"taskq".jobs' in sql:
             # The policy preflights (singleton blockers, max_pending counts)
             # and the dst overlap-twin probe read the jobs table; this fake
@@ -217,15 +226,16 @@ def _make_actor_config_row(
     retry_cap: timedelta | None = None,
     retry_backoff: str | None = None,
     retry_jitter: float | None = None,
+    result_ttl: float | None = None,
     queue_paused: bool = False,
 ) -> _FakeCronRecord:
     """One row of the batched ``actor_config`` ``any($1)`` SELECT result.
 
     The curve scalars default to NULL: a row predating migration
     01.00.18, so the tick resolves them to the enqueue defaults.  A real
-    asyncpg Record carries every column the SELECT names, curve columns
-    and the queue-pause join flag included, so the fake must too even
-    when it stores NULL/false."""
+    asyncpg Record carries every column the SELECT names, curve columns,
+    stored result TTL and the queue-pause join flag included, so the fake
+    must too even when it stores NULL/false."""
     return _FakeCronRecord(
         {
             "actor": actor,
@@ -237,6 +247,7 @@ def _make_actor_config_row(
             "retry_cap": retry_cap,
             "retry_backoff": retry_backoff,
             "retry_jitter": retry_jitter,
+            "result_ttl": result_ttl,
             "queue_paused": queue_paused,
         }
     )
@@ -493,6 +504,219 @@ async def test_cron_fire_without_identity_key_leaves_it_none() -> None:
     enqueued = [j for j in backend._jobs.values() if j.actor == "plain_actor"]
     assert len(enqueued) == 1
     assert enqueued[0].identity_key is None
+
+
+# ── a cron fire carries the actor's complete fire defaults ────────────
+#
+# The client enqueue path stamps an actor's declared fire defaults onto
+# every EnqueueArgs from the ActorRef; a cron tick never sees the ref, so it
+# rebuilds them from the registry policy and the stored actor_config row.
+# Every field it fails to carry silently downgrades a scheduled job relative
+# to the same actor's on-demand jobs.
+
+
+class _CapturingEnqueueBackend(InMemoryBackend):
+    """Keeps the exact ``EnqueueArgs`` the tick hands the backend, alongside
+    the stored rows: values the row store normalises away (the effective
+    ``max_pending``) and dict identity that JSONB serialization cannot
+    observe stay visible here."""
+
+    def __init__(self, *, clock: FakeClock) -> None:
+        super().__init__(clock=clock)
+        self.enqueued_args: list[EnqueueArgs] = []
+
+    async def enqueue_batch(
+        self,
+        args_list: list[EnqueueArgs],
+        *,
+        connection: object = None,
+        enforce_max_pending: bool = True,
+    ) -> list[JobRow]:
+        self.enqueued_args.extend(args_list)
+        return await super().enqueue_batch(
+            args_list, connection=connection, enforce_max_pending=enforce_max_pending
+        )
+
+
+async def test_cron_fire_preserves_actor_fire_defaults() -> None:
+    """A scheduled fire carries the same fire contract a client enqueue
+    would: the declared singleton flag, priority, ``start_to_close`` and
+    indefinite ``time_budget`` interval from the registry, plus the stored
+    row's queue, attempts, retry kind and curve, ``result_ttl`` and the
+    operator's stored ``max_pending`` cap (which wins over the registry
+    literal)."""
+    row = _make_schedule_row(actor="declared_actor", next_fire_at=_NOW)
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[
+            _make_actor_config_row(
+                actor="declared_actor",
+                queue="declared_q",
+                max_attempts=5,
+                retry_kind="indefinite",
+                max_pending=2,
+                retry_base=timedelta(seconds=600),
+                retry_cap=timedelta(seconds=7200),
+                retry_backoff="fixed",
+                retry_jitter=0.0,
+                result_ttl=900.0,
+            )
+        ],
+    )
+    backend = _CapturingEnqueueBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(
+        conn,
+        _cron_settings(),
+        backend,
+        actor_policies={
+            "declared_actor": ActorFirePolicy(
+                singleton=True,
+                max_pending=9,
+                priority=7,
+                start_to_close=timedelta(minutes=3),
+                schedule_to_close_interval=timedelta(hours=2),
+            )
+        },
+    )
+
+    assert fired == 1
+    assert len(backend.enqueued_args) == 1, "one due schedule is one fire"
+    args = backend.enqueued_args[0]
+    assert args.queue == "declared_q"
+    assert args.max_attempts == 5
+    assert args.retry_kind == "indefinite"
+    assert args.retry_base == timedelta(seconds=600)
+    assert args.retry_cap == timedelta(seconds=7200)
+    assert args.retry_backoff == "fixed"
+    assert args.retry_jitter == 0.0
+    assert args.priority == 7
+    assert args.start_to_close == timedelta(minutes=3)
+    assert args.schedule_to_close_interval == timedelta(hours=2)
+    assert args.result_ttl == timedelta(seconds=900)
+    assert args.max_pending == 2, "the operator-stored cap wins over the registry literal"
+    assert args.metadata == {"cron_schedule_id": str(row["id"]), "singleton": True}
+
+    job = await backend.get(args.id)
+    assert job is not None
+    assert job.result_expires_at == _NOW + timedelta(seconds=900), (
+        "the stored result TTL must reach the row, not just the args"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stored_result_ttl", "expected_ttl"),
+    [
+        pytest.param(None, None, id="null-means-no-expiry"),
+        pytest.param(0.0, timedelta(0), id="zero-expires-at-fire"),
+    ],
+)
+async def test_cron_fire_distinguishes_missing_and_zero_result_ttl(
+    stored_result_ttl: float | None, expected_ttl: timedelta | None
+) -> None:
+    """A legacy NULL TTL leaves the result unexpiring, while an operator's
+    zero TTL remains an immediate-expiry instruction rather than being
+    collapsed into NULL by fallback handling."""
+    row = _make_schedule_row(actor="result_ttl_actor", next_fire_at=_NOW)
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[
+            _make_actor_config_row(actor="result_ttl_actor", result_ttl=stored_result_ttl)
+        ],
+    )
+    backend = _CapturingEnqueueBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(conn, _cron_settings(), backend)
+
+    assert fired == 1
+    args = backend.enqueued_args[0]
+    assert args.result_ttl == expected_ttl
+    job = await backend.get(args.id)
+    assert job is not None
+    assert job.result_expires_at == (_NOW + expected_ttl if expected_ttl is not None else None)
+
+
+async def test_allof_twin_inherits_complete_fire_defaults_with_unaliased_metadata() -> None:
+    """The DST ``allof`` twin is derived from the primary's args, not built
+    by a second hand-written constructor: both occurrences of a repeated
+    hour carry the identical fire contract (retry curve, priority,
+    timeouts, result TTL), differ only in id and instant, and own distinct
+    metadata dicts, a shared one would let either row's later mutation
+    rewrite the other before the batch binds them."""
+    overlap_fire = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)  # 01:00 EDT, before the repeat
+    row = _make_schedule_row(
+        actor="allof_actor",
+        cron_expr="30 1 * * *",
+        timezone="America/New_York",
+        dst_strategy="allof",
+        next_fire_at=overlap_fire,
+        identity_key="allof-business-key",
+    )
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[
+            _make_actor_config_row(
+                actor="allof_actor",
+                max_pending=4,
+                retry_base=timedelta(seconds=600),
+                retry_cap=timedelta(seconds=7200),
+                retry_backoff="fixed",
+                retry_jitter=0.0,
+                result_ttl=120.0,
+            )
+        ],
+        server_now=overlap_fire,
+    )
+    backend = _CapturingEnqueueBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(
+        conn,
+        _cron_settings(),
+        backend,
+        actor_policies={
+            "allof_actor": ActorFirePolicy(
+                max_pending=9,
+                priority=4,
+                start_to_close=timedelta(minutes=1),
+                schedule_to_close_interval=timedelta(hours=2),
+            )
+        },
+    )
+
+    assert fired == 1
+    assert len(backend.enqueued_args) == 2, "'allof' owes both occurrences of the repeated hour"
+    primary, twin = backend.enqueued_args
+    assert primary.id != twin.id, "two jobs, not one row enqueued twice"
+    assert primary.scheduled_at is None, "the due occurrence is enqueued immediately"
+    assert twin.scheduled_at is not None
+    assert twin.scheduled_at.astimezone(UTC) == datetime(2025, 11, 2, 6, 30, tzinfo=UTC)
+    assert primary.max_pending == 4, "the stored cap wins over the registry literal"
+    assert primary.schedule_to_close_interval == timedelta(hours=2)
+    assert str(primary.identity_key) == "allof-business-key"
+
+    for field_name in (
+        "queue",
+        "max_attempts",
+        "retry_kind",
+        "retry_base",
+        "retry_cap",
+        "retry_backoff",
+        "retry_jitter",
+        "priority",
+        "max_pending",
+        "start_to_close",
+        "schedule_to_close_interval",
+        "result_ttl",
+        "identity_key",
+    ):
+        assert getattr(primary, field_name) == getattr(twin, field_name), (
+            f"the twin dropped the primary's {field_name}"
+        )
+    assert primary.metadata == twin.metadata
+    assert primary.metadata is not twin.metadata, (
+        "the twin must own its metadata dict, not alias the primary's"
+    )
+    assert primary.metadata["cron_schedule_id"] == str(row["id"])
 
 
 # ── cron fire events carry the firing worker's id ──────────────────────

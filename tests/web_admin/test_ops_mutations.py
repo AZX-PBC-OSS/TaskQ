@@ -16,6 +16,10 @@ pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 import taskq.web.admin.ops as ops_mod
+from taskq._fire_policy import (  # pyright: ignore[reportPrivateUsage]
+    _DEFAULT_RETRY_BASE,
+    _DEFAULT_RETRY_CAP,
+)
 from taskq._ids import new_uuid
 from taskq.ratelimit.decision import RateLimitState
 from taskq.ratelimit.registry import registry as rl_registry
@@ -23,10 +27,6 @@ from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.web.admin.ops import _fetch_redis_rl_state
-from taskq.worker.cron_loop import (  # pyright: ignore[reportPrivateUsage]
-    _DEFAULT_RETRY_BASE,
-    _DEFAULT_RETRY_CAP,
-)
 
 from . import StubBackend, StubConnection, StubPipelinedRedis, StubRecord, _stub_job_row
 

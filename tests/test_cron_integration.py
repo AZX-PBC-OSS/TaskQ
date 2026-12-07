@@ -24,7 +24,7 @@ from taskq.cron import compute_next_fire_after
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import _create_worker
 from taskq.testing.otel import setup_tracer
-from taskq.worker.cron_loop import _dispatch_commit_gate, tick_cron
+from taskq.worker.cron_loop import ActorFirePolicy, _dispatch_commit_gate, tick_cron
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
 
@@ -199,17 +199,36 @@ async def _insert_actor_config(
     queue: str = "default",
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    *,
+    max_pending: int | None = None,
+    retry_base: timedelta | None = None,
+    retry_cap: timedelta | None = None,
+    retry_backoff: str | None = None,
+    retry_jitter: float | None = None,
+    result_ttl: float | None = None,
 ) -> None:
+    """One stored config row.  The curve columns / ``result_ttl`` default to
+    NULL, the shape of a row that predates them."""
     await conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind) '
-        "VALUES ($1, $2, $3, $4) "
+        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind, '
+        "max_pending, retry_base, retry_cap, retry_backoff, retry_jitter, result_ttl) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
         "ON CONFLICT (actor) DO UPDATE SET "
         "queue = EXCLUDED.queue, max_attempts = EXCLUDED.max_attempts, "
-        "retry_kind = EXCLUDED.retry_kind, updated_at = now()",
+        "retry_kind = EXCLUDED.retry_kind, max_pending = EXCLUDED.max_pending, "
+        "retry_base = EXCLUDED.retry_base, retry_cap = EXCLUDED.retry_cap, "
+        "retry_backoff = EXCLUDED.retry_backoff, retry_jitter = EXCLUDED.retry_jitter, "
+        "result_ttl = EXCLUDED.result_ttl, updated_at = now()",
         actor,
         queue,
         max_attempts,
         retry_kind,
+        max_pending,
+        retry_base,
+        retry_cap,
+        retry_backoff,
+        retry_jitter,
+        result_ttl,
     )
 
 
@@ -1466,6 +1485,127 @@ async def test_skip_schedule_fires_a_repeated_hour_only_once(pg_dsn: str) -> Non
             )
 
         assert job_count == 1
+
+
+@pytest.mark.asyncio
+async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
+    """Both rows of a DST ``allof`` overlap carry the actor's complete fire
+    contract through real Postgres: the stored retry curve, ``result_ttl`` and
+    attempts, plus the registry's priority, ``start_to_close`` and
+    schedule-to-close interval.  The twin used to be built by a second
+    hand-written constructor, which silently dropped all of them, so the two
+    occurrences of one repeated hour ran under different contracts.
+    """
+    schema_name = f"test_cron_{new_base62()}"
+    async with _open_cron_single(pg_dsn, schema_name) as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                "TASKQ_CRON_CATCH_UP_WINDOW": "P3650D",
+            }
+        )
+        fire_at = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)  # 01:00 EDT, before the repeat
+        schedule_to_close_interval = timedelta(hours=2)
+        result_ttl = timedelta(seconds=900)
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(
+                conn,
+                schema,
+                "allof_actor",
+                max_attempts=5,
+                retry_kind="indefinite",
+                max_pending=4,
+                retry_base=timedelta(seconds=600),
+                retry_cap=timedelta(seconds=7200),
+                retry_backoff="fixed",
+                retry_jitter=0.0,
+                result_ttl=result_ttl.total_seconds(),
+            )
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                "allof_actor",
+                cron_expr="30 1 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=fire_at,
+            )
+
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            await tick_cron(
+                conn,
+                settings,
+                backend,
+                schema,
+                worker_id,
+                actor_policies={
+                    "allof_actor": ActorFirePolicy(
+                        # The stored cap (4) is authoritative over this
+                        # literal, so both occurrences fit one tick; under
+                        # the literal the twin would be deferred.
+                        max_pending=1,
+                        priority=7,
+                        start_to_close=timedelta(minutes=3),
+                        schedule_to_close_interval=schedule_to_close_interval,
+                    )
+                },
+            )
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT scheduled_at, priority, max_attempts, retry_kind, "  # Why: schema is fixture-derived; every value below is read back, none bound
+                f"retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, "
+                f"start_to_close, schedule_to_close, result_expires_at, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
+                "allof_actor",
+            )
+
+        assert len(rows) == 2, "'allof' owes both occurrences of the repeated hour"
+        scheduled_ats = [row["scheduled_at"] for row in rows]
+        assert scheduled_ats[0] != scheduled_ats[1], (
+            "the twin is enqueued at its own instant, the primary immediately"
+        )
+        assert datetime(2025, 11, 2, 6, 30, tzinfo=UTC) in scheduled_ats, (
+            "the twin's instant is the second occurrence of the repeated 01:30"
+        )
+        # The immediate occurrence's scheduled_at and both deadline columns are
+        # evaluated from the same server clock, by the tick's own INSERT
+        # statement: anchoring the deadline checks to it keeps them independent
+        # of how long the read takes and of any app-host <-> database clock
+        # drift. The tolerance covers the statement's distinct clock_timestamp()
+        # calls, which are microseconds apart.
+        statement_clock = max(scheduled_ats)
+        deadline_tolerance = timedelta(seconds=1)
+        for row in rows:
+            assert row["priority"] == 7
+            assert row["max_attempts"] == 5
+            assert row["retry_kind"] == "indefinite"
+            assert row["retry_base_seconds"] == 600.0
+            assert row["retry_cap_seconds"] == 7200.0
+            assert row["retry_backoff"] == "fixed"
+            assert row["retry_jitter"] == 0.0
+            assert row["start_to_close"] == timedelta(minutes=3)
+            assert row["schedule_to_close"] is not None, (
+                "the declared schedule-to-close interval never reached the row"
+            )
+            assert (
+                abs((row["schedule_to_close"] - statement_clock) - schedule_to_close_interval)
+                <= deadline_tolerance
+            ), "the interval form reached the row, anchored to the fire"
+            assert row["result_expires_at"] is not None
+            assert abs((row["result_expires_at"] - statement_clock) - result_ttl) <= (
+                deadline_tolerance
+            ), "the stored result TTL reached the row, anchored to the fire"
+            metadata = _jsonb_to_dict(row["metadata"])
+            assert metadata == {"cron_schedule_id": str(schedule_id)}
 
 
 # ── The due-check is statement time, not the tick transaction's start ────

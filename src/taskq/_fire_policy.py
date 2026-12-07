@@ -1,0 +1,194 @@
+"""The enqueue defaults a server-side fire inherits for one actor.
+
+A cron tick and an Admin run-now enqueue on an actor's behalf long after the
+``@actor(...)`` declaration was read, and neither holds the
+:class:`~taskq.actor.ActorRef` the client enqueue path stamps its
+``EnqueueArgs`` from.  This module is the one place those paths turn a stored
+``actor_config`` row plus the actor's declared fire defaults into the args the
+client path would have built.
+
+Precedence: the stored row is authoritative for everything an operator can
+set (queue, attempts, retry kind and curve, ``max_pending``, ``result_ttl``);
+the registry policy supplies the fields only the declaration carries
+(``singleton``, the ``max_pending`` fallback, ``priority``, ``start_to_close``
+and the indefinite ``retry.time_budget`` interval).
+
+It deliberately sits outside :mod:`taskq.worker` so the Admin package can
+import it without importing the worker (the boundary
+``tests/web_admin/test_factory.py::test_no_worker_import`` pins).
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Final, Literal
+
+from taskq._ids import new_job_id
+from taskq.actor import ActorRef
+from taskq.backend._protocol import EnqueueArgs, IdentityKey, parse_retry_kind
+from taskq.retry import time_budget_as_interval
+
+# The enqueue defaults for the NULL curve columns (rows predating
+# migration 01.00.18). Pinned to EnqueueArgs's own defaults by
+# test_cron_retry_curve.py, so a default change there fails that pin
+# instead of drifting the server-side fire paths silently.
+_DEFAULT_RETRY_BASE: Final = timedelta(seconds=5)
+_DEFAULT_RETRY_CAP: Final = timedelta(hours=1)
+_DEFAULT_RETRY_BACKOFF: Final = "exponential"
+_DEFAULT_RETRY_JITTER: Final = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryCurve:
+    base: timedelta
+    cap: timedelta
+    backoff: Literal["exponential", "linear", "fixed"]
+    jitter: float
+
+
+def _fire_default_curve() -> _RetryCurve:
+    """The curve the server-side fire paths apply when the stored
+    actor_config row predates migration 01.00.18 (NULL columns)."""
+    return _RetryCurve(
+        base=_DEFAULT_RETRY_BASE,
+        cap=_DEFAULT_RETRY_CAP,
+        backoff=_DEFAULT_RETRY_BACKOFF,
+        jitter=_DEFAULT_RETRY_JITTER,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActorFirePolicy:
+    """The fire defaults one actor's ``@actor(...)`` declaration carries.
+
+    The client enqueue path stamps these from the
+    :class:`~taskq.actor.ActorRef`: the singleton flag, the ``max_pending``
+    literal (used only when the stored row has no override), priority, the
+    per-attempt timeout, and the indefinite retry budget's interval.
+
+    A cron fire for a singleton actor must carry ``metadata["singleton"]``
+    (the ``jobs_singleton_uniq`` partial index keys on exactly that flag) and
+    respect ``max_pending`` like any client enqueue; the timeouts and
+    priority decide how long the fired job may run and when it dispatches.
+    """
+
+    singleton: bool = False
+    max_pending: int | None = None
+    priority: int = 0
+    start_to_close: timedelta | None = None
+    schedule_to_close_interval: timedelta | None = None
+
+
+def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
+    """Project a registered actor's declared fire defaults.
+
+    The single canonical projection: ``schedule_to_close_interval`` comes from
+    :func:`taskq.retry.time_budget_as_interval`, so the indefinite-only
+    ``RetryPolicy.time_budget`` rule lives in one place and a ``transient`` or
+    ``non_retryable`` kind (whose budget is meaningless) projects to ``None``.
+    """
+    return ActorFirePolicy(
+        singleton=ref.singleton,
+        max_pending=ref.max_pending,
+        priority=ref.priority,
+        start_to_close=ref.start_to_close,
+        schedule_to_close_interval=time_budget_as_interval(ref.retry),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActorFireConfig:
+    """The stored ``actor_config`` values a server-side fire inherits.
+
+    Authoritative over the registry policy for every field an operator can
+    set: the queue, the attempt ceiling and retry kind, the stored
+    ``max_pending`` cap, the declared retry curve and ``result_ttl``.  NULL
+    curve columns are rows predating migration 01.00.18 and keep the enqueue
+    defaults (see :func:`_fire_default_curve`); a NULL stored ``max_pending``
+    leaves the registry literal standing.
+    """
+
+    queue: str
+    max_attempts: int
+    retry_kind: str
+    max_pending: int | None = None
+    # The actor's declared retry curve, NULL on rows that predate it.
+    retry_base: timedelta | None = None
+    retry_cap: timedelta | None = None
+    retry_backoff: str | None = None
+    retry_jitter: float | None = None
+    # ``actor_config.result_ttl`` is a column of seconds (the completion write
+    # multiplies it by ``interval '1 second'``); EnqueueArgs carries a
+    # timedelta, so the builder converts once, here.
+    result_ttl_seconds: float | None = None
+
+
+def _resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
+    """The capacity resolution rule as one pure function: a non-NULL
+    operator-stored ``actor_config.max_pending`` wins over the registry
+    literal, tightening or loosening it, while a NULL stored value
+    leaves the literal as the cap and neither means no cap.  The same rule
+    the client path's ``ActorCapacityCache`` applies to every client
+    enqueue, applied here so a fire's admission control answers the same
+    question with the same precedence."""
+    return stored if stored is not None else literal
+
+
+def build_fire_enqueue_args(
+    *,
+    actor: str,
+    payload: dict[str, object],
+    config: ActorFireConfig,
+    policy: ActorFirePolicy | None,
+    scheduled_at: datetime | None,
+    metadata: Mapping[str, object],
+    identity_key: IdentityKey | None = None,
+) -> EnqueueArgs:
+    """Build one fire's :class:`EnqueueArgs` from the stored row and the
+    actor's declared fire defaults: the server-side twin of the client path's
+    :func:`taskq.client._args.build_enqueue_args`.
+
+    *scheduled_at* ``None`` means immediate (the server stamps the row and
+    decides its status); the DST ``allof`` twin passes its own future
+    instant.  *metadata* is the caller's provenance (``cron_schedule_id``)
+    copied, with the policy's singleton flag added, so the caller's dict is
+    never aliased into the row.
+    """
+    defaults = _fire_default_curve()
+    stamped_metadata: dict[str, object] = dict(metadata)
+    if policy is not None and policy.singleton:
+        stamped_metadata["singleton"] = True
+    return EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue=config.queue,
+        payload=payload,
+        max_attempts=config.max_attempts,
+        retry_kind=parse_retry_kind(config.retry_kind),
+        # The actor's declared curve, seeded from the @actor literal
+        # (migration 01.00.18); NULL rows keep the enqueue defaults.
+        retry_base=config.retry_base or defaults.base,
+        retry_cap=config.retry_cap or defaults.cap,
+        retry_backoff=(
+            config.retry_backoff
+            if config.retry_backoff in ("exponential", "linear", "fixed")
+            else defaults.backoff
+        ),
+        retry_jitter=(config.retry_jitter if config.retry_jitter is not None else defaults.jitter),
+        scheduled_at=scheduled_at,
+        priority=policy.priority if policy is not None else 0,
+        max_pending=_resolve_max_pending(
+            config.max_pending, policy.max_pending if policy is not None else None
+        ),
+        schedule_to_close_interval=(
+            policy.schedule_to_close_interval if policy is not None else None
+        ),
+        start_to_close=policy.start_to_close if policy is not None else None,
+        result_ttl=(
+            timedelta(seconds=config.result_ttl_seconds)
+            if config.result_ttl_seconds is not None
+            else None
+        ),
+        identity_key=identity_key,
+        metadata=stamped_metadata,
+    )

@@ -557,11 +557,10 @@ def register(router: APIRouter) -> None:
                     status_code=303,
                 )
 
-            # Imported in the handler body: the admin package stays
-            # importable without the worker (the boundary
-            # test_no_worker_import pins), and the fire paths' shared
-            # curve helper is cron_loop's by convention.
-            from taskq.worker.cron_loop import (
+            # Imported in the handler body: the admin package keeps its
+            # worker-free import surface while it borrows the fire paths'
+            # shared curve defaults from the neutral module.
+            from taskq._fire_policy import (
                 _fire_default_curve,  # pyright: ignore[reportPrivateUsage]
                 _resolve_max_pending,  # pyright: ignore[reportPrivateUsage]
             )
