@@ -180,9 +180,10 @@ jobs:
         env:
           DIST_NAME: taskq-py
         run: |
+          set -euo pipefail
           uv venv test-env
           uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp && "$GITHUB_WORKSPACE/test-env/bin/python" -c "import importlib.metadata, os; print(importlib.metadata.version(os.environ['DIST_NAME']))"
+          cd /tmp && "$GITHUB_WORKSPACE/test-env/bin/python" -c "import importlib.metadata, os, taskq, taskq.auth; assert taskq.__version__ == importlib.metadata.version(os.environ['DIST_NAME']); assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7.0.2

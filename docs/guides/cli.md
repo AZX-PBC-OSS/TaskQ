@@ -25,6 +25,8 @@ These variables are read by all commands via `TaskQSettings.load()` or `WorkerSe
 
 Worker-specific variables (pool sizes, heartbeat timing, cancellation grace periods, etc.) are documented in [workers.md](workers.md#workersettings-reference).
 
+Every Postgres-backed command (`worker`, `migrate`, `queues`, `actor-config`, `queue migrate`, `insights`, `dlq`, `job`, `flows`, `wf cache`, `doctor`, and `ui serve`) accepts `--pg-credential-provider <module:attr>` and reads `TASKQ_PG_CREDENTIAL_PROVIDER` when the flag is omitted. Precedence is the flag, then `TASKQ_PG_CREDENTIAL_PROVIDER` (including a `.env` cascade entry; an empty value counts as unset), then the DSN's static password. Name a `PgCredentialProvider` there to authenticate every connection that command opens with a rotating credential instead of the DSN's static password, or `taskq.auth:USE_STATIC_CREDENTIALS` to keep the static DSN deliberately. A ref that cannot be used - it does not import, is not a `PgCredentialProvider`, or its factory returned `None` - exits `1` before any connection opens; there is no silent fallback to the DSN password. `worker` and `ui serve` take the matching `--redis-credential-provider` / `TASKQ_REDIS_CREDENTIAL_PROVIDER` too; a workgroup child gets it from its `[[workers]]` entry or the inherited environment (see [workgroups.md](workgroups.md)). See [Managed identities](managed-identities.md).
+
 ---
 
 ## `taskq dev`
@@ -252,8 +254,8 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--idle-settle-window` | `float` | `None` | `TASKQ_IDLE_SETTLE_WINDOW` | Seconds to wait after queues appear empty before declaring drained. Default 2.0. Only used with `--until-idle`. |
 | `--idle-poll-interval` | `float` | `None` | `TASKQ_IDLE_POLL_INTERVAL` | How often to check queue depth. Default 1.0. Only used with `--until-idle`. |
 | `--idle-max-runtime` | `float` | `None` | `TASKQ_IDLE_MAX_RUNTIME` | Maximum wall-clock seconds before forcing exit (code 4). Only used with `--until-idle`. |
-| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. See [Managed identities](managed-identities.md). |
-| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL`. |
+| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
+| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
 All other worker settings are read from environment variables. See [workers.md](workers.md#workersettings-reference) for the full list.
 
@@ -348,6 +350,8 @@ taskq actor-config set checkout_charge --max-concurrent 20
 taskq actor-config set checkout_charge --max-pending 5000
 taskq actor-config set checkout_charge --clear-max-pending
 ```
+
+Every `actor-config` verb (and `taskq queue migrate`, the same move under the queue noun) takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its one-shot Postgres connection through that provider, so a passwordless managed-identity or Vault deployment can inspect and tune `actor_config`; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 All three capacity fields are live. `--max-concurrent` and `--result-ttl` take effect immediately for every worker in the fleet: the dispatch query re-reads `max_concurrent` every dispatch cycle, and the terminal-write path re-reads `result_ttl` on every job completion. `--max-pending` is enforced by every enqueue-side process (your web app, your workers' sub-job enqueues) through a TTL-bounded cache of the table (default 5s staleness), so a change propagates fleet-wide within seconds, with no redeploy and no worker restart.
 
@@ -482,6 +486,8 @@ anywhere:
 ```bash
 taskq doctor --actors myapp.actors:registry
 ```
+
+The report's Postgres connection takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and authenticates through that provider with the report's own statement and connect budgets; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 The report's **first finding family is the detected storage mode** —
 `vanilla`, `timescale-apache`, or `timescale-tsl`, detected from the
@@ -835,7 +841,7 @@ archived: yes
 | `0` | Row found in `jobs` or `jobs_archive` |
 | `1` | Invalid job id (not a UUID), or no row with that id in either table |
 
-Uses `TASKQ_PG_DSN` and `TASKQ_SCHEMA_NAME` from the environment.
+Reads `TASKQ_PG_DSN` and `TASKQ_SCHEMA_NAME` from the environment. Every `taskq job` verb takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`): `show`, `events`, and `cancel-where --dry-run` open one Postgres connection through that provider, while `cancel`, `retry`, and a live `cancel-where` run on a short-lived `TaskQ` client whose pool is built through it. `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 **Options:**
 
@@ -975,6 +981,8 @@ back to `jobs_archive`. See
 [ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient) for the reason ladder, and
 [jobs-clients.md: Dead letters](jobs-clients.md#dead-letters) for the same operations on
 `JobsClient` and `TaskQ`.
+
+Every `dlq` verb takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its short-lived `TaskQ` client through that provider, so a passwordless managed-identity or Vault deployment can inspect, redrive, and discard dead letters; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 Every command takes `--json`, and `list` plus the bulk forms of `redrive` and `discard` share the
 filter flags below. Two rules hold across the group:
@@ -1186,6 +1194,8 @@ partially applied run.
 
 Read the stored `queues` rows and tune the settings they hold: the dispatch ordering mode, the fleet-wide leased-slot concurrency cap, and the pause state. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes, [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics, and [ops.md: Pausing a queue](ops.md#pausing-a-queue) for the pause contract.
 
+Every `queues` verb takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its one-shot Postgres connection through that provider, so a passwordless managed-identity or Vault deployment can read and retune the queue rows; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
+
 ### `taskq queues depth`
 
 Per-queue depth from one grouped pass over `{schema}.jobs`: pending/scheduled/running/failed counts plus the age of the oldest pending job.
@@ -1333,6 +1343,8 @@ taskq queues resume email
 Renders the [`taskq.insights`](insights.md) SQL layer as operator tables: how long work waited, whether the fleet is imbalanced, how long a queue needs to drain, and whether a cron schedule is fanning out faster than it clears. The command is the terminal surface for that module — it writes no SQL of its own, every row comes from the module's statements (over BOTH retention tiers, live `jobs` + `jobs_archive`).
 
 Read-only like `taskq doctor`: SELECT-only statements, exit 0 whether or not there is anything to report. Safe to run against production mid-incident.
+
+Every `insights` verb takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its one-shot Postgres connection through that provider; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 ```shell
 taskq insights [wait|balance|drain|cron|all]   # default: all
@@ -1559,8 +1571,8 @@ taskq ui serve [OPTIONS]
 | `--host` | `str` | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `int` | `TASKQ_ADMIN_PORT` | `8080` | Bind port |
 | `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending migrations before starting. Aborts startup if migrations fail. |
-| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. See [Managed identities](managed-identities.md). |
-| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL`. |
+| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
+| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
 **Relevant environment variables:**
 
@@ -1607,6 +1619,8 @@ taskq workgroup validate CONFIG
 | `CONFIG` | `PATH` | Path to the workgroup TOML configuration file. |
 
 Prints a summary of each worker's configuration. Exits 1 if the config is missing, malformed, contains invalid values (e.g. negative poll interval, misconfigured health check thresholds), or names an `actors` reference that cannot be resolved: an unimportable module, a module that raises on import, or a missing attribute.
+
+Unknown keys in the TOML (a typo'd `check_intervl`, an unrecognized top-level table) are a **warning on stderr, never a failure**: the same entries `workgroup start` logs at load time are printed here, one `warning: unknown config key(s) in <section>: ...` line per affected table naming the worker when the typo is in a `[[workers]]` entry. Unknown keys are ignored, so a config written for a newer TaskQ still validates; stderr is empty when the config names nothing unknown.
 
 Validation **imports the `actors` module**, so it must run where the application is importable: the same interpreter and `PYTHONPATH` the workgroup would start under. Resolving the reference here is what makes the check worth having: every child imports it the moment it is spawned, so an unresolvable reference crashes each one at import and the supervisor sees only a run of child exits, restarting them on backoff until the burst budget is spent. A CI or lint invocation that runs without the application on `sys.path` will report a valid config as invalid; run it from the deployment image instead.
 
@@ -1704,7 +1718,9 @@ The workflow-run surface: **one question, one command** — each verb answers ex
 
 **The typed door.** `resolve` and `signal` validate the shell's JSON against the bound gate's declared pydantic models BEFORE any row moves: a wrong payload answers the named pydantic error (`pydantic refused the payload: verdict: Input should be 'approve' or 'reject'`) with exit 1, and the hold SURVIVES — nothing is delivered. The `--app` option names the module:attr of the `WorkflowApp` (the bound gates' source); without it the verbs refuse rather than deliver untyped.
 
-**The output contract.** Every report renders an honest degraded state: an unknown run id is `no run <id>` + the remedy (exit 1); a run with no holds prints the healthy-zero line (a blank section never reads as a healthy zero); a stuck finding always names its remedy. Exit codes: 0 = the answer rendered (a no-op resolve is 0 — the idempotence), 1 = the refusal or the failure.
+**Postgres authentication.** Every verb accepts `--pg-credential-provider <module:attr>` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its short-lived pool or dedicated connection through the named `PgCredentialProvider`, so a passwordless managed-identity or Vault deployment can run the workflow surface. `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
+
+**The output contract.** Every report renders an honest degraded state: an unknown run id is `no run <id>` + the remedy (exit 1); a run with no holds prints the healthy-zero line (a blank section never reads as a healthy zero); a stuck finding always names its remedy. When a provider is selected, the copy-pasteable remedies rendered by `flows status` and `flows holds` (`flows retry`/`resolve`/`cancel`/`status`/`list`/`holds`, and the running face's `job show`/`job events`) repeat the active `--pg-credential-provider`, so pasting them authenticates the same way. Missing-workflow-table remedies likewise name `taskq migrate up` with the active provider flag. Exit codes: 0 = the answer rendered (a no-op resolve is 0 — the idempotence), 1 = the refusal or the failure.
 
 **Read-only.** `list`, `status`, `holds` issue only reads (pinned by a test that walks the fetchers' source) — safe to run against production mid-incident.
 
@@ -1743,6 +1759,7 @@ taskq wf cache list [--address-prefix PREFIX] [--limit N]
 |--------|---------|-------------|
 | `--address-prefix TEXT` | `""` | Filter both cache rows and hit receipts to addresses starting with `PREFIX`. |
 | `--limit INTEGER` | `50` | Maximum number of cache rows and hit receipts to show (must be `>= 1`). |
+| `--pg-credential-provider TEXT` | `None` | `module:attr` reference to a `PgCredentialProvider` for this command's Postgres connection. Overrides `TASKQ_PG_CREDENTIAL_PROVIDER`. See [Managed identities](managed-identities.md). |
 
 Read-only. Exits `0` on success (printing `(no cache rows, no hit receipts)` when empty), or `1` if `--limit < 1`, the schema name is invalid, or the workflow tables have not been migrated yet.
 
@@ -1761,5 +1778,6 @@ taskq wf cache evict [--address-prefix PREFIX] [--flow RUN_ID] [--step STEP_KEY]
 | `--step TEXT` | `None` | Match cache addresses referenced by `wf_cache_hit` receipts for `STEP_KEY`. |
 | `--all` | `false` | Match every row in `wf_step_cache` (both fresh and expired). |
 | `--yes` | `false` | Execute the `DELETE`. Without `--yes`, runs as a dry run only. |
+| `--pg-credential-provider TEXT` | `None` | `module:attr` reference to a `PgCredentialProvider` for this command's Postgres connection. Overrides `TASKQ_PG_CREDENTIAL_PROVIDER`. See [Managed identities](managed-identities.md). |
 
 At least one selector (`--address-prefix`, `--flow`, `--step`, or `--all`) is required; invoking `taskq wf cache evict` with no selector exits `1` rather than deleting the table. Combining multiple non-`--all` selectors intersects them (`AND`). Exits `1` if `--flow` is not a valid UUID, if `--step` matches no `wf_cache_hit` receipts, or if the workflow tables have not been migrated yet.

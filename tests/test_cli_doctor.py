@@ -32,6 +32,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
@@ -67,6 +68,11 @@ _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
     "doctor_beta": _doctor_beta,
 }
 _REGISTRY_PATH = "tests.test_cli_doctor:_REGISTRY"
+
+
+def provider_returning_none() -> None:
+    """The shape of a provider factory that forgot its ``return``."""
+
 
 # Writing SQL verbs: any of these appearing as a word in a statement the
 # command issued means `doctor` is no longer read-only.  Word-boundary
@@ -543,7 +549,7 @@ async def test_doctor_authenticates_through_the_credential_provider(
     _clean_taskq_env(monkeypatch)
     if env is not None:
         monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", env)
-    monkeypatch.setattr("taskq.cli._load_pg_credential_provider", _fake_load)
+    monkeypatch.setattr("taskq.cli.load_pg_credential_provider", _fake_load)
     monkeypatch.setattr("taskq.doctor.run", _fake_run)
 
     result = await asyncio.to_thread(_invoke, *argv)
@@ -579,7 +585,7 @@ async def test_doctor_closes_the_credential_provider_it_loaded(
         raise RuntimeError("report failed after authentication")
 
     _clean_taskq_env(monkeypatch)
-    monkeypatch.setattr("taskq.cli._load_pg_credential_provider", lambda *a, **kw: provider)
+    monkeypatch.setattr("taskq.cli.load_pg_credential_provider", lambda *a, **kw: provider)
     monkeypatch.setattr("taskq.doctor.run", _fake_run)
 
     result = await asyncio.to_thread(_invoke, "--pg-credential-provider", "myapp.auth:provider")
@@ -611,6 +617,53 @@ async def test_doctor_without_a_provider_keeps_the_dsn_path(
 
     assert result.exit_code == 0, result.output
     assert seen["provider"] is None
+
+
+async def test_doctor_static_credentials_sentinel_keeps_the_dsn_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sentinel ref is honoured here too: the report reads through the DSN."""
+    seen: dict[str, object] = {}
+
+    async def _fake_run(
+        settings: Any,
+        registry: Any,
+        platform_grace_seconds: Any = None,
+        *,
+        pg_provider: Any = None,
+    ) -> None:
+        seen["provider"] = pg_provider
+
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setattr("taskq.doctor.run", _fake_run)
+
+    result = await asyncio.to_thread(
+        _invoke, "--pg-credential-provider", "taskq.auth:USE_STATIC_CREDENTIALS"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["provider"] is None
+
+
+async def test_doctor_fails_closed_on_a_provider_ref_that_resolves_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A factory returning ``None`` must not silently keep the DSN path: the
+    shared resolver's refusal reaches doctor's stderr and exits 1."""
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setattr(
+        "taskq.doctor.run",
+        AsyncMock(side_effect=AssertionError("doctor ran despite an unusable provider")),
+    )
+
+    result = await asyncio.to_thread(
+        _invoke, "--pg-credential-provider", "tests.test_cli_doctor:provider_returning_none"
+    )
+
+    assert result.exit_code == 1
+    err = plain_cli_output(result.stderr)
+    assert "resolved to None" in err
+    assert "taskq.auth:USE_STATIC_CREDENTIALS" in err
 
 
 async def test_doctor_reports_a_read_that_exceeds_its_budget_as_a_failure(

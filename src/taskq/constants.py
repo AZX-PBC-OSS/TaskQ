@@ -70,6 +70,7 @@ __all__ = [
     "SMALLINT_MAX",
     "SMALLINT_MIN",
     "TERMINAL_WRITE_BUDGET_SECS",
+    "USE_STATIC_CREDENTIALS_REF",
     "WAKE_CHANNEL_FMT",
     "WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS",
     "WF_CANCEL_METADATA_KEY",
@@ -722,6 +723,18 @@ puts the parked release write ahead of the earliest lease reclaim. There
 is deliberately no cross-field rejection at settings load for that shape.
 Sharing the constant here is what keeps the cap and the retry budget from
 drifting apart.
+"""
+
+USE_STATIC_CREDENTIALS_REF: Final[str] = "taskq.auth:USE_STATIC_CREDENTIALS"
+"""The ``module:attr`` reference that selects static DSN/URL authentication.
+
+An operator writes this ref in ``TASKQ_PG_CREDENTIAL_PROVIDER`` /
+``TASKQ_REDIS_CREDENTIAL_PROVIDER`` (or the matching flag) to opt one service
+into static credentials deliberately. It is a fact about two consumers, so it
+lives here rather than in either: :mod:`taskq.auth` resolves the reference to
+its :data:`~taskq.auth.USE_STATIC_CREDENTIALS` sentinel, and
+:mod:`taskq.settings` exempts exactly this literal from the credential-provider
+pool-floor refusal.
 """
 
 WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS: Final[float] = 2.0

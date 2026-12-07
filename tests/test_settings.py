@@ -8,12 +8,13 @@ import pytest
 from dotenvmodel import (
     ConstraintViolationError,
     DotEnvModelError,
+    Field,
     MultipleValidationErrors,
     TypeCoercionError,
     ValidationError,
 )
 from dotenvmodel.types import RedisDsn, SecretStr
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS, worst_case_teardown_tail
@@ -39,6 +40,15 @@ def _load(**overrides: str) -> WorkerSettings:
     base: dict[str, str] = {"TASKQ_PG_DSN": _DSN}
     base.update(overrides)
     return WorkerSettings.load_from_dict(base)
+
+
+#: Shared hypothesis settings for the property tests that construct a full
+#: settings model per example. A dotenvmodel load plus validation makes the
+#: FIRST, cold example of a run exceed hypothesis's 200 ms default deadline
+#: while later examples of the same draw finish in under a millisecond - a
+#: cold-start artifact, not a slow test, so the per-example deadline check
+#: is off for exactly those properties and stays on everywhere else.
+model_load_property_settings = settings(deadline=None)
 
 
 # ── lock_lease invariant validation ────────────────────────────────
@@ -522,6 +532,64 @@ def test_env_prefix_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.heartbeat_interval == 20.0
 
 
+# ── load_with_overrides: field-name overrides through the model's own
+#    env-name derivation ─────────────────────────────────────────────
+
+
+def test_load_with_overrides_applies_overrides_under_a_custom_env_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An override keyed by field name reaches the model under the env
+    spelling *that model* derives - a custom prefix here - rather than a
+    hardcoded ``TASKQ_*`` name that ``load_from_dict`` would silently drop."""
+
+    class AppSettings(TaskQSettings):
+        env_prefix = "APP_"
+
+    monkeypatch.setenv("APP_PG_DSN", _DSN)
+    monkeypatch.setenv("APP_PG_CREDENTIAL_PROVIDER", "myapp.auth:env_provider")
+
+    settings = AppSettings.load_with_overrides(
+        {"pg_credential_provider": "myapp.auth:cli_provider"}
+    )
+
+    assert settings.pg_credential_provider == "myapp.auth:cli_provider"
+    assert settings.pg_dsn == _DSN
+
+
+def test_load_with_overrides_resolves_and_overrides_through_a_field_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both the cascade resolution and the override use the field's declared
+    alias as its env spelling, so an aliased field is first-class in the
+    overlay: readable from the environment, replaceable by name."""
+
+    class AliasedSettings(TaskQSettings):
+        env_prefix = "APP_"
+        tuned_value: str | None = Field(default=None, alias="APP_TUNED_ALIAS")
+
+    monkeypatch.setenv("APP_PG_DSN", _DSN)
+    monkeypatch.setenv("APP_TUNED_ALIAS", "from-environment")
+
+    resolved = AliasedSettings.load_with_overrides({}, field_names=("tuned_value",))
+    assert resolved.tuned_value == "from-environment"
+
+    overridden = AliasedSettings.load_with_overrides(
+        {"tuned_value": "from-override"}, field_names=("tuned_value",)
+    )
+    assert overridden.tuned_value == "from-override"
+
+
+def test_load_with_overrides_refuses_unknown_field_names() -> None:
+    """A mistyped field name raises instead of being silently dropped by
+    ``load_from_dict`` - a typo'd override that loads without complaint is
+    a configuration the operator believes is applied but never was."""
+    with pytest.raises(ValueError, match="pg_credential_provder"):
+        TaskQSettings.load_with_overrides({"pg_credential_provder": "myapp.auth:provider"})
+    with pytest.raises(ValueError, match="no_such_knob"):
+        TaskQSettings.load_with_overrides({}, field_names=("pg_dsn", "no_such_knob"))
+
+
 # ── Defaults ──────────────────────────────────────────────────────────────
 
 
@@ -660,6 +728,7 @@ def test_lock_lease_violation_before_connections() -> None:
 # ── lock_lease invariant universality ──────────────────────────────
 
 
+@model_load_property_settings
 @given(
     lock_lease=st.floats(min_value=1.0, max_value=3600.0, allow_nan=False, allow_infinity=False),
     heartbeat_interval=st.floats(
@@ -838,6 +907,7 @@ def test_grace_budget_valid_when_within_termination_window() -> None:
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
 
 
+@model_load_property_settings
 @given(
     termination=st.floats(min_value=20.0, max_value=600.0, allow_nan=False, allow_infinity=False),
     cancellation=st.floats(min_value=0.0, max_value=300.0, allow_nan=False, allow_infinity=False),
@@ -2357,6 +2427,7 @@ def _remedy_settings(
     )
 
 
+@model_load_property_settings
 @given(**_REMEDY_DRAW)
 def test_release_park_remedy_arithmetic_boundaries_agree(
     termination: float, cancellation: float, cleanup: float, heartbeat: float, lease_slack: float
@@ -2414,6 +2485,7 @@ def test_release_park_remedy_arithmetic_boundaries_agree(
         assert not cap_binds  # no loadable lease can fall below the boundary
 
 
+@model_load_property_settings
 @given(**_REMEDY_DRAW)
 def test_disown_floor_conserves_the_exit_tail(
     termination: float, cancellation: float, cleanup: float, heartbeat: float, lease_slack: float
@@ -2439,6 +2511,7 @@ def test_disown_floor_conserves_the_exit_tail(
     assert s.release_disown_lease_floor > park_boundary
 
 
+@model_load_property_settings
 @given(**_REMEDY_DRAW)
 def test_shutdown_budget_flag_tracks_the_model(
     termination: float, cancellation: float, cleanup: float, heartbeat: float, lease_slack: float
@@ -2567,6 +2640,26 @@ def test_a_zero_pool_floor_is_allowed_on_a_credential_provider() -> None:
             TASKQ_POOL_MIN_SIZE=raw, TASKQ_PG_CREDENTIAL_PROVIDER="myapp.auth:make_provider"
         )
         assert settings.pool_min_size == raw
+
+
+def test_a_static_credentials_sentinel_permits_a_pinned_pool_floor() -> None:
+    """The sentinel selects the static DSN path: no connection rotates, so a
+    maintained floor pins nothing that would need a fresh credential."""
+    settings = _load(
+        TASKQ_POOL_MIN_SIZE="2",
+        TASKQ_PG_CREDENTIAL_PROVIDER="taskq.auth:USE_STATIC_CREDENTIALS",
+    )
+    assert settings.pool_min_size == "2"
+
+
+def test_a_lookalike_still_refuses_a_pinned_pool_floor() -> None:
+    """Only the exact sentinel ref is exempt; a provider ref that merely
+    mentions the name is still a real provider deployment."""
+    with pytest.raises(ValidationError, match="TASKQ_POOL_MIN_SIZE=2 pins"):
+        _load(
+            TASKQ_POOL_MIN_SIZE="2",
+            TASKQ_PG_CREDENTIAL_PROVIDER="myapp.auth:USE_STATIC_CREDENTIALS",
+        )
 
 
 def test_a_pool_floor_above_a_role_ceiling_is_refused() -> None:

@@ -60,19 +60,20 @@ lease the provider granted (``PgCredential.lease_duration``) at
 :data:`LEASE_RELOAD_FRACTION` of the TTL, so a pair is replaced with a
 full half-life to spare. Every pool builder records the leases it is
 issued on its schedule, and every consumer that rebuilds pools (the
-worker, ``taskq ui serve``, :class:`taskq.TaskQ`) reads the interval
-from it.
+worker, ``taskq ui serve``, :class:`taskq.TaskQ`, and the workgroup
+supervisor's health pool) reads the interval from it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from types import CoroutineType
-from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 from taskq._forkguard import (
@@ -85,6 +86,7 @@ from taskq._redis_client import (
     build_redis_resilience_kwargs,
     validate_redis_protocol,
 )
+from taskq._refs import RefResolutionError, resolve_ref
 from taskq.connections import (
     _ASYNCPG_DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the generic factory deliberately uses the driver's safe cap; TaskQ's role-aware builders opt into the raised cap explicitly.
     _CONNECTION_INIT_HOOK_ATTR,  # pyright: ignore[reportPrivateUsage]  # Why: the attribute name is owned by taskq.connections; the declaring writers share the single constant so the worker-side reader can never drift from them.
@@ -109,6 +111,9 @@ from taskq.connections import (
     same_pg_endpoint,
     statement_cache_kwargs,
 )
+from taskq.constants import (
+    USE_STATIC_CREDENTIALS_REF as _USE_STATIC_CREDENTIALS_REF,
+)
 from taskq.obs import get_logger
 
 if TYPE_CHECKING:
@@ -121,6 +126,9 @@ logger = get_logger(__name__)
 __all__ = [
     "DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS",
     "LEASE_RELOAD_FRACTION",
+    "USE_STATIC_CREDENTIALS",
+    "USE_STATIC_CREDENTIALS_REF",
+    "CredentialProviderResolutionError",
     "PgCredential",
     "PgCredentialProvider",
     "RedisCredential",
@@ -128,12 +136,15 @@ __all__ = [
     "ReloadSchedule",
     "build_worker_connections",
     "credential_provider_of",
+    "dedup_providers_by_identity",
     "enrich_pg_dsn",
     "ensure_sslmode_require",
     "make_dedicated_conn_factory",
     "make_pg_pool_factory",
     "make_redis_client_factory",
     "reload_schedule_of",
+    "resolve_pg_credential_provider",
+    "resolve_redis_credential_provider",
 ]
 
 
@@ -274,6 +285,191 @@ class RedisCredentialProvider(Protocol):
     async def get_redis_credential(self) -> RedisCredential:
         """Return a fresh :class:`RedisCredential`."""
         ...
+
+
+# --- Selecting static credentials or a provider from a reference ---
+
+
+#: The ``module:attr`` reference an operator writes to select static DSN/URL
+#: authentication for one service deliberately. Resolves to
+#: :data:`USE_STATIC_CREDENTIALS`; see :data:`taskq.constants.USE_STATIC_CREDENTIALS_REF`.
+USE_STATIC_CREDENTIALS_REF: Final[str] = _USE_STATIC_CREDENTIALS_REF
+
+_PROVIDER_REF_EXAMPLE: Final[str] = "myapp.auth:make_provider"
+
+_SYNCHRONOUS_FACTORY_GUIDANCE: Final[str] = (
+    "provider factories must be synchronous zero-arg callables: credentials "
+    "resolve during synchronous startup, where an async factory cannot be "
+    "awaited. Return the provider instance from a plain `def` factory, see "
+    "docs/guides/managed-identities.md."
+)
+
+
+class CredentialProviderResolutionError(ValueError):
+    """A credential-provider reference that cannot be used safely.
+
+    Raised by :func:`resolve_pg_credential_provider` and
+    :func:`resolve_redis_credential_provider`. A CLI translates it into an
+    operator-facing stderr line and exit 1; a library or workgroup caller
+    lets it propagate, because a credential path that degrades silently
+    authenticates with a static password and looks healthy until the first
+    reconnect after the deploy.
+    """
+
+
+class _UseStaticCredentials:
+    """Identity-only marker type for :data:`USE_STATIC_CREDENTIALS`.
+
+    Not an ``Enum`` or a string: a provider reference is compared with ``is``,
+    so no equality-spoofed object and no unrelated instance of this class can
+    opt an environment into static credentials.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "USE_STATIC_CREDENTIALS"
+
+
+#: Returned by - or named as - a credential-provider reference to opt this
+#: environment into the static DSN/URL path. Deliberately distinct from a
+#: factory that accidentally returns ``None``, which fails closed.
+USE_STATIC_CREDENTIALS: Final[_UseStaticCredentials] = _UseStaticCredentials()
+
+
+type CredentialService = Literal["postgresql", "redis"]
+
+
+def resolve_pg_credential_provider(ref: str) -> PgCredentialProvider | None:
+    """Resolve a Postgres credential-provider reference, or ``None`` for static auth.
+
+    Accepts the shapes an application naturally exports: a provider instance
+    (``myapp.auth:PROVIDER``), a zero-arg factory returning one
+    (``myapp.auth:make_provider``), the provider class itself when its
+    constructor takes no required arguments, or :data:`USE_STATIC_CREDENTIALS`
+    (directly or returned by the factory) to select the static DSN path.
+
+    Every other shape is :class:`CredentialProviderResolutionError`: an
+    invalid reference, a factory that raised, an object without an async
+    ``get_pg_credential()``, and - most importantly - ``None``. A factory with
+    a missing ``return`` must not silently downgrade a deployment to static
+    passwords, so opting out is an explicit sentinel and never an accident.
+    """
+    provider = _resolve_credential_provider(ref, service="postgresql", method="get_pg_credential")
+    return cast(PgCredentialProvider, provider) if provider is not None else None
+
+
+def resolve_redis_credential_provider(ref: str) -> RedisCredentialProvider | None:
+    """Resolve a Redis credential-provider reference, or ``None`` for static auth.
+
+    Same contract as :func:`resolve_pg_credential_provider`, against async
+    ``get_redis_credential()`` and reporting ``redis`` as the service.
+    """
+    provider = _resolve_credential_provider(ref, service="redis", method="get_redis_credential")
+    return cast(RedisCredentialProvider, provider) if provider is not None else None
+
+
+def dedup_providers_by_identity(providers: Iterable[object]) -> list[object]:
+    """Deduplicate *providers* by ``is`` identity, preserving their order.
+
+    One instance may serve several roles (an Entra ID provider behind both the
+    Postgres and Redis reference) and must then be closed once. ``set`` /
+    ``dict.fromkeys`` deduplication needs hashable objects, which a provider
+    declared as a plain ``@dataclass(eq=True)`` is not; and equality is the
+    wrong relation here anyway: two distinct instances that compare equal own
+    two separate credential sessions, so each is released on its own. ``id`` is
+    a safe key because the returned list keeps every provider alive, and
+    therefore every id unique, for the duration of the call.
+    """
+    unique: list[object] = []
+    seen: set[int] = set()
+    for provider in providers:
+        key = id(provider)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(provider)
+    return unique
+
+
+def _resolve_credential_provider(
+    ref: str, *, service: CredentialService, method: str
+) -> object | None:
+    """Shared implementation of the two public resolvers.
+
+    *method* is the async protocol method the resolved object must
+    implement, and *service* is the field the static-credentials warning
+    reports. Resolution is synchronous startup work, so a factory must be
+    synchronous too: an ``async def`` factory cannot be awaited here (no
+    event loop exists yet), and calling one anyway would leave its
+    coroutine to be garbage-collected with a ``RuntimeWarning`` - the real
+    misconfiguration buried under the noise.
+    """
+    try:
+        obj: object = resolve_ref(ref, example=_PROVIDER_REF_EXAMPLE)
+    except RefResolutionError as exc:
+        raise CredentialProviderResolutionError(str(exc)) from exc
+
+    if obj is USE_STATIC_CREDENTIALS:
+        _warn_static_credentials(service, ref)
+        return None
+
+    if isinstance(obj, type) or (callable(obj) and not callable(getattr(obj, method, None))):
+        # Dynamic dispatch at the configuration boundary: the class or
+        # zero-arg factory shape is proven callable above, and its result is
+        # protocol-checked below.
+        if inspect.iscoroutinefunction(obj):
+            raise CredentialProviderResolutionError(
+                f"{ref} is an async factory; {_SYNCHRONOUS_FACTORY_GUIDANCE}"
+            )
+        factory = cast("Callable[[], object]", obj)
+        try:
+            obj = factory()
+        except Exception as exc:
+            raise CredentialProviderResolutionError(
+                f"calling {ref} raised {type(exc).__name__}: {exc}"
+            ) from exc
+        if obj is USE_STATIC_CREDENTIALS:
+            _warn_static_credentials(service, ref)
+            return None
+        if inspect.isawaitable(obj):
+            # Close the coroutine instead of leaving it for the garbage
+            # collector to warn about. Callable-instance async factories
+            # (``async def __call__``) land here rather than at the
+            # iscoroutinefunction gate, which does not see through
+            # ``__call__``.
+            awaitable_kind = type(obj).__name__
+            if isinstance(obj, CoroutineType):
+                obj.close()
+            raise CredentialProviderResolutionError(
+                f"the factory at {ref} returned an awaitable "
+                f"({awaitable_kind}); {_SYNCHRONOUS_FACTORY_GUIDANCE}"
+            )
+
+    if obj is None:
+        raise CredentialProviderResolutionError(
+            f"{ref} resolved to None; a provider factory that forgets to return its "
+            f"provider must not silently fall back to static {service} authentication. "
+            f"Return the provider, or name {USE_STATIC_CREDENTIALS_REF} to select static "
+            f"credentials deliberately."
+        )
+    if not inspect.iscoroutinefunction(getattr(obj, method, None)):
+        raise CredentialProviderResolutionError(
+            f"{ref} resolved to {type(obj).__name__}, which does not implement async "
+            f"{method}(). Provide a credential provider instance, a zero-arg factory "
+            "returning one, or the provider class, see docs/guides/managed-identities.md."
+        )
+    return obj
+
+
+def _warn_static_credentials(service: CredentialService, ref: str) -> None:
+    """Report a deliberate static-credentials selection, redacted.
+
+    *ref* is a configuration value (``module:attr``), never a DSN or URL; the
+    two fields are exactly what an operator needs to find the setting, and no
+    credential material can reach the record.
+    """
+    logger.warning("credential-provider-static-fallback", service=service, ref=ref)
 
 
 # --- DSN enrichment ---

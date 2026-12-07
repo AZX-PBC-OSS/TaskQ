@@ -22,6 +22,7 @@ from taskq._validation import validate_actor_payload
 from taskq.actor import ActorFn, ActorFnWithCtx, ActorHandler, ActorRef, actor
 from taskq.actor_config_ops import ActorConfigRow, DeregisterResult
 from taskq.auth import (
+    USE_STATIC_CREDENTIALS,
     PgCredential,
     PgCredentialProvider,
     RedisCredential,
@@ -170,6 +171,7 @@ from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSett
 
 __all__ = [
     "TERMINAL_STATUSES",
+    "USE_STATIC_CREDENTIALS",
     "AbortBatchAfter",
     "ActorConfigDriftError",
     "ActorConfigDriftList",

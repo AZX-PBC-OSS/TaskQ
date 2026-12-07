@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
@@ -71,6 +71,7 @@ from taskq.constants import (
     RECLAIM_EVENT_VISIBILITY_DELAY,
     RELEASE_EXIT_TAIL_SLACK_SECS,
     TERMINAL_WRITE_BUDGET_SECS,
+    USE_STATIC_CREDENTIALS_REF,
     WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS,
     check_channels_fit,
 )
@@ -636,25 +637,31 @@ class TaskQSettings(DotEnvConfig):
         "PgCredentialProvider (e.g. myapp.auth:make_provider) - an instance, a "
         "zero-arg factory returning one, or the provider class. Every Postgres "
         "pool and dedicated connection is then built through it, so SIGHUP / "
-        "TASKQ_RELOAD_INTERVAL rotate real credentials. The CLI options "
-        "--pg-credential-provider (taskq worker / migrate / ui serve) override "
-        "it. The ref is resolved, not validated, at load time: the import lives "
-        "in the CLI so a bad ref exits 1 with a pointed message instead of a "
+        "TASKQ_RELOAD_INTERVAL rotate real credentials. Name "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately; "
+        "it is the only ref that may coexist with TASKQ_POOL_MIN_SIZE > 0, since "
+        "nothing rotates on that path. The --pg-credential-provider option on "
+        "Postgres-backed CLI commands overrides it. The ref is "
+        "resolved, not validated, at load time: the import lives in taskq.auth so "
+        "a bad ref exits 1 from the CLI with a pointed message instead of a "
         "settings traceback. See docs/guides/managed-identities.md.",
     )
     redis_credential_provider: str | None = Field(
         default=None,
         description="TASKQ_REDIS_CREDENTIAL_PROVIDER. Module:attr reference to a "
         "RedisCredentialProvider, in the same shapes as pg_credential_provider. "
-        "Requires TASKQ_REDIS_URL. Overridden by --redis-credential-provider.",
+        "Requires TASKQ_REDIS_URL unless the ref resolves to "
+        "taskq.auth:USE_STATIC_CREDENTIALS, directly or from a factory. "
+        "Overridden by --redis-credential-provider.",
     )
     reload_interval: float | None = Field(
         default=None,
         gt=0,
         validator=_finite_float_or_none,
         description="TASKQ_RELOAD_INTERVAL (seconds). Cadence of the credential "
-        "hot-reload (the same path as SIGHUP) on the worker and on `taskq ui "
-        "serve`: every provider-backed pool and connection is rebuilt on a "
+        "hot-reload (the same path as SIGHUP) on the worker, the workgroup "
+        "supervisor's provider-backed health pool, and `taskq ui serve`: every "
+        "provider-backed pool and connection is rebuilt on a "
         "fresh credential with no external signal required - the rotation "
         "path for platforms without SIGHUP (e.g. Windows) and for hands-off "
         "scheduled rotation (e.g. ~720s for AWS IAM's 15-minute tokens). "
@@ -1039,6 +1046,51 @@ class TaskQSettings(DotEnvConfig):
             )
         finally:
             dotenv_logger.removeFilter(no_env_files)
+
+    @classmethod
+    def load_with_overrides(
+        cls,
+        overrides: Mapping[str, str],
+        *,
+        field_names: Iterable[str] | None = None,
+    ) -> Self:
+        """Load settings with explicit field values applied before validation.
+
+        *overrides* maps settings **field names** (``pg_dsn``) to raw string
+        values. Each is applied under the env-var spelling :meth:`load`
+        itself derives for that field, so a renamed alias or env prefix
+        cannot silently drop it - dotenvmodel's ``load_from_dict`` ignores
+        unknown keys, which is exactly how a mis-derived override would
+        vanish. Unknown field names, in *overrides* or *field_names*, raise
+        :class:`ValueError` naming them for the same reason.
+
+        *field_names* narrows the env/``.env`` cascade resolution to the
+        listed fields (all of ``cls``'s fields when omitted). A caller that
+        must not fail on settings it never reads (a supervisor that must
+        not fail on a worker-only field) resolves only what it consumes; an
+        *overrides* key may still name a field outside *field_names* when
+        it is a valid field of ``cls``.
+
+        With no overrides and no *field_names*, this is plain
+        :meth:`load`: the ordinary cascade, validated in full.
+        """
+        if not overrides and field_names is None:
+            return cls.load()
+        from dotenvmodel.loading import get_env_var_name
+
+        fields = cls.get_fields()
+        selected = list(fields) if field_names is None else list(field_names)
+        unknown = sorted({name for name in (*selected, *overrides) if name not in fields})
+        if unknown:
+            raise ValueError(f"unknown settings field(s): {', '.join(unknown)}")
+        env_names = [
+            get_env_var_name(name, fields[name][1].alias, cls.env_prefix) for name in selected
+        ]
+        overlay = cls.resolve_cascade_values(env_names)
+        for field_name, value in overrides.items():
+            env_name = get_env_var_name(field_name, fields[field_name][1].alias, cls.env_prefix)
+            overlay[env_name] = value
+        return cls.load_from_dict(overlay)
 
     @classmethod
     def resolve_cascade_values(cls, env_var_names: Iterable[str]) -> dict[str, str]:
@@ -1449,7 +1501,10 @@ def _validate_pg_topology(model: TaskQSettings) -> list[ValidationError]:
       (see :func:`taskq.connections.resolve_pool_min_size`). Every pool builder
       refuses the combination, but only once that pool is opened - a worker
       would boot, register, and then fail per role; naming it at load time is
-      where the operator can still fix the file.
+      where the operator can still fix the file. The one exception is
+      :data:`taskq.constants.USE_STATIC_CREDENTIALS_REF`: it selects the static
+      Postgres DSN path, so no Postgres connection on that path rotates and a
+      floor pins nothing that would need to.
     """
     errors: list[ValidationError] = []
     if model.pg_pooler_prepared_statements and not model.pg_is_pooled:
@@ -1468,7 +1523,12 @@ def _validate_pg_topology(model: TaskQSettings) -> list[ValidationError]:
             )
         )
     floor = _pool_floor_of(model.pool_min_size)
-    if floor is not None and floor > 0 and model.pg_credential_provider:
+    if (
+        floor is not None
+        and floor > 0
+        and model.pg_credential_provider
+        and model.pg_credential_provider != USE_STATIC_CREDENTIALS_REF
+    ):
         errors.append(
             ValidationError(
                 field_name="pool_min_size",

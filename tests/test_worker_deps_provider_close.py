@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Self
 
 import asyncpg
+import pytest
 
 from taskq.auth import (  # pyright: ignore[reportPrivateUsage]  # Why: the declared attribute is internal by design; the pin needs the same stamping path the make_*_factory helpers use.
     PgCredential,
@@ -177,6 +178,45 @@ async def test_provider_closes_once_after_every_resource_built_through_it() -> N
     assert events.index("provider:shared") > events.index("redis"), (
         "the provider must close after the Redis client built through it"
     )
+
+
+async def test_provider_closes_when_direct_dsn_preflight_refuses() -> None:
+    """A provider is owned from entry, before any connection preflight can refuse.
+
+    An unoverridden direct role needs a direct DSN. If that validation fails,
+    the factories' provider must still be released even though no pool opened.
+    """
+    events: list[str] = []
+    provider = _FakeProvider("preflight", events)
+
+    async def dispatcher_factory() -> asyncpg.Pool:
+        return _FakePool("dispatcher", events)  # type: ignore[return-value]
+
+    async def heartbeat_factory() -> asyncpg.Pool:
+        return _FakePool("heartbeat", events)  # type: ignore[return-value]
+
+    async def worker_factory() -> asyncpg.Pool:
+        return _FakePool("worker", events)  # type: ignore[return-value]
+
+    async def leader_factory() -> asyncpg.Connection:
+        return _FakeConn("leader", events)  # type: ignore[return-value]
+
+    _declare_provider(dispatcher_factory, provider)  # pyright: ignore[reportArgumentType]
+    conns = WorkerConnections(
+        dispatcher_pool_factory=dispatcher_factory,  # type: ignore[arg-type]
+        heartbeat_pool_factory=heartbeat_factory,  # type: ignore[arg-type]
+        worker_pool_factory=worker_factory,  # type: ignore[arg-type]
+        leader_conn_factory=leader_factory,  # type: ignore[arg-type]
+        # notify_conn is unoverridden, so the direct DSN is required.
+    )
+    settings = _make_settings()
+    settings.pg_dsn_direct = None
+
+    with pytest.raises(ValueError, match="pg_dsn_direct is None"):
+        async with open_worker_deps(settings, connections=conns):
+            pass
+
+    assert provider.aclose_calls == 1
 
 
 async def test_a_factory_that_declares_no_provider_is_left_alone() -> None:

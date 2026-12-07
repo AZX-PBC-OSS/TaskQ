@@ -676,6 +676,11 @@ new pool warm, bounded by the reload drain timeout. Plan `max_connections` again
 whenever rotations can coincide across the fleet (a scheduled `TASKQ_RELOAD_INTERVAL` is
 exactly that); against the steady state only when rotations are staggered.
 
+A provider-backed workgroup health pool has the same generation overlap: its steady-state
+cost is `health_workers + 1`, but the old and replacement pools briefly coexist during
+rotation. Budget up to `2 × (health_workers + 1)` for that drain window when health checks
+are enabled.
+
 The worker logs its own budget at startup (`worker-startup-budget`); the same arithmetic is
 `taskq.worker.budget.compute_connection_budget()`, which flags `pgbouncer_recommended` when the
 total exceeds 80 (conservative below the Postgres default `max_connections=100`). The startup

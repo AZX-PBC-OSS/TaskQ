@@ -31,7 +31,13 @@ from typing import Any, Final, cast
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import loads as _json_loads
-from taskq._text import bounded_line as _bounded_line
+from taskq._text import (
+    PG_CREDENTIAL_PROVIDER_FLAG,
+    append_shell_option,
+)
+from taskq._text import (
+    bounded_line as _bounded_line,
+)
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED, CANCEL_ORIGIN_PEER_FAILURE
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
@@ -152,6 +158,7 @@ def stuck_lines(
     *,
     root_status: str | None = None,
     retryable_steps: Sequence[str] | None = None,
+    pg_provider_ref: str | None = None,
 ) -> list[str]:
     """What this node is waiting
     on and the one command that answers it. A live (non-stuck) node
@@ -170,6 +177,11 @@ def stuck_lines(
     returns its downstream ``flow_dead`` row to join wait; an unrelated failed
     sibling cannot, and an empty sequence means no shipped retry recovers the
     barrier at all.
+
+    *pg_provider_ref* is the credential provider this command resolved with.
+    Every copy-pasteable remedy repeats it, so the pasted command
+    authenticates the same way instead of deferring to the next shell's
+    environment.
 
     the BLOCKED-before-JOIN-WAIT ORDER (the false-remedy defect's
     the remedy's own fix): a row whose parent ALREADY finalized as a failure
@@ -205,10 +217,15 @@ def stuck_lines(
             else " · NO deadline (the W1 warning's subject — a workflow that waits "
             "forever on a human is a support ticket)"
         )
+        resolve_command = append_shell_option(
+            f"taskq flows resolve {node.hold.hold_id} '<decision json>'",
+            PG_CREDENTIAL_PROVIDER_FLAG,
+            pg_provider_ref,
+        )
         lines = [
             f"  {node.step_key}: HELD — waiting for: signal '{node.hold.signal_name}'"
             f" · hold {node.hold.hold_id}{deadline}",
-            f"       remedy: taskq flows resolve {node.hold.hold_id} '<decision json>'",
+            f"       remedy: {resolve_command}",
         ]
         if node.hold.reason:
             # the waiting-on state's why — through the discipline: a DB-sourced
@@ -299,13 +316,18 @@ def stuck_lines(
                         " (retry re-opens status='failed' rows only, so a "
                         "'crashed'/'abandoned' upstream is not re-armable)"
                     )
+                retry_command = append_shell_option(
+                    f"taskq flows retry {run_id} <step>",
+                    PG_CREDENTIAL_PROVIDER_FLAG,
+                    pg_provider_ref,
+                )
                 return [
                     f"  {node.step_key}: BLOCKED — flow_dead "
                     "(source: the row's metadata.blocking_reason stamp): this "
                     "row waits on a chain barrier, so the dead-flow fence "
                     "stamped it while the barrier — not this row — was the "
                     "failed side",
-                    f"       remedy: taskq flows retry {run_id} <step> re-opens a "
+                    f"       remedy: {retry_command} re-opens a "
                     "failed chain step, re-arms the barrier and restores this row "
                     f"to its join wait{steps_note}",
                 ]
@@ -324,6 +346,9 @@ def stuck_lines(
             # An armed barrier is a wait on REAL work (the source's remaining
             # pages and every emitted record's branch), not a failed upstream:
             # the retry remedy below names a node that is not failed.
+            status_command = append_shell_option(
+                f"taskq flows status {run_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
             return [
                 f"  {node.step_key}: BLOCKED — {BLOCKING_REASON_CHAIN_BARRIER} "
                 "(source: the row's metadata.blocking_reason stamp): the barrier "
@@ -331,17 +356,23 @@ def stuck_lines(
                 "emitted record's chain branch to reach a terminal state",
                 "       remedy: none — the barrier fires itself when the chain "
                 "drains; if it stays armed, inspect the chain source's row and "
-                f"its emitted children with taskq flows status {run_id}",
+                f"its emitted children with {status_command}",
             ]
         if reason == "failed_parent":
+            status_command = append_shell_option(
+                f"taskq flows status {run_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
+            retry_command = append_shell_option(
+                f"taskq flows retry {run_id} <node>", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
             lines = [
                 f"  {node.step_key}: BLOCKED — failed_parent "
                 "(source: the row's metadata.blocking_reason stamp): a "
                 "parent reached a FAILURE terminal ('failed'/'crashed'/'abandoned') "
                 "— the join can never fire and this node can never run",
-                f"       remedy: taskq flows status {run_id} names the parent. "
+                f"       remedy: {status_command} names the parent. "
                 "When that parent is status='failed' and the run root is live or "
-                f"'failed', taskq flows retry {run_id} <node> re-opens it — but "
+                f"'failed', {retry_command} re-opens it — but "
                 "a retry cannot fire this join on its own when the fail-closed "
                 f"cascade also cancelled a co-parent ({CANCEL_ORIGIN_PEER_FAILURE}): "
                 "a cancelled co-parent resolves no edge, so the next sweep "
@@ -364,11 +395,13 @@ def stuck_lines(
                 lines.insert(1, named)
             return lines
         else:
+            status_command = append_shell_option(
+                f"taskq flows status {run_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
             lines = [
                 f"  {node.step_key}: BLOCKED — {reason} "
                 "(source: the row's metadata.blocking_reason stamp)",
-                f"       remedy: retry the failed upstream node — "
-                f"taskq flows status {run_id} names it",
+                f"       remedy: retry the failed upstream node — {status_command} names it",
             ]
         return lines
     if node.view().is_join_wait:
@@ -427,8 +460,13 @@ def stuck_lines(
             "(source: the jobs row's error columns + attempt counters)",
         ]
         if node.status == "failed":
+            retry_command = append_shell_option(
+                f"taskq flows retry {run_id} {node.step_key}",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                pg_provider_ref,
+            )
             lines.append(
-                f"       remedy: taskq flows retry {run_id} {node.step_key}"
+                f"       remedy: {retry_command}"
                 "  (re-pends the node and re-opens its blocked closure)"
             )
         else:
@@ -465,6 +503,7 @@ def stranded_lines(
     registry_node_keys: Sequence[str],
     *,
     workflow: str,
+    pg_provider_ref: str | None = None,
 ) -> list[str]:
     """the VERSIONING WEDGE'S SURFACE (the timer hardening's fix 5 —
     the surface, not the semantics): the run's node inventory vs the
@@ -488,6 +527,9 @@ def stranded_lines(
     shown = ", ".join(stranded[:8])
     if len(stranded) > 8:
         shown += f" … (+{len(stranded) - 8} more)"
+    cancel_command = append_shell_option(
+        "taskq flows cancel <run_id>", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+    )
     return [
         f"versioning drift: {len(stranded)} node(s) of this run are NOT in the "
         f"current registry's graph for workflow {workflow!r}: {shown} "
@@ -498,7 +540,7 @@ def stranded_lines(
         "  a mid-map redeploy also MIXES code versions in one run (the "
         "registry-is-truth contract): the per-node stamps (jobs.code_version) "
         "name which side of the drift each attempt ran",
-        "  remedy: cancel the run — taskq flows cancel <run_id> — and re-run on "
+        f"  remedy: cancel the run — {cancel_command} — and re-run on "
         "the current code under a new run key",
     ]
 
@@ -554,6 +596,7 @@ def _running_lines(
     now: datetime,
     running_face_after_s: float,
     cap: int = 6,
+    pg_provider_ref: str | None = None,
 ) -> list[str]:
     """A running
     row's AGE, named — a hung body (a long wait inside the step's own
@@ -596,10 +639,13 @@ def _running_lines(
                     "once a leader is up; with no leader the row waits"
                 )
                 if n.job_id:
+                    events_command = append_shell_option(
+                        f"taskq job events {n.job_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+                    )
                     out.append(
                         "       remedy: bring a worker up — the leader's reclaim "
                         "sweep repends it within TASKQ_SWEEP_INTERVAL; the "
-                        f"death's record: taskq job events {n.job_id}"
+                        f"death's record: {events_command}"
                     )
                 continue
         if n.started_at is None:
@@ -611,11 +657,17 @@ def _running_lines(
         age = f"{int(age_s // 3600):02d}:{int((age_s % 3600) // 60):02d}:{int(age_s % 60):02d}"
         clock = started.strftime("%H:%M:%S")
         if n.job_id:
+            show_command = append_shell_option(
+                f"taskq job show {n.job_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
+            events_command = append_shell_option(
+                f"taskq job events {n.job_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+            )
             out.append(
                 f"  {n.step_key}: RUNNING for {age} (since {clock} UTC · source: the "
                 "jobs row's started_at) — this face cannot tell stuck from slow; "
-                f"the lease check names the holder: taskq job show {n.job_id} "
-                f"+ taskq job events {n.job_id}"
+                f"the lease check names the holder: {show_command} "
+                f"+ {events_command}"
             )
         else:
             out.append(
@@ -838,6 +890,7 @@ def format_flow_status(
     run_holds: Sequence[FlowRunHoldRow] | None = None,
     now: datetime | None = None,
     running_face_after_s: float = 60.0,
+    pg_provider_ref: str | None = None,
 ) -> list[str]:
     """`flows status <run_id>`'s report lines.
 
@@ -852,7 +905,12 @@ def format_flow_status(
     A run that adopted ``run_reservations`` carries its strict-exclusion
     section (what it declared, what it currently holds) right after the
     counts; every other run's report is byte-identical to before. The root
-    row's own status is reported as a cache of the derived node state."""
+    row's own status is reported as a cache of the derived node state.
+
+    *pg_provider_ref* is threaded into every copy-pasteable remedy (and the
+    running face's lease check), so pasting one re-selects the credential
+    provider this command resolved with.
+    """
     derived = derive_flow_status(nodes) if nodes else "pending"
     lines = [
         f"run {run_id}",
@@ -865,6 +923,7 @@ def format_flow_status(
                 [n.step_key for n in nodes],
                 registry_node_keys,
                 workflow=workflow,
+                pg_provider_ref=pg_provider_ref,
             )
         )
     if code_version_stamps:
@@ -874,11 +933,14 @@ def format_flow_status(
     if not nodes:
         # #673's rule. an honest degraded line, never a blank section that
         # reads as a healthy zero.
+        list_command = append_shell_option(
+            "taskq flows list", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+        )
         lines.append(
             "nodes: none yet (source: jobs rows by metadata.flow_id — the run "
             "was created but its nodes are not inserted, or the id names no run)"
         )
-        lines.append("       remedy: check the id — taskq flows list shows the recent runs")
+        lines.append(f"       remedy: check the id — {list_command} shows the recent runs")
         # The run's exclusion is a property of the RUN, not of its node rows: a
         # guarded run whose nodes are not inserted yet still declared (and may
         # hold) its seats, and that is exactly the "why is the bucket full"
@@ -906,6 +968,7 @@ def format_flow_status(
         nodes,
         now=now if now is not None else datetime.now(UTC),
         running_face_after_s=running_face_after_s,
+        pg_provider_ref=pg_provider_ref,
     )
     lines.extend(running_face)
     # The stuck section is bounded (the admin's timeline-truncation
@@ -943,21 +1006,35 @@ def format_flow_status(
                     {key for owner in owner_keys for key in recovery.get(owner, ())}
                 )
         stuck.extend(
-            stuck_lines(n, run_id, root_status=root_status, retryable_steps=node_retryable)
+            stuck_lines(
+                n,
+                run_id,
+                root_status=root_status,
+                retryable_steps=node_retryable,
+                pg_provider_ref=pg_provider_ref,
+            )
         )
     stuck_cap = 12
     lines.extend(stuck[:stuck_cap])
     if len(stuck) > stuck_cap:
+        holds_command = append_shell_option(
+            f"taskq flows holds {run_id}", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+        )
         lines.append(
             f"  ... and {len(stuck) - stuck_cap} more stuck row(s) — narrow with "
-            f"taskq flows holds {run_id} or the admin's run explorer"
+            f"{holds_command} or the admin's run explorer"
         )
     if not stuck:
         lines.append("next: nothing is stuck — the run is progressing or terminal")
     return lines
 
 
-def format_holds(holds: Sequence[HoldContext], *, run_id: str | None = None) -> list[str]:
+def format_holds(
+    holds: Sequence[HoldContext],
+    *,
+    run_id: str | None = None,
+    pg_provider_ref: str | None = None,
+) -> list[str]:
     """`flows holds <run_id>`'s report lines — the operator's "what is
     this run waiting on" answer. the EMPTY SNAPSHOT: a run with zero
     pending holds prints the honest line (a healthy zero is STATE — it
@@ -977,7 +1054,12 @@ def format_holds(holds: Sequence[HoldContext], *, run_id: str | None = None) -> 
         )
         if h.reason:
             lines.append(f"    reason: {_bounded_line(h.reason)}")
-        lines.append(f"    remedy: taskq flows resolve {h.hold_id} '<decision json>'")
+        resolve_command = append_shell_option(
+            f"taskq flows resolve {h.hold_id} '<decision json>'",
+            PG_CREDENTIAL_PROVIDER_FLAG,
+            pg_provider_ref,
+        )
+        lines.append(f"    remedy: {resolve_command}")
     return lines
 
 

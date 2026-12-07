@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import structlog.testing
 
+from taskq._reaper import cancel_and_reap_tasks
 from taskq._reload_loop import run_reload_schedule
 from taskq.auth import PgCredential, ReloadSchedule, make_pg_pool_factory
 from taskq.testing.clock import FakeClock
@@ -214,3 +215,55 @@ async def test_a_trigger_is_reported_as_the_cause() -> None:
         await _drain(task)
     reloaded: list[Any] = [e for e in logs if e["event"] == "credentials-reloaded"]
     assert reloaded and reloaded[0]["cause"] == "trigger"
+
+
+# ── cancel_and_reap_tasks: the shared multi-waiter teardown ──────────
+
+
+async def test_cancel_and_reap_tasks_settles_every_waiter() -> None:
+    """Every pending waiter is cancelled and reaped - none is left
+    un-awaited on the loop - and a waiter that already finished passes
+    through untouched."""
+    settled = asyncio.create_task(asyncio.sleep(0))
+    await settled  # already done before the teardown runs
+    parked_1 = asyncio.create_task(asyncio.Event().wait())
+    parked_2 = asyncio.create_task(asyncio.Event().wait())
+
+    await cancel_and_reap_tasks([settled, parked_1, parked_2])
+
+    assert parked_1.cancelled() and parked_1.done()
+    assert parked_2.cancelled() and parked_2.done()
+    assert settled.done() and not settled.cancelled()
+
+
+async def test_cancel_and_reap_tasks_preserves_the_callers_own_cancellation() -> None:
+    """A cancellation of the caller arriving mid-reap is preserved - it
+    propagates out of the teardown - but only after every waiter has been
+    settled, so the shutdown's own cut can never orphan the remaining
+    waiters on its way out."""
+    victim: asyncio.Task[None] | None = None
+
+    async def first_waiter() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # The caller's shutdown cut, landing while the first waiter is
+            # being reaped.
+            assert victim is not None
+            victim.cancel()
+            raise
+
+    async def second_waiter() -> None:
+        await asyncio.Event().wait()
+
+    first = asyncio.create_task(first_waiter())
+    second = asyncio.create_task(second_waiter())
+    await asyncio.sleep(0)  # both waiters parked before the teardown starts
+
+    victim = asyncio.create_task(cancel_and_reap_tasks([first, second]))
+
+    with pytest.raises(asyncio.CancelledError):
+        await victim
+
+    assert first.cancelled() and first.done(), "the first waiter was orphaned mid-reap"
+    assert second.cancelled() and second.done(), "the own cancellation skipped the second reap"

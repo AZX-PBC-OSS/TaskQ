@@ -36,13 +36,20 @@ from uuid import UUID
 import typer
 
 from taskq._cli_common import (
+    PgCredentialProviderOption,
     cli_client,
     cli_principal,
     duration_flag,
     format_max_attempts,
+    load_cli_settings,
+    resolve_provider_ref,
 )
 from taskq._json import dumps_str
-from taskq._text import bounded_line
+from taskq._text import (
+    PG_CREDENTIAL_PROVIDER_FLAG,
+    append_shell_option,
+    bounded_line,
+)
 from taskq.backend._protocol import JobId, JobRow
 from taskq.dlq import (
     DEAD_LETTER_OWNER_KINDS,
@@ -305,16 +312,33 @@ def _blocking(outcome: RedriveOutcome) -> bool:
     return outcome.is_refusal
 
 
-def _outcome_line(outcome: RedriveOutcome) -> str:
+def _outcome_line(outcome: RedriveOutcome, pg_provider_ref: str | None = None) -> str:
     cells = [str(outcome.dead_letter_id), outcome.status]
     if outcome.redriven_job_id is not None:
         cells.append(f"redriven_job_id {outcome.redriven_job_id}")
-    command = workflow_retry_command(outcome.flow_id, outcome.step_key)
+    command = _workflow_retry_hint(outcome.flow_id, outcome.step_key, pg_provider_ref)
     if command is not None:
         cells.append(f"next: {command}")
     elif outcome.step_key is not None:
         cells.append(f"step {outcome.step_key}")
     return "  ".join(cells)
+
+
+def _workflow_retry_hint(
+    flow_id: str | None, step_key: str | None, pg_provider_ref: str | None = None
+) -> str | None:
+    """The copy-pastable workflow-retry remedy, carrying the active provider.
+
+    The command shape stays the CLI-agnostic
+    :func:`taskq.dlq.workflow_retry_command`; this appends the command's
+    effective ``--pg-credential-provider`` so the retried workflow resolves
+    the same credential path the redrive did, instead of whatever the
+    operator's next shell happens to select.
+    """
+    command = workflow_retry_command(flow_id, step_key)
+    if command is None:
+        return None
+    return append_shell_option(command, PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref)
 
 
 def _redrive_document(outcomes: Sequence[RedriveOutcome], *, dry_run: bool) -> dict[str, object]:
@@ -326,7 +350,13 @@ def _redrive_document(outcomes: Sequence[RedriveOutcome], *, dry_run: bool) -> d
     return {"dry_run": dry_run, "outcomes": rows}
 
 
-def _blocked_line(blocked: Sequence[RedriveOutcome], *, examined: int, dry_run: bool) -> str:
+def _blocked_line(
+    blocked: Sequence[RedriveOutcome],
+    *,
+    examined: int,
+    dry_run: bool,
+    pg_provider_ref: str | None = None,
+) -> str:
     """The one stderr line a blocked run ends with, naming every remedy."""
     counts = Counter(outcome.status for outcome in blocked)
     detail = ", ".join(f"{status} {count}" for status, count in sorted(counts.items()))
@@ -336,7 +366,8 @@ def _blocked_line(blocked: Sequence[RedriveOutcome], *, examined: int, dry_run: 
         {
             command
             for command in (
-                workflow_retry_command(outcome.flow_id, outcome.step_key) for outcome in blocked
+                _workflow_retry_hint(outcome.flow_id, outcome.step_key, pg_provider_ref)
+                for outcome in blocked
             )
             if command is not None
         }
@@ -365,19 +396,29 @@ def _entry_line(entry: DeadLetterEntry) -> str:
     return "  ".join(cells)
 
 
-def _next_page_command(filters: DeadLetterFilter, *, limit: int, cursor: str) -> str:
-    """The copy-pastable next-page command, carrying this page's filters.
+def _next_page_command(
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    cursor: str,
+    pg_provider_ref: str | None = None,
+) -> str:
+    """The copy-pastable next-page command, carrying this page's filters and auth.
 
     A cursor is only meaningful against the filter set that produced it, so
     the hint repeats the flags instead of leaving the operator to re-derive
-    them. The cursor itself carries ``|``, which the shell would read as a
-    pipe, hence the quoting.
+    them. The selected provider ref must survive too: the next invocation
+    otherwise falls back to whatever the environment happens to select. The
+    cursor itself carries ``|``, which the shell would read as a pipe, hence
+    the quoting.
     """
     parts = ["taskq", "dlq", "list"]
     for spec in _FILTER_FLAGS:
         value = getattr(filters, spec.field)
         if value is not None:
             parts.extend((spec.flag, shlex.quote(str(value))))
+    if pg_provider_ref is not None:
+        parts.extend((PG_CREDENTIAL_PROVIDER_FLAG, shlex.quote(pg_provider_ref)))
     parts.extend(("--limit", str(limit), "--cursor", shlex.quote(cursor)))
     return " ".join(parts)
 
@@ -401,6 +442,7 @@ def dlq_list(
         typer.Option("--cursor", help="The next-page token from a previous `taskq dlq list`."),
     ] = None,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List open dead-letter episodes, newest first."""
     supplied = _supplied_filters(
@@ -409,9 +451,16 @@ def dlq_list(
     filters = _dead_letter_filter(supplied)
     page_limit = _bounded_limit(limit)
     page_cursor = _cursor(cursor)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
-        _list(settings, filters, limit=page_limit, cursor=page_cursor, json_output=json_output)
+        _list(
+            settings,
+            filters,
+            limit=page_limit,
+            cursor=page_cursor,
+            json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
+        )
     )
 
 
@@ -422,8 +471,9 @@ async def _list(
     limit: int,
     cursor: str | None,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         page = await tq.list_dead_letters(filters, limit=limit, cursor=cursor)
     if json_output:
         _echo_json(
@@ -438,9 +488,13 @@ async def _list(
     for entry in page.entries:
         typer.echo(_entry_line(entry))
     if page.next_cursor is not None:
-        typer.echo(
-            f"next page: {_next_page_command(filters, limit=limit, cursor=page.next_cursor)}"
+        next_command = _next_page_command(
+            filters,
+            limit=limit,
+            cursor=page.next_cursor,
+            pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
         )
+        typer.echo(f"next page: {next_command}")
 
 
 # ── show ───────────────────────────────────────────────────────────────
@@ -450,15 +504,29 @@ async def _list(
 def dlq_show(
     dead_letter_id: Annotated[str, typer.Argument(help="Dead-letter id (UUID).")],
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one dead-letter episode and its source job, open or closed."""
     parsed = _dead_letter_id(dead_letter_id)
-    settings = TaskQSettings.load()
-    asyncio.run(_show(settings, parsed, json_output=json_output))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _show(
+            settings,
+            parsed,
+            json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
-async def _show(settings: TaskQSettings, dead_letter_id: UUID, *, json_output: bool) -> None:
-    async with cli_client(settings) as tq:
+async def _show(
+    settings: TaskQSettings,
+    dead_letter_id: UUID,
+    *,
+    json_output: bool,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         entry = await tq.get_dead_letter(dead_letter_id)
         if entry is None:
             _fail(f"no dead letter {dead_letter_id} in {settings.schema_name}")
@@ -473,11 +541,11 @@ async def _show(settings: TaskQSettings, dead_letter_id: UUID, *, json_output: b
             }
         )
         return
-    _render_entry(entry)
+    _render_entry(entry, resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider))
     _render_source(row)
 
 
-def _render_entry(entry: DeadLetterEntry) -> None:
+def _render_entry(entry: DeadLetterEntry, pg_provider_ref: str | None = None) -> None:
     typer.echo(f"dead_letter_id: {entry.dead_letter_id}")
     typer.echo(f"state: {entry.state}")
     typer.echo(f"dlq_reason: {entry.dlq_reason}")
@@ -495,7 +563,7 @@ def _render_entry(entry: DeadLetterEntry) -> None:
     typer.echo(f"has_batch_id: {'yes' if entry.has_batch_id else 'no'}")
     typer.echo(f"flow_id: {entry.flow_id or '(none)'}")
     typer.echo(f"step_key: {entry.step_key or '(none)'}")
-    workflow_retry = workflow_retry_command(entry.flow_id, entry.step_key)
+    workflow_retry = _workflow_retry_hint(entry.flow_id, entry.step_key, pg_provider_ref)
     if workflow_retry is not None:
         typer.echo(f"workflow_retry: {workflow_retry}")
     typer.echo(f"request_id: {entry.request_id or '(none)'}")
@@ -567,6 +635,7 @@ def dlq_redrive(
     ] = None,
     dry_run: _DryRunOption = False,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Redrive one dead letter, or every open one matching the filters.
 
@@ -597,7 +666,7 @@ def dlq_redrive(
                 f"{', '.join(bulk_flags)} target a bulk redrive; one dead letter is redriven "
                 "directly, so drop them (or drop the id to redrive a filtered set)"
             )
-        settings = TaskQSettings.load()
+        settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
         asyncio.run(
             _redrive_one(
                 settings,
@@ -606,6 +675,7 @@ def dlq_redrive(
                 max_attempts=max_attempts,
                 time_budget=budget,
                 json_output=json_output,
+                pg_provider_ref=pg_credential_provider,
             )
         )
         return
@@ -615,7 +685,7 @@ def dlq_redrive(
             f"({_FILTER_TARGET_HINT}), or --all"
         )
     bulk_limit = _bounded_limit(limit if limit is not None else _DEFAULT_BULK_LIMIT)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _redrive_bulk(
             settings,
@@ -626,6 +696,7 @@ def dlq_redrive(
             time_budget=budget,
             dry_run=dry_run,
             json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -638,8 +709,9 @@ async def _redrive_one(
     max_attempts: int | None,
     time_budget: timedelta | None,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         outcome = await tq.redrive_dead_letter(
             dead_letter_id,
             request_id=request_id,
@@ -647,12 +719,16 @@ async def _redrive_one(
             max_attempts=max_attempts,
             time_budget=time_budget,
         )
+    effective_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     if json_output:
         _echo_json(_redrive_document([outcome], dry_run=False))
     else:
-        typer.echo(_outcome_line(outcome))
+        typer.echo(_outcome_line(outcome, effective_ref))
     if _blocking(outcome):
-        typer.echo(_blocked_line([outcome], examined=1, dry_run=False), err=True)
+        typer.echo(
+            _blocked_line([outcome], examined=1, dry_run=False, pg_provider_ref=effective_ref),
+            err=True,
+        )
         raise typer.Exit(code=1)
 
 
@@ -666,8 +742,9 @@ async def _redrive_bulk(
     time_budget: timedelta | None,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.redrive_dead_letters(
             filters,
             limit=limit,
@@ -677,17 +754,23 @@ async def _redrive_bulk(
             time_budget=time_budget,
             dry_run=dry_run,
         )
-    _report_bulk_redrive(result, json_output=json_output)
+    _report_bulk_redrive(
+        result,
+        json_output=json_output,
+        pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
 
 
-def _report_bulk_redrive(result: RedriveBatchResult, *, json_output: bool) -> None:
+def _report_bulk_redrive(
+    result: RedriveBatchResult, *, json_output: bool, pg_provider_ref: str | None = None
+) -> None:
     if json_output:
         _echo_json(_redrive_document(result.outcomes, dry_run=result.dry_run))
     elif not result.outcomes:
         typer.echo("no open dead letters match")
     else:
         for outcome in result.outcomes:
-            typer.echo(_outcome_line(outcome))
+            typer.echo(_outcome_line(outcome, pg_provider_ref))
         completed = sum(1 for outcome in result.outcomes if outcome.ok)
         previewed = sum(1 for outcome in result.outcomes if outcome.is_preview)
         refused = sum(1 for outcome in result.outcomes if outcome.is_refusal)
@@ -699,7 +782,13 @@ def _report_bulk_redrive(result: RedriveBatchResult, *, json_output: bool) -> No
     blocked = [outcome for outcome in result.outcomes if _blocking(outcome)]
     if blocked:
         typer.echo(
-            _blocked_line(blocked, examined=len(result.outcomes), dry_run=result.dry_run), err=True
+            _blocked_line(
+                blocked,
+                examined=len(result.outcomes),
+                dry_run=result.dry_run,
+                pg_provider_ref=pg_provider_ref,
+            ),
+            err=True,
         )
         raise typer.Exit(code=1)
 
@@ -729,6 +818,7 @@ def dlq_discard(
     limit: _LimitOption = None,
     dry_run: _DryRunOption = False,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Close dead letters without redriving them.
 
@@ -760,7 +850,7 @@ def dlq_discard(
     if ids:
         # Every named id is a target, so the bound is the target set itself:
         # the backend's default limit would silently close only the first 100.
-        settings = TaskQSettings.load()
+        settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
         asyncio.run(
             _discard_ids(
                 settings,
@@ -768,11 +858,12 @@ def dlq_discard(
                 reason=reason_record,
                 dry_run=dry_run,
                 json_output=json_output,
+                pg_provider_ref=pg_credential_provider,
             )
         )
         return
     bulk_limit = _bounded_limit(limit if limit is not None else _DEFAULT_BULK_LIMIT)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _discard_bulk(
             settings,
@@ -781,6 +872,7 @@ def dlq_discard(
             limit=bulk_limit,
             dry_run=dry_run,
             json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -803,8 +895,9 @@ async def _discard_ids(
     reason: str,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.discard_dead_letters(
             ids,
             reason=reason,
@@ -832,8 +925,9 @@ async def _discard_bulk(
     limit: int,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.discard_dead_letters(
             filters,
             reason=reason,

@@ -1,8 +1,8 @@
 """The rebuild loop behind a :class:`~taskq.auth.ReloadSchedule`.
 
 Used by the consumers that rebuild provider-backed pools but have no
-worker coordinator of their own: ``taskq ui serve`` and
-:class:`taskq.TaskQ`. The worker keeps its own loop
+worker coordinator of their own: ``taskq ui serve``, :class:`taskq.TaskQ`,
+and the workgroup supervisor's health pool. The worker keeps its own loop
 (``taskq.worker._bootstrap._reload_coordinator_loop``), which has to
 interleave with shutdown phases and DI refreshes; the trigger and
 coalescing semantics here are the same as its, so an operator's SIGHUP
@@ -16,7 +16,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from taskq._reaper import reap_cancelled_child
+from taskq._reaper import cancel_and_reap_tasks
 from taskq.auth import ReloadSchedule
 from taskq.obs import get_logger
 
@@ -62,30 +62,13 @@ async def run_reload_schedule(
         try:
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            # Teardown order: cancel all the pending
-            # waiters first, then reap each. Cancelling
-            # and reaping one waiter per lap would let the reaper's own
-            # concurrent cancellation (this loop's shutdown cut arriving
-            # mid-reap) re-raise out of the first reap and orphan the
-            # remaining
-            # waiters: a cancelled-not-awaited trigger.wait and a still-
-            # running _wait, leaking the parked sleeper into later tests.
-            # The reaper's rule is untouched: our own cancellation
-            # still propagates — after the bounded reap completes, never
-            # swallowed, only not allowed to orphan the children.
-            pending = [t for t in waiters if not t.done()]
-            for task in pending:
-                task.cancel()
-            own: asyncio.CancelledError | None = None
-            for task in pending:
-                try:
-                    await reap_cancelled_child(task)
-                except asyncio.CancelledError as exc:
-                    # the reaper re-raised our cancel (me.cancelling()):
-                    # noted — the remaining children are reaped first.
-                    own = exc
-            if own is not None:
-                raise own
+            # Teardown order: cancel all the pending waiters first, then reap
+            # each — the reaper's shared multi-waiter form. Reaping one
+            # waiter per lap would let this loop's own concurrent
+            # cancellation re-raise out of the first reap and orphan the
+            # rest (a cancelled-not-awaited trigger.wait and a
+            # still-running _wait leaking onto later tests).
+            await cancel_and_reap_tasks(waiters)
 
         cause = "trigger" if trigger.is_set() else "schedule"
         trigger.clear()

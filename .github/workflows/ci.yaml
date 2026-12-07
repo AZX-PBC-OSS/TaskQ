@@ -1444,15 +1444,17 @@ jobs:
 
       - name: Test installation from wheel
         run: |
+          set -euo pipefail
           uv venv test-env
           uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp && "$GITHUB_WORKSPACE/test-env/bin/python" -c "import taskq; print(taskq.__version__)"
+          cd /tmp && "$GITHUB_WORKSPACE/test-env/bin/python" -c "import taskq, taskq.auth; assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
 
       - name: Test installation from source distribution
         run: |
+          set -euo pipefail
           uv venv test-src-env
           uv pip install --python test-src-env/bin/python dist/*.tar.gz
-          cd /tmp && "$GITHUB_WORKSPACE/test-src-env/bin/python" -c "import taskq; print(taskq.__version__)"
+          cd /tmp && "$GITHUB_WORKSPACE/test-src-env/bin/python" -c "import taskq, taskq.auth; assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7.0.2

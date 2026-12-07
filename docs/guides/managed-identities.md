@@ -91,8 +91,11 @@ Three consequences:
 | Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)` | `list_applied` / `apply_pending` take an open conn only; no factory |
 | Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider` |
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
-| CLI: `taskq workgroup start` | n/a | same env vars | Children are `taskq worker` subprocesses and inherit the environment |
-| CLI: `taskq migrate up` / `status` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
+| CLI: `taskq workgroup start` | n/a | per-worker `pg_credential_provider` / `redis_credential_provider` in the workgroup TOML, else the same env vars; `[supervisor].health_pg_credential_provider` for the supervisor's own health-check pool | Children are `taskq worker` subprocesses and inherit the environment; the TOML fields are forwarded as the child's flags |
+| CLI: `taskq migrate up` / `status` / `disable-hypertables` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
+| CLI: `taskq queues` / `actor-config` / `queue migrate` / `insights` / `job show` / `events` / `cancel-where --dry-run` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider, closed before the provider at command exit |
+| CLI: `taskq dlq` / `taskq job cancel` / `retry` / `cancel-where` (live) | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | Short-lived `TaskQ` client whose pool is built through the provider |
+| CLI: `taskq flows` / `taskq wf cache` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | Short-lived pool or dedicated connection built through the provider, closed before it at command exit |
 | CLI: `taskq doctor` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot direct-role connection through the provider, with the report's statement and connect budgets |
 
 ---
@@ -271,9 +274,10 @@ environment-specific (a private CA needs its own PEM).
 
 ## From the CLI (no custom entrypoint)
 
-`taskq worker`, `taskq workgroup start`, `taskq ui serve`, `taskq doctor` and
-`taskq migrate` resolve a credential provider from a `module:attr`
-reference (the same syntax `--actors` uses):
+`taskq worker`, `taskq workgroup start`, `taskq ui serve`, `taskq doctor`, and
+the Postgres-backed command groups (`taskq migrate`, `queues`, `actor-config`,
+`queue migrate`, `insights`, `dlq`, `job`, `flows`, and `wf cache`) resolve a
+credential provider from a `module:attr` reference (the same syntax `--actors` uses):
 
 ```bash
 export TASKQ_PG_CREDENTIAL_PROVIDER=myapp.auth:make_provider
@@ -294,7 +298,10 @@ def make_provider() -> EntraIdProvider:
 The reference may point at any of:
 
 * a **provider instance**: `myapp.auth:PROVIDER`
-* a **zero-arg factory** returning one: `myapp.auth:make_provider`
+* a **synchronous zero-arg factory** returning one: `myapp.auth:make_provider`
+  (TaskQ resolves providers during synchronous startup, before an event loop
+  may exist, so an `async def` factory is refused — return the provider from a
+  plain `def`)
 * the **provider class**, when its constructor takes no required
   arguments: `myapp.auth:MyProvider`
 
@@ -318,16 +325,61 @@ asyncpg as keyword arguments and never appears in the DSN string.
 
 **Workgroups.** The supervisor spawns `taskq worker` subprocesses and
 does not scrub the environment, so exporting the env vars before
-`taskq workgroup start` configures every child. Send SIGHUP to the
-children (`pkill -HUP -f 'taskq worker'`), not to the supervisor.
+`taskq workgroup start` configures every child. A workgroup that mixes
+provider-backed and provider-less workers sets `pg_credential_provider` /
+`redis_credential_provider` per `[[workers]]` entry (or once in `[defaults]`)
+instead; each is forwarded to that child as its own CLI flag. The
+supervisor's own health-check pool authenticates through
+`[supervisor].health_pg_credential_provider`, which defaults to the same
+`TASKQ_PG_CREDENTIAL_PROVIDER`.
+
+Send SIGHUP to the supervisor (`pkill -HUP -f 'taskq workgroup start'`):
+its handler rotates the supervisor's health pool and forwards the signal to
+every living child, so one signal rotates the whole workgroup. On platforms
+without SIGHUP, `TASKQ_RELOAD_INTERVAL` rotates both.
 
 **Failures are fatal, never silent.** A reference that does not import,
 names a missing attribute, resolves to something without an async
-`get_pg_credential()` / `get_redis_credential()`, or names a Redis
-provider with no `TASKQ_REDIS_URL` set, exits non-zero at startup. There
-is no fallback to the DSN password: a worker that quietly authenticated
-with a static credential would look healthy until the first reconnect
-after deploy.
+`get_pg_credential()` / `get_redis_credential()` (a synchronous method is
+refused at resolution rather than failing later as a `TypeError` on the
+first `await`), is an `async def` factory or a factory that returns an
+awaitable, resolves to `None` (a factory with a missing `return`), or names
+a Redis provider with no `TASKQ_REDIS_URL` set, exits non-zero at startup.
+There is no fallback to the DSN password: a worker that quietly
+authenticated with a static credential would look healthy until the first
+reconnect after deploy.
+
+**Selecting static credentials deliberately.** A deployment can split its
+authentication - say Postgres on a managed identity and Redis on a static
+URL - by naming the sentinel for the service that should stay static:
+
+```shell
+taskq worker --actors myapp.actors:registry \
+  --pg-credential-provider myapp.auth:make_provider \
+  --redis-credential-provider taskq.auth:USE_STATIC_CREDENTIALS
+```
+
+`taskq.auth:USE_STATIC_CREDENTIALS` may also be the value of
+`TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`, be
+returned by a provider factory, or be bound to a module attribute of your own
+(`from taskq.auth import USE_STATIC_CREDENTIALS` then `PROVIDER =
+USE_STATIC_CREDENTIALS`, referenced as `myapp.auth:PROVIDER`) so one settings
+file can name your modules rather than TaskQ's. Every form is compared by
+identity, so only that exact sentinel object selects the static path: a second
+instance of its type, or an object whose `==` claims equality with it, never
+selects static auth. Objects that do not implement the required provider
+protocol are rejected; a valid provider is still used as one even when it
+compares equal to the sentinel. The deliberate fallback is logged once
+as `credential-provider-static-fallback` carrying the `service`
+(`postgresql` or `redis`) and the `ref` - never a DSN, URL, or token. A
+static Redis selection works with `TASKQ_REDIS_URL` unset, preserving the
+no-Redis path; a real Redis provider without a URL is still fatal. When the
+selected Postgres provider ref is the literal
+`taskq.auth:USE_STATIC_CREDENTIALS` - through `TASKQ_PG_CREDENTIAL_PROVIDER`
+or an overriding `--pg-credential-provider` flag - no Postgres connection
+rotates, so `TASKQ_POOL_MIN_SIZE` may pin a maintained floor. That exemption is
+limited to the unambiguous literal: settings still reject a nonzero floor with
+a factory ref, even when that factory would return the sentinel.
 
 **Other commands.**
 

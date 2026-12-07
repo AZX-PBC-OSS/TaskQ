@@ -27,6 +27,7 @@ Config format (TOML)::
     max_concurrency = 8
     poll_interval = 0.5
     pg_credential_provider = "infra.identity:pg_credentials"
+    redis_credential_provider = "infra.identity:redis_credentials"
 
     [workers.health]
     enabled = true
@@ -35,11 +36,17 @@ Config format (TOML)::
     startup_grace = 15.0
     consecutive_failure_limit = 3
 
-A ``pg_credential_provider`` set at the ``[defaults]`` level applies to
-every worker, and TOML has no per-worker ``null``, a worker cannot opt
-out of a defaults-level provider, so a workgroup mixing provider-backed
-and provider-less workers must set the field per worker instead of in
-``[defaults]``.
+A ``pg_credential_provider`` (or ``redis_credential_provider``) set at the
+``[defaults]`` level applies to every worker that does not override it. A
+worker can deliberately opt back into static credentials with
+``"taskq.auth:USE_STATIC_CREDENTIALS"``; another per-worker ref replaces
+the default for that worker alone.
+
+``[supervisor].health_pg_credential_provider`` authenticates the
+supervisor's own health-check pool; unset, it follows
+``TASKQ_PG_CREDENTIAL_PROVIDER`` like the workers do, and
+``"taskq.auth:USE_STATIC_CREDENTIALS"`` deliberately keeps that pool on the
+static DSN of a split endpoint.
 """
 
 from __future__ import annotations
@@ -54,30 +61,18 @@ import time
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 from uuid import UUID
 
 import asyncpg
 import structlog
 
-from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded
-from taskq._forkguard import guarded_connection_class
 from taskq._ids import new_uuid
-from taskq._reaper import reap_cancelled_child
-from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
-from taskq.connections import (
-    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the bounded pool checkout (release carries the reset timeout and never raises); a copy here would drift from the discipline it documents.
-    clamp_pool_min_size,
-    direct_tls_kwargs,
-    pool_connection_init,
-    pool_lifecycle_kwargs,
-    pool_size_kwargs,
-    resolve_pool_min_size,
-    role_reaches_pooler,
-    statement_cache_kwargs,
-)
+from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
+from taskq._shield import shield_until_complete
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
 )
@@ -85,6 +80,10 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.obs import get_logger
+from taskq.worker._supervisor_health_pool import (
+    SupervisorHealthPool,
+    open_supervisor_health_pool,
+)
 
 if TYPE_CHECKING:
     from taskq.settings import WorkerSettings
@@ -204,6 +203,9 @@ class SupervisorConfig:
     health_pg_direct_tls: bool | None = (
         None  # explicit health_pg_dsn override; unset follows TASKQ_PG_DIRECT_TLS
     )
+    health_pg_credential_provider: str | None = (
+        None  # module:attr auth for the health pool; unset follows TASKQ_PG_CREDENTIAL_PROVIDER
+    )
 
 
 @dataclass(slots=True)
@@ -236,6 +238,7 @@ class WorkerSpec:
     pg_credential_provider: str | None = None  # module:attr, forwarded to the child CLI
     stream_limit: int = _STREAM_LIMIT  # per-line stdout/stderr buffer (bytes)
     health: WorkerHealthConfig = field(default_factory=WorkerHealthConfig)
+    redis_credential_provider: str | None = None  # module:attr, forwarded to the child CLI
 
     def cli_args(self) -> list[str]:
         """Build the CLI argument list for this worker."""
@@ -249,32 +252,91 @@ class WorkerSpec:
             args.append("--force-update-actor-config")
         if self.pg_credential_provider is not None:
             args.extend(["--pg-credential-provider", self.pg_credential_provider])
+        if self.redis_credential_provider is not None:
+            args.extend(["--redis-credential-provider", self.redis_credential_provider])
         return args
+
+
+#: Accepted TOML keys per table, derived from the dataclasses that own each
+#: table so a field added to a config dataclass is accepted in TOML the same
+#: day. The top-level set stays explicit: it is the TOML surface, not the
+#: ``WorkgroupConfig`` dataclass surface (which carries internal fields like
+#: ``unknown_config_keys`` no TOML file may name).
+_SUPERVISOR_TABLE_KEYS: frozenset[str] = frozenset(
+    f.name for f in dataclass_fields(SupervisorConfig)
+)
+_WORKER_TABLE_KEYS: frozenset[str] = frozenset(f.name for f in dataclass_fields(WorkerSpec))
+_WORKER_HEALTH_TABLE_KEYS: frozenset[str] = frozenset(
+    f.name for f in dataclass_fields(WorkerHealthConfig)
+)
+#: ``[defaults]`` holds the inheritable ``WorkerSpec`` fields; the worker's
+#: own identity (``name``) and its nested table (``health``) are not
+#: inheritable.
+_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - {"name", "health"}
+_TOP_LEVEL_TABLE_KEYS: frozenset[str] = frozenset({"actors", "defaults", "supervisor", "workers"})
+
+
+def _collect_unknown_keys(
+    found: list[tuple[str, tuple[str, ...]]],
+    table: Mapping[str, Any],
+    accepted: frozenset[str],
+    section: str,
+) -> None:
+    """Record *table*'s keys outside *accepted*, under *section*.
+
+    The accepted set and the section label are named per call site so a
+    warning names exactly where a typo lives (``worker['api'].health``),
+    not just that one exists somewhere in the file.
+    """
+    unknown = tuple(sorted(key for key in table if key not in accepted))
+    if unknown:
+        found.append((section, unknown))
 
 
 @dataclass(slots=True)
 class WorkgroupConfig:
-    """Top-level workgroup configuration loaded from TOML."""
+    """Top-level workgroup configuration loaded from TOML.
+
+    ``unknown_config_keys`` carries what :meth:`from_toml` detected but did
+    not recognise: one ``(section, keys)`` pair per table with unknown keys,
+    so a consumer that owns a readable surface (``workgroup validate``)
+    can surface them without re-parsing the file. Empty for a
+    hand-constructed config, and loading stays non-breaking - unknown keys
+    warn, they never refuse.
+    """
 
     actors: str
     supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
     workers: list[WorkerSpec] = field(default_factory=list[WorkerSpec])
     defaults: dict[str, Any] = field(default_factory=dict[str, Any])
+    unknown_config_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def from_toml(cls, path: Path) -> WorkgroupConfig:
-        """Load and validate the workgroup TOML configuration."""
+        """Load and validate the workgroup TOML configuration.
+
+        Unknown keys are a warning, never a refusal: a config written for a
+        newer TaskQ must still start, and a typo'd key (``check_intervl``)
+        must not vanish silently when it reads as configured. The warning
+        names the table and its unknown key(s) so the operator can find the
+        typo, and :attr:`unknown_config_keys` carries the same entries for
+        ``workgroup validate`` to print.
+        """
         raw: dict[str, Any] = tomllib.loads(path.read_text())
+        unknown_keys: list[tuple[str, tuple[str, ...]]] = []
 
         actors: Any = raw.get("actors")
         if not actors or not isinstance(actors, str):
             raise ValueError("workgroup config must define 'actors' (str)")
         if ":" not in actors:
             raise ValueError(f"actors must be module:attr syntax, got {actors!r}")
+        _collect_unknown_keys(unknown_keys, raw, _TOP_LEVEL_TABLE_KEYS, "top-level")
 
         defaults: dict[str, Any] = dict(raw.get("defaults", {}))
+        _collect_unknown_keys(unknown_keys, defaults, _DEFAULTS_TABLE_KEYS, "defaults")
 
         sup_raw: dict[str, Any] = raw.get("supervisor", {})
+        _collect_unknown_keys(unknown_keys, sup_raw, _SUPERVISOR_TABLE_KEYS, "supervisor")
         supervisor = SupervisorConfig(
             shutdown_grace=float(sup_raw.get("shutdown_grace", DEFAULT_SHUTDOWN_GRACE_SECS)),
             backoff_initial=float(sup_raw.get("backoff_initial", 0.5)),
@@ -286,6 +348,9 @@ class WorkgroupConfig:
             health_pg_schema=sup_raw.get("health_pg_schema"),
             health_pg_direct_tls=(
                 bool(sup_raw["health_pg_direct_tls"]) if "health_pg_direct_tls" in sup_raw else None
+            ),
+            health_pg_credential_provider=_optional_str(
+                sup_raw, "health_pg_credential_provider", None
             ),
         )
 
@@ -302,8 +367,12 @@ class WorkgroupConfig:
             if name in names:
                 raise ValueError(f"duplicate worker name: {name!r}")
             names.add(name)
+            _collect_unknown_keys(unknown_keys, w, _WORKER_TABLE_KEYS, f"worker[{name!r}]")
 
             health_raw: dict[str, Any] = w.get("health", {})
+            _collect_unknown_keys(
+                unknown_keys, health_raw, _WORKER_HEALTH_TABLE_KEYS, f"worker[{name!r}].health"
+            )
             health = WorkerHealthConfig(
                 enabled=bool(health_raw.get("enabled", False)),
                 check_interval=float(health_raw.get("check_interval", 15.0)),
@@ -332,6 +401,9 @@ class WorkgroupConfig:
                     pg_credential_provider=_optional_str(
                         w, "pg_credential_provider", defaults.get("pg_credential_provider")
                     ),
+                    redis_credential_provider=_optional_str(
+                        w, "redis_credential_provider", defaults.get("redis_credential_provider")
+                    ),
                     stream_limit=int(
                         w.get("stream_limit", defaults.get("stream_limit", _STREAM_LIMIT))
                     ),
@@ -339,7 +411,21 @@ class WorkgroupConfig:
                 )
             )
 
-        cfg = cls(actors=actors, supervisor=supervisor, workers=workers, defaults=defaults)
+        cfg = cls(
+            actors=actors,
+            supervisor=supervisor,
+            workers=workers,
+            defaults=defaults,
+            unknown_config_keys=tuple(unknown_keys),
+        )
+        for section, keys in unknown_keys:
+            logger.warning(
+                "workgroup.unknown_config_keys",
+                section=section,
+                keys=list(keys),
+                note="unknown config keys are ignored; a typo'd key reads as configured "
+                "but never reaches the setting it resembles",
+            )
         _validate_config(cfg)
         return cfg
 
@@ -370,6 +456,29 @@ def _optional_str(cfg: dict[str, Any], key: str, fallback: str | None) -> str | 
     if val is not None and not isinstance(val, str):
         raise ValueError(f"{key!r} must be a string, got {val!r}")
     return val
+
+
+def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
+    """Refuse a credential-provider ref a consumer could never resolve.
+
+    Both the config loader (for the workgroup's own fields) and the child CLI
+    resolve these refs the same way, so an empty value or one without exactly
+    one module/attribute separator is certainly broken. Load time is the only
+    moment the operator still has the
+    file open: forwarded as-is, a supervised child fails at ref resolution
+    before it registers a heartbeat, and the supervisor restart-loops it
+    against the burst budget with the real reason buried in the child's
+    stderr stream.
+    """
+    if value is None:
+        return
+    module_name, separator, attr_name = value.partition(":")
+    if value.count(":") == 1 and separator and module_name and attr_name:
+        return
+    raise ValueError(
+        f"{where} must be a module:attr reference "
+        f"(e.g. 'infra.identity:pg_credentials') when present, got {value!r}"
+    )
 
 
 def load_workgroup_config(path: Path) -> WorkgroupConfig:
@@ -570,6 +679,10 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
             f"supervisor.health_pg_schema {scfg.health_pg_schema!r} is not a valid "
             f"schema identifier (must match {_SCHEMA_RE.pattern})"
         )
+    _reject_unusable_provider_ref(
+        scfg.health_pg_credential_provider,
+        where="supervisor.health_pg_credential_provider",
+    )
 
     for w in cfg.workers:
         if len(w.name) > _MAX_WORKER_NAME_LEN:
@@ -585,19 +698,12 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
                 "that consumes no queue dispatches nothing; omit the key to fall back "
                 "to [defaults].queues, or ['default'] when no default is set"
             )
-        if w.pg_credential_provider is not None and (
-            not w.pg_credential_provider or ":" not in w.pg_credential_provider
-        ):
-            # A provider ref the child CLI could never resolve must die
-            # here, at load: forwarded as-is, the child fails at
-            # import-ref resolution before it can register a heartbeat,
-            # and the supervisor restart-loops it against the burst budget
-            # with the real reason buried in the child's stderr stream.
-            raise ValueError(
-                f"worker[{w.name!r}].pg_credential_provider must be a "
-                "module:attr reference (e.g. 'infra.identity:pg_credentials') "
-                f"when present, got {w.pg_credential_provider!r}"
-            )
+        _reject_unusable_provider_ref(
+            w.pg_credential_provider, where=f"worker[{w.name!r}].pg_credential_provider"
+        )
+        _reject_unusable_provider_ref(
+            w.redis_credential_provider, where=f"worker[{w.name!r}].redis_credential_provider"
+        )
         if w.poll_interval <= 0:
             raise ValueError(f"worker[{w.name!r}].poll_interval must be > 0, got {w.poll_interval}")
         if w.max_concurrency <= 0:
@@ -1034,15 +1140,18 @@ async def _delay_then_respawn(
     even begins forwarding the signal to other children, and the
     spawn re-checks the process slot under the lock.
     """
-    _sleep_task = asyncio.create_task(asyncio.sleep(delay))
-    _shutdown_wait_task = asyncio.create_task(shutting_down.wait())
-    _done, _pending = await asyncio.wait(
-        [_sleep_task, _shutdown_wait_task],
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for _t in _pending:
-        _t.cancel()
-        await reap_cancelled_child(_t)
+    waiters = [
+        asyncio.create_task(asyncio.sleep(delay)),
+        asyncio.create_task(shutting_down.wait()),
+    ]
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # Cancellation of the respawn must also reap its two waiter tasks;
+        # otherwise a delayed spawn leaves a sleeper behind on the loop. The
+        # shared reaper preserves this task's own cancellation, sequenced
+        # after both waiters are settled.
+        await cancel_and_reap_tasks(waiters)
     if shutting_down.is_set():
         return
     async with child.restart_lock:
@@ -1107,59 +1216,97 @@ async def _forward_sighup_to_children(children: Mapping[str, _ChildState]) -> No
                 proc.send_signal(signal.SIGHUP)
 
 
-_HEALTH_POOL_COMMAND_TIMEOUT_SECS: Final[float] = 5.0
-"""Default health-query bound when an explicit endpoint loads no worker knobs."""
+async def _shutdown_children(
+    children: Mapping[str, _ChildState],
+    scfg: SupervisorConfig,
+    shutting_down: asyncio.Event,
+    sighup_tasks: set[asyncio.Task[None]],
+) -> None:
+    """Stop every child and reap every task the supervisor owns.
 
+    Setting the shutdown event first stops new respawns; cancelling the
+    detached respawn and SIGHUP tasks then closes the race where one could
+    spawn or signal a child after the supervisor's own cleanup had finished.
+    The caller holds this whole operation against cancellation.
+    """
+    shutting_down.set()
 
-_HEALTH_POOL_FIELDS: Final[tuple[str, ...]] = (
-    "schema_name",
-    "pg_direct_tls",
-    "pg_tcp_keepalive",
-    "pg_is_pooled",
-    "pg_pooler_prepared_statements",
-    "pool_min_size",
-    "pool_max_inactive_lifetime",
-    "pool_max_queries",
-    "pg_connect_timeout",
-    "statement_cache_size",
-    "max_cached_statement_lifetime",
-    "max_cacheable_statement_size",
-)
-"""The ``TaskQSettings`` fields the supervisor's health pool is built from.
+    pending_sighup = list(sighup_tasks)
+    for task in pending_sighup:
+        if not task.done():
+            task.cancel()
+    for task in pending_sighup:
+        await reap_cancelled_child(task)
+    sighup_tasks.clear()
 
-A supervisor with its own health endpoint deliberately does not load
-``WorkerSettings`` (a worker-only field it never reads must not fail the
-supervisor), so this is the narrow set the pool itself needs: the
-TLS/pooler declarations, the statement cache, the connection lifecycle and
-keepalive. Everything else keeps the model default. Field names, not env
-names, so the resolution derives the env spelling the same way the client's
-overlay does and a renamed alias cannot silently miss this pool.
-"""
-
-
-def _health_pool_overlay() -> dict[str, str]:
-    """The env/.env-resolved health-pool knobs, as a ``load_from_dict``
-    overlay (the resolution ``WorkerSettings.load()`` applies, one layer of
-    it, in one dotfile pass for the whole listing)."""
-    from dotenvmodel.loading import get_env_var_name
-
-    from taskq.settings import TaskQSettings
-
-    fields = TaskQSettings.get_fields()
-    env_names = [
-        get_env_var_name(field_name, fields[field_name][1].alias, TaskQSettings.env_prefix)
-        for field_name in _HEALTH_POOL_FIELDS
+    respawn_tasks = [
+        child.respawn_task for child in children.values() if child.respawn_task is not None
     ]
-    return TaskQSettings.resolve_cascade_values(env_names)
+    for task in respawn_tasks:
+        if not task.done():
+            task.cancel()
+    for task in respawn_tasks:
+        await reap_cancelled_child(task)
+    for child in children.values():
+        child.respawn_task = None
+
+    logger.info("workgroup-shutdown-begin", grace_s=scfg.shutdown_grace)
+
+    # Forward SIGTERM to all living children (under lock).
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.send_signal(signal.SIGTERM)
+
+    # Wait concurrently for all children.
+    wait_tasks: list[asyncio.Task[int]] = []
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                wait_tasks.append(asyncio.create_task(proc.wait()))
+    if wait_tasks:
+        _done, pending = await asyncio.wait(wait_tasks, timeout=scfg.shutdown_grace)
+        for task in pending:
+            task.cancel()
+        for task in wait_tasks:
+            if not task.done():
+                await reap_cancelled_child(task)
+
+    # Force-kill any survivors.
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                logger.warning(
+                    "workgroup.child_shutdown_force_kill",
+                    worker=child.spec.name,
+                )
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+
+    # Cancel stream tasks.
+    for child in children.values():
+        for task in (child.stdout_task, child.stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await reap_cancelled_child(task)
 
 
 async def run_forever(config_path: Path) -> None:
-    """Load config, spawn children, manage lifecycle until a signal arrives.
+    """Load config, open the health pool, and supervise until a signal arrives.
+
+    The lifecycle shell: it acquires what the supervisor owns across a whole
+    run (the health-check pool and its credential rotation) and releases it on
+    the way out, whatever the exit. The supervision body itself lives in
+    :func:`_supervise`.
 
     Blocks until SIGTERM or SIGINT, then shuts down all children gracefully.
-    SIGHUP is not a shutdown signal: it is forwarded to every living child
-    so each child's credential hot-reload runs (see
-    :func:`_forward_sighup_to_children`); without a handler the default
+    SIGHUP is not a shutdown signal: it rotates the health pool and is
+    forwarded to every living child so each child's credential hot-reload runs
+    (see :func:`_forward_sighup_to_children`); without a handler the default
     disposition would terminate the supervisor and orphan every child.
     Returns normally after shutdown, the CLI caller handles the exit code.
     """
@@ -1174,96 +1321,17 @@ async def run_forever(config_path: Path) -> None:
         worker_count=len(config.workers),
     )
 
-    # ── Resolve health-check PG pool (only when needed) ───────────────
-    from taskq.settings import TaskQSettings, WorkerSettings
-
-    pg_pool: asyncpg.Pool | None = None
-    pg_schema: str = "taskq"
-
+    # ── Open the health-check pool (only when some child is checked) ──
     health_workers = [w for w in config.workers if w.health.enabled]
+    health_pool: SupervisorHealthPool | None = None
     if health_workers:
         try:
-            if scfg.health_pg_dsn:
-                pg_dsn = scfg.health_pg_dsn
-                # No full WorkerSettings load for an explicit health DSN: the
-                # supervisor must not fail on a worker-only field it never
-                # reads (tests/test_workgroup.py pins that). Only the pool's
-                # own knobs (plus schema_name) are resolved through the same
-                # env/.env cascade.
-                overlay = _health_pool_overlay()
-                overlay["TASKQ_PG_DSN"] = pg_dsn
-                if scfg.health_pg_direct_tls is not None:
-                    # Apply the endpoint override before validation too: the
-                    # global mode it replaces need not fit this endpoint.
-                    overlay["TASKQ_PG_DIRECT_TLS"] = str(scfg.health_pg_direct_tls).lower()
-                settings = TaskQSettings.load_from_dict(overlay)
-                pg_direct_tls = settings.pg_direct_tls
-            else:
-                settings = WorkerSettings.load()
-                pg_dsn = str(settings.resolved_pg_dsn_direct)
-                pg_direct_tls = (
-                    scfg.health_pg_direct_tls
-                    if scfg.health_pg_direct_tls is not None
-                    else settings.pg_direct_tls
-                )
-            pg_schema = scfg.health_pg_schema or settings.schema_name
-            stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-            command_timeout = _HEALTH_POOL_COMMAND_TIMEOUT_SECS
-            pg_pool = await asyncpg.create_pool(
-                pg_dsn,
-                command_timeout=command_timeout,
-                statement_cache_size=stmt_kwargs["statement_cache_size"],
-                max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
-                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
-                init=pool_connection_init(
-                    label="workgroup",
-                    keepalive=settings.pg_tcp_keepalive,
-                    pooler=role_reaches_pooler(settings, direct_role=True),
-                    probe_timeout=settings.pg_connect_timeout,
-                ),
-                connection_class=guarded_connection_class(),
-                **pool_lifecycle_kwargs(settings),
-                **pool_size_kwargs(
-                    1,
-                    len(health_workers) + 1,
-                    min_size=clamp_pool_min_size(
-                        resolve_pool_min_size(settings.pool_min_size, provider_backed=False),
-                        len(health_workers) + 1,
-                        pool_name="health",
-                    ),
-                ),
-                **direct_tls_kwargs(pg_direct_tls, dsn=pg_dsn),
-            )
-            # Enforce the fleet's PG 18.6+ floor on the health pool too (an
-            # explicit health DSN can point at a different server) before the
-            # first health tick runs, bounded by the pool's command timeout.
-            try:
-                async with asyncio.timeout(command_timeout):
-                    async with _bounded_checkout(pg_pool, "pg-capabilities") as caps_conn:
-                        require_supported_pg(
-                            await probe_pg_capabilities(
-                                caps_conn,
-                                prefer_sql=role_reaches_pooler(settings, direct_role=True),
-                            ),
-                            context="during workgroup health pool startup",
-                        )
-            except BaseException as exc:
-                # The refusal below exits the whole supervisor, so this fresh
-                # pool's sockets must not outlive it: close it on the way out
-                # (bounded, never raises). Re-raised with the budget named when
-                # the budget is what tripped - str(TimeoutError) is empty, and
-                # the outer handler logs only str(exc).
-                await close_pool_bounded(pg_pool, "workgroup-health", CLOSE_TIMEOUT_SECS)
-                if isinstance(exc, TimeoutError):
-                    raise TimeoutError(
-                        f"the health pool's capability probe did not finish inside "
-                        f"{command_timeout:g}s; the server did not answer"
-                    ) from exc
-                raise
-            logger.info(
-                "workgroup.health_pool_ready",
-                schema=pg_schema,
-                workers=[w.name for w in health_workers],
+            health_pool = await open_supervisor_health_pool(
+                health_pg_dsn=scfg.health_pg_dsn,
+                health_pg_schema=scfg.health_pg_schema,
+                health_pg_direct_tls=scfg.health_pg_direct_tls,
+                health_pg_credential_provider=scfg.health_pg_credential_provider,
+                max_size=len(health_workers) + 1,
             )
         except Exception as exc:
             from taskq.obs._redact_exc import mask_credentials
@@ -1272,6 +1340,47 @@ async def run_forever(config_path: Path) -> None:
             logger.critical("workgroup.health_pool_failed", error=safe_err)
             sys.exit(1)
 
+    # ── Supervise the children, then release the health pool ──────────
+    #
+    # The release covers the whole body after acquisition, so every exit
+    # lands on it: normal shutdown, a background-task failure, a runtime
+    # error during startup (a loop that cannot install signal handlers, a
+    # platform without them, the readiness event itself), and cancellation
+    # of the supervisor itself. The supervision body stops and reaps its
+    # children on each of those exits; ``aclose`` then holds this release
+    # against cancellation too: the rotation is stopped, the pool is
+    # bounded-closed and the credential provider released in LIFO order on
+    # this loop.
+    try:
+        if health_pool is not None:
+            logger.info(
+                "workgroup.health_pool_ready",
+                schema=health_pool.schema,
+                workers=[w.name for w in health_workers],
+                provider_backed=health_pool.provider_backed,
+            )
+        await _supervise(config, wg_instance=wg_instance, health_pool=health_pool)
+    finally:
+        if health_pool is not None:
+            await health_pool.aclose()
+
+    logger.info("workgroup-shutdown-complete")
+
+
+async def _supervise(
+    config: WorkgroupConfig,
+    *,
+    wg_instance: UUID,
+    health_pool: SupervisorHealthPool | None,
+) -> None:
+    """Run the children, then stop and reap them on every exit.
+
+    Split from :func:`run_forever` so the supervisor's acquired resources (the
+    health pool and its provider) are released by one ``finally`` around the
+    whole body, rather than by a tail that only the exits reaching the serving
+    loop pass through. The caller logs completion once that release is done.
+    """
+    scfg = config.supervisor
     # ── Build child state machines ────────────────────────────────────
     children: dict[str, _ChildState] = {}
     for spec in config.workers:
@@ -1303,19 +1412,6 @@ async def run_forever(config_path: Path) -> None:
 
         _warn_shutdown_grace_window(scfg, WorkerSettings.load())
 
-    # ── Spawn all children initially ──────────────────────────────────
-    for child in children.values():
-        try:
-            await _spawn_child(child, config.actors, wg_instance)
-        except Exception:
-            logger.exception(
-                "workgroup.spawn_failed",
-                worker=child.spec.name,
-            )
-            # Continue, the liveness monitor retries never-spawned
-            # children under the same burst/backoff budget as exited
-            # ones.
-
     # ── Signal handler, just sets the event; real cleanup follows ────
     loop = asyncio.get_running_loop()
 
@@ -1327,22 +1423,25 @@ async def run_forever(config_path: Path) -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _on_signal)
 
-    # SIGHUP, credential rotation: forward to the children, never shut down.
-    # Without a handler the default disposition kills the supervisor and
-    # orphans every child. The single worker registers its own SIGHUP
-    # reload handler (taskq.worker.shutdown.install_signal_handlers), so
-    # the operator story is one signal for the whole workgroup: each child
-    # runs its own hot-reload. Not available on Windows.
+    # SIGHUP, credential rotation: rotate the supervisor's own health pool and
+    # forward to the children, never shut down. Without a handler the default
+    # disposition kills the supervisor and orphans every child. Each child
+    # registers its own SIGHUP reload handler
+    # (taskq.worker.shutdown.install_signal_handlers), so one signal rotates
+    # the whole workgroup. Not available on Windows.
     if hasattr(signal, "SIGHUP"):
 
         def _on_sighup() -> None:
             # Deliberately await-free: signal handlers run between loop
             # callbacks, the forwarding takes each child's restart_lock
-            # inside its own task. Ignored mid-shutdown: reloading pools a
-            # child is about to tear down churns resources for nothing.
+            # inside its own task and the pool rotation is scheduled by the
+            # reload loop. Ignored mid-shutdown: reloading pools that are
+            # about to be torn down churns resources for nothing.
             if shutting_down.is_set():
                 return
             logger.info("workgroup-reload-signal", children=len(children))
+            if health_pool is not None:
+                health_pool.request_reload()
             # Referenced until done: a task dropped on the floor can be
             # garbage-collected mid-flight, losing the reload forward.
             task = asyncio.create_task(_forward_sighup_to_children(children))
@@ -1350,6 +1449,27 @@ async def run_forever(config_path: Path) -> None:
             task.add_done_callback(_sighup_tasks.discard)
 
         loop.add_signal_handler(signal.SIGHUP, _on_sighup)
+
+    # Install handlers before any child exists: a platform or thread that
+    # refuses registration must fail before it can orphan a spawned process.
+    try:
+        # ── Spawn all children initially ──────────────────────────────
+        for child in children.values():
+            try:
+                await _spawn_child(child, config.actors, wg_instance)
+            except Exception:
+                logger.exception(
+                    "workgroup.spawn_failed",
+                    worker=child.spec.name,
+                )
+                # Continue, the liveness monitor retries never-spawned
+                # children under the same burst/backoff budget as exited
+                # ones.
+    except BaseException:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )
+        raise
 
     # ── Liveness monitor, detects exited children and restarts them ──
     async def liveness_monitor() -> None:
@@ -1405,7 +1525,7 @@ async def run_forever(config_path: Path) -> None:
 
     # ── Health-check loop, kills hung workers via DB ─────────────────
     async def health_loop() -> None:
-        if pg_pool is None:
+        if health_pool is None:
             return
         while not shutting_down.is_set():
             for child in list(children.values()):
@@ -1420,8 +1540,15 @@ async def run_forever(config_path: Path) -> None:
                     proc = child.process
                     if proc is None or proc.returncode is not None:
                         continue
+                    # Resolved per check, never captured once: a credential
+                    # rotation publishes its replacement here, so the next
+                    # check uses the live generation.
+                    pool = health_pool.pool
+                    assert pool is not None, (
+                        "the health pool is released only after both loops are joined"
+                    )
                     healthy = await _child_health_check(
-                        child, pg_pool, pg_schema, child.spec.health, wg_instance
+                        child, pool, health_pool.schema, child.spec.health, wg_instance
                     )
                     if not healthy:
                         logger.warning("workgroup-health-kill", worker=child.spec.name)
@@ -1441,70 +1568,30 @@ async def run_forever(config_path: Path) -> None:
 
     # ── Run foreground + background loops in a TaskGroup ──────────────
     try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(liveness_monitor())
-            tg.create_task(health_loop())
-            await shutting_down.wait()
-    except* Exception as eg:
-        for exc in eg.exceptions:
-            logger.error("workgroup-background-task-failed", error=str(exc))
-        # Reset child state to a safe baseline before shutdown.
-        for child in children.values():
-            async with child.restart_lock:
-                if child.process is not None and child.process.returncode is not None:
-                    child.process = None
-
-    # ── Graceful shutdown ─────────────────────────────────────────────
-    logger.info("workgroup-shutdown-begin", grace_s=scfg.shutdown_grace)
-
-    # Forward SIGTERM to all living children (under lock).
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.send_signal(signal.SIGTERM)
-
-    # Wait concurrently for all children.
-    wait_tasks: list[asyncio.Task[int]] = []
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                wait_tasks.append(asyncio.create_task(proc.wait()))
-    if wait_tasks:
-        _done, pending = await asyncio.wait(wait_tasks, timeout=scfg.shutdown_grace)
-        for task in pending:
-            task.cancel()
-        for task in wait_tasks:
-            if not task.done():
-                await reap_cancelled_child(task)
-
-    # Force-kill any survivors.
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                logger.warning(
-                    "workgroup.child_shutdown_force_kill",
-                    worker=child.spec.name,
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(liveness_monitor())
+                tg.create_task(health_loop())
+                await shutting_down.wait()
+        except* Exception as eg:
+            for exc in eg.exceptions:
+                logger.error(
+                    "workgroup-background-task-failed",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    exc_info=exc,
                 )
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-
-    # Cancel stream tasks.
-    for child in children.values():
-        for t in (child.stdout_task, child.stderr_task):
-            if t is not None and not t.done():
-                t.cancel()
-                await reap_cancelled_child(t)
-
-    if pg_pool:
-        # Why bounded: the supervisor's health-pool close is the same
-        # dead-PG hang class as worker teardown, an unbounded close
-        # would wedge the supervisor between workgroup-shutdown-begin and
-        # workgroup-shutdown-complete. The helper never raises and terminates the
-        # pool on timeout.
-        await close_pool_bounded(pg_pool, "workgroup-health", CLOSE_TIMEOUT_SECS)
-
-    logger.info("workgroup-shutdown-complete")
+            # Reset child state to a safe baseline before shutdown.
+            for child in children.values():
+                async with child.restart_lock:
+                    if child.process is not None and child.process.returncode is not None:
+                        child.process = None
+    except BaseException:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )
+        raise
+    else:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )

@@ -87,7 +87,10 @@ def _patch_ops_client(monkeypatch: pytest.MonkeyPatch, fake: _FakeTaskQ) -> list
     opened: list[_FakeTaskQ] = []
 
     @asynccontextmanager
-    async def fake_client(settings: Any) -> AsyncGenerator[_FakeTaskQ]:
+    async def fake_client(
+        settings: Any, *, pg_provider_ref: str | None = None
+    ) -> AsyncGenerator[_FakeTaskQ]:
+        del pg_provider_ref
         opened.append(fake)
         yield fake
 
@@ -189,6 +192,29 @@ def test_cancel_terminal_job_is_refused(monkeypatch: pytest.MonkeyPatch) -> None
     assert fake.cancelled == [], "no cancel write may be issued for a terminal job"
     # The refusal happens after the read but before any write; the client
     # was opened (the pre-check reads through it), nothing was written.
+
+
+def test_cancel_terminal_job_retry_remedy_preserves_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry remedy is executable with the auth selected for the cancel."""
+    _patch_ops_client(monkeypatch, _FakeTaskQ(rows=[SimpleNamespace(status="succeeded")]))
+
+    result = runner.invoke(
+        app,
+        [
+            "job",
+            "cancel",
+            str(_JOB_ID),
+            "--pg-credential-provider",
+            "taskq.auth:USE_STATIC_CREDENTIALS",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert (
+        f"taskq job retry {_JOB_ID} --pg-credential-provider taskq.auth:USE_STATIC_CREDENTIALS"
+    ) in plain_cli_output(result.stderr)
 
 
 def test_cancel_unknown_job_is_a_clean_not_found(monkeypatch: pytest.MonkeyPatch) -> None:

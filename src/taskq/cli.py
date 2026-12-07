@@ -23,7 +23,8 @@ import importlib
 import os
 import signal
 import sys
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, cast
@@ -45,10 +46,18 @@ from typer.core import TyperGroup
 from taskq import doctor as doctor_mod
 from taskq import migrate as migrate_mod
 from taskq._advisory import DEADLINE_ERRORS
+from taskq._bounded_open import open_within_connect_budget
 from taskq._cli_common import (
+    PgCredentialProviderOption,
     cli_client,
+    cli_pg_connection,
+    cli_pg_provider,
     duration_flag,
     format_max_attempts,
+    load_cli_settings,
+    load_pg_credential_provider,
+    load_redis_credential_provider,
+    resolve_provider_ref,
 )
 from taskq._cli_common import (
     cli_principal as _cli_principal,
@@ -56,7 +65,6 @@ from taskq._cli_common import (
 from taskq._cli_dlq import dlq_app
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
-    close_conn_bounded,
     close_pool_bounded,
     close_provider_bounded,
     close_redis_bounded,
@@ -67,7 +75,8 @@ from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq._redis_client import validate_redis_protocol
-from taskq._text import bounded_line
+from taskq._refs import RefResolutionError, resolve_ref
+from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG, append_shell_option, bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -86,6 +95,7 @@ from taskq.auth import (
     RedisCredentialProvider,
     ReloadSchedule,
     build_worker_connections,
+    dedup_providers_by_identity,
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
@@ -286,38 +296,20 @@ app.add_typer(dlq_app, name="dlq")
 
 
 def _import_ref(ref: str, *, example: str) -> Any:
-    """Resolve a ``module:attr`` reference to the attribute it names.
+    """Resolve a ``module:attr`` reference and render a refusal on stderr.
 
-    The single dotted-path resolver behind every ``module:attr`` CLI
-    option (``--actors``, the credential-provider options). On any failure
-    it prints the reason to stderr and raises ``typer.Exit(code=1)``:
-    every caller wires a resource the process cannot run without, so a
-    bad reference is fatal at startup rather than a degraded fallback.
+    The single dotted-path CLI resolver (``--actors``, ``--app``). The import
+    and its failure classification live in :func:`taskq._refs.resolve_ref`,
+    shared with the Typer-free credential-provider resolver; this wrapper owns
+    only the CLI's presentation contract. On any failure it prints the reason
+    to stderr and raises ``typer.Exit(code=1)``: every caller wires a resource
+    the process cannot run without, so a bad reference is fatal at startup
+    rather than a degraded fallback.
     """
-    module_name, sep, attr_name = ref.partition(":")
-    if not sep or not module_name or not attr_name:
-        typer.echo(
-            f"expected module:attr syntax (e.g. {example}); got {ref!r}",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
     try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError:
-        typer.echo(f"module not found: {module_name}", err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        typer.echo(f"failed to import module {module_name}: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-
-    try:
-        return getattr(module, attr_name)
-    except AttributeError:
-        typer.echo(
-            f"attribute {attr_name!r} not found in module {module_name}",
-            err=True,
-        )
+        return resolve_ref(ref, example=example)
+    except RefResolutionError as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
 
 
@@ -460,120 +452,77 @@ def _redacted_dsn(settings: WorkerSettings) -> str:
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
 
 
-def _resolve_provider(ref: str, *, option: str, method: str) -> Any:
-    """Resolve a ``module:attr`` reference to a credential provider.
+def _close_resolved_providers(*providers: object | None) -> None:
+    """Release providers this command resolved but never handed to a service.
 
-    Accepts the same shapes an application naturally exports: a provider
-    **instance** (``myapp.auth:PROVIDER``), a zero-arg **factory**
-    returning one (``myapp.auth:make_provider``), or the provider
-    **class** itself when its constructor takes no required arguments ,
-    the same "resolve the ref, then adapt the accepted shapes" contract
-    :func:`_load_actor_registry` uses for ``--actors``.
-
-    Anything else is fatal: a credential path that silently fell back to
-    the DSN would authenticate with a static password and look healthy
-    until the first reconnect after the deploy.
+    Runs its own loop: every caller fails before ownership transfers, so none
+    of these providers has been used yet (an Entra ID provider creates its
+    aiohttp session lazily, on the first credential fetch) and none is bound to
+    a live loop. Bounded and never raising, exactly like the teardown close the
+    long-lived consumers (worker, ``ui serve``, doctor) apply.
     """
-    obj = _import_ref(ref, example=_PROVIDER_EXAMPLE)
-    if isinstance(obj, type) or (not hasattr(obj, method) and callable(obj)):
-        try:
-            obj = obj()
-        except Exception as exc:
-            typer.echo(f"{option}: calling {ref} raised {type(exc).__name__}: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-    if not callable(getattr(obj, method, None)):
-        typer.echo(
-            f"{option}: {ref} resolved to {type(obj).__name__}, which does not implement "
-            f"async {method}(). Provide a credential provider instance, a zero-arg factory "
-            "returning one, or the provider class, see docs/guides/managed-identities.md.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    return obj
+    resolved = [provider for provider in providers if provider is not None]
+    if not resolved:
+        return
 
+    async def _close_all() -> None:
+        for provider in dedup_providers_by_identity(resolved):
+            await close_provider_bounded(provider, "cli-startup", CLOSE_TIMEOUT_SECS)
 
-def _load_pg_credential_provider(ref: str, *, option: str) -> PgCredentialProvider:
-    return cast(
-        PgCredentialProvider, _resolve_provider(ref, option=option, method="get_pg_credential")
-    )
-
-
-def _load_redis_credential_provider(ref: str, *, option: str) -> RedisCredentialProvider:
-    return cast(
-        RedisCredentialProvider,
-        _resolve_provider(ref, option=option, method="get_redis_credential"),
-    )
-
-
-def _resolved_ref(flag: str | None, configured: str | None) -> str | None:
-    """Resolve a credential-provider ref: explicit CLI flag beats settings.
-
-    The refs are ordinary settings, so they take part in dotenvmodel's
-    ``.env`` cascade like everything else; the explicit flag beats the
-    configured value.
-    """
-    return flag if flag is not None else configured
+    asyncio.run(_close_all())
 
 
 def _credential_connections(
     settings: WorkerSettings,
     pg_ref: str | None,
     redis_ref: str | None,
-) -> tuple[WorkerConnections | None, PgCredentialProvider | None]:
+) -> tuple[WorkerConnections | None, PgCredentialProvider | None, RedisCredentialProvider | None]:
     """Build the worker's provider-backed connections, or ``None`` when unset.
 
     ``None`` keeps the DSN path exactly as it was, so the hook is purely
     additive; a misconfiguration on either side exits non-zero at startup
     instead of starting a worker whose SIGHUP rotates nothing.
 
-    Returns the resolved Postgres provider alongside (``None`` when no
-    PG ref is set), the worker-internal per-slot transaction pool does
-    not read WorkerConnections, so the provider object is handed to the
-    worker separately and must not be resolved twice.
+    A ref that resolves to :data:`taskq.auth.USE_STATIC_CREDENTIALS` leaves
+    that service on the DSN/URL path, and the two services are independent:
+    both static returns no connections at all (``build_worker_connections``
+    refuses a call with neither provider), while one real provider plus one
+    static service builds only the real provider's connections.
+
+    Every provider resolved here is returned alongside, because this command
+    owns them until :func:`_worker_main` does. The Postgres one is also handed
+    to the worker separately: the per-slot transaction pool does not read
+    WorkerConnections, so it must not be resolved twice.
     """
-    if pg_ref is None and redis_ref is None:
-        return None, None
     pg_provider = (
-        _load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
+        load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
         if pg_ref is not None
         else None
     )
-    redis_provider = (
-        _load_redis_credential_provider(redis_ref, option="--redis-credential-provider")
-        if redis_ref is not None
-        else None
-    )
+    redis_provider: RedisCredentialProvider | None = None
     try:
+        if redis_ref is not None:
+            redis_provider = load_redis_credential_provider(
+                redis_ref, option="--redis-credential-provider"
+            )
+        if pg_provider is None and redis_provider is None:
+            return None, None, None
         conns = build_worker_connections(
             settings, pg_provider=pg_provider, redis_provider=redis_provider
         )
     except ValueError as exc:
+        # build_worker_connections' own refusal (a Redis provider with no URL,
+        # ambiguous endpoints): report it the way every CLI refusal is, after
+        # releasing the providers already resolved here.
+        _close_resolved_providers(pg_provider, redis_provider)
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
-    return conns, pg_provider
-
-
-def _credential_conn_factory(
-    dsn: str,
-    pg_ref: str | None,
-    *,
-    option: str,
-    direct_tls: bool,
-    connect_timeout: float,
-) -> ConnFactory | None:
-    """Build a one-shot dedicated-connection factory for the DSN-only commands.
-
-    ``taskq migrate`` and ``taskq ui serve`` open their own connections;
-    without this they are the two places a managed-identity deployment
-    still needs a static password. ``direct_tls`` carries the operator's
-    ``TASKQ_PG_DIRECT_TLS`` mode into the factory's ``asyncpg.connect``.
-    """
-    if pg_ref is None:
-        return None
-    provider = _load_pg_credential_provider(pg_ref, option=option)
-    return make_dedicated_conn_factory(
-        dsn, provider, direct_tls=direct_tls, connect_timeout=connect_timeout
-    )
+    except BaseException:
+        # Redis resolution refused, or the build raised: the worker never ran,
+        # so nothing else will release the providers resolved before it.
+        _close_resolved_providers(pg_provider, redis_provider)
+        raise
+    return conns, pg_provider, redis_provider
 
 
 @worker_app.callback(invoke_without_command=True)
@@ -667,21 +616,24 @@ def worker(
         f"{_PROVIDER_EXAMPLE}), an instance, a zero-arg factory returning one, "
         "or the provider class. Every Postgres pool and dedicated connection is "
         "then built through it, so SIGHUP / TASKQ_RELOAD_INTERVAL rotate real "
-        "credentials. Overrides TASKQ_PG_CREDENTIAL_PROVIDER (inherited by "
+        "credentials. Use taskq.auth:USE_STATIC_CREDENTIALS to select static "
+        "DSN authentication for this service deliberately. Overrides "
+        "TASKQ_PG_CREDENTIAL_PROVIDER (inherited by "
         "workgroup-supervised workers) via dotenvmodel.",
     ),
     redis_credential_provider: str | None = typer.Option(
         None,
         "--redis-credential-provider",
         help="Module:attr reference to a RedisCredentialProvider, in the same "
-        "shapes as --pg-credential-provider. Requires TASKQ_REDIS_URL. "
-        "Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
+        "shapes as --pg-credential-provider. Requires TASKQ_REDIS_URL unless the "
+        "ref resolves to taskq.auth:USE_STATIC_CREDENTIALS, directly or from a "
+        "factory. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
     ),
 ) -> None:
     """Start a TaskQ worker consuming from the given actor registry."""
     registry = _load_actor_registry(actors)
 
-    settings = WorkerSettings.load()
+    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
     if force_update_actor_config:
         settings.force_update_actor_config = True
     if queues is not None:
@@ -713,10 +665,10 @@ def worker(
         # as the static shared path (that operator asked for the shared
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
-    connections, pg_provider = _credential_connections(
+    connections, pg_provider, redis_provider = _credential_connections(
         settings,
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        _resolved_ref(redis_credential_provider, settings.redis_credential_provider),
+        resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),
+        resolve_provider_ref(redis_credential_provider, settings.redis_credential_provider),
     )
 
     # Exporters are wired here, before worker_main records anything:
@@ -724,16 +676,24 @@ def worker(
     # are dropped, not replayed. Logging is configured first (the same
     # idempotent setup worker_main repeats) so the wiring's startup line
     # renders in the operator's configured format.
-    setup_logging(
-        level=settings.log_level,
-        log_format=settings.log_format,
-        events_level=settings.log_events_level,
-    )
     try:
+        setup_logging(
+            level=settings.log_level,
+            log_format=settings.log_format,
+            events_level=settings.log_events_level,
+        )
         configure_exporters(settings)
     except OtelExporterConfigurationError as exc:
+        # The worker never starts, so this command still owns the providers it
+        # resolved; nothing downstream will release them.
+        _close_resolved_providers(pg_provider, redis_provider)
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    except BaseException:
+        # Any other refusal (logging configuration, cancellation) is also
+        # before _worker_main owns them.
+        _close_resolved_providers(pg_provider, redis_provider)
+        raise
 
     try:
         code = _worker_main(
@@ -830,24 +790,11 @@ _REQUEST_TIMEOUT_S: Final[float] = 2.0
 
 @migrate_app.command("status")
 def migrate_status(
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show applied and pending migrations."""
-    settings = TaskQSettings.load()
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
-    asyncio.run(_status(settings, conn_factory=conn_factory))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_status(settings, pg_provider_ref=pg_credential_provider))
 
 
 @migrate_app.command("up")
@@ -875,23 +822,10 @@ def migrate_up(
         "by default. Verify the edit is safe first; the drift is still logged "
         "as a warning on every run and the ledger keeps the stored checksum.",
     ),
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Apply pending migrations."""
-    settings = TaskQSettings.load()
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _up(
             settings,
@@ -900,57 +834,21 @@ def migrate_up(
             max_steps=max_steps,
             ddl_lock_timeout=ddl_lock_timeout,
             allow_checksum_drift=allow_checksum_drift,
-            conn_factory=conn_factory,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
 
-async def _connect_pg(settings: TaskQSettings, dsn: str | None = None) -> asyncpg.Connection:
-    """Open a one-shot CLI connection with the operator's TLS mode.
-
-    Every settings-driven ``taskq`` command dials Postgres directly for one
-    command's lifetime; routing them through one opener keeps
-    ``TASKQ_PG_DIRECT_TLS`` applied - and its sslmode conflict rejected -
-    identically on all of them, instead of each command deciding on its own.
-    *dsn* overrides the settings DSN for the few commands that resolve one
-    through :func:`_dsn_of`.
-    """
-    target = dsn if dsn is not None else str(settings.pg_dsn)
-    return await asyncpg.connect(
-        target,
-        timeout=settings.pg_connect_timeout,
-        **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
-    )
-
-
-async def _open_migrate_conn(
-    settings: TaskQSettings, conn_factory: ConnFactory | None
-) -> asyncpg.Connection:
-    """Open the one-shot connection the migrate commands run on.
-
-    ``conn_factory`` (built from --pg-credential-provider) fetches a fresh
-    credential; ``None`` keeps the DSN path.
-    """
-    if conn_factory is not None:
-        return await conn_factory()
-    return await _connect_pg(settings)
-
-
-async def _status(settings: TaskQSettings, *, conn_factory: ConnFactory | None = None) -> None:
-    conn = await _open_migrate_conn(settings, conn_factory)
-    try:
+async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="migrate-status"
+    ) as conn:
         applied = await migrate_mod.list_applied(conn, settings.schema_name)
         # checksum_drifts' docstring promises status shares the drift report
         # with migrate up's refusal — an operator checking a drifted ledger
         # must see it here, not discover it as a deploy-time refusal. The
         # connection is the one this command owns; the call is read-only.
         drifts = await migrate_mod.checksum_drifts(conn, schema=settings.schema_name)
-    finally:
-        # Why bounded: a dead PG can block close() indefinitely, wedging even
-        # this one-shot command before process exit. The
-        # helper terminates on timeout and never raises, so a close error cannot
-        # mask an in-flight exception from list_applied.
-        await close_conn_bounded(conn, "migrate-status", CLOSE_TIMEOUT_SECS)
     typer.echo(f"schema: {settings.schema_name}")
     typer.echo(f"applied: {len(applied)}")
     for migration in migrate_mod.discover():
@@ -980,7 +878,7 @@ async def _up(
     max_steps: int | None,
     ddl_lock_timeout: float = migrate_mod.DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
     allow_checksum_drift: bool = False,
-    conn_factory: ConnFactory | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     # Why locked: the readme names `taskq migrate up` as the deploy step, and a
     # container platform will start two replicas or retry a failed job, so "run
@@ -998,71 +896,80 @@ async def _up(
     #
     # conn mirrors apply_pending_locked's conn-or-None pattern: connect
     # failures land in the same guarded region as apply failures, so both
-    # get the report, and the close is skipped when no conn was acquired.
+    # get the report, and the report is skipped when no conn was acquired.
+    #
+    # Why the outer exit stack: the connection's bounded close must run
+    # after the failure report has read the catalog on the still-open
+    # connection, so the whole try/except sits inside it.
     conn: asyncpg.Connection | None = None
-    try:
-        conn = await _open_migrate_conn(settings, conn_factory)
-        async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: the CLI shares the migration runner's single-probe lock boundary; the exported wrapper preserves its None-yield contract for external callers.
-            conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
-        ) as capabilities:
-            applied = await migrate_mod.apply_pending(
-                conn,
-                schema=settings.schema_name,
-                phase=phase,
-                target=target,
-                max_steps=max_steps,
-                ddl_lock_timeout=ddl_lock_timeout,
-                allow_checksum_drift=allow_checksum_drift,
-                _pg_capabilities=capabilities,
+    async with AsyncExitStack() as stack:
+        try:
+            conn = await stack.enter_async_context(
+                cli_pg_connection(
+                    settings, pg_provider_ref=pg_provider_ref, close_label="migrate-up"
+                )
             )
+            async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: the CLI shares the migration runner's single-probe lock boundary; the exported wrapper preserves its None-yield contract for external callers.
+                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+            ) as capabilities:
+                applied = await migrate_mod.apply_pending(
+                    conn,
+                    schema=settings.schema_name,
+                    phase=phase,
+                    target=target,
+                    max_steps=max_steps,
+                    ddl_lock_timeout=ddl_lock_timeout,
+                    allow_checksum_drift=allow_checksum_drift,
+                    _pg_capabilities=capabilities,
+                )
             # The optional hypertable conversion rides the same deploy step
             # and the same lock: after migrations, before the connection
             # closes. With TASKQ_TIMESCALEDB_HYPERTABLES false (the default)
             # this is a zero-statement gate; with it true, enable_hypertables
             # refuses loudly when the server cannot honor the feature.
-            # WorkerSettings.load() re-reads the same cascade: the retention
-            # intervals the conversion derives chunk sizes and policies from
-            # are worker-scoped fields, so the deploy step reads them from
-            # the environment the workers themselves run with.
+            # The retention intervals are worker-scoped fields, so the deploy
+            # step re-reads their cascade with the same provider override.
             if settings.timescaledb_hypertables:
                 await enable_hypertables(
-                    conn, schema=settings.schema_name, settings=WorkerSettings.load()
+                    conn,
+                    schema=settings.schema_name,
+                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
                 )
-    except TimescaleDBUnavailableError as exc:
-        # A capability refusal, not a migration failure: _report_up_failure
-        # would misfile it as broken schema state. The error already names
-        # the setting and what the server is missing.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: the CLI distinguishes the pre-lock probe timeout from later migration timeouts; the shared typed failure prevents diagnostics on the wedged connection.
-        # A probe timeout means this connection is wedged. Do not run schema
-        # diagnostics on it and recreate the hang the probe bound just ended.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except UnsupportedPostgresVersionError as exc:
-        # Same shape: a server below TaskQ's PostgreSQL floor needs an
-        # upgrade, not schema diagnostics. The message names the detected
-        # version, the floor, and the upgrade path.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except SystemExit as exc:
-        # Lock contention. Already a precise message; reporting it through
-        # _report_up_failure would misfile a queueing problem as a broken
-        # migration and print schema diagnostics for a schema that is fine.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        # Why diagnose here: both apply paths leave the connection reusable
-        # (a transactional failure rolls back; the no-transaction path never
-        # opened one), so the CLI reports what failed and the schema state
-        # on the same conn instead of escaping a raw traceback.
-        await _report_up_failure(conn, settings.schema_name, exc)
-        raise typer.Exit(code=1) from None
-    finally:
-        if conn is not None:
-            # Why bounded: same dead-PG wedge risk as _status above;
-            # terminate-on-timeout, never raises.
-            await close_conn_bounded(conn, "migrate-up", CLOSE_TIMEOUT_SECS)
+        except TimescaleDBUnavailableError as exc:
+            # A capability refusal, not a migration failure: _report_up_failure
+            # would misfile it as broken schema state. The error already names
+            # the setting and what the server is missing.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: the CLI distinguishes the pre-lock probe timeout from later migration timeouts; the shared typed failure prevents diagnostics on the wedged connection.
+            # A probe timeout means this connection is wedged. Do not run schema
+            # diagnostics on it and recreate the hang the probe bound just ended.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except UnsupportedPostgresVersionError as exc:
+            # Same shape: a server below TaskQ's PostgreSQL floor needs an
+            # upgrade, not schema diagnostics. The message names the detected
+            # version, the floor, and the upgrade path.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except SystemExit as exc:
+            # Lock contention. Already a precise message; reporting it through
+            # _report_up_failure would misfile a queueing problem as a broken
+            # migration and print schema diagnostics for a schema that is fine.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except typer.Exit:
+            # The credential-provider refusal already printed its operator-facing
+            # line; diagnosing it as a failed apply would bury it under a schema
+            # report for a schema nothing reached.
+            raise
+        except Exception as exc:
+            # Why diagnose here: both apply paths leave the connection reusable
+            # (a transactional failure rolls back; the no-transaction path never
+            # opened one), so the CLI reports what failed and the schema state
+            # on the same conn instead of escaping a raw traceback.
+            await _report_up_failure(conn, settings.schema_name, exc)
+            raise typer.Exit(code=1) from None
     if not applied:
         typer.echo("no pending migrations")
         return
@@ -1073,13 +980,7 @@ async def _up(
 
 @migrate_app.command("disable-hypertables")
 def migrate_disable_hypertables(
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Convert the TimescaleDB hypertables back to plain vanilla tables.
 
@@ -1092,7 +993,7 @@ def migrate_disable_hypertables(
     gate is a zero-statement no-op; the CLI does not let a mistyped invocation
     look like a completed disable). A crashed run converges on the re-run.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     if settings.timescaledb_hypertables:
         typer.echo(
             "TASKQ_TIMESCALEDB_HYPERTABLES is still true: disabling now would be a "
@@ -1101,20 +1002,13 @@ def migrate_disable_hypertables(
             err=True,
         )
         raise typer.Exit(code=1)
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
-    asyncio.run(_disable_hypertables(settings, conn_factory=conn_factory))
+    asyncio.run(_disable_hypertables(settings, pg_provider_ref=pg_credential_provider))
 
 
 async def _disable_hypertables(
     settings: TaskQSettings,
     *,
-    conn_factory: ConnFactory | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     """The ``migrate disable-hypertables`` body: the same advisory-lock and
     settings flow as ``migrate up`` (the deploy step's conversion and this
@@ -1122,38 +1016,46 @@ async def _disable_hypertables(
     re-reads the same cascade the workers run with), with ``migrate up``'s
     loud-error exit discipline."""
     conn: asyncpg.Connection | None = None
-    try:
-        conn = await _open_migrate_conn(settings, conn_factory)
-        async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
-            conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
-        ) as capabilities:
-            report = await disable_hypertables(
-                conn,
-                schema=settings.schema_name,
-                settings=WorkerSettings.load(),
-                _pg_capabilities=capabilities,
+    async with AsyncExitStack() as stack:
+        try:
+            conn = await stack.enter_async_context(
+                cli_pg_connection(
+                    settings,
+                    pg_provider_ref=pg_provider_ref,
+                    close_label="migrate-disable-hypertables",
+                )
             )
-    except TimescaleDBUnavailableError as exc:
-        # A capability refusal, not a schema failure: the error already
-        # names the setting and what the server is missing.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: same pre-lock probe failure as migrate up; later timeouts keep the ordinary diagnostics path.
-        # As in migrate up, a wedged probe connection cannot serve diagnostics.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except SystemExit as exc:
-        # Lock contention. Already a precise message.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        # The same self-diagnosing report migrate up prints: the schema
-        # state on the still-open connection, never a raw traceback.
-        await _report_up_failure(conn, settings.schema_name, exc)
-        raise typer.Exit(code=1) from None
-    finally:
-        if conn is not None:
-            await close_conn_bounded(conn, "migrate-disable-hypertables", CLOSE_TIMEOUT_SECS)
+            async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
+                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+            ) as capabilities:
+                report = await disable_hypertables(
+                    conn,
+                    schema=settings.schema_name,
+                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                    _pg_capabilities=capabilities,
+                )
+        except TimescaleDBUnavailableError as exc:
+            # A capability refusal, not a schema failure: the error already
+            # names the setting and what the server is missing.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: same pre-lock probe failure as migrate up; later timeouts keep the ordinary diagnostics path.
+            # As in migrate up, a wedged probe connection cannot serve diagnostics.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except SystemExit as exc:
+            # Lock contention. Already a precise message.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except typer.Exit:
+            # As in migrate up: a credential-provider refusal is already the
+            # operator-facing answer, not a schema failure to diagnose.
+            raise
+        except Exception as exc:
+            # The same self-diagnosing report migrate up prints: the schema
+            # state on the still-open connection, never a raw traceback.
+            await _report_up_failure(conn, settings.schema_name, exc)
+            raise typer.Exit(code=1) from None
     if not report.converted:
         typer.echo("no hypertables to disable: the retention tables are already plain")
         return
@@ -1175,18 +1077,21 @@ def _print_actor_config_row(row: ActorConfigRow) -> None:
 
 
 @actor_config_app.command("list")
-def actor_config_list() -> None:
+def actor_config_list(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """List every stored actor_config row."""
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_list(settings))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_actor_config_list(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _actor_config_list(settings: TaskQSettings) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _actor_config_list(
+    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-list"
+    ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-list", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo("no actor_config rows")
         return
@@ -1197,18 +1102,20 @@ async def _actor_config_list(settings: TaskQSettings) -> None:
 @actor_config_app.command("get")
 def actor_config_get(
     actor: Annotated[str, typer.Argument(help="Actor name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show the stored actor_config row for one actor."""
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_get(settings, actor))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_actor_config_get(settings, actor, pg_provider_ref=pg_credential_provider))
 
 
-async def _actor_config_get(settings: TaskQSettings, actor: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _actor_config_get(
+    settings: TaskQSettings, actor: str, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-get"
+    ) as conn:
         row = await get_actor_config(conn, actor, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-get", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(f"no stored actor_config row for actor {actor!r}", err=True)
         raise typer.Exit(code=1)
@@ -1260,6 +1167,7 @@ def actor_config_set(
     clear_result_ttl: Annotated[
         bool, typer.Option("--clear-result-ttl", help="Set result_ttl back to unset.")
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Update capacity fields on an existing actor_config row.
 
@@ -1311,8 +1219,10 @@ def actor_config_set(
         )
         raise typer.Exit(code=1)
 
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_set(settings, actor, mc, mp, rt))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _actor_config_set(settings, actor, mc, mp, rt, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _actor_config_set(
@@ -1321,24 +1231,26 @@ async def _actor_config_set(
     max_concurrent: int | Unset | None,
     max_pending: int | Unset | None,
     result_ttl: float | Unset | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        row = await set_actor_config_capacity(
-            conn,
-            actor,
-            max_concurrent=max_concurrent,
-            max_pending=max_pending,
-            result_ttl=result_ttl,
-            schema=settings.schema_name,
-        )
-    except ValueError as exc:
-        # Validation failures (negative, NaN/±inf, bool) are operator
-        # errors, print the reason, not a traceback.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-set", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-set"
+    ) as conn:
+        try:
+            row = await set_actor_config_capacity(
+                conn,
+                actor,
+                max_concurrent=max_concurrent,
+                max_pending=max_pending,
+                result_ttl=result_ttl,
+                schema=settings.schema_name,
+            )
+        except ValueError as exc:
+            # Validation failures (negative, NaN/±inf, bool) are operator
+            # errors, print the reason, not a traceback.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
     if row is None:
         typer.echo(
             f"no stored actor_config row for actor {actor!r}, it must be registered by a "
@@ -1368,6 +1280,7 @@ def actor_config_deregister(
             " references the same queue.",
         ),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Deregister an actor: delete its actor_config row with safety checks.
 
@@ -1379,8 +1292,12 @@ def actor_config_deregister(
     Exit codes: 0 success, 2 refusal (active jobs/schedules or invalid
     schema), 3 not found.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_deregister(settings, actor, force, purge_queue))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _actor_config_deregister(
+            settings, actor, force, purge_queue, pg_provider_ref=pg_credential_provider
+        )
+    )
 
 
 async def _actor_config_deregister(
@@ -1388,34 +1305,36 @@ async def _actor_config_deregister(
     actor: str,
     force: bool,
     purge_queue: bool,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        if force:
-            # --force executes RETURNING OLD in _DEREGISTER_CANCEL_PENDING_SQL;
-            # enforce the PG 18.6+ floor before writing.
-            async with asyncio.timeout(settings.pg_connect_timeout):
-                require_supported_pg(
-                    await probe_pg_capabilities(
-                        conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
-                    ),
-                    context="during actor-config deregister --force",
-                )
-        result = await deregister_actor(
-            conn,
-            actor,
-            force=force,
-            purge_queue=purge_queue,
-            schema=settings.schema_name,
-        )
-    except ActorNotFoundError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=3) from None
-    except (ActorDeregistrationError, ValueError) as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-deregister", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-deregister"
+    ) as conn:
+        try:
+            if force:
+                # --force executes RETURNING OLD in _DEREGISTER_CANCEL_PENDING_SQL;
+                # enforce the PG 18.6+ floor before writing.
+                async with asyncio.timeout(settings.pg_connect_timeout):
+                    require_supported_pg(
+                        await probe_pg_capabilities(
+                            conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
+                        ),
+                        context="during actor-config deregister --force",
+                    )
+            result = await deregister_actor(
+                conn,
+                actor,
+                force=force,
+                purge_queue=purge_queue,
+                schema=settings.schema_name,
+            )
+        except ActorNotFoundError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=3) from None
+        except (ActorDeregistrationError, ValueError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from None
 
     typer.echo(
         f"Deregistered actor {result.actor!r}:"
@@ -1438,6 +1357,7 @@ async def _actor_config_deregister(
 def actor_config_move_queue(
     actor: Annotated[str, typer.Argument(help="Actor name to move.")],
     new_queue: Annotated[str, typer.Argument(help="Target queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Move an actor to a different queue in one operator action.
 
@@ -1461,51 +1381,55 @@ def actor_config_move_queue(
     already on that queue, or the assignment changed concurrently),
     3 no stored row.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_move_queue(settings, actor, new_queue))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _actor_config_move_queue(settings, actor, new_queue, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _actor_config_move_queue(
     settings: TaskQSettings,
     actor: str,
     new_queue: str,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        result = await move_actor_queue(
-            conn,
-            actor,
-            new_queue,
-            schema=settings.schema_name,
-        )
-    except ActorNotFoundError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=3) from None
-    except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from None
-    except DEADLINE_ERRORS:
-        # A drain batch ran out of its deadline, server-side
-        # (statement_timeout) or client-side (dropped connection, cancelled
-        # await). Both are the same fact to an operator: this batch did not
-        # land. Catching the named family rather than spelling the pair here
-        # is what keeps the client half from escaping as an untyped error.
-        # The batches that
-        # committed before it are real progress and the drain's queue
-        # predicate skips rows already moved, so the only action is to run
-        # the command again, which is a refusal to report, not a crash.
-        # The error text is not echoed: the server appends detail quoting
-        # row values, which must not cross this boundary.
-        typer.echo(
-            f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
-            "exceeded its statement timeout. Batches committed before the abort are "
-            "kept, so the move is incomplete and safe to re-run, re-run the same "
-            "command to continue from where it stopped.",
-            err=True,
-        )
-        raise typer.Exit(code=2) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-move-queue", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-move-queue"
+    ) as conn:
+        try:
+            result = await move_actor_queue(
+                conn,
+                actor,
+                new_queue,
+                schema=settings.schema_name,
+            )
+        except ActorNotFoundError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=3) from None
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from None
+        except DEADLINE_ERRORS:
+            # A drain batch ran out of its deadline, server-side
+            # (statement_timeout) or client-side (dropped connection, cancelled
+            # await). Both are the same fact to an operator: this batch did not
+            # land. Catching the named family rather than spelling the pair here
+            # is what keeps the client half from escaping as an untyped error.
+            # The batches that
+            # committed before it are real progress and the drain's queue
+            # predicate skips rows already moved, so the only action is to run
+            # the command again, which is a refusal to report, not a crash.
+            # The error text is not echoed: the server appends detail quoting
+            # row values, which must not cross this boundary.
+            typer.echo(
+                f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
+                "exceeded its statement timeout. Batches committed before the abort are "
+                "kept, so the move is incomplete and safe to re-run, re-run the same "
+                "command to continue from where it stopped.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
 
     _report_queue_move(result)
 
@@ -1520,6 +1444,7 @@ def queue_migrate(
             help="Target queue name. Required, the target is never defaulted.",
         ),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Move an actor onto a different queue, and report the residual.
 
@@ -1544,8 +1469,10 @@ def queue_migrate(
     already on that queue, the assignment changed concurrently, or a drain
     batch timed out and the move is re-runnable), 3 no stored row.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_move_queue(settings, actor, to))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _actor_config_move_queue(settings, actor, to, pg_provider_ref=pg_credential_provider)
+    )
 
 
 def _report_queue_move(result: ActorQueueMoveResult) -> None:
@@ -1616,7 +1543,11 @@ def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tup
 
 
 def _print_actor_diff(
-    name: str, ref: ActorRef[Any, Any] | None, row: ActorConfigRow | None
+    name: str,
+    ref: ActorRef[Any, Any] | None,
+    row: ActorConfigRow | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> bool:
     """Print one actor's diff; return whether its state fails the gate.
 
@@ -1672,11 +1603,16 @@ def _print_actor_diff(
         )
     queue_mismatch = ref.queue != row.queue
     if queue_mismatch:
+        move_command = append_shell_option(
+            "taskq actor-config move-queue ACTOR NEW_QUEUE",
+            PG_CREDENTIAL_PROVIDER_FLAG,
+            pg_provider_ref,
+        )
         typer.echo(
             f"  {'queue':<15} literal={ref.queue}  stored={row.queue}  MISMATCH, assignment "
             "drift: boot adopts the stored queue (actor-config-queue-override) and "
             "cron fires follow it while producers enqueue by their own literal. "
-            "Reconcile with `taskq actor-config move-queue ACTOR NEW_QUEUE` or "
+            f"Reconcile with `{move_command}` or "
             "deploy the matching literal."
         )
     else:
@@ -1703,6 +1639,7 @@ def actor_config_diff(
             "Stored rows are compared against these code literals.",
         ),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Diff stored actor_config rows against the code literals in a registry.
 
@@ -1726,28 +1663,35 @@ def actor_config_diff(
     gate-failing drift.
     """
     registry = _load_actor_registry(actors)
-    settings = TaskQSettings.load()
-    asyncio.run(_actor_config_diff(settings, registry))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_actor_config_diff(settings, registry, pg_provider_ref=pg_credential_provider))
 
 
 async def _actor_config_diff(
     settings: TaskQSettings,
     registry: Mapping[str, ActorRef[Any, Any]],
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-diff"
+    ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-diff", CLOSE_TIMEOUT_SECS)
     stored_by_actor = {row.actor: row for row in rows}
 
     names = sorted(set(registry) | set(stored_by_actor))
     if not names:
         typer.echo("no actors in the registry and no stored actor_config rows")
         return
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     blocking = False
     for name in names:
-        if _print_actor_diff(name, registry.get(name), stored_by_actor.get(name)):
+        if _print_actor_diff(
+            name,
+            registry.get(name),
+            stored_by_actor.get(name),
+            pg_provider_ref=effective_provider_ref,
+        ):
             blocking = True
     # The whole report prints before this exit: the output is the diagnosis,
     # the exit code is the signal a CI gate checks.
@@ -1782,8 +1726,9 @@ def doctor(
         "--pg-credential-provider",
         help="Module:attr reference to a PgCredentialProvider (e.g. "
         f"{_PROVIDER_EXAMPLE}). The report's connection authenticates through "
-        "it instead of the DSN's static password. Overrides "
-        "TASKQ_PG_CREDENTIAL_PROVIDER.",
+        "it instead of the DSN's static password. Use "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately. "
+        "Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
     ),
 ) -> None:
     """Report capacity and configuration conditions that fail silently.
@@ -1818,10 +1763,10 @@ def doctor(
     drift is `taskq actor-config diff`, which exits non-zero by design.
     """
     registry = _load_actor_registry(actors)
-    settings = WorkerSettings.load()
-    pg_ref = _resolved_ref(pg_credential_provider, settings.pg_credential_provider)
+    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
+    pg_ref = resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
-        _load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
+        load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
         if pg_ref is not None
         else None
     )
@@ -2141,7 +2086,7 @@ async def _ui_credential_rotation(
 
 async def _apply_pre_phase_migrations(
     *,
-    conn_factory: object | None,
+    conn_factory: ConnFactory | None,
     pg_dsn: str,
     schema: str,
     direct_tls: bool,
@@ -2164,7 +2109,7 @@ async def _apply_pre_phase_migrations(
     try:
         if conn_factory is not None:
             await migrate_mod.apply_pending_locked(
-                conn_factory=conn_factory,  # pyright: ignore[reportArgumentType]  # Why: the typed factory protocol lives in taskq.connections; this command takes the duck-typed object its caller built.
+                conn_factory=conn_factory,
                 schema=schema,
                 phase="pre",
                 prefer_sql=prefer_sql,
@@ -2205,6 +2150,31 @@ async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
             )
 
 
+class _UiProviderOwnership:
+    """Who releases the credential providers a ``ui serve`` process loaded.
+
+    The command owns them until the admin app's lifespan starts; the
+    lifespan's ``AsyncExitStack`` owns them from then on, because they must
+    close in the loop that used them. An explicit hand-over keeps exactly one
+    owner on every exit: a failure before the lifespan (a missing extra, an
+    SSO misconfiguration) releases them instead of leaking, and a failure
+    inside it is released by the stack rather than closed a second time here.
+    """
+
+    def __init__(self, providers: Sequence[object] = ()) -> None:
+        self.providers: list[object] = list(providers)
+        self._handed_over = False
+
+    def hand_over(self) -> None:
+        self._handed_over = True
+
+    def release_if_not_handed_over(self) -> None:
+        if self._handed_over:
+            return
+        self._handed_over = True
+        _close_resolved_providers(*self.providers)
+
+
 def _ui_serve(
     pg_dsn: str,
     schema: str,
@@ -2217,13 +2187,18 @@ def _ui_serve(
     conn_factory: ConnFactory | None = None,
     redis_factory: RedisFactory | None = None,
     providers: Sequence[object] = (),
+    on_providers_owned: Callable[[], None] | None = None,
 ) -> None:
     """Serve the admin UI.
 
-    *providers* are the credential providers behind the factories - loaded
-    by this process, so this process releases what they hold (an Entra ID
-    provider's lazily created credential keeps an aiohttp session open)
-    at lifespan exit, bounded like every other teardown close.
+    *providers* are the credential providers behind the factories - loaded by
+    this process, so this process releases what they hold (an Entra ID
+    provider's lazily created credential keeps an aiohttp session open) at
+    lifespan exit, bounded like every other teardown close.
+
+    *on_providers_owned* is called once those providers are on the lifespan's
+    exit stack, i.e. when this server has taken ownership of them. The command
+    that resolved them uses it to stop being responsible for their release.
     """
     from contextlib import asynccontextmanager
 
@@ -2269,23 +2244,6 @@ def _ui_serve(
             _check_live,  # pyright: ignore[reportPrivateUsage]  # Why: _check_live is a shared utility consumed by both transports (Unix socket + FastAPI); the underscore signals "internal to the health subsystem" not "private to health.py".
         )
 
-        if run_migrate:
-            # Pre phase only. This path fires on process lifecycle events
-            # nobody sequences, a pod restart, a rollout, an autoscale
-            # event, not on an operator's decision. Post-phase migrations
-            # exist to be withheld until the whole fleet is confirmed
-            # upgraded, so applying them here would let an unrelated
-            # restart close a rolling-deploy overlap window mid-rollout.
-            # They stay behind an explicit `taskq migrate up --phase post`.
-            await _apply_pre_phase_migrations(
-                conn_factory=conn_factory,
-                pg_dsn=pg_dsn,
-                schema=schema,
-                direct_tls=settings.pg_direct_tls,
-                connect_timeout=settings.pg_connect_timeout,
-                prefer_sql=settings.pg_is_pooled,
-            )
-
         async with AsyncExitStack() as stack:
             # Pushed first so they unwind last: the pool and Redis client
             # built through them close before the credential they used.
@@ -2293,6 +2251,29 @@ def _ui_serve(
                 stack.push_async_callback(
                     close_provider_bounded, provider, "ui-admin", CLOSE_TIMEOUT_SECS
                 )
+            # Armed before anything below can fail: from here the stack releases
+            # the providers on every exit, including a refused migration, so
+            # the command that loaded them must not close them again.
+            if on_providers_owned is not None:
+                on_providers_owned()
+
+            if run_migrate:
+                # Pre phase only. This path fires on process lifecycle events
+                # nobody sequences, a pod restart, a rollout, an autoscale
+                # event, not on an operator's decision. Post-phase migrations
+                # exist to be withheld until the whole fleet is confirmed
+                # upgraded, so applying them here would let an unrelated
+                # restart close a rolling-deploy overlap window mid-rollout.
+                # They stay behind an explicit `taskq migrate up --phase post`.
+                await _apply_pre_phase_migrations(
+                    conn_factory=conn_factory,
+                    pg_dsn=pg_dsn,
+                    schema=schema,
+                    direct_tls=settings.pg_direct_tls,
+                    connect_timeout=settings.pg_connect_timeout,
+                    prefer_sql=settings.pg_is_pooled,
+                )
+
             # A credential-provider pool passes password= as an async
             # callable, so every physical connection this long-lived UI
             # process opens re-authenticates with a fresh token; the DSN
@@ -2560,21 +2541,9 @@ def _ui_serve(
     uvicorn.run(app, host=host, port=port)
 
 
-def _load_ui_settings(cli_dsn: str | None) -> TaskQSettings:
-    """Load UI settings with the command-line DSN applied before validation."""
-    if cli_dsn is None:
-        return TaskQSettings.load()
-
-    from dotenvmodel.loading import get_env_var_name
-
-    fields = TaskQSettings.get_fields()
-    env_names = [
-        get_env_var_name(field_name, field_info.alias, TaskQSettings.env_prefix)
-        for field_name, (_field_type, field_info) in fields.items()
-    ]
-    overlay = TaskQSettings.resolve_cascade_values(env_names)
-    overlay["TASKQ_PG_DSN"] = cli_dsn
-    return TaskQSettings.load_from_dict(overlay)
+def _load_ui_settings(cli_dsn: str | None, cli_provider: str | None) -> TaskQSettings:
+    """Load UI settings with the command-line endpoint and auth applied together."""
+    return load_cli_settings(TaskQSettings, pg_provider_ref=cli_provider, pg_dsn=cli_dsn)
 
 
 @ui_app.command("serve")
@@ -2614,18 +2583,21 @@ def ui_serve(
         "--pg-credential-provider",
         help="Module:attr reference to a PgCredentialProvider (e.g. "
         f"{_PROVIDER_EXAMPLE}). The admin pool (and --migrate) authenticate "
-        "through it instead of the DSN's static password. Overrides "
-        "TASKQ_PG_CREDENTIAL_PROVIDER.",
+        "through it instead of the DSN's static password. Use "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately. "
+        "Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
     ),
     redis_credential_provider: str | None = typer.Option(
         None,
         "--redis-credential-provider",
         help="Module:attr reference to a RedisCredentialProvider for the real-time "
-        "mode client. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER.",
+        "mode client. Requires a Redis URL unless the ref resolves to "
+        "taskq.auth:USE_STATIC_CREDENTIALS, directly or from a factory. "
+        "Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER.",
     ),
 ) -> None:
     """Start the admin UI server on the given host:port."""
-    settings = _load_ui_settings(pg_dsn)
+    settings = _load_ui_settings(pg_dsn, pg_credential_provider)
 
     resolved_dsn = pg_dsn if pg_dsn is not None else str(settings.pg_dsn)
     resolved_schema = schema if schema is not None else settings.schema_name
@@ -2638,98 +2610,129 @@ def ui_serve(
     resolved_port = port if port is not None else settings.admin_port
     resolved_migrate = run_migrate or settings.migrate_on_start
 
-    resolved_pg_provider_ref = _resolved_ref(
+    resolved_pg_provider_ref = resolve_provider_ref(
         pg_credential_provider, settings.pg_credential_provider
     )
-    resolved_redis_provider_ref = _resolved_ref(
+    resolved_redis_provider_ref = resolve_provider_ref(
         redis_credential_provider, settings.redis_credential_provider
     )
 
     pool_factory: PoolFactory | None = None
     conn_factory: ConnFactory | None = None
-    providers: list[object] = []
-    if resolved_pg_provider_ref is not None:
-        pg_provider = _load_pg_credential_provider(
-            resolved_pg_provider_ref, option="--pg-credential-provider"
-        )
-        providers.append(pg_provider)
-        # Why command_timeout: this factory builds the UI's admin pool ,
-        # the factory-path twin of the create_pool bound in the lifespan,
-        # or the credential-provider deployment would be the one unbounded
-        # admin pool left standing. (The migrate conn_factory below is
-        # deliberately not bounded: DDL may legitimately exceed a
-        # per-query budget.)
-        # The DSN path's cache and lifecycle treatment, so switching
-        # authentication does not switch pool behaviour.
-        _ui_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-        pool_factory = make_pg_pool_factory(
-            resolved_dsn,
-            pg_provider,
-            max_size=4,
-            # Provider-backed: 'auto' keeps the maintained floor at 0 so
-            # idle connections keep rotating onto fresh credentials.
-            pool_min_size=resolve_pool_min_size(settings.pool_min_size, provider_backed=True),
-            command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
-            statement_cache_size=_ui_stmt_kwargs["statement_cache_size"],
-            max_cached_statement_lifetime=_ui_stmt_kwargs["max_cached_statement_lifetime"],
-            max_cacheable_statement_size=_ui_stmt_kwargs["max_cacheable_statement_size"],
-            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
-            init=pool_connection_init(
-                label="ui-admin",
-                keepalive=settings.pg_tcp_keepalive,
-                pooler=role_reaches_pooler(settings, direct_role=True),
-                probe_timeout=settings.pg_connect_timeout,
-            ),
-            direct_tls=settings.pg_direct_tls,
-            # The cadence the lifespan's rotation loop rebuilds this pool
-            # on: TASKQ_RELOAD_INTERVAL when set, else derived from the
-            # lease the provider grants (see ReloadSchedule).
-            reload_schedule=ReloadSchedule(configured=settings.reload_interval),
-        )
-        # One-shot: the migration connection is opened, used and closed at
-        # startup, so it declares no long-lived schedule.
-        conn_factory = make_dedicated_conn_factory(
-            resolved_dsn,
-            pg_provider,
-            connect_timeout=settings.pg_connect_timeout,
-            direct_tls=settings.pg_direct_tls,
-        )
-
     redis_factory: RedisFactory | None = None
-    if resolved_redis_provider_ref is not None:
-        if resolved_redis is None:
-            typer.echo(
-                "--redis-credential-provider was given but no Redis URL is set - "
-                "set TASKQ_REDIS_URL (or --redis-url), or drop the Redis provider.",
-                err=True,
+    providers: list[object] = []
+    try:
+        if resolved_pg_provider_ref is not None:
+            pg_provider = load_pg_credential_provider(
+                resolved_pg_provider_ref, option="--pg-credential-provider"
             )
-            raise typer.Exit(code=1)
-        redis_provider = _load_redis_credential_provider(
-            resolved_redis_provider_ref, option="--redis-credential-provider"
-        )
-        providers.append(redis_provider)
-        redis_factory = make_redis_client_factory(
-            resolved_redis,
-            redis_provider,
-            # settings.redis_protocol stays int | None for dotenvmodel env
-            # coercion; the public door takes the validated closed set.
-            protocol=validate_redis_protocol(settings.redis_protocol),
-        )
+            if pg_provider is not None:
+                providers.append(pg_provider)
+                # Why command_timeout: this factory builds the UI's admin pool ,
+                # the factory-path twin of the create_pool bound in the lifespan,
+                # or the credential-provider deployment would be the one unbounded
+                # admin pool left standing. (The migrate conn_factory below has
+                # no per-query command timeout: DDL may legitimately outlast one;
+                # its open still gets the connect budget.)
+                # The DSN path's cache and lifecycle treatment, so switching
+                # authentication does not switch pool behaviour.
+                _ui_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+                pool_factory = make_pg_pool_factory(
+                    resolved_dsn,
+                    pg_provider,
+                    max_size=4,
+                    # Provider-backed: 'auto' keeps the maintained floor at 0 so
+                    # idle connections keep rotating onto fresh credentials.
+                    pool_min_size=resolve_pool_min_size(
+                        settings.pool_min_size, provider_backed=True
+                    ),
+                    command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                    statement_cache_size=_ui_stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=_ui_stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=_ui_stmt_kwargs["max_cacheable_statement_size"],
+                    lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+                    init=pool_connection_init(
+                        label="ui-admin",
+                        keepalive=settings.pg_tcp_keepalive,
+                        pooler=role_reaches_pooler(settings, direct_role=True),
+                        probe_timeout=settings.pg_connect_timeout,
+                    ),
+                    direct_tls=settings.pg_direct_tls,
+                    # The cadence the lifespan's rotation loop rebuilds this pool
+                    # on: TASKQ_RELOAD_INTERVAL when set, else derived from the
+                    # lease the provider grants (see ReloadSchedule).
+                    reload_schedule=ReloadSchedule(configured=settings.reload_interval),
+                )
+                # One-shot: the migration connection is opened, used and closed at
+                # startup, so it declares no long-lived schedule. Its provider fetch
+                # runs before asyncpg's own timeout, so the whole open needs the same
+                # outer connect budget as the standalone migration command.
+                migration_conn_factory = make_dedicated_conn_factory(
+                    resolved_dsn,
+                    pg_provider,
+                    connect_timeout=settings.pg_connect_timeout,
+                    direct_tls=settings.pg_direct_tls,
+                )
 
-    _ui_serve(
-        resolved_dsn,
-        resolved_schema,
-        resolved_redis,
-        resolved_host,
-        resolved_port,
-        resolved_migrate,
-        settings,
-        pool_factory=pool_factory,
-        conn_factory=conn_factory,
-        redis_factory=redis_factory,
-        # One instance may serve both roles (EntraIdProvider); closed once.
-        providers=list(dict.fromkeys(providers)),
-    )
+                async def _open_migration_conn() -> asyncpg.Connection:
+                    return await open_within_connect_budget(
+                        migration_conn_factory(), budget=settings.pg_connect_timeout
+                    )
+
+                conn_factory = _open_migration_conn
+
+        if resolved_redis_provider_ref is not None:
+            # Resolved before the URL check, so a reference that opts this
+            # environment into static Redis credentials needs no URL at all,
+            # while a real Redis provider without one still refuses startup.
+            redis_provider = load_redis_credential_provider(
+                resolved_redis_provider_ref, option="--redis-credential-provider"
+            )
+            if redis_provider is not None:
+                providers.append(redis_provider)
+                if resolved_redis is None:
+                    typer.echo(
+                        "--redis-credential-provider was given but no Redis URL is set - "
+                        "set TASKQ_REDIS_URL (or --redis-url), or drop the Redis provider.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1)
+                redis_factory = make_redis_client_factory(
+                    resolved_redis,
+                    redis_provider,
+                    # settings.redis_protocol stays int | None for dotenvmodel env
+                    # coercion; the public door takes the validated closed set.
+                    protocol=validate_redis_protocol(settings.redis_protocol),
+                )
+    except BaseException:
+        # Startup refused before the app's lifespan owns them; nothing else
+        # will release the providers this command already resolved.
+        _close_resolved_providers(*providers)
+        raise
+
+    # One instance may serve both roles (EntraIdProvider); closed once, and
+    # identity - not equality - is what decides that.
+    ownership = _UiProviderOwnership(dedup_providers_by_identity(providers))
+    try:
+        _ui_serve(
+            resolved_dsn,
+            resolved_schema,
+            resolved_redis,
+            resolved_host,
+            resolved_port,
+            resolved_migrate,
+            settings,
+            pool_factory=pool_factory,
+            conn_factory=conn_factory,
+            redis_factory=redis_factory,
+            providers=ownership.providers,
+            on_providers_owned=ownership.hand_over,
+        )
+    except BaseException:
+        # A failure before the lifespan started (a missing extra, an SSO
+        # misconfiguration) leaves the providers with this command.
+        ownership.release_if_not_handed_over()
+        raise
 
 
 def _ensure_cwd_on_sys_path() -> None:
@@ -2800,6 +2803,15 @@ def workgroup_validate(
         typer.echo(f"failed to read config: {e}", err=True)
         raise typer.Exit(code=1) from None
 
+    # Unknown keys are load-time warnings, not failures: the same entries
+    # `workgroup start` logs reach the validating operator here, and stderr
+    # stays empty when the config names nothing unknown.
+    for section, keys in cfg.unknown_config_keys:
+        typer.echo(
+            f"warning: unknown config key(s) in {section}: {', '.join(keys)}"
+            " (unknown keys are ignored; check for typos)",
+            err=True,
+        )
     typer.echo(f"config OK, {len(cfg.workers)} worker(s), actors={cfg.actors!r}")
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
@@ -2819,7 +2831,9 @@ def _print_queue_row(row: QueueRow) -> None:
 
 
 @queues_app.command("list")
-def queues_list() -> None:
+def queues_list(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """List every configured queue row.
 
     Queues absent from this list are not missing -- queues are implicit and
@@ -2827,16 +2841,15 @@ def queues_list() -> None:
     defaults: strict_fifo ordering (so `fairness_key` has no effect) and no
     concurrency cap.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_list(settings))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_list(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_list(settings: TaskQSettings) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_list(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-list"
+    ) as conn:
         rows = await list_queues(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "queues-list", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo(
             "no configured queues (all queues run on defaults: "
@@ -2850,18 +2863,20 @@ async def _queues_list(settings: TaskQSettings) -> None:
 @queues_app.command("get")
 def queues_get(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one queue's stored configuration."""
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_get(settings, name))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_get(settings, name, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_get(settings: TaskQSettings, name: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_get(
+    settings: TaskQSettings, name: str, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-get"
+    ) as conn:
         row = await get_queue(conn, name, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "queues-get", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(
             f"queue {name!r} has no stored row; it runs on defaults "
@@ -2879,6 +2894,7 @@ def queues_set_mode(
         str,
         typer.Argument(help=f"Dispatch ordering mode. One of: {', '.join(QUEUE_MODES)}."),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Set a queue's dispatch ordering mode, creating the row if needed.
 
@@ -2886,20 +2902,25 @@ def queues_set_mode(
     `strict_fifo` the key is accepted, stored, and ignored. Takes effect on
     the next dispatch cycle -- no worker restart.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_set_mode(settings, name, mode))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_set_mode(settings, name, mode, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_set_mode(settings: TaskQSettings, name: str, mode: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_set_mode(
+    settings: TaskQSettings,
+    name: str,
+    mode: str,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-mode"
+    ) as conn:
         try:
             row = await set_queue_mode(conn, name, mode, schema=settings.schema_name)
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(conn, "queues-set-mode", CLOSE_TIMEOUT_SECS)
     _print_queue_row(row)
 
 
@@ -2919,6 +2940,7 @@ def queues_set_max_concurrent(
         ),
     ] = None,
     clear: Annotated[bool, typer.Option("--clear", help="Remove the cap (unlimited).")] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Set or clear a queue's fleet-wide leased-slot concurrency cap.
 
@@ -2936,15 +2958,27 @@ def queues_set_max_concurrent(
     if not clear and max_concurrent is None:
         typer.echo("pass --max-concurrent N or --clear", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_set_max_concurrent(settings, name, None if clear else max_concurrent))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _queues_set_max_concurrent(
+            settings,
+            name,
+            None if clear else max_concurrent,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _queues_set_max_concurrent(
-    settings: TaskQSettings, name: str, max_concurrent: int | None
+    settings: TaskQSettings,
+    name: str,
+    max_concurrent: int | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-max-concurrent"
+    ) as conn:
         try:
             row = await set_queue_max_concurrent(
                 conn, name, max_concurrent, schema=settings.schema_name
@@ -2952,14 +2986,13 @@ async def _queues_set_max_concurrent(
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(conn, "queues-set-max-concurrent", CLOSE_TIMEOUT_SECS)
     _print_queue_row(row)
 
 
 @queues_app.command("pause")
 def queues_pause(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Pause a queue: stop new claims, leave running jobs alone.
 
@@ -2973,13 +3006,14 @@ def queues_pause(
     the reported pause age stays truthful under a controller that keeps the
     state applied.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_set_paused(settings, name, True))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_set_paused(settings, name, True, pg_provider_ref=pg_credential_provider))
 
 
 @queues_app.command("resume")
 def queues_resume(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Resume a paused queue: claiming restarts after the state propagates.
 
@@ -2988,22 +3022,27 @@ def queues_resume(
     rather than at the next poll interval. A missed notification falls back to
     the 30-second queue-state cache TTL.
     """
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_set_paused(settings, name, False))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_set_paused(settings, name, False, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_set_paused(settings: TaskQSettings, name: str, paused: bool) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_set_paused(
+    settings: TaskQSettings,
+    name: str,
+    paused: bool,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-pause" if paused else "queues-resume",
+    ) as conn:
         try:
             row = await set_queue_paused(conn, name, paused, schema=settings.schema_name)
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(
-            conn, "queues-pause" if paused else "queues-resume", CLOSE_TIMEOUT_SECS
-        )
     _print_queue_row(row)
 
 
@@ -3035,27 +3074,28 @@ on top), queue name breaking ties."""
 
 
 @queues_app.command("depth")
-def queues_depth() -> None:
+def queues_depth(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """Per-queue depth: pending/scheduled/running/failed counts and the
     age of the oldest pending job, newest activity first."""
-    settings = TaskQSettings.load()
-    asyncio.run(_queues_depth(settings))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_queues_depth(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_depth(settings: TaskQSettings) -> None:
+async def _queues_depth(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
     if not _IDENT_RE.match(settings.schema_name):
         # Defence in depth: the queue_ops convention, re-checked at the
         # SQL interpolation site.
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
     sql = _DEPTH_SQL_TEMPLATE.format(schema=settings.schema_name)
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-depth"
+    ) as conn:
         rows = await conn.fetch(
             sql
         )  # Why: sql is a rendered constant, the schema the only interpolation, identifier-validated above.
-    finally:
-        await close_conn_bounded(conn, "queues-depth", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo(f"no jobs in {settings.schema_name}.jobs; nothing to report")
         return
@@ -3149,6 +3189,7 @@ def insights(
             "fan-out ledger is per schedule and has no queue dimension.",
         ),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Render the operational-insights SQL layer as operator tables.
 
@@ -3240,8 +3281,18 @@ def insights(
             err=True,
         )
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
-    asyncio.run(_insights(settings, surface, window, window_delta, actor, queue))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _insights(
+            settings,
+            surface,
+            window,
+            window_delta,
+            actor,
+            queue,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _insights(
@@ -3251,6 +3302,8 @@ async def _insights(
     window_delta: timedelta,
     actor: str | None,
     queue: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     """Run the requested surfaces on one connection and render each.
 
@@ -3262,8 +3315,9 @@ async def _insights(
     if not _IDENT_RE.match(settings.schema_name):
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="insights"
+    ) as conn:
         first = True
         if surface in ("wait", "all"):
             await _insights_wait(
@@ -3297,8 +3351,6 @@ async def _insights(
             await _insights_cron(
                 conn, schema=settings.schema_name, window=window_delta, window_name=window_name
             )
-    finally:
-        await close_conn_bounded(conn, "insights", CLOSE_TIMEOUT_SECS)
 
 
 def _insights_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -3542,11 +3594,18 @@ def job_show(
         bool,
         typer.Option("--payload", help="Also print the stored payload jsonb (can be large)."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one job's stored row, from `jobs` or `jobs_archive`."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
-        _job_show(settings, job_id, show_traceback=show_traceback, show_payload=show_payload)
+        _job_show(
+            settings,
+            job_id,
+            show_traceback=show_traceback,
+            show_payload=show_payload,
+            pg_provider_ref=pg_credential_provider,
+        )
     )
 
 
@@ -3556,6 +3615,7 @@ async def _job_show(
     *,
     show_traceback: bool = False,
     show_payload: bool = False,
+    pg_provider_ref: str | None = None,
 ) -> None:
     try:
         parsed = UUID(job_id)
@@ -3576,9 +3636,10 @@ async def _job_show(
     if show_payload:
         extra_columns += ", payload"
     columns += extra_columns
-    conn = await _connect_pg(settings)
     archived = False
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-show"
+    ) as conn:
         row = await conn.fetchrow(
             f'SELECT {columns} FROM "{settings.schema_name}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is identifier-validated above; asyncpg cannot bind identifiers.
             parsed,
@@ -3589,8 +3650,6 @@ async def _job_show(
                 parsed,
             )
             archived = row is not None
-    finally:
-        await close_conn_bounded(conn, "job-show", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(
             f"no job {parsed} in {settings.schema_name}.jobs or "
@@ -3611,7 +3670,10 @@ async def _job_show(
     typer.echo(f"scheduled_at: {row['scheduled_at']}")
     typer.echo(f"started_at: {row['started_at']}")
     typer.echo(f"finished_at: {row['finished_at']}")
-    _render_lease_face(row)
+    _render_lease_face(
+        row,
+        pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
     _render_cache_hit(row)
     if row["error_class"] is not None:
         # error_class is written by the ladder/reaper paths as a class name,
@@ -3657,7 +3719,7 @@ def _as_aware_dt(value: Any) -> datetime | None:
 _LEASE_LIVE_STATUSES: Final[frozenset[str]] = frozenset({"pending", "scheduled", "running"})
 
 
-def _render_lease_face(row: Any) -> None:
+def _render_lease_face(row: Any, *, pg_provider_ref: str | None = None) -> None:
     """the LEASE FACE (the lost-worker probe's fix — ``job show``'s
     liveness section): who holds the row, when the holder last breathed,
     when the lease lapses — and, past the lapse, the LAPSED verdict: the
@@ -3681,13 +3743,18 @@ def _render_lease_face(row: Any) -> None:
         typer.echo(f"lock_expires_at: {expires}")
         if expires < datetime.now(UTC):
             lapsed_s = int((datetime.now(UTC) - expires).total_seconds())
+            events_command = append_shell_option(
+                f"taskq job events {row['id']}",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                pg_provider_ref,
+            )
             typer.echo(
                 f"lease: LAPSED ({lapsed_s}s ago) — the holder is presumed DEAD: this is "
                 "'the worker died', not 'the work is slow'. The reclaim sweep repends "
                 "the row (or crashes it past the attempt budget) within "
                 "TASKQ_SWEEP_INTERVAL (default 30s) — but only while a leader is up: "
                 "a lapsed lease with no live worker stays running until one returns. "
-                "Confirm the death: taskq job events " + str(row["id"])
+                f"Confirm the death: {events_command}"
             )
         else:
             typer.echo("lease: held (the heartbeat renews it while the holder lives)")
@@ -3765,22 +3832,29 @@ def job_cancel(
         str | None,
         typer.Option("--reason", help="Recorded on the job's cancel_request event."),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Cancel one job: pending/scheduled goes straight to terminal
     `cancelled`; running gets a cooperative cancel request the worker's
     cancel controller acts on."""
-    settings = TaskQSettings.load()
-    asyncio.run(_job_cancel(settings, job_id, reason))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_job_cancel(settings, job_id, reason, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) -> None:
+async def _job_cancel(
+    settings: TaskQSettings,
+    job_id: str,
+    reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
         typer.echo(f"invalid job id (expected a UUID): {job_id!r}", err=True)
         raise typer.Exit(code=1) from None
 
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         # The admin route's pre-checks (web/admin/jobs.py job_cancel): a
         # missing id is a clean not-found, and a job already at rest is a
         # conflict named before any write -- a cancel that "succeeds"
@@ -3791,9 +3865,12 @@ async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) 
             typer.echo(f"no job {parsed} in {settings.schema_name}.jobs", err=True)
             raise typer.Exit(code=1)
         if row.status in TERMINAL_STATUSES:
+            retry_command = _command_with_pg_provider(
+                f"taskq job retry {parsed}", settings, pg_provider_ref
+            )
             typer.echo(
                 f"job {parsed} is already in a terminal state (status: {row.status}); "
-                "use `taskq job retry` to re-pend a resting job",
+                f"use `{retry_command}` to re-pend a resting job",
                 err=True,
             )
             raise typer.Exit(code=1)
@@ -3828,6 +3905,7 @@ async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) 
 @job_app.command("retry")
 def job_retry(
     job_id: Annotated[str, typer.Argument(help="Job id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Re-pend a resting generic job (every terminal status, including
     `succeeded` and `abandoned`). Failed workflow graph nodes in non-cancelled
@@ -3835,18 +3913,20 @@ def job_retry(
     and roots require a new run. A job that already has a redriven dead-letter
     episode is refused (exit 1): its redrive clone is the re-run. The attempt
     counter is not reset."""
-    settings = TaskQSettings.load()
-    asyncio.run(_job_retry(settings, job_id))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_job_retry(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
+async def _job_retry(
+    settings: TaskQSettings, job_id: str, *, pg_provider_ref: str | None = None
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
         typer.echo(f"invalid job id (expected a UUID): {job_id!r}", err=True)
         raise typer.Exit(code=1) from None
 
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         # The admin route's pre-checks (web/admin/ops.py job_retry): 404
         # on a missing row, 409 on a non-terminal status -- retrying a
         # running job would race that attempt's terminal write and can
@@ -3939,13 +4019,14 @@ def job_cancel_where(
         bool,
         typer.Option("--dry-run", help="Print the matching count and sample ids; write nothing."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Bulk cancel every job matching the given filters.
 
     Refuses to run with no filter at all: a naked full-table cancel is
     the one mistake this command cannot walk back.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _job_cancel_where(
             settings,
@@ -3956,6 +4037,7 @@ def job_cancel_where(
             older_than=older_than,
             reason=reason,
             dry_run=dry_run,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -3970,6 +4052,7 @@ async def _job_cancel_where(
     older_than: str | None,
     reason: str | None,
     dry_run: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
     # The empty-filter guard fires here, before any connection is opened,
     # with the backend's EmptyFilterError as the semantic twin: the client
@@ -4011,11 +4094,13 @@ async def _job_cancel_where(
         raise typer.Exit(code=1)
 
     if dry_run:
-        await _cancel_where_dry_run(settings, job_filter)
+        await _cancel_where_dry_run(settings, job_filter, pg_provider_ref=pg_provider_ref)
         return
 
     try:
-        result = await _cancel_where_write(settings, job_filter, reason)
+        result = await _cancel_where_write(
+            settings, job_filter, reason, pg_provider_ref=pg_provider_ref
+        )
     except EmptyFilterError as exc:
         # Unreachable via this command (the guard above runs first), but
         # caught rather than trusted: the backend's guardrail is the
@@ -4043,13 +4128,22 @@ async def _job_cancel_where(
 
 
 async def _cancel_where_write(
-    settings: TaskQSettings, job_filter: JobFilter, reason: str | None
+    settings: TaskQSettings,
+    job_filter: JobFilter,
+    reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> BulkCancelResult:
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         return await tq.cancel_where(job_filter, reason)
 
 
-async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) -> None:
+async def _cancel_where_dry_run(
+    settings: TaskQSettings,
+    job_filter: JobFilter,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     """Print the matching count and a few sample ids, write nothing.
 
     The conditions come from ``build_filter_conditions`` -- the same
@@ -4074,11 +4168,10 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
         "FROM (SELECT id, created_at FROM matching "
         "ORDER BY created_at DESC, id LIMIT 5) sample) AS sample_ids"
     )
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-cancel-where-dry-run"
+    ) as conn:
         row = await conn.fetchrow(count_sql, *filter_sql.params)
-    finally:
-        await close_conn_bounded(conn, "job-cancel-where-dry-run", CLOSE_TIMEOUT_SECS)
     total = int(row["total"]) if row is not None else 0
     sample_ids: list[UUID] = list(row["sample_ids"] or []) if row is not None else []
     typer.echo(f"dry run (nothing written): {total} matching job(s)")
@@ -4091,13 +4184,16 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
 @job_app.command("events")
 def job_events(
     job_id: Annotated[str, typer.Argument(help="Job id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List one job's job_events timeline (kind, occurred_at, detail)."""
-    settings = TaskQSettings.load()
-    asyncio.run(_job_events(settings, job_id))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_job_events(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_events(settings: TaskQSettings, job_id: str) -> None:
+async def _job_events(
+    settings: TaskQSettings, job_id: str, *, pg_provider_ref: str | None = None
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
@@ -4107,9 +4203,10 @@ async def _job_events(settings: TaskQSettings, job_id: str) -> None:
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
 
-    conn = await _connect_pg(settings)
     archived = False
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-events"
+    ) as conn:
         # Existence probe first (the show command's jobs -> jobs_archive
         # fallback): an unknown id must read as "no such job", not as the
         # empty timeline a bare events query would return for it.
@@ -4136,8 +4233,6 @@ async def _job_events(settings: TaskQSettings, job_id: str) -> None:
                 parsed,
             )
             archived = bool(archived_row)
-    finally:
-        await close_conn_bounded(conn, "job-events", CLOSE_TIMEOUT_SECS)
 
     if not rows:
         if archived:
@@ -4188,6 +4283,22 @@ def _flows_guard(settings: TaskQSettings) -> None:
         raise typer.Exit(code=1)
 
 
+def _command_with_pg_provider(
+    command: str, settings: TaskQSettings, pg_provider_ref: str | None
+) -> str:
+    """Make a recovery command re-select the authentication its caller used."""
+    return append_shell_option(
+        command,
+        PG_CREDENTIAL_PROVIDER_FLAG,
+        resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
+
+
+def _workflow_migration_command(settings: TaskQSettings, *, pg_provider_ref: str | None) -> str:
+    """The executable migration remedy, carrying the command's selected auth."""
+    return _command_with_pg_provider("taskq migrate up", settings, pg_provider_ref)
+
+
 def _parse_run_id(run_id: str) -> UUID:
     """The run id's parse (the guard's other half): a non-UUID is the
     named error + exit 1."""
@@ -4199,7 +4310,9 @@ def _parse_run_id(run_id: str) -> UUID:
 
 
 @contextlib.asynccontextmanager
-async def _flows_pool(settings: TaskQSettings) -> AsyncGenerator[asyncpg.Pool, None]:
+async def _flows_pool(
+    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+) -> AsyncGenerator[asyncpg.Pool, None]:
     """A short-lived pool for one flows command (the job write path's
     lifecycle convention — the engine's operators are pool-shaped).
 
@@ -4214,40 +4327,85 @@ async def _flows_pool(settings: TaskQSettings) -> AsyncGenerator[asyncpg.Pool, N
     The one deliberate difference: ``min_size=0``. ``TASKQ_POOL_MIN_SIZE``
     exists to keep a long-lived fleet warm, and these pools live for exactly
     one command, so a maintained floor would only delay the close.
+
+    *pg_provider_ref* is the command's ``--pg-credential-provider`` value,
+    falling back to ``TASKQ_PG_CREDENTIAL_PROVIDER``; a ref resolving to
+    ``taskq.auth:USE_STATIC_CREDENTIALS`` (deliberately) or no ref at all
+    keeps the static DSN pool. A provider-backed pool fetches the credential
+    inside the factory, before asyncpg sees the DSN, so its open is bounded by
+    ``pg_connect_timeout`` — the same budget the TCP/TLS handshake gets.
+
+    Teardown is LIFO on the calling loop: the pool closes first (registered
+    after the provider, before the floor probe), the provider last. The
+    :class:`~contextlib.AsyncExitStack` is what holds that order on all four
+    exits — success, a below-floor refusal or command exception, a
+    ``typer.Exit`` refusal, and cancellation.
     """
     _flows_guard(settings)
     dsn = str(
         settings.resolved_pg_dsn_direct if isinstance(settings, WorkerSettings) else settings.pg_dsn
     )
     stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-    pool = await asyncpg.create_pool(
-        dsn,
-        # Same per-query bound and cache treatment as every other
-        # TaskQ-built pool: a black-holed PG must not wedge a flows
-        # command, and the workflow engine's statements are textually
-        # stable, so they belong in the cache. The bound is the admin
-        # pool's (this CLI runs the same engine statements the admin UI
-        # does, and TaskQSettings carries no dispatcher knob).
-        command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
-        statement_cache_size=stmt_kwargs["statement_cache_size"],
-        max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
-        max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
-        init=pool_connection_init(
-            label="flows",
-            keepalive=settings.pg_tcp_keepalive,
-            pooler=role_reaches_pooler(settings, direct_role=True),
-            probe_timeout=settings.pg_connect_timeout,
-        ),
-        connection_class=guarded_connection_class(),
-        **pool_lifecycle_kwargs(settings),
-        **pool_size_kwargs(1, 2, min_size=0),
-        **direct_tls_kwargs(settings.pg_direct_tls, dsn=dsn),
+    # Same per-connection setup on both arms: the fork guard's connection class
+    # and this hook are what make the pool a TaskQ pool, not a bare asyncpg one.
+    per_connection_init = pool_connection_init(
+        label="flows",
+        keepalive=settings.pg_tcp_keepalive,
+        pooler=role_reaches_pooler(settings, direct_role=True),
+        probe_timeout=settings.pg_connect_timeout,
     )
-    try:
+    provider = cli_pg_provider(settings, pg_provider_ref)
+    async with AsyncExitStack() as stack:
+        # Pushed first, so it unwinds last: the pool built through the
+        # provider is down before the credential source is released.
+        if provider is not None:
+            stack.push_async_callback(close_provider_bounded, provider, "flows", CLOSE_TIMEOUT_SECS)
+            pool = await open_within_connect_budget(
+                make_pg_pool_factory(
+                    dsn,
+                    provider,
+                    # Provider-backed pools keep no maintained floor: idle
+                    # connections must recycle onto a fresh credential.
+                    init_size=1,
+                    max_size=2,
+                    pool_min_size=0,
+                    # The admin pool's per-query bound: this CLI runs the same
+                    # engine statements the admin UI does, and TaskQSettings
+                    # carries no dispatcher knob.
+                    command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                    statement_cache_size=stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                    init=per_connection_init,
+                    connection_class=guarded_connection_class(),
+                    direct_tls=settings.pg_direct_tls,
+                    lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+                )(),
+                budget=settings.pg_connect_timeout,
+            )
+        else:
+            pool = await asyncpg.create_pool(
+                dsn,
+                # Same per-query bound and cache treatment as every other
+                # TaskQ-built pool: a black-holed PG must not wedge a flows
+                # command, and the workflow engine's statements are textually
+                # stable, so they belong in the cache.
+                command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                statement_cache_size=stmt_kwargs["statement_cache_size"],
+                max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                init=per_connection_init,
+                connection_class=guarded_connection_class(),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(1, 2, min_size=0),
+                **direct_tls_kwargs(settings.pg_direct_tls, dsn=dsn),
+            )
+        # Registered second, so it unwinds first: the floor probe and the
+        # command body both run inside this scope, and the pool is down before
+        # the provider is released.
+        stack.push_async_callback(close_pool_bounded, pool, "flows", CLOSE_TIMEOUT_SECS)
         await _probe_pg_floor(pool, settings)
         yield pool
-    finally:
-        await close_pool_bounded(pool, "flows", CLOSE_TIMEOUT_SECS)
 
 
 # The cross-run step cache's operator surface (the cache's
@@ -4319,55 +4477,65 @@ def cache_list(
         typer.Option("--address-prefix", help="Only rows whose address starts with this prefix."),
     ] = "",
     limit: Annotated[int, typer.Option("--limit", help="How many rows to show.")] = 50,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """The step cache's rows and the hits' receipts — the cache's
     observability face (the poison-pill door's first half)."""
     if limit < 1:
         typer.echo(f"invalid --limit {limit}: the limit counts rows and must be >= 1", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
-    asyncio.run(_cache_list(settings, address_prefix, limit))
+    asyncio.run(
+        _cache_list(settings, address_prefix, limit, pg_provider_ref=pg_credential_provider)
+    )
 
 
-async def _cache_list(settings: TaskQSettings, address_prefix: str, limit: int) -> None:
+async def _cache_list(
+    settings: TaskQSettings,
+    address_prefix: str,
+    limit: int,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     schema = settings.schema_name
-    conn = await _connect_pg(settings)
-    try:
-        where = ""
-        params: list[Any] = []
-        if address_prefix:
-            where = f"WHERE content_address LIKE ${len(params) + 1}"
-            params.append(address_prefix + "%")
-        rows = await conn.fetch(
-            _cache_row_select_sql(where).format(schema=schema, limit=len(params) + 1),
-            *params,
-            limit,
-        )
-        receipts = await conn.fetch(
-            f"""
-            SELECT id, step_key, metadata->'wf_cache_hit'->>'address' AS address,
-                   metadata->'wf_cache_hit'->>'run_id' AS produced_by,
-                   metadata->'wf_cache_hit'->>'stored_at' AS stored_at
-            FROM "{schema}".jobs
-            WHERE metadata ? 'wf_cache_hit'
-              AND ($1::text = '' OR metadata->'wf_cache_hit'->>'address' LIKE $1)
-            ORDER BY created_at DESC
-            LIMIT $2
-            """,  # noqa: S608
-            address_prefix + "%" if address_prefix else "",
-            limit,
-        )
-    except asyncpg.exceptions.UndefinedTableError:
-        typer.echo(
-            f"the schema {schema!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "wf-cache-list", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-list"
+    ) as conn:
+        try:
+            where = ""
+            params: list[Any] = []
+            if address_prefix:
+                where = f"WHERE content_address LIKE ${len(params) + 1}"
+                params.append(address_prefix + "%")
+            rows = await conn.fetch(
+                _cache_row_select_sql(where).format(schema=schema, limit=len(params) + 1),
+                *params,
+                limit,
+            )
+            receipts = await conn.fetch(
+                f"""
+                SELECT id, step_key, metadata->'wf_cache_hit'->>'address' AS address,
+                       metadata->'wf_cache_hit'->>'run_id' AS produced_by,
+                       metadata->'wf_cache_hit'->>'stored_at' AS stored_at
+                FROM "{schema}".jobs
+                WHERE metadata ? 'wf_cache_hit'
+                  AND ($1::text = '' OR metadata->'wf_cache_hit'->>'address' LIKE $1)
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,  # noqa: S608
+                address_prefix + "%" if address_prefix else "",
+                limit,
+            )
+        except asyncpg.exceptions.UndefinedTableError:
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
+            typer.echo(
+                f"the schema {schema!r} has no workflow tables yet — "
+                f"the surface needs the migrations: run `{remedy}` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
     if not rows and not receipts:
         typer.echo("(no cache rows, no hit receipts)")
@@ -4411,12 +4579,13 @@ def cache_evict(
         bool,
         typer.Option("--yes", help="Delete. Without this flag the command is a DRY RUN."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Evict cache rows — DRY-RUN by default: the command prints what
     WOULD go and touches nothing; pass --yes to delete. The poison-pill
     door: a well-shaped lie at a known address serves every future run
     until TTL — this is the way it comes out early."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     if not (address_prefix or flow or step_key or all_rows):
         typer.echo(
@@ -4435,6 +4604,7 @@ def cache_evict(
             step_key,
             all_rows,
             yes,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -4446,9 +4616,10 @@ async def _cache_evict(
     step_key: str | None,
     all_rows: bool,
     yes: bool,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     schema = settings.schema_name
-    conn = await _connect_pg(settings)
     clauses: list[str] = []
     params: list[Any] = []
 
@@ -4456,67 +4627,71 @@ async def _cache_evict(
         params.append(value)
         return clause.replace("$N", f"${len(params)}")
 
-    try:
-        if all_rows:
-            pass
-        else:
-            if address_prefix:
-                clauses.append(bind("content_address LIKE $N", address_prefix + "%"))
-            if step_key is not None:
-                addresses = await _cache_matching_addresses(
-                    conn, schema, step_key=step_key, flow=None
-                )
-                if not addresses:
-                    typer.echo(
-                        f"no wf_cache_hit receipts name step {step_key!r} — nothing "
-                        "known to evict for it (the receipts are the only address "
-                        "↔ step pairing); use --address-prefix for a manual target",
-                        err=True,
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-evict"
+    ) as conn:
+        try:
+            if all_rows:
+                pass
+            else:
+                if address_prefix:
+                    clauses.append(bind("content_address LIKE $N", address_prefix + "%"))
+                if step_key is not None:
+                    addresses = await _cache_matching_addresses(
+                        conn, schema, step_key=step_key, flow=None
                     )
-                    raise typer.Exit(code=1)
-                placeholders = ", ".join(f"${len(params) + 1 + i}" for i in range(len(addresses)))
-                params.extend(addresses)
-                clauses.append(f"content_address IN ({placeholders})")
-            if flow is not None:
-                clauses.append(bind("run_id = $N::uuid", flow))
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        count_rows = await conn.fetch(
-            f"""
-            SELECT content_address, expires_at > clock_timestamp() AS fresh, run_id
-            FROM "{schema}".wf_step_cache
-            {where}
-            ORDER BY content_address
-            """,  # noqa: S608
-            *params,
-        )
-        if not count_rows:
-            typer.echo("(nothing matches — no rows would be evicted)")
-            return
-        for row in count_rows:
-            state = "fresh" if row["fresh"] else "expired"
-            typer.echo(f"  {row['content_address']}  {state}  produced_by={row['run_id']}")
-        if not yes:
-            typer.echo(
-                f"DRY RUN — {len(count_rows)} row(s) WOULD be evicted; pass --yes to evict them"
+                    if not addresses:
+                        typer.echo(
+                            f"no wf_cache_hit receipts name step {step_key!r} — nothing "
+                            "known to evict for it (the receipts are the only address "
+                            "↔ step pairing); use --address-prefix for a manual target",
+                            err=True,
+                        )
+                        raise typer.Exit(code=1)
+                    placeholders = ", ".join(
+                        f"${len(params) + 1 + i}" for i in range(len(addresses))
+                    )
+                    params.extend(addresses)
+                    clauses.append(f"content_address IN ({placeholders})")
+                if flow is not None:
+                    clauses.append(bind("run_id = $N::uuid", flow))
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            count_rows = await conn.fetch(
+                f"""
+                SELECT content_address, expires_at > clock_timestamp() AS fresh, run_id
+                FROM "{schema}".wf_step_cache
+                {where}
+                ORDER BY content_address
+                """,  # noqa: S608
+                *params,
             )
-            return
-        deleted = await conn.execute(
-            # S608: the schema identifier is the settings boundary the
-            # guard re-checked; the WHERE's values are $-bound.
-            f'DELETE FROM "{schema}".wf_step_cache {where}',  # noqa: S608
-            *params,
-        )
-        typer.echo(f"evicted: {deleted.split('=')[-1]} row(s)")
-    except asyncpg.exceptions.UndefinedTableError:
-        typer.echo(
-            f"the schema {schema!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "wf-cache-evict", CLOSE_TIMEOUT_SECS)
+            if not count_rows:
+                typer.echo("(nothing matches — no rows would be evicted)")
+                return
+            for row in count_rows:
+                state = "fresh" if row["fresh"] else "expired"
+                typer.echo(f"  {row['content_address']}  {state}  produced_by={row['run_id']}")
+            if not yes:
+                typer.echo(
+                    f"DRY RUN — {len(count_rows)} row(s) WOULD be evicted; pass --yes to evict them"
+                )
+                return
+            deleted = await conn.execute(
+                # S608: the schema identifier is the settings boundary the
+                # guard re-checked; the WHERE's values are $-bound.
+                f'DELETE FROM "{schema}".wf_step_cache {where}',  # noqa: S608
+                *params,
+            )
+            typer.echo(f"evicted: {deleted.split('=')[-1]} row(s)")
+        except asyncpg.exceptions.UndefinedTableError:
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
+            typer.echo(
+                f"the schema {schema!r} has no workflow tables yet — "
+                f"the surface needs the migrations: run `{remedy}` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
 
 @flows_app.command("list")
@@ -4524,19 +4699,22 @@ def flows_list(
     limit: Annotated[
         int, typer.Option("--limit", help="How many recent runs to show.")
     ] = _FLOWS_LIST_LIMIT,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Which runs exist, newest first, with their derived statuses."""
     if limit < 1:
-        # TRIO-3: a negative/zero limit is a named refusal (the SQL's
-        # LIMIT clause rejects it as a bare InvalidRowCountInLimitClauseError
-        # traceback otherwise).
+        # A negative/zero limit is a named refusal (the SQL's LIMIT clause
+        # rejects it as a bare InvalidRowCountInLimitClauseError traceback
+        # otherwise).
         typer.echo(f"invalid --limit {limit}: the limit counts runs and must be >= 1", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
-    asyncio.run(_flows_list(settings, limit))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(_flows_list(settings, limit, pg_provider_ref=pg_credential_provider))
 
 
-async def _flows_list(settings: TaskQSettings, limit: int) -> None:
+async def _flows_list(
+    settings: TaskQSettings, limit: int, *, pg_provider_ref: str | None = None
+) -> None:
     from taskq.workflows._cli import (
         FLOW_ROOT_STEP_KEY,
         FlowListRow,
@@ -4555,48 +4733,52 @@ async def _flows_list(settings: TaskQSettings, limit: int) -> None:
     # members never produced.
     ordinary_sql = ordinary_member_predicate("n")
 
-    conn = await _connect_pg(settings, _dsn_of(settings))
-    try:
-        rows = await conn.fetch(
-            f"""
-            WITH runs AS (
-                SELECT id, actor, status, created_at, metadata->>'workflow' AS workflow
-                FROM "{settings.schema_name}".jobs
-                WHERE step_key = '{FLOW_ROOT_STEP_KEY}'
-                ORDER BY created_at DESC
-                LIMIT $1
+    async with cli_pg_connection(
+        settings,
+        dsn=_dsn_of(settings),
+        pg_provider_ref=pg_provider_ref,
+        close_label="flows-list",
+    ) as conn:
+        try:
+            rows = await conn.fetch(
+                f"""
+                WITH runs AS (
+                    SELECT id, actor, status, created_at, metadata->>'workflow' AS workflow
+                    FROM "{settings.schema_name}".jobs
+                    WHERE step_key = '{FLOW_ROOT_STEP_KEY}'
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                )
+                SELECT r.id, r.workflow, r.actor, r.status AS root_status, r.created_at,
+                       n.status AS node_status, n.deps_pending,
+                       n.metadata->>'blocking_reason' AS blocking_reason,
+                       n.step_key,
+                       {absorbed_sql} AS absorbed,
+                       s.id AS hold_id, s.signal_name, s.map_index AS hold_map_index,
+                       s.expires_at AS hold_expires_at
+                FROM runs r
+                LEFT JOIN "{settings.schema_name}".jobs n
+                  ON (n.metadata->>'flow_id')::uuid = r.id
+                 AND n.metadata ? 'flow_id'
+                 AND n.step_key <> '{FLOW_ROOT_STEP_KEY}'
+                 AND {ordinary_sql}
+                LEFT JOIN "{settings.schema_name}".wf_signals s
+                  ON s.workflow_id = r.id AND s.status = 'held' AND s.node_key = n.step_key
+                ORDER BY r.created_at DESC, r.id, n.id
+                """,  # noqa: S608  # Why: only the identifier-validated schema and the constant root key interpolate; the limit is a bound parameter.
+                limit,
             )
-            SELECT r.id, r.workflow, r.actor, r.status AS root_status, r.created_at,
-                   n.status AS node_status, n.deps_pending,
-                   n.metadata->>'blocking_reason' AS blocking_reason,
-                   n.step_key,
-                   {absorbed_sql} AS absorbed,
-                   s.id AS hold_id, s.signal_name, s.map_index AS hold_map_index,
-                   s.expires_at AS hold_expires_at
-            FROM runs r
-            LEFT JOIN "{settings.schema_name}".jobs n
-              ON (n.metadata->>'flow_id')::uuid = r.id
-             AND n.metadata ? 'flow_id'
-             AND n.step_key <> '{FLOW_ROOT_STEP_KEY}'
-             AND {ordinary_sql}
-            LEFT JOIN "{settings.schema_name}".wf_signals s
-              ON s.workflow_id = r.id AND s.status = 'held' AND s.node_key = n.step_key
-            ORDER BY r.created_at DESC, r.id, n.id
-            """,  # noqa: S608  # Why: only the identifier-validated schema and the constant root key interpolate; the limit is a bound parameter.
-            limit,
-        )
-    except asyncpg.exceptions.UndefinedTableError:
-        # TRIO-1: the schema was never migrated — the named remedy, never
-        # a traceback.
-        typer.echo(
-            f"the schema {settings.schema_name!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "flows-list", CLOSE_TIMEOUT_SECS)
+        except asyncpg.exceptions.UndefinedTableError:
+            # The schema was never migrated — the named remedy, never a
+            # traceback.
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
+            typer.echo(
+                f"the schema {settings.schema_name!r} has no workflow tables yet — "
+                f"the surface needs the migrations: run `{remedy}` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
     by_run: dict[Any, dict[str, Any]] = {}
     for row in rows:
@@ -4673,14 +4855,21 @@ def flows_status(
             "versioning-drift line renders.",
         ),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """What happened / where is it blocked / what happens next."""
-    settings = TaskQSettings.load()
-    asyncio.run(_flows_status(settings, run_id, app_ref=app_ref))
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _flows_status(settings, run_id, app_ref=app_ref, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _flows_status(
-    settings: TaskQSettings, run_id: str, *, app_ref: str | None = None
+    settings: TaskQSettings,
+    run_id: str,
+    *,
+    app_ref: str | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows._cli import FlowNodeRow, FlowRunHoldRow, format_flow_status
     from taskq.workflows._sql import WorkflowSql
@@ -4688,9 +4877,14 @@ async def _flows_status(
 
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     wsql = WorkflowSql.build(settings.schema_name)
-    conn = await _connect_pg(settings, _dsn_of(settings))
-    try:
+    async with cli_pg_connection(
+        settings,
+        dsn=_dsn_of(settings),
+        pg_provider_ref=pg_provider_ref,
+        close_label="flows-status",
+    ) as conn:
         root = await conn.fetchrow(
             f"SELECT status, actor, metadata->>'workflow' AS workflow, "  # noqa: S608  # Why: schema identifier-validated above.
             "cancel_requested_at, "
@@ -4702,7 +4896,10 @@ async def _flows_status(
         )
         if root is None:
             typer.echo(f"no run {parsed} (source: jobs where step_key = '__flow__')", err=True)
-            typer.echo("Action: taskq flows list shows the recent runs.", err=True)
+            list_command = append_shell_option(
+                "taskq flows list", PG_CREDENTIAL_PROVIDER_FLAG, effective_provider_ref
+            )
+            typer.echo(f"Action: {list_command} shows the recent runs.", err=True)
             raise typer.Exit(code=1)
         node_rows = await conn.fetch(wsql.workflow_nodes, parsed)
         # The 3am columns ride the engine query — WORKFLOW_NODES_SQL
@@ -4738,8 +4935,6 @@ async def _flows_status(
                 "ORDER BY bucket_name, slot_index",
                 parsed,
             )
-    finally:
-        await close_conn_bounded(conn, "flows-status", CLOSE_TIMEOUT_SECS)
 
     holds_by_key = {row["node_key"]: row for row in held}
     nodes = [
@@ -4828,6 +5023,7 @@ async def _flows_status(
             )
             for row in run_holds
         ],
+        pg_provider_ref=effective_provider_ref,
     ):
         typer.echo(line)
 
@@ -4867,30 +5063,37 @@ def _held_context(run_id: str, signal_row: Any) -> Any:
 @flows_app.command("holds")
 def flows_holds(
     run_id: Annotated[str, typer.Argument(help="The workflow run's id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """What is this run waiting on (the pending HITL holds)."""
     from taskq.workflows._cli import format_holds
     from taskq.workflows.api._hitl import HitlClient
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
+    effective_provider_ref = resolve_provider_ref(
+        pg_credential_provider, settings.pg_credential_provider
+    )
 
     async def run() -> None:
-        async with _flows_pool(settings) as pool:
+        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
             try:
                 holds = await HitlClient(pool, schema=settings.schema_name).list(str(parsed))
             except asyncpg.exceptions.UndefinedTableError:
-                # TRIO-2: the schema never grew the workflow tables — the
-                # named remedy, never the traceback.
+                # The schema never grew the workflow tables — the named remedy,
+                # never the traceback.
+                remedy = _workflow_migration_command(
+                    settings, pg_provider_ref=pg_credential_provider
+                )
                 typer.echo(
                     f"the schema {settings.schema_name!r} has no wf_signals table yet — "
-                    "the holds surface needs the migrations: run `taskq migrate` "
+                    f"the holds surface needs the migrations: run `{remedy}` "
                     "against this database, then retry",
                     err=True,
                 )
                 raise typer.Exit(code=1) from None
-            for line in format_holds(holds, run_id=run_id):
+            for line in format_holds(holds, run_id=run_id, pg_provider_ref=effective_provider_ref):
                 typer.echo(line)
 
     asyncio.run(run())
@@ -4975,7 +5178,13 @@ def _validate_through_gate(
     return dumped
 
 
-async def _workflow_name_of(pool: asyncpg.Pool, schema: str, run_id: UUID) -> tuple[str, str, str]:
+async def _workflow_name_of(
+    pool: asyncpg.Pool,
+    schema: str,
+    run_id: UUID,
+    *,
+    pg_provider_ref: str | None = None,
+) -> tuple[str, str, str]:
     """The run's (workflow name, node_key-source, root status) — the
     minimal root read the write verbs need to address the typed door."""
     root = await pool.fetchval(
@@ -4985,7 +5194,10 @@ async def _workflow_name_of(pool: asyncpg.Pool, schema: str, run_id: UUID) -> tu
     )
     if root is None:
         typer.echo(f"no run {run_id} (source: jobs where step_key = '__flow__')", err=True)
-        typer.echo("Action: taskq flows list shows the recent runs.", err=True)
+        list_command = append_shell_option(
+            "taskq flows list", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+        )
+        typer.echo(f"Action: {list_command} shows the recent runs.", err=True)
         raise typer.Exit(code=1)
     return str(root), "", ""
 
@@ -5006,11 +5218,12 @@ def flows_signal(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Deliver a typed signal to a held node (by run + node)."""
     from taskq.workflows._cli import parse_decision
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
     try:
@@ -5019,7 +5232,17 @@ def flows_signal(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     app_obj = _load_flows_app(app_ref)
-    asyncio.run(_flows_signal(settings, parsed, node, decision, app_obj, reason))
+    asyncio.run(
+        _flows_signal(
+            settings,
+            parsed,
+            node,
+            decision,
+            app_obj,
+            reason,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _flows_signal(
@@ -5029,10 +5252,13 @@ async def _flows_signal(
     decision: dict[str, object],
     app_obj: Any,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         held = [h for h in await client.list(str(run_id)) if h.node_key == node]
         if not held:
@@ -5041,18 +5267,35 @@ async def _flows_signal(
                 "(source: wf_signals rows with status = 'held')",
                 err=True,
             )
-            typer.echo("Action: taskq flows holds shows what IS pending.", err=True)
+            holds_command = append_shell_option(
+                f"taskq flows holds {run_id}",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                effective_provider_ref,
+            )
+            typer.echo(f"Action: {holds_command} shows what IS pending.", err=True)
             raise typer.Exit(code=1)
         if len(held) > 1:
+            resolve_command = append_shell_option(
+                "taskq flows resolve <hold_id> <decision>",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                effective_provider_ref,
+            )
             typer.echo(
                 f"node {node!r} holds {len(held)} signals "
                 f"({', '.join(h.signal_name for h in held)}) — address one BY ID: "
-                "taskq flows resolve <hold_id> <decision>",
+                f"{resolve_command}",
                 err=True,
             )
             raise typer.Exit(code=1)
         hold = held[0]
-        workflow = (await _workflow_name_of(pool, settings.schema_name, run_id))[0]
+        workflow = (
+            await _workflow_name_of(
+                pool,
+                settings.schema_name,
+                run_id,
+                pg_provider_ref=effective_provider_ref,
+            )
+        )[0]
         validated = _validate_through_gate(app_obj, workflow, node, hold.signal_name, decision)
         result = await client.resolve(
             hold.hold_id, validated, reason=reason, principal=_cli_principal()
@@ -5110,11 +5353,12 @@ def flows_resolve(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Reply to a hold BY ID (the reply handle every surface shows)."""
     from taskq.workflows._cli import parse_decision
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     try:
         parsed = UUID(hold_id)
     except ValueError:
@@ -5126,7 +5370,16 @@ def flows_resolve(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     app_obj = _load_flows_app(app_ref)
-    asyncio.run(_flows_resolve(settings, parsed, decision_dict, app_obj, reason))
+    asyncio.run(
+        _flows_resolve(
+            settings,
+            parsed,
+            decision_dict,
+            app_obj,
+            reason,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 @contextlib.contextmanager
@@ -5153,10 +5406,13 @@ async def _flows_resolve(
     decision: dict[str, object],
     app_obj: Any,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         hold = await client.get(str(hold_id))
         if hold is None:
@@ -5166,7 +5422,14 @@ async def _flows_resolve(
                 err=True,
             )
             raise typer.Exit(code=1)
-        root_name = (await _workflow_name_of(pool, settings.schema_name, UUID(hold.run_id)))[0]
+        root_name = (
+            await _workflow_name_of(
+                pool,
+                settings.schema_name,
+                UUID(hold.run_id),
+                pg_provider_ref=effective_provider_ref,
+            )
+        )[0]
         validated = _validate_through_gate(
             app_obj, root_name, hold.node_key, hold.signal_name, decision
         )
@@ -5185,27 +5448,30 @@ def flows_abandon(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Abandon a hold by id (the operator door: the wait fails closed on
     its next drive — the body sees ``Expired``). Timer holds refuse: the
     clock is their only resolver."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     try:
         parsed = UUID(hold_id)
     except ValueError:
         typer.echo(f"invalid hold id (expected a UUID): {hold_id!r}", err=True)
         raise typer.Exit(code=1) from None
-    asyncio.run(_flows_abandon(settings, parsed, reason))
+    asyncio.run(_flows_abandon(settings, parsed, reason, pg_provider_ref=pg_credential_provider))
 
 
 async def _flows_abandon(
     settings: TaskQSettings,
     hold_id: UUID,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         with _handle_flows_write_race(
             f"the hold {hold_id}", "the hold is being abandoned OR resolved/cancelled"
@@ -5220,16 +5486,17 @@ def flows_cancel(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Stop a workflow run (the engine's cancel cascade)."""
     from taskq.workflows import cancel_workflow_run
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
 
     async def run() -> None:
-        async with _flows_pool(settings) as pool:
+        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
             # Distinguish a nonexistent run id from an already-terminal run:
             # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
             exists = await pool.fetchval(
@@ -5274,11 +5541,12 @@ def flows_retry(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Re-run a failed node and re-open its blocked closure."""
     from taskq.workflows import retry_workflow_node
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
 
@@ -5289,7 +5557,7 @@ def flows_retry(
             f"the run {parsed}", "the node is being re-opened OR the run cancelled"
         ):
             try:
-                async with _flows_pool(settings) as pool:
+                async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
                     reopened = await retry_workflow_node(
                         pool,
                         schema=settings.schema_name,
@@ -5316,7 +5584,10 @@ def flows_retry(
                 "'__flow__' is refused; re-run the flow instead of the root node",
                 err=True,
             )
-            typer.echo("Action: taskq flows status shows the node's current state.", err=True)
+            status_command = _command_with_pg_provider(
+                f"taskq flows status {parsed}", settings, pg_credential_provider
+            )
+            typer.echo(f"Action: {status_command} shows the node's current state.", err=True)
             raise typer.Exit(code=1)
 
     asyncio.run(run())
