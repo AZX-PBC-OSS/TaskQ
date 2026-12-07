@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+if TYPE_CHECKING:
+    from taskq.actor import ActorRef
 
 MAX_ACTOR_RETENTION_DAYS: Final[int] = timedelta.max.days
 """Maximum supported ``actor_config.metadata.retention_days`` value."""
@@ -116,3 +119,28 @@ class ActorConfig:
     def __post_init__(self) -> None:
         if "retention_days" in self.metadata:
             normalize_retention_days(self.metadata["retention_days"])
+
+
+def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
+    """The ``ActorConfig`` carrier a registered actor's declaration projects.
+
+    The one construction the worker bootstrap syncs and every test that
+    drives the real declaration-to-row path reuses, so the carrier's
+    field mapping cannot drift between the boot that writes the row and
+    anything that asserts on it.
+    """
+    return ActorConfig(
+        actor=ref.name,
+        max_concurrent=ref.max_concurrent,
+        max_pending=ref.max_pending,
+        queue=ref.queue,
+        result_ttl=ref.result_ttl.total_seconds() if ref.result_ttl is not None else None,
+        metadata=dict(ref.metadata),
+        capacity_owner=ref.capacity_owner,
+        retry_base=ref.retry.base,
+        retry_cap=ref.retry.cap,
+        retry_backoff=ref.retry.backoff,
+        retry_jitter=ref.retry.jitter,
+        max_attempts=ref.retry.max_attempts,
+        retry_kind=ref.retry.kind,
+    )

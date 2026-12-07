@@ -26,8 +26,8 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from taskq._fire_policy import (
     ActorFireConfig,
     ActorFirePolicy,
-    _resolve_max_pending,
     build_fire_enqueue_args,
+    resolve_max_pending,
 )
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
@@ -904,7 +904,7 @@ async def _suppress_policy_collisions(
             continue
         policy = actor_policies.get(plan.actor)
         ac = actor_configs.get(plan.actor)
-        resolved = _resolve_max_pending(
+        resolved = resolve_max_pending(
             ac.max_pending if ac is not None else None,
             policy.max_pending if policy is not None else None,
         )

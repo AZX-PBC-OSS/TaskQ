@@ -42,7 +42,7 @@ from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._reaper import reap_cancelled_child
 from taskq.actor import ActorRef
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import ActorConfig, actor_config_from_ref
 from taskq.actor_config_ops import ActorConfigRow, list_actor_configs
 from taskq.auth import (
     PgCredentialProvider,
@@ -2445,26 +2445,7 @@ async def _main(
             _emit_unconsumed_queue_startup_warnings(
                 settings, actor_registry, _startup_log, stored_queues
             )
-            actor_configs = [
-                ActorConfig(
-                    actor=ref.name,
-                    max_concurrent=ref.max_concurrent,
-                    max_pending=ref.max_pending,
-                    queue=ref.queue,
-                    result_ttl=ref.result_ttl.total_seconds()
-                    if ref.result_ttl is not None
-                    else None,
-                    metadata=dict(ref.metadata),
-                    capacity_owner=ref.capacity_owner,
-                    retry_base=ref.retry.base,
-                    retry_cap=ref.retry.cap,
-                    retry_backoff=ref.retry.backoff,
-                    retry_jitter=ref.retry.jitter,
-                    max_attempts=ref.retry.max_attempts,
-                    retry_kind=ref.retry.kind,
-                )
-                for ref in actor_registry.values()
-            ]
+            actor_configs = [actor_config_from_ref(ref) for ref in actor_registry.values()]
             async with deps.dispatcher_pool.acquire(
                 timeout=settings.dispatcher_command_timeout
             ) as conn:

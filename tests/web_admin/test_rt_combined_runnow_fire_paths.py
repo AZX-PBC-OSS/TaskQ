@@ -275,6 +275,48 @@ def test_run_now_projects_the_declared_fire_policy(
     assert enqueued.metadata == {"cron_schedule_id": str(sid), "singleton": True}
 
 
+class _SingletonCapacityPolicy:
+    """The policy shape existing hosts supplied before deadline fields existed."""
+
+    def __init__(self, *, singleton: bool, max_pending: int | None) -> None:
+        self.singleton = singleton
+        self.max_pending = max_pending
+
+
+def test_run_now_accepts_the_existing_singleton_and_capacity_policy_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adding declaration fields must not break an embedded host's existing
+    policy objects: their singleton and capacity behavior remains intact, and
+    fields they cannot know retain the enqueue defaults."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows(max_pending=None)
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies={"cleanup": _SingletonCapacityPolicy(singleton=True, max_pending=6)},
+    )
+    sid = new_uuid()
+
+    resp = client.post(
+        f"/schedules/{sid}/run",
+        data={"csrf_token": _get_csrf_token(client)},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
+    enqueued = backend.enqueue_calls[0]
+    assert enqueued.max_pending == 6
+    assert enqueued.metadata == {"cron_schedule_id": str(sid), "singleton": True}
+    assert enqueued.priority == 0
+    assert enqueued.start_to_close is None
+    assert enqueued.schedule_to_close_interval is None
+
+
 def test_run_now_request_never_imports_the_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

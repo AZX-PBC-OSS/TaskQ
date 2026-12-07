@@ -80,13 +80,17 @@ class ActorFirePolicy:
 
 
 class ActorFirePolicyLike(Protocol):
-    """The fire-policy shape every server-side fire path reads.
+    """The fire-policy shape every server-side fire path requires.
 
-    :class:`ActorFirePolicy` is the projection this package builds, but a
-    host (and the admin router's ``actor_fire_policies`` mapping in
-    particular) may supply its own object with the same declaration fields.
+    Only ``singleton`` and ``max_pending`` are required: those are the fields
+    the original public Admin mapping accepted, so existing host objects keep
+    working. The builder reads ``priority``, ``start_to_close`` and
+    ``schedule_to_close_interval`` with ``getattr`` defaults when present;
+    :class:`ActorFirePolicy` is the full projection this package builds.
+
     Structural typing keeps that host contract honest without demanding the
-    concrete class.
+    concrete class, and the admin package never has to name a
+    ``taskq.worker`` type.
     """
 
     @property
@@ -94,15 +98,6 @@ class ActorFirePolicyLike(Protocol):
 
     @property
     def max_pending(self) -> int | None: ...
-
-    @property
-    def priority(self) -> int: ...
-
-    @property
-    def start_to_close(self) -> timedelta | None: ...
-
-    @property
-    def schedule_to_close_interval(self) -> timedelta | None: ...
 
 
 def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
@@ -149,7 +144,7 @@ class ActorFireConfig:
     result_ttl_seconds: float | None = None
 
 
-def _resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
+def resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
     """The capacity resolution rule as one pure function: a non-NULL
     operator-stored ``actor_config.max_pending`` wins over the registry
     literal, tightening or loosening it, while a NULL stored value
@@ -193,8 +188,8 @@ def build_fire_enqueue_args(
         retry_kind=parse_retry_kind(config.retry_kind),
         # The actor's declared curve, seeded from the @actor literal
         # (migration 01.00.18); NULL rows keep the enqueue defaults.
-        retry_base=config.retry_base or defaults.base,
-        retry_cap=config.retry_cap or defaults.cap,
+        retry_base=(config.retry_base if config.retry_base is not None else defaults.base),
+        retry_cap=(config.retry_cap if config.retry_cap is not None else defaults.cap),
         retry_backoff=(
             config.retry_backoff
             if config.retry_backoff in ("exponential", "linear", "fixed")
@@ -202,14 +197,17 @@ def build_fire_enqueue_args(
         ),
         retry_jitter=(config.retry_jitter if config.retry_jitter is not None else defaults.jitter),
         scheduled_at=scheduled_at,
-        priority=policy.priority if policy is not None else 0,
-        max_pending=_resolve_max_pending(
+        # The original host-supplied policy shape carried only singleton and
+        # max_pending; its existing objects keep working with the new fields
+        # left at their enqueue defaults.
+        priority=getattr(policy, "priority", 0) if policy is not None else 0,
+        max_pending=resolve_max_pending(
             config.max_pending, policy.max_pending if policy is not None else None
         ),
         schedule_to_close_interval=(
-            policy.schedule_to_close_interval if policy is not None else None
+            getattr(policy, "schedule_to_close_interval", None) if policy is not None else None
         ),
-        start_to_close=policy.start_to_close if policy is not None else None,
+        start_to_close=getattr(policy, "start_to_close", None) if policy is not None else None,
         result_ttl=(
             timedelta(seconds=config.result_ttl_seconds)
             if config.result_ttl_seconds is not None

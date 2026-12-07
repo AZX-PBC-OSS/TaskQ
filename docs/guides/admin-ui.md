@@ -597,24 +597,22 @@ Advances `next_fire_at` to the next computed fire time after the current one. Re
 
 ### `POST /admin/schedules/{schedule_id}/run`
 
-Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, and `retry_kind`. Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
+Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, `retry_kind`, the retry curve, the stored `max_pending` cap, and `result_ttl`. When the router is wired with the actor registry (`actor_fire_policies`, the table row under [`create_router()`](#create_router-embedding-in-your-own-fastapi-app)), the fire also carries the declaration's `priority`, `start_to_close`, the `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` stamp — the same projection a cron fire builds (see the warning below). Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
 
-!!! warning "Singleton parity needs the actor registry in the admin process"
-    The stored `actor_config` row cannot carry code-declared actor flags, so
-    the run-now fire path cannot know from the database alone that an actor
-    declares `singleton=True`. Pass the worker's fire-policy mapping to
-    `create_router(..., actor_fire_policies=...)` (the same mapping the cron
-    tick uses) whenever the admin app is mounted in a process that has the
-    actor registry: with it, run-now stamps `metadata["singleton"]` exactly
-    like client and cron fires, resolves the stored-vs-registry
-    `max_pending` cap by the same rule, and a fire that collides with a live
-    singleton job redirects naming the collision. Without it (a standalone
-    admin process with no registry), a run-now fire stamps no singleton
-    flag: the row is invisible to the `jobs_singleton_uniq` index and to
-    later singleton preflights for the actor's lifetime, so the
-    "at most one active job" contract is not enforced on that fire. Prefer
-    disabling run-now in a standalone admin process when any scheduled actor
-    is singleton.
+!!! warning "Fire defaults need the actor registry in the admin process"
+    The stored `actor_config` row cannot carry code-declared actor fields, so the run-now fire
+    path cannot know them from the database alone. Pass the worker's fire-policy mapping to
+    `create_router(..., actor_fire_policies=...)` (the same mapping the cron tick uses)
+    whenever the admin app is mounted in a process that has the actor registry: with it,
+    run-now fires carry the declaration's `priority`, `start_to_close`, and
+    `schedule_to_close_interval`, stamp `metadata["singleton"]` exactly like client and cron
+    fires, and resolve the stored-vs-registry `max_pending` cap by the same rule; a fire that
+    collides with a live singleton job redirects naming the collision. Without it (a standalone
+    admin process with no registry), a run-now fire uses the stored row alone: no priority, no
+    declared timeouts, and no singleton stamp — the row is invisible to the
+    `jobs_singleton_uniq` index and to later singleton preflights for the actor's lifetime, so
+    the "at most one active job" contract is not enforced on that fire. Prefer disabling run-now
+    in a standalone admin process when any scheduled actor is singleton.
 
 !!! warning "Per-process cooldown, not distributed"
     The run-now cooldown is tracked in-process (`asyncio` loop time), not in
@@ -1078,6 +1076,7 @@ bundle = create_router(
     auth_dependency=None,  # pass a FastAPI dependency callable to protect all routes
     base_path="/admin",
     backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
+    actor_fire_policies=None,  # pass {actor name: its declared fire defaults} so run-now inherits them (see the table below)
     include_in_schema=False,  # default: keep admin HTML/SSE/progress routes out of host /openapi.json
     redirect_bare_prefix=False,  # set True when mounting ahead of an SPA catch-all (/{full_path:path})
 )
@@ -1091,6 +1090,7 @@ bundle = create_router(
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through the shared read-only PostgreSQL adapter over `pg_pool`, which implements only the three reads those pages use. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
+| `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to any object carrying that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the standalone-admin residual described on the run-now endpoint above. |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 

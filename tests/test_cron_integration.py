@@ -15,12 +15,15 @@ import pytest
 
 from taskq._ids import new_base62, new_uuid
 from taskq._json import dumps_str, loads
+from taskq.actor import actor
+from taskq.actor_config import actor_config_from_ref
 from taskq.backend._protocol import Backend
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
 from taskq.constants import cron_commit_gate_channel, schema_lock_name
 from taskq.cron import compute_next_fire_after
+from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import _create_worker
 from taskq.testing.otel import setup_tracer
@@ -1606,6 +1609,211 @@ async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
             ), "the stored result TTL reached the row, anchored to the fire"
             metadata = _jsonb_to_dict(row["metadata"])
             assert metadata == {"cron_schedule_id": str(schedule_id)}
+
+
+# ── One declaration, every fire path (assembled cross-path parity) ───────
+
+
+# America/New_York's 2025 fall-back: local 01:30 occurs at both 05:30Z and
+# 06:30Z, the daily expression's due slot that makes an ``allof`` schedule
+# fire the primary and the twin in one tick. Anchored to the schedule row's
+# own ``next_fire_at`` with a catch-up window covering it (the established
+# shape of ``test_allof_twin_preserves_complete_fire_defaults`` above), so
+# the scenario does not re-arm with the wall calendar.
+_FALLBACK_PRE_2025_UTC = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)
+_FALLBACK_SECOND_2025_UTC = datetime(2025, 11, 2, 6, 30, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_one_declaration_feeds_cron_allof_twin_and_admin_run_now_identically(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The assembled pin: ONE real ``@actor(...)`` declaration, synced by the
+    real startup path and projected once, fires through the cron tick (its
+    immediate slot and the DST ``allof`` twin) and a registry-wired admin
+    run-now against real Postgres, and every persisted job row agrees on the
+    queue, priority, ``max_attempts``, retry kind and curve, ``start_to_close``,
+    payload, and the schedule provenance stamp.
+
+    The deadline columns are the one thing separate enqueues may not share:
+    each is asserted relative to ITS OWN enqueue's DB clock (the interval,
+    not an absolute instant, is the contract), so the assertion is immune to
+    the separate statement clocks of the tick and the run-now enqueue.
+    """
+    pytest.importorskip("fastapi")
+    import httpx
+    from fastapi import FastAPI
+
+    from taskq._fire_policy import project_actor_fire_policy
+    from taskq.testing.actor import EmptyPayload
+    from taskq.web.admin import create_router, setup_admin_state
+    from taskq.worker.startup import sync_actor_config
+
+    # The admin router reads its gates from settings at create_router time.
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    # httpx, like a browser, will not store a Secure cookie over http://testserver.
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+
+    @actor(
+        name="parity_actor",
+        queue="parity_queue",
+        priority=7,
+        max_pending=9,
+        start_to_close=timedelta(minutes=3),
+        result_ttl=timedelta(seconds=900),
+        retry=RetryPolicy(
+            kind="indefinite",
+            max_attempts=4,
+            time_budget=timedelta(hours=2),
+            base=timedelta(seconds=90),
+            cap=timedelta(minutes=30),
+            backoff="linear",
+            jitter=0.1,
+        ),
+    )
+    async def parity_actor(payload: EmptyPayload) -> None:
+        pass
+
+    ref = parity_actor
+    policy = project_actor_fire_policy(ref)
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                "TASKQ_CRON_CATCH_UP_WINDOW": "P3650D",
+            }
+        )
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            # The startup path itself: the same carrier construction the
+            # worker bootstrap runs, through the real sync.
+            await sync_actor_config(conn, [actor_config_from_ref(ref)], schema=schema)
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                ref.name,
+                cron_expr="30 1 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=_FALLBACK_PRE_2025_UTC,
+                metadata={"static_payload": {"source": "parity"}},
+            )
+
+        # The bootstrap's projection, verbatim: one map handed to the tick.
+        tick_policies = {ref.name: policy}
+        clock_before_tick = await deps.dispatcher_pool.fetchval("SELECT clock_timestamp()")
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            await tick_cron(
+                conn,
+                settings,
+                backend,
+                schema,
+                worker_id,
+                actor_policies=tick_policies,
+            )
+        clock_after_tick = await deps.dispatcher_pool.fetchval("SELECT clock_timestamp()")
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            tick_rows = await conn.fetch(
+                f"SELECT id, status, scheduled_at, queue, priority, max_attempts, "
+                f"retry_kind, retry_base_seconds, retry_cap_seconds, retry_backoff, "
+                f"retry_jitter, start_to_close, schedule_to_close, result_expires_at, "
+                f"payload, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
+                ref.name,
+            )
+
+        assert len(tick_rows) == 2, "the due slot is the fall-back overlap: tick + allof twin"
+        twin, primary = tick_rows[0], tick_rows[1]
+        assert twin["scheduled_at"] == _FALLBACK_SECOND_2025_UTC, (
+            "the twin is enqueued at the repeated hour's second occurrence"
+        )
+
+        # The deadline interval anchored to the tick's own enqueue statement:
+        # the enqueue's clock ran between the two reads, so the stamped
+        # deadline must land inside the window the reads bound, exactly.
+        schedule_to_close_interval = timedelta(hours=2)
+        result_ttl = timedelta(seconds=900)
+        for row in tick_rows:
+            assert clock_before_tick + schedule_to_close_interval <= row["schedule_to_close"]
+            assert row["schedule_to_close"] <= clock_after_tick + schedule_to_close_interval
+            assert clock_before_tick + result_ttl <= row["result_expires_at"]
+            assert row["result_expires_at"] <= clock_after_tick + result_ttl
+
+        bundle = create_router(
+            deps.dispatcher_pool,
+            schema=schema,
+            backend=backend,
+            base_path="/admin",
+            actor_fire_policies={ref.name: policy},
+        )
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            follow_redirects=False,
+        ) as client:
+            await client.get("/admin/schedules")
+            resp = await client.post(
+                f"/admin/schedules/{schedule_id}/run",
+                data={"csrf_token": client.cookies.get("taskq_csrf_token", "")},
+            )
+        assert resp.status_code == 303, f"run-now refused: {resp.status_code}"
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            run_now_rows = await conn.fetch(
+                f"SELECT status, scheduled_at, queue, priority, max_attempts, "
+                f"retry_kind, retry_base_seconds, retry_cap_seconds, retry_backoff, "
+                f"retry_jitter, start_to_close, schedule_to_close, result_expires_at, "
+                f"payload, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 AND id <> ALL($2)',
+                ref.name,
+                [row["id"] for row in tick_rows],
+            )
+
+        assert len(run_now_rows) == 1, "run-now enqueued exactly one further fire"
+        run_now = run_now_rows[0]
+        assert run_now["status"] == "pending", "run-now is immediate, server-stamped"
+        # The run-now row's deadlines, anchored to its own enqueue clock (the
+        # statement stamps scheduled_at and both deadlines from the same
+        # clock): the interval is the contract, not an absolute instant.
+        deadline_tolerance = timedelta(seconds=1)
+        assert (
+            abs(
+                (run_now["schedule_to_close"] - run_now["scheduled_at"])
+                - schedule_to_close_interval
+            )
+            <= deadline_tolerance
+        )
+        assert abs((run_now["result_expires_at"] - run_now["scheduled_at"]) - result_ttl) <= (
+            deadline_tolerance
+        )
+
+        # The assembled contract: every row, all three fire paths, one agreement.
+        for row in (twin, primary, run_now):
+            assert row["queue"] == "parity_queue"
+            assert row["priority"] == 7
+            assert row["max_attempts"] == 4
+            assert row["retry_kind"] == "indefinite"
+            assert row["retry_base_seconds"] == 90.0
+            assert row["retry_cap_seconds"] == 1800.0
+            assert row["retry_backoff"] == "linear"
+            assert row["retry_jitter"] == 0.1
+            assert row["start_to_close"] == timedelta(minutes=3)
+            assert _jsonb_to_dict(row["payload"]) == {"source": "parity"}
+            assert _jsonb_to_dict(row["metadata"]) == {"cron_schedule_id": str(schedule_id)}
 
 
 # ── The due-check is statement time, not the tick transaction's start ────

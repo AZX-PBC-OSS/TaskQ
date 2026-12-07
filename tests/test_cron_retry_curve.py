@@ -89,6 +89,24 @@ def test_a_null_stored_curve_keeps_the_enqueue_defaults() -> None:
     assert args.retry_jitter == defaults["retry_jitter"]
 
 
+def test_a_zero_stored_curve_is_not_mistaken_for_null() -> None:
+    """Only NULL selects the enqueue defaults. Zero intervals are valid on
+    legacy or operator-corrected rows, and the retry writes floor their delays;
+    replacing the stored values would silently change that contract."""
+    args = _fire(
+        ActorFireConfig(
+            queue="default",
+            max_attempts=5,
+            retry_kind="transient",
+            retry_base=timedelta(0),
+            retry_cap=timedelta(0),
+        )
+    )
+
+    assert args.retry_base == timedelta(0)
+    assert args.retry_cap == timedelta(0)
+
+
 def test_the_null_curve_fallback_matches_enqueue_defaults_exactly() -> None:
     """The NULL-curve constants must equal EnqueueArgs's own defaults: a
     default change there fails here instead of drifting the server-side fire

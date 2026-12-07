@@ -306,9 +306,12 @@ async def reindex_bucket(payload: Payload) -> None: ...
 - **There is no opt-*out*.** The precedence chain is per-enqueue > `@actor(...)` >
   `TASKQ_DEFAULT_START_TO_CLOSE`. An actor that needs to run longer than the worker default must
   declare its own larger `start_to_close`; declaring `None` falls through to the worker default.
-  Cron fires and admin "run now" currently do not propagate per-actor `start_to_close`
-  (or `schedule_to_close_interval`); only the fleet-wide `TASKQ_DEFAULT_START_TO_CLOSE`
-  protects those paths.
+  Server-side fires inherit the declared value: cron fires (DST `allof` twins included) and a
+  registry-wired admin "run now" carry the per-actor `start_to_close` and the `kind="indefinite"`
+  budget's `schedule_to_close_interval` exactly like a client enqueue. The one residual: a
+  standalone admin process (no registry passed to `create_router(actor_fire_policies=...)`, see
+  [admin-ui.md](admin-ui.md)) cannot know the code declaration, so its run-now fires are the one
+  path that falls through to the fleet-wide default.
 - **A timed-out attempt consumes budget.** `attempt` is incremented at dispatch, so a
   `start_to_close` timeout counts against `max_attempts` exactly like a raised exception.
 - **Sync actors are not stopped by `start_to_close`.** `def` actors run via `asyncio.to_thread`;
@@ -1112,13 +1115,27 @@ every trigger, not just one.
 
 - **`scheduled_at` is timezone-aware only** (naive datetimes raise), and promotion runs on the
   leader's ~1 s tick; that's your timing precision.
+- **A cron fire inherits the actor's full enqueue contract.** The stored `actor_config` row is
+  authoritative for the queue, `max_attempts`, retry kind and curve, the stored `max_pending`
+  cap, and `result_ttl`; the declaration supplies `priority`, `start_to_close`, the
+  `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` flag — the same
+  values a client enqueue stamps, DST `allof` twins included. Admin "run now" builds its fire
+  from the same projection when the admin process is wired with the actor registry
+  (`create_router(actor_fire_policies=...)`); standalone (no registry) it inherits the stored
+  row only. See [cron.md](cron.md#singleton-and-max_pending-interaction) and
+  [admin-ui.md](admin-ui.md).
 - **Cron fires on schedule regardless of the previous fire.** A cron actor slower than its
   cadence piles up overlapping runs. Overlap suppression options:
     - `singleton=True` on the actor: a fire landing while the previous fire is still
       active is **suppressed, not failed**: no `consecutive_failures` strike, no
       auto-disable. Safe for actors that routinely outrun their cadence.
-    - `identity_key` on the schedule + `unique_for` on the actor: fires inside the window dedup
-      silently (no strike). The window must cover the cadence, and it single-flights the *root*
+    - `identity_key` on the schedule + `unique_for` on the actor: this pairs the schedule's
+      identity with the actor's dedup window, but the window's preflight is a **single-enqueue**
+      mechanism — an on-demand `enqueue(..., identity_key=...)` inside the window returns the
+      recent fire's job (`was_existing=True`, no duplicate work), while the tick itself is a bulk
+      dispatch and does not run the `unique_for` preflight, so consecutive cron fires are never
+      deduped by it and this is **not** an overlap suppression. Size the window to cover the
+      cadence for the on-demand direction to be useful, and note it single-flights the *root*
       only (see the dedup rule above).
     - An app-level running-run guard is the option that survives a chain whose
       runs outlast every suppression window: it checks the previous run's live
@@ -1139,8 +1156,9 @@ every trigger, not just one.
   `cron schedule auto-disabled` log line (`kind="cron_fire"`; `cron.auto_disabled` is only an
   OTel span event, not a log event); a silently-disabled schedule is an outage with one log line.
 - Give cron actors a `start_to_close`: an unbounded cron actor that hangs holds its queue.
-  Note cron fires currently do not propagate per-actor `start_to_close` (only the fleet-wide
-  `TASKQ_DEFAULT_START_TO_CLOSE` applies), so the safety net above is what protects cron.
+  Cron fires carry the declared per-actor value (and an `indefinite` budget's
+  `schedule_to_close_interval`) onto every fired row, twins included; the fleet-wide
+  `TASKQ_DEFAULT_START_TO_CLOSE` remains the net for actors that declare none.
 
 ### The recurring run's display identity (a recipe)
 
@@ -1747,8 +1765,9 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
 - [ ] **Queue modes**: `round_robin` + `fairness_key` set where tenants share queues; priorities
       assigned to latency-sensitive actors
 - [ ] **Cron**: every schedule registered by this deploy still intended; actors have
-      `start_to_close` (note cron fires currently ignore per-actor values; the fleet-wide
-      `TASKQ_DEFAULT_START_TO_CLOSE` is what protects cron); overlap strategy chosen with its
+      `start_to_close` (cron fires and registry-wired run-now carry the declared value; a
+      standalone admin process without the registry falls back to the fleet-wide
+      `TASKQ_DEFAULT_START_TO_CLOSE`); overlap strategy chosen with its
       trap understood
       ([§5: Cron](#cron-and-scheduled-workloads))
 - [ ] **Connection budget**: computed for the target fleet size against `max_connections`
