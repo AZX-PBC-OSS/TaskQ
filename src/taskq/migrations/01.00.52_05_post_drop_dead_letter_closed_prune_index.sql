@@ -1,0 +1,49 @@
+-- Retire the closed-episode prune index the two-arm prune supersedes.
+-- Forward-only; there is no down migration. To revert, recreate it with the
+-- definition below. The literal "{schema}" token is substituted at apply time
+-- by the migration runner.
+--
+-- WHY. 01.00.48_01's dead_letter_entries_closed_prune_idx served the
+-- 01.00.48 prune, which deleted any aged closed episode. 01.00.52_04
+-- replaces it with two candidate indexes that separate ready rows from
+-- rows still awaiting a hot-jobs verdict, so the old key has no reader left.
+-- Keeping it would cost an extra index entry on every episode close for the
+-- life of the schema.
+--
+-- WHY --phase post, AND WHY PAIRED WITH 01.00.52_05:pre. A schema that has
+-- only applied the pre phase is the rolling-deploy window, and an old leader
+-- still runs the 01.00.48 prune statement, which needs this index. Dropping
+-- it there would turn that leader's bounded window into a sequential scan of
+-- the closed population - a statement-timeout loop for the length of the
+-- roll. Pairing the drop at the same version as the pre-phase trigger install
+-- makes the runner's same-version pre-before-post rule (src/taskq/migrate.py)
+-- refuse `migrate up --phase post` until 01.00.52_05:pre has applied, so the
+-- drop can only run after the whole pre phase is in place.
+--
+-- ── Why CONCURRENTLY, and why the no-transaction directive ──
+-- A plain DROP INDEX takes ACCESS EXCLUSIVE on dead_letter_entries, queues
+-- behind every in-flight statement and blocks all later ones. DROP INDEX
+-- CONCURRENTLY takes ShareUpdateExclusive instead, waits only on the
+-- transactions holding a lock on the table or index (never on old snapshots),
+-- and never blocks writers. Unlike a concurrent CREATE, that wait does not
+-- form the advisory-lock deadlock the transactional files avoid (01.00.44_02
+-- carries the measurement and the derivation), which is why the
+-- no-transaction directive is reserved for concurrent DROPs.
+--
+-- The file is a single statement, so nothing earlier can commit
+-- independently. An interrupted concurrent drop can leave an INVALID index;
+-- IF EXISTS drops that debris cleanly on the next run, so the file is
+-- idempotent.
+--
+-- OPS NOTE (locks): the runner applies no lock_timeout to no-transaction
+-- files, so the wait for lock holders is unbounded - it ends when whoever
+-- holds the lock does. It never blocks writers; it only delays this
+-- migration's completion, and a restart re-executes it.
+--
+-- Revert DDL:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_prune_idx
+--       ON "{schema}".dead_letter_entries (closed_at)
+--       WHERE state <> 'open';
+-- taskq:no-transaction
+
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_closed_prune_idx;

@@ -128,7 +128,14 @@ the raw client does not carry: the lifecycle (`open()` / `close()`),
 shows `tq.some_method(...)`, the call works on both faces unless it is
 one of those.
 
-`tq.retry_job(job_id)` re-pends a terminal vanilla job. A workflow graph node or
+`tq.retry_job(job_id)` re-pends a terminal vanilla job. It returns `False`,
+leaving the row terminal, when the job already has a **redriven** dead-letter
+episode: the redrive clone is the re-run, and re-pending the source as well
+would execute the same work twice. A refusal that leaves an existing source's
+episode open does not itself engage this guard; `not_open` after an earlier
+successful redrive is different, because that `redriven` episode still owns
+the source's re-run. A redriven *clone* that later fails is retried like any
+other job. A workflow graph node or
 the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and
 the retry door that owns it (`retry_workflow_node` / `taskq flows retry <run_id>
 <node_key>`). That door re-arms only a `failed` node in a non-cancelled run;
@@ -1643,7 +1650,11 @@ entry (the read is open-set scoped, so no empty-filter guard applies), and `curs
 previous page returned in `DeadLetterPage.next_cursor` — page until it comes back `None`. Closed
 episodes are history while retained: read one with `get_dead_letter`, which answers `None` when no
 episode with that id remains — either because it never existed or because `dlq_prune` deleted a
-closed episode after its retention window.
+closed episode after its retention window. That window is a prune-*readiness* rule, not just an
+age: `discarded` and `source_reopened` episodes go once aged, while a `redriven` episode is kept
+for as long as its source job is still in hot `jobs` — it is the record `retry_job` reads to refuse
+re-pending that source — and is deleted on a following sweep once the source is archived or
+deleted.
 
 **`DeadLetterFilter`** (frozen dataclass; every field optional) — `actor`, `queue`, `error_class`,
 `dlq_reason`, `owner_kind` (`vanilla` / `workflow_node`), `source_job_id`. The same predicate set
@@ -1661,7 +1672,11 @@ which falls back to `jobs_archive`.
 payload, tags and retry settings; `max_attempts` defaults to the actor's stored ceiling, and
 `time_budget` replaces the source's deadline — without it the source's deadline is kept unless it
 has already elapsed). The source row stays terminal, and the episode closes as `redriven` with the
-clone linked in `redriven_job_id`. `request_id` is the idempotency token for a single redrive:
+clone linked in `redriven_job_id`. **The clone is the re-run:** while the episode is `redriven`,
+`retry_job(source_job_id)` returns `False` and leaves the source terminal (the Admin UI answers
+`409`, the CLI exits non-zero), so the same non-idempotent work cannot be pending twice. The clone
+itself is an ordinary job — if it fails, its own episode is opened and retrying it works normally.
+`request_id` is the idempotency token for a single redrive:
 replaying it returns `already_redriven` with the recorded clone. On a bulk run it is recorded as
 audit provenance only. `redrive_dead_letters` examines up to `limit` entries in bounded committed
 batches of `batch_size`. A completed call returns one `RedriveOutcome` per examined entry; an

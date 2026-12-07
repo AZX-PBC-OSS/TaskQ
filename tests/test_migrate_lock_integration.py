@@ -180,6 +180,153 @@ async def test_locked_apply_leaves_the_triage_indexes_valid(pg_dsn: str) -> None
             await cleanup.close()
 
 
+async def test_prune_readiness_round_holds_the_mixed_fleet_window_until_post(pg_dsn: str) -> None:
+    """The prune-readiness round's phases are ordered and each is idempotent.
+
+    A schema below 01.00.52 refuses the post-phase index retirement until its
+    pre-phase counterpart is applied; the pre phase leaves the superseded
+    closed-episode index VALID beside the two new candidate indexes and the
+    three readiness triggers enabled; only the post phase retires it.
+    """
+    schema = "lock_dlq_prune_readiness"
+    try:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            await migrate_mod.apply_pending(conn, schema=schema, target="01.00.51_06")
+
+            with pytest.raises(
+                ValueError,
+                match=r"01\.00\.52_05:post cannot be applied before its pre-phase "
+                r"counterpart 01\.00\.52_05:pre",
+            ):
+                await migrate_mod.apply_pending(conn, schema=schema, phase="post")
+
+            await migrate_mod.apply_pending(conn, schema=schema, phase="pre")
+            indexes = await conn.fetch(
+                """
+                SELECT i.relname AS name, ix.indisvalid AS valid
+                FROM pg_index ix
+                JOIN pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1 AND i.relname = ANY($2::text[])
+                """,
+                schema,
+                [
+                    "dead_letter_entries_closed_ready_prune_idx",
+                    "dead_letter_entries_redriven_unverified_prune_idx",
+                    "dead_letter_entries_closed_prune_idx",
+                ],
+            )
+            assert {str(row["name"]) for row in indexes} == {
+                "dead_letter_entries_closed_ready_prune_idx",
+                "dead_letter_entries_redriven_unverified_prune_idx",
+                "dead_letter_entries_closed_prune_idx",
+            }, (
+                "the pre phase must leave the old index standing beside the new "
+                f"ones for the rolling-deploy window: {[dict(r) for r in indexes]}"
+            )
+            assert all(bool(row["valid"]) for row in indexes), [dict(r) for r in indexes]
+
+            triggers = await conn.fetch(
+                """
+                SELECT t.tgname AS name, t.tgenabled::text AS enabled
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND t.tgname = ANY($2::text[])
+                """,
+                schema,
+                [
+                    "dead_letter_source_deleted_unblock",
+                    "dead_letter_redriven_hot_source_stamp",
+                    "dead_letter_redriven_hot_delete_guard",
+                ],
+            )
+            assert {str(row["name"]) for row in triggers} == {
+                "dead_letter_source_deleted_unblock",
+                "dead_letter_redriven_hot_source_stamp",
+                "dead_letter_redriven_hot_delete_guard",
+            }
+            assert all(str(row["enabled"]) == "O" for row in triggers), [dict(r) for r in triggers]
+
+            applied_post = await migrate_mod.apply_pending(conn, schema=schema, phase="post")
+            assert "01.00.52_05:post" in {migration.key for migration in applied_post}
+            retired = await conn.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_class i
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1 AND i.relname = 'dead_letter_entries_closed_prune_idx'
+                """,
+                schema,
+            )
+            assert retired == 0, "the post phase retires the superseded prune index"
+            assert await migrate_mod.apply_pending(conn, schema=schema, phase="post") == []
+        finally:
+            await conn.close()
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_locked_apply_installs_the_dead_letter_retry_guard(pg_dsn: str) -> None:
+    """The startup path installs 01.00.52_01/_02 cleanly and idempotently:
+    the redriven-episode index is VALID and the guard trigger is enabled."""
+    schema = "lock_dlq_retry_guard"
+    try:
+        applied = await migrate_mod.apply_pending_locked(pg_dsn, schema=schema)
+        assert {"01.00.52_01:pre", "01.00.52_02:pre"} <= {m.key for m in applied}
+
+        probe = await asyncpg.connect(pg_dsn)
+        try:
+            index = await probe.fetchrow(
+                """
+                SELECT ix.indisvalid AS valid, ix.indisready AS ready,
+                       pg_get_indexdef(ix.indexrelid) AS ddl
+                FROM pg_index ix
+                JOIN pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_namespace n ON n.oid = i.relnamespace
+                WHERE n.nspname = $1
+                  AND i.relname = 'dead_letter_entries_redriven_source_idx'
+                """,
+                schema,
+            )
+            trigger = await probe.fetchrow(
+                """
+                SELECT t.tgenabled::text AS enabled
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1
+                  AND c.relname = 'jobs'
+                  AND t.tgname = 'dead_letter_source_retry_guard'
+                """,
+                schema,
+            )
+        finally:
+            await probe.close()
+
+        assert index is not None, "the locked apply left no redriven-episode index"
+        assert index["valid"] is True and index["ready"] is True
+        assert "WHERE (state = 'redriven'::text)" in str(index["ddl"])
+        assert trigger is not None, "the locked apply left no retry guard trigger"
+        assert trigger["enabled"] == "O"
+
+        rerun = await migrate_mod.apply_pending_locked(pg_dsn, schema=schema)
+        assert rerun == []
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
 async def _wait_for_a_waiter(monitor: asyncpg.Connection, relname: str) -> None:
     """Block until some session is queued for a lock on *relname*."""
     async with asyncio.timeout(10):

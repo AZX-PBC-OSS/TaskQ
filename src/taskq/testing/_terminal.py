@@ -796,6 +796,17 @@ async def _retry_job(self: "InMemoryBackend", job_id: JobId) -> bool:
     # would discard its place in the dispatch order.
     if row is None or row.status in ("running", "pending", "scheduled"):
         return False
+    # A 'redriven' episode means a clone of this row is already live: the
+    # redrive left the source terminal, so re-pending it would run the same
+    # non-idempotent work twice. The production backend arbitrates this in
+    # the database (migration 01.00.52_02's dead_letter_source_retry_guard);
+    # the twin must refuse the same call without relying on the episode
+    # still being open.
+    if any(
+        entry.state == "redriven" and entry.source_job_id == job_id
+        for entry in self._dead_letters.values()
+    ):
+        return False
     # Monotonic attempt with the ceiling raised just enough to open
     # the budget gates, mirroring the PG statement's
     # least(greatest(max_attempts, attempt + 1), 32767): the attempt

@@ -39,6 +39,7 @@ from taskq.worker.deps import WorkerDeps
 __all__ = [
     "DEAD_LETTER_GAUGES",
     "PASS_MARKER",
+    "bind_counter",
     "bind_gauges",
     "has_event",
     "leading_deps",
@@ -78,6 +79,16 @@ _GAUGES: dict[str, tuple[str, str, str]] = {
         "s",
         "_observe_dead_letter_oldest_age",
     ),
+    "taskq.jobs.dead_letter_prune_backlog": (
+        "_dead_letter_prune_backlog_gauge",
+        "1",
+        "_observe_dead_letter_prune_backlog",
+    ),
+    "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds": (
+        "_dead_letter_oldest_prune_eligible_age_gauge",
+        "s",
+        "_observe_dead_letter_oldest_prune_eligible_age",
+    ),
     "taskq.queue.depth": ("_queue_depth_gauge", "1", "_observe_queue_depth"),
 }
 
@@ -110,6 +121,27 @@ def bind_gauges(monkeypatch: pytest.MonkeyPatch, *names: str) -> InMemoryMetricR
                 name=name, unit=unit, callbacks=[getattr(otel_mod, callback)]
             ),
         )
+    return reader
+
+
+def bind_counter(
+    monkeypatch: pytest.MonkeyPatch, attribute: str, name: str, *, unit: str = "1"
+) -> InMemoryMetricReader:
+    """Serve one module-level counter on a private reader, over the emit path.
+
+    The counter singletons are created at import time from the global
+    provider; rebinding the module attribute (the same seam ``bind_gauges``
+    swaps gauge objects through) puts the emit site's adds on the test's
+    own reader.
+    """
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter(
+        obs_mod.INSTRUMENTATION_NAME,
+        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: mirrors the counter registration's instrumentation identity.
+    )
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    otel_mod.set_otel_enabled(True)
+    monkeypatch.setattr(otel_mod, attribute, meter.create_counter(name, unit=unit))
     return reader
 
 

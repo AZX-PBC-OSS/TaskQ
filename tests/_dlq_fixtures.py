@@ -11,6 +11,7 @@ which a public backend method exposes directly.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -222,20 +223,30 @@ async def age_closed_episodes(
     schema: str,
     *,
     age: timedelta,
+    dead_letter_ids: Sequence[UUID] | None = None,
 ) -> None:
-    """Move every CLOSED episode's ``closed_at`` *age* into the past.
+    """Move CLOSED episodes' ``closed_at`` *age* into the past.
 
     The retention prune compares ``closed_at`` against the database clock; an
     episode closed by a real operator action carries "now", so a suite that
     needs it past the retention window stamps the closed timestamp. Open
-    episodes are left untouched, matching the prune's own ``state <> 'open'``
-    scope.
+    episodes are left untouched: the prune never age-deletes them, and a
+    redriven episode is retained separately while its source is still hot.
+
+    *dead_letter_ids* ages only those episodes, so a suite can order its
+    closed population by age — the prune's candidate window is oldest-first,
+    and whether an eligible row sits in front of or behind the rows it must
+    skip is exactly what starvation depends on.
     """
+    only = "" if dead_letter_ids is None else "AND dead_letter_id = ANY($2::uuid[])"
+    params: list[object] = [age]
+    if dead_letter_ids is not None:
+        params.append(list(dead_letter_ids))
     await conn.execute(
-        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the age is a $1 bind.
+        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the age and ids are binds.
         "SET closed_at = clock_timestamp() - $1::interval "
-        "WHERE state <> 'open'",
-        age,
+        f"WHERE state <> 'open' {only}",
+        *params,
     )
 
 

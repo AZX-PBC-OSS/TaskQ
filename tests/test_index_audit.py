@@ -3767,3 +3767,145 @@ async def test_the_timer_sweep_bounds_its_scan_with_a_stable_instant(pg_dsn: str
         "the deadline is a post-scan Filter, so the sweep fetches every timer "
         f"row before applying its LIMIT: {timer_scans!r}"
     )
+
+
+# ── 7. dead-letter source lifecycle guard plan pins ───────────────────
+#
+# The retry guard runs on every terminal-source retry, and the unblock guard
+# runs on every terminal-source archive/delete. Neither episode lookup may
+# walk the closed dead-letter history. These pins fire the two INSTALLED
+# `01.00.52_02`/`05` triggers on real UPDATE/DELETE statements and capture
+# their nested plans through PostgreSQL's own `auto_explain` (JSON format,
+# nested statements logged), so the plan under test is the one the shipped
+# PL/pgSQL executes — never a hand-copied SQL literal that could drift from
+# it.
+
+
+async def test_source_lifecycle_guard_lookups_ride_the_two_partial_indexes(
+    pg_dsn: str,
+) -> None:
+    """The installed retry and unblock guards' `(open OR redriven)` lookups
+    ride ``dead_letter_entries_open_source_uniq`` and
+    ``dead_letter_entries_redriven_source_idx``; the closed/discarded
+    population is never scanned, the retry is suppressed, and the unblock
+    stamps both the 'open' and the 'redriven' episode FALSE — pinning the
+    folded trigger's outer-UPDATE predicate so a narrower 'redriven'-only
+    rewrite fails here."""
+    schema = f"dlq_guard_plan_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        # A closed history that dwarfs the live set: a sequential walk here is
+        # what the missing 'redriven' arm used to cost on every retry.
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+            "state, entered_at, closed_at) "
+            "SELECT gen_random_uuid(), 1, 'history', 'default', 'failed', 'failed', "
+            "CASE WHEN g % 2 = 0 THEN 'discarded' ELSE 'source_reopened' END, "
+            "clock_timestamp() - interval '1 day', clock_timestamp() - interval '1 hour' "
+            "FROM generate_series(1, 20000) g"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+            "SELECT gen_random_uuid(), 1, 'live', 'default', 'failed', 'failed' "
+            "FROM generate_series(1, 1000)"
+        )
+        source_job_id = await conn.fetchval(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, finished_at) "
+            "VALUES (gen_random_uuid(), 'retry_guard', 'default', '{}'::jsonb, "
+            "'failed', 1, 3, 'transient', clock_timestamp()) RETURNING id"
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+            "VALUES ($1, 1, 'retry_guard', 'default', 'failed', 'failed')",
+            source_job_id,
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".dead_letter_entries '
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+            "state, closed_at) "
+            "VALUES ($1, 2, 'retry_guard', 'default', 'failed', 'failed', "
+            "'redriven', clock_timestamp())",
+            source_job_id,
+        )
+        await conn.execute(f'ANALYZE "{schema}".dead_letter_entries')
+
+        dle_plans: list[dict[str, Any]] = []
+
+        def _capture_dle_plan(_conn: Any, msg: Any) -> None:
+            text = str(msg.message)
+            if "plan:\n" not in text:
+                return
+            payload = json.loads(text.split("plan:\n", 1)[1])
+            plan = payload.get("Plan")
+            if isinstance(plan, dict) and any(
+                node.get("Relation Name") == "dead_letter_entries" for node in _plan_nodes(plan)
+            ):
+                dle_plans.append(payload)
+
+        conn.add_log_listener(_capture_dle_plan)
+        await conn.execute("LOAD 'auto_explain'")
+        await conn.execute("SET auto_explain.log_nested_statements = on")
+        await conn.execute("SET auto_explain.log_min_duration = 0")
+        await conn.execute("SET auto_explain.log_format = 'json'")
+        await conn.execute("SET client_min_messages = 'log'")
+
+        # The retry guard: re-pending a terminal source that owns a redriven
+        # episode is suppressed, and its episode probe is one statement.
+        repended = await conn.fetchval(
+            f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1 RETURNING id",
+            source_job_id,
+        )
+        assert repended is None, "the installed retry guard must suppress the re-pend"
+        retry_plans = list(dle_plans)
+        assert len(retry_plans) == 1, (
+            "the retry guard must probe dead_letter_entries in one statement, got "
+            f"{len(retry_plans)}: {[p.get('Query Text') for p in retry_plans]}"
+        )
+
+        # The unblock trigger: the source's departure stamps every 'open' or
+        # 'redriven' episode FALSE in one statement per deleted row.
+        await conn.execute(f'DELETE FROM "{schema}".jobs WHERE id = $1', source_job_id)
+        delete_plans = dle_plans[len(retry_plans) :]
+        assert len(delete_plans) == 1, (
+            "the unblock trigger must lock and update dead_letter_entries in one "
+            f"statement per deleted job, got {len(delete_plans)}: "
+            f"{[p.get('Query Text') for p in delete_plans]}"
+        )
+        verdicts = await conn.fetch(
+            f'SELECT state, source_in_hot_jobs FROM "{schema}".dead_letter_entries '
+            "WHERE source_job_id = $1 ORDER BY dead_letter_id",
+            source_job_id,
+        )
+        assert [(row["state"], row["source_in_hot_jobs"]) for row in verdicts] == [
+            ("open", False),
+            ("redriven", False),
+        ], (
+            "the outer UPDATE must stamp BOTH the 'open' and the 'redriven' episode "
+            f"FALSE: {[(row['state'], row['source_in_hot_jobs']) for row in verdicts]}"
+        )
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+    for operation, payload in (("retry", retry_plans[0]), ("delete", delete_plans[0])):
+        flat = _plan_nodes(payload["Plan"])
+        assert not [
+            node
+            for node in flat
+            if node.get("Relation Name") == "dead_letter_entries"
+            and node.get("Node Type") == "Seq Scan"
+        ], f"the {operation} guard walks the dead-letter history: {flat!r}"
+        index_names = {node.get("Index Name") for node in flat}
+        assert "dead_letter_entries_open_source_uniq" in index_names, (operation, flat)
+        assert "dead_letter_entries_redriven_source_idx" in index_names, (operation, flat)
+        assert any(node.get("Node Type") == "BitmapOr" for node in flat), (
+            f"the {operation} guard's (open OR redriven) disjunction must be a "
+            f"BitmapOr over the two partial indexes: {flat!r}"
+        )

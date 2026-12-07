@@ -51,6 +51,7 @@ from taskq.obs import (
     update_cancel_pending_cache,
     update_chain_barriers_armed_cache,
     update_dead_letter_cache,
+    update_dead_letter_prune_backlog_cache,
     update_jobs_by_status_cache,
     update_jobs_retry_headroom_cache,
     update_jobs_retrying_cache,
@@ -84,6 +85,7 @@ from taskq.worker._leader_shared import (
     _EK2,
     _EK3,
     _QUERY_CANCEL_PENDING_SQL_TEMPLATE,
+    _QUERY_DEAD_LETTER_PRUNE_BACKLOG_SQL_TEMPLATE,
     _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,
     _QUERY_JOBS_RETRYING_SQL_TEMPLATE,
     _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE,
@@ -644,10 +646,12 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
     async def dlq_prune_call() -> int:
         # The closed-episode prune: an episode is a REFERENCE to its source
-        # job, so once it is closed (redriven / discarded / source_reopened)
-        # the row is dead weight and nothing else ever deletes it. Open rows
-        # are never age-deleted — the backend's own `state <> 'open'`
-        # predicate is the safety contract (src/taskq/backend/_dlq.py). The
+        # job, so once it is closed and prune-ready (discarded /
+        # source_reopened, or redriven with the source gone from hot jobs) the
+        # row is dead weight and nothing else ever deletes it.
+        # Open episodes are never age-deleted, and a redriven episode whose
+        # source is still in jobs is retained however old it is - it is the
+        # record the source-retry guard reads (src/taskq/backend/_dlq.py). The
         # backend keeps each batch under SET LOCAL statement_timeout, and the
         # spec's drain re-invokes this call until it returns an empty batch,
         # so a deep backlog lands across committed batches rather than one
@@ -1249,23 +1253,24 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # The closed dead-letter episodes' prune: a closed episode is a
             # reference to a source job whose redrive/discard already happened,
             # so past the retention window it is dead weight and nothing else
-            # deletes it. OPEN episodes are never age-deleted (the backend's
-            # `state <> 'open'` predicate is the safety contract) — an episode
-            # nobody has worked must stay visible no matter how old it is,
-            # which is exactly what the oldest-age gauge measures. The period
-            # gate is the deletion-sweep family's zero-means-off sentinel
-            # (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD=0` disables the arm);
-            # UndefinedTableError rides the tolerance set (pre-migration
-            # tolerance, the rolling-deploy pattern): a deploy running this
-            # code against a schema whose 01.00.48 round has not landed yet
-            # warns per tick instead of counting toward the deliberately-fatal
-            # unexpected-error streak.
+            # deletes it. Two classes are never age-deleted: an OPEN episode
+            # (nobody has worked it, so it must stay visible no matter how old
+            # it is, which is exactly what the oldest-age gauge measures) and a
+            # 'redriven' episode whose source row is still in jobs (it is the
+            # record retry_job's redriven-source guard reads, so deleting it
+            # would let the already-redriven source run twice). The period gate
+            # is the deletion-sweep family's zero-means-off sentinel
+            # (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD=0` disables the arm). Schema
+            # mismatch is NOT tolerated here: boot refuses to start while any
+            # pre-phase migration is pending (worker/_bootstrap.py), so a
+            # missing table or column after boot can only be schema drift, a
+            # broken half-revert, or a SQL defect - the unexpected-error
+            # backstop, never an indefinite warn with pruning silently off.
             name="dlq_prune",
             call=dlq_prune_call,
             warn_event="sweep-dlq-prune-failed",
             warn_kind="sweep_dlq_prune_failed",
             period_setting="dlq_closed_retention_period",
-            extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("dlq_prune_tick"),
         ),
@@ -2590,6 +2595,9 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     # The sample reads one row past the cap so a saturated gauge is
     # distinguishable from an exactly-at-cap one (see the constant).
     dead_letter_limit = DEAD_LETTER_DEPTH_SAMPLE_CAP + 1
+    dead_letter_prune_backlog_sql = _QUERY_DEAD_LETTER_PRUNE_BACKLOG_SQL_TEMPLATE.format(
+        schema=schema
+    )
     liveness_secs = ctx.deps.settings.admin_worker_liveness_seconds
     while not shutdown.is_set():
         ctx.deps.liveness.tick("leader.queue_depth", period=ctx.deps.settings.queue_depth_interval)
@@ -2676,6 +2684,58 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     except Exception as exc:
                         update_dead_letter_cache(None, None)
                         _sampler_read_failed(ctx, "dead_letter", "dead-letter-sampling-failed", exc)
+                    # The closed-episode prune backlog: what the dlq_prune
+                    # sweep owes (aged ready rows, and legacy rows whose
+                    # verdict is still unset), read on this tick's connection
+                    # beside the open pair so a backlog the prune is not
+                    # draining is visible next to the triage queue it sits
+                    # under. Its own statement and its own try, for the same
+                    # isolation the open read takes: this read carries
+                    # 01.00.52's column and retention parameter, so its
+                    # failure (or a disabled retention) must not cost the
+                    # open pair above its tick. The sampler failure
+                    # label stays "dead_letter" — one dead-letter sampler
+                    # family, both reads' losses counted in the same series
+                    # the shipped alert reads — while the log event names
+                    # which read failed.
+                    dlq_retention = ctx.deps.settings.dlq_closed_retention_period
+                    if dlq_retention <= timedelta(0):
+                        # The deletion-sweep family's zero-means-off sentinel:
+                        # with no prune there is no backlog to claim, so the
+                        # series goes absent rather than freezing at the last
+                        # level (which would read as an owed backlog).
+                        update_dead_letter_prune_backlog_cache(None, None)
+                    else:
+                        try:
+                            backlog_rows = await conn.fetch(
+                                dead_letter_prune_backlog_sql, dead_letter_limit, dlq_retention
+                            )
+                            if len(backlog_rows) != 1:
+                                raise RuntimeError(
+                                    f"dead-letter prune-backlog sample returned "
+                                    f"{len(backlog_rows)} rows, expected 1"
+                                )
+                            # Same demotion guard as the open pair: no await
+                            # between the check and the write, so a demoted
+                            # pod cannot republish a stale backlog.
+                            if ctx.deps.leading():
+                                backlog = backlog_rows[0]
+                                oldest_due = backlog["oldest_age_seconds"]
+                                update_dead_letter_prune_backlog_cache(
+                                    {
+                                        "ready": int(backlog["ready"]),
+                                        "unverified": int(backlog["unverified"]),
+                                    },
+                                    None if oldest_due is None else float(oldest_due),
+                                )
+                        except Exception as exc:
+                            update_dead_letter_prune_backlog_cache(None, None)
+                            _sampler_read_failed(
+                                ctx,
+                                "dead_letter",
+                                "dead-letter-prune-backlog-sampling-failed",
+                                exc,
+                            )
                     # The workflow node view: the maintenance leader is the
                     # PG-rollup reader, the admin's health/metrics surface the
                     # reading plane (never a worker scrape, never the worker
@@ -2731,9 +2791,11 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     _queue_utilization(due_depth, live_workers, capacity)
                 )
             except Exception as exc:
-                # A failure in an earlier queue read bypasses the DLQ sample;
-                # do not leave its previous pair looking freshly sampled.
+                # A failure in an earlier queue read bypasses both dead-letter
+                # reads; do not leave their previous samples looking freshly
+                # sampled.
                 update_dead_letter_cache(None, None)
+                update_dead_letter_prune_backlog_cache(None, None)
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 

@@ -51,6 +51,9 @@ from ._dlq_memory import (
     entry_for as _entry_for,
 )
 from ._dlq_memory import (
+    evict_hot_source_job as _evict_hot_source_job,
+)
+from ._dlq_memory import (
     failed_job as _failed_job,
 )
 from ._dlq_memory import (
@@ -212,7 +215,7 @@ class TestJobsClientInMemory:
         entry = await _entry_for(backend, source_id)
         # Simulate the archive expiry that leaves only the entry (the
         # established private-seam pattern in test_dlq_in_memory.py).
-        backend._jobs.pop(entry.source_job_id, None)  # pyright: ignore[reportPrivateUsage]
+        _evict_hot_source_job(backend, entry.source_job_id)
 
         outcome = await client.redrive_dead_letter(entry.dead_letter_id)
 

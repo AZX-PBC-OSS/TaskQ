@@ -25,17 +25,30 @@ def make_backend() -> InMemoryBackend:
     return backend
 
 
+def evict_hot_source_job(backend: InMemoryBackend, job_id: JobId) -> None:
+    """Remove one source job from the twin's hot store.
+
+    The in-memory mirror of a source row leaving hot ``jobs`` on PostgreSQL
+    (an archive move, a prune, or an operator's delete). No public backend
+    seam removes a row, so the dead-letter suites reach into the private
+    store through this one helper instead of repeating the access at every
+    call site.
+    """
+    backend._jobs.pop(job_id, None)  # pyright: ignore[reportPrivateUsage]  # Why: the twin's hot store is the only representation of "still in jobs"; there is no public removal seam to use instead.
+
+
 def args(
     *,
     metadata: dict[str, object] | None = None,
     max_attempts: int = 3,
     retry_kind: str = "transient",
     schedule_to_close: datetime | None = None,
+    queue: str = "default",
 ) -> EnqueueArgs:
     return EnqueueArgs(
         id=new_job_id(),
         actor="test_actor",
-        queue="default",
+        queue=queue,
         payload={"key": "value"},
         max_attempts=max_attempts,
         retry_kind=retry_kind,  # type: ignore[arg-type]  # Why: tests use the closed RetryKind vocabulary.
@@ -53,6 +66,7 @@ async def failed_job(
     retry_kind: str = "transient",
     schedule_to_close: datetime | None = None,
     error_class: str = "ValueError",
+    queue: str = "default",
 ) -> tuple[JobId, UUID]:
     row = await backend.enqueue(
         args(
@@ -60,10 +74,11 @@ async def failed_job(
             max_attempts=max_attempts,
             retry_kind=retry_kind,
             schedule_to_close=schedule_to_close,
+            queue=queue,
         )
     )
     worker_id = new_uuid()
-    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    claimed = await backend.dispatch_batch(worker_id, [queue], 10, timedelta(seconds=60))
     assert [job.id for job in claimed] == [row.id]
     await backend.mark_failed_or_retry(
         row.id,

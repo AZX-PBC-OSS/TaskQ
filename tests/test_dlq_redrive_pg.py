@@ -2,15 +2,18 @@
 
 Covers the paged read, always-clone redrive (hot and archived sources), the
 fail-closed and hard-refusal outcomes, idempotent replay, bounded bulk
-commits, discard, the closed-only prune, and the partial-index plan pin.
-The capture side lives in ``test_dlq_trigger_pg.py``; the cross-backend
-parity lives in ``test_dlq_parity_pg.py``.
+commits, discard, the closed-episode prune (hot-``jobs`` retention, the
+two bounded candidate arms, and their plan pins), the mixed-fleet legacy
+prune during the ``--phase pre`` window, and the open page's partial-index
+plan pin. The capture side lives in ``test_dlq_trigger_pg.py``; the
+cross-backend parity lives in ``test_dlq_parity_pg.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import re
+import contextlib
+import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -20,18 +23,29 @@ from uuid import UUID
 import asyncpg
 import pytest
 
-from taskq._ids import new_uuid
-from taskq.backend._dlq import _prune_closed_dead_letters, _redrive_dead_letters
+from taskq import WorkflowRetryRequiredError
+from taskq._ids import new_base62, new_uuid
+from taskq.backend._dlq import (
+    _classify_unverified_redriven_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the plan pins explain the production statement, never a copy that could drift from it.
+    _delete_unverified_redriven_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+    _prune_closed_dead_letters,
+    _prune_ready_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+    _redrive_dead_letters,
+)
 from taskq.backend._dlq_read import _list_dead_letters
+from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import wake_channel
-from taskq.dlq import DeadLetterFilter
+from taskq.dlq import DeadLetterEntry, DeadLetterFilter
+from taskq.migrate import apply_pending, list_applied
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.worker._leader_shared import prune_terminal_jobs
+from tests._fleet import open_fleet
 
 from ._dlq_fixtures import (
     DEFAULT_ACTOR,
     DEFAULT_QUEUE,
+    age_closed_episodes,
     enqueue_and_claim,
     ensure_worker,
     fail_running_job,
@@ -299,7 +313,7 @@ async def test_redrive_reads_the_archived_source(
         assert result.archived >= 1
         assert (
             await conn.fetchval(
-                f'SELECT count(*) FROM "{module_pg_schema.schema_name}".jobs WHERE id = $1',  # noqa: S608
+                f'SELECT count(*) FROM "{module_pg_schema.schema_name}".jobs WHERE id = $1',  # noqa: S608  # Why: generated schema identifier; the id is $1-bound.
                 job_id,
             )
             == 0
@@ -313,6 +327,28 @@ async def test_redrive_reads_the_archived_source(
     assert outcome.redriven_job_id is not None
     clone = await backend.get(outcome.redriven_job_id)
     assert clone is not None and clone.status == "pending" and clone.attempt == 0
+
+    # Archiving already verified the source absent. Redriving from the archive
+    # must preserve that verdict rather than retaining the closed episode
+    # forever behind a fresh hot-jobs probe.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert (
+            await _episode_verdict(conn, module_pg_schema.schema_name, entry.dead_letter_id)
+        ) == (
+            "redriven",
+            False,
+        )
+        await age_closed_episodes(
+            conn,
+            module_pg_schema.schema_name,
+            age=timedelta(days=10),
+            dead_letter_ids=[entry.dead_letter_id],
+        )
+    finally:
+        await conn.close()
+    assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await backend.get_dead_letter(entry.dead_letter_id) is None
 
 
 async def test_redrive_fails_closed_when_the_source_is_gone(
@@ -334,7 +370,7 @@ async def test_redrive_fails_closed_when_the_source_is_gone(
             schema=module_pg_schema.schema_name,
         )
         await conn.execute(
-            f'DELETE FROM "{module_pg_schema.schema_name}".jobs_archive WHERE id = $1',  # noqa: S608
+            f'DELETE FROM "{module_pg_schema.schema_name}".jobs_archive WHERE id = $1',  # noqa: S608  # Why: generated schema identifier; the id is $1-bound.
             job_id,
         )
     finally:
@@ -499,7 +535,7 @@ async def test_hard_refusals_never_clone(
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
         await conn.execute(
-            f'UPDATE "{module_pg_schema.schema_name}".jobs SET step_key = $2 WHERE id = $1',  # noqa: S608
+            f'UPDATE "{module_pg_schema.schema_name}".jobs SET step_key = $2 WHERE id = $1',  # noqa: S608  # Why: generated schema identifier; both values are binds.
             node_job,
             "ship",
         )
@@ -711,34 +747,1126 @@ async def test_prune_deletes_only_aged_closed_episodes_and_stays_bounded(
     assert recent_survivor is not None and recent_survivor.state == "discarded"
 
 
-async def test_closed_prune_plan_uses_the_closed_at_index(
+# ── The prune's hot-jobs retention and bounded work ──────────────────────
+#
+# A 'redriven' episode is the record retry_job's redriven-source guard reads,
+# so it must outlive the retention window for as long as its source job is in
+# hot jobs. The verdict lives on the row (01.00.52_03's source_in_hot_jobs),
+# written by 01.00.52_05's triggers, so the prune spends its batch only on
+# rows no retry can still act on: a retained row is not a candidate at all,
+# and so can never occupy the window and starve the rows queued behind it.
+
+
+def _plan_nodes(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten an ``EXPLAIN (FORMAT JSON)`` plan tree."""
+    nodes = [node]
+    for child in node.get("Plans", []):
+        nodes.extend(_plan_nodes(child))
+    return nodes
+
+
+async def _explain_json(
+    conn: asyncpg.Connection,
+    sql: str,
+    *args: object,
+) -> dict[str, Any]:
+    row = await conn.fetchrow(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}", *args)
+    assert row is not None
+    return json.loads(str(row["QUERY PLAN"]))[0]["Plan"]
+
+
+async def _entry_for_source(backend: PostgresBackend, source_job_id: UUID) -> DeadLetterEntry:
+    entries = [
+        entry
+        for entry in (await open_entries(backend)).entries
+        if entry.source_job_id == source_job_id
+    ]
+    assert len(entries) == 1, entries
+    return entries[0]
+
+
+async def _redrive_failed_job(
+    backend: PostgresBackend, worker_id: UUID
+) -> tuple[JobId, UUID, UUID]:
+    """Fail a job, redrive it, and return ``(source, episode, clone)``."""
+    source_id = await _failed_job(backend, worker_id)
+    entry = await _entry_for_source(backend, source_id)
+    outcome = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert outcome.status == "redriven"
+    assert outcome.redriven_job_id is not None
+    return source_id, entry.dead_letter_id, outcome.redriven_job_id
+
+
+async def _discard_failed_job(backend: PostgresBackend, worker_id: UUID) -> tuple[JobId, UUID]:
+    source_id = await _failed_job(backend, worker_id)
+    entry = await _entry_for_source(backend, source_id)
+    await backend.discard_dead_letters([entry.dead_letter_id], reason="aged")
+    return source_id, entry.dead_letter_id
+
+
+async def _episode_verdict(
+    conn: asyncpg.Connection, schema: str, dead_letter_id: UUID
+) -> tuple[str, bool | None]:
+    rec = await conn.fetchrow(
+        f'SELECT state, source_in_hot_jobs FROM "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+        "WHERE dead_letter_id = $1",
+        dead_letter_id,
+    )
+    assert rec is not None
+    return rec["state"], rec["source_in_hot_jobs"]
+
+
+async def _seed_terminal_source(
+    conn: asyncpg.Connection, schema: str, *, status: str = "failed"
+) -> JobId:
+    """One terminal source row, as the terminal writers leave it."""
+    job_id: UUID = await conn.fetchval(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; every value is $N-bound.
+        "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, finished_at) "
+        "VALUES (pg_catalog.uuidv7(), 'test_actor', 'default', '{}'::jsonb, "
+        f"$1::\"{schema}\".job_status, 1, 3, 'transient', clock_timestamp()) "
+        "RETURNING id",
+        status,
+    )
+    return JobId(job_id)
+
+
+async def _seed_closed_episode(
+    conn: asyncpg.Connection,
+    schema: str,
+    source_job_id: JobId,
+    *,
+    state: str,
+    closed_age: timedelta,
+    original_status: str = "failed",
+) -> UUID:
+    """One aged closed episode in *state* for *source_job_id*.
+
+    A 'redriven' row is stamped by the installed trigger exactly as a real
+    redrive leaves it; a suite that needs the pre-column shape clears the
+    verdict afterwards (:func:`_forget_hot_jobs_verdict`).
+    """
+    dead_letter_id: UUID = await conn.fetchval(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; every value is $N-bound.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+        "state, entered_at, closed_at) "
+        "VALUES ($1, 1, 'test_actor', 'default', $4, 'failed', $2, "
+        "clock_timestamp() - interval '2 days', clock_timestamp() - $3::interval) "
+        "RETURNING dead_letter_id",
+        source_job_id,
+        state,
+        closed_age,
+        original_status,
+    )
+    return dead_letter_id
+
+
+async def _forget_hot_jobs_verdict(
+    conn: asyncpg.Connection, schema: str, dead_letter_id: UUID
+) -> None:
+    """Give one episode the shape a pre-01.00.52 row has: no verdict."""
+    await conn.execute(
+        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+        "SET source_in_hot_jobs = NULL WHERE dead_letter_id = $1",
+        dead_letter_id,
+    )
+    assert (await _episode_verdict(conn, schema, dead_letter_id))[1] is None
+
+
+async def _archive_failed_jobs(conn: asyncpg.Connection, schema: str) -> None:
+    """Move terminal jobs to jobs_archive through the real sweep."""
+    await prune_terminal_jobs(
+        conn,
+        retention_per_status={"failed": timedelta(0)},
+        archive_retention=timedelta(days=30),
+        schema=schema,
+    )
+
+
+async def test_prune_retains_a_redriven_episode_until_its_source_leaves_hot_jobs(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """The leader's repeated batches must not rescan the closed population."""
+    """The guard outlives the retention window for as long as it is needed.
+
+    An aged 'discarded' episode is pruned; an aged 'redriven' one is kept
+    while its source is in hot jobs, so the source stays unretryable. Once the
+    source is archived - the real retention sweep, which deletes the hot row
+    and leaves it in jobs_archive - the unblock trigger flips the verdict and
+    the next prune deletes the episode.
+    """
     backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    # The redrive is seeded last: it leaves a pending clone in the default
+    # queue, and a later enqueue on that queue would be claimed behind it.
+    _, discarded_id = await _discard_failed_job(backend, worker_id)
+    source_id, redriven_id, clone_id = await _redrive_failed_job(backend, worker_id)
+
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
-        await _seed_plan_population(conn, module_pg_schema.schema_name)
-        recording = _RecordingPool(backend._worker_pool)  # pyright: ignore[reportPrivateUsage]
-        assert (
-            await _prune_closed_dead_letters(
-                recording,  # type: ignore[arg-type]  # Why: the recorder models the pool surface the prune uses.
-                module_pg_schema.schema_name,
-                timedelta(hours=12),
-                batch_size=2,
-            )
-            == 2
+        await age_closed_episodes(
+            conn, schema, age=timedelta(days=10), dead_letter_ids=[redriven_id, discarded_id]
         )
-        sql, args = next((sql, args) for sql, args in recording.queries if "WITH doomed" in sql)
-        plan_rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS) {sql}", *args)
+        assert (await _episode_verdict(conn, schema, redriven_id)) == ("redriven", True), (
+            "the redrive must stamp the source as present in hot jobs"
+        )
     finally:
         await conn.close()
 
-    plan = "\n".join(str(row["QUERY PLAN"]) for row in plan_rows)
-    assert "Index Scan using dead_letter_entries_closed_prune_idx" in plan, plan
-    assert re.search(r"Index Cond: .*closed_at <", plan), plan
-    assert "Seq Scan on dead_letter_entries" not in plan, plan
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
+    retained = await backend.get_dead_letter(redriven_id)
+    assert retained is not None and retained.state == "redriven", (
+        "the aged redriven episode is the source's retry guard; it must survive"
+    )
+    assert await backend.get_dead_letter(discarded_id) is None
+    assert await backend.retry_job(source_id) is False
+    source = await backend.get(source_id)
+    assert source is not None and source.status == "failed"
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _archive_failed_jobs(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+                source_id,
+            )
+            == 0
+        )
+        assert (await _episode_verdict(conn, schema, redriven_id)) == ("redriven", False), (
+            "the archiving delete must verify the source absent and unblock the episode"
+        )
+    finally:
+        await conn.close()
+
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
+    assert await backend.get_dead_letter(redriven_id) is None
+    # Nothing can re-pend an archived source, so the episode was dead weight.
+    assert await backend.retry_job(source_id) is False
+    assert await backend.get(JobId(clone_id)) is not None
+
+
+async def test_crashed_source_deletion_unblocks_a_redriven_episode(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The jobs-delete trigger covers crashed sources as well as failed ones."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        source_id = await _seed_terminal_source(conn, schema, status="crashed")
+        episode_id = await _seed_closed_episode(
+            conn,
+            schema,
+            source_id,
+            state="redriven",
+            closed_age=timedelta(days=10),
+            original_status="crashed",
+        )
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", True)
+
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            source_id,
+        )
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", False)
+    finally:
+        await conn.close()
+
+    assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await backend.get_dead_letter(episode_id) is None
+
+
+@pytest.mark.parametrize("terminal_status", ["succeeded", "cancelled", "abandoned"])
+async def test_legacy_redriven_episode_unblocks_after_a_reopened_source_leaves_hot_jobs(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    terminal_status: str,
+) -> None:
+    """A pre-guard retry may have moved a redriven source to another terminal state.
+
+    That legacy source can subsequently be archived from any terminal status.
+    Its departure must release the old episode just as a still-failed source's does.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        source_id = await _seed_terminal_source(conn, schema, status=terminal_status)
+        episode_id = await _seed_closed_episode(
+            conn,
+            schema,
+            source_id,
+            state="redriven",
+            closed_age=timedelta(days=10),
+        )
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", True)
+
+        assert await backend.retry_job(source_id) is False
+        source = await backend.get(source_id)
+        assert source is not None and source.status == terminal_status
+
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            source_id,
+        )
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", False)
+    finally:
+        await conn.close()
+
+    assert await backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await backend.get_dead_letter(episode_id) is None
+
+
+async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_rows(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """More retained rows than the batch never blocks the drain.
+
+    Five aged 'redriven' episodes whose sources stay hot are interleaved,
+    by close time, with four eligible episodes (two discarded, two whose
+    sources left hot jobs). A batch of three must reach the eligible rows on
+    every call and never report an empty batch while any remain.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        retained: list[tuple[JobId, UUID]] = []
+        for _ in range(5):
+            source_id = await _seed_terminal_source(conn, schema)
+            redriven_id = await _seed_closed_episode(
+                conn, schema, source_id, state="redriven", closed_age=timedelta(days=10)
+            )
+            assert (await _episode_verdict(conn, schema, redriven_id)) == ("redriven", True)
+            retained.append((source_id, redriven_id))
+
+        # Eligible rows both older and newer than every retained one.
+        eligible = [
+            await _seed_closed_episode(
+                conn,
+                schema,
+                await _seed_terminal_source(conn, schema),
+                state="discarded",
+                closed_age=timedelta(days=12),
+            ),
+            # No source row was ever created, so the trigger verified it absent.
+            await _seed_closed_episode(
+                conn, schema, new_uuid(), state="redriven", closed_age=timedelta(days=11)
+            ),
+            await _seed_closed_episode(
+                conn,
+                schema,
+                await _seed_terminal_source(conn, schema),
+                state="discarded",
+                closed_age=timedelta(days=9),
+            ),
+            await _seed_closed_episode(
+                conn, schema, new_uuid(), state="redriven", closed_age=timedelta(days=8)
+            ),
+        ]
+    finally:
+        await conn.close()
+
+    counts: list[int] = []
+    # Bounded so a drain that never reaches an empty batch fails here with
+    # the collected counts instead of hanging until the suite timeout.
+    for _ in range(10):
+        deleted = await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=3)
+        counts.append(deleted)
+        if deleted == 0:
+            break
+    else:
+        pytest.fail(f"the prune drain never reached an empty batch: {counts}")
+    assert counts == [3, 1, 0], (
+        "every batch must reach eligible rows, oldest first, and the drain must not "
+        f"stop on an empty batch while any remain: {counts}"
+    )
+    for dead_letter_id in eligible:
+        assert await backend.get_dead_letter(dead_letter_id) is None
+    for source_id, redriven_id in retained:
+        kept = await backend.get_dead_letter(redriven_id)
+        assert kept is not None and kept.state == "redriven"
+        assert await backend.retry_job(source_id) is False
+
+
+async def test_prune_self_heals_legacy_unverified_redriven_rows(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Pre-01.00.52 rows are resolved once, in bounded batches, and parked.
+
+    A legacy row whose source is gone is deleted; one whose source is hot is
+    parked TRUE, which removes it from both candidate indexes so the next tick
+    re-reads nothing.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        hot_source = await _seed_terminal_source(conn, schema)
+        hot_episode = await _seed_closed_episode(
+            conn, schema, hot_source, state="redriven", closed_age=timedelta(days=10)
+        )
+        # No source row was ever created: the shape of a pre-01.00.52 episode
+        # whose source was deleted before the verdict column existed.
+        gone_episode = await _seed_closed_episode(
+            conn, schema, new_uuid(), state="redriven", closed_age=timedelta(days=10)
+        )
+        for episode in (hot_episode, gone_episode):
+            await _forget_hot_jobs_verdict(conn, schema, episode)
+    finally:
+        await conn.close()
+
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=2) == 1
+    parked = await backend.get_dead_letter(hot_episode)
+    assert parked is not None and parked.state == "redriven"
+    assert await backend.get_dead_letter(gone_episode) is None
+    assert await backend.retry_job(hot_source) is False
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert (await _episode_verdict(conn, schema, hot_episode)) == ("redriven", True)
+    finally:
+        await conn.close()
+
+    # Drained: the parked row left both candidate indexes, so the arm that
+    # resolved it has nothing to read and the prune is a no-op.
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=2) == 0
+    still_parked = await backend.get_dead_letter(hot_episode)
+    assert still_parked is not None and still_parked.state == "redriven"
+
+
+async def test_prune_spends_the_unverified_arm_only_on_the_remaining_budget(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A full ready batch skips the legacy arm entirely."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        for closed_age in (timedelta(days=12), timedelta(days=11)):
+            await _seed_closed_episode(
+                conn,
+                schema,
+                await _seed_terminal_source(conn, schema),
+                state="discarded",
+                closed_age=closed_age,
+            )
+        legacy_episode = await _seed_closed_episode(
+            conn, schema, new_uuid(), state="redriven", closed_age=timedelta(days=10)
+        )
+        await _forget_hot_jobs_verdict(conn, schema, legacy_episode)
+    finally:
+        await conn.close()
+
+    recording = _RecordingPool(backend._worker_pool)  # pyright: ignore[reportPrivateUsage]
+    assert (
+        await _prune_closed_dead_letters(
+            recording,  # type: ignore[arg-type]  # Why: the recorder models the pool surface the prune uses.
+            schema,
+            timedelta(days=1),
+            batch_size=2,
+        )
+        == 2
+    )
+    assert not [sql for sql, _ in recording.queries if "WITH unverified" in sql], (
+        "the ready arm filled the batch, so the legacy arm must not spend any budget"
+    )
+    assert await backend.get_dead_letter(legacy_episode) is not None
+
+    # The legacy arm only gets what the next batch leaves over.
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=2) == 1
+    assert await backend.get_dead_letter(legacy_episode) is None
+
+
+async def test_prune_never_parks_a_row_a_concurrent_source_delete_unblocked(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A concurrent unblock wins over the prune's hot verdict.
+
+    While a source delete holds its episode's row, the legacy arm skips the
+    locked row (SKIP LOCKED) instead of parking it TRUE. The delete's FALSE
+    verdict survives, and the next prune deletes the row.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    deleting = False
+    try:
+        source_id = await _seed_terminal_source(conn, schema)
+        episode = await _seed_closed_episode(
+            conn, schema, source_id, state="redriven", closed_age=timedelta(days=10)
+        )
+        await _forget_hot_jobs_verdict(conn, schema, episode)
+        await conn.execute("BEGIN")
+        deleting = True
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            source_id,
+        )
+
+        assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 0, (
+            "the candidate row is locked by the in-flight delete; the legacy arm must skip it"
+        )
+
+        await conn.execute("COMMIT")
+        deleting = False
+        assert (await _episode_verdict(conn, schema, episode)) == ("redriven", False), (
+            "the prune must never overwrite the concurrent unblock's FALSE verdict"
+        )
+    finally:
+        if deleting:
+            await conn.execute("ROLLBACK")
+        await conn.close()
+
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
+    assert await backend.get_dead_letter(episode) is None
+
+
+async def test_unblock_survives_a_redrive_holding_the_episode_rows_lock(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A source delete that waits behind a redrive keeps its FALSE verdict.
+
+    The redrive closes the episode while the delete is already waiting on that
+    row, so the delete's unblock wakeup lands after the redrive's TRUE stamp
+    and must overwrite it. Neither side may deadlock: the redrive never locks
+    the source row, and the delete reaches the episode only after its own
+    source row.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    source_id = await _failed_job(backend, worker_id)
+    entry = await _entry_for_source(backend, source_id)
+
+    gate = await asyncpg.connect(module_pg_schema.pg_dsn)
+    deleter = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    delete_task: asyncio.Task[Any] | None = None
+    gate_open = False
+    delete_open = False
+    try:
+        # Hold the table the redrive's clone lookup reads, so the redrive
+        # takes the episode row's lock first and then waits here.
+        await gate.execute("BEGIN")
+        gate_open = True
+        await gate.execute(f'LOCK TABLE "{schema}".actor_config IN ACCESS EXCLUSIVE MODE')
+        redrive_task = asyncio.create_task(backend.redrive_dead_letter(entry.dead_letter_id))
+        await _wait_for_relation_waiter(monitor, schema, "actor_config")
+
+        # The delete now reaches the unblock trigger, which must wait on the
+        # episode row the redrive holds.
+        await deleter.execute("BEGIN")
+        delete_open = True
+        delete_task = asyncio.create_task(
+            deleter.execute(
+                f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+                source_id,
+            )
+        )
+        await _wait_for_lock_waiter(
+            monitor,
+            f'DELETE FROM "{schema}".jobs',  # noqa: S608  # Why: a pg_stat_activity LIKE pattern, never executed.
+        )
+
+        await gate.execute("ROLLBACK")
+        gate_open = False
+        outcome = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+        await asyncio.wait_for(delete_task, _BARRIER_TIMEOUT_S)
+        await deleter.execute("COMMIT")
+        delete_open = False
+    finally:
+        await _dismantle_barrier(gate, monitor, redrive_task, delete_task, rollback=gate_open)
+        if delete_open:
+            await deleter.execute("ROLLBACK")
+        await deleter.close()
+
+    assert outcome.status == "redriven"
+    clone = await backend.get(outcome.redriven_job_id)  # type: ignore[arg-type]
+    assert clone is not None and clone.status == "pending"
+    assert await backend.retry_job(source_id) is False
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert (await _episode_verdict(conn, schema, entry.dead_letter_id)) == (
+            "redriven",
+            False,
+        ), "the delete's unblock wakeup must land after the redrive's TRUE stamp"
+    finally:
+        await conn.close()
+
+
+async def test_unblock_trigger_probes_dead_letter_entries_once_per_deleted_job(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Deleting a terminal job executes ONE statement against dead_letter_entries.
+
+    The AFTER DELETE trigger runs per deleted terminal row in ``jobs``,
+    including archive/prune batches where most rows have no episode. Folding
+    ordered episode locking and the ``source_in_hot_jobs = FALSE`` update into
+    a single statement avoids paying two indexed lookups on every deleted row.
+    """
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    redriven_source_id, episode_id, _clone_id = await _redrive_failed_job(backend, worker_id)
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        no_episode_source_id = await _seed_terminal_source(conn, schema, status="succeeded")
+
+        await conn.execute("LOAD 'auto_explain'")
+        await conn.execute("SET auto_explain.log_nested_statements = on")
+        await conn.execute("SET auto_explain.log_min_duration = 0")
+        await conn.execute("SET auto_explain.log_format = 'json'")
+        await conn.execute("SET client_min_messages = 'log'")
+
+        dle_plans: list[dict[str, Any]] = []
+
+        def _capture_dle_plan(_conn: Any, msg: Any) -> None:
+            text = str(msg.message)
+            if "plan:\n" not in text:
+                return
+            payload = json.loads(text.split("plan:\n", 1)[1])
+            plan = payload.get("Plan")
+            if isinstance(plan, dict) and any(
+                node.get("Relation Name") == "dead_letter_entries" for node in _plan_nodes(plan)
+            ):
+                dle_plans.append(payload)
+
+        conn.add_log_listener(_capture_dle_plan)
+
+        # Case 1: terminal source job with a hot 'redriven' episode.
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            redriven_source_id,
+        )
+        delete_with_episode_plans = list(dle_plans)
+        assert (await _episode_verdict(conn, schema, episode_id)) == ("redriven", False)
+        assert len(delete_with_episode_plans) == 1, (
+            "unblock_dead_letter_source_delete must lock and update dead_letter_entries "
+            f"in one statement per deleted job, got {len(delete_with_episode_plans)}: "
+            f"{[p.get('Query Text') for p in delete_with_episode_plans]}"
+        )
+
+        # Case 2: terminal job with no dead-letter episode (the common archive/prune case).
+        dle_plans.clear()
+        await conn.execute(
+            f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            no_episode_source_id,
+        )
+        assert len(dle_plans) == 1, (
+            "deleting a terminal job with no episode must execute at most one "
+            f"dead_letter_entries probe, got {len(dle_plans)}: "
+            f"{[p.get('Query Text') for p in dle_plans]}"
+        )
+    finally:
+        await conn.close()
+
+
+#: The 01.00.48 prune statement, frozen: it is what a leader binary older than
+#: 01.00.52 keeps running through the --phase pre window. A test cannot import
+#: it (the current release replaced it), and a copy that drifted from the old
+#: release would pin the wrong thing, so the text is the shipped statement.
+_LEGACY_PRUNE_SQL = """\
+WITH doomed AS MATERIALIZED (
+    SELECT dead_letter_id
+    FROM "{schema}".dead_letter_entries
+    WHERE state <> 'open'
+      AND closed_at IS NOT NULL
+      AND closed_at < statement_timestamp() - $1::interval
+    ORDER BY closed_at
+    LIMIT $2
+),
+deleted AS (
+    DELETE FROM "{schema}".dead_letter_entries AS d
+    USING doomed
+    WHERE d.dead_letter_id = doomed.dead_letter_id
+    RETURNING d.dead_letter_id
+)
+SELECT count(*)::int FROM deleted"""
+
+
+@pytest.mark.parametrize(
+    "pause_target",
+    ["01.00.52_02", "01.00.52_03"],
+    ids=["before the verdict column", "at the documented index-build pause"],
+)
+async def test_paused_pre_phase_apply_never_exposes_a_guarded_redriven_episode(
+    pg_dsn: str, pause_target: str
+) -> None:
+    """A redriven episode stays guarded across every partial-apply window.
+
+    Migration files commit independently, so the pre phase can sit at any file
+    boundary: the upgrade guide pauses at 01.00.52_03 to pre-build an index out
+    of band, and an interrupted apply can stop one file earlier, where the
+    verdict column does not exist yet. The retry guard and the delete guard
+    that preserves its episode therefore ship in one file, and an old leader's
+    legacy prune running against either window must still fail closed.
+    """
+    schema = f"dlq_pre_guard_order_{new_base62()}".lower()
+    try:
+        admin = await asyncpg.connect(pg_dsn)
+        try:
+            await apply_pending(admin, schema=schema, phase="pre", target=pause_target)
+            assert "01.00.52_05:pre" not in set(await list_applied(admin, schema))
+            guards = {
+                str(row["tgname"])
+                for row in await admin.fetch(
+                    """
+                    SELECT t.tgname
+                    FROM pg_trigger t
+                    JOIN pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = $1
+                      AND t.tgname = ANY($2::text[])
+                    """,
+                    schema,
+                    ["dead_letter_source_retry_guard", "dead_letter_redriven_hot_delete_guard"],
+                )
+            }
+        finally:
+            await admin.close()
+
+        assert guards == {
+            "dead_letter_source_retry_guard",
+            "dead_letter_redriven_hot_delete_guard",
+        }, (
+            "the retry guard must never be installed without the delete guard that "
+            f"preserves the episode it reads, got {sorted(guards)}"
+        )
+
+        async with open_fleet(
+            pg_dsn,
+            schema=schema,
+            pods=("old-release",),
+            actors=((DEFAULT_ACTOR, DEFAULT_QUEUE),),
+            migrate=False,
+        ) as fleet:
+            backend = fleet.pod("old-release").backend
+            worker_id = fresh_worker_id()
+            await ensure_worker(backend, worker_id)
+            source_id = await _failed_job(backend, worker_id)
+            entry = await _entry_for_source(backend, source_id)
+            redriven = await backend.redrive_dead_letter(entry.dead_letter_id)
+            assert redriven.status == "redriven"
+            assert await backend.retry_job(source_id) is False
+
+            conn = await asyncpg.connect(pg_dsn)
+            try:
+                await age_closed_episodes(
+                    conn,
+                    schema,
+                    age=timedelta(days=10),
+                    dead_letter_ids=[entry.dead_letter_id],
+                )
+                deleted = await conn.fetchval(
+                    _LEGACY_PRUNE_SQL.format(schema=schema), timedelta(days=1), 100
+                )
+            finally:
+                await conn.close()
+
+            assert (deleted, await backend.retry_job(source_id)) == (0, False), (
+                "an old leader must not delete the redriven episode and re-enable "
+                "its source while the pre-phase apply is still in progress"
+            )
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def test_legacy_prune_during_the_pre_phase_window_fails_closed(
+    pg_dsn: str,
+) -> None:
+    """An old leader's prune cannot drop a hot source's redriven guard.
+
+    The schema holds only the pre phase, exactly the rolling-deploy window:
+    the old closed-episode index is still live and every 01.00.52 trigger is
+    installed. The legacy statement deletes the discarded and absent-source
+    rows, refuses the hot-source rows whichever verdict they carry, and stays
+    index-served (never a sequential walk of the closed population).
+    """
+    schema = f"dlq_pre_rollout_{new_base62()}".lower()
+    try:
+        admin = await asyncpg.connect(pg_dsn)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            await apply_pending(admin, schema=schema, phase="pre")
+            applied = set(await list_applied(admin, schema))
+            assert "01.00.52_05:pre" in applied
+            assert "01.00.52_05:post" not in applied, (
+                "the schema must hold the rolling-deploy window, not the finished upgrade"
+            )
+        finally:
+            await admin.close()
+
+        async with open_fleet(
+            pg_dsn,
+            schema=schema,
+            pods=("old-release",),
+            actors=((DEFAULT_ACTOR, DEFAULT_QUEUE),),
+            migrate=False,
+        ) as fleet:
+            backend = fleet.pod("old-release").backend
+            conn = await asyncpg.connect(pg_dsn)
+            try:
+                blank_source = await _seed_terminal_source(conn, schema)
+                blank_episode = await _seed_closed_episode(
+                    conn, schema, blank_source, state="redriven", closed_age=timedelta(days=10)
+                )
+                known_source = await _seed_terminal_source(conn, schema)
+                known_episode = await _seed_closed_episode(
+                    conn, schema, known_source, state="redriven", closed_age=timedelta(days=10)
+                )
+                gone_source = await _seed_terminal_source(conn, schema)
+                gone_episode = await _seed_closed_episode(
+                    conn, schema, gone_source, state="redriven", closed_age=timedelta(days=10)
+                )
+                await conn.execute(
+                    f'DELETE FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: generated schema identifier; the id is $1-bound.
+                    gone_source,
+                )
+                discarded_episode = await _seed_closed_episode(
+                    conn,
+                    schema,
+                    await _seed_terminal_source(conn, schema),
+                    state="discarded",
+                    closed_age=timedelta(days=10),
+                )
+                # A new leader has already stamped one hot source TRUE; the
+                # other carries the legacy shape (no verdict at all). Both must
+                # survive an old leader's prune.
+                assert (await _episode_verdict(conn, schema, known_episode)) == (
+                    "redriven",
+                    True,
+                ), "the redrive must stamp the hot source present"
+                await _forget_hot_jobs_verdict(conn, schema, blank_episode)
+                await _seed_open_backlog(conn, schema)
+
+                legacy = _LEGACY_PRUNE_SQL.format(schema=schema)
+                deleted = await conn.fetchval(legacy, timedelta(days=1), 100)
+                await conn.execute("BEGIN")
+                try:
+                    plan = await _explain_json(conn, legacy, timedelta(days=1), 100)
+                finally:
+                    await conn.execute("ROLLBACK")
+            finally:
+                await conn.close()
+
+            assert deleted == 2, (
+                "the legacy statement may delete only the discarded and the "
+                f"absent-source episodes, deleted {deleted}"
+            )
+            for episode in (blank_episode, known_episode):
+                survivor = await backend.get_dead_letter(episode)
+                assert survivor is not None and survivor.state == "redriven", (
+                    "the delete guard must fail closed for a hot source, with or without a verdict"
+                )
+            assert await backend.retry_job(blank_source) is False
+            assert await backend.retry_job(known_source) is False
+            assert await backend.get_dead_letter(discarded_episode) is None
+            assert await backend.get_dead_letter(gone_episode) is None
+
+            nodes = _plan_nodes(plan)
+            assert "dead_letter_entries_closed_prune_idx" in {
+                node.get("Index Name") for node in nodes
+            }, plan
+            assert not [
+                node
+                for node in nodes
+                if node.get("Relation Name") == "dead_letter_entries"
+                and node.get("Node Type") == "Seq Scan"
+            ], plan
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+async def _seed_open_backlog(conn: asyncpg.Connection, schema: str, *, count: int = 5000) -> None:
+    """A large open population: the prune's never-delete side.
+
+    It dominates the table so the planner's choice between the closed-episode
+    index and a sequential walk is decided the way it is on a live queue.
+    """
+    await conn.execute(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the count is a $1 bind.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+        "SELECT pg_catalog.uuidv7(), 1, 'test_actor', 'default', 'failed', 'failed' "
+        "FROM generate_series(1, $1)",
+        count,
+    )
+    await conn.execute(f'ANALYZE "{schema}".dead_letter_entries')
+
+
+async def _seed_prune_plan_population(conn: asyncpg.Connection, schema: str) -> None:
+    """A closed history dominated by retained 'redriven' rows, plus eligible ones.
+
+    The retained population is far larger than the batch, so an arm that
+    walked it would show up as an unindexed scan or as more actual rows than
+    the batch allows.
+    """
+    await conn.execute(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+        "state, entered_at, closed_at, source_in_hot_jobs) "
+        "SELECT pg_catalog.uuidv7(), 1, 'bulk_actor', 'bulk_queue', 'failed', 'failed', "
+        "'redriven', clock_timestamp() - interval '2 days', "
+        "clock_timestamp() - interval '1 day', TRUE "
+        "FROM generate_series(1, 4000)"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+        "state, entered_at, closed_at) "
+        "SELECT pg_catalog.uuidv7(), 1, 'bulk_actor', 'bulk_queue', 'failed', 'failed', "
+        "'discarded', clock_timestamp() - interval '2 days', "
+        "clock_timestamp() - interval '1 day' "
+        "FROM generate_series(1, 2000)"
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason) "
+        "SELECT pg_catalog.uuidv7(), 1, 'bulk_actor', 'bulk_queue', 'failed', 'failed' "
+        "FROM generate_series(1, 1000)"
+    )
+    await conn.execute(f'ANALYZE "{schema}".dead_letter_entries')
+
+
+async def test_pre_phase_ready_prune_uses_the_ready_index_beside_the_legacy_index(
+    pg_dsn: str,
+) -> None:
+    """The legacy index's presence cannot recapture the new prune's plan.
+
+    During the rolling-deploy window both indexes exist. The ready arm must
+    still ride its narrower index rather than walking retained redriven rows
+    through the legacy all-closed index.
+    """
+    schema = f"dlq_pre_ready_plan_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await apply_pending(conn, schema=schema, phase="pre")
+        assert await conn.fetchval(
+            "SELECT to_regclass($1)",
+            f'"{schema}".dead_letter_entries_closed_prune_idx',
+        )
+        await _seed_prune_plan_population(conn, schema)
+        await conn.execute("BEGIN")
+        try:
+            plan = await _explain_json(conn, _prune_ready_sql(schema), timedelta(days=1), 50)
+        finally:
+            await conn.execute("ROLLBACK")
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+    nodes = _plan_nodes(plan)
+    assert "dead_letter_entries_closed_ready_prune_idx" in {
+        node.get("Index Name") for node in nodes
+    }, plan
+    assert not [
+        node
+        for node in nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+        and node.get("Node Type") == "Seq Scan"
+    ], plan
+    assert all(
+        node.get("Actual Rows", 0) <= 50
+        for node in nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), plan
+
+
+async def test_prune_ready_arm_rides_the_ready_index_with_no_jobs_lookup(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The ready arm is bounded by the batch and never touches jobs."""
+    schema = module_pg_schema.schema_name
+    batch_size = 50
+    sql = _prune_ready_sql(schema)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _seed_prune_plan_population(conn, schema)
+        await conn.execute("BEGIN")
+        try:
+            plan = await _explain_json(conn, sql, timedelta(days=1), batch_size)
+        finally:
+            await conn.execute("ROLLBACK")
+
+        await clean_jobs_app.backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10_000)
+        await conn.execute("BEGIN")
+        try:
+            drained = await _explain_json(conn, sql, timedelta(days=1), batch_size)
+        finally:
+            await conn.execute("ROLLBACK")
+    finally:
+        await conn.close()
+
+    nodes = _plan_nodes(plan)
+    assert "dead_letter_entries_closed_ready_prune_idx" in {
+        node.get("Index Name") for node in nodes
+    }, plan
+    assert any(
+        "closed_at <" in str(node.get("Index Cond"))
+        for node in nodes
+        if node.get("Index Name") == "dead_letter_entries_closed_ready_prune_idx"
+    ), plan
+    assert not [
+        node
+        for node in nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+        and node.get("Node Type") == "Seq Scan"
+    ], plan
+    assert not [node for node in nodes if node.get("Relation Name") == "jobs"], (
+        "the ready arm must not read jobs at all"
+    )
+    assert all(
+        node.get("Actual Rows", 0) <= batch_size
+        for node in nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), plan
+
+    drained_nodes = _plan_nodes(drained)
+    assert all(
+        node.get("Actual Rows", 0) == 0
+        for node in drained_nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), f"a drained prune still reads dead-letter rows: {drained}"
+
+
+async def test_prune_unverified_arm_checks_jobs_at_most_once_per_row(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Each legacy row costs one jobs check, and nothing more."""
+    schema = module_pg_schema.schema_name
+    batch_size = 10
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _seed_prune_plan_population(conn, schema)
+        legacy = await conn.fetch(
+            f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+            "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+            "state, entered_at, closed_at) "
+            "SELECT pg_catalog.uuidv7(), 1, 'bulk_actor', 'bulk_queue', 'failed', 'failed', "
+            "'redriven', clock_timestamp() - interval '2 days', "
+            "clock_timestamp() - interval '1 day' "
+            "FROM generate_series(1, 20) RETURNING dead_letter_id, source_job_id"
+        )
+        for row in legacy:
+            await _forget_hot_jobs_verdict(conn, schema, row["dead_letter_id"])
+        for row in legacy[:8]:
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; every value is $N-bound.
+                "(id, actor, queue, payload, status, attempt, max_attempts, retry_kind, finished_at) "
+                "VALUES ($1, 'bulk_actor', 'bulk_queue', '{}'::jsonb, 'failed', 1, 3, "
+                "'transient', clock_timestamp())",
+                row["source_job_id"],
+            )
+        await conn.execute(f'ANALYZE "{schema}".dead_letter_entries')
+        await conn.execute(f'ANALYZE "{schema}".jobs')
+
+        await conn.execute("BEGIN")
+        try:
+            classify_plan = await _explain_json(
+                conn,
+                _classify_unverified_redriven_sql(schema),
+                timedelta(days=1),
+                batch_size,
+            )
+        finally:
+            await conn.execute("ROLLBACK")
+
+        await conn.execute("BEGIN")
+        try:
+            classified = await conn.fetch(
+                _classify_unverified_redriven_sql(schema), timedelta(days=1), batch_size
+            )
+            absent = [
+                row["dead_letter_id"] for row in classified if row["source_in_hot_jobs"] is False
+            ]
+            assert absent, "the corpus must hold absent-source legacy rows"
+            delete_plan = await _explain_json(conn, _delete_unverified_redriven_sql(schema), absent)
+        finally:
+            await conn.execute("ROLLBACK")
+    finally:
+        await conn.close()
+
+    # Drained steady state: the eligibility arms have nothing left to read, so
+    # the retained population costs the prune no scan at all.
+    await clean_jobs_app.backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10_000)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute("BEGIN")
+        try:
+            drained = await _explain_json(
+                conn, _classify_unverified_redriven_sql(schema), timedelta(days=1), batch_size
+            )
+        finally:
+            await conn.execute("ROLLBACK")
+    finally:
+        await conn.close()
+
+    classify_nodes = _plan_nodes(classify_plan)
+    assert "dead_letter_entries_redriven_unverified_prune_idx" in {
+        node.get("Index Name") for node in classify_nodes
+    }, classify_plan
+    assert not [
+        node
+        for node in classify_nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+        and node.get("Node Type") == "Seq Scan"
+    ], classify_plan
+    assert all(
+        node.get("Actual Rows", 0) <= batch_size
+        for node in classify_nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), classify_plan
+    job_lookups = sum(
+        node.get("Actual Loops", 0)
+        for node in classify_nodes
+        if node.get("Relation Name") == "jobs"
+    )
+    drained_nodes = _plan_nodes(drained)
+    assert all(
+        node.get("Actual Rows", 0) == 0
+        for node in drained_nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), f"a drained legacy arm still reads dead-letter rows: {drained}"
+    assert 0 < job_lookups <= batch_size, (
+        f"the legacy arm read jobs {job_lookups} times for a batch of {batch_size}"
+    )
+
+    delete_nodes = _plan_nodes(delete_plan)
+    assert "dead_letter_entries_pkey" in {node.get("Index Name") for node in delete_nodes}, (
+        delete_plan
+    )
+    assert not [node for node in delete_nodes if node.get("Relation Name") == "jobs"], (
+        "the delete works from the verified ids and must not read jobs again"
+    )
+    assert all(
+        node.get("Actual Rows", 0) <= batch_size
+        for node in delete_nodes
+        if node.get("Relation Name") == "dead_letter_entries"
+    ), delete_plan
 
 
 # ── Plan pin ────────────────────────────────────────────────────────────
@@ -755,14 +1883,14 @@ async def _seed_plan_population(conn: asyncpg.Connection, schema: str) -> None:
         "FROM generate_series(1, 3000)"
     )
     await conn.execute(
-        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
         "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, entered_at) "
         "SELECT pg_catalog.uuidv7(), 1, 'bulk_actor', 'bulk_queue', 'failed', 'failed', "
         "clock_timestamp() "
         "FROM generate_series(1, 1000)"
     )
     await conn.execute(
-        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608
+        f'INSERT INTO "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
         "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, entered_at) "
         "SELECT pg_catalog.uuidv7(), 1, 'target_actor', 'target_queue', 'failed', 'failed', "
         "clock_timestamp() "
@@ -814,3 +1942,492 @@ async def test_open_page_plan_uses_the_partial_index(
 
     assert expected_index in plan, plan
     assert "Seq Scan on dead_letter_entries" not in plan, plan
+
+
+# ── Mutual exclusion with the source job's operator retry ───────────────
+#
+# Redrive closes the episode as 'redriven' and leaves the source terminal;
+# retry_job must not re-pend that source as well. The database arbitrates:
+# the guard trigger locks every 'open'/'redriven' episode for the row and
+# suppresses the UPDATE when a 'redriven' one exists. The barriers below hold
+# a lock the real operation needs so both orders are deterministic rather
+# than racing on scheduler timing.
+
+_BARRIER_TIMEOUT_S = 10.0
+
+
+async def _wait_for_relation_waiter(
+    monitor: asyncpg.Connection,
+    schema: str,
+    relation: str,
+) -> None:
+    """Block until a session queues for a lock on one relation.
+
+    The database filter keeps a co-tenant database on a shared cluster from
+    satisfying the barrier: ``pg_locks`` lists ungranted relation locks from
+    every database, so without it another tenant's waiter on an identically
+    named relation would release this barrier early.
+    """
+    async with asyncio.timeout(_BARRIER_TIMEOUT_S):
+        while True:
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = $1 AND c.relname = $2
+                  AND l.database = (SELECT oid FROM pg_database
+                                     WHERE datname = current_database())
+                  AND l.locktype = 'relation' AND NOT l.granted
+                """,
+                schema,
+                relation,
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def _wait_for_lock_waiter(monitor: asyncpg.Connection, query_fragment: str) -> None:
+    """Block until a session in this database waits on a lock running *query_fragment*."""
+    async with asyncio.timeout(_BARRIER_TIMEOUT_S):
+        while True:
+            waiting = await monitor.fetchval(
+                """
+                SELECT count(*)
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND wait_event_type = 'Lock'
+                  AND query LIKE $1
+                """,
+                f"%{query_fragment}%",
+            )
+            if waiting:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def _pending_executions(backend: PostgresBackend) -> dict[str, int]:
+    return await backend.count_pending_jobs([DEFAULT_ACTOR])
+
+
+async def _count_redriven_clones(module_pg_schema: ModulePgSchema) -> int:
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        return int(
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+                "WHERE metadata ? 'redriven_from_job_id'"
+            )
+        )
+    finally:
+        await conn.close()
+
+
+async def _dismantle_barrier(
+    blocker: asyncpg.Connection,
+    monitor: asyncpg.Connection,
+    *tasks: asyncio.Task[Any] | None,
+    rollback: bool,
+) -> None:
+    """Cancel unfinished work, release the held lock, and close the connections."""
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    if rollback:
+        await blocker.execute("ROLLBACK")
+    await blocker.close()
+    await monitor.close()
+
+
+@pytest.mark.parametrize("source_status", ["failed", "crashed"])
+async def test_redriven_source_is_not_retried(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    source_status: str,
+) -> None:
+    """After a redrive either terminal source stays terminal; only its clone runs."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    if source_status == "failed":
+        job_id = await _failed_job(backend, worker_id)
+    else:
+        job_id = await enqueue_and_claim(backend, worker_id)
+        conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await stamp_terminal_status(
+                conn,
+                module_pg_schema.schema_name,
+                job_id,
+                status="crashed",
+                error_class="WorkerCrashed",
+            )
+        finally:
+            await conn.close()
+    entry = await _open_entry(backend)
+
+    outcome = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert outcome.status == "redriven"
+
+    assert await backend.retry_job(job_id) is False
+
+    source = await backend.get(job_id)
+    assert source is not None and source.status == source_status
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    clone = await backend.get(outcome.redriven_job_id)  # type: ignore[arg-type]  # Why: a redriven outcome always carries its clone id.
+    assert clone is not None and clone.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "redriven"
+
+
+async def test_legacy_redriven_episode_blocks_retry_immediately(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A legacy 'redriven' row with no clone link still guards."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            "SET state = 'redriven', closed_at = clock_timestamp(), "
+            "close_reason = 'redriven' WHERE dead_letter_id = $1",
+            entry.dead_letter_id,
+        )
+    finally:
+        await conn.close()
+
+    assert await backend.retry_job(job_id) is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+
+
+async def test_discarded_episode_does_not_block_source_retry(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Discarding closes the operator episode without disabling generic retry."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    discarded = await backend.discard_dead_letters([entry.dead_letter_id], reason="resolved")
+    assert discarded.dead_letter_ids == (entry.dead_letter_id,)
+
+    assert await backend.retry_job(job_id) is True
+
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "discarded"
+
+
+async def test_batch_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id, metadata={"batch_id": str(new_uuid())})
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_batch_member"
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "source_reopened"
+
+
+async def test_workflow_redrive_refusal_preserves_workflow_retry_ownership(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A refused workflow redrive neither enables nor changes generic retry."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    flow_id = str(new_uuid())
+    job_id = await enqueue_and_claim(
+        backend,
+        worker_id,
+        metadata={"flow_id": flow_id},
+        fairness_key=flow_id,
+    )
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await stamp_terminal_status(
+            conn,
+            module_pg_schema.schema_name,
+            job_id,
+            step_key="ship",
+        )
+    finally:
+        await conn.close()
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_workflow_owned"
+    with pytest.raises(WorkflowRetryRequiredError) as retry_refusal:
+        await backend.retry_job(job_id)
+
+    assert retry_refusal.value.step_key == "ship"
+    assert retry_refusal.value.flow_id == flow_id
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    still_open = await backend.get_dead_letter(entry.dead_letter_id)
+    assert still_open is not None and still_open.state == "open"
+
+
+async def test_singleton_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id, metadata={"singleton": True})
+    live_singleton = await enqueue_and_claim(backend, worker_id, metadata={"singleton": True})
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_singleton_active"
+    still_open = await backend.get_dead_letter(entry.dead_letter_id)
+    assert still_open is not None and still_open.state == "open"
+
+    # The singleton rule is independent of the redriven guard: release the
+    # live singleton, then the refused redrive must not block the retry.
+    await fail_running_job(backend, live_singleton, worker_id)
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_elapsed_budget_redrive_refusal_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await enqueue_and_claim(backend, worker_id, retry_kind="indefinite")
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _set_schedule_to_close(conn, module_pg_schema.schema_name, job_id, seconds=-1)
+    finally:
+        await conn.close()
+    await fail_running_job(backend, job_id, worker_id)
+    entry = await _open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_deadline_required"
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_dry_run_redrive_leaves_the_source_retryable(
+    clean_jobs_app: JobsApp,
+) -> None:
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+
+    preview = await backend.redrive_dead_letters(
+        DeadLetterFilter(source_job_id=job_id), dry_run=True
+    )
+    assert [outcome.status for outcome in preview.outcomes] == ["would_redrive"]
+
+    assert await backend.retry_job(job_id) is True
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+
+
+async def test_failed_clone_can_itself_be_retried(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The guard protects a redriven source, not the clone's own episodes."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    source_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+    redriven = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert redriven.status == "redriven"
+    clone_id = redriven.redriven_job_id
+    assert clone_id is not None
+
+    claimed = await backend.dispatch_batch(
+        worker_id, [DEFAULT_QUEUE], limit=1, lock_lease=timedelta(seconds=60)
+    )
+    assert [job.id for job in claimed] == [clone_id]
+    await fail_running_job(backend, clone_id, worker_id)
+    clone_entry = next(
+        candidate
+        for candidate in (await open_entries(backend)).entries
+        if candidate.source_job_id == clone_id
+    )
+
+    assert await backend.retry_job(clone_id) is True
+
+    clone = await backend.get(clone_id)
+    assert clone is not None and clone.status == "pending"
+    source = await backend.get(source_id)
+    assert source is not None and source.status == "failed"
+    closed = await backend.get_dead_letter(clone_entry.dead_letter_id)
+    assert closed is not None and closed.state == "source_reopened"
+
+
+async def test_redrive_holding_the_episode_suppresses_a_concurrent_retry(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Single redrive wins: the retry waits in the guard and re-pends nothing."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_task: asyncio.Task[bool] | None = None
+    blocking = False
+    try:
+        # Redrive locks the episode before its clone lookup reads
+        # actor_config. Holding that unrelated table lets retry lock the
+        # source and reach the guard, where it must wait on the episode.
+        await blocker.execute("BEGIN")
+        blocking = True
+        await blocker.execute(f'LOCK TABLE "{schema}".actor_config IN ACCESS EXCLUSIVE MODE')
+        redrive_task = asyncio.create_task(backend.redrive_dead_letter(entry.dead_letter_id))
+        await _wait_for_relation_waiter(monitor, schema, "actor_config")
+
+        retry_task = asyncio.create_task(backend.retry_job(job_id))
+        await _wait_for_lock_waiter(monitor, f'UPDATE "{schema}".jobs')
+
+        await blocker.execute("ROLLBACK")
+        blocking = False
+        outcome = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+        retried = await asyncio.wait_for(retry_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(blocker, monitor, redrive_task, retry_task, rollback=blocking)
+
+    assert outcome.status == "redriven"
+    assert retried is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    clone = await backend.get(outcome.redriven_job_id)  # type: ignore[arg-type]
+    assert clone is not None and clone.status == "pending"
+
+
+async def test_bulk_redrive_holding_the_episode_suppresses_a_concurrent_retry(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The bulk redrive's SKIP LOCKED page holds the episode the same way."""
+    backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_task: asyncio.Task[bool] | None = None
+    blocking = False
+    try:
+        await blocker.execute("BEGIN")
+        blocking = True
+        await blocker.execute(f'LOCK TABLE "{schema}".actor_config IN ACCESS EXCLUSIVE MODE')
+        redrive_task = asyncio.create_task(
+            backend.redrive_dead_letters(DeadLetterFilter(), limit=1, batch_size=1)
+        )
+        await _wait_for_relation_waiter(monitor, schema, "actor_config")
+
+        retry_task = asyncio.create_task(backend.retry_job(job_id))
+        await _wait_for_lock_waiter(monitor, f'UPDATE "{schema}".jobs')
+
+        await blocker.execute("ROLLBACK")
+        blocking = False
+        result = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+        retried = await asyncio.wait_for(retry_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(blocker, monitor, redrive_task, retry_task, rollback=blocking)
+
+    assert [(outcome.dead_letter_id, outcome.status) for outcome in result.outcomes] == [
+        (entry.dead_letter_id, "redriven")
+    ]
+    assert retried is False
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "failed"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+
+
+async def test_retry_committing_first_makes_the_redrive_lose(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Retry wins: a waiting single redrive wakes to source_reopened; the
+    bulk page skips the locked episode. Nothing is cloned twice."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    job_id = await _failed_job(backend, worker_id)
+    entry = await _open_entry(backend)
+
+    retry_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    monitor = await asyncpg.connect(module_pg_schema.pg_dsn)
+    redrive_task: asyncio.Task[Any] | None = None
+    retry_open = False
+    try:
+        # Drive the production retry statement on a connection the test can
+        # hold open, so the retry's own transaction is still uncommitted
+        # while both redrives arrive. A committing retry_job() cannot be
+        # paused between its write and its commit.
+        await retry_conn.execute("BEGIN")
+        retry_open = True
+        retry_row = await retry_conn.fetchrow(backend._sql.retry_job, job_id)  # pyright: ignore[reportPrivateUsage]
+        assert retry_row is not None, "the retry's guarded UPDATE matched no row"
+
+        redrive_task = asyncio.create_task(backend.redrive_dead_letter(entry.dead_letter_id))
+        await _wait_for_lock_waiter(
+            monitor, f'FROM "{module_pg_schema.schema_name}".dead_letter_entries'
+        )
+
+        bulk = await backend.redrive_dead_letters(DeadLetterFilter(), limit=5, batch_size=5)
+
+        await retry_conn.execute("COMMIT")
+        retry_open = False
+        outcome = await asyncio.wait_for(redrive_task, _BARRIER_TIMEOUT_S)
+    finally:
+        await _dismantle_barrier(retry_conn, monitor, redrive_task, rollback=retry_open)
+
+    assert outcome.status == "not_open"
+    assert bulk.outcomes == ()
+    source = await backend.get(job_id)
+    assert source is not None and source.status == "pending"
+    assert await _pending_executions(backend) == {DEFAULT_ACTOR: 1}
+    reopened = await backend.get_dead_letter(entry.dead_letter_id)
+    assert reopened is not None and reopened.state == "source_reopened"
+
+    clone_count = await _count_redriven_clones(module_pg_schema)
+    assert clone_count == 0

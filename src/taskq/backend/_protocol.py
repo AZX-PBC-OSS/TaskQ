@@ -2876,9 +2876,11 @@ class Backend(Protocol):
 
         Returns ``True`` if the job was retried, ``False`` if it was not
         in a retryable state, the smallint-bound ceiling cannot rise
-        past the spent attempt, or the job id does not exist, in which
-        case the row stays terminal rather than re-pending a job whose
-        next claim would overflow.
+        past the spent attempt, the source already has a ``redriven``
+        dead-letter episode (the redrive clone is the re-run; re-pending
+        the source as well would execute the work twice), or the job id
+        does not exist, in which case the row stays terminal rather than
+        re-pending a job whose next claim would overflow.
         """
         ...
 
@@ -3079,13 +3081,20 @@ class Backend(Protocol):
         *,
         batch_size: int = 1000,
     ) -> int:
-        """Delete one bounded batch of closed episodes older than *retention*.
+        """Delete one bounded batch of prune-ready closed episodes older than *retention*.
 
-        ``closed_at`` is the age anchor, and ``state <> 'open'`` is the whole
-        safety contract: an open episode is never age-deleted, however old it
-        is. Returns the number of rows deleted; the caller repeats the call to
-        drain a deeper backlog. The maintenance leader's ``dlq_prune`` sweep
-        drives that drain when closed-episode retention is enabled.
+        ``closed_at`` is the age anchor. An open episode is never age-deleted,
+        however old it is, and a ``'redriven'`` episode is retained while its
+        source job is still in the hot ``jobs`` table: that episode is the record
+        ``retry_job``'s redriven-source guard reads. ``'discarded'`` and
+        ``'source_reopened'`` episodes, and ``'redriven'`` ones whose source has
+        left the hot table, are prune-eligible once aged. Two arms share the
+        ``batch_size`` budget: ready rows delete first, then any remaining
+        budget resolves legacy unverified ``'redriven'`` rows with at most one
+        hot-``jobs`` probe each. Returns the number of rows deleted; the caller
+        repeats the call to drain a deeper backlog. The maintenance leader's
+        ``dlq_prune`` sweep drives that drain when closed-episode retention is
+        enabled.
         """
         ...
 

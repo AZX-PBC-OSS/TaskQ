@@ -1232,15 +1232,25 @@ taskq dlq discard <dead_letter_id> --reason-text "provider contract retired"
 ```
 
 A redrive queues a **fresh clone** of the source job (payload, tags and retry settings copied;
-attempt `0`; a new id) and leaves the source terminal. It refuses rather than guesses where another
+attempt `0`; a new id) and leaves the source terminal. **The clone is the re-run:** while the
+episode is `redriven`, retrying the source is refused — `TaskQ.retry_job` returns `False`,
+`POST /admin/jobs/{id}/retry` answers `409`, and `taskq job retry` exits non-zero, all leaving the
+source terminal — so the same work cannot be pending twice. The clone is an ordinary job; if it
+fails, its own episode opens and retrying it succeeds normally. A refusal that leaves an existing
+source's episode open does not itself engage the redriven-source guard. `not_open` after an
+earlier successful redrive is different: that `redriven` episode still refuses the source. A
+redrive refuses rather than guesses where another
 owner holds the verb: a workflow-owned node is retried with `taskq flows retry <flow_id>
 <step_key>`, a batch member by re-enqueuing its batch, an `indefinite` row whose deadline has
 elapsed only with an explicit time budget, and an active singleton by waiting for it to finish. The
 clone needs the source row, read from `jobs` with `jobs_archive` as the fallback: when the source
 has been purged from both tiers the episode fails closed as `source_unavailable` — nothing re-runs,
 and the episode is closed by discarding it with a recorded reason. Closed episodes are pruned by
-the leader after `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (default 90 days); open episodes are never
-age-deleted, however old they are.
+the leader after `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (default 90 days), with two exceptions that
+outlive the window: an open episode is never age-deleted, and a `redriven` episode is retained for
+as long as its source job is still in hot `jobs` because it is the record that makes the source's
+retry refusal hold — it is deleted on a later sweep once the source is archived or deleted
+([maintenance-sweeps.md](maintenance-sweeps.md#1-what-the-sweeps-are) has the full rule).
 
 `on_retry_exhausted` (per actor) and the `ErrorReporter` (per worker, e.g. Sentry forwarding) remain
 the hooks for external alerting and fan-out: the queue is where failed work waits for a decision,

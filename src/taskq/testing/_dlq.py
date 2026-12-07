@@ -497,11 +497,19 @@ async def _prune_closed_dead_letters(
     if retention < timedelta(0):
         raise ValueError(f"retention must not be negative, got {retention!r}")
     cutoff = self._clock.now() - retention
+    # Prune readiness mirrors the production backend's: a 'redriven' episode
+    # whose source row is still queued stays however old it is, because it is
+    # the record retry_job's redriven-source guard reads. Eligibility is
+    # filtered before the batch is taken, so retained rows can never fill the
+    # window and starve the older rows behind them.
     doomed: list[tuple[datetime, DeadLetterEntry]] = sorted(
         (
             (entry.closed_at, entry)
             for entry in self._dead_letters.values()  # pyright: ignore[reportPrivateUsage]
-            if entry.state != "open" and entry.closed_at is not None and entry.closed_at < cutoff
+            if entry.state != "open"
+            and entry.closed_at is not None
+            and entry.closed_at < cutoff
+            and not (entry.state == "redriven" and entry.source_job_id in self._jobs)  # pyright: ignore[reportPrivateUsage]
         ),
         key=lambda pair: pair[0],
     )[:batch_size]
