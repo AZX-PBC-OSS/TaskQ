@@ -113,6 +113,7 @@ from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
 from taskq.worker.deps import (
     WorkerDeps,
     _probe_pool_capabilities,  # pyright: ignore[reportPrivateUsage]  # Why: the slot pool is a worker role pool and must share the role probes' checkout/query bound, not grow a second timeout policy.
+    connection_credential_providers,
     open_worker_deps,
 )
 from taskq.worker.health import HealthServer, HealthTcpBindError, HealthUnixBindCollisionError
@@ -2008,13 +2009,21 @@ async def _main(
         register_worker,
     )
 
-    registry, resolved_rl_registry = _bootstrap_guards_and_registries(
-        settings,
-        actor_registry,
-        _local_queue_seed,
-        _registry,
-        rate_limit_registry,
-    )
+    try:
+        registry, resolved_rl_registry = _bootstrap_guards_and_registries(
+            settings,
+            actor_registry,
+            _local_queue_seed,
+            _registry,
+            rate_limit_registry,
+        )
+    except BaseException:
+        # These guards run before open_worker_deps can assume provider
+        # ownership, so a refusal here must release what the caller resolved.
+        providers = [] if connections is None else connection_credential_providers(connections)
+        for provider in providers:
+            await close_provider_bounded(provider, "worker-startup", CLOSE_TIMEOUT_SECS)
+        raise
 
     scope_containers: dict[Scope, ProcessScope | ThreadScope | LoopScope] = {}
     resolver = make_resolver(registry, scope_containers)  # type: ignore[arg-type]  # Why: make_resolver expects dict[Scope, ScopeContainerProtocol]; scope_containers holds concrete subclasses that satisfy the Protocol, pyright cannot verify dict covariance across the Protocol boundary

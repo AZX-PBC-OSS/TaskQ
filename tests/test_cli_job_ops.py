@@ -87,7 +87,10 @@ def _patch_ops_client(monkeypatch: pytest.MonkeyPatch, fake: _FakeTaskQ) -> list
     opened: list[_FakeTaskQ] = []
 
     @asynccontextmanager
-    async def fake_client(settings: Any) -> AsyncGenerator[_FakeTaskQ]:
+    async def fake_client(
+        settings: Any, *, pg_provider_ref: str | None = None
+    ) -> AsyncGenerator[_FakeTaskQ]:
+        del pg_provider_ref
         opened.append(fake)
         yield fake
 

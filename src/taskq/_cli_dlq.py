@@ -36,6 +36,7 @@ from uuid import UUID
 import typer
 
 from taskq._cli_common import (
+    PgCredentialProviderOption,
     cli_client,
     cli_principal,
     duration_flag,
@@ -401,6 +402,7 @@ def dlq_list(
         typer.Option("--cursor", help="The next-page token from a previous `taskq dlq list`."),
     ] = None,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List open dead-letter episodes, newest first."""
     supplied = _supplied_filters(
@@ -411,7 +413,14 @@ def dlq_list(
     page_cursor = _cursor(cursor)
     settings = TaskQSettings.load()
     asyncio.run(
-        _list(settings, filters, limit=page_limit, cursor=page_cursor, json_output=json_output)
+        _list(
+            settings,
+            filters,
+            limit=page_limit,
+            cursor=page_cursor,
+            json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
+        )
     )
 
 
@@ -422,8 +431,9 @@ async def _list(
     limit: int,
     cursor: str | None,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         page = await tq.list_dead_letters(filters, limit=limit, cursor=cursor)
     if json_output:
         _echo_json(
@@ -450,15 +460,29 @@ async def _list(
 def dlq_show(
     dead_letter_id: Annotated[str, typer.Argument(help="Dead-letter id (UUID).")],
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one dead-letter episode and its source job, open or closed."""
     parsed = _dead_letter_id(dead_letter_id)
     settings = TaskQSettings.load()
-    asyncio.run(_show(settings, parsed, json_output=json_output))
+    asyncio.run(
+        _show(
+            settings,
+            parsed,
+            json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
-async def _show(settings: TaskQSettings, dead_letter_id: UUID, *, json_output: bool) -> None:
-    async with cli_client(settings) as tq:
+async def _show(
+    settings: TaskQSettings,
+    dead_letter_id: UUID,
+    *,
+    json_output: bool,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         entry = await tq.get_dead_letter(dead_letter_id)
         if entry is None:
             _fail(f"no dead letter {dead_letter_id} in {settings.schema_name}")
@@ -567,6 +591,7 @@ def dlq_redrive(
     ] = None,
     dry_run: _DryRunOption = False,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Redrive one dead letter, or every open one matching the filters.
 
@@ -606,6 +631,7 @@ def dlq_redrive(
                 max_attempts=max_attempts,
                 time_budget=budget,
                 json_output=json_output,
+                pg_provider_ref=pg_credential_provider,
             )
         )
         return
@@ -626,6 +652,7 @@ def dlq_redrive(
             time_budget=budget,
             dry_run=dry_run,
             json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -638,8 +665,9 @@ async def _redrive_one(
     max_attempts: int | None,
     time_budget: timedelta | None,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         outcome = await tq.redrive_dead_letter(
             dead_letter_id,
             request_id=request_id,
@@ -666,8 +694,9 @@ async def _redrive_bulk(
     time_budget: timedelta | None,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.redrive_dead_letters(
             filters,
             limit=limit,
@@ -729,6 +758,7 @@ def dlq_discard(
     limit: _LimitOption = None,
     dry_run: _DryRunOption = False,
     json_output: _JsonOption = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Close dead letters without redriving them.
 
@@ -768,6 +798,7 @@ def dlq_discard(
                 reason=reason_record,
                 dry_run=dry_run,
                 json_output=json_output,
+                pg_provider_ref=pg_credential_provider,
             )
         )
         return
@@ -781,6 +812,7 @@ def dlq_discard(
             limit=bulk_limit,
             dry_run=dry_run,
             json_output=json_output,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -803,8 +835,9 @@ async def _discard_ids(
     reason: str,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.discard_dead_letters(
             ids,
             reason=reason,
@@ -832,8 +865,9 @@ async def _discard_bulk(
     limit: int,
     dry_run: bool,
     json_output: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    async with cli_client(settings) as tq:
+    async with cli_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         result = await tq.discard_dead_letters(
             filters,
             reason=reason,

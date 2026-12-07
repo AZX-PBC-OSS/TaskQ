@@ -1,36 +1,46 @@
-"""Credential providers resolved from the `taskq worker` CLI.
+"""Credential providers as the `taskq` CLI resolves and releases them.
 
-The credential machinery (``taskq.auth`` factories, ``WorkerConnections``,
-``reload_credentials``) was only reachable from a custom entrypoint: the
-console script never passed ``connections=``, so ``TASKQ_RELOAD_INTERVAL``
-and SIGHUP rotated nothing on a stock ``taskq worker`` (and therefore on
-every workgroup-supervised child, which are ``taskq worker`` subprocesses).
+Two halves:
+
+* The credential machinery (``taskq.auth`` factories, ``WorkerConnections``,
+  ``reload_credentials``) was only reachable from a custom entrypoint: the
+  console script never passed ``connections=``, so ``TASKQ_RELOAD_INTERVAL``
+  and SIGHUP rotated nothing on a stock ``taskq worker`` (and therefore on
+  every workgroup-supervised child, which are ``taskq worker`` subprocesses).
+* Every Postgres-backed command opens through one of two scoped adapters
+  (``taskq._cli_common.cli_pg_connection`` / ``cli_client``). The command
+  tables and adapter cases below pin the flag's wiring, the provider's use,
+  the connect budget, and the LIFO teardown each command inherits.
 
 These tests drive the CLI and then exercise the resource the CLI actually
-handed the worker - a rotation that reaches a real provider, not a
-source-text check.
+handed the worker or command - a rotation and a teardown that reach a real
+provider, not a source-text check.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Final, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import asyncpg
 import pytest
 import structlog.testing
+import typer
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from taskq._cli_common import cli_client, cli_pg_connection
 from taskq.actor import ActorRef, actor
 from taskq.auth import (
     USE_STATIC_CREDENTIALS,
@@ -40,7 +50,7 @@ from taskq.auth import (
 )
 from taskq.cli import app
 from taskq.obs import OtelExporterConfigurationError
-from taskq.settings import WorkerSettings
+from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing.assertions import plain_cli_output, wait_for
 from taskq.worker.deps import open_worker_deps, reload_credentials
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
@@ -64,6 +74,10 @@ _REGISTRY: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
     {"cred_worker_actor": _cred_worker_actor}
 )
 _REGISTRY_PATH = "tests.test_cli_credential_provider:_REGISTRY"
+_MISMATCHED_REGISTRY: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
+    {"not_the_actor_name": _cred_worker_actor}
+)
+_MISMATCHED_REGISTRY_PATH = "tests.test_cli_credential_provider:_MISMATCHED_REGISTRY"
 
 _MODULE = "tests.test_cli_credential_provider"
 
@@ -152,6 +166,81 @@ def make_static_credentials() -> object:
 
 def _exporter_configuration_fails(_settings: Any) -> None:
     raise OtelExporterConfigurationError("unknown exporter")
+
+
+#: Close order shared by a test's connection/client and its provider, so the
+#: LIFO contract is asserted on the resources themselves, not on log lines.
+TEARDOWN_EVENTS: list[str] = []
+
+
+class _RecordingProvider:
+    """A credential provider that records its close against the shared order."""
+
+    def __init__(self) -> None:
+        self.pg_calls = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        self.pg_calls += 1
+        return PgCredential(password="pg-token")
+
+    async def aclose(self) -> None:
+        TEARDOWN_EVENTS.append("provider")
+
+
+class _HangingProvider:
+    """A provider whose credential fetch accepts the call and never returns."""
+
+    def __init__(self) -> None:
+        self.pg_calls = 0
+        self.close_calls = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        self.pg_calls += 1
+        await asyncio.Event().wait()  # never set: the token endpoint is black-holed
+        raise AssertionError("unreachable: the hang gate is never set")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+class _RecordingConn:
+    """A dedicated connection stand-in that records its connect and close."""
+
+    def __init__(self, **connect_kwargs: Any) -> None:
+        self.connect_kwargs = connect_kwargs
+        self.closed = False
+
+    async def close(self) -> None:
+        TEARDOWN_EVENTS.append("conn")
+        self.closed = True
+
+    def terminate(self) -> None:
+        TEARDOWN_EVENTS.append("conn-terminate")
+        self.closed = True
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+class _RecordingPool:
+    """A TaskQ pool stand-in: answers the floor probe, records its close."""
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        return pg_capability_checkout()
+
+    async def close(self) -> None:
+        TEARDOWN_EVENTS.append("client")
+
+    def terminate(self) -> None:
+        TEARDOWN_EVENTS.append("client-terminate")
+
+    def is_closing(self) -> bool:
+        return False
+
+
+#: Module-level refs the CLI resolves by ``module:attr``.
+TEARDOWN_PROVIDER = _RecordingProvider()
+HANGING_PROVIDER = _HangingProvider()
 
 
 class _FakePool:
@@ -269,6 +358,10 @@ def _worker_env(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[rep
     UNHASHABLE_DUAL_PROVIDER.close_calls = 0
     UNHASHABLE_PG_PROVIDER.close_calls = 0
     UNHASHABLE_REDIS_PROVIDER.close_calls = 0
+    TEARDOWN_EVENTS.clear()
+    TEARDOWN_PROVIDER.pg_calls = 0
+    HANGING_PROVIDER.pg_calls = 0
+    HANGING_PROVIDER.close_calls = 0
 
 
 def _invoke_worker(monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[Any, Any, Any]:
@@ -858,6 +951,27 @@ def test_worker_closes_distinct_providers_when_the_redis_url_is_missing(
     assert CLOSING_REDIS_PROVIDER.close_calls == 1
 
 
+def test_worker_closes_providers_when_bootstrap_input_validation_refuses() -> None:
+    """A registry refusal before dependency setup still releases both providers."""
+    result = runner.invoke(
+        app,
+        [
+            "worker",
+            "--actors",
+            _MISMATCHED_REGISTRY_PATH,
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "actor_registry keys must equal" in str(result.exception)
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
 def test_worker_closes_providers_when_connection_construction_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1233,13 +1347,438 @@ def test_migrate_status_uses_dotenv_provider(
     # DOTENV_DIR, not chdir: the session-wide _no_developer_dotfiles
     # fixture pins dotenvmodel at an empty directory.
     monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setattr("taskq.migrate.list_applied", AsyncMock(return_value=set()))
+    monkeypatch.setattr("taskq.migrate.checksum_drifts", AsyncMock(return_value={}))
+    monkeypatch.setattr("taskq.migrate.discover", lambda: [])
 
-    captured: dict[str, Any] = {}
-
-    async def fake_status(settings: Any, *, conn_factory: Any = None, **_kw: Any) -> None:
-        captured["conn_factory"] = conn_factory
-
-    monkeypatch.setattr("taskq.cli._status", fake_status)
     result = runner.invoke(app, ["migrate", "status"])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
-    assert captured["conn_factory"] is not None, ".env did not reach `migrate status`"
+    assert PROVIDER.pg_calls > 0, ".env did not reach `migrate status`"
+    conns = [built for built in fake_pg if isinstance(built, _FakeConn)]
+    assert conns, "migrate status never opened a connection"
+    token = await_sync(conns[-1].kwargs["password"])
+    assert token.startswith("pg-token-")
+
+
+# ── the shared --pg-credential-provider flag on every core command ─────
+
+_DEAD_LETTER_ID = UUID("018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f")
+
+#: Every Postgres-backed leaf command the shared flag and the scoped
+#: adapters reach, with the smallest argv that gets the command to its
+#: adapter.
+_CREDENTIAL_PROVIDER_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("migrate status", ("migrate", "status")),
+    ("migrate up", ("migrate", "up")),
+    ("migrate disable-hypertables", ("migrate", "disable-hypertables")),
+    ("queues list", ("queues", "list")),
+    ("queues get", ("queues", "get", "tenants")),
+    ("queues set-mode", ("queues", "set-mode", "tenants", "round_robin")),
+    (
+        "queues set-max-concurrent",
+        ("queues", "set-max-concurrent", "tenants", "--max-concurrent", "2"),
+    ),
+    ("queues pause", ("queues", "pause", "tenants")),
+    ("queues resume", ("queues", "resume", "tenants")),
+    ("queues depth", ("queues", "depth")),
+    ("actor-config list", ("actor-config", "list")),
+    ("actor-config get", ("actor-config", "get", "cred_worker_actor")),
+    (
+        "actor-config set",
+        ("actor-config", "set", "cred_worker_actor", "--max-concurrent", "2"),
+    ),
+    ("actor-config deregister", ("actor-config", "deregister", "cred_worker_actor")),
+    (
+        "actor-config move-queue",
+        ("actor-config", "move-queue", "cred_worker_actor", "other"),
+    ),
+    ("actor-config diff", ("actor-config", "diff", "--actors", _REGISTRY_PATH)),
+    ("queue migrate", ("queue", "migrate", "cred_worker_actor", "--to", "other")),
+    ("insights", ("insights",)),
+    ("dlq list", ("dlq", "list")),
+    ("dlq show", ("dlq", "show", str(_DEAD_LETTER_ID))),
+    ("dlq redrive", ("dlq", "redrive", str(_DEAD_LETTER_ID))),
+    (
+        "dlq discard",
+        ("dlq", "discard", str(_DEAD_LETTER_ID), "--reason-text", "obsolete"),
+    ),
+    ("job show", ("job", "show", str(_DEAD_LETTER_ID))),
+    ("job events", ("job", "events", str(_DEAD_LETTER_ID))),
+    ("job cancel", ("job", "cancel", str(_DEAD_LETTER_ID))),
+    ("job retry", ("job", "retry", str(_DEAD_LETTER_ID))),
+    ("job cancel-where", ("job", "cancel-where", "--queue", "default")),
+    (
+        "job cancel-where dry run",
+        ("job", "cancel-where", "--queue", "default", "--dry-run"),
+    ),
+)
+
+
+def _stop_at_adapter(forwarded: list[str | None]) -> Callable[..., NoReturn]:
+    """Record the ref a command hands its scoped adapter, then stop there.
+
+    This table pins the flag's wiring: every Postgres-backed leaf command
+    carries the shared option and passes it to the shared adapter
+    untouched, so the adapter's env fallback and static sentinel are the
+    only resolution paths. What each command does with the connection it
+    gets is its own module's contract.
+    """
+
+    def _record(_settings: Any, *, pg_provider_ref: str | None = None, **_kwargs: Any) -> NoReturn:
+        forwarded.append(pg_provider_ref)
+        raise typer.Exit(code=0)
+
+    return _record
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    _CREDENTIAL_PROVIDER_COMMANDS,
+    ids=[label for label, _argv in _CREDENTIAL_PROVIDER_COMMANDS],
+)
+def test_every_core_command_accepts_and_forwards_the_provider_flag(
+    monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
+) -> None:
+    """Every core command takes --pg-credential-provider, and the flag beats
+    TASKQ_PG_CREDENTIAL_PROVIDER; omitting it forwards ``None`` so the
+    adapter resolves the configured ref."""
+    forwarded: list[str | None] = []
+    recorder = _stop_at_adapter(forwarded)
+    monkeypatch.setattr("taskq.cli.cli_pg_connection", recorder)
+    monkeypatch.setattr("taskq.cli._job_ops_client", recorder)
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", recorder)
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
+    flag_ref = f"{_MODULE}:CLOSING_PG_PROVIDER"
+
+    flagged = runner.invoke(app, [*argv, "--pg-credential-provider", flag_ref])
+    omitted = runner.invoke(app, list(argv))
+
+    assert flagged.exit_code == 0, f"{label}: {flagged.stderr!r}"
+    assert omitted.exit_code == 0, f"{label}: {omitted.stderr!r}"
+    assert forwarded == [flag_ref, None], (
+        f"{label} did not hand the shared adapter its flag value (then None when omitted)"
+    )
+
+
+def test_leaf_command_fails_closed_on_a_resolution_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leaf command whose ref cannot be used exits 1 with the operator
+    message instead of opening a DSN connection."""
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", AsyncMock())
+    result = runner.invoke(
+        app, ["queues", "list", "--pg-credential-provider", f"{_MODULE}:none_provider"]
+    )
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr)
+
+
+def test_leaf_command_static_sentinel_keeps_the_dsn_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The static sentinel on a leaf command opens the plain DSN connection
+    and warns, rather than resolving a provider."""
+    conn = MagicMock()
+    conn.close = AsyncMock()
+    connect = AsyncMock(return_value=conn)
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", connect)
+    monkeypatch.setattr("taskq.cli.list_queues", AsyncMock(return_value=[]))
+
+    with structlog.testing.capture_logs() as logs:
+        result = runner.invoke(
+            app, ["queues", "list", "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF]
+        )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connect.await_args is not None
+    assert connect.await_args.args == ("postgresql://app@db.example:5432/taskq",)
+    assert [entry["event"] for entry in logs] == ["credential-provider-static-fallback"]
+
+
+# ── the scoped adapters: provider use, connect budget, LIFO teardown ──
+
+
+def _patch_recording_resources(monkeypatch: pytest.MonkeyPatch) -> list[_RecordingConn]:
+    """Answer every connect with a stand-in that records its close order.
+
+    Returns the dedicated connections built, so a case that asserts on the
+    connect arguments reaches the same instance the command used.
+    """
+    built: list[_RecordingConn] = []
+
+    async def _connect(*_args: Any, **kwargs: Any) -> _RecordingConn:
+        conn = _RecordingConn(**kwargs)
+        built.append(conn)
+        return conn
+
+    async def _create_pool(*_args: Any, **_kwargs: Any) -> _RecordingPool:
+        return _RecordingPool()
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    monkeypatch.setattr(asyncpg, "create_pool", _create_pool)
+    return built
+
+
+def test_queues_read_opens_through_the_provider_and_closes_it_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read command's provider is real: the token reaches asyncpg and the
+    connection closes before the provider."""
+    built = _patch_recording_resources(monkeypatch)
+    monkeypatch.setattr("taskq.cli.list_queues", AsyncMock(return_value=[]))
+
+    result = runner.invoke(
+        app, ["queues", "list", "--pg-credential-provider", f"{_MODULE}:TEARDOWN_PROVIDER"]
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert TEARDOWN_PROVIDER.pg_calls == 1, "the connection never fetched a credential"
+    (conn,) = built
+    password = cast("Callable[[], Awaitable[str]]", conn.connect_kwargs["password"])
+    assert await_sync(password) == "pg-token"
+    assert TEARDOWN_EVENTS == ["conn", "provider"]
+
+
+def test_refusing_command_still_tears_down_lifo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command that refuses with ``typer.Exit`` unwinds connection-then-provider
+    through the same scope: the refusal path is the one an operator hits most
+    often (a missing row), so it must not be the one that leaks."""
+    _patch_recording_resources(monkeypatch)
+    monkeypatch.setattr("taskq.cli.get_actor_config", AsyncMock(return_value=None))
+
+    result = runner.invoke(
+        app,
+        [
+            "actor-config",
+            "get",
+            "never-registered",
+            "--pg-credential-provider",
+            f"{_MODULE}:TEARDOWN_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert TEARDOWN_EVENTS == ["conn", "provider"]
+
+
+async def _drive_cli_pg_connection(mode: str, entered: asyncio.Event | None = None) -> None:
+    async with cli_pg_connection(
+        TaskQSettings.load(),
+        pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER",
+        close_label="test-command",
+    ) as conn:
+        assert isinstance(conn, _RecordingConn)
+        if entered is not None:
+            entered.set()
+        if mode == "exception":
+            raise RuntimeError("the command body failed")
+        if mode == "typer-exit":
+            raise typer.Exit(code=1)
+        if mode == "cancel":
+            await asyncio.Event().wait()  # never set: the command parks until cancelled
+
+
+async def _drive_cli_client(mode: str, entered: asyncio.Event | None = None) -> None:
+    async with cli_client(
+        TaskQSettings.load(), pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"
+    ) as tq:
+        assert tq is not None
+        if entered is not None:
+            entered.set()
+        if mode == "exception":
+            raise RuntimeError("the command body failed")
+        if mode == "typer-exit":
+            raise typer.Exit(code=1)
+        if mode == "cancel":
+            await asyncio.Event().wait()  # never set: the command parks until cancelled
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("success", ()),
+        ("exception", (RuntimeError,)),
+        ("typer-exit", (typer.Exit,)),
+    ],
+)
+async def test_cli_pg_connection_closes_the_connection_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: tuple[type[BaseException], ...]
+) -> None:
+    """The connection closes first and the provider last on success, on an
+    exception, and on a ``typer.Exit`` refusal."""
+    _patch_recording_resources(monkeypatch)
+    with contextlib.suppress(*expected):
+        await _drive_cli_pg_connection(mode)
+    assert TEARDOWN_EVENTS == ["conn", "provider"]
+
+
+async def test_cli_pg_connection_closes_the_connection_before_the_provider_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled command (the CLI's Ctrl-C path) unwinds the same LIFO."""
+    _patch_recording_resources(monkeypatch)
+    entered = asyncio.Event()
+    task = asyncio.create_task(_drive_cli_pg_connection("cancel", entered))
+    await wait_for(entered, timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert TEARDOWN_EVENTS == ["conn", "provider"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("success", ()),
+        ("exception", (RuntimeError,)),
+        ("typer-exit", (typer.Exit,)),
+    ],
+)
+async def test_cli_client_closes_the_client_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: tuple[type[BaseException], ...]
+) -> None:
+    """The client (its pool) closes first and the provider last on success,
+    on an exception, and on a ``typer.Exit`` refusal."""
+    _patch_recording_resources(monkeypatch)
+    with contextlib.suppress(*expected):
+        await _drive_cli_client(mode)
+    assert TEARDOWN_EVENTS == ["client", "provider"]
+
+
+async def test_cli_client_closes_the_client_before_the_provider_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled command unwinds the same LIFO for the client adapter."""
+    _patch_recording_resources(monkeypatch)
+    entered = asyncio.Event()
+    task = asyncio.create_task(_drive_cli_client("cancel", entered))
+    await wait_for(entered, timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert TEARDOWN_EVENTS == ["client", "provider"]
+
+
+async def test_cli_client_closes_a_partially_opened_client_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An open failure after resource acquisition still unwinds client first."""
+
+    class _PartiallyOpenedClient:
+        def __init__(self, *, dsn: str, schema: str, pg_provider: object) -> None:
+            assert dsn
+            assert schema
+            assert pg_provider is TEARDOWN_PROVIDER
+
+        async def open(self) -> None:
+            raise RuntimeError("open failed after acquiring a resource")
+
+        async def close(self) -> None:
+            TEARDOWN_EVENTS.append("client")
+
+    monkeypatch.setattr("taskq._cli_common.TaskQ", _PartiallyOpenedClient)
+
+    with pytest.raises(RuntimeError, match="open failed after acquiring a resource"):
+        async with cli_client(TaskQSettings.load(), pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"):
+            pass
+
+    assert TEARDOWN_EVENTS == ["client", "provider"]
+
+
+# ── ui serve --migrate keeps its borrowed factory and provider ─────
+
+
+async def test_ui_serve_migrate_runs_on_the_borrowed_conn_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ui serve --migrate` applies the pre phase on the factory the UI built,
+    and the UI's own provider outlives the migration: it closes once, at
+    lifespan exit, never mid-migration."""
+    import uvicorn
+    from fastapi.testclient import TestClient
+
+    from taskq.cli import _ui_serve
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_kw: captured.setdefault("app", app))
+    monkeypatch.setattr(asyncpg, "create_pool", AsyncMock(return_value=_FakePool()))
+    apply = AsyncMock(return_value=[])
+    monkeypatch.setattr("taskq.migrate.apply_pending_locked", apply)
+    borrowed_conn_factory = MagicMock(name="conn_factory")
+
+    _ui_serve(
+        "postgresql://app@db.example:5432/taskq",
+        "taskq",
+        None,
+        "127.0.0.1",
+        9999,
+        True,
+        TaskQSettings.load(),
+        conn_factory=borrowed_conn_factory,
+        providers=[TEARDOWN_PROVIDER],
+    )
+
+    app = captured["app"]
+    with TestClient(app):
+        assert apply.await_args is not None
+        assert apply.await_args.kwargs["conn_factory"] is borrowed_conn_factory
+        assert apply.await_args.args == ()
+        assert TEARDOWN_EVENTS == [], "the migration closed the UI's provider"
+
+    assert TEARDOWN_EVENTS == ["provider"]
+
+
+# ── a hung credential fetch is bounded by pg_connect_timeout ───────
+
+_HUNG_CREDENTIAL_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("queues list", ("queues", "list")),
+    ("migrate up", ("migrate", "up")),
+    ("dlq list", ("dlq", "list")),
+    ("job cancel", ("job", "cancel", str(_DEAD_LETTER_ID))),
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    _HUNG_CREDENTIAL_COMMANDS,
+    ids=[label for label, _argv in _HUNG_CREDENTIAL_COMMANDS],
+)
+def test_hung_credential_fetch_fails_within_pg_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
+) -> None:
+    """A black-holed token endpoint fails the command inside the operator's
+    pg_connect_timeout budget (not TaskQ.open's own 30 s reload bound), and
+    the provider is still released.
+
+    Both adapters are covered: ``queues list`` and ``migrate up`` open a
+    dedicated connection, ``dlq list`` and ``job cancel`` open a client.
+    """
+    monkeypatch.setenv("TASKQ_PG_CONNECT_TIMEOUT", "1")
+    started = time.monotonic()
+    result = runner.invoke(app, [*argv, "--pg-credential-provider", f"{_MODULE}:HANGING_PROVIDER"])
+    elapsed = time.monotonic() - started
+
+    assert result.exit_code == 1, f"{label}: exit_code={result.exit_code}"
+    assert elapsed < 10.0, f"{label} ignored pg_connect_timeout ({elapsed:.1f}s)"
+    assert HANGING_PROVIDER.pg_calls == 1, f"{label} never consulted the provider"
+    assert HANGING_PROVIDER.close_calls == 1, f"{label} leaked the provider on timeout"
+    # The failure names the budget it exhausted, so the responder is not
+    # left reading a bare TimeoutError out of asyncio's internals. `migrate up`
+    # renders it through its failure report; the other commands let the
+    # exception reach the Typer boundary.
+    detail = plain_cli_output(result.stderr) + str(result.exception)
+    assert "TASKQ_PG_CONNECT_TIMEOUT" in detail, f"{label}: {detail!r}"
+
+
+def test_client_command_reads_provider_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An omitted flag on a client-backed command uses the configured provider."""
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:HANGING_PROVIDER")
+    monkeypatch.setenv("TASKQ_PG_CONNECT_TIMEOUT", "1")
+
+    result = runner.invoke(app, ["dlq", "list"])
+
+    assert result.exit_code == 1
+    assert HANGING_PROVIDER.pg_calls == 1
+    assert HANGING_PROVIDER.close_calls == 1
+    assert "TASKQ_PG_CONNECT_TIMEOUT" in plain_cli_output(result.stderr) + str(result.exception)

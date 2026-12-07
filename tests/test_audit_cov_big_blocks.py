@@ -22,7 +22,7 @@ Closed blocks:
 import asyncio
 import os
 import subprocess  # Why: the test mints a dead pid, it does not shell out for logic
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -156,7 +156,12 @@ def _patch_disable_cli(monkeypatch: pytest.MonkeyPatch, report: Any) -> AsyncMoc
 
     monkeypatch.setattr(cli_mod, "TaskQSettings", _OffSettings)
     monkeypatch.setattr(cli_mod, "WorkerSettings", _OffWorkerSettings)
-    monkeypatch.setattr(cli_mod, "_open_migrate_conn", AsyncMock(return_value=MagicMock()))
+
+    @asynccontextmanager
+    async def _fake_connection(*_args: Any, **_kwargs: Any) -> AsyncGenerator[MagicMock, None]:
+        yield MagicMock()
+
+    monkeypatch.setattr(cli_mod, "cli_pg_connection", _fake_connection)
     migrate_mod = __import__(
         "taskq.migrate", fromlist=["_migration_advisory_lock_with_capabilities"]
     )

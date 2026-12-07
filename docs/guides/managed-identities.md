@@ -92,7 +92,9 @@ Three consequences:
 | Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider` |
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
 | CLI: `taskq workgroup start` | n/a | same env vars | Children are `taskq worker` subprocesses and inherit the environment |
-| CLI: `taskq migrate up` / `status` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
+| CLI: `taskq migrate up` / `status` / `disable-hypertables` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
+| CLI: `taskq queues` / `actor-config` / `queue migrate` / `insights` / `job show` / `events` / `cancel-where --dry-run` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider, closed before the provider at command exit |
+| CLI: `taskq dlq` / `taskq job cancel` / `retry` / `cancel-where` (live) | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | Short-lived `TaskQ` client whose pool is built through the provider |
 | CLI: `taskq doctor` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot direct-role connection through the provider, with the report's statement and connect budgets |
 
 ---
@@ -271,9 +273,10 @@ environment-specific (a private CA needs its own PEM).
 
 ## From the CLI (no custom entrypoint)
 
-`taskq worker`, `taskq workgroup start`, `taskq ui serve`, `taskq doctor` and
-`taskq migrate` resolve a credential provider from a `module:attr`
-reference (the same syntax `--actors` uses):
+`taskq worker`, `taskq workgroup start`, `taskq ui serve`, `taskq doctor`, and
+the core Postgres-backed command groups (`taskq migrate`, `queues`, `actor-config`,
+`queue migrate`, `insights`, `dlq`, and `job`) resolve a credential provider
+from a `module:attr` reference (the same syntax `--actors` uses):
 
 ```bash
 export TASKQ_PG_CREDENTIAL_PROVIDER=myapp.auth:make_provider

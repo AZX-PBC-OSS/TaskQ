@@ -9,6 +9,7 @@ import pytest
 from asyncpg.serverversion import split_server_version_string
 from typer.testing import CliRunner
 
+import taskq._cli_common as cli_common_mod
 import taskq.cli as cli_mod
 from taskq.cli import app
 from taskq.exceptions import UnsupportedPostgresVersionError
@@ -157,7 +158,7 @@ async def test_migrate_status_terminates_hung_conn_close(monkeypatch: Any) -> No
     fake_conn.close_wait.clear()  # close() blocks forever from now on
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
     monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
-    monkeypatch.setattr(cli_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(cli_common_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
     # Why the outer timeout: unguarded, _status awaits conn.close() unbounded,
     # so the red state would hang forever instead of failing fast. Driven via
@@ -180,7 +181,7 @@ async def test_migrate_status_hung_close_does_not_mask_body_error(monkeypatch: A
     monkeypatch.setattr(
         cli_mod.migrate_mod, "list_applied", AsyncMock(side_effect=RuntimeError("boom"))
     )
-    monkeypatch.setattr(cli_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(cli_common_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
     # Why the outer timeout: unguarded, _status awaits conn.close() unbounded,
     # so the red state would hang forever (masking "boom") instead of
@@ -203,7 +204,7 @@ def test_migrate_status_hung_close_does_not_mask_body_error_exit_code(
     monkeypatch.setattr(
         cli_mod.migrate_mod, "list_applied", AsyncMock(side_effect=RuntimeError("boom"))
     )
-    monkeypatch.setattr(cli_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(cli_common_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
     result = runner.invoke(app, ["migrate", "status"])
     assert result.exit_code == 1
@@ -780,7 +781,7 @@ async def test_migrate_up_terminates_hung_conn_close(monkeypatch: Any) -> None:
     fake_conn = _patch_connect(monkeypatch)
     fake_conn.close_wait.clear()  # close() blocks forever from now on
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(cli_common_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
     # Why the outer timeout: unguarded, _up awaits conn.close() unbounded,
     # so the red state would hang forever instead of failing fast. Driven via
@@ -811,6 +812,23 @@ def test_migrate_up_threads_allow_checksum_drift(monkeypatch: Any) -> None:
     result = runner.invoke(app, ["migrate", "up", "--allow-checksum-drift"])
     assert result.exit_code == 0, result.output
     assert apply.call_args.kwargs["allow_checksum_drift"] is True
+
+
+@pytest.mark.parametrize("command", [("migrate", "up"), ("migrate", "disable-hypertables")])
+def test_migrate_reports_a_provider_refusal_without_a_migration_report(
+    monkeypatch: Any, command: tuple[str, ...]
+) -> None:
+    """An unusable --pg-credential-provider is the operator's own message, not
+    a failed-apply diagnosis of a schema nothing reached."""
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock())
+    result = runner.invoke(
+        app, [*command, "--pg-credential-provider", "taskq.auth:NO_SUCH_PROVIDER"]
+    )
+
+    assert result.exit_code == 1, f"stdout: {result.stdout!r}"
+    stderr = plain_cli_output(result.stderr)
+    assert "attribute 'NO_SUCH_PROVIDER' not found" in stderr
+    assert "Action: fix the error" not in stderr, "a provider refusal was reported as a failure"
 
 
 @pytest.mark.integration

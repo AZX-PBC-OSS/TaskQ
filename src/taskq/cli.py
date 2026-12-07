@@ -24,6 +24,7 @@ import os
 import signal
 import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, cast
@@ -46,11 +47,15 @@ from taskq import doctor as doctor_mod
 from taskq import migrate as migrate_mod
 from taskq._advisory import DEADLINE_ERRORS
 from taskq._cli_common import (
+    PgCredentialProviderOption,
     cli_client,
+    cli_pg_connection,
     duration_flag,
     format_max_attempts,
     load_pg_credential_provider,
     load_redis_credential_provider,
+    open_cli_dsn_connection,
+    resolve_provider_ref,
 )
 from taskq._cli_common import (
     cli_principal as _cli_principal,
@@ -446,16 +451,6 @@ def _redacted_dsn(settings: WorkerSettings) -> str:
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
 
 
-def _resolved_ref(flag: str | None, configured: str | None) -> str | None:
-    """Resolve a credential-provider ref: explicit CLI flag beats settings.
-
-    The refs are ordinary settings, so they take part in dotenvmodel's
-    ``.env`` cascade like everything else; the explicit flag beats the
-    configured value.
-    """
-    return flag if flag is not None else configured
-
-
 def _close_resolved_providers(*providers: object | None) -> None:
     """Release providers this command resolved but never handed to a service.
 
@@ -527,35 +522,6 @@ def _credential_connections(
         _close_resolved_providers(pg_provider, redis_provider)
         raise
     return conns, pg_provider, redis_provider
-
-
-def _credential_conn_factory(
-    dsn: str,
-    pg_ref: str | None,
-    *,
-    option: str,
-    direct_tls: bool,
-    connect_timeout: float,
-) -> ConnFactory | None:
-    """Build a one-shot dedicated-connection factory for the DSN-only commands.
-
-    ``taskq migrate`` and ``taskq ui serve`` open their own connections;
-    without this they are the two places a managed-identity deployment
-    still needs a static password. ``direct_tls`` carries the operator's
-    ``TASKQ_PG_DIRECT_TLS`` mode into the factory's ``asyncpg.connect``.
-
-    Returns ``None`` when no ref is set or the ref selects static credentials;
-    the caller then dials the DSN directly, as it did before providers existed.
-    """
-    if pg_ref is None:
-        return None
-    provider = load_pg_credential_provider(pg_ref, option=option)
-    if provider is None:
-        # The ref selected static credentials deliberately.
-        return None
-    return make_dedicated_conn_factory(
-        dsn, provider, direct_tls=direct_tls, connect_timeout=connect_timeout
-    )
 
 
 @worker_app.callback(invoke_without_command=True)
@@ -700,8 +666,8 @@ def worker(
         settings.health_socket_path = default_worker_health_socket_path()
     connections, pg_provider, redis_provider = _credential_connections(
         settings,
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        _resolved_ref(redis_credential_provider, settings.redis_credential_provider),
+        resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),
+        resolve_provider_ref(redis_credential_provider, settings.redis_credential_provider),
     )
 
     # Exporters are wired here, before worker_main records anything:
@@ -823,24 +789,11 @@ _REQUEST_TIMEOUT_S: Final[float] = 2.0
 
 @migrate_app.command("status")
 def migrate_status(
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show applied and pending migrations."""
     settings = TaskQSettings.load()
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
-    asyncio.run(_status(settings, conn_factory=conn_factory))
+    asyncio.run(_status(settings, pg_provider_ref=pg_credential_provider))
 
 
 @migrate_app.command("up")
@@ -868,23 +821,10 @@ def migrate_up(
         "by default. Verify the edit is safe first; the drift is still logged "
         "as a warning on every run and the ledger keeps the stored checksum.",
     ),
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Apply pending migrations."""
     settings = TaskQSettings.load()
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
     asyncio.run(
         _up(
             settings,
@@ -893,7 +833,7 @@ def migrate_up(
             max_steps=max_steps,
             ddl_lock_timeout=ddl_lock_timeout,
             allow_checksum_drift=allow_checksum_drift,
-            conn_factory=conn_factory,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -901,49 +841,24 @@ def migrate_up(
 async def _connect_pg(settings: TaskQSettings, dsn: str | None = None) -> asyncpg.Connection:
     """Open a one-shot CLI connection with the operator's TLS mode.
 
-    Every settings-driven ``taskq`` command dials Postgres directly for one
-    command's lifetime; routing them through one opener keeps
-    ``TASKQ_PG_DIRECT_TLS`` applied - and its sslmode conflict rejected -
-    identically on all of them, instead of each command deciding on its own.
-    *dsn* overrides the settings DSN for the few commands that resolve one
+    The one-shot opener for the workflows commands, which resolve their own
+    DSN; the core commands open through :func:`cli_pg_connection` instead.
+    *dsn* overrides the settings DSN for the commands that resolve one
     through :func:`_dsn_of`.
     """
-    target = dsn if dsn is not None else str(settings.pg_dsn)
-    return await asyncpg.connect(
-        target,
-        timeout=settings.pg_connect_timeout,
-        **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
-    )
+    return await open_cli_dsn_connection(settings, dsn=dsn)
 
 
-async def _open_migrate_conn(
-    settings: TaskQSettings, conn_factory: ConnFactory | None
-) -> asyncpg.Connection:
-    """Open the one-shot connection the migrate commands run on.
-
-    ``conn_factory`` (built from --pg-credential-provider) fetches a fresh
-    credential; ``None`` keeps the DSN path.
-    """
-    if conn_factory is not None:
-        return await conn_factory()
-    return await _connect_pg(settings)
-
-
-async def _status(settings: TaskQSettings, *, conn_factory: ConnFactory | None = None) -> None:
-    conn = await _open_migrate_conn(settings, conn_factory)
-    try:
+async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="migrate-status"
+    ) as conn:
         applied = await migrate_mod.list_applied(conn, settings.schema_name)
         # checksum_drifts' docstring promises status shares the drift report
         # with migrate up's refusal — an operator checking a drifted ledger
         # must see it here, not discover it as a deploy-time refusal. The
         # connection is the one this command owns; the call is read-only.
         drifts = await migrate_mod.checksum_drifts(conn, schema=settings.schema_name)
-    finally:
-        # Why bounded: a dead PG can block close() indefinitely, wedging even
-        # this one-shot command before process exit. The
-        # helper terminates on timeout and never raises, so a close error cannot
-        # mask an in-flight exception from list_applied.
-        await close_conn_bounded(conn, "migrate-status", CLOSE_TIMEOUT_SECS)
     typer.echo(f"schema: {settings.schema_name}")
     typer.echo(f"applied: {len(applied)}")
     for migration in migrate_mod.discover():
@@ -973,7 +888,7 @@ async def _up(
     max_steps: int | None,
     ddl_lock_timeout: float = migrate_mod.DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
     allow_checksum_drift: bool = False,
-    conn_factory: ConnFactory | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     # Why locked: the readme names `taskq migrate up` as the deploy step, and a
     # container platform will start two replicas or retry a failed job, so "run
@@ -991,23 +906,32 @@ async def _up(
     #
     # conn mirrors apply_pending_locked's conn-or-None pattern: connect
     # failures land in the same guarded region as apply failures, so both
-    # get the report, and the close is skipped when no conn was acquired.
+    # get the report, and the report is skipped when no conn was acquired.
+    #
+    # Why the outer exit stack: the connection's bounded close must run
+    # after the failure report has read the catalog on the still-open
+    # connection, so the whole try/except sits inside it.
     conn: asyncpg.Connection | None = None
-    try:
-        conn = await _open_migrate_conn(settings, conn_factory)
-        async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: the CLI shares the migration runner's single-probe lock boundary; the exported wrapper preserves its None-yield contract for external callers.
-            conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
-        ) as capabilities:
-            applied = await migrate_mod.apply_pending(
-                conn,
-                schema=settings.schema_name,
-                phase=phase,
-                target=target,
-                max_steps=max_steps,
-                ddl_lock_timeout=ddl_lock_timeout,
-                allow_checksum_drift=allow_checksum_drift,
-                _pg_capabilities=capabilities,
+    async with AsyncExitStack() as stack:
+        try:
+            conn = await stack.enter_async_context(
+                cli_pg_connection(
+                    settings, pg_provider_ref=pg_provider_ref, close_label="migrate-up"
+                )
             )
+            async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: the CLI shares the migration runner's single-probe lock boundary; the exported wrapper preserves its None-yield contract for external callers.
+                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+            ) as capabilities:
+                applied = await migrate_mod.apply_pending(
+                    conn,
+                    schema=settings.schema_name,
+                    phase=phase,
+                    target=target,
+                    max_steps=max_steps,
+                    ddl_lock_timeout=ddl_lock_timeout,
+                    allow_checksum_drift=allow_checksum_drift,
+                    _pg_capabilities=capabilities,
+                )
             # The optional hypertable conversion rides the same deploy step
             # and the same lock: after migrations, before the connection
             # closes. With TASKQ_TIMESCALEDB_HYPERTABLES false (the default)
@@ -1021,41 +945,41 @@ async def _up(
                 await enable_hypertables(
                     conn, schema=settings.schema_name, settings=WorkerSettings.load()
                 )
-    except TimescaleDBUnavailableError as exc:
-        # A capability refusal, not a migration failure: _report_up_failure
-        # would misfile it as broken schema state. The error already names
-        # the setting and what the server is missing.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: the CLI distinguishes the pre-lock probe timeout from later migration timeouts; the shared typed failure prevents diagnostics on the wedged connection.
-        # A probe timeout means this connection is wedged. Do not run schema
-        # diagnostics on it and recreate the hang the probe bound just ended.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except UnsupportedPostgresVersionError as exc:
-        # Same shape: a server below TaskQ's PostgreSQL floor needs an
-        # upgrade, not schema diagnostics. The message names the detected
-        # version, the floor, and the upgrade path.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except SystemExit as exc:
-        # Lock contention. Already a precise message; reporting it through
-        # _report_up_failure would misfile a queueing problem as a broken
-        # migration and print schema diagnostics for a schema that is fine.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        # Why diagnose here: both apply paths leave the connection reusable
-        # (a transactional failure rolls back; the no-transaction path never
-        # opened one), so the CLI reports what failed and the schema state
-        # on the same conn instead of escaping a raw traceback.
-        await _report_up_failure(conn, settings.schema_name, exc)
-        raise typer.Exit(code=1) from None
-    finally:
-        if conn is not None:
-            # Why bounded: same dead-PG wedge risk as _status above;
-            # terminate-on-timeout, never raises.
-            await close_conn_bounded(conn, "migrate-up", CLOSE_TIMEOUT_SECS)
+        except TimescaleDBUnavailableError as exc:
+            # A capability refusal, not a migration failure: _report_up_failure
+            # would misfile it as broken schema state. The error already names
+            # the setting and what the server is missing.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: the CLI distinguishes the pre-lock probe timeout from later migration timeouts; the shared typed failure prevents diagnostics on the wedged connection.
+            # A probe timeout means this connection is wedged. Do not run schema
+            # diagnostics on it and recreate the hang the probe bound just ended.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except UnsupportedPostgresVersionError as exc:
+            # Same shape: a server below TaskQ's PostgreSQL floor needs an
+            # upgrade, not schema diagnostics. The message names the detected
+            # version, the floor, and the upgrade path.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except SystemExit as exc:
+            # Lock contention. Already a precise message; reporting it through
+            # _report_up_failure would misfile a queueing problem as a broken
+            # migration and print schema diagnostics for a schema that is fine.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except typer.Exit:
+            # The credential-provider refusal already printed its operator-facing
+            # line; diagnosing it as a failed apply would bury it under a schema
+            # report for a schema nothing reached.
+            raise
+        except Exception as exc:
+            # Why diagnose here: both apply paths leave the connection reusable
+            # (a transactional failure rolls back; the no-transaction path never
+            # opened one), so the CLI reports what failed and the schema state
+            # on the same conn instead of escaping a raw traceback.
+            await _report_up_failure(conn, settings.schema_name, exc)
+            raise typer.Exit(code=1) from None
     if not applied:
         typer.echo("no pending migrations")
         return
@@ -1066,13 +990,7 @@ async def _up(
 
 @migrate_app.command("disable-hypertables")
 def migrate_disable_hypertables(
-    pg_credential_provider: str | None = typer.Option(
-        None,
-        "--pg-credential-provider",
-        help="Module:attr reference to a PgCredentialProvider (e.g. "
-        f"{_PROVIDER_EXAMPLE}). The connection is opened through it instead of "
-        "the DSN's static password. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
-    ),
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Convert the TimescaleDB hypertables back to plain vanilla tables.
 
@@ -1094,20 +1012,13 @@ def migrate_disable_hypertables(
             err=True,
         )
         raise typer.Exit(code=1)
-    conn_factory = _credential_conn_factory(
-        str(settings.pg_dsn),
-        _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
-        option="--pg-credential-provider",
-        direct_tls=settings.pg_direct_tls,
-        connect_timeout=settings.pg_connect_timeout,
-    )
-    asyncio.run(_disable_hypertables(settings, conn_factory=conn_factory))
+    asyncio.run(_disable_hypertables(settings, pg_provider_ref=pg_credential_provider))
 
 
 async def _disable_hypertables(
     settings: TaskQSettings,
     *,
-    conn_factory: ConnFactory | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     """The ``migrate disable-hypertables`` body: the same advisory-lock and
     settings flow as ``migrate up`` (the deploy step's conversion and this
@@ -1115,38 +1026,46 @@ async def _disable_hypertables(
     re-reads the same cascade the workers run with), with ``migrate up``'s
     loud-error exit discipline."""
     conn: asyncpg.Connection | None = None
-    try:
-        conn = await _open_migrate_conn(settings, conn_factory)
-        async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
-            conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
-        ) as capabilities:
-            report = await disable_hypertables(
-                conn,
-                schema=settings.schema_name,
-                settings=WorkerSettings.load(),
-                _pg_capabilities=capabilities,
+    async with AsyncExitStack() as stack:
+        try:
+            conn = await stack.enter_async_context(
+                cli_pg_connection(
+                    settings,
+                    pg_provider_ref=pg_provider_ref,
+                    close_label="migrate-disable-hypertables",
+                )
             )
-    except TimescaleDBUnavailableError as exc:
-        # A capability refusal, not a schema failure: the error already
-        # names the setting and what the server is missing.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: same pre-lock probe failure as migrate up; later timeouts keep the ordinary diagnostics path.
-        # As in migrate up, a wedged probe connection cannot serve diagnostics.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except SystemExit as exc:
-        # Lock contention. Already a precise message.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        # The same self-diagnosing report migrate up prints: the schema
-        # state on the still-open connection, never a raw traceback.
-        await _report_up_failure(conn, settings.schema_name, exc)
-        raise typer.Exit(code=1) from None
-    finally:
-        if conn is not None:
-            await close_conn_bounded(conn, "migrate-disable-hypertables", CLOSE_TIMEOUT_SECS)
+            async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
+                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+            ) as capabilities:
+                report = await disable_hypertables(
+                    conn,
+                    schema=settings.schema_name,
+                    settings=WorkerSettings.load(),
+                    _pg_capabilities=capabilities,
+                )
+        except TimescaleDBUnavailableError as exc:
+            # A capability refusal, not a schema failure: the error already
+            # names the setting and what the server is missing.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: same pre-lock probe failure as migrate up; later timeouts keep the ordinary diagnostics path.
+            # As in migrate up, a wedged probe connection cannot serve diagnostics.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except SystemExit as exc:
+            # Lock contention. Already a precise message.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+        except typer.Exit:
+            # As in migrate up: a credential-provider refusal is already the
+            # operator-facing answer, not a schema failure to diagnose.
+            raise
+        except Exception as exc:
+            # The same self-diagnosing report migrate up prints: the schema
+            # state on the still-open connection, never a raw traceback.
+            await _report_up_failure(conn, settings.schema_name, exc)
+            raise typer.Exit(code=1) from None
     if not report.converted:
         typer.echo("no hypertables to disable: the retention tables are already plain")
         return
@@ -1168,18 +1087,21 @@ def _print_actor_config_row(row: ActorConfigRow) -> None:
 
 
 @actor_config_app.command("list")
-def actor_config_list() -> None:
+def actor_config_list(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """List every stored actor_config row."""
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_list(settings))
+    asyncio.run(_actor_config_list(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _actor_config_list(settings: TaskQSettings) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _actor_config_list(
+    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-list"
+    ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-list", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo("no actor_config rows")
         return
@@ -1190,18 +1112,20 @@ async def _actor_config_list(settings: TaskQSettings) -> None:
 @actor_config_app.command("get")
 def actor_config_get(
     actor: Annotated[str, typer.Argument(help="Actor name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show the stored actor_config row for one actor."""
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_get(settings, actor))
+    asyncio.run(_actor_config_get(settings, actor, pg_provider_ref=pg_credential_provider))
 
 
-async def _actor_config_get(settings: TaskQSettings, actor: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _actor_config_get(
+    settings: TaskQSettings, actor: str, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-get"
+    ) as conn:
         row = await get_actor_config(conn, actor, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-get", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(f"no stored actor_config row for actor {actor!r}", err=True)
         raise typer.Exit(code=1)
@@ -1253,6 +1177,7 @@ def actor_config_set(
     clear_result_ttl: Annotated[
         bool, typer.Option("--clear-result-ttl", help="Set result_ttl back to unset.")
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Update capacity fields on an existing actor_config row.
 
@@ -1305,7 +1230,9 @@ def actor_config_set(
         raise typer.Exit(code=1)
 
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_set(settings, actor, mc, mp, rt))
+    asyncio.run(
+        _actor_config_set(settings, actor, mc, mp, rt, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _actor_config_set(
@@ -1314,24 +1241,26 @@ async def _actor_config_set(
     max_concurrent: int | Unset | None,
     max_pending: int | Unset | None,
     result_ttl: float | Unset | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        row = await set_actor_config_capacity(
-            conn,
-            actor,
-            max_concurrent=max_concurrent,
-            max_pending=max_pending,
-            result_ttl=result_ttl,
-            schema=settings.schema_name,
-        )
-    except ValueError as exc:
-        # Validation failures (negative, NaN/±inf, bool) are operator
-        # errors, print the reason, not a traceback.
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-set", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-set"
+    ) as conn:
+        try:
+            row = await set_actor_config_capacity(
+                conn,
+                actor,
+                max_concurrent=max_concurrent,
+                max_pending=max_pending,
+                result_ttl=result_ttl,
+                schema=settings.schema_name,
+            )
+        except ValueError as exc:
+            # Validation failures (negative, NaN/±inf, bool) are operator
+            # errors, print the reason, not a traceback.
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
     if row is None:
         typer.echo(
             f"no stored actor_config row for actor {actor!r}, it must be registered by a "
@@ -1361,6 +1290,7 @@ def actor_config_deregister(
             " references the same queue.",
         ),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Deregister an actor: delete its actor_config row with safety checks.
 
@@ -1373,7 +1303,11 @@ def actor_config_deregister(
     schema), 3 not found.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_deregister(settings, actor, force, purge_queue))
+    asyncio.run(
+        _actor_config_deregister(
+            settings, actor, force, purge_queue, pg_provider_ref=pg_credential_provider
+        )
+    )
 
 
 async def _actor_config_deregister(
@@ -1381,34 +1315,36 @@ async def _actor_config_deregister(
     actor: str,
     force: bool,
     purge_queue: bool,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        if force:
-            # --force executes RETURNING OLD in _DEREGISTER_CANCEL_PENDING_SQL;
-            # enforce the PG 18.6+ floor before writing.
-            async with asyncio.timeout(settings.pg_connect_timeout):
-                require_supported_pg(
-                    await probe_pg_capabilities(
-                        conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
-                    ),
-                    context="during actor-config deregister --force",
-                )
-        result = await deregister_actor(
-            conn,
-            actor,
-            force=force,
-            purge_queue=purge_queue,
-            schema=settings.schema_name,
-        )
-    except ActorNotFoundError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=3) from None
-    except (ActorDeregistrationError, ValueError) as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-deregister", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-deregister"
+    ) as conn:
+        try:
+            if force:
+                # --force executes RETURNING OLD in _DEREGISTER_CANCEL_PENDING_SQL;
+                # enforce the PG 18.6+ floor before writing.
+                async with asyncio.timeout(settings.pg_connect_timeout):
+                    require_supported_pg(
+                        await probe_pg_capabilities(
+                            conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
+                        ),
+                        context="during actor-config deregister --force",
+                    )
+            result = await deregister_actor(
+                conn,
+                actor,
+                force=force,
+                purge_queue=purge_queue,
+                schema=settings.schema_name,
+            )
+        except ActorNotFoundError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=3) from None
+        except (ActorDeregistrationError, ValueError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from None
 
     typer.echo(
         f"Deregistered actor {result.actor!r}:"
@@ -1431,6 +1367,7 @@ async def _actor_config_deregister(
 def actor_config_move_queue(
     actor: Annotated[str, typer.Argument(help="Actor name to move.")],
     new_queue: Annotated[str, typer.Argument(help="Target queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Move an actor to a different queue in one operator action.
 
@@ -1455,50 +1392,54 @@ def actor_config_move_queue(
     3 no stored row.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_move_queue(settings, actor, new_queue))
+    asyncio.run(
+        _actor_config_move_queue(settings, actor, new_queue, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _actor_config_move_queue(
     settings: TaskQSettings,
     actor: str,
     new_queue: str,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
-        result = await move_actor_queue(
-            conn,
-            actor,
-            new_queue,
-            schema=settings.schema_name,
-        )
-    except ActorNotFoundError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=3) from None
-    except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from None
-    except DEADLINE_ERRORS:
-        # A drain batch ran out of its deadline, server-side
-        # (statement_timeout) or client-side (dropped connection, cancelled
-        # await). Both are the same fact to an operator: this batch did not
-        # land. Catching the named family rather than spelling the pair here
-        # is what keeps the client half from escaping as an untyped error.
-        # The batches that
-        # committed before it are real progress and the drain's queue
-        # predicate skips rows already moved, so the only action is to run
-        # the command again, which is a refusal to report, not a crash.
-        # The error text is not echoed: the server appends detail quoting
-        # row values, which must not cross this boundary.
-        typer.echo(
-            f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
-            "exceeded its statement timeout. Batches committed before the abort are "
-            "kept, so the move is incomplete and safe to re-run, re-run the same "
-            "command to continue from where it stopped.",
-            err=True,
-        )
-        raise typer.Exit(code=2) from None
-    finally:
-        await close_conn_bounded(conn, "actor-config-move-queue", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-move-queue"
+    ) as conn:
+        try:
+            result = await move_actor_queue(
+                conn,
+                actor,
+                new_queue,
+                schema=settings.schema_name,
+            )
+        except ActorNotFoundError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=3) from None
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from None
+        except DEADLINE_ERRORS:
+            # A drain batch ran out of its deadline, server-side
+            # (statement_timeout) or client-side (dropped connection, cancelled
+            # await). Both are the same fact to an operator: this batch did not
+            # land. Catching the named family rather than spelling the pair here
+            # is what keeps the client half from escaping as an untyped error.
+            # The batches that
+            # committed before it are real progress and the drain's queue
+            # predicate skips rows already moved, so the only action is to run
+            # the command again, which is a refusal to report, not a crash.
+            # The error text is not echoed: the server appends detail quoting
+            # row values, which must not cross this boundary.
+            typer.echo(
+                f"move-queue of actor {actor!r} onto {new_queue!r} aborted: a drain batch "
+                "exceeded its statement timeout. Batches committed before the abort are "
+                "kept, so the move is incomplete and safe to re-run, re-run the same "
+                "command to continue from where it stopped.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from None
 
     _report_queue_move(result)
 
@@ -1513,6 +1454,7 @@ def queue_migrate(
             help="Target queue name. Required, the target is never defaulted.",
         ),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Move an actor onto a different queue, and report the residual.
 
@@ -1538,7 +1480,9 @@ def queue_migrate(
     batch timed out and the move is re-runnable), 3 no stored row.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_move_queue(settings, actor, to))
+    asyncio.run(
+        _actor_config_move_queue(settings, actor, to, pg_provider_ref=pg_credential_provider)
+    )
 
 
 def _report_queue_move(result: ActorQueueMoveResult) -> None:
@@ -1696,6 +1640,7 @@ def actor_config_diff(
             "Stored rows are compared against these code literals.",
         ),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Diff stored actor_config rows against the code literals in a registry.
 
@@ -1720,18 +1665,19 @@ def actor_config_diff(
     """
     registry = _load_actor_registry(actors)
     settings = TaskQSettings.load()
-    asyncio.run(_actor_config_diff(settings, registry))
+    asyncio.run(_actor_config_diff(settings, registry, pg_provider_ref=pg_credential_provider))
 
 
 async def _actor_config_diff(
     settings: TaskQSettings,
     registry: Mapping[str, ActorRef[Any, Any]],
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-diff"
+    ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "actor-config-diff", CLOSE_TIMEOUT_SECS)
     stored_by_actor = {row.actor: row for row in rows}
 
     names = sorted(set(registry) | set(stored_by_actor))
@@ -1813,7 +1759,7 @@ def doctor(
     """
     registry = _load_actor_registry(actors)
     settings = WorkerSettings.load()
-    pg_ref = _resolved_ref(pg_credential_provider, settings.pg_credential_provider)
+    pg_ref = resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
         load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
         if pg_ref is not None
@@ -2671,10 +2617,10 @@ def ui_serve(
     resolved_port = port if port is not None else settings.admin_port
     resolved_migrate = run_migrate or settings.migrate_on_start
 
-    resolved_pg_provider_ref = _resolved_ref(
+    resolved_pg_provider_ref = resolve_provider_ref(
         pg_credential_provider, settings.pg_credential_provider
     )
-    resolved_redis_provider_ref = _resolved_ref(
+    resolved_redis_provider_ref = resolve_provider_ref(
         redis_credential_provider, settings.redis_credential_provider
     )
 
@@ -2874,7 +2820,9 @@ def _print_queue_row(row: QueueRow) -> None:
 
 
 @queues_app.command("list")
-def queues_list() -> None:
+def queues_list(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """List every configured queue row.
 
     Queues absent from this list are not missing -- queues are implicit and
@@ -2883,15 +2831,14 @@ def queues_list() -> None:
     concurrency cap.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_queues_list(settings))
+    asyncio.run(_queues_list(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_list(settings: TaskQSettings) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_list(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-list"
+    ) as conn:
         rows = await list_queues(conn, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "queues-list", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo(
             "no configured queues (all queues run on defaults: "
@@ -2905,18 +2852,20 @@ async def _queues_list(settings: TaskQSettings) -> None:
 @queues_app.command("get")
 def queues_get(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one queue's stored configuration."""
     settings = TaskQSettings.load()
-    asyncio.run(_queues_get(settings, name))
+    asyncio.run(_queues_get(settings, name, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_get(settings: TaskQSettings, name: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_get(
+    settings: TaskQSettings, name: str, *, pg_provider_ref: str | None = None
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-get"
+    ) as conn:
         row = await get_queue(conn, name, schema=settings.schema_name)
-    finally:
-        await close_conn_bounded(conn, "queues-get", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(
             f"queue {name!r} has no stored row; it runs on defaults "
@@ -2934,6 +2883,7 @@ def queues_set_mode(
         str,
         typer.Argument(help=f"Dispatch ordering mode. One of: {', '.join(QUEUE_MODES)}."),
     ],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Set a queue's dispatch ordering mode, creating the row if needed.
 
@@ -2942,19 +2892,24 @@ def queues_set_mode(
     the next dispatch cycle -- no worker restart.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_queues_set_mode(settings, name, mode))
+    asyncio.run(_queues_set_mode(settings, name, mode, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_set_mode(settings: TaskQSettings, name: str, mode: str) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_set_mode(
+    settings: TaskQSettings,
+    name: str,
+    mode: str,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-mode"
+    ) as conn:
         try:
             row = await set_queue_mode(conn, name, mode, schema=settings.schema_name)
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(conn, "queues-set-mode", CLOSE_TIMEOUT_SECS)
     _print_queue_row(row)
 
 
@@ -2974,6 +2929,7 @@ def queues_set_max_concurrent(
         ),
     ] = None,
     clear: Annotated[bool, typer.Option("--clear", help="Remove the cap (unlimited).")] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Set or clear a queue's fleet-wide leased-slot concurrency cap.
 
@@ -2992,14 +2948,26 @@ def queues_set_max_concurrent(
         typer.echo("pass --max-concurrent N or --clear", err=True)
         raise typer.Exit(code=1)
     settings = TaskQSettings.load()
-    asyncio.run(_queues_set_max_concurrent(settings, name, None if clear else max_concurrent))
+    asyncio.run(
+        _queues_set_max_concurrent(
+            settings,
+            name,
+            None if clear else max_concurrent,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _queues_set_max_concurrent(
-    settings: TaskQSettings, name: str, max_concurrent: int | None
+    settings: TaskQSettings,
+    name: str,
+    max_concurrent: int | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-max-concurrent"
+    ) as conn:
         try:
             row = await set_queue_max_concurrent(
                 conn, name, max_concurrent, schema=settings.schema_name
@@ -3007,14 +2975,13 @@ async def _queues_set_max_concurrent(
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(conn, "queues-set-max-concurrent", CLOSE_TIMEOUT_SECS)
     _print_queue_row(row)
 
 
 @queues_app.command("pause")
 def queues_pause(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Pause a queue: stop new claims, leave running jobs alone.
 
@@ -3029,12 +2996,13 @@ def queues_pause(
     state applied.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_queues_set_paused(settings, name, True))
+    asyncio.run(_queues_set_paused(settings, name, True, pg_provider_ref=pg_credential_provider))
 
 
 @queues_app.command("resume")
 def queues_resume(
     name: Annotated[str, typer.Argument(help="Queue name.")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Resume a paused queue: claiming restarts after the state propagates.
 
@@ -3044,21 +3012,26 @@ def queues_resume(
     the 30-second queue-state cache TTL.
     """
     settings = TaskQSettings.load()
-    asyncio.run(_queues_set_paused(settings, name, False))
+    asyncio.run(_queues_set_paused(settings, name, False, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_set_paused(settings: TaskQSettings, name: str, paused: bool) -> None:
-    conn = await _connect_pg(settings)
-    try:
+async def _queues_set_paused(
+    settings: TaskQSettings,
+    name: str,
+    paused: bool,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-pause" if paused else "queues-resume",
+    ) as conn:
         try:
             row = await set_queue_paused(conn, name, paused, schema=settings.schema_name)
         except ValueError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
-    finally:
-        await close_conn_bounded(
-            conn, "queues-pause" if paused else "queues-resume", CLOSE_TIMEOUT_SECS
-        )
     _print_queue_row(row)
 
 
@@ -3090,27 +3063,28 @@ on top), queue name breaking ties."""
 
 
 @queues_app.command("depth")
-def queues_depth() -> None:
+def queues_depth(
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
     """Per-queue depth: pending/scheduled/running/failed counts and the
     age of the oldest pending job, newest activity first."""
     settings = TaskQSettings.load()
-    asyncio.run(_queues_depth(settings))
+    asyncio.run(_queues_depth(settings, pg_provider_ref=pg_credential_provider))
 
 
-async def _queues_depth(settings: TaskQSettings) -> None:
+async def _queues_depth(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
     if not _IDENT_RE.match(settings.schema_name):
         # Defence in depth: the queue_ops convention, re-checked at the
         # SQL interpolation site.
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
     sql = _DEPTH_SQL_TEMPLATE.format(schema=settings.schema_name)
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="queues-depth"
+    ) as conn:
         rows = await conn.fetch(
             sql
         )  # Why: sql is a rendered constant, the schema the only interpolation, identifier-validated above.
-    finally:
-        await close_conn_bounded(conn, "queues-depth", CLOSE_TIMEOUT_SECS)
     if not rows:
         typer.echo(f"no jobs in {settings.schema_name}.jobs; nothing to report")
         return
@@ -3204,6 +3178,7 @@ def insights(
             "fan-out ledger is per schedule and has no queue dimension.",
         ),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Render the operational-insights SQL layer as operator tables.
 
@@ -3296,7 +3271,17 @@ def insights(
         )
         raise typer.Exit(code=1)
     settings = TaskQSettings.load()
-    asyncio.run(_insights(settings, surface, window, window_delta, actor, queue))
+    asyncio.run(
+        _insights(
+            settings,
+            surface,
+            window,
+            window_delta,
+            actor,
+            queue,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _insights(
@@ -3306,6 +3291,8 @@ async def _insights(
     window_delta: timedelta,
     actor: str | None,
     queue: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     """Run the requested surfaces on one connection and render each.
 
@@ -3317,8 +3304,9 @@ async def _insights(
     if not _IDENT_RE.match(settings.schema_name):
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="insights"
+    ) as conn:
         first = True
         if surface in ("wait", "all"):
             await _insights_wait(
@@ -3352,8 +3340,6 @@ async def _insights(
             await _insights_cron(
                 conn, schema=settings.schema_name, window=window_delta, window_name=window_name
             )
-    finally:
-        await close_conn_bounded(conn, "insights", CLOSE_TIMEOUT_SECS)
 
 
 def _insights_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -3597,11 +3583,18 @@ def job_show(
         bool,
         typer.Option("--payload", help="Also print the stored payload jsonb (can be large)."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one job's stored row, from `jobs` or `jobs_archive`."""
     settings = TaskQSettings.load()
     asyncio.run(
-        _job_show(settings, job_id, show_traceback=show_traceback, show_payload=show_payload)
+        _job_show(
+            settings,
+            job_id,
+            show_traceback=show_traceback,
+            show_payload=show_payload,
+            pg_provider_ref=pg_credential_provider,
+        )
     )
 
 
@@ -3611,6 +3604,7 @@ async def _job_show(
     *,
     show_traceback: bool = False,
     show_payload: bool = False,
+    pg_provider_ref: str | None = None,
 ) -> None:
     try:
         parsed = UUID(job_id)
@@ -3631,9 +3625,10 @@ async def _job_show(
     if show_payload:
         extra_columns += ", payload"
     columns += extra_columns
-    conn = await _connect_pg(settings)
     archived = False
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-show"
+    ) as conn:
         row = await conn.fetchrow(
             f'SELECT {columns} FROM "{settings.schema_name}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is identifier-validated above; asyncpg cannot bind identifiers.
             parsed,
@@ -3644,8 +3639,6 @@ async def _job_show(
                 parsed,
             )
             archived = row is not None
-    finally:
-        await close_conn_bounded(conn, "job-show", CLOSE_TIMEOUT_SECS)
     if row is None:
         typer.echo(
             f"no job {parsed} in {settings.schema_name}.jobs or "
@@ -3820,22 +3813,29 @@ def job_cancel(
         str | None,
         typer.Option("--reason", help="Recorded on the job's cancel_request event."),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Cancel one job: pending/scheduled goes straight to terminal
     `cancelled`; running gets a cooperative cancel request the worker's
     cancel controller acts on."""
     settings = TaskQSettings.load()
-    asyncio.run(_job_cancel(settings, job_id, reason))
+    asyncio.run(_job_cancel(settings, job_id, reason, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) -> None:
+async def _job_cancel(
+    settings: TaskQSettings,
+    job_id: str,
+    reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
         typer.echo(f"invalid job id (expected a UUID): {job_id!r}", err=True)
         raise typer.Exit(code=1) from None
 
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         # The admin route's pre-checks (web/admin/jobs.py job_cancel): a
         # missing id is a clean not-found, and a job already at rest is a
         # conflict named before any write -- a cancel that "succeeds"
@@ -3883,6 +3883,7 @@ async def _job_cancel(settings: TaskQSettings, job_id: str, reason: str | None) 
 @job_app.command("retry")
 def job_retry(
     job_id: Annotated[str, typer.Argument(help="Job id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Re-pend a resting generic job (every terminal status, including
     `succeeded` and `abandoned`). Failed workflow graph nodes in non-cancelled
@@ -3891,17 +3892,19 @@ def job_retry(
     episode is refused (exit 1): its redrive clone is the re-run. The attempt
     counter is not reset."""
     settings = TaskQSettings.load()
-    asyncio.run(_job_retry(settings, job_id))
+    asyncio.run(_job_retry(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_retry(settings: TaskQSettings, job_id: str) -> None:
+async def _job_retry(
+    settings: TaskQSettings, job_id: str, *, pg_provider_ref: str | None = None
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
         typer.echo(f"invalid job id (expected a UUID): {job_id!r}", err=True)
         raise typer.Exit(code=1) from None
 
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         # The admin route's pre-checks (web/admin/ops.py job_retry): 404
         # on a missing row, 409 on a non-terminal status -- retrying a
         # running job would race that attempt's terminal write and can
@@ -3994,6 +3997,7 @@ def job_cancel_where(
         bool,
         typer.Option("--dry-run", help="Print the matching count and sample ids; write nothing."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Bulk cancel every job matching the given filters.
 
@@ -4011,6 +4015,7 @@ def job_cancel_where(
             older_than=older_than,
             reason=reason,
             dry_run=dry_run,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -4025,6 +4030,7 @@ async def _job_cancel_where(
     older_than: str | None,
     reason: str | None,
     dry_run: bool,
+    pg_provider_ref: str | None = None,
 ) -> None:
     # The empty-filter guard fires here, before any connection is opened,
     # with the backend's EmptyFilterError as the semantic twin: the client
@@ -4066,11 +4072,13 @@ async def _job_cancel_where(
         raise typer.Exit(code=1)
 
     if dry_run:
-        await _cancel_where_dry_run(settings, job_filter)
+        await _cancel_where_dry_run(settings, job_filter, pg_provider_ref=pg_provider_ref)
         return
 
     try:
-        result = await _cancel_where_write(settings, job_filter, reason)
+        result = await _cancel_where_write(
+            settings, job_filter, reason, pg_provider_ref=pg_provider_ref
+        )
     except EmptyFilterError as exc:
         # Unreachable via this command (the guard above runs first), but
         # caught rather than trusted: the backend's guardrail is the
@@ -4098,13 +4106,22 @@ async def _job_cancel_where(
 
 
 async def _cancel_where_write(
-    settings: TaskQSettings, job_filter: JobFilter, reason: str | None
+    settings: TaskQSettings,
+    job_filter: JobFilter,
+    reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> BulkCancelResult:
-    async with _job_ops_client(settings) as tq:
+    async with _job_ops_client(settings, pg_provider_ref=pg_provider_ref) as tq:
         return await tq.cancel_where(job_filter, reason)
 
 
-async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) -> None:
+async def _cancel_where_dry_run(
+    settings: TaskQSettings,
+    job_filter: JobFilter,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     """Print the matching count and a few sample ids, write nothing.
 
     The conditions come from ``build_filter_conditions`` -- the same
@@ -4129,11 +4146,10 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
         "FROM (SELECT id, created_at FROM matching "
         "ORDER BY created_at DESC, id LIMIT 5) sample) AS sample_ids"
     )
-    conn = await _connect_pg(settings)
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-cancel-where-dry-run"
+    ) as conn:
         row = await conn.fetchrow(count_sql, *filter_sql.params)
-    finally:
-        await close_conn_bounded(conn, "job-cancel-where-dry-run", CLOSE_TIMEOUT_SECS)
     total = int(row["total"]) if row is not None else 0
     sample_ids: list[UUID] = list(row["sample_ids"] or []) if row is not None else []
     typer.echo(f"dry run (nothing written): {total} matching job(s)")
@@ -4146,13 +4162,16 @@ async def _cancel_where_dry_run(settings: TaskQSettings, job_filter: JobFilter) 
 @job_app.command("events")
 def job_events(
     job_id: Annotated[str, typer.Argument(help="Job id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List one job's job_events timeline (kind, occurred_at, detail)."""
     settings = TaskQSettings.load()
-    asyncio.run(_job_events(settings, job_id))
+    asyncio.run(_job_events(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
-async def _job_events(settings: TaskQSettings, job_id: str) -> None:
+async def _job_events(
+    settings: TaskQSettings, job_id: str, *, pg_provider_ref: str | None = None
+) -> None:
     try:
         parsed = UUID(job_id)
     except ValueError:
@@ -4162,9 +4181,10 @@ async def _job_events(settings: TaskQSettings, job_id: str) -> None:
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
 
-    conn = await _connect_pg(settings)
     archived = False
-    try:
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="job-events"
+    ) as conn:
         # Existence probe first (the show command's jobs -> jobs_archive
         # fallback): an unknown id must read as "no such job", not as the
         # empty timeline a bare events query would return for it.
@@ -4191,8 +4211,6 @@ async def _job_events(settings: TaskQSettings, job_id: str) -> None:
                 parsed,
             )
             archived = bool(archived_row)
-    finally:
-        await close_conn_bounded(conn, "job-events", CLOSE_TIMEOUT_SECS)
 
     if not rows:
         if archived:

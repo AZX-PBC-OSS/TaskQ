@@ -31,7 +31,7 @@ from taskq._close import (
 )
 from taskq._dsn import dsn_host as _dsn_host
 from taskq._forkguard import guarded_connection_class
-from taskq.auth import credential_provider_of
+from taskq.auth import credential_provider_of, dedup_providers_by_identity
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
     probe_pg_capabilities,
@@ -84,6 +84,7 @@ __all__ = [
     "WorkerDeps",
     "_track_detached_body",
     "apply_keepalive_to_conn",
+    "connection_credential_providers",
     "open_dedicated_conn",
     "open_worker_deps",
     "reload_credentials",
@@ -783,6 +784,25 @@ class WorkerDeps:
         self.reload_event.set()
 
 
+def connection_credential_providers(conns: WorkerConnections) -> list[object]:
+    """Providers owned by the factories in *conns*, deduplicated by identity."""
+    factories = (
+        conns.dispatcher_pool_factory,
+        conns.heartbeat_pool_factory,
+        conns.worker_pool_factory,
+        conns.notify_conn_factory,
+        conns.leader_conn_factory,
+        conns.redis_client_factory,
+    )
+    return dedup_providers_by_identity(
+        provider
+        for factory in factories
+        if factory is not None
+        for provider in (credential_provider_of(factory),)
+        if provider is not None
+    )
+
+
 @asynccontextmanager
 async def open_worker_deps(
     settings: WorkerSettings,
@@ -869,27 +889,10 @@ async def open_worker_deps(
     owns_notify = conns.notify_conn is None  # DSN or factory → TaskQ-owned
     owns_leader = settings.leader_enabled and conns.leader_conn is None
 
-    # Credential providers the TaskQ-owned factories were built over:
-    # collected up front, deduped by identity (one provider may serve both
-    # the PG and the Redis role), and closed once each, after every pool
-    # and client built through them, never while a connection that
-    # authenticates through the provider could still be opened. A factory
-    # built some other way declares no provider (credential_provider_of
-    # answers None), and the caller who built one keeps owning it.
-    providers: list[object] = []
-    for factory in (
-        conns.dispatcher_pool_factory,
-        conns.heartbeat_pool_factory,
-        conns.worker_pool_factory,
-        conns.notify_conn_factory,
-        conns.leader_conn_factory,
-        conns.redis_client_factory,
-    ):
-        if factory is None:
-            continue
-        provider = credential_provider_of(factory)
-        if provider is not None and not any(p is provider for p in providers):
-            providers.append(provider)
+    # Credential providers the TaskQ-owned factories were built over close
+    # once each, after every pool and client built through them. A factory
+    # built some other way declares no provider, so its caller keeps ownership.
+    providers = connection_credential_providers(conns)
 
     # Two stacks, one lifo sequence at teardown. ``base_stack`` owns the
     # open-sequence role pools (dispatcher / heartbeat / worker): their

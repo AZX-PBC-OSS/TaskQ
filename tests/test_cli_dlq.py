@@ -104,7 +104,7 @@ def no_io(monkeypatch: pytest.MonkeyPatch) -> None:
     def _load() -> NoReturn:
         raise AssertionError("the command read settings before rejecting its input")
 
-    monkeypatch.setattr("taskq._cli_dlq.cli_client", lambda _settings: _Refuse())
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", lambda _settings, **_kw: _Refuse())
     monkeypatch.setattr("taskq._cli_dlq.TaskQSettings.load", _load)
 
 
@@ -1187,7 +1187,8 @@ async def test_cli_client_closes_the_client_when_open_fails(
     """A client that acquired resources before failing to open is still closed."""
 
     class _OpenFails:
-        def __init__(self, *, dsn: str, schema: str) -> None:
+        def __init__(self, *, dsn: str, schema: str, pg_provider: object = None) -> None:
+            del pg_provider
             self.closed = False
             clients.append(self)
 

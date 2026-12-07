@@ -1,47 +1,58 @@
 """Plumbing shared by the ``taskq`` operator command modules.
 
-Five things more than one command module needs and none of them may own
-alone: the short-lived client a write command runs on, the credential-provider
-refusal a command renders, the duration grammar the
-time-valued flags accept, the audit principal a write records, and the display
-rule for a job's retry budget.
+The scoped Postgres adapters every read/write command runs on
+(:func:`cli_pg_connection`, :func:`cli_client`), the one
+``--pg-credential-provider`` option they share, the credential-provider
+refusal a command renders, the duration grammar the time-valued flags
+accept, the audit principal a write records, and the display rule for a
+job's retry budget.
 
 This lives outside :mod:`taskq.cli` so a second command module (the
 ``taskq dlq`` group in :mod:`taskq._cli_dlq`) can share them without
-importing the CLI module back. Two copies of the client close discipline
-would be two places to remember the bounded-teardown rule, and two copies
-of the duration grammar would be two grammars.
+importing the CLI module back. Two copies of the connection close
+discipline would be two places to remember the bounded-teardown rule, and
+two copies of the duration grammar would be two grammars.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import re
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack
 from datetime import timedelta
-from typing import Final, NoReturn
+from typing import Annotated, Final, NoReturn
 
+import asyncpg
 import typer
 
+from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
 from taskq.auth import (
     CredentialProviderResolutionError,
     PgCredentialProvider,
     RedisCredentialProvider,
+    make_dedicated_conn_factory,
     resolve_pg_credential_provider,
     resolve_redis_credential_provider,
 )
 from taskq.backend._protocol import parse_retry_kind
 from taskq.client import TaskQ
+from taskq.connections import direct_tls_kwargs
 from taskq.settings import TaskQSettings
 
 __all__ = [
+    "PgCredentialProviderOption",
     "cli_client",
+    "cli_pg_connection",
     "cli_principal",
     "duration_flag",
     "format_max_attempts",
     "load_pg_credential_provider",
     "load_redis_credential_provider",
+    "open_cli_dsn_connection",
+    "resolve_provider_ref",
 ]
 
 _DURATION_RE: Final = re.compile(r"(\d+)([smhdw]?)")
@@ -54,8 +65,105 @@ _UNIT_SECONDS: Final[dict[str, int]] = {
 }
 
 
+PgCredentialProviderOption = Annotated[
+    str | None,
+    typer.Option(
+        "--pg-credential-provider",
+        help="Module:attr reference to a PgCredentialProvider (e.g. "
+        "myapp.auth:make_provider). The command's Postgres connections "
+        "authenticate through it instead of the DSN's static password. Use "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN "
+        "deliberately. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
+    ),
+]
+"""The ``--pg-credential-provider`` flag every Postgres-backed leaf command
+shares, declared once so the flag, its help, and its env-var precedence
+cannot drift between command groups."""
+
+
+async def open_cli_dsn_connection(
+    settings: TaskQSettings, *, dsn: str | None = None
+) -> asyncpg.Connection:
+    """Open a one-shot CLI connection with the operator's TLS mode.
+
+    Every settings-driven ``taskq`` command that dials Postgres directly for
+    one command's lifetime goes through here, so ``TASKQ_PG_DIRECT_TLS`` is
+    applied - and its sslmode conflict rejected - identically on all of
+    them, instead of each command deciding on its own. *dsn* overrides the
+    settings DSN for the commands that resolve one themselves.
+    """
+    target = dsn if dsn is not None else str(settings.pg_dsn)
+    return await asyncpg.connect(
+        target,
+        timeout=settings.pg_connect_timeout,
+        **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
+    )
+
+
 @contextlib.asynccontextmanager
-async def cli_client(settings: TaskQSettings) -> AsyncGenerator[TaskQ, None]:
+async def cli_pg_connection(
+    settings: TaskQSettings,
+    *,
+    close_label: str,
+    dsn: str | None = None,
+    pg_provider_ref: str | None = None,
+) -> AsyncGenerator[asyncpg.Connection, None]:
+    """Open one command's Postgres connection, close it and its provider after.
+
+    The read commands' whole connection lifecycle. *pg_provider_ref* is the
+    leaf command's ``--pg-credential-provider`` value, falling back to
+    ``TASKQ_PG_CREDENTIAL_PROVIDER`` when omitted; a ref resolving to
+    ``taskq.auth:USE_STATIC_CREDENTIALS`` (deliberately) or no ref at all
+    keeps the static DSN path.
+
+    Neither path carries a per-query ``command_timeout``: migration DDL may
+    legitimately outlast any short query budget, and switching authentication
+    must not also switch the connection's query bound.
+
+    *close_label* names the command in the bounded-close log events, so a
+    teardown that times out says which command's connection hung.
+
+    Teardown is LIFO on the calling loop: the connection closes first (it
+    was authenticated by a credential the provider issued), the provider
+    last, which is the order that matters for a provider holding a session
+    or an expiring lease. :class:`~contextlib.AsyncExitStack` is what makes
+    that hold on all four exits - success, an exception, a ``typer.Exit``
+    refusal, and cancellation.
+
+    The credential fetch happens inside the factory, before asyncpg sees
+    the DSN, so it is bounded here by ``pg_connect_timeout`` - the same
+    budget the TCP/TLS handshake gets. Without it a hung token endpoint
+    parks the command for as long as the endpoint takes to answer.
+    """
+    target = dsn if dsn is not None else str(settings.pg_dsn)
+    provider = _cli_pg_provider(settings, pg_provider_ref)
+    async with AsyncExitStack() as stack:
+        # Pushed first, so it unwinds last: everything built through the
+        # provider is down before the credential source is released.
+        if provider is not None:
+            stack.push_async_callback(
+                close_provider_bounded, provider, close_label, CLOSE_TIMEOUT_SECS
+            )
+        if provider is None:
+            conn = await open_cli_dsn_connection(settings, dsn=target)
+        else:
+            conn = await _open_cli_resource(
+                make_dedicated_conn_factory(
+                    target,
+                    provider,
+                    connect_timeout=settings.pg_connect_timeout,
+                    direct_tls=settings.pg_direct_tls,
+                )(),
+                budget=settings.pg_connect_timeout,
+            )
+        stack.push_async_callback(close_conn_bounded, conn, close_label, CLOSE_TIMEOUT_SECS)
+        yield conn
+
+
+@contextlib.asynccontextmanager
+async def cli_client(
+    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+) -> AsyncGenerator[TaskQ, None]:
     """Open a short-lived client for one operator command, close it after.
 
     A whole client for one command is heavier than the read commands'
@@ -64,17 +172,69 @@ async def cli_client(settings: TaskQSettings) -> AsyncGenerator[TaskQ, None]:
     its NOTIFY targets a dispatcher pool). One command's lifetime bounds
     the cost; the pool stays at the client's small defaults.
 
-    The ``finally`` is the whole teardown contract: an open that fails
-    after acquiring a resource, a refusal, a backend error, and a
-    ``typer.Exit`` all leave through it, and :meth:`TaskQ.close` bounds
-    the pool close itself.
+    *pg_provider_ref* carries the same flag/env/static precedence as
+    :func:`cli_pg_connection`. The exit stack is the whole teardown
+    contract: the client closes first (registered before the open, so a
+    partially opened client still releases whatever it built) and the
+    provider closes last, on success, an exception, a ``typer.Exit``, and
+    cancellation alike.
+
+    A provider-backed open is bounded by ``pg_connect_timeout`` rather than
+    ``TaskQ.open``'s reload budget: the credential fetch is the first thing
+    the factory does, so a hung token endpoint would otherwise outlast the
+    operator's configured connect budget by its full duration.
     """
-    tq = TaskQ(dsn=str(settings.pg_dsn), schema=settings.schema_name)
-    try:
-        await tq.open()
+    provider = _cli_pg_provider(settings, pg_provider_ref)
+    async with AsyncExitStack() as stack:
+        if provider is not None:
+            stack.push_async_callback(
+                close_provider_bounded, provider, "cli-client", CLOSE_TIMEOUT_SECS
+            )
+        tq = TaskQ(dsn=str(settings.pg_dsn), schema=settings.schema_name, pg_provider=provider)
+        stack.push_async_callback(tq.close)
+        if provider is None:
+            await tq.open()
+        else:
+            await _open_cli_resource(tq.open(), budget=settings.pg_connect_timeout)
         yield tq
-    finally:
-        await tq.close()
+
+
+async def _open_cli_resource[T](opening: Awaitable[T], *, budget: float) -> T:
+    """Await the provider-backed *opening* within the operator's *budget*.
+
+    The credential fetch runs before asyncpg sees the DSN, so this is the only
+    bound covering a hung token endpoint; ``wait_for`` alone would surface a
+    bare ``TimeoutError`` naming neither the budget nor what was being waited
+    on.
+    """
+    try:
+        return await asyncio.wait_for(opening, timeout=budget)
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"opening the Postgres connection did not complete within {budget}s "
+            "(TASKQ_PG_CONNECT_TIMEOUT); the host or the credential provider "
+            "behind it is black-holed."
+        ) from exc
+
+
+def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:
+    """Resolve a credential-provider ref: the explicit CLI flag beats settings.
+
+    The refs are ordinary settings, so they take part in dotenvmodel's
+    ``.env`` cascade like everything else; an omitted flag defers to the
+    configured value.
+    """
+    return flag if flag is not None else configured
+
+
+def _cli_pg_provider(
+    settings: TaskQSettings, pg_provider_ref: str | None
+) -> PgCredentialProvider | None:
+    """The provider a scoped adapter opens through, or ``None`` for static auth."""
+    ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
+    if ref is None:
+        return None
+    return load_pg_credential_provider(ref, option="--pg-credential-provider")
 
 
 def load_pg_credential_provider(ref: str, *, option: str) -> PgCredentialProvider | None:

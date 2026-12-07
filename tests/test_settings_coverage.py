@@ -388,7 +388,7 @@ def _worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
 class TestRedisCredentialProviderSettingsFallback:
     """``TASKQ_REDIS_CREDENTIAL_PROVIDER`` (no CLI flag) must reach
     ``load_redis_credential_provider`` on both resolving commands: the
-    ``_resolved_ref`` fallback is the seam, flag-beats-settings is
+    ``resolve_provider_ref`` fallback is the seam, flag-beats-settings is
     already pinned by test_cli_credential_provider for the PG ref."""
 
     def test_worker_command_resolves_the_settings_ref(

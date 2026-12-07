@@ -25,6 +25,8 @@ These variables are read by all commands via `TaskQSettings.load()` or `WorkerSe
 
 Worker-specific variables (pool sizes, heartbeat timing, cancellation grace periods, etc.) are documented in [workers.md](workers.md#workersettings-reference).
 
+The core Postgres-backed commands (`migrate`, `queues`, `actor-config`, `queue migrate`, `insights`, `dlq`, `job`, `doctor`, and `ui serve`) also accept `--pg-credential-provider <module:attr>` and read `TASKQ_PG_CREDENTIAL_PROVIDER` when the flag is omitted; the flag wins over the environment. Name a `PgCredentialProvider` there to authenticate every connection that command opens with a rotating credential instead of the DSN's static password, or `taskq.auth:USE_STATIC_CREDENTIALS` to keep the static DSN deliberately. See [Managed identities](managed-identities.md).
+
 ---
 
 ## `taskq dev`

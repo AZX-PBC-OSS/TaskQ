@@ -640,8 +640,8 @@ class TaskQSettings(DotEnvConfig):
         "TASKQ_RELOAD_INTERVAL rotate real credentials. Name "
         "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately; "
         "it is the only ref that may coexist with TASKQ_POOL_MIN_SIZE > 0, since "
-        "nothing rotates on that path. The CLI options --pg-credential-provider "
-        "(taskq worker / migrate / ui serve / doctor) override it. The ref is "
+        "nothing rotates on that path. The --pg-credential-provider option on "
+        "Postgres-backed CLI commands overrides it. The ref is "
         "resolved, not validated, at load time: the import lives in taskq.auth so "
         "a bad ref exits 1 from the CLI with a pointed message instead of a "
         "settings traceback. See docs/guides/managed-identities.md.",
