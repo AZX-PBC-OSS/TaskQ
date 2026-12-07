@@ -80,6 +80,7 @@ from taskq import (
     MaxPendingExceededError,
     SingletonCollisionError,
     TaskQ,
+    project_actor_fire_policy,
 )
 from taskq.migrate import apply_pending_locked
 from taskq.ratelimit import ConcurrencyReservation, RateLimitRegistry, SlidingWindow, TokenBucket
@@ -206,8 +207,11 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         # The Backend the client built reaches the admin router too: without
         # it the admin UI's backend-mediated mutation buttons (job cancel,
         # job retry, schedule run-now) render but every one answers 503.
-        # workflow_app is the admin's typed resolve/deliver door (no
-        # untyped deliver surface ships).
+        # The actor registry this process holds is projected alongside it,
+        # so run-now fires carry each actor's declared fire defaults
+        # (singleton, max_pending, priority, timeouts) exactly like the
+        # tick's fires. workflow_app is the admin's typed resolve/deliver
+        # door (no untyped deliver surface ships).
         admin_bundle = create_router(
             pg_pool,
             schema=settings.schema_name,
@@ -215,6 +219,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
             base_path="/taskq",
             rate_limit_registry=rl_registry,
             backend=tq.backend,
+            actor_fire_policies={
+                name: project_actor_fire_policy(ref) for name, ref in ACTORS.items()
+            },
             workflow_app=wf_app,
         )
         setup_admin_state(application, admin_bundle)

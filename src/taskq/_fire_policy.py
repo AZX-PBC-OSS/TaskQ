@@ -1,0 +1,239 @@
+"""The enqueue defaults a server-side fire inherits for one actor.
+
+A cron tick and an Admin run-now enqueue on an actor's behalf long after the
+``@actor(...)`` declaration was read, and neither holds the
+:class:`~taskq.actor.ActorRef` the client enqueue path stamps its
+``EnqueueArgs`` from.  This module is the one place those paths turn a stored
+``actor_config`` row plus the actor's declared fire defaults into the args the
+client path would have built.
+
+Precedence: the stored row is authoritative for the fields the stored-row
+protocol owns (the operator's ``queue`` and ``max_pending`` overrides,
+the capacity-owned ``result_ttl``, the boot-re-synced ``max_attempts`` and
+retry kind, and the first-registration retry curve); the registry policy
+supplies the fields only the declaration carries (``singleton``, the ``max_pending`` fallback,
+``priority``, ``start_to_close`` and the indefinite ``retry.time_budget``
+interval).
+
+It deliberately sits outside :mod:`taskq.worker` so the Admin package can
+import it without importing the worker (the boundary
+``tests/web_admin/test_factory.py::test_no_worker_import`` pins).
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from datetime import datetime, timedelta
+from typing import Any, Final, Literal, Protocol
+
+from taskq._ids import new_job_id
+from taskq.actor import ActorRef
+from taskq.backend._protocol import EnqueueArgs, IdentityKey, parse_retry_kind
+from taskq.retry import time_budget_as_interval
+
+# The enqueue defaults for the NULL curve columns (rows predating
+# migration 01.00.18). Pinned to EnqueueArgs's own defaults by
+# test_cron_retry_curve.py, so a default change there fails that pin
+# instead of drifting the server-side fire paths silently.
+_DEFAULT_RETRY_BASE: Final = timedelta(seconds=5)
+_DEFAULT_RETRY_CAP: Final = timedelta(hours=1)
+_DEFAULT_RETRY_BACKOFF: Final = "exponential"
+_DEFAULT_RETRY_JITTER: Final = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryCurve:
+    base: timedelta
+    cap: timedelta
+    backoff: Literal["exponential", "linear", "fixed"]
+    jitter: float
+
+
+def _fire_default_curve() -> _RetryCurve:
+    """The curve the server-side fire paths apply when the stored
+    actor_config row predates migration 01.00.18 (NULL columns)."""
+    return _RetryCurve(
+        base=_DEFAULT_RETRY_BASE,
+        cap=_DEFAULT_RETRY_CAP,
+        backoff=_DEFAULT_RETRY_BACKOFF,
+        jitter=_DEFAULT_RETRY_JITTER,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActorFirePolicy:
+    """The fire defaults one actor's ``@actor(...)`` declaration carries.
+
+    The client enqueue path stamps these from the
+    :class:`~taskq.actor.ActorRef`: the singleton flag, the ``max_pending``
+    literal (used only when the stored row has no override), priority, the
+    per-attempt timeout, and the indefinite retry budget's interval.
+
+    A cron fire for a singleton actor must carry ``metadata["singleton"]``
+    (the ``jobs_singleton_uniq`` partial index keys on exactly that flag) and
+    respect ``max_pending`` like any client enqueue; the timeouts and
+    priority decide how long the fired job may run and when it dispatches.
+    """
+
+    singleton: bool = False
+    max_pending: int | None = None
+    priority: int = 0
+    start_to_close: timedelta | None = None
+    schedule_to_close_interval: timedelta | None = None
+
+
+class ActorFirePolicyLike(Protocol):
+    """The fire-policy shape every server-side fire path requires.
+
+    Only ``singleton`` and ``max_pending`` are required: those are the fields
+    the original public Admin mapping accepted, so existing host objects keep
+    working. The builder reads ``priority``, ``start_to_close`` and
+    ``schedule_to_close_interval`` with ``getattr`` defaults when present;
+    :class:`ActorFirePolicy` is the full projection this package builds.
+
+    Structural typing keeps that host contract honest without demanding the
+    concrete class, and the admin package never has to name a
+    ``taskq.worker`` type.
+    """
+
+    @property
+    def singleton(self) -> bool: ...
+
+    @property
+    def max_pending(self) -> int | None: ...
+
+
+def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
+    """Project a registered actor's declared fire defaults.
+
+    The single canonical projection: ``schedule_to_close_interval`` comes from
+    :func:`taskq.retry.time_budget_as_interval`, so the indefinite-only
+    ``RetryPolicy.time_budget`` rule lives in one place and a ``transient`` or
+    ``non_retryable`` kind (whose budget is meaningless) projects to ``None``.
+    """
+    return ActorFirePolicy(
+        singleton=ref.singleton,
+        max_pending=ref.max_pending,
+        priority=ref.priority,
+        start_to_close=ref.start_to_close,
+        schedule_to_close_interval=time_budget_as_interval(ref.retry),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActorFireConfig:
+    """The stored ``actor_config`` values a server-side fire inherits.
+
+    Authoritative over the registry policy for the stored-row protocol's own
+    fields: the operator-owned ``queue`` and ``max_pending`` cap,
+    ``result_ttl`` (operator-owned unless ``capacity_owner="code"``), the
+    boot-re-synced attempt ceiling and retry kind, and the first-registration
+    retry curve.  NULL curve columns are rows
+    predating migration 01.00.18 and keep the enqueue defaults (see
+    :func:`_fire_default_curve`); a NULL stored ``max_pending`` leaves the
+    registry literal standing.
+    """
+
+    queue: str
+    max_attempts: int
+    retry_kind: str
+    max_pending: int | None = None
+    # The actor's declared retry curve, NULL on rows that predate it.
+    retry_base: timedelta | None = None
+    retry_cap: timedelta | None = None
+    retry_backoff: str | None = None
+    retry_jitter: float | None = None
+    # ``actor_config.result_ttl`` is a column of seconds (the completion write
+    # multiplies it by ``interval '1 second'``); EnqueueArgs carries a
+    # timedelta, so the builder converts once, here.
+    result_ttl_seconds: float | None = None
+
+
+def resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
+    """The capacity resolution rule as one pure function: a non-NULL
+    operator-stored ``actor_config.max_pending`` wins over the registry
+    literal, tightening or loosening it, while a NULL stored value
+    leaves the literal as the cap and neither means no cap.  The same rule
+    the client path's ``ActorCapacityCache`` applies to every client
+    enqueue, applied here so a fire's admission control answers the same
+    question with the same precedence."""
+    return stored if stored is not None else literal
+
+
+def missing_fire_policy_fields(policy: ActorFirePolicyLike) -> tuple[str, ...]:
+    """The fire-contract attributes *policy* does not carry, by name.
+
+    Derived from :class:`ActorFirePolicy`'s own field list, so a field added
+    there cannot drift out of this report.  A full ``ActorFirePolicy``
+    reports none whatever its values; the legacy two-field host shape
+    (``singleton`` and ``max_pending`` only) reports the names
+    :func:`build_fire_enqueue_args` silently left at their enqueue defaults,
+    so a caller can disclose that fallback instead of leaving it invisible.
+    """
+    return tuple(field.name for field in fields(ActorFirePolicy) if not hasattr(policy, field.name))
+
+
+def build_fire_enqueue_args(
+    *,
+    actor: str,
+    payload: dict[str, object],
+    config: ActorFireConfig,
+    policy: ActorFirePolicyLike | None,
+    scheduled_at: datetime | None,
+    metadata: Mapping[str, object],
+    identity_key: IdentityKey | None = None,
+) -> EnqueueArgs:
+    """Build one fire's :class:`EnqueueArgs` from the stored row and the
+    actor's declared fire defaults: the server-side twin of the client path's
+    :func:`taskq.client._args.build_enqueue_args`.
+
+    *scheduled_at* ``None`` means immediate (the server stamps the row and
+    decides its status); the DST ``allof`` twin passes its own future
+    instant, and a caller that pre-schedules a future fire this way must
+    extend ``schedule_to_close_interval`` by the lead wait from its own
+    server clock first — the enqueue SQL anchors the interval to the
+    INSERT clock, so an unextended budget on a far-future twin expires
+    before the twin is ever due.  *metadata* is the caller's provenance
+    (``cron_schedule_id``) copied, with the policy's singleton flag added,
+    so the caller's dict is never aliased into the row.
+    """
+    defaults = _fire_default_curve()
+    stamped_metadata: dict[str, object] = dict(metadata)
+    if policy is not None and policy.singleton:
+        stamped_metadata["singleton"] = True
+    return EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue=config.queue,
+        payload=payload,
+        max_attempts=config.max_attempts,
+        retry_kind=parse_retry_kind(config.retry_kind),
+        # The actor's declared curve, seeded from the @actor literal
+        # (migration 01.00.18); NULL rows keep the enqueue defaults.
+        retry_base=(config.retry_base if config.retry_base is not None else defaults.base),
+        retry_cap=(config.retry_cap if config.retry_cap is not None else defaults.cap),
+        retry_backoff=(
+            config.retry_backoff
+            if config.retry_backoff in ("exponential", "linear", "fixed")
+            else defaults.backoff
+        ),
+        retry_jitter=(config.retry_jitter if config.retry_jitter is not None else defaults.jitter),
+        scheduled_at=scheduled_at,
+        # The original host-supplied policy shape carried only singleton and
+        # max_pending; its existing objects keep working with the new fields
+        # left at their enqueue defaults.
+        priority=getattr(policy, "priority", 0) if policy is not None else 0,
+        max_pending=resolve_max_pending(
+            config.max_pending, policy.max_pending if policy is not None else None
+        ),
+        schedule_to_close_interval=(
+            getattr(policy, "schedule_to_close_interval", None) if policy is not None else None
+        ),
+        start_to_close=getattr(policy, "start_to_close", None) if policy is not None else None,
+        result_ttl=(
+            timedelta(seconds=config.result_ttl_seconds)
+            if config.result_ttl_seconds is not None
+            else None
+        ),
+        identity_key=identity_key,
+        metadata=stamped_metadata,
+    )

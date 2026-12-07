@@ -200,16 +200,15 @@ def test_schedule_run_now_rejects_rapid_retrigger(
             "queue": "default",
             "max_attempts": 3,
             "retry_kind": "transient",
-            # The run-now SELECT's column contract, max_pending included:
-            # the cap carry reads the stored value off this row, so the
-            # fake must carry what the query selects. NULL curve columns
-            # resolve to the declared defaults; a NULL max_pending is no
-            # stored override.
+            # The fake carries every column the run-now SELECT reads. NULL
+            # curve columns resolve to the enqueue defaults; NULL capacity
+            # and TTL values mean no stored override or expiry.
             "retry_base": None,
             "retry_cap": None,
             "retry_backoff": None,
             "retry_jitter": None,
             "max_pending": None,
+            "result_ttl": None,
         },
     )
     pool = _StubPool(conn)

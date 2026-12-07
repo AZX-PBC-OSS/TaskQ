@@ -12,6 +12,11 @@ Canonical imports:
 import importlib.metadata
 
 from taskq import events
+from taskq._fire_policy import (
+    ActorFirePolicy,
+    ActorFirePolicyLike,
+    project_actor_fire_policy,
+)
 from taskq._ids import new_uuid
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorFn, ActorFnWithCtx, ActorHandler, ActorRef, actor
@@ -170,6 +175,8 @@ __all__ = [
     "ActorConfigDriftList",
     "ActorConfigRow",
     "ActorDeregistrationError",
+    "ActorFirePolicy",
+    "ActorFirePolicyLike",
     "ActorFn",
     "ActorFnWithCtx",
     "ActorHandler",
@@ -310,6 +317,7 @@ __all__ = [
     "make_rate_limit_aware_classifier",
     "make_redis_client_factory",
     "new_uuid",
+    "project_actor_fire_policy",
     "rate_limit_aware_classifier",
     "register_cron",
     "validate_actor_payload",

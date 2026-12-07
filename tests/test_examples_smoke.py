@@ -187,9 +187,13 @@ def test_trigger_app_enqueue(
         "regressed (see _fresh_trigger_app)"
     )
 
+    import structlog
     from fastapi.testclient import TestClient
 
-    with TestClient(app, follow_redirects=False) as client:
+    with (
+        structlog.testing.capture_logs() as startup_logs,
+        TestClient(app, follow_redirects=False) as client,
+    ):
         response = client.get("/")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
         assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType] # Why: response.status_code type is unknown due to upstream Any.
 
@@ -218,6 +222,28 @@ def test_trigger_app_enqueue(
             r"(/taskq/jobs/[0-9a-f-]{36}|http://localhost:\d+/admin/jobs/[0-9a-f-]{36})",
             url,
         ), f"url {url!r} does not match expected pattern"
+
+        # The live lifespan's own wiring (the production path, no stub):
+        # every declared actor's projected fire policy reached the admin
+        # router's state -- singleton_job's singleton flag included, the
+        # flag a run-now fire stamps when this app's operator uses it.
+        from taskq import ActorFirePolicy
+
+        policies = app.state.taskq_actor_fire_policies
+        assert policies is not None, "the lifespan never populated the fire policies"
+        assert set(policies) == set(trigger_app.ACTORS), (
+            "the router's policies must cover exactly the app's declared actors"
+        )
+        singleton_policy = policies["singleton_job"]
+        assert isinstance(singleton_policy, ActorFirePolicy)
+        assert singleton_policy.singleton is True
+
+    # The router is backend-enabled, so the projection wiring above is what
+    # keeps the registry-less startup disclosure silent.
+    assert not [e for e in startup_logs if e.get("event") == "admin-ui-no-actor-fire-policies"], (
+        "the trigger app passes a Backend; a registry-less router warning means "
+        "the projection wiring broke"
+    )
 
 
 # ── FastAPI app smoke ──────────────────────────────────────────────────

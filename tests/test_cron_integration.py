@@ -15,16 +15,19 @@ import pytest
 
 from taskq._ids import new_base62, new_uuid
 from taskq._json import dumps_str, loads
+from taskq.actor import actor
+from taskq.actor_config import actor_config_from_ref
 from taskq.backend._protocol import Backend
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
 from taskq.constants import cron_commit_gate_channel, schema_lock_name
 from taskq.cron import compute_next_fire_after
+from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import _create_worker
 from taskq.testing.otel import setup_tracer
-from taskq.worker.cron_loop import _dispatch_commit_gate, tick_cron
+from taskq.worker.cron_loop import ActorFirePolicy, _dispatch_commit_gate, tick_cron
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.leader import MaintenanceLeader
 
@@ -199,17 +202,36 @@ async def _insert_actor_config(
     queue: str = "default",
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    *,
+    max_pending: int | None = None,
+    retry_base: timedelta | None = None,
+    retry_cap: timedelta | None = None,
+    retry_backoff: str | None = None,
+    retry_jitter: float | None = None,
+    result_ttl: float | None = None,
 ) -> None:
+    """One stored config row.  The curve columns / ``result_ttl`` default to
+    NULL, the shape of a row that predates them."""
     await conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind) '
-        "VALUES ($1, $2, $3, $4) "
+        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind, '
+        "max_pending, retry_base, retry_cap, retry_backoff, retry_jitter, result_ttl) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
         "ON CONFLICT (actor) DO UPDATE SET "
         "queue = EXCLUDED.queue, max_attempts = EXCLUDED.max_attempts, "
-        "retry_kind = EXCLUDED.retry_kind, updated_at = now()",
+        "retry_kind = EXCLUDED.retry_kind, max_pending = EXCLUDED.max_pending, "
+        "retry_base = EXCLUDED.retry_base, retry_cap = EXCLUDED.retry_cap, "
+        "retry_backoff = EXCLUDED.retry_backoff, retry_jitter = EXCLUDED.retry_jitter, "
+        "result_ttl = EXCLUDED.result_ttl, updated_at = now()",
         actor,
         queue,
         max_attempts,
         retry_kind,
+        max_pending,
+        retry_base,
+        retry_cap,
+        retry_backoff,
+        retry_jitter,
+        result_ttl,
     )
 
 
@@ -1466,6 +1488,573 @@ async def test_skip_schedule_fires_a_repeated_hour_only_once(pg_dsn: str) -> Non
             )
 
         assert job_count == 1
+
+
+@pytest.mark.asyncio
+async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
+    """Both rows of a DST ``allof`` overlap carry the actor's complete fire
+    contract through real Postgres: the stored retry curve, ``result_ttl`` and
+    attempts, plus the registry's priority, ``start_to_close`` and
+    schedule-to-close interval. Both occurrences of one repeated hour must
+    run under the same contract; a separate twin constructor could otherwise
+    drop the stored curve or the declaration's priority and timeouts.
+    """
+    schema_name = f"test_cron_{new_base62()}"
+    async with _open_cron_single(pg_dsn, schema_name) as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                "TASKQ_CRON_CATCH_UP_WINDOW": "P3650D",
+            }
+        )
+        fire_at = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)  # 01:00 EDT, before the repeat
+        schedule_to_close_interval = timedelta(hours=2)
+        result_ttl = timedelta(seconds=900)
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(
+                conn,
+                schema,
+                "allof_actor",
+                max_attempts=5,
+                retry_kind="indefinite",
+                max_pending=4,
+                retry_base=timedelta(seconds=600),
+                retry_cap=timedelta(seconds=7200),
+                retry_backoff="fixed",
+                retry_jitter=0.0,
+                result_ttl=result_ttl.total_seconds(),
+            )
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                "allof_actor",
+                cron_expr="30 1 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=fire_at,
+            )
+
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            await tick_cron(
+                conn,
+                settings,
+                backend,
+                schema,
+                worker_id,
+                actor_policies={
+                    "allof_actor": ActorFirePolicy(
+                        # The stored cap (4) is authoritative over this
+                        # literal, so both occurrences fit one tick; under
+                        # the literal the twin would be deferred.
+                        max_pending=1,
+                        priority=7,
+                        start_to_close=timedelta(minutes=3),
+                        schedule_to_close_interval=schedule_to_close_interval,
+                    )
+                },
+            )
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT scheduled_at, priority, max_attempts, retry_kind, "  # Why: schema is fixture-derived; every value below is read back, none bound
+                f"retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, "
+                f"start_to_close, schedule_to_close, result_expires_at, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
+                "allof_actor",
+            )
+
+        assert len(rows) == 2, "'allof' owes both occurrences of the repeated hour"
+        scheduled_ats = [row["scheduled_at"] for row in rows]
+        assert scheduled_ats[0] != scheduled_ats[1], (
+            "the twin is enqueued at its own instant, the primary immediately"
+        )
+        assert datetime(2025, 11, 2, 6, 30, tzinfo=UTC) in scheduled_ats, (
+            "the twin's instant is the second occurrence of the repeated 01:30"
+        )
+        # The engine's deadline rule is always ``schedule_to_close =
+        # enqueue_clock + interval``, where the twin's interval carries its
+        # lead wait from the tick's server clock. This scenario seeds a past
+        # overlap (the widened catch-up window covers the 2025-11-02 dates),
+        # so the twin's scheduled_at predates the tick and the overdue clamp
+        # zeroes its wait: both rows collapse to ``enqueue_clock + budget``,
+        # which is exactly ``max(enqueue_clock, row.scheduled_at) + budget``.
+        # Anchoring the checks to the INSERT statement's own server clock
+        # keeps them independent of read latency and app<->DB drift; the
+        # tolerance covers the statement's distinct clock_timestamp() calls,
+        # which are microseconds apart.
+        statement_clock = max(scheduled_ats)
+        deadline_tolerance = timedelta(seconds=1)
+        for row in rows:
+            assert row["priority"] == 7
+            assert row["max_attempts"] == 5
+            assert row["retry_kind"] == "indefinite"
+            assert row["retry_base_seconds"] == 600.0
+            assert row["retry_cap_seconds"] == 7200.0
+            assert row["retry_backoff"] == "fixed"
+            assert row["retry_jitter"] == 0.0
+            assert row["start_to_close"] == timedelta(minutes=3)
+            assert row["schedule_to_close"] is not None, (
+                "the declared schedule-to-close interval never reached the row"
+            )
+            assert (
+                row["schedule_to_close"]
+                >= row["scheduled_at"] + schedule_to_close_interval - deadline_tolerance
+            ), (
+                "the engine's law: a row's deadline never lands meaningfully "
+                "before its own due instant plus the inherited budget, overdue "
+                "or future (the tolerance absorbs the INSERT's distinct "
+                "clock_timestamp() reads, microseconds apart)"
+            )
+            assert (
+                abs((row["schedule_to_close"] - statement_clock) - schedule_to_close_interval)
+                <= deadline_tolerance
+            ), "the interval form reached the row, anchored to the fire"
+            assert row["result_expires_at"] is not None
+            assert abs((row["result_expires_at"] - statement_clock) - result_ttl) <= (
+                deadline_tolerance
+            ), "the stored result TTL reached the row, anchored to the fire"
+            metadata = _jsonb_to_dict(row["metadata"])
+            assert metadata == {"cron_schedule_id": str(schedule_id)}
+
+
+# ── One declaration, every fire path (assembled cross-path parity) ───────
+
+
+# America/New_York's 2025 fall-back: local 01:30 occurs at both 05:30Z and
+# 06:30Z, the daily expression's due slot that makes an ``allof`` schedule
+# fire the primary and the twin in one tick. Anchored to the schedule row's
+# own ``next_fire_at`` with a catch-up window covering it (the established
+# shape of ``test_allof_twin_preserves_complete_fire_defaults`` above), so
+# the scenario does not re-arm with the wall calendar.
+_FALLBACK_PRE_2025_UTC = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)
+_FALLBACK_SECOND_2025_UTC = datetime(2025, 11, 2, 6, 30, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_one_declaration_feeds_cron_allof_twin_and_admin_run_now_identically(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The assembled pin: ONE real ``@actor(...)`` declaration, synced by the
+    real startup path and projected once, fires through the cron tick (its
+    immediate slot and the DST ``allof`` twin) and a registry-wired admin
+    run-now against real Postgres, and every persisted job row agrees on the
+    queue, priority, ``max_attempts``, retry kind and curve, ``start_to_close``,
+    payload, and the schedule provenance stamp.
+
+    The deadline columns are the one thing separate enqueues may not share:
+    each is asserted relative to ITS OWN enqueue's DB clock (the interval,
+    not an absolute instant, is the contract), so the assertion is immune to
+    the separate statement clocks of the tick and the run-now enqueue.
+    """
+    pytest.importorskip("fastapi")
+    import httpx
+    from fastapi import FastAPI
+
+    from taskq._fire_policy import project_actor_fire_policy
+    from taskq.testing.actor import EmptyPayload
+    from taskq.web.admin import create_router, setup_admin_state
+    from taskq.worker.startup import sync_actor_config
+
+    # The admin router reads its gates from settings at create_router time.
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    # httpx, like a browser, will not store a Secure cookie over http://testserver.
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+
+    @actor(
+        name="parity_actor",
+        queue="parity_queue",
+        priority=7,
+        max_pending=9,
+        start_to_close=timedelta(minutes=3),
+        result_ttl=timedelta(seconds=900),
+        retry=RetryPolicy(
+            kind="indefinite",
+            max_attempts=4,
+            time_budget=timedelta(hours=2),
+            base=timedelta(seconds=90),
+            cap=timedelta(minutes=30),
+            backoff="linear",
+            jitter=0.1,
+        ),
+    )
+    async def parity_actor(payload: EmptyPayload) -> None:
+        pass
+
+    ref = parity_actor
+    policy = project_actor_fire_policy(ref)
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                "TASKQ_CRON_CATCH_UP_WINDOW": "P3650D",
+            }
+        )
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            # The startup path itself: the same carrier construction the
+            # worker bootstrap runs, through the real sync.
+            await sync_actor_config(conn, [actor_config_from_ref(ref)], schema=schema)
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                ref.name,
+                cron_expr="30 1 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=_FALLBACK_PRE_2025_UTC,
+                metadata={"static_payload": {"source": "parity"}},
+            )
+
+        # The bootstrap's projection, verbatim: one map handed to the tick.
+        tick_policies = {ref.name: policy}
+        clock_before_tick = await deps.dispatcher_pool.fetchval("SELECT clock_timestamp()")
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            await tick_cron(
+                conn,
+                settings,
+                backend,
+                schema,
+                worker_id,
+                actor_policies=tick_policies,
+            )
+        clock_after_tick = await deps.dispatcher_pool.fetchval("SELECT clock_timestamp()")
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            tick_rows = await conn.fetch(
+                f"SELECT id, status, scheduled_at, queue, priority, max_attempts, "
+                f"retry_kind, retry_base_seconds, retry_cap_seconds, retry_backoff, "
+                f"retry_jitter, start_to_close, schedule_to_close, result_expires_at, "
+                f"payload, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
+                ref.name,
+            )
+
+        assert len(tick_rows) == 2, "the due slot is the fall-back overlap: tick + allof twin"
+        twin, primary = tick_rows[0], tick_rows[1]
+        assert twin["scheduled_at"] == _FALLBACK_SECOND_2025_UTC, (
+            "the twin is enqueued at the repeated hour's second occurrence"
+        )
+
+        # The deadline interval anchored to the tick's own enqueue statement:
+        # the enqueue's clock ran between the two reads, so the stamped
+        # deadline must land inside the window the reads bound, exactly.
+        # The seeded overlap is past (2025-11-02 against the live clock), so
+        # the twin's overdue clamp zeroes its lead wait and both rows carry
+        # ``enqueue_clock + budget`` -- which is also
+        # ``max(enqueue_clock, row.scheduled_at) + budget``, the engine's
+        # law for a twin of any due instant.
+        schedule_to_close_interval = timedelta(hours=2)
+        result_ttl = timedelta(seconds=900)
+        deadline_tolerance = timedelta(seconds=1)
+        for row in tick_rows:
+            assert (
+                row["schedule_to_close"]
+                >= row["scheduled_at"] + schedule_to_close_interval - deadline_tolerance
+            ), (
+                "a row's deadline never lands meaningfully before its own due "
+                "instant plus the inherited budget, overdue or future (the "
+                "tolerance absorbs the INSERT's distinct clock_timestamp() "
+                "reads, microseconds apart)"
+            )
+            assert clock_before_tick + schedule_to_close_interval <= row["schedule_to_close"]
+            assert row["schedule_to_close"] <= clock_after_tick + schedule_to_close_interval
+            assert clock_before_tick + result_ttl <= row["result_expires_at"]
+            assert row["result_expires_at"] <= clock_after_tick + result_ttl
+
+        bundle = create_router(
+            deps.dispatcher_pool,
+            schema=schema,
+            backend=backend,
+            base_path="/admin",
+            actor_fire_policies={ref.name: policy},
+        )
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            follow_redirects=False,
+        ) as client:
+            await client.get("/admin/schedules")
+            resp = await client.post(
+                f"/admin/schedules/{schedule_id}/run",
+                data={"csrf_token": client.cookies.get("taskq_csrf_token", "")},
+            )
+        assert resp.status_code == 303, f"run-now refused: {resp.status_code}"
+
+        async with deps.dispatcher_pool.acquire() as conn:
+            run_now_rows = await conn.fetch(
+                f"SELECT status, scheduled_at, queue, priority, max_attempts, "
+                f"retry_kind, retry_base_seconds, retry_cap_seconds, retry_backoff, "
+                f"retry_jitter, start_to_close, schedule_to_close, result_expires_at, "
+                f"payload, metadata "
+                f'FROM "{schema}".jobs WHERE actor = $1 AND id <> ALL($2)',
+                ref.name,
+                [row["id"] for row in tick_rows],
+            )
+
+        assert len(run_now_rows) == 1, "run-now enqueued exactly one further fire"
+        run_now = run_now_rows[0]
+        assert run_now["status"] == "pending", "run-now is immediate, server-stamped"
+        # The run-now row's deadlines, anchored to its own enqueue clock (the
+        # statement stamps scheduled_at and both deadlines from the same
+        # statement's clock reads): the interval is the contract, not an
+        # absolute instant, and the tolerance absorbs the reads' microsecond
+        # spread.
+        assert (
+            abs(
+                (run_now["schedule_to_close"] - run_now["scheduled_at"])
+                - schedule_to_close_interval
+            )
+            <= deadline_tolerance
+        )
+        assert abs((run_now["result_expires_at"] - run_now["scheduled_at"]) - result_ttl) <= (
+            deadline_tolerance
+        )
+
+        # The assembled contract: every row, all three fire paths, one agreement.
+        for row in (twin, primary, run_now):
+            assert row["queue"] == "parity_queue"
+            assert row["priority"] == 7
+            assert row["max_attempts"] == 4
+            assert row["retry_kind"] == "indefinite"
+            assert row["retry_base_seconds"] == 90.0
+            assert row["retry_cap_seconds"] == 1800.0
+            assert row["retry_backoff"] == "linear"
+            assert row["retry_jitter"] == 0.1
+            assert row["start_to_close"] == timedelta(minutes=3)
+            assert _jsonb_to_dict(row["payload"]) == {"source": "parity"}
+            assert _jsonb_to_dict(row["metadata"]) == {"cron_schedule_id": str(schedule_id)}
+
+
+@pytest.mark.asyncio
+async def test_future_twin_interval_survives_the_postgres_deadline_sweep(pg_dsn: str) -> None:
+    """The ``wait > 0`` half of the twin deadline contract, on real PG: a
+    pre-scheduled future row carrying ``schedule_to_close_interval =
+    lead + budget`` (the exact pair shape ``_plan_fire`` emits for a DST
+    ``allof`` twin) stays viable through a deadline sweep that expires its
+    already-due sibling, and the sweep past its own due instant plus budget
+    is what fails it with ``DeadlineExceeded``.
+
+    Calendar-independent: the twin is due ``lead`` from the enqueue clock,
+    not on any DST date. The two bounded waits are sized for ``-n 4``
+    parallel contention, and the sweep's arbiter is PostgreSQL's own
+    ``clock_timestamp()``.
+    """
+    from taskq._fire_policy import ActorFireConfig, ActorFirePolicy, build_fire_enqueue_args
+
+    budget = timedelta(milliseconds=100)
+    lead = timedelta(seconds=2)
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        _worker_id,
+    ):
+        schedule_id = new_uuid()
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(conn, schema, "future_twin_actor")
+
+        # Keep the future instant in the same clock domain as the INSERT and
+        # sweep; an app-clock read would make the clock-safe assertion below
+        # depend on app<->database skew.
+        now = await deps.dispatcher_pool.fetchval("SELECT clock_timestamp()")
+        config = ActorFireConfig(queue="default", max_attempts=3, retry_kind="indefinite")
+        provenance = {"cron_schedule_id": str(schedule_id)}
+        # The exact pair shape _plan_fire emits: the immediate occurrence
+        # carries the actor's declared budget; the future twin's interval is
+        # that budget extended by the lead wait to its own due instant.
+        primary_args = build_fire_enqueue_args(
+            actor="future_twin_actor",
+            payload={},
+            config=config,
+            policy=ActorFirePolicy(schedule_to_close_interval=budget),
+            scheduled_at=None,
+            metadata=provenance,
+        )
+        twin_args = build_fire_enqueue_args(
+            actor="future_twin_actor",
+            payload={},
+            config=config,
+            policy=ActorFirePolicy(schedule_to_close_interval=lead + budget),
+            scheduled_at=now + lead,
+            metadata=provenance,
+        )
+        primary, twin = await backend.enqueue_batch([primary_args, twin_args])
+
+        assert twin.scheduled_at is not None
+        assert twin.schedule_to_close is not None
+        # Clock-safe: the INSERT's clock_timestamp() >= the `now` captured
+        # before it, so the persisted twin deadline covers its own due
+        # instant plus the budget -- an enqueue-clock-anchored twin would be
+        # born expired, exactly the defect this shape exists to prevent.
+        assert twin.schedule_to_close >= twin.scheduled_at + budget
+        assert twin.status == "scheduled"
+
+        # First wait: just past the primary's 100 ms budget, with ~2 s of
+        # slack before the twin's lead + budget. The sweep must fail the
+        # unclaimed primary and leave the pre-scheduled twin intact.
+        await asyncio.sleep(0.15)
+        await backend.deadline_sweep()
+
+        twin_row = await backend.get(twin.id)
+        assert twin_row is not None
+        assert twin_row.status == "scheduled", (
+            "the sweep expired a future twin that was never due -- the twin's "
+            "deadline landed before its own instant"
+        )
+        assert twin_row.error_class is None
+        primary_row = await backend.get(primary.id)
+        assert primary_row is not None
+        assert primary_row.status == "failed"
+        assert primary_row.error_class == "DeadlineExceeded"
+
+        # Second wait: past the twin's lead + budget, so the inherited
+        # deadline still binds (the fix must not drop the twin's deadline
+        # to unbounded either).
+        await asyncio.sleep((lead + budget + timedelta(milliseconds=200)).total_seconds())
+        await backend.deadline_sweep()
+
+        swept_twin = await backend.get(twin.id)
+        assert swept_twin is not None
+        assert swept_twin.status == "failed"
+        assert swept_twin.error_class == "DeadlineExceeded"
+
+
+@pytest.mark.asyncio
+async def test_leader_forwards_actor_policies_to_the_cron_tick(pg_dsn: str) -> None:
+    """The production forwarding chain end to end on real PG: a real
+    ``MaintenanceLeader`` built with ``actor_policies`` elects, its cron
+    loop ticks, and the fired job row carries every declared fire default.
+    The unit suite pins ``_plan_fire`` and ``test_worker_di_bootstrap``
+    inspects only the bootstrap kwargs -- this closes the unverified hop
+    between them (``MaintenanceLeader.__init__`` -> ``self._actor_policies``
+    -> ``_cron_loop`` -> ``tick_cron`` -> persisted row), so dropping the
+    forwarding at either end fails here.
+    """
+    from taskq import project_actor_fire_policy
+    from taskq.testing.actor import EmptyPayload
+    from taskq.worker.startup import sync_actor_config
+
+    @actor(
+        name="forwarded_actor",
+        queue="forwarded_queue",
+        singleton=True,
+        priority=7,
+        start_to_close=timedelta(minutes=3),
+        result_ttl=timedelta(seconds=900),
+        retry=RetryPolicy(
+            kind="indefinite",
+            max_attempts=4,
+            time_budget=timedelta(hours=2),
+            base=timedelta(seconds=90),
+            cap=timedelta(minutes=30),
+            backoff="linear",
+            jitter=0.1,
+        ),
+    )
+    async def forwarded_actor(payload: EmptyPayload) -> None:
+        pass
+
+    ref = forwarded_actor
+
+    async with _open_cron_single(pg_dsn, f"test_cron_{new_base62()}") as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        async with deps.dispatcher_pool.acquire() as conn:
+            await sync_actor_config(conn, [actor_config_from_ref(ref)], schema=schema)
+            schedule_id = await _insert_schedule(
+                conn,
+                schema,
+                ref.name,
+                next_fire_at=datetime.now(UTC) - timedelta(minutes=30),
+            )
+
+        leader = MaintenanceLeader(
+            deps,
+            worker_id,
+            backend,
+            clock=SystemClock(),
+            actor_policies={ref.name: project_actor_fire_policy(ref)},
+        )
+        shutdown = asyncio.Event()
+        run_task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await asyncio.wait_for(deps.is_leader.wait(), timeout=_HEARTBEAT_INTERVAL + 3)
+            # Bounded poll: the tick runs each second, so a due schedule
+            # lands within a few iterations; no blind fixed sleep.
+            row: asyncpg.Record | None = None
+            for _ in range(60):
+                async with deps.dispatcher_pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        f"SELECT queue, priority, max_attempts, retry_kind, "  # Why: schema is fixture-derived; every value below is read back, none bound
+                        f"retry_base_seconds, retry_cap_seconds, retry_backoff, "
+                        f"retry_jitter, start_to_close, schedule_to_close, "
+                        f"scheduled_at, result_expires_at, metadata "
+                        f'FROM "{schema}".jobs WHERE actor = $1',
+                        ref.name,
+                    )
+                if row is not None:
+                    break
+                await asyncio.sleep(0.25)
+            assert row is not None, "the leader never fired the due schedule"
+        finally:
+            shutdown.set()
+            run_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await run_task
+
+        assert row is not None
+        schedule_to_close_interval = timedelta(hours=2)
+        result_ttl = timedelta(seconds=900)
+        deadline_tolerance = timedelta(seconds=1)
+        assert row["queue"] == "forwarded_queue"
+        assert row["priority"] == 7, "the declared priority reached the fire via the leader"
+        assert row["max_attempts"] == 4
+        assert row["retry_kind"] == "indefinite"
+        assert row["retry_base_seconds"] == 90.0
+        assert row["retry_cap_seconds"] == 1800.0
+        assert row["retry_backoff"] == "linear"
+        assert row["retry_jitter"] == 0.1
+        assert row["start_to_close"] == timedelta(minutes=3)
+        assert row["schedule_to_close"] is not None
+        assert (
+            abs((row["schedule_to_close"] - row["scheduled_at"]) - schedule_to_close_interval)
+            <= deadline_tolerance
+        ), "the declared indefinite budget reached the fire via the leader"
+        assert row["result_expires_at"] is not None
+        assert abs((row["result_expires_at"] - row["scheduled_at"]) - result_ttl) <= (
+            deadline_tolerance
+        )
+        assert _jsonb_to_dict(row["metadata"]) == {
+            "cron_schedule_id": str(schedule_id),
+            "singleton": True,
+        }, "the declared singleton flag reached the fire via the leader"
 
 
 # ── The due-check is statement time, not the tick transaction's start ────

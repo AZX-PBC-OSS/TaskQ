@@ -471,9 +471,9 @@ class MaintenanceLeader:
         self._worker_id = worker_id
         self._backend = backend
         self._clock = clock
-        # Singleton / max_pending flags the cron tick stamps and enforces
-        # on its fires (parity with the client enqueue path); None keeps
-        # the tick's no-stamping behavior.
+        # Declared fire defaults the cron tick stamps and enforces on its
+        # fires (parity with the client enqueue path); None keeps the tick's
+        # no-stamping behavior.
         self._actor_policies = actor_policies
         # The code's declared cron specs, for the takeover recovery. At
         # every leadership assumption the leader re-runs the stale

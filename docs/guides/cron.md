@@ -59,7 +59,7 @@ cron("* * * * * */30", "ticker")
 | `payload_factory` | `str \| None` | `None` | Dotted path to a callable that returns the payload `dict` or `BaseModel`. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5s). |
 | `static_payload` | `dict[str, object] \| None` | `None` | Fixed payload dict included with every fire. Mutually exclusive with `payload_factory`. |
 | `name` | `str` | `""` | Schedule discriminator. When multiple schedules target the same actor (per-property scheduling), each must have a distinct `name`. Combined with `actor` to form the unique constraint `(actor, name)`. Defaults to `""` (empty string) which is treated as the single (legacy) schedule for that actor. See [Per-property schedules](#per-property-schedules). |
-| `identity_key` | `str \| None` | `None` | Opaque identity key passed through to `enqueue()` on every fire. Enables cron↔on-demand dedup: a cron fire and an ad-hoc `enqueue()` with the same `identity_key` are deduplicated by `unique_for` on the actor. See [Per-property schedules](#per-property-schedules). |
+| `identity_key` | `str \| None` | `None` | Opaque identity key passed through to `enqueue()` on every fire. Enables an ad-hoc single `enqueue()` with the same `identity_key` to dedup against a recent cron fire via the actor's `unique_for`; the cron tick's bulk dispatch does not dedup in the reverse direction. See [Per-property schedules](#per-property-schedules). |
 | `timezone` | `str` | `"UTC"` | IANA timezone name (e.g. `"America/New_York"`). Controls when the cron expression fires. |
 | `dst_strategy` | `"skip" \| "firstof" \| "allof"` | `"skip"` | How DST gaps and overlaps are handled; see [DST strategies](#dst-strategies). |
 | `enabled` | `bool` | `True` | Whether the schedule is active at registration time. |
@@ -310,12 +310,11 @@ Each schedule fires the `daily_report` actor independently with its own
 `next_fire_at`, `consecutive_failures`, and `enabled` state. Disabling one
 schedule (via `handle.disable()`) does not affect the others.
 
-### `identity_key`: cron↔on-demand dedup
+### `identity_key`: on-demand dedup against cron fires
 
 The `identity_key` parameter is passed through to `enqueue()` on every cron
-fire. When the actor has `unique_for` configured, this enables deduplication
-between cron-fired jobs and ad-hoc on-demand enqueues for the same logical
-entity:
+fire. When the actor has `unique_for` configured, an ad-hoc on-demand enqueue
+for the same logical entity can dedup against a recent cron-fired job:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from datetime import timedelta
@@ -348,7 +347,11 @@ await client.enqueue(
 
 …the `unique_for` window deduplicates: if the cron already fired within the
 last 6 hours, the on-demand enqueue returns the existing job handle with
-`was_existing=True` rather than creating a duplicate. See
+`was_existing=True` rather than creating a duplicate. Note the direction: the dedup runs in
+the on-demand enqueue's `unique_for` preflight, a single-enqueue mechanism — the cron tick is
+a bulk dispatch and does not run that preflight, so a fire never dedups against a recent
+on-demand job (or against an earlier fire); it is always the on-demand enqueue that dedups
+against the recent cron-fired row. See
 [`unique_for` deduplication](actors.md#unique_for-deduplication) and
 [Jobs & Clients: enqueue evaluation order](jobs-clients.md#enqueue-evaluation-order).
 
@@ -372,7 +375,7 @@ async def sync_tenant(payload: SyncPayload) -> None:
 
 # Register one cron schedule per tenant. Each carries a distinct name
 # (so the (actor, name) constraint is satisfied) and an identity_key
-# (so cron fires dedup against on-demand enqueues).
+# (so on-demand enqueues can dedup against recent cron fires).
 for tenant_id in ("acme", "globex", "initech"):
     cron(
         "0 * * * *",
@@ -573,7 +576,24 @@ marker is ever cleared by a boot.
 Cron fires honor the actor's `singleton` and `max_pending` flags exactly like client
 enqueues: every fire carries the same `metadata["singleton"]` stamp (the partial
 unique index that enforces one active singleton job per actor keys on exactly that
-flag) and the same `max_pending` cap. A schedule whose actor is blocked is
+flag) and the same `max_pending` cap. The projection goes further — every fire, DST
+`allof` twins included, inherits the actor's full enqueue contract: the declaration
+supplies `priority`, `start_to_close`, and the `kind="indefinite"` budget's
+`schedule_to_close_interval` — the same values a client enqueue stamps — while the
+stored `actor_config` row is authoritative for the queue, `max_attempts`, retry kind
+and curve, and `result_ttl`. Those stored fields are not one undifferentiated
+operator's row: they follow the stored-row protocol's three ownership families
+([workers.md](workers.md#actorconfig-sync)). The queue, `max_pending`, `max_concurrent`, and
+`result_ttl` are operator-owned once seeded — a queue move
+(`taskq actor-config move-queue`) or an operator-set `result_ttl`
+(`taskq actor-config set --result-ttl`) makes fires differ from client enqueues by
+exactly that override for as long as it holds, and `max_concurrent` and `result_ttl`
+switch to code-owned on every boot only for an actor that declares
+`capacity_owner="code"`. `max_attempts` and the retry kind are code-owned and re-synced
+from the declaration on every worker boot — a changed literal deploys by code, visible
+as `actor-config-retry-contract-change`. The four retry-curve columns (`retry_base`,
+`retry_cap`, `retry_backoff`, `retry_jitter`) are seeded at first registration only,
+with neither a boot re-sync nor a CLI tuning surface. A schedule whose actor is blocked is
 **suppressed**, not failed:
 
 - A singleton actor with an active job suppresses the slot. Watch for the
@@ -622,19 +642,30 @@ fire time. If the cron migration has not been applied, the page shows a notice d
 operator to run `taskq migrate up`.
 
 Run-now (`POST /schedules/{id}/run`, "Run now" on the schedules page) resolves the
-schedule's payload and enqueues one immediate job for its actor. It honors the
-operator-stored `actor_config.max_pending` cap exactly like the cron tick and the client
-enqueue path: a fire refused by the cap redirects back with the reason instead of landing a
-job past the operator's own drain. The stored cap is the same value every fire path reads,
-so a stale or orphaned config row (an actor deleted without its `actor_config` row, a cap
-left at 0) refuses run-now exactly as it refuses the tick and every client enqueue; the
-remedy is the config row itself, there is no run-now bypass. Two residuals are deliberate:
-run-now is an operator override and does not carry the `singleton` stamp (that flag lives in
-the worker's actor registry, not the database, so an admin process cannot know it; a run-now
-fire can therefore run alongside an active singleton blocker), and it does not advance
-`next_fire_at` - the schedule's next regular fire still happens as scheduled. An actor
-capped only by its registry literal (no stored `actor_config.max_pending`) is likewise
-invisible to an admin process; the tick and client paths enforce that literal. The job does
+schedule's payload and enqueues one immediate job for its actor. It builds that fire from
+the same shared projection the tick uses: the operator-stored `actor_config.max_pending`
+cap is honored exactly like the tick and the client enqueue path — a fire refused by the cap
+redirects back with the reason instead of landing a job past the operator's own drain. The
+stored cap is the same value every fire path reads, so a stale or orphaned config row (an
+actor deleted without its `actor_config` row, a cap left at 0) refuses run-now exactly as it
+refuses the tick and every client enqueue; the remedy is the config row itself, there is no
+run-now bypass. When the admin process is wired with the actor registry
+(`create_router(..., actor_fire_policies=...)`, the same mapping the tick gets), the fire
+carries the declaration's `priority`, `start_to_close`, and
+`schedule_to_close_interval`, stamps `metadata["singleton"]` like every other fire, and a
+collision with a live singleton job redirects naming it. The registry-less residual: a
+backend-enabled embedded host that passes no mapping — the one deployment where run-now is
+actually reachable without the registry, since the standalone `taskq ui serve` configures no
+Backend and its run-now always answers 503 — cannot know the code declaration, so its
+run-now fires use the stored row alone: no priority, no declared timeouts, and no singleton
+stamp (such a fire can run alongside an active singleton blocker; see
+[admin-ui.md](admin-ui.md#post-adminschedulesschedule_idrun)). A router whose Backend was
+passed to `create_router` announces the gap at startup
+(`admin-ui-no-actor-fire-policies`); legacy manual `app.state.backend` wiring discloses it
+on the actor's first run-now instead. An actor capped only by its
+registry literal (no stored `actor_config.max_pending`) is likewise invisible to a
+registry-less admin process; the tick and client paths enforce that literal. Run-now never
+advances `next_fire_at` — the schedule's next regular fire still happens as scheduled. The job does
 carry the schedule's `cron_schedule_id` provenance stamp, the same key the tick stamps: the
 allof twin-coverage walk (see "When a fire lands inside a repeated hour") reads it to scope
 delivered instants to the schedule that enqueued them, so a run-now fire that lands inside a

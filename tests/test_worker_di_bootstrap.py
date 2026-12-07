@@ -18,7 +18,7 @@ Covers:
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -209,12 +209,15 @@ async def _run_main_with_mocked_deps(
     _registry: ProviderRegistry | None = None,
     actor_registry: dict[str, ActorRef[Any, Any]] | None = None,
     loops_started: list[str] | None = None,
+    leader_kwargs: dict[str, Any] | None = None,
 ) -> int:
     """Run ``_main`` with every pool, loop and signal seam faked.
 
     *loops_started* collects the name of each worker loop the bootstrap
     reached (``producer``, ``consumer``, ...), so a test can prove a
-    refusal happened before any of them started.
+    refusal happened before any of them started.  *leader_kwargs* collects
+    the keyword arguments the bootstrap handed ``MaintenanceLeader``, so a
+    test can assert the composition the leader actually received.
     """
     fake_backend = _backend_methods_stub()
     worker_id_val = new_uuid()
@@ -266,7 +269,10 @@ async def _run_main_with_mocked_deps(
         mock_open.return_value.__aenter__ = AsyncMock(return_value=deps)
         mock_open.return_value.__aexit__ = _fake_open_worker_deps_exit(deps)
 
-        return await _main(settings, actor_registry=actor_registry, _registry=_registry)
+        rc = await _main(settings, actor_registry=actor_registry, _registry=_registry)
+        if leader_kwargs is not None and mock_leader_cls.call_args is not None:
+            leader_kwargs.update(mock_leader_cls.call_args.kwargs)
+        return rc
 
 
 # ── Bootstrap sequence happy path ───────────────────────────────
@@ -291,6 +297,48 @@ async def test_bootstrap_happy_path() -> None:
     await loop_scope.shutdown()
     await thread_scope.shutdown()
     await process_scope.shutdown()
+
+
+# ── the cron leader inherits every declared fire default ──────────
+
+
+async def test_bootstrap_projects_every_declared_fire_default_for_the_cron_tick() -> None:
+    """Through the real bootstrap: the ``MaintenanceLeader`` receives each
+    actor's whole declared fire policy (singleton, ``max_pending`` literal,
+    priority, ``start_to_close`` and the indefinite retry budget's
+    schedule-to-close interval), because the cron tick can only stamp what it
+    is handed.  A field dropped here silently downgrades every scheduled fire
+    for that actor relative to its client enqueues."""
+    from taskq._fire_policy import ActorFirePolicy
+    from taskq.retry import RetryPolicy
+
+    @actor(
+        singleton=True,
+        max_pending=4,
+        priority=6,
+        start_to_close=timedelta(minutes=5),
+        retry=RetryPolicy(kind="indefinite", time_budget=timedelta(hours=3)),
+    )
+    async def cron_declared_actor(payload: EmptyPayload) -> None:
+        pass
+
+    leader_kwargs: dict[str, Any] = {}
+    rc = await _run_main_with_mocked_deps(
+        _settings(),
+        actor_registry={cron_declared_actor.name: cron_declared_actor},
+        leader_kwargs=leader_kwargs,
+    )
+
+    assert rc == 0
+    policies = leader_kwargs["actor_policies"]
+    assert isinstance(policies, Mapping)
+    assert policies[cron_declared_actor.name] == ActorFirePolicy(
+        singleton=True,
+        max_pending=4,
+        priority=6,
+        start_to_close=timedelta(minutes=5),
+        schedule_to_close_interval=timedelta(hours=3),
+    )
 
 
 # ── WorkerSettings registered at process scope ────────────────────

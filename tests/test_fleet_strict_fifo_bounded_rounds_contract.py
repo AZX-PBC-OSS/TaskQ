@@ -30,8 +30,8 @@ with ``actor_count`` equal-priority actors sharing a queue and a round
 ``limit``, every actor must be first served within
 ``ceil(actor_count / limit)`` rounds - not merely "eventually," and not
 only under generous slack. A single-connection probe against the raw SQL
-(tests/test_dispatch_cohort_rotation_tight_bound_scratch.py, pre-existing
-scratch work in this tree) already confirms the tight bound holds for both
+(tests/test_dispatch_actor_cohort_rotation.py::
+TestRotationBoundTightness) already pins the tight bound for both
 ``strict_fifo`` and ``round_robin`` at the SQL layer. This test confirms
 the same tight bound holds through the production fleet path - real
 ``Pod.claim()`` calls (``backend.dispatch_batch``), real Postgres, the

@@ -11,16 +11,19 @@ from uuid import UUID
 import asyncpg
 import structlog
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
-from taskq._ids import new_uuid
+from taskq._fire_policy import (
+    ActorFireConfig,
+    ActorFirePolicyLike,
+    build_fire_enqueue_args,
+    missing_fire_policy_fields,
+)
 from taskq.backend._protocol import (
     Backend,
-    EnqueueArgs,
     JobId,
-    parse_retry_kind,
 )
 from taskq.backend.clock import SystemClock
 from taskq.cron import (
@@ -117,7 +120,7 @@ _SCHEDULE_FETCH_FOR_RUN_SQL = (
 
 _ACTOR_CONFIG_SQL = (
     "SELECT queue, max_attempts, retry_kind, max_pending, retry_base, retry_cap, "
-    'retry_backoff, retry_jitter FROM "{schema}".actor_config WHERE actor = $1'
+    'retry_backoff, retry_jitter, result_ttl FROM "{schema}".actor_config WHERE actor = $1'
 )
 
 _RATE_LIMITS_SQL = (
@@ -274,6 +277,15 @@ async def _fetch_redis_rl_state(
 
 def register(router: APIRouter) -> None:
     """Attach schedules, rate-limits, and reservations routes to *router*."""
+
+    # Per-router run-now fire-policy disclosures: each (kind, actor) pair
+    # warns once for this router, never per request, so an operator
+    # re-triggering a schedule never re-logs the same gap. Router-scoped
+    # closure state, never module state: two routers in one process keep
+    # independent disclosures. Bounded by construction -- both entries for
+    # a given actor require an actor_config row the handler already
+    # fetched.
+    fire_policy_gaps_warned: set[tuple[str, str]] = set()
 
     @router.get("/schedules", response_class=HTMLResponse)
     async def schedules_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -473,6 +485,7 @@ def register(router: APIRouter) -> None:
     @router.post("/schedules/{schedule_id}/run")
     async def schedule_run_now(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         schedule_id: UUID,
+        request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
         pool: BoundedPool = Depends(get_admin_pool),
@@ -480,7 +493,7 @@ def register(router: APIRouter) -> None:
         base_path: str = Depends(get_base_path),
         backend: Backend | None = Depends(get_backend),
         principal: Any = Depends(get_principal),
-        fire_policies: Mapping[str, Any] | None = Depends(get_actor_fire_policies),
+        fire_policies: Mapping[str, ActorFirePolicyLike] | None = Depends(get_actor_fire_policies),
     ) -> RedirectResponse:
         if backend is None:
             raise HTTPException(
@@ -557,84 +570,82 @@ def register(router: APIRouter) -> None:
                     status_code=303,
                 )
 
-            # Imported in the handler body: the admin package stays
-            # importable without the worker (the boundary
-            # test_no_worker_import pins), and the fire paths' shared
-            # curve helper is cron_loop's by convention.
-            from taskq.worker.cron_loop import (
-                _fire_default_curve,  # pyright: ignore[reportPrivateUsage]
-                _resolve_max_pending,  # pyright: ignore[reportPrivateUsage]
-            )
-
-            defaults = _fire_default_curve()
-            # Singleton / max_pending parity with the other two fire paths:
-            # the client path stamps the ActorRef's flags at build time and
-            # the cron tick carries them via ActorFirePolicy; the stored
-            # actor_config row this handler reads cannot carry a
-            # code-declared flag. Without the registry's mapping (a
-            # standalone admin process) the residual is real and disclosed:
-            # no policies, no stamping, the same residual the max_pending
-            # registry literal documents below.
-            policy = fire_policies.get(actor) if fire_policies else None
-            metadata: dict[str, object] = {
-                # Provenance parity with every other fire of a schedule
-                # (the tick stamps the same key in _plan_fire): per-schedule
-                # attribution and the allof twin-coverage walk scope jobs
-                # by this key; an empty metadata dict makes a run-now job
-                # invisible to both.
-                "cron_schedule_id": str(schedule_id),
-            }
-            if policy is not None and getattr(policy, "singleton", False):
-                # The flag the jobs_singleton_uniq partial index and the
-                # singleton preflights key on: without it this row is
-                # invisible to the singleton contract in both directions
-                # (it can run concurrently with other jobs of the actor,
-                # and no later singleton enqueue sees it as a blocker).
-                metadata["singleton"] = True
-            args = EnqueueArgs(
-                id=JobId(new_uuid()),
+            # The neutral builder the cron tick uses: same stored-row
+            # precedence, same declared fire defaults, so the two
+            # server-side fire paths cannot drift. Without the policy
+            # mapping the fire uses the stored row alone. A normal
+            # setup_admin_state call publishes the namespaced None and the
+            # factory's startup warning owns that disclosure. Legacy manual
+            # wiring has no namespaced key and can supply its Backend only
+            # through app.state.backend, which the factory cannot see; its
+            # first fire for the actor must disclose the gap here instead.
+            policy = fire_policies.get(actor) if fire_policies is not None else None
+            if policy is None:
+                mapping_otherwise_unannounced = fire_policies is not None or not hasattr(
+                    request.app.state, "taskq_actor_fire_policies"
+                )
+                if (
+                    mapping_otherwise_unannounced
+                    and ("missing-policy", actor) not in fire_policy_gaps_warned
+                ):
+                    fire_policy_gaps_warned.add(("missing-policy", actor))
+                    logger.warning(
+                        "schedule-run-missing-fire-policy",
+                        actor=_log_safe_text(actor),
+                        detail=(
+                            "no fire policy is available for this actor (the "
+                            "router's actor_fire_policies mapping is absent "
+                            "or omits it), so the run-now fire uses the "
+                            "stored actor_config row alone: no declared "
+                            "singleton stamp, priority, or timeouts"
+                        ),
+                        remedy=(
+                            "project the actor's declaration into the "
+                            "mapping: create_router(actor_fire_policies=...)"
+                        ),
+                    )
+            else:
+                defaulted_fields = missing_fire_policy_fields(policy)
+                if defaulted_fields and ("legacy-policy", actor) not in fire_policy_gaps_warned:
+                    fire_policy_gaps_warned.add(("legacy-policy", actor))
+                    logger.warning(
+                        "schedule-run-legacy-fire-policy",
+                        actor=_log_safe_text(actor),
+                        defaulted_fields=list(defaulted_fields),
+                        detail=(
+                            "the supplied policy object omits these "
+                            "fields; the fire keeps the enqueue "
+                            "defaults for them"
+                        ),
+                        remedy=(
+                            "project a full policy for the actor "
+                            "(project_actor_fire_policy) so every "
+                            "declared field reaches the fire"
+                        ),
+                    )
+            args = build_fire_enqueue_args(
                 actor=actor,
-                queue=ac_row["queue"],
                 payload=payload,
-                max_attempts=ac_row["max_attempts"],
-                retry_kind=parse_retry_kind(ac_row["retry_kind"]),
-                # The actor's declared retry curve (migration 01.00.18):
-                # NULL rows keep the enqueue defaults, matching the cron
-                # fire path's resolution.
-                retry_base=ac_row["retry_base"] or defaults.base,
-                retry_cap=ac_row["retry_cap"] or defaults.cap,
-                retry_backoff=(
-                    ac_row["retry_backoff"]
-                    if ac_row["retry_backoff"] in ("exponential", "linear", "fixed")
-                    else defaults.backoff
+                config=ActorFireConfig(
+                    queue=ac_row["queue"],
+                    max_attempts=ac_row["max_attempts"],
+                    retry_kind=ac_row["retry_kind"],
+                    max_pending=ac_row["max_pending"],
+                    retry_base=ac_row["retry_base"],
+                    retry_cap=ac_row["retry_cap"],
+                    retry_backoff=ac_row["retry_backoff"],
+                    retry_jitter=ac_row["retry_jitter"],
+                    result_ttl_seconds=ac_row["result_ttl"],
                 ),
-                retry_jitter=(
-                    ac_row["retry_jitter"]
-                    if ac_row["retry_jitter"] is not None
-                    else defaults.jitter
-                ),
-                scheduled_at=None,  # Why: "run now" is immediate, the server stamps and decides, immune to app↔DB clock skew.
-                # The operator's stored max_pending cap bounds run-now like
-                # every other fire of a schedule: the cron tick resolves
-                # _resolve_max_pending(stored, registry literal) and the
-                # client path resolves the same rule through the capacity
-                # cache, while the single-enqueue path this call reaches
-                # enforces only the carried value, so a NULL here would
-                # silently exempt run-now from a drain the operator set.
-                # A non-NULL stored cap is authoritative over the registry
-                # literal on those paths (it tightens or loosens it), so
-                # carrying the stored value alone makes run-now answer the
-                # same question they answer whenever a stored cap exists.
-                # With the host's fire policies, the registry literal is
-                # reachable and the residual closes: the same pure rule the
-                # tick applies resolves stored-vs-literal here too.
-                max_pending=_resolve_max_pending(
-                    ac_row["max_pending"],
-                    getattr(policy, "max_pending", None) if policy is not None else None,
-                ),
-                # The stamped metadata, not a bare dict, so singleton
-                # parity (above) rides the same provenance key.
-                metadata=metadata,
+                policy=policy,
+                # Why: "run now" is immediate, the server stamps and
+                # decides, immune to app<->DB clock skew.
+                scheduled_at=None,
+                # Provenance parity with every other fire of a schedule (the
+                # tick stamps the same key in _plan_fire): per-schedule
+                # attribution and the allof twin-coverage walk scope jobs by
+                # this key. The builder adds the actor's singleton flag.
+                metadata={"cron_schedule_id": str(schedule_id)},
             )
 
         try:
