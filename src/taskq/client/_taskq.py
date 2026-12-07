@@ -128,6 +128,7 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
+from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the shared exception leaf owns the class; the client raises it and the admin state resolver (taskq.web.admin._state) catches it without a runtime import of TaskQ.
 from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
@@ -505,6 +506,13 @@ class _ClientDeps:
     heartbeat_pool: "asyncpg.Pool"
     dispatcher_pool: "asyncpg.Pool | None" = None
     pg_capabilities: PgCapabilities | None = None
+
+
+def _not_open_error() -> _ClientNotOpenError:
+    """The not-open error every pre-open/post-close accessor raises."""
+    return _ClientNotOpenError(
+        "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
+    )
 
 
 class TaskQ:
@@ -1032,18 +1040,18 @@ class TaskQ:
         )
         self._client = JobsClient(backend, settings=settings)
         self._actors_client = ActorsClient(pool, schema=self._schema)
-        if self._redis_client is not None:
-            self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
-        elif self._redis_url is not None:
-            try:
+        try:
+            if self._redis_client is not None:
+                self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
+            elif self._redis_url is not None:
                 await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
-            except BaseException:
-                # A failed __aenter__ gets no later __aexit__: unwind the
-                # owned pool and the Redis client's already-registered close
-                # callback now, and leave the client retryable.
-                await self.close()
-                raise
-        self._start_credential_rotation()
+            self._start_credential_rotation()
+        except BaseException:
+            # The client is published before Redis setup so close() can unwind
+            # its exit stack; a failed open must not leave resources or an
+            # apparently open client behind.
+            await self.close()
+            raise
 
     def _start_credential_rotation(self) -> None:
         """Run :meth:`reload_credentials` on the pool's :class:`ReloadSchedule`.
@@ -1122,7 +1130,8 @@ class TaskQ:
 
         Raises :class:`RuntimeError` if the client is not open, or if the pool
         is caller-owned (``pool=``) - TaskQ must never close a pool it does not
-        own, so the caller rotates that one itself.
+        own, so the caller rotates that one itself. The not-open refusal is the
+        typed ``_ClientNotOpenError`` the other lifecycle accessors raise.
 
         If the factory fails, or the pool it returns stands in front of a
         server below TaskQ's PostgreSQL floor, the exception propagates and
@@ -1131,7 +1140,7 @@ class TaskQ:
         cannot run on, must not turn into a client outage.
         """
         if self._client is None or self._deps is None:
-            raise RuntimeError("TaskQ is not open, call open() before reload_credentials()")
+            raise _ClientNotOpenError("TaskQ is not open, call open() before reload_credentials()")
         if self._pool_factory is None:
             raise RuntimeError(
                 "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
@@ -1247,9 +1256,7 @@ class TaskQ:
 
     def _require_open(self) -> JobsClient:
         if self._client is None:
-            raise RuntimeError(
-                "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
-            )
+            raise _not_open_error()
         return self._client
 
     # ── Actor configuration ────────────────────────────────────────────────
@@ -1262,9 +1269,7 @@ class TaskQ:
         ``async with`` block.
         """
         if self._actors_client is None:
-            raise RuntimeError(
-                "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
-            )
+            raise _not_open_error()
         return self._actors_client
 
     @property
@@ -1281,6 +1286,51 @@ class TaskQ:
         accessors.
         """
         return self._require_open().backend
+
+    @property
+    def schema(self) -> str:
+        """The PostgreSQL schema this client was configured with.
+
+        Readable before ``open()`` (and always): an embedder composes
+        the admin UI's schema argument from it before any connection
+        exists.
+        """
+        return self._schema
+
+    @property
+    def pg_pool(self) -> "asyncpg.Pool":
+        """The live PostgreSQL pool, read-only.
+
+        Returns the pool currently serving: :meth:`reload_credentials`
+        swaps ``self._pool`` for the rebuilt one before closing the old
+        pool, so a read immediately after rotation observes the
+        replacement, never the closed pool. Raises RuntimeError if
+        called before ``open()`` or after ``close()``.
+        """
+        self._require_open()
+        pool = self._pool
+        # open() builds the pool before publishing the client and close()
+        # clears the client first, so an open client always has one. A guard
+        # rather than an assert: under -O an assert would hand back a None
+        # typed as Pool (WorkerSettings.resolved_pg_dsn_direct's pattern).
+        if pool is None:  # pragma: no cover - an open client always has a pool
+            raise RuntimeError(
+                "TaskQ.pg_pool read no pool on an open client; open() builds the "
+                "pool before publishing the client and close() clears the client "
+                "first, so this is a TaskQ lifecycle bug."
+            )
+        return pool
+
+    @property
+    def redis_client(self) -> Any | None:
+        """The live Redis client, or ``None`` when Redis is unconfigured.
+
+        Delegates to the open :class:`JobsClient` (no second copy of the
+        handle), so it observes both a caller-supplied ``redis_client``
+        and the one ``open()`` builds from ``redis_url``. Raises
+        RuntimeError if called before ``open()`` or after ``close()``.
+        """
+        return self._require_open().redis_client
 
     # ── Job operations ─────────────────────────────────────────────────────
 

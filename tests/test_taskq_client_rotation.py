@@ -19,6 +19,7 @@ import structlog.testing
 
 from taskq import TaskQ
 from taskq.auth import PgCredential, make_pg_pool_factory
+from taskq.exceptions import _ClientNotOpenError
 from taskq.testing.assertions import wait_for
 from tests._pg_capability_stub import pg_capability_checkout
 
@@ -163,3 +164,90 @@ def test_reload_interval_must_be_positive() -> None:
             schema="taskq",
             reload_interval=0,
         )
+
+
+# ── Client live resource accessors ────────────────────────────────────
+#
+# TaskQ.schema / pg_pool / redis_client: the read-only surface a host
+# embedder (the admin state resolver) composes from. schema is
+# configuration, readable before open(); pg_pool and redis_client are
+# lifecycle-guarded and hand out the live resource, so rotation is
+# observable through them.
+
+
+class TestClientAccessors:
+    """TaskQ's read-only live resource accessors across the open lifecycle."""
+
+    def _client(self, **kwargs: object) -> TaskQ:
+        # A caller-owned pool: open() runs against it (its one checkout
+        # serves the capability probe) and close() leaves it alone.
+        kwargs.setdefault("schema", "taskq")
+        if "pool" not in kwargs:
+            kwargs["pool"] = _FakePool()
+        return TaskQ(**kwargs)  # type: ignore[arg-type]  # Why: any object stands in for a caller-owned pool at construction, the established convention.
+
+    async def test_schema_is_readable_before_open_while_open_and_after_close(self) -> None:
+        tq = self._client(schema="embedder_schema")
+        assert tq.schema == "embedder_schema"
+        await tq.open()
+        try:
+            assert tq.schema == "embedder_schema"
+        finally:
+            await tq.close()
+        assert tq.schema == "embedder_schema"
+
+    async def test_pg_pool_returns_the_caller_supplied_pool_and_is_lifecycle_guarded(self) -> None:
+        supplied = _FakePool()
+        tq = self._client(pool=supplied)
+        with pytest.raises(_ClientNotOpenError) as before_open:
+            _ = tq.pg_pool
+        # Backwards compatibility: the narrow error is still a RuntimeError,
+        # what every existing caller catches.
+        assert isinstance(before_open.value, RuntimeError)
+        await tq.open()
+        try:
+            assert tq.pg_pool is supplied
+        finally:
+            await tq.close()
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.pg_pool
+
+    async def test_pg_pool_returns_the_replacement_pool_after_rotation(self) -> None:
+        provider = _LeaseProvider(lease_duration=None)
+        built, create_pool = _pools()
+        with patch("asyncpg.create_pool", new=create_pool):
+            tq = TaskQ(dsn="postgresql://u:p@h/db", pg_provider=provider, schema="taskq")
+            await tq.open()
+            try:
+                first = tq.pg_pool
+                await tq.reload_credentials()
+
+                assert len(built) == 2
+                assert built[0].closed.is_set()
+                assert tq.pg_pool is built[1]
+                assert tq.pg_pool is not first
+            finally:
+                await tq.close()
+
+    async def test_redis_client_serves_the_caller_supplied_client_and_is_lifecycle_guarded(
+        self,
+    ) -> None:
+        supplied = object()
+        tq = self._client(redis_client=supplied)
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.redis_client
+        await tq.open()
+        try:
+            assert tq.redis_client is supplied
+        finally:
+            await tq.close()
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.redis_client
+
+    async def test_redis_client_is_none_when_redis_is_unconfigured(self) -> None:
+        tq = self._client()
+        await tq.open()
+        try:
+            assert tq.redis_client is None
+        finally:
+            await tq.close()

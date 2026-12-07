@@ -396,6 +396,17 @@ class JobsClient:
         """
         return self._backend
 
+    @property
+    def redis_client(self) -> Any | None:
+        """The live Redis client, or ``None`` when Redis is unconfigured.
+
+        Whichever producer produced it: a caller-supplied client
+        forwarded by :class:`TaskQ`, or the one :meth:`_open_redis`
+        built from ``redis_url``. Read-only view; :meth:`close`
+        releases it.
+        """
+        return self._redis_client
+
     @contextmanager
     def _translate_schema_errors(self) -> Generator[None, None, None]:
         """Translate a missing-schema asyncpg error into an actionable one.

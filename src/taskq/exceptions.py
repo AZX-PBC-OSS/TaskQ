@@ -21,6 +21,19 @@ class TaskQError(Exception):
     """Base for all library-raised exceptions."""
 
 
+class _ClientNotOpenError(RuntimeError):  # pyright: ignore[reportUnusedClass]  # Why: consumed across modules - the client raises it and the embedded admin state resolver (taskq.web.admin._state) catches it - pyright's unused check only sees same-file accesses.
+    """A client operation ran before ``open()`` or after ``close()``.
+
+    Deliberately a :class:`RuntimeError` subclass - the type every
+    existing caller and test already catches on an unopened or closed
+    client - so hosts can additionally catch *only* the client's
+    not-open lifecycle state (the embedded admin state resolver does)
+    without swallowing unrelated RuntimeErrors raised around it.
+    Lives on this shared leaf so consumers can import it without a
+    runtime import of the client module.
+    """
+
+
 class JobFailed(TaskQError):
     """:meth:`JobHandle.wait` saw a non-success terminal state.
 

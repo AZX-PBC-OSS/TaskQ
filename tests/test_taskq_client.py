@@ -34,7 +34,7 @@ from taskq.backend._sql_templates import render as render_sql
 from taskq.backend.clock import SystemClock
 from taskq.client._handle import JobHandle
 from taskq.client._taskq import JobEvent, _stream_pg, _stream_redis
-from taskq.exceptions import IdempotencyKeyLockTimeoutError
+from taskq.exceptions import IdempotencyKeyLockTimeoutError, _ClientNotOpenError
 from taskq.migrate import apply_pending
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
@@ -316,8 +316,17 @@ class _StubPool:
     """Duck-typed pool for the open() seam: its one checkout serves the
     capability probe (see tests/_pg_capability_stub)."""
 
+    def __init__(self) -> None:
+        self.closed = False
+
     def acquire(self, timeout: float | None = None) -> Any:
         return pg_capability_checkout()
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def terminate(self) -> None:
+        self.closed = True
 
 
 class TestCloseBounded:
@@ -353,6 +362,19 @@ class TestCloseBounded:
 # ---------------------------------------------------------------------------
 # TestRedisUrlWiring - redis_url is coerced via settings, never stored raw
 # ---------------------------------------------------------------------------
+
+
+class _UnavailableRedisClient:
+    """Redis stand-in whose eager broker initialization fails."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def initialize(self) -> None:
+        raise ConnectionError("broker down")
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class TestRedisUrlWiring:
@@ -406,6 +428,75 @@ class TestRedisUrlWiring:
         for blank in ("", "   "):
             with pytest.raises(ValueError, match="non-empty"):
                 TaskQ(pool=fake_pool, redis_url=blank)
+
+    async def test_open_redis_failure_releases_owned_pool_and_restores_closed_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A broker failure after pool creation must unwind the partial open.
+
+        The failed client is closed to resource accessors, and its owned pool
+        is released just as it is when the capability probe fails.
+        """
+        import redis.asyncio as redis_async
+
+        redis_client = _UnavailableRedisClient()
+        monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: redis_client)
+        pool = _StubPool()
+
+        async def _pool_factory() -> asyncpg.Pool:
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(
+            pool_factory=_pool_factory,
+            redis_url="redis://localhost:6379/0",
+            schema=_SCHEMA_LABEL,
+        )
+        with pytest.raises(ConnectionError, match="broker down"):
+            await tq.open()
+
+        assert redis_client.closed
+        assert pool.closed
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.pg_pool
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.redis_client
+
+
+# ---------------------------------------------------------------------------
+# TestLiveResourceAccessors - schema / pg_pool / redis_client against real PG+Redis
+# ---------------------------------------------------------------------------
+
+
+class TestLiveResourceAccessors:
+    """TaskQ's read-only live accessors against real PostgreSQL and Redis."""
+
+    async def test_pg_pool_returns_the_live_pool_and_is_lifecycle_guarded(
+        self, pg_dsn: str
+    ) -> None:
+        tq = TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL)
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.pg_pool
+        await tq.open()
+        try:
+            assert isinstance(tq.pg_pool, asyncpg.Pool)
+        finally:
+            await tq.close()
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.pg_pool
+
+    async def test_redis_client_returns_the_url_opened_live_client(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """With redis_url configured, the accessor serves the client
+        _open_redis() built - the same handle the JobsClient holds, and
+        one that reaches the broker."""
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            redis_client = tq.redis_client
+            assert redis_client is not None
+            # One Redis handle, no copy: the same object the open JobsClient holds.
+            assert tq._client is not None  # pyright: ignore[reportPrivateUsage]  # Why: proves the accessor delegates to the live client rather than a TaskQ-side copy.
+            assert redis_client is tq._client.redis_client  # pyright: ignore[reportPrivateUsage]  # Why: same.
+            assert await redis_client.ping() is True
 
 
 # ---------------------------------------------------------------------------
