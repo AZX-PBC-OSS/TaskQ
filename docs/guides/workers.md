@@ -115,6 +115,8 @@ The guard needs the main thread: the disposition is process-global and `signal.s
 
 `SIGINT` is untouched everywhere; its `KeyboardInterrupt` contract stays live throughout.
 
+**Host-managed logging (`configure_logging=False`).** Both `worker_main` and `worker_main_async` default to `configure_logging=True`, calling `taskq.obs.setup_logging()` with `settings.log_level`, `settings.log_format`, and `settings.log_events_level`. Services that configure `structlog` and stdlib root handlers themselves should pass `configure_logging=False`: TaskQ leaves the host's `structlog` chain, `logging.root.handlers`, and `logging.root.level` untouched while still applying `TASKQ_LOG_LEVEL` to `logging.getLogger("taskq")` and `TASKQ_LOG_EVENTS_LEVEL` via `taskq.obs.set_events_level()`. Include `taskq.obs.events_level_filter` in your processor list (or call `taskq.obs.install_events_level_filter()` once at worker bootstrap) to wire event-stream filtering. See [Structured logging — embedding in a host that owns logging](observability.md#embedding-taskq-in-a-host-that-owns-logging) for full details and caveats.
+
 ---
 
 ## Actor registry

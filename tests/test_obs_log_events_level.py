@@ -27,10 +27,12 @@ from __future__ import annotations
 import io
 import json
 import logging
+import threading
 
 import pytest
 import structlog
 
+import taskq.obs as obs_mod
 from taskq.obs import _structlog as obs_structlog
 from taskq.settings import WorkerSettings
 
@@ -69,20 +71,29 @@ _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 @pytest.fixture
 def events_level() -> object:
     """Snapshot/restore the module-global events level around a test."""
-    saved = obs_structlog._events_level
+    saved = obs_mod.get_events_level()
     yield obs_structlog
-    obs_structlog.set_events_level(saved)
+    obs_mod.set_events_level(saved)
 
 
-def _capture_with_filter(level: str, events: tuple[str, ...]) -> list[dict[str, object]]:
-    """Emit each event name at INFO method through the filter at ``level``."""
-    obs_structlog.set_events_level(level)
+def _capture_with_filter(
+    level: str,
+    events: tuple[str, ...],
+    *,
+    logger_name: str = "taskq.test",
+) -> list[dict[str, object]]:
+    """Emit each event name through the filter at ``level`` on a stdlib logger."""
+    obs_mod.set_events_level(level)
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
     entries: list[dict[str, object]] = []
     # One capture per event: DropEvent inside a shared capture is fine, but
     # separate captures keep an accidental chain exception attributable.
     for name in events:
-        with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-            log = obs_structlog.get_logger("test")
+        with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+            log = obs_mod.get_logger(logger_name)
             log.info(name, kind="x", job_id="j")
             log.warning(name)  # the same name at warning method
             log.error(name)
@@ -166,7 +177,7 @@ def test_default_rendered_stream_is_byte_identical(events_level: object) -> None
     assert parsed["from_state"] == "pending"
     assert parsed["to_state"] == "running"
     assert parsed["level"] == "info"
-    assert parsed["logger"] == "render-under-test"
+    assert parsed["logger"] == "taskq.render-under-test"
     assert "timestamp" in parsed
 
 
@@ -175,7 +186,7 @@ def _render_state_change(*, include_filter: bool) -> str:
     chain = [
         p
         for p in obs_structlog._shared_processors()
-        if include_filter or p is not obs_structlog._events_level_filter
+        if include_filter or p is not obs_mod.events_level_filter
     ]
     buf = io.StringIO()
     handler = logging.StreamHandler(buf)
@@ -187,7 +198,7 @@ def _render_state_change(*, include_filter: bool) -> str:
             ],
         )
     )
-    root = logging.getLogger("render-under-test")
+    root = logging.getLogger("taskq.render-under-test")
     root.handlers = [handler]
     root.setLevel(logging.INFO)
     structlog.configure(
@@ -195,7 +206,7 @@ def _render_state_change(*, include_filter: bool) -> str:
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=False,
     )
-    log = obs_structlog.get_logger("render-under-test")
+    log = obs_mod.get_logger("taskq.render-under-test")
     log.info(
         "state-change",
         kind="state_change",
@@ -235,23 +246,27 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
     assert _captured_names(captured) == set()
     # isolate-self-complete is a classified anomaly: the info-method
     # line dies at off...
-    obs_structlog.set_events_level("off")
-    with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-        log = obs_structlog.get_logger("test")
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.test")
         log.info("isolate-self-complete")
     assert cap == []
     # ...but its warning-method emission (the production shape - the
     # heartbeat's shutdown path emits it at .warning) survives.
-    with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-        log = obs_structlog.get_logger("test")
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.test")
         log.warning("isolate-self-complete")
     assert len(cap) == 1
     # Real unclassified info events in the codebase today fail open at
     # off (they pass): the contract is per-event-name, not just per the
     # test's synthetic name.
     for real_name in ("singleton-collision", "batch-aborted", "enqueue_deduplicated"):
-        with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-            log = obs_structlog.get_logger("test")
+        with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+            log = obs_mod.get_logger("taskq.test")
             log.info(real_name)
         assert len(cap) == 1, f"{real_name} was suppressed at off"
 
@@ -259,11 +274,15 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
 def test_filter_at_off_keeps_warning_and_above(events_level: object) -> None:
     """At off, the WARNING-and-above anomalies still emit: off never
     blinds the operator to failures."""
-    obs_structlog.set_events_level("off")
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
     survivors: set[str] = set()
     for name in _ANOMALY_REPRESENTATIVES:
-        with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-            log = obs_structlog.get_logger("test")
+        with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+            log = obs_mod.get_logger("taskq.test")
             log.warning(name)
             log.error(name)
         if cap:
@@ -310,9 +329,13 @@ def test_unclassified_event_fails_open(level: str) -> None:
     event at ``off``, classified or not, silently failing CLOSED on
     unclassified INFO events while this test still passed on name
     membership alone. Found by adversarial review.)"""
-    obs_structlog.set_events_level(level)
-    with structlog.testing.capture_logs(processors=[obs_structlog._events_level_filter]) as cap:
-        log = obs_structlog.get_logger("test")
+    obs_mod.set_events_level(level)
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.test")
         log.info("some-future-event", kind="x", job_id="j")
         log.warning("some-future-event")
         log.error("some-future-event")
@@ -381,3 +404,315 @@ def test_shared_chain_includes_the_filter() -> None:
     for p in chain[:filter_pos]:
         assert p is not obs_structlog._scrub_exception_fields
         assert p is not obs_structlog._render_exc_info_safe
+
+
+# ── Namespace scoping (host event-name collision safety) ─────────────
+
+
+@pytest.mark.parametrize("level", ["info", "warning", "off", "debug"])
+@pytest.mark.parametrize("logger_name", ["host.app", "taskq_other", "myapp.dispatch"])
+def test_host_loggers_never_suppressed_on_event_name_collision(
+    events_level: object,
+    level: str,
+    logger_name: str,
+) -> None:
+    """Host loggers emitting events that share TaskQ classified names pass
+    untouched at every events level and every method."""
+    colliding_events = (
+        "dispatch",
+        "state-change",
+        "isolate-self-complete",
+        "job-failed",
+        "loop-lag",
+        "poll-cadence",
+    )
+    captured = _capture_with_filter(level, colliding_events, logger_name=logger_name)
+    assert _captured_names(captured) == set(colliding_events)
+    for entry in captured:
+        assert entry["methods"] == ["info", "warning", "error"]
+
+
+def test_exact_taskq_root_logger_name_is_filtered(events_level: object) -> None:
+    """The exact ``"taskq"`` namespace (not only ``"taskq.*"``) is classified."""
+    captured = _capture_with_filter("warning", ("state-change", "dispatch"), logger_name="taskq")
+    assert _captured_names(captured) == set()
+
+
+@pytest.mark.parametrize("level", ["info", "warning", "off", "debug"])
+def test_unnamed_logger_fails_open_at_every_level(events_level: object, level: str) -> None:
+    """When neither ``logger.name`` nor event_dict carries a string logger name,
+    the filter fails open and passes the event through."""
+    obs_mod.set_events_level(level)
+    for event_name in ("state-change", "dispatch", "isolate-self-complete", "loop-lag"):
+        payload: structlog.types.EventDict = {"event": event_name}
+        assert obs_mod.events_level_filter(None, "info", payload) is payload
+
+
+@pytest.mark.parametrize("key", ["logger", "logger_name"])
+def test_event_dict_logger_name_fallback_scopes_taskq_vs_host(
+    events_level: object,
+    key: str,
+) -> None:
+    """When ``logger`` has no string ``name`` attribute, ``event_dict['logger']``
+    and ``event_dict['logger_name']`` scope classification to ``taskq``/``taskq.*``."""
+    obs_mod.set_events_level("warning")
+
+    class _NonStrNameLogger:
+        name = 42
+
+    for non_stdlib_logger in (None, _NonStrNameLogger()):
+        with pytest.raises(structlog.DropEvent):
+            obs_mod.events_level_filter(
+                non_stdlib_logger,
+                "info",
+                {"event": "state-change", key: "taskq.worker.consumer"},
+            )
+        host_event: structlog.types.EventDict = {"event": "state-change", key: "host.worker"}
+        assert obs_mod.events_level_filter(non_stdlib_logger, "info", host_event) is host_event
+
+    # Non-string values in event_dict also fail open cleanly.
+    non_str_event: structlog.types.EventDict = {"event": "state-change", key: 123}
+    assert obs_mod.events_level_filter(None, "info", non_str_event) is non_str_event
+
+
+# ── Public state accessors ───────────────────────────────────────────
+
+
+def test_get_events_level_and_set_events_level_round_trip(events_level: object) -> None:
+    """``get_events_level()`` reflects the normalized level set by ``set_events_level()``."""
+    assert obs_mod.get_events_level() == "info"
+    obs_mod.set_events_level("WARNING")
+    assert obs_mod.get_events_level() == "warning"
+    obs_mod.set_events_level("Off")
+    assert obs_mod.get_events_level() == "off"
+    obs_mod.set_events_level("DEBUG")
+    assert obs_mod.get_events_level() == "debug"
+
+
+def test_is_logging_configured_reflects_setup_logging() -> None:
+    """``is_logging_configured()`` flips from False to True on ``setup_logging()``."""
+    assert obs_mod.is_logging_configured() is False
+    obs_mod.setup_logging()
+    assert obs_mod.is_logging_configured() is True
+
+
+# ── install_events_level_filter ──────────────────────────────────────
+
+
+def test_install_events_level_filter_inserts_after_filter_by_level_and_is_idempotent() -> None:
+    """Inserts immediately after ``filter_by_level``, returns True then False."""
+    seen_redacted: list[dict[str, object]] = []
+    seen_otel: list[dict[str, object]] = []
+
+    def host_redaction(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        event_dict["redacted"] = True
+        seen_redacted.append(dict(event_dict))
+        return event_dict
+
+    def host_otel_bridge(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        event_dict["otel_bridged"] = True
+        seen_otel.append(dict(event_dict))
+        return event_dict
+
+    class _HostBoundLogger(structlog.stdlib.BoundLogger):
+        pass
+
+    host_handler = logging.StreamHandler(io.StringIO())
+    saved_root_handlers = list(logging.root.handlers)
+    saved_taskq_level = logging.getLogger("taskq").level
+    saved_host_level = logging.getLogger("host").level
+    logging.root.handlers = [host_handler]
+    logging.root.setLevel(logging.WARNING)
+
+    try:
+        renderer = structlog.processors.JSONRenderer()
+        processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            host_redaction,
+            host_otel_bridge,
+            renderer,
+        ]
+        factory = structlog.stdlib.LoggerFactory()
+        structlog.configure(
+            processors=processors,
+            wrapper_class=_HostBoundLogger,
+            logger_factory=factory,
+            cache_logger_on_first_use=True,
+        )
+
+        assert obs_mod.install_events_level_filter() is True
+        assert obs_mod.install_events_level_filter() is False
+
+        cfg = structlog.get_config()
+        assert cfg["processors"] is processors
+        assert processors == [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            host_redaction,
+            host_otel_bridge,
+            renderer,
+        ]
+        assert cfg["wrapper_class"] is _HostBoundLogger
+        assert cfg["logger_factory"] is factory
+        assert cfg["cache_logger_on_first_use"] is True
+        assert logging.root.handlers == [host_handler]
+        assert logging.root.level == logging.WARNING
+        assert obs_mod.is_logging_configured() is False
+
+        # Verify host redaction + OTel bridge still execute for surviving events
+        # and TaskQ happy-path events are dropped at warning while host events pass.
+        obs_mod.set_events_level("warning")
+        logging.getLogger("taskq").setLevel(logging.INFO)
+        logging.getLogger("host").setLevel(logging.INFO)
+        obs_mod.get_logger("taskq.worker.consumer").info("state-change")
+        obs_mod.get_logger("taskq.worker.consumer").warning("job-failed")
+        obs_mod.get_logger("host.app").info("state-change")
+
+        assert [e["event"] for e in seen_redacted] == ["job-failed", "state-change"]
+        assert [e["event"] for e in seen_otel] == ["job-failed", "state-change"]
+        assert all(e["redacted"] is True for e in seen_otel)
+    finally:
+        logging.root.handlers = saved_root_handlers
+        logging.getLogger("taskq").setLevel(saved_taskq_level)
+        logging.getLogger("host").setLevel(saved_host_level)
+
+
+def test_install_events_level_filter_inserts_at_zero_without_filter_by_level() -> None:
+    """Without ``filter_by_level``, installs at index 0 in-place."""
+    processors: list[structlog.types.Processor] = [
+        structlog.stdlib.add_logger_name,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+
+    assert obs_mod.install_events_level_filter() is True
+    assert processors[0] is obs_mod.events_level_filter
+    assert processors[1] is structlog.stdlib.add_logger_name
+
+
+def test_install_events_level_filter_reaches_already_cached_stdlib_and_filtering_loggers(
+    events_level: object,
+) -> None:
+    """In-place list mutation reaches loggers already cached before installation,
+    including ``structlog.make_filtering_bound_logger`` wrappers."""
+    captured_stdlib: list[str] = []
+
+    def record_stdlib(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        captured_stdlib.append(str(event_dict["event"]))
+        raise structlog.DropEvent
+
+    stdlib_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        record_stdlib,
+    ]
+    structlog.configure(
+        processors=stdlib_processors,
+        wrapper_class=structlog.stdlib.BoundLogger,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+    saved_taskq_level = logging.getLogger("taskq").level
+    logging.getLogger("taskq").setLevel(logging.INFO)
+    try:
+        cached_stdlib = obs_mod.get_logger("taskq.cached.stdlib")
+        # Materialize and cache before installing the filter.
+        cached_stdlib.info("state-change")
+        assert captured_stdlib == ["state-change"]
+
+        obs_mod.set_events_level("warning")
+        assert obs_mod.install_events_level_filter() is True
+        cached_stdlib.info("state-change")
+        cached_stdlib.warning("job-failed")
+        assert captured_stdlib == ["state-change", "job-failed"]
+
+        # Now verify with make_filtering_bound_logger + cache_logger_on_first_use=True
+        # (host shape such as an app binding its own filtering wrapper).
+        captured_filtering: list[str] = []
+
+        def record_filtering(
+            logger: object, method: str, event_dict: structlog.types.EventDict
+        ) -> structlog.types.EventDict:
+            captured_filtering.append(str(event_dict["event"]))
+            raise structlog.DropEvent
+
+        filtering_processors: list[structlog.types.Processor] = [record_filtering]
+        structlog.configure(
+            processors=filtering_processors,
+            wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=True,
+        )
+        cached_filtering = structlog.get_logger("taskq.cached.filtering")
+        cached_filtering.info("dispatch")
+        assert captured_filtering == ["dispatch"]
+
+        assert obs_mod.install_events_level_filter() is True
+        cached_filtering.info("dispatch")
+        cached_filtering.warning("job-failed")
+        assert captured_filtering == ["dispatch", "job-failed"]
+    finally:
+        logging.getLogger("taskq").setLevel(saved_taskq_level)
+
+
+def test_install_events_level_filter_rejects_non_list_processors_without_mutating_config() -> None:
+    """Non-list processor iterables (e.g. tuple) fail loudly with TypeError
+    instead of replacing the list behind cached loggers' backs."""
+    original_processors = (
+        structlog.stdlib.filter_by_level,
+        structlog.processors.JSONRenderer(),
+    )
+    structlog.configure(
+        processors=original_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+
+    with pytest.raises(TypeError, match=r"mutable list, got tuple"):
+        obs_mod.install_events_level_filter()
+
+    assert structlog.get_config()["processors"] is original_processors
+
+
+def test_install_events_level_filter_concurrent_calls_insert_once() -> None:
+    """Concurrent bootstrap calls serialize on the logging lock and insert once."""
+    processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+    results: list[bool] = []
+    results_lock = threading.Lock()
+
+    def _install() -> None:
+        barrier.wait(timeout=5.0)
+        inserted = obs_mod.install_events_level_filter()
+        with results_lock:
+            results.append(inserted)
+
+    threads = [threading.Thread(target=_install) for _ in range(worker_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+    assert results.count(True) == 1
+    assert results.count(False) == worker_count - 1
+    assert processors.count(obs_mod.events_level_filter) == 1

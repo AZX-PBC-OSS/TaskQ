@@ -491,7 +491,8 @@ The named windows are `1h`, `6h`, `24h`, `7d`
 (`taskq.insights.INSIGHTS_WINDOWS`). On hypertables the archive's
 retention policy — not your window — is the analytics floor: a 7d window
 against a 2d archive retention answers over 2d of history. Check
-`taskq.backend._retention_floor.retention_policy_floor` (or the
+`taskq.backend.retention_policy_floor` (also re-exported from `taskq` and
+`taskq.timescale`, or see the
 TimescaleDB guide's monitoring section) when a long window reads shorter
 than it claims.
 

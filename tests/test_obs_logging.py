@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import subprocess
 import sys
 import types
 from collections.abc import Generator
@@ -198,6 +199,69 @@ def test_setup_logging_console_format() -> None:
 
 def test_setup_logging_not_called_at_import() -> None:
     assert structlog_mod._logging_configured is False
+
+
+def test_importing_taskq_preserves_preconfigured_host_logging() -> None:
+    """Importing ``taskq`` and ``taskq.worker.run`` after a host configures
+    ``structlog`` and root handlers must preserve the host's setup identically.
+    """
+    script = """
+import io
+import logging
+import structlog
+
+class HostBoundLogger(structlog.stdlib.BoundLogger):
+    pass
+
+def host_redaction_processor(logger, method, event_dict):
+    event_dict["redacted"] = True
+    return event_dict
+
+def host_otel_bridge_processor(logger, method, event_dict):
+    event_dict["otel_bridged"] = True
+    return event_dict
+
+host_buf = io.StringIO()
+host_handler = logging.StreamHandler(host_buf)
+host_handler.setFormatter(logging.Formatter("%(message)s"))
+logging.root.handlers = [host_handler]
+logging.root.setLevel(logging.WARNING)
+
+host_processors = [
+    structlog.stdlib.filter_by_level,
+    host_redaction_processor,
+    host_otel_bridge_processor,
+    structlog.processors.JSONRenderer(),
+]
+host_factory = structlog.stdlib.LoggerFactory()
+
+structlog.configure(
+    processors=host_processors,
+    wrapper_class=HostBoundLogger,
+    logger_factory=host_factory,
+    cache_logger_on_first_use=True,
+)
+
+import taskq
+import taskq.obs
+import taskq.worker.run
+
+cfg = structlog.get_config()
+assert cfg["processors"] is host_processors
+assert cfg["wrapper_class"] is HostBoundLogger
+assert cfg["logger_factory"] is host_factory
+assert cfg["cache_logger_on_first_use"] is True
+assert logging.root.handlers == [host_handler]
+assert logging.root.level == logging.WARNING
+assert taskq.obs.is_logging_configured() is False
+"""
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ── get_logger returns structlog.stdlib.BoundLogger ───────────────────────

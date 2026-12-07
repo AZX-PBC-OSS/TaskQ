@@ -678,7 +678,7 @@ def test_debug_event_gate_is_the_filters_debug_only_arm() -> None:
         kept = True
         try:
             structlog_mod._events_level_filter(  # pyright: ignore[reportPrivateUsage]  # Why: the pin measures the processor the gate must mirror.
-                None, "info", {"event": "loop-lag"}
+                logging.getLogger("taskq.worker._watchdog"), "info", {"event": "loop-lag"}
             )
         except structlog.DropEvent:
             kept = False

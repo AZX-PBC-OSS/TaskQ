@@ -1669,3 +1669,226 @@ def test_entrypoint_keeps_its_verdict_when_sigterm_lands_in_the_close(module: st
         f"{module} exited rc={proc.returncode} on a SIGTERM delivered inside the loop "
         f"close: the guard did not preserve the drain verdict. stderr={proc.stderr!r}"
     )
+
+
+# ── Embedded host logging opt-out (configure_logging=False) ────────────
+
+
+def _settings_with_logging(
+    *,
+    log_level: str = "INFO",
+    log_events_level: str = "info",
+    log_format: str = "json",
+) -> WorkerSettings:
+    return WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "30.0",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "10.0",
+            "TASKQ_TERMINATION_GRACE_PERIOD": "60.0",
+            "TASKQ_LOCK_LEASE": "45.0",
+            "TASKQ_HEARTBEAT_INTERVAL": "5.0",
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path("worker_logging"),
+            "TASKQ_LOG_LEVEL": log_level,
+            "TASKQ_LOG_EVENTS_LEVEL": log_events_level,
+            "TASKQ_LOG_FORMAT": log_format,
+        }
+    )
+
+
+async def test_worker_main_async_configure_logging_false_preserves_host_pipeline() -> None:
+    """``configure_logging=False`` preserves host structlog & root handlers while
+    applying ``settings.log_level`` to ``"taskq"`` and ``settings.log_events_level``."""
+    import io
+    import logging
+
+    import taskq.obs as obs_mod
+
+    class _HostBoundLogger(structlog.stdlib.BoundLogger):
+        pass
+
+    otel_seen: list[dict[str, object]] = []
+
+    def _host_redaction(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        if "secret" in event_dict:
+            event_dict["secret"] = "[REDACTED]"
+        return event_dict
+
+    def _host_otel_bridge(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        otel_seen.append(dict(event_dict))
+        return event_dict
+
+    host_buf = io.StringIO()
+    host_handler = logging.StreamHandler(host_buf)
+    host_handler.setFormatter(logging.Formatter("%(message)s"))
+    saved_root_handlers = list(logging.root.handlers)
+    saved_third_party_level = logging.getLogger("third_party").level
+    logging.root.handlers = [host_handler]
+    logging.root.setLevel(logging.WARNING)
+    logging.getLogger("third_party").setLevel(logging.NOTSET)
+
+    try:
+        host_processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            structlog.stdlib.add_logger_name,
+            _host_redaction,
+            _host_otel_bridge,
+            structlog.processors.JSONRenderer(),
+        ]
+        host_factory = structlog.stdlib.LoggerFactory()
+        structlog.configure(
+            processors=host_processors,
+            wrapper_class=_HostBoundLogger,
+            logger_factory=host_factory,
+            cache_logger_on_first_use=False,
+        )
+
+        # Pre-seed an earlier programmatic events level to prove WorkerSettings is authoritative.
+        obs_mod.set_events_level("debug")
+        assert obs_mod.is_debug_events_enabled() is True
+
+        worker_settings = _settings_with_logging(log_level="DEBUG", log_events_level="warning")
+
+        async def _fake_main(*args: object, **kwargs: object) -> int:
+            taskq_log = obs_mod.get_logger("taskq.worker.consumer")
+            taskq_log.debug("consumer-detail", secret="top-secret")
+            taskq_log.info("state-change", secret="hidden")  # dropped by events_level=warning
+            taskq_log.warning("job-failed", secret="db-password")
+
+            third_party_log = structlog.get_logger("third_party.http")
+            third_party_log.info("noisy-http-info")  # dropped by root WARNING floor
+            third_party_log.warning("http-timeout", secret="api-key")
+            return 0
+
+        with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+            rc = await worker_main_async(
+                worker_settings,
+                cron_registry=[],
+                configure_logging=False,
+            )
+
+        assert rc == 0
+        cfg = structlog.get_config()
+        assert cfg["processors"] is host_processors
+        assert cfg["wrapper_class"] is _HostBoundLogger
+        assert cfg["logger_factory"] is host_factory
+        assert cfg["cache_logger_on_first_use"] is False
+        assert logging.root.handlers == [host_handler]
+        assert logging.root.level == logging.WARNING
+        assert logging.getLogger("taskq").level == logging.DEBUG
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "warning"
+        assert obs_mod.is_debug_events_enabled() is False
+
+        rendered = [json.loads(line) for line in host_buf.getvalue().splitlines() if line.strip()]
+        assert [r["event"] for r in rendered] == ["consumer-detail", "job-failed", "http-timeout"]
+        assert all(r["secret"] == "[REDACTED]" for r in rendered)
+        assert [e["event"] for e in otel_seen] == ["consumer-detail", "job-failed", "http-timeout"]
+    finally:
+        logging.root.handlers = saved_root_handlers
+        logging.getLogger("third_party").setLevel(saved_third_party_level)
+
+
+def test_worker_main_forwards_configure_logging_false() -> None:
+    """Synchronous ``worker_main(..., configure_logging=False)`` forwards the opt-out
+    identically to ``worker_main_async``."""
+    import io
+    import logging
+
+    import taskq.obs as obs_mod
+
+    host_buf = io.StringIO()
+    host_handler = logging.StreamHandler(host_buf)
+    host_handler.setFormatter(logging.Formatter("%(message)s"))
+    saved_root_handlers = list(logging.root.handlers)
+    logging.root.handlers = [host_handler]
+    logging.root.setLevel(logging.ERROR)
+
+    try:
+        host_processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            structlog.processors.JSONRenderer(),
+        ]
+        structlog.configure(
+            processors=host_processors,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=False,
+        )
+        # Programmatically set warning; settings default ("info") must override it.
+        obs_mod.set_events_level("warning")
+        worker_settings = _settings_with_logging(log_level="INFO", log_events_level="info")
+
+        async def _fake_main(*args: object, **kwargs: object) -> int:
+            obs_mod.get_logger("taskq.worker.bootstrap").info("state-change")
+            return 0
+
+        with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+            rc = worker_main(worker_settings, cron_registry=[], configure_logging=False)
+
+        assert rc == 0
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "info"
+        assert logging.root.handlers == [host_handler]
+        assert logging.root.level == logging.ERROR
+        assert logging.getLogger("taskq").level == logging.INFO
+        rendered = [json.loads(line) for line in host_buf.getvalue().splitlines() if line.strip()]
+        assert [r["event"] for r in rendered] == ["state-change"]
+    finally:
+        logging.root.handlers = saved_root_handlers
+
+
+async def test_worker_main_async_configure_logging_true_default_runs_setup_logging(
+    settings: WorkerSettings,
+) -> None:
+    """Default ``configure_logging=True`` invokes ``setup_logging`` as before."""
+    import logging
+
+    import taskq.obs as obs_mod
+
+    async def _fake_main(*args: object, **kwargs: object) -> int:
+        return 0
+
+    assert obs_mod.is_logging_configured() is False
+    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+        rc = await worker_main_async(settings, cron_registry=[])
+
+    assert rc == 0
+    assert obs_mod.is_logging_configured() is True
+    assert logging.root.level == logging.INFO
+    assert any(
+        isinstance(h, logging.StreamHandler)
+        and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+        for h in logging.root.handlers
+    )
+
+
+def test_logging_configured_guard_restores_taskq_logger_level() -> None:
+    """``_logging_configured_guard`` resets and restores ``logging.getLogger('taskq').level``."""
+    import logging
+
+    from taskq.testing.otel import _logging_configured_guard
+
+    taskq_logger = logging.getLogger("taskq")
+    saved = taskq_logger.level
+    taskq_logger.setLevel(logging.ERROR)
+    try:
+        guard_fn = cast(
+            Callable[[], Generator[None, None, None]],
+            _logging_configured_guard.__wrapped__,  # type: ignore[attr-defined]  # Why: pytest FixtureFunctionDefinition exposes __wrapped__ at runtime, absent from its stub.
+        )
+        guard = guard_fn()
+        next(guard)
+        assert taskq_logger.level == logging.NOTSET
+        taskq_logger.setLevel(logging.DEBUG)
+        with contextlib.suppress(StopIteration):
+            next(guard)
+        assert taskq_logger.level == logging.ERROR
+    finally:
+        taskq_logger.setLevel(saved)

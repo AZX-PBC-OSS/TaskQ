@@ -395,6 +395,9 @@ def _logging_configured_guard() -> Generator[None, None, None]:  # pyright: igno
         ):
             logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler generic from isinstance check on handlers list; the handler is always a valid Handler.
     original_level = logging.root.level
+    taskq_logger = logging.getLogger("taskq")
+    original_taskq_level = taskq_logger.level
+    taskq_logger.setLevel(logging.NOTSET)
     try:
         yield
     finally:
@@ -408,6 +411,7 @@ def _logging_configured_guard() -> Generator[None, None, None]:  # pyright: igno
             ):
                 logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler generic from isinstance check on handlers list; the handler is always a valid Handler.
         logging.root.setLevel(original_level)
+        taskq_logger.setLevel(original_taskq_level)
 
 
 def collect_metrics(reader: InMemoryMetricReader) -> list[Metric]:

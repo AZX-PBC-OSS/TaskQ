@@ -1,0 +1,103 @@
+"""Positive consumer type check for promoted backend, TimescaleDB, observability,
+and worker logging public exports.
+
+Executed under both pinned ``pyright`` (strict mode) and ``ty`` by
+``tests/typeprobe/_gate.py``: every documented consumer import path and call
+shape below must produce zero diagnostics on both checkers.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import asyncpg
+import structlog
+
+from taskq import JobRow, WorkerSettings, retention_policy_floor
+from taskq.backend import (
+    JobRow as BackendJobRow,
+)
+from taskq.backend import (
+    clear_timescaledb_availability_cache as backend_clear_cache,
+)
+from taskq.backend import (
+    retention_policy_floor as backend_retention_policy_floor,
+)
+from taskq.obs import (
+    events_level_filter,
+    get_events_level,
+    install_events_level_filter,
+    is_logging_configured,
+    set_events_level,
+)
+from taskq.timescale import (
+    clear_timescaledb_availability_cache as timescale_clear_cache,
+)
+from taskq.timescale import (
+    retention_policy_floor as timescale_retention_policy_floor,
+)
+from taskq.worker import worker_main, worker_main_async
+from taskq.worker.run import (
+    worker_main as run_worker_main,
+)
+from taskq.worker.run import (
+    worker_main_async as run_worker_main_async,
+)
+
+
+def accept_job_row(row: JobRow) -> BackendJobRow:
+    """``taskq.JobRow`` and ``taskq.backend.JobRow`` are interchangeable types."""
+    return row
+
+
+async def query_retention_floors(
+    conn: asyncpg.Connection,
+    now: datetime | None = None,
+) -> tuple[datetime | None, datetime | None, datetime | None]:
+    """All three public ``retention_policy_floor`` paths type-check cleanly."""
+    floor_top: datetime | None = await retention_policy_floor(
+        conn, "taskq", "job_events", "occurred_at", now=now
+    )
+    floor_backend: datetime | None = await backend_retention_policy_floor(
+        conn, "taskq", "jobs_archive", "finished_at"
+    )
+    floor_timescale: datetime | None = await timescale_retention_policy_floor(
+        conn, "taskq", "job_events", "occurred_at"
+    )
+    backend_clear_cache()
+    timescale_clear_cache()
+    return floor_top, floor_backend, floor_timescale
+
+
+def configure_embedded_host_logging() -> tuple[str, bool, bool]:
+    """Declarative and imperative ``taskq.obs`` host-logging APIs type-check cleanly."""
+    processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        events_level_filter,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+    )
+    installed: bool = install_events_level_filter()
+    set_events_level("warning")
+    level: str = get_events_level()
+    configured: bool = is_logging_configured()
+    return level, installed, configured
+
+
+def run_worker_sync_without_clobbering_logging(settings: WorkerSettings) -> tuple[int, int]:
+    """Synchronous ``worker_main`` accepts keyword-only ``configure_logging``."""
+    rc_pkg: int = worker_main(settings, configure_logging=False)
+    rc_run: int = run_worker_main(settings, configure_logging=True)
+    return rc_pkg, rc_run
+
+
+async def run_worker_async_without_clobbering_logging(
+    settings: WorkerSettings,
+) -> tuple[int, int]:
+    """Asynchronous ``worker_main_async`` accepts keyword-only ``configure_logging``."""
+    rc_pkg: int = await worker_main_async(settings, configure_logging=False)
+    rc_run: int = await run_worker_main_async(settings, configure_logging=True)
+    return rc_pkg, rc_run

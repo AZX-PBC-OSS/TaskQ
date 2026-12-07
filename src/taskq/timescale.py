@@ -153,7 +153,10 @@ import asyncpg
 import structlog
 
 from taskq._humantime import split_seconds
-from taskq.backend._retention_floor import clear_timescaledb_availability_cache
+from taskq.backend._retention_floor import (
+    clear_timescaledb_availability_cache,
+    retention_policy_floor,
+)
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
@@ -169,11 +172,13 @@ __all__ = [
     "StorageMode",
     "TimescaleCapability",
     "TimescaleDBUnavailableError",
+    "clear_timescaledb_availability_cache",
     "detect_storage_mode",
     "disable_hypertables",
     "enable_hypertables",
     "probe_registered_policy_jobs",
     "probe_timescale_capability",
+    "retention_policy_floor",
 ]
 
 logger = structlog.get_logger("taskq.timescale")

@@ -40,8 +40,10 @@ from taskq.backend import (
     RedriveStatus,
     ScheduleRecord,
     assert_valid_transition,
+    clear_timescaledb_availability_cache,
     decode_cursor,
     encode_cursor,
+    retention_policy_floor,
 )
 
 
@@ -98,6 +100,16 @@ def test_eager_reexports_match_submodules() -> None:
         (TERMINAL_STATUSES, "taskq.backend.statemachine", "TERMINAL_STATUSES"),
         (VALID_TRANSITIONS, "taskq.backend.statemachine", "VALID_TRANSITIONS"),
         (assert_valid_transition, "taskq.backend.statemachine", "assert_valid_transition"),
+        (
+            clear_timescaledb_availability_cache,
+            "taskq.backend._retention_floor",
+            "clear_timescaledb_availability_cache",
+        ),
+        (
+            retention_policy_floor,
+            "taskq.backend._retention_floor",
+            "retention_policy_floor",
+        ),
     ]
     for obj, module_name, attr in pairs:
         direct = getattr(importlib.import_module(module_name), attr)

@@ -18,6 +18,7 @@ or distinctly when the worker consumes no queues at all.
 import asyncio
 import contextlib
 import importlib
+import logging
 import math
 import signal
 import threading
@@ -82,6 +83,7 @@ from taskq.obs import (
     ErrorReporter,
     clear_slot_pool_occupancy_source,
     get_meter,
+    set_events_level,
     set_exception_message_max_chars,
     set_exception_redaction_enabled,
     set_otel_enabled,
@@ -3492,6 +3494,7 @@ def worker_main(
     idle_poll_interval: float | None = None,
     idle_max_runtime: float | None = None,
     ignore_sigterm_on_exit: bool = False,
+    configure_logging: bool = True,
 ) -> int:
     """Worker process entry point (synchronous).
 
@@ -3567,6 +3570,25 @@ def worker_main(
     disposition survives ``exec``, so such a child would ignore its own
     SIGTERM.
 
+    ``configure_logging`` defaults to ``True``, calling
+    :func:`~taskq.obs.setup_logging` with ``settings.log_level``,
+    ``settings.log_format``, and ``settings.log_events_level``. Pass
+    ``False`` when the embedding host already owns ``structlog`` and stdlib
+    root handlers: TaskQ skips ``setup_logging()`` completely (leaving
+    ``structlog`` configuration, ``logging.root.handlers``,
+    ``logging.root.level``, and :func:`~taskq.obs.is_logging_configured`
+    untouched) and applies ``settings.log_events_level`` via
+    :func:`~taskq.obs.set_events_level` and ``settings.log_level`` on
+    ``logging.getLogger("taskq")`` only (``WorkerSettings`` remains
+    authoritative for both, including defaults). Hosts using
+    ``structlog.make_filtering_bound_logger(min_level)`` own their static
+    wrapper floor (which runs before stdlib levels are consulted), and hosts
+    passing ``configure_logging=False`` own exception rendering and redaction
+    in their own processor pipeline (reusing
+    :func:`~taskq.obs.safe_exception_message`,
+    :func:`~taskq.obs.safe_traceback_text`, and
+    :func:`~taskq.obs.redact_payload` as needed).
+
     Returns the exit code from :func:`_main`, 0 on clean shutdown,
     3 if any jobs failed in drain mode, 4 if ``idle_max_runtime`` was
     exceeded.
@@ -3587,6 +3609,7 @@ def worker_main(
             # The Runner this function owns is where the teardown happens,
             # so its close is what carries the guard (see the helper).
             ignore_sigterm_on_exit=False,
+            configure_logging=configure_logging,
         ),
         guard_sigterm=ignore_sigterm_on_exit,
     )
@@ -3606,6 +3629,7 @@ async def worker_main_async(
     idle_poll_interval: float | None = None,
     idle_max_runtime: float | None = None,
     ignore_sigterm_on_exit: bool = False,
+    configure_logging: bool = True,
 ) -> int:
     """Run a worker to completion on the **caller's** event loop.
 
@@ -3651,15 +3675,24 @@ async def worker_main_async(
     exiting - then runs with SIGTERM ignored. Use it only when that
     remaining work is bounded teardown and exit, never when the process
     keeps running or forks children afterwards.
+    ``configure_logging`` follows :func:`worker_main`'s exact contract:
+    ``True`` (default) calls :func:`~taskq.obs.setup_logging`; ``False``
+    preserves the host's ``structlog`` and root-handler configuration while
+    applying ``settings.log_events_level`` and setting
+    ``logging.getLogger("taskq")`` to ``settings.log_level``.
     """
     from taskq.scheduler import get_registered_crons
 
     schedule_specs = cron_registry if cron_registry is not None else get_registered_crons()
-    setup_logging(
-        level=settings.log_level,
-        log_format=settings.log_format,
-        events_level=settings.log_events_level,
-    )
+    if configure_logging:
+        setup_logging(
+            level=settings.log_level,
+            log_format=settings.log_format,
+            events_level=settings.log_events_level,
+        )
+    else:
+        set_events_level(settings.log_events_level)
+        logging.getLogger("taskq").setLevel(settings.log_level)
     try:
         return await _main(
             settings,

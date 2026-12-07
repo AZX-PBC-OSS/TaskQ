@@ -65,6 +65,9 @@ def test_signature_matches_worker_main() -> None:
     for name, sync_param in sync_params.items():
         assert async_params[name].kind == sync_param.kind, name
         assert async_params[name].default == sync_param.default, name
+    assert "configure_logging" in sync_params
+    assert sync_params["configure_logging"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sync_params["configure_logging"].default is True
 
 
 def test_signature_exposes_no_private_seams() -> None:
