@@ -8,7 +8,7 @@ import socket
 import subprocess
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,8 +21,10 @@ pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 import pytest_asyncio
 from fastapi import FastAPI
 
+from taskq._fire_policy import project_actor_fire_policy
 from taskq._ids import new_base62, new_job_id, new_uuid
-from taskq._json import dumps_str
+from taskq._json import dumps_str, loads
+from taskq.actor import actor
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
@@ -33,6 +35,8 @@ from taskq.constants import (
     MAX_RESULT_BYTES,
 )
 from taskq.migrate import apply_pending
+from taskq.retry import RetryPolicy
+from taskq.testing.actor import EmptyPayload
 from taskq.web.admin import create_router, setup_admin_state
 
 pytestmark = [pytest.mark.fastapi]
@@ -148,6 +152,7 @@ def _make_app(
     *,
     redis_client: Any | None = None,
     auth_dependency: Any | None = None,
+    actor_fire_policies: Mapping[str, Any] | None = None,
 ) -> FastAPI:
     backend = _make_backend(pool)
     bundle = create_router(
@@ -157,6 +162,7 @@ def _make_app(
         auth_dependency=auth_dependency,
         base_path="/admin",
         backend=backend,
+        actor_fire_policies=actor_fire_policies,
     )
     app = FastAPI()
     setup_admin_state(app, bundle)
@@ -1432,16 +1438,36 @@ async def _seed_actor_config(
     queue: str = "default",
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    max_pending: int | None = None,
+    retry_base: timedelta | None = None,
+    retry_cap: timedelta | None = None,
+    retry_backoff: str | None = None,
+    retry_jitter: float | None = None,
+    result_ttl: timedelta | None = None,
 ) -> None:
     await conn.execute(
-        f"""INSERT INTO {_SCHEMA_LABEL}.actor_config (actor, queue, max_attempts, retry_kind)
-            VALUES ($1, $2, $3, $4)
+        f"""INSERT INTO {_SCHEMA_LABEL}.actor_config
+            (actor, queue, max_attempts, retry_kind, max_pending, retry_base,
+             retry_cap, retry_backoff, retry_jitter, result_ttl)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (actor) DO NOTHING""",
         actor,
         queue,
         max_attempts,
         retry_kind,
+        max_pending,
+        retry_base,
+        retry_cap,
+        retry_backoff,
+        retry_jitter,
+        # ``actor_config.result_ttl`` is a column of seconds.
+        result_ttl.total_seconds() if result_ttl is not None else None,
     )
+
+
+def _metadata_dict(value: object) -> dict[str, object]:
+    """A job row's jsonb metadata as a dict (asyncpg hands jsonb back as text)."""
+    return value if isinstance(value, dict) else loads(str(value))
 
 
 async def _post_schedule_action(
@@ -1617,6 +1643,139 @@ async def test_schedule_run_now_enqueues_job(pool: asyncpg.Pool, conn: asyncpg.C
     assert row_after is not None
     assert row_after["next_fire_at"] == next_before
     assert row_after["consecutive_failures"] == cf_before
+
+
+# ── Run now preserves the actor's fire defaults ──────────────────────
+
+
+async def _enqueued_fire_row(conn: asyncpg.Connection, actor_name: str) -> asyncpg.Record:
+    """The job row a run-now fire enqueued for *actor_name*."""
+    row = await conn.fetchrow(
+        f"SELECT status, queue, priority, max_attempts, retry_kind, retry_base_seconds, "
+        f"retry_cap_seconds, retry_backoff, retry_jitter, start_to_close, "
+        f"schedule_to_close, result_expires_at, scheduled_at, metadata "
+        f'FROM "{_SCHEMA_LABEL}".jobs WHERE actor = $1',
+        actor_name,
+    )
+    assert row is not None, f"run-now enqueued no job for {actor_name!r}"
+    return row
+
+
+@pytest.mark.asyncio
+async def test_run_now_preserves_actor_fire_defaults_when_policy_wired(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """A run-now fire on a router wired with the actor registry's fire
+    policies lands the actor's complete declared contract: priority, the
+    per-attempt timeout, the indefinite retry budget's schedule-to-close
+    interval and the singleton stamp, on top of every stored override
+    (attempts, retry curve, ``result_ttl``) and the schedule provenance.
+    """
+
+    @actor(
+        name="schedule_actor",
+        singleton=True,
+        max_pending=5,
+        priority=7,
+        start_to_close=timedelta(minutes=3),
+        retry=RetryPolicy(kind="indefinite", time_budget=timedelta(hours=2)),
+    )
+    async def schedule_actor(payload: EmptyPayload) -> None:
+        pass
+
+    result_ttl = timedelta(seconds=900)
+    await _seed_actor_config(
+        conn,
+        max_attempts=5,
+        retry_kind="indefinite",
+        retry_base=timedelta(seconds=600),
+        retry_cap=timedelta(seconds=7200),
+        retry_backoff="fixed",
+        retry_jitter=0.0,
+        result_ttl=result_ttl,
+    )
+    sid = await _seed_schedule(conn, static_payload={"key": "val"})
+
+    app = _make_app(
+        pool,
+        actor_fire_policies={"schedule_actor": project_actor_fire_policy(schedule_actor)},
+    )
+    resp = await _post_schedule_action(app, sid, "run", follow_redirects=False)
+    assert resp.status_code == 303
+
+    job = await _enqueued_fire_row(conn, "schedule_actor")
+    assert job["status"] == "pending"
+    assert job["priority"] == 7
+    assert job["max_attempts"] == 5
+    assert job["retry_kind"] == "indefinite"
+    assert job["retry_base_seconds"] == 600.0
+    assert job["retry_cap_seconds"] == 7200.0
+    assert job["retry_backoff"] == "fixed"
+    assert job["retry_jitter"] == 0.0
+    assert job["start_to_close"] == timedelta(minutes=3)
+    assert job["schedule_to_close"] is not None, (
+        "the declared schedule-to-close interval never reached the row"
+    )
+    assert job["result_expires_at"] is not None, "the stored result TTL never reached the row"
+    # Both deadlines are anchored to the enqueue statement's own clock, so the
+    # assertion holds whatever the app<->database skew is.
+    deadline_tolerance = timedelta(seconds=1)
+    assert (
+        abs((job["schedule_to_close"] - job["scheduled_at"]) - timedelta(hours=2))
+        <= deadline_tolerance
+    )
+    assert abs((job["result_expires_at"] - job["scheduled_at"]) - result_ttl) <= deadline_tolerance
+    assert _metadata_dict(job["metadata"]) == {
+        "cron_schedule_id": str(sid),
+        "singleton": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_now_without_registry_uses_only_stored_defaults(
+    pool: asyncpg.Pool, conn: asyncpg.Connection
+) -> None:
+    """A standalone admin process (``actor_fire_policies=None``) has only the
+    stored ``actor_config`` row to go on: the fire uses it faithfully and
+    invents none of the code-only defaults -- no priority, no deadlines, no
+    singleton stamp -- rather than guessing values only the declaration knows.
+    """
+    result_ttl = timedelta(seconds=900)
+    await _seed_actor_config(
+        conn,
+        queue="standalone_queue",
+        max_attempts=5,
+        retry_kind="indefinite",
+        retry_base=timedelta(seconds=600),
+        retry_cap=timedelta(seconds=7200),
+        retry_backoff="fixed",
+        retry_jitter=0.0,
+        result_ttl=result_ttl,
+    )
+    sid = await _seed_schedule(conn, static_payload={"key": "val"})
+
+    app = _make_app(pool)
+    resp = await _post_schedule_action(app, sid, "run", follow_redirects=False)
+    assert resp.status_code == 303
+
+    job = await _enqueued_fire_row(conn, "schedule_actor")
+    assert job["status"] == "pending"
+    assert job["queue"] == "standalone_queue"
+    assert job["max_attempts"] == 5
+    assert job["retry_kind"] == "indefinite"
+    assert job["retry_base_seconds"] == 600.0
+    assert job["retry_cap_seconds"] == 7200.0
+    assert job["retry_backoff"] == "fixed"
+    assert job["retry_jitter"] == 0.0
+    assert job["result_expires_at"] is not None, "the stored result TTL never reached the row"
+    assert abs((job["result_expires_at"] - job["scheduled_at"]) - result_ttl) <= timedelta(
+        seconds=1
+    )
+    # The code-only fields the declaration would have supplied stay empty.
+    assert job["priority"] == 0
+    assert job["start_to_close"] is None
+    assert job["schedule_to_close"] is None
+    assert _metadata_dict(job["metadata"]) == {"cron_schedule_id": str(sid)}
 
 
 # ── Skip unknown schedule returns 404 ─────────────────────────────────

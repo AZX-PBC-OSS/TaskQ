@@ -266,12 +266,9 @@ def test_startup_behaviour_unchanged_by_the_warning_move(
 def test_no_worker_import() -> None:
     """The admin package must not couple to ``taskq.worker`` at import time.
 
-    Parsed, not grepped. The previous substring check could not tell a
-    module-level import from one inside a handler body, so ``ops.py`` - which
-    legitimately imports ``WorkerSettings`` lazily inside ``rate_limits_page``
-    - had to be excluded outright, losing the guarantee for the one module
-    that actually imports from taskq.worker. It is checked here like every
-    other module.
+    Every admin module is checked for module-level coupling. The run-now
+    request's separate runtime guard forbids handler-local worker imports too,
+    including imports hidden by an already-populated module cache.
     """
     offenders = {
         mod.__name__: hits
@@ -281,8 +278,8 @@ def test_no_worker_import() -> None:
     assert not offenders, (
         "admin modules importing taskq.worker at module level:\n"
         + "\n".join(f"  - {m}: {', '.join(h)}" for m, h in offenders.items())
-        + "\n\nImport it inside the handler body instead, so the admin package "
-        "stays importable without the worker."
+        + "\n\nMove shared implementation into a neutral module instead; "
+        "handler-local worker imports are forbidden too."
     )
 
 

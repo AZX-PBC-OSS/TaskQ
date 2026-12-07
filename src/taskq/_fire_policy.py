@@ -21,7 +21,7 @@ import it without importing the worker (the boundary
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 from taskq._ids import new_job_id
 from taskq.actor import ActorRef
@@ -77,6 +77,32 @@ class ActorFirePolicy:
     priority: int = 0
     start_to_close: timedelta | None = None
     schedule_to_close_interval: timedelta | None = None
+
+
+class ActorFirePolicyLike(Protocol):
+    """The fire-policy shape every server-side fire path reads.
+
+    :class:`ActorFirePolicy` is the projection this package builds, but a
+    host (and the admin router's ``actor_fire_policies`` mapping in
+    particular) may supply its own object with the same declaration fields.
+    Structural typing keeps that host contract honest without demanding the
+    concrete class.
+    """
+
+    @property
+    def singleton(self) -> bool: ...
+
+    @property
+    def max_pending(self) -> int | None: ...
+
+    @property
+    def priority(self) -> int: ...
+
+    @property
+    def start_to_close(self) -> timedelta | None: ...
+
+    @property
+    def schedule_to_close_interval(self) -> timedelta | None: ...
 
 
 def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
@@ -139,7 +165,7 @@ def build_fire_enqueue_args(
     actor: str,
     payload: dict[str, object],
     config: ActorFireConfig,
-    policy: ActorFirePolicy | None,
+    policy: ActorFirePolicyLike | None,
     scheduled_at: datetime | None,
     metadata: Mapping[str, object],
     identity_key: IdentityKey | None = None,

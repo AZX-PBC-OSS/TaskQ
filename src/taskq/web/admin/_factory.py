@@ -25,6 +25,7 @@ from jinja2 import Environment, PackageLoader
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
 from starlette.types import Receive, Scope, Send
 
+from taskq._fire_policy import ActorFirePolicyLike
 from taskq.backend._protocol import Backend
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: canonical identifier regex; reusing the shared validation pattern rather than redefining it.
@@ -362,22 +363,10 @@ def get_backend(request: Request) -> Backend | None:
     return resolve_state_optional(request.app.state, "taskq_backend", "backend", None)
 
 
-class ActorFirePolicyLike(Protocol):
-    """Structural twin of ``worker.cron_loop.ActorFirePolicy``.
-
-    The admin package must stay importable without the worker
-    (``test_no_worker_import``), so the run-now handler cannot name the
-    cron loop's class at module level; this Protocol pins the two
-    attributes the fire path needs. The cron loop's frozen dataclass
-    satisfies it structurally, and so does any host-supplied mapping
-    value with the same shape.
-    """
-
-    @property
-    def singleton(self) -> bool: ...
-
-    @property
-    def max_pending(self) -> int | None: ...
+# ``ActorFirePolicyLike`` (the structural fire-policy contract the run-now
+# path reads) lives in the neutral ``taskq._fire_policy`` module beside the
+# concrete ``ActorFirePolicy`` and the shared builder, so the admin package
+# never has to name a ``taskq.worker`` type.
 
 
 def get_actor_fire_policies(request: Request) -> Mapping[str, ActorFirePolicyLike] | None:
@@ -778,10 +767,12 @@ class AdminBundle:
     redis_health_cache: _RedisHealthCache
     backend: Backend | None = None
     rate_limit_registry: RateLimitRegistry | None = None
-    # The actor fire policies (cron_loop.ActorFirePolicy, structurally
-    # typed) the run-now fire path consults for the singleton / max_pending
-    # flags. None keeps the residual: a standalone admin process cannot
-    # know, and the fire stamps nothing (disclosed in ops.py, not silent).
+    # The actor fire policies (``taskq._fire_policy.ActorFirePolicy``,
+    # structurally typed) the run-now fire path projects: singleton,
+    # max_pending, priority, start_to_close and the indefinite retry
+    # budget. None keeps the residual: a standalone admin process cannot
+    # know the code declaration, so the fire uses the stored row alone
+    # (disclosed in ops.py and the operator guide, not silent).
     actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None
     # The host's WorkflowApp (the authoring surface), when the host
     # process has the workflow definitions (the demo app, the worker).
@@ -1017,17 +1008,17 @@ def create_router(
     the module singleton, same-process behavior is unchanged.
 
     ``actor_fire_policies`` is an optional mapping from actor name to the
-    fire policy that actor's ``ActorRef`` declares (singleton, max_pending),
-    the same mapping the worker bootstrap hands the cron tick. The run-now
-    fire path consults it because the stored ``actor_config`` row cannot
-    carry code-declared flags: without it a run-now fire for a singleton
-    actor lands without ``metadata["singleton"]`` -- invisible to the
-    ``jobs_singleton_uniq`` index and to every later singleton preflight,
-    the "at most one active job" contract silently gone from the admin
-    surface. Pass the worker's mapping when the admin app is mounted in a
-    process that has the registry (the worker itself); ``None`` keeps the
-    residual: a standalone admin process cannot know, and the run-now fire
-    stamps nothing (disclosed here and in ops.py, not silent).
+    fire policy that actor's ``@actor(...)`` declaration carries, the same
+    mapping the worker bootstrap hands the cron tick. The run-now fire path
+    projects every one of its fields: the stored ``actor_config`` row stays
+    authoritative for the queue, attempts, retry kind and curve, the stored
+    ``max_pending`` cap and ``result_ttl``, while the policy supplies what
+    only the declaration knows -- ``singleton``, the ``max_pending``
+    fallback, ``priority``, ``start_to_close`` and the indefinite retry
+    budget's schedule-to-close interval. ``None`` keeps the residual: a
+    standalone admin process cannot know those code-declared values, and
+    its run-now fires use the stored row alone rather than inventing
+    defaults (disclosed here and in ops.py, not silent).
 
     ``session_verifier`` is the optional async re-check long-lived SSE streams
     re-invoke  -- ``Callable[[Request], Awaitable[bool]]`` returning

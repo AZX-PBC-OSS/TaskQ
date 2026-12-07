@@ -1,30 +1,30 @@
-"""Cross-PR attack: the admin run-now fire path vs the singleton contract.
+"""The admin run-now fire path: singleton parity, fire-default projection,
+and the worker-free request surface.
 
-The campaign fixed singleton parity for two of the three fire paths:
-client enqueues stamp ``metadata["singleton"]`` at build time
-(``client/_args.py``), and the cron tick carries it via
-``ActorFirePolicy`` (``worker/cron_loop.py``, the parity comment in
-``worker/_bootstrap.py``). The admin run-now handler (#411/#429) builds
-its ``EnqueueArgs`` directly from the stored ``actor_config`` row and
-stamps only ``cron_schedule_id``, so a fire pressed from the admin UI
-silently bypasses the ``jobs_singleton_uniq`` partial index and the
-singleton preflight in both directions:
+A run-now fire is the third server-side fire path beside the client enqueue
+and the cron tick, and it must answer the same questions the other two do:
 
-* a run-now job lands without the flag, so while it lives the actor can
-  take other concurrent jobs no singleton enqueue will consider it a
-  blocker either (the preflight keys on the ROW's metadata);
-* when a live singleton job DOES exist, the backend raises
-  ``SingletonCollisionError`` -- a ``BackpressureError`` SUBCLASS -- so
-  the run-now handler's ``except BackpressureError`` answers it with a
-  redirect that says the actor is "at max_pending cap": a factually
-  wrong reason shown to the operator.
-
-These pins demand the same parity for the third fire path the other two
-already have, and demand the collision refusal name its real reason.
+* a singleton actor's fire carries ``metadata["singleton"]`` (the flag the
+  ``jobs_singleton_uniq`` partial index and every singleton preflight key
+  on), otherwise the row is invisible to the singleton contract in both
+  directions;
+* the actor's declared fire defaults reach the enqueued job through the
+  shared :func:`taskq._fire_policy.build_fire_enqueue_args` -- the same
+  builder the cron tick uses -- with the stored ``actor_config`` row still
+  authoritative for everything an operator can set;
+* a live singleton job refuses the fire with a redirect naming the
+  singleton collision, never the ``max_pending`` cap:
+  ``SingletonCollisionError`` is a ``BackpressureError`` subclass, so the
+  order of the handler's ``except`` arms is load-bearing;
+* the request itself never imports ``taskq.worker`` -- a handler-local
+  worker import would keep the admin package unimportable in a worker-free
+  process while every module-level import check stayed green.
 """
 
 from __future__ import annotations
 
+import builtins
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -35,11 +35,12 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-pytest.importorskip("fastapi")
-pytest.importorskip("jinja2")
-
+from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
 from taskq._ids import new_uuid
+from taskq.actor import ActorRef, actor
 from taskq.exceptions import SingletonCollisionError
+from taskq.retry import RetryPolicy
+from taskq.testing.actor import EmptyPayload
 from taskq.web.admin import create_router, setup_admin_state
 
 from . import StubBackend, StubConnection, StubPool, StubRecord, _stub_job_row
@@ -66,14 +67,6 @@ class _ScriptedPool(StubPool):
 
     def acquire(self, *, timeout: float | None = None) -> _OneShotAcquire:  # type: ignore[override]  # Why: the stub narrows the context type; asyncpg's real acquire returns a wider context.
         return _OneShotAcquire(self._conn)
-
-
-class _FirePolicy:
-    """Structural stand-in for ``worker/cron_loop.ActorFirePolicy``."""
-
-    def __init__(self, singleton: bool, max_pending: int | None = None) -> None:
-        self.singleton = singleton
-        self.max_pending = max_pending
 
 
 class _CollisionBackend(StubBackend):
@@ -105,7 +98,9 @@ def _get_csrf_token(client: TestClient) -> str:
     return client.cookies.get("taskq_csrf_token") or ""
 
 
-def _run_now_rows() -> tuple[StubRecord, StubRecord]:
+def _run_now_rows(
+    *, max_pending: int | None = None, result_ttl: float | None = None
+) -> tuple[StubRecord, StubRecord]:
     schedule_row = StubRecord(actor="cleanup", payload_factory=None, enabled=True, metadata={})
     actor_config_row = StubRecord(
         queue="default",
@@ -115,7 +110,8 @@ def _run_now_rows() -> tuple[StubRecord, StubRecord]:
         retry_cap=None,
         retry_backoff=None,
         retry_jitter=None,
-        max_pending=None,
+        max_pending=max_pending,
+        result_ttl=result_ttl,
     )
     return schedule_row, actor_config_row
 
@@ -137,7 +133,7 @@ def test_run_now_on_singleton_actor_stamps_the_singleton_flag(
     client = _make_app(
         _ScriptedPool(conn),
         backend=backend,
-        actor_fire_policies={"cleanup": _FirePolicy(singleton=True)},
+        actor_fire_policies={"cleanup": ActorFirePolicy(singleton=True)},
     )
     sid = new_uuid()
     token = _get_csrf_token(client)
@@ -164,7 +160,7 @@ def test_run_now_singleton_collision_names_the_real_reason(
     client = _make_app(
         _ScriptedPool(conn),
         backend=backend,
-        actor_fire_policies={"cleanup": _FirePolicy(singleton=True)},
+        actor_fire_policies={"cleanup": ActorFirePolicy(singleton=True)},
     )
     sid = new_uuid()
     token = _get_csrf_token(client)
@@ -191,7 +187,7 @@ def test_run_now_non_singleton_actor_stamps_no_flag(
     client = _make_app(
         _ScriptedPool(conn),
         backend=backend,
-        actor_fire_policies={"cleanup": _FirePolicy(singleton=False)},
+        actor_fire_policies={"cleanup": ActorFirePolicy(singleton=False)},
     )
     sid = new_uuid()
     token = _get_csrf_token(client)
@@ -205,10 +201,10 @@ def test_run_now_unknown_policy_host_still_enqueues(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A host that supplies no fire-policy mapping (a standalone admin
-    process, the only shape the docs could serve before) keeps the
-    documented residual: no flag, no refusal -- disclosed, not silent."""
+    process) keeps the documented residual: no flag, no refusal. Its stored
+    zero result TTL remains an immediate-expiry instruction, not NULL."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    schedule_row, actor_config_row = _run_now_rows()
+    schedule_row, actor_config_row = _run_now_rows(result_ttl=0.0)
     conn = StubConnection()
     conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
     backend = StubBackend(job_row=_stub_job_row(new_uuid()))
@@ -219,6 +215,112 @@ def test_run_now_unknown_policy_host_still_enqueues(
     assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
     assert len(backend.enqueue_calls) == 1
     assert "singleton" not in backend.enqueue_calls[0].metadata
+    assert backend.enqueue_calls[0].result_ttl == timedelta(0)
+
+
+def _declared_cleanup_actor() -> ActorRef[EmptyPayload, None]:
+    """The real producer of a fire policy: an ``@actor(...)`` declaration."""
+
+    @actor(
+        name="cleanup",
+        singleton=True,
+        max_pending=9,
+        priority=4,
+        start_to_close=timedelta(minutes=3),
+        retry=RetryPolicy(kind="indefinite", time_budget=timedelta(hours=2)),
+    )
+    async def cleanup(payload: EmptyPayload) -> None:
+        pass
+
+    return cleanup
+
+
+@pytest.mark.parametrize(
+    ("stored_max_pending", "expected_max_pending"),
+    [(None, 9), (2, 2)],
+    ids=["policy-literal-falls-through", "stored-cap-wins"],
+)
+def test_run_now_projects_the_declared_fire_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    stored_max_pending: int | None,
+    expected_max_pending: int,
+) -> None:
+    """The run-now handler builds its args through the shared builder, so the
+    actor's whole declared fire policy reaches the backend: priority, the
+    per-attempt timeout, the indefinite retry budget's schedule-to-close
+    interval, the singleton stamp -- and the ``max_pending`` resolution the
+    other two fire paths apply (a stored cap is authoritative over the
+    registry literal, a NULL stored cap leaves the literal standing)."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    policy = project_actor_fire_policy(_declared_cleanup_actor())
+    schedule_row, actor_config_row = _run_now_rows(max_pending=stored_max_pending, result_ttl=900.0)
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn), backend=backend, actor_fire_policies={"cleanup": policy}
+    )
+    sid = new_uuid()
+    token = _get_csrf_token(client)
+    resp = client.post(f"/schedules/{sid}/run", data={"csrf_token": token}, follow_redirects=False)
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
+    enqueued = backend.enqueue_calls[0]
+    assert enqueued.priority == 4
+    assert enqueued.start_to_close == timedelta(minutes=3)
+    assert enqueued.schedule_to_close_interval == timedelta(hours=2)
+    assert enqueued.result_ttl == timedelta(seconds=900)
+    assert enqueued.max_pending == expected_max_pending
+    assert enqueued.metadata == {"cron_schedule_id": str(sid), "singleton": True}
+
+
+def test_run_now_request_never_imports_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The admin package's worker-free surface must hold for the request
+    path, not only at module import.
+
+    Any suite that touches the worker already has ``taskq.worker`` in
+    ``sys.modules``, so a module-level import check cannot see a
+    handler-local ``from taskq.worker...`` -- the shape this handler once
+    used for the shared fire-default helpers. The guard wraps
+    ``builtins.__import__``, which every import statement calls even for an
+    already-cached module: an import of the worker, or of any worker
+    submodule, fails the request instead of passing on a cached module.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows()
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies={"cleanup": ActorFirePolicy(singleton=True)},
+    )
+    sid = new_uuid()
+    # Outside the guard: this first render loads the admin templates.
+    token = _get_csrf_token(client)
+
+    worker_imports: list[str] = []
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "taskq.worker" or name.startswith("taskq.worker."):
+            worker_imports.append(name)
+            raise ImportError(f"admin run-now must not import {name}")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", guarded_import)
+        resp = client.post(
+            f"/schedules/{sid}/run", data={"csrf_token": token}, follow_redirects=False
+        )
+
+    assert worker_imports == []
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
 
 
 def _scripted_fetchrow(results: list[StubRecord | None]) -> Any:

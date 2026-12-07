@@ -381,6 +381,7 @@ def test_schedule_run_now_resolves_a_pre_migration_null_curve(
         retry_backoff=None,
         retry_jitter=None,
         max_pending=None,
+        result_ttl=None,
     )
     conn = _ScriptedConnection(fetchrow_results=[schedule_row, actor_config_row])
     backend = StubBackend(job_row=_stub_job_row(new_uuid()))

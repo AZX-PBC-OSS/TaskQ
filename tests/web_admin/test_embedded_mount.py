@@ -35,6 +35,7 @@ from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq._fire_policy import ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
 from taskq.dlq import DeadLetterEntry
 from taskq.settings import TaskQSettings
@@ -49,6 +50,7 @@ from taskq.web.admin import (
     get_templates,
     setup_admin_state,
 )
+from taskq.web.admin._factory import get_actor_fire_policies  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract.
 from taskq.web.progress import create_router as create_progress_router
 
 from . import StubBackend, _StubPool
@@ -222,6 +224,8 @@ def test_legacy_manual_app_state_fallback_when_taskq_keys_absent(
     app.state.templates = bundle.templates
     app.state.settings = bundle.settings
     app.state.base_path = bundle.base_path
+    policies = {"billing": ActorFirePolicy(priority=3)}
+    app.state.actor_fire_policies = policies
 
     @app.get("/state-check")
     async def state_check(
@@ -231,6 +235,7 @@ def test_legacy_manual_app_state_fallback_when_taskq_keys_absent(
         redis_client: Annotated[Any, Depends(get_redis_client)],
         templates: Annotated[Any, Depends(get_templates)],
         base_path: Annotated[str, Depends(get_base_path)],
+        fire_policies: Annotated[object, Depends(get_actor_fire_policies)],
     ) -> dict[str, object]:
         return {
             "same_settings": settings is bundle.settings,
@@ -239,6 +244,7 @@ def test_legacy_manual_app_state_fallback_when_taskq_keys_absent(
             "redis_is_none": redis_client is None,
             "same_templates": templates is bundle.templates,
             "base_path": base_path,
+            "same_actor_fire_policies": fire_policies is policies,
         }
 
     client = TestClient(app)
@@ -251,6 +257,7 @@ def test_legacy_manual_app_state_fallback_when_taskq_keys_absent(
         "redis_is_none": True,
         "same_templates": True,
         "base_path": "/legacy",
+        "same_actor_fire_policies": True,
     }
 
 
