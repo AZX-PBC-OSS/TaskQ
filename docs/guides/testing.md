@@ -1179,8 +1179,9 @@ identifiers, or connection-specific state - and must not close or keep the
 connection it is handed. Its inputs belong in `extra_fingerprint`: the helper
 cannot verify contents, so a changed setup without a changed fingerprint
 silently reuses the older template. Bump the fingerprint whenever the setup
-changes. The callback runs as the role in `admin_dsn`, so creating an
-extension needs a role the test cluster allows to do so.
+changes. The callback runs as the role in `admin_dsn` - or as the
+`migrate_dsn` role when a separate migration connection is configured - so
+creating an extension needs a role the test cluster allows to do so.
 
 PostgreSQL copies a template's in-database objects and their ACLs, not its
 database-level state:

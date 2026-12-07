@@ -251,10 +251,64 @@ async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
         await conn.close()
 
 
+async def _schema_owners(dsn: str, schema: str) -> tuple[set[str], set[str], str]:
+    """Owner roles of every relation, every function, and ``schema`` itself."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        relations = await conn.fetch(
+            """
+            SELECT DISTINCT pg_catalog.pg_get_userbyid(c.relowner) AS owner
+            FROM pg_catalog.pg_class AS c
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+            """,
+            schema,
+        )
+        functions = await conn.fetch(
+            """
+            SELECT DISTINCT pg_catalog.pg_get_userbyid(p.proowner) AS owner
+            FROM pg_catalog.pg_proc AS p
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+            WHERE n.nspname = $1
+            """,
+            schema,
+        )
+        schema_owner = await conn.fetchval(
+            "SELECT pg_catalog.pg_get_userbyid(nspowner) "
+            "FROM pg_catalog.pg_namespace WHERE nspname = $1",
+            schema,
+        )
+    finally:
+        await conn.close()
+    return (
+        {str(row["owner"]) for row in relations},
+        {str(row["owner"]) for row in functions},
+        str(schema_owner),
+    )
+
+
+async def _database_owner(admin_dsn: str, db_name: str) -> str:
+    return str(
+        await _fetchval(
+            admin_dsn,
+            "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname = $1",
+            db_name,
+        )
+    )
+
+
 def _dsn_for_role(base_dsn: str, role: str, password: str) -> str:
     parts = urlsplit(base_dsn)
     host_and_port = parts.netloc.rpartition("@")[2]
     return parts._replace(netloc=f"{role}:{password}@{host_and_port}").geturl()
+
+
+async def _connection_identity(conn: asyncpg.Connection) -> tuple[str, int]:
+    """The authenticated role and backend PID of ``conn``."""
+    return (
+        str(await conn.fetchval("SELECT current_user")),
+        int(await conn.fetchval("SELECT pg_backend_pid()")),
+    )
 
 
 async def _drop_quietly(admin_dsn: str, db_name: str) -> None:
@@ -287,6 +341,37 @@ def test_default_fingerprint_and_name_match_the_published_golden_values() -> Non
     """
     assert migration_fingerprint() == _GOLDEN_DEFAULT_FINGERPRINT
     assert template_db_name() == _GOLDEN_DEFAULT_TEMPLATE_NAME
+
+
+def test_owner_and_migrate_role_derive_distinct_fingerprints_and_names() -> None:
+    default = migration_fingerprint()
+    owned = migration_fingerprint(owner="tq_app_owner")
+    migrating = migration_fingerprint(migrate_role="tq_app_migrate")
+    both = migration_fingerprint(owner="tq_app_owner", migrate_role="tq_app_migrate")
+
+    assert len({default, owned, migrating, both}) == 4, (
+        "the database owner and migration role decide who owns the template's objects, "
+        "so neither may share a name with a differently-owned build"
+    )
+    assert migration_fingerprint(owner=None, migrate_role=None) == default
+    assert (
+        template_db_name(owner="tq_app_owner", migrate_role="tq_app_migrate")
+        == f"{DEFAULT_TEMPLATE_PREFIX}{both[:32]}"
+    )
+
+
+def test_migrate_role_accepts_any_postgresql_role_name() -> None:
+    """The role is hashed and compared against current_user, never SQL text."""
+    baseline = migration_fingerprint(migrate_role="tq_app_migrate")
+    for role in ("rôle.migrate", "migrate-role", "Migrate Role"):
+        assert migration_fingerprint(migrate_role=role) != baseline
+
+
+def test_derivation_rejects_invalid_owner_and_migrate_role() -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        template_db_name(owner="owner-name")
+    with pytest.raises(ValueError, match="non-empty PostgreSQL role name"):
+        migration_fingerprint(migrate_role="   ")
 
 
 def test_phase_and_base_template_derive_distinct_fingerprints_and_names() -> None:
@@ -460,6 +545,10 @@ async def _rejecting_extra_setup(conn: object, schema: str) -> None:
     raise AssertionError("extra_setup must not run when validation rejects the call")
 
 
+async def _rejecting_pre_migrate_setup(conn: object, schema: str) -> None:
+    raise AssertionError("pre_migrate_setup must not run when validation rejects the call")
+
+
 async def test_extra_setup_requires_an_extra_fingerprint(
     forbid_connections: None,
 ) -> None:
@@ -470,6 +559,139 @@ async def test_extra_setup_requires_an_extra_fingerprint(
                 extra_setup=_rejecting_extra_setup,
                 extra_fingerprint=suffix,
             )
+
+
+async def test_pre_migrate_setup_requires_an_extra_fingerprint(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires a non-empty extra_fingerprint"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, pre_migrate_setup=_rejecting_pre_migrate_setup
+        )
+
+
+@pytest.mark.parametrize(
+    "owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_ensure_rejects_invalid_owners_before_connecting(
+    forbid_connections: None, owner: str
+) -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, owner=owner)
+
+
+async def test_ensure_rejects_a_non_string_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="owner must be a PostgreSQL role name"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, owner=7)
+
+
+async def test_create_rejects_an_invalid_template_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="template_owner must be"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_owner="owner-name"
+        )
+
+
+@pytest.mark.parametrize(
+    "migrate_role",
+    [1, 1.5, ["role"], object()],
+    ids=["int", "float", "list", "object"],
+)
+async def test_ensure_rejects_non_string_migrate_roles_before_connecting(
+    forbid_connections: None, migrate_role: object
+) -> None:
+    with pytest.raises(TypeError, match="migrate_role must be a PostgreSQL role name"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, migrate_dsn=_NEVER_DIALED_DSN, migrate_role=migrate_role
+        )
+
+
+@pytest.mark.parametrize("migrate_role", ["", "   ", "\n\t"])
+async def test_ensure_rejects_blank_migrate_roles_before_connecting(
+    forbid_connections: None, migrate_role: str
+) -> None:
+    with pytest.raises(ValueError, match="non-empty PostgreSQL role name"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, migrate_dsn=_NEVER_DIALED_DSN, migrate_role=migrate_role
+        )
+
+
+async def test_ensure_rejects_a_migrate_role_without_a_migrate_dsn(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires migrate_dsn"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_role="tq_app_migrate")
+
+
+async def test_create_rejects_a_migrate_role_without_a_migrate_dsn(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires migrate_dsn"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", migrate_role="tq_app_migrate"
+        )
+
+
+@pytest.mark.parametrize(
+    "migrate_dsn",
+    [
+        "taskq",
+        "postgresql:///taskq",
+        "postgresql://taskq@%2Fvar%2Frun%2Fpostgresql/taskq",
+        "postgresql://taskq@127.0.0.1:5432/taskq?password%3Dx",
+        "postgresql://taskq@127.0.0.1:5432,127.0.0.2:notaport/taskq",
+    ],
+    ids=["not-a-uri", "hostless", "socket-host", "malformed-query", "malformed-port"],
+)
+async def test_ensure_rejects_invalid_migrate_dsns_before_connecting(
+    forbid_connections: None, migrate_dsn: str
+) -> None:
+    with pytest.raises(ValueError, match="migrate_dsn must be a PostgreSQL URI"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=migrate_dsn)
+
+
+async def test_migrate_dsn_is_validated_even_when_the_role_is_explicit(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="migrate_dsn must be a PostgreSQL URI"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN,
+            migrate_dsn="postgresql:///taskq",
+            migrate_role="tq_app_migrate",
+        )
+
+
+@pytest.mark.parametrize(
+    ("migrate_dsn", "reason"),
+    [
+        ("postgresql://127.0.0.1:5432/taskq", "requires migrate_role or a username"),
+        ("postgresql://%20@127.0.0.1:5432/taskq", "username is empty"),
+        ("postgresql://%FF@127.0.0.1:5432/taskq", "not valid percent-encoded UTF-8"),
+    ],
+    ids=["missing-username", "blank-username", "undecodable-username"],
+)
+async def test_ensure_rejects_a_migrate_dsn_without_a_usable_role_before_connecting(
+    forbid_connections: None, migrate_dsn: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=reason):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=migrate_dsn)
+
+
+async def test_migrate_dsn_errors_never_echo_their_credentials() -> None:
+    password = "do-not-echo-migrate-password"
+    for dsn in (
+        f"postgresql://app:{password}@%2Fvar%2Frun%2Fpostgresql/taskq",
+        f"postgresql://:{password}@127.0.0.1:5432/taskq",
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=dsn)
+        assert password not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -852,6 +1074,39 @@ async def test_ensure_builds_seals_and_reuses_one_template(
     reused = await _template_state(pg_dsn, tpl_db)
     assert reused is not None
     assert int(reused["oid"]) == oid, "a repeated call must reuse the existing template"
+
+
+async def test_single_dsn_build_runs_both_hooks_on_one_admin_connection(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """The default caller pays no extra connection for its two hooks."""
+    schema = "tq_single_dsn_hooks"
+    identities: dict[str, tuple[str, int]] = {}
+
+    async def _pre_migrate_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        identities["pre_migrate_setup"] = await _connection_identity(conn)
+
+    async def _extra_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        identities["extra_setup"] = await _connection_identity(conn)
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "extra_fingerprint": "single-dsn-hooks",
+        "pre_migrate_setup": _pre_migrate_setup,
+        "extra_setup": _extra_setup,
+    }
+    tpl_db = await templates.ensure(**params)
+
+    admin_role = str(await _fetchval(pg_dsn, "SELECT current_user"))
+    assert identities["pre_migrate_setup"][0] == admin_role
+    assert identities["extra_setup"][0] == admin_role
+    assert identities["pre_migrate_setup"][1] == identities["extra_setup"][1], (
+        "a single-DSN build must run pre_migrate_setup, migrations and extra_setup "
+        "on one connection"
+    )
+    state = await _template_state(pg_dsn, tpl_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is True
 
 
 async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
@@ -2008,6 +2263,291 @@ async def test_scratch_dsn_preserves_every_uri_component(
     finally:
         await conn.close()
     await templates.drop_scratch(scratch_name)
+
+
+# ── Multi-role template builds ───────────────────────────────────────────
+
+_MIGRATE_ROLE = "tq_app_migrate"
+_READER_ROLE = "tq_template_reader"
+_TEMPLATE_DATABASE_OWNER = "tq_db_owner"
+_CHILD_DATABASE_OWNER = "tq_db_owner_child"
+
+
+@pytest_asyncio.fixture(scope="module")
+async def migrate_role_dsn(role_admin_dsn: str) -> AsyncIterator[str]:
+    """A non-superuser migration role and the roles the builds name.
+
+    None of these may administer the cluster: the database lifecycle belongs
+    to ``role_admin_dsn``, which is what makes the ownership assertions
+    meaningful.
+    """
+    conn = await asyncpg.connect(role_admin_dsn)
+    try:
+        for role in (
+            _MIGRATE_ROLE,
+            _READER_ROLE,
+            _TEMPLATE_DATABASE_OWNER,
+            _CHILD_DATABASE_OWNER,
+        ):
+            statement = await conn.fetchval(
+                "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
+                role,
+                _ROLE_PASSWORD,
+            )
+            await conn.execute(str(statement))
+    finally:
+        await conn.close()
+    yield _dsn_for_role(role_admin_dsn, _MIGRATE_ROLE, _ROLE_PASSWORD)
+
+
+async def _grant_migrate_create(conn: asyncpg.Connection, _schema: str) -> None:
+    """Admin-side grant the migration role needs in a fresh database."""
+    statement = await conn.fetchval(
+        "SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
+        _MIGRATE_ROLE,
+    )
+    await conn.execute(str(statement))
+
+
+async def test_multi_role_template_carries_configured_ownership_and_grants(
+    role_admin_dsn: str,
+    migrate_role_dsn: str,
+) -> None:
+    """The administrator owns the lifecycle; the migration role owns the schema."""
+    schema = "tq_multi_role"
+    identities: dict[str, tuple[str, int]] = {}
+    admin_sessions: list[asyncpg.Connection] = []
+
+    async def _grant_and_record(conn: asyncpg.Connection, hook_schema: str) -> None:
+        identities["pre_migrate_setup"] = await _connection_identity(conn)
+        admin_sessions.append(conn)
+        await _grant_migrate_create(conn, hook_schema)
+        await conn.execute(
+            f'ALTER DEFAULT PRIVILEGES FOR ROLE "{_MIGRATE_ROLE}" '
+            f'GRANT SELECT ON TABLES TO "{_READER_ROLE}"'
+        )
+
+    async def _record_extra_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        identities["extra_setup"] = await _connection_identity(conn)
+        assert admin_sessions[0].is_closed(), (
+            "the admin pre-migrate session must close before migration work begins"
+        )
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "template_owner": _TEMPLATE_DATABASE_OWNER,
+        "migrate_dsn": migrate_role_dsn,
+        "migrate_role": _MIGRATE_ROLE,
+        "pre_migrate_setup": _grant_and_record,
+        "extra_setup": _record_extra_setup,
+        "extra_fingerprint": "multi-role-ownership",
+    }
+    tpl_db = template_db_name(
+        schema=schema,
+        owner=_TEMPLATE_DATABASE_OWNER,
+        migrate_role=_MIGRATE_ROLE,
+        extra_fingerprint="multi-role-ownership",
+    )
+    scratch_name = "tq_multi_role_clone"
+    try:
+        scratch_dsn = await create_migrated_scratch_db(role_admin_dsn, scratch_name, **params)
+
+        admin_role = str(await _fetchval(role_admin_dsn, "SELECT current_user"))
+        assert identities["pre_migrate_setup"][0] == admin_role, (
+            "pre_migrate_setup must run under the administrator's identity"
+        )
+        assert identities["extra_setup"][0] == _MIGRATE_ROLE, (
+            "extra_setup must run under the migration role's identity"
+        )
+        assert identities["pre_migrate_setup"][1] != identities["extra_setup"][1], (
+            "the admin and migration hooks must use separate sessions"
+        )
+        assert await _database_owner(role_admin_dsn, tpl_db) == _TEMPLATE_DATABASE_OWNER
+
+        relation_owners, function_owners, schema_owner = await _schema_owners(scratch_dsn, schema)
+        assert relation_owners, "the clone must contain the migrated relations"
+        assert relation_owners == {_MIGRATE_ROLE}, (
+            "tables and indexes must be owned by the migration role, not the superuser"
+        )
+        assert function_owners, "the clone must contain the migrated functions"
+        assert function_owners == {_MIGRATE_ROLE}
+        assert schema_owner == _MIGRATE_ROLE
+
+        reader_sees_jobs = await _fetchval(
+            scratch_dsn,
+            "SELECT pg_catalog.has_table_privilege($1, $2, 'SELECT')",
+            _READER_ROLE,
+            f"{schema}.jobs",
+        )
+        assert reader_sees_jobs is True, (
+            "the default privileges granted in pre_migrate_setup must reach the migrated tables"
+        )
+    finally:
+        await _drop_quietly(role_admin_dsn, scratch_name)
+        with contextlib.suppress(Exception):
+            await drop_template_db(role_admin_dsn, tpl_db)
+
+
+async def test_mismatched_migrate_role_fails_closed_and_removes_the_partial_template(
+    role_admin_dsn: str,
+    migrate_role_dsn: str,
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_migrate_mismatch",
+        "migrate_dsn": migrate_role_dsn,
+        "migrate_role": "tq_not_the_connecting_role",
+        "extra_fingerprint": "mismatch",
+    }
+    tpl_db = template_db_name(
+        schema="tq_migrate_mismatch",
+        migrate_role="tq_not_the_connecting_role",
+        extra_fingerprint="mismatch",
+    )
+    try:
+        with pytest.raises(ValueError, match="different role"):
+            await ensure_migrated_template_db(role_admin_dsn, **params)
+        assert await _template_state(role_admin_dsn, tpl_db) is None, (
+            "a failed identity assertion must remove the partial template"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            await drop_template_db(role_admin_dsn, tpl_db)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["error", "cancelled"])
+async def test_failing_pre_migrate_setup_aborts_the_build_and_removes_the_template(
+    role_admin_dsn: str,
+    migrate_role_dsn: str,
+    cancel: bool,
+) -> None:
+    """The admin hook's failure must not leave a partial template behind."""
+    failure = RuntimeError("pre-migrate grant failed")
+    label = "cancelled" if cancel else "error"
+    schema = f"tq_pre_migrate_abort_{label}"
+
+    async def _pre_migrate_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        await conn.fetchval("SELECT current_database()")
+        if cancel:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+        raise failure
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "migrate_dsn": migrate_role_dsn,
+        "pre_migrate_setup": _pre_migrate_setup,
+        "extra_fingerprint": "pre-migrate-abort",
+    }
+    tpl_db = template_db_name(schema=schema, extra_fingerprint="pre-migrate-abort")
+    try:
+        build = asyncio.create_task(ensure_migrated_template_db(role_admin_dsn, **params))
+        with pytest.raises(asyncio.CancelledError if cancel else RuntimeError) as excinfo:
+            await build
+        if not cancel:
+            assert excinfo.value is failure, "the hook's failure must not be masked"
+        assert await _template_state(role_admin_dsn, tpl_db) is None, (
+            "a failed pre_migrate_setup must remove the partial template"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            await drop_template_db(role_admin_dsn, tpl_db)
+
+
+async def test_migrate_dsn_without_schema_rights_fails_and_leaves_no_template(
+    role_admin_dsn: str,
+    migrate_role_dsn: str,
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_migrate_denied",
+        "migrate_dsn": migrate_role_dsn,
+        "extra_fingerprint": "no-grants",
+    }
+    tpl_db = template_db_name(schema="tq_migrate_denied", extra_fingerprint="no-grants")
+    try:
+        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError) as excinfo:
+            await ensure_migrated_template_db(role_admin_dsn, **params)
+        password = urlsplit(migrate_role_dsn).password
+        if password:
+            assert password not in str(excinfo.value), "an error must never echo the DSN password"
+        assert await _template_state(role_admin_dsn, tpl_db) is None, (
+            "a failed migration must not leave an unsealed partial template behind"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            await drop_template_db(role_admin_dsn, tpl_db)
+
+
+async def test_chained_multi_role_template_keeps_ownership_and_clones_cleanly(
+    role_admin_dsn: str,
+    migrate_role_dsn: str,
+) -> None:
+    schema = "tq_multi_role_chain"
+    base_params: dict[str, Any] = {
+        "schema": schema,
+        "phase": "pre",
+        "owner": _TEMPLATE_DATABASE_OWNER,
+        "migrate_dsn": migrate_role_dsn,
+        "pre_migrate_setup": _grant_migrate_create,
+        "extra_fingerprint": "multi-role-base",
+    }
+    base_db = template_db_name(
+        schema=schema,
+        phase="pre",
+        owner=_TEMPLATE_DATABASE_OWNER,
+        extra_fingerprint="multi-role-base",
+    )
+    child_params: dict[str, Any] = {
+        **base_params,
+        "phase": "post",
+        "base_template": base_db,
+        "owner": _CHILD_DATABASE_OWNER,
+        "extra_fingerprint": "multi-role-child",
+    }
+    child_db = template_db_name(
+        schema=schema,
+        phase="post",
+        base_template=base_db,
+        owner=_CHILD_DATABASE_OWNER,
+        extra_fingerprint="multi-role-child",
+    )
+    scratch_name = "tq_multi_role_chain_clone"
+    try:
+        assert await ensure_migrated_template_db(role_admin_dsn, **base_params) == base_db
+        assert await ensure_migrated_template_db(role_admin_dsn, **child_params) == child_db
+
+        assert await _database_owner(role_admin_dsn, child_db) == _CHILD_DATABASE_OWNER, (
+            "the child template must apply its own OWNER, not inherit the base's"
+        )
+        child_state = await _template_state(role_admin_dsn, child_db)
+        assert child_state is not None
+        assert bool(child_state["datistemplate"]) is True
+        assert bool(child_state["datallowconn"]) is False
+
+        scratch_dsn = await create_migrated_scratch_db(
+            role_admin_dsn,
+            scratch_name,
+            schema=schema,
+            phase="post",
+            base_template=base_db,
+            template_owner=_CHILD_DATABASE_OWNER,
+            migrate_dsn=migrate_role_dsn,
+            pre_migrate_setup=_grant_migrate_create,
+            extra_fingerprint="multi-role-child",
+        )
+        relation_owners, function_owners, _schema_owner = await _schema_owners(scratch_dsn, schema)
+        assert relation_owners == {_MIGRATE_ROLE}
+        assert function_owners == {_MIGRATE_ROLE}
+        recorded = await _migration_keys(scratch_dsn, schema)
+        assert recorded == _bundled_keys(), (
+            "the chained multi-role child must complete the migration set its base started"
+        )
+    finally:
+        await _drop_quietly(role_admin_dsn, scratch_name)
+        for name in (child_db, base_db):
+            with contextlib.suppress(Exception):
+                await drop_template_db(role_admin_dsn, name)
 
 
 # ── Least-privilege CREATEDB roles ───────────────────────────────────────

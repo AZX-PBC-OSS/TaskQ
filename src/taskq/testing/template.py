@@ -18,11 +18,24 @@ applies; ``phase="post"`` needs a base that already carries the pre
 migrations, because a post migration can run only once its same-version pre
 counterpart has.
 
+The administrative lifecycle (``CREATE DATABASE``, the seal, the drop) always
+uses ``admin_dsn``. A suite that runs migrations as a least-privilege role
+passes ``migrate_dsn`` - with ``migrate_role`` or a username in its URI - so
+``apply_pending``, ``seed_actors`` and ``extra_setup`` execute as that role
+and own every object in the template's schema, instead of the administrator.
+``owner`` sets the database's owner. ``pre_migrate_setup`` establishes the
+database grants and default privileges PostgreSQL does not inherit into a
+fresh database: with ``migrate_dsn`` it runs on a temporary admin connection
+before the migration connection opens; without one it shares the single admin
+template connection. The identity ``migrate_dsn`` authenticates as is asserted
+against ``migrate_role`` (or its URI username) before any migration runs.
+
 The template's name is derived from a SHA-256 fingerprint of the inputs that
 determine its contents (migration set and rendered checksums, schema name,
 seeded actor set, caller-supplied ``extra_fingerprint``, and any non-default
-``phase`` / ``base_template``). A changed input produces a different name, so
-an existing template can never serve stale contents. Across runs and
+``phase`` / ``base_template`` / ``owner`` / ``migrate_role``). A changed input
+produces a different name, so an existing template can never serve stale
+contents. Across runs and
 processes the same inputs derive the same name, which is what makes the
 template reusable by every consumer of one cluster.
 
@@ -38,6 +51,7 @@ Requirements and contracts:
   *direct* connection. A transaction-mode pooler may move consecutive
   statements onto different sessions, which breaks session advisory locks,
   ``CREATE DATABASE`` and the template seal; use the database's own address.
+  ``migrate_dsn`` takes the same URI form and is held to the same rule.
 * PostgreSQL's session advisory locks are scoped to one database, so every
   process that shares templates must pass an ``admin_dsn`` for the *same*
   database on the cluster (a cluster's default ``postgres`` database is the
@@ -67,7 +81,8 @@ import hashlib
 import math
 import numbers
 import random
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
@@ -139,13 +154,15 @@ _FORBIDDEN_BASE_TEMPLATES: Final[frozenset[str]] = _BUILTIN_DATABASES - {_BASE_T
 site-mutable contents and ``postgres`` carries the cluster's own state, so a
 clone of either is not a reproducible base."""
 
-_DSN_REQUIREMENT: Final[str] = (
-    "admin_dsn must be a PostgreSQL URI "
-    "(postgresql://[user[:password]@]host[:port]/database) pointing at a "
-    "direct connection rather than a transaction-mode pooler"
-)
-
 _ALLOWED_DSN_SCHEMES: Final[frozenset[str]] = frozenset({"postgres", "postgresql"})
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrateIdentity:
+    """A separate migration connection paired with the role it must authenticate as."""
+
+    dsn: str
+    role: str
 
 
 # ── Fingerprint and name derivation ──────────────────────────────────────
@@ -158,18 +175,24 @@ def migration_fingerprint(
     extra_fingerprint: str = "",
     phase: Phase | None = None,
     base_template: str = _BASE_TEMPLATE,
+    owner: str | None = None,
+    migrate_role: str | None = None,
 ) -> str:
     """Return the hex SHA-256 fingerprint of a template's contents.
 
     The fingerprint covers the migration set (each migration's ledger key,
     filename and rendered checksum), the schema name, the seeded default
     actors when requested, the caller's ``extra_fingerprint``, and the
-    non-default ``phase`` / ``base_template``. It never contains a DSN, a
-    credential, or invocation-specific randomness.
+    non-default ``phase`` / ``base_template`` / ``owner`` / ``migrate_role``.
+    It never contains a DSN, a credential, or invocation-specific randomness.
     """
     require_schema(schema)
     resolved_phase = _require_phase(phase)
     resolved_base = _require_base_template(base_template, phase=resolved_phase)
+    resolved_owner = _require_owner(owner, what="owner")
+    resolved_migrate_role = (
+        _require_migrate_role_value(migrate_role) if migrate_role is not None else None
+    )
     # Why: imported here rather than at module level so importing this module
     # does not pull in the migration runner (and its driver) until needed.
     from taskq.migrate import discover
@@ -191,6 +214,12 @@ def migration_fingerprint(
         # Why: the migration list alone cannot tell a phase whose migrations
         # are all filtered out from the other phase's empty list.
         payload["phase"] = resolved_phase
+    if resolved_owner is not None:
+        # Why: the database owner is part of the template's contents, and the
+        # migration role owns every schema object in it.
+        payload["owner"] = resolved_owner
+    if resolved_migrate_role is not None:
+        payload["migrate_role"] = resolved_migrate_role
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
 
 
@@ -202,6 +231,8 @@ def template_db_name(
     extra_fingerprint: str = "",
     phase: Phase | None = None,
     base_template: str = _BASE_TEMPLATE,
+    owner: str | None = None,
+    migrate_role: str | None = None,
 ) -> str:
     """Return the database name for the template of these inputs.
 
@@ -217,6 +248,8 @@ def template_db_name(
         extra_fingerprint=extra_fingerprint,
         phase=phase,
         base_template=base_template,
+        owner=owner,
+        migrate_role=migrate_role,
     )
     name = f"{prefix}{digest[:_TEMPLATE_NAME_DIGEST_CHARS]}"
     return _require_pg_identifier(name, what="template database name")
@@ -235,6 +268,10 @@ async def ensure_migrated_template_db(
     extra_fingerprint: str = "",
     phase: Phase | None = None,
     base_template: str = _BASE_TEMPLATE,
+    owner: str | None = None,
+    migrate_dsn: str | None = None,
+    migrate_role: str | None = None,
+    pre_migrate_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
 ) -> str:
@@ -245,7 +282,7 @@ async def ensure_migrated_template_db(
     advisory lock, so concurrent callers converge on one template.
     ``extra_setup`` may extend the template (an extension, an extra table);
     because its effect is fingerprinted by name, it requires an explicit
-    ``extra_fingerprint``.
+    ``extra_fingerprint``, and so does ``pre_migrate_setup``.
 
     ``phase`` restricts the build to one migration phase, and ``base_template``
     layers it on an existing sealed template instead of ``template0``. A
@@ -254,15 +291,26 @@ async def ensure_migrated_template_db(
     so the base only matters while the child is being built. The lock wait is
     bounded by ``lock_timeout_secs`` and every connection and statement by
     ``operation_timeout_secs``.
+
+    ``owner`` becomes the template database's owner. With ``migrate_dsn``, the
+    database lifecycle stays on ``admin_dsn`` while ``apply_pending``,
+    ``seed_actors`` and ``extra_setup`` run as the role the DSN authenticates
+    as - ``migrate_role`` when given, otherwise the DSN's URI username - so
+    the migrated objects are owned by that role rather than the administrator.
+    With a separate migration connection, ``pre_migrate_setup`` runs on a
+    temporary admin connection first; a single-DSN build runs it on the same
+    admin connection as the migrations. It establishes the database grants and
+    default privileges a fresh database does not inherit.
+    A ``migrate_dsn`` that authenticates as a role other than ``migrate_role``
+    (or its own URI username when ``migrate_role`` is omitted) fails the build
+    rather than leaving objects owned by a role the template's name does not
+    claim.
     """
-    if extra_setup is not None and not extra_fingerprint.strip():
-        raise ValueError(
-            "extra_setup changes the template's contents, so it requires a "
-            "non-empty extra_fingerprint describing those changes; otherwise two "
-            "different setups share one template name"
-        )
+    _require_fingerprinted_hooks(extra_setup, pre_migrate_setup, extra_fingerprint)
     resolved_phase = _require_phase(phase)
     resolved_base = _require_base_template(base_template, phase=resolved_phase)
+    resolved_owner = _require_owner(owner, what="owner")
+    migrate = _resolve_migrate_identity(migrate_dsn, migrate_role)
     lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
@@ -275,6 +323,8 @@ async def ensure_migrated_template_db(
         extra_fingerprint=extra_fingerprint,
         phase=resolved_phase,
         base_template=resolved_base,
+        owner=resolved_owner,
+        migrate_role=migrate_role,
     )
     host = dsn_host(admin_dsn)
     admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
@@ -311,6 +361,9 @@ async def ensure_migrated_template_db(
                 extra_setup=extra_setup,
                 phase=resolved_phase,
                 base_template=resolved_base,
+                owner=resolved_owner,
+                migrate=migrate,
+                pre_migrate_setup=pre_migrate_setup,
                 operation_timeout_secs=operation_timeout,
                 host=host,
             )
@@ -355,6 +408,10 @@ async def create_migrated_scratch_db(
     extra_fingerprint: str = "",
     phase: Phase | None = None,
     base_template: str = _BASE_TEMPLATE,
+    template_owner: str | None = None,
+    migrate_dsn: str | None = None,
+    migrate_role: str | None = None,
+    pre_migrate_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     clone_attempts: int = _DEFAULT_CLONE_ATTEMPTS,
     lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
@@ -364,6 +421,9 @@ async def create_migrated_scratch_db(
     ``phase`` and ``base_template`` select the template to build (see
     :func:`ensure_migrated_template_db`); they describe the template's
     contents, never the scratch database, which is always a plain clone.
+    ``template_owner``, ``migrate_dsn``, ``migrate_role`` and
+    ``pre_migrate_setup`` are likewise template-build inputs and are passed
+    through unchanged.
     Fails closed: an existing ``db_name`` is never dropped or reused, so a
     stale target surfaces as PostgreSQL's duplicate-database error. The
     template must be sealed before the clone is attempted (this function
@@ -377,6 +437,7 @@ async def create_migrated_scratch_db(
     """
     _require_pg_identifier(template_prefix, what="template_prefix")
     _require_scratch_db_name(db_name, template_prefix=template_prefix)
+    resolved_template_owner = _require_owner(template_owner, what="template_owner")
     attempts = _require_clone_attempts(clone_attempts)
     lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
@@ -392,6 +453,10 @@ async def create_migrated_scratch_db(
         extra_fingerprint=extra_fingerprint,
         phase=phase,
         base_template=base_template,
+        owner=resolved_template_owner,
+        migrate_dsn=migrate_dsn,
+        migrate_role=migrate_role,
+        pre_migrate_setup=pre_migrate_setup,
         lock_timeout_secs=lock_timeout,
         operation_timeout_secs=operation_timeout,
     )
@@ -546,11 +611,17 @@ async def _build_template(
     extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None,
     phase: Phase | None,
     base_template: str,
+    owner: str | None,
+    migrate: _MigrateIdentity | None,
+    pre_migrate_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None,
     operation_timeout_secs: float,
     host: str,
 ) -> None:
+    owner_clause = f' OWNER "{owner}"' if owner is not None else ""
     if base_template == _BASE_TEMPLATE:
-        await admin_conn.execute(f'CREATE DATABASE "{tpl_db}" WITH TEMPLATE template0')
+        await admin_conn.execute(
+            f'CREATE DATABASE "{tpl_db}" WITH TEMPLATE template0{owner_clause}'
+        )
     else:
         # Why the shared clone path: building on a custom base has the same
         # contention shape as a per-test clone, so it inherits the bounded
@@ -561,29 +632,100 @@ async def _build_template(
             tpl_db=base_template,
             clone_attempts=_DEFAULT_CLONE_ATTEMPTS,
             host=host,
+            owner=owner,
         )
-    tpl_conn = await _connect(admin_dsn, database=tpl_db, bound_secs=operation_timeout_secs)
-    conn_error: BaseException | None = None
-    try:
-        if phase == "pre" and base_template != _BASE_TEMPLATE:
-            await _require_no_post_migrations_in_base(
-                tpl_conn, schema=schema, base_template=base_template
-            )
-        from taskq.migrate import apply_pending
-
-        await apply_pending(tpl_conn, schema=schema, phase=phase)
-        if seed_default_actors:
-            await testing_pg.seed_actors(tpl_conn, schema=schema)
-        if extra_setup is not None:
-            await extra_setup(tpl_conn, schema)
-    except BaseException as exc:
-        conn_error = exc
-        raise
-    finally:
-        await _close_connection(tpl_conn, label=tpl_db, primary_error=conn_error)
+    await _apply_template_migrations(
+        tpl_db,
+        admin_dsn=admin_dsn,
+        schema=schema,
+        seed_default_actors=seed_default_actors,
+        extra_setup=extra_setup,
+        phase=phase,
+        base_template=base_template,
+        migrate=migrate,
+        pre_migrate_setup=pre_migrate_setup,
+        operation_timeout_secs=operation_timeout_secs,
+    )
     await admin_conn.execute(
         f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false'
     )
+
+
+async def _apply_template_migrations(
+    tpl_db: str,
+    *,
+    admin_dsn: str,
+    schema: str,
+    seed_default_actors: bool,
+    extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None,
+    phase: Phase | None,
+    base_template: str,
+    migrate: _MigrateIdentity | None,
+    pre_migrate_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None,
+    operation_timeout_secs: float,
+) -> None:
+    """Run the template's hooks and migrations under the configured identities.
+
+    A single-DSN build keeps ``pre_migrate_setup``, migrations and
+    ``extra_setup`` on one admin connection, so the default caller pays no
+    extra connection. A multi-role build runs ``pre_migrate_setup`` on a
+    temporary admin connection, closes it, then opens the migration DSN and
+    asserts its identity before touching the template.
+    """
+
+    async def _populate(conn: asyncpg.Connection) -> None:
+        if phase == "pre" and base_template != _BASE_TEMPLATE:
+            await _require_no_post_migrations_in_base(
+                conn, schema=schema, base_template=base_template
+            )
+        # Why: imported here rather than at module level so importing this
+        # module does not pull in the migration runner (and its driver).
+        from taskq.migrate import apply_pending
+
+        await apply_pending(conn, schema=schema, phase=phase)
+        if seed_default_actors:
+            await testing_pg.seed_actors(conn, schema=schema)
+        if extra_setup is not None:
+            await extra_setup(conn, schema)
+
+    if migrate is None:
+        async with _template_session(
+            admin_dsn, tpl_db=tpl_db, bound_secs=operation_timeout_secs
+        ) as admin_tpl_conn:
+            if pre_migrate_setup is not None:
+                await pre_migrate_setup(admin_tpl_conn, schema)
+            await _populate(admin_tpl_conn)
+        return
+    if pre_migrate_setup is not None:
+        # Why a separate, short-lived admin session: the migration role must
+        # not inherit the administrator's rights, and the admin session must be
+        # gone before the migration connection opens.
+        async with _template_session(
+            admin_dsn, tpl_db=tpl_db, bound_secs=operation_timeout_secs
+        ) as admin_tpl_conn:
+            await pre_migrate_setup(admin_tpl_conn, schema)
+    async with _template_session(
+        migrate.dsn, tpl_db=tpl_db, bound_secs=operation_timeout_secs
+    ) as migrate_conn:
+        await _require_migrate_identity(migrate_conn, migrate.role)
+        await _populate(migrate_conn)
+
+
+async def _require_migrate_identity(conn: asyncpg.Connection, migrate_role: str) -> None:
+    """Fail the build when ``migrate_dsn`` authenticated as another role.
+
+    The role name is compared against the server's ``current_user``, never
+    interpolated into SQL, so any PostgreSQL role name is valid - and neither
+    the expected nor the observed role is echoed, because the expected value
+    may have been decoded from the DSN's userinfo.
+    """
+    current_user = await conn.fetchval("SELECT current_user")
+    if current_user != migrate_role:
+        raise ValueError(
+            "migrate_dsn authenticated as a different role than the template's migrations "
+            "are configured to run as: the template's objects would be owned by a role "
+            "its name does not claim"
+        )
 
 
 async def _require_sealed_base_template(admin_conn: asyncpg.Connection, base_template: str) -> None:
@@ -650,13 +792,17 @@ async def _create_clone(
     tpl_db: str,
     clone_attempts: int,
     host: str,
+    owner: str | None = None,
 ) -> None:
     # Why a function-level import: this module must import without the driver.
     from asyncpg.exceptions import ObjectInUseError
 
+    owner_clause = f' OWNER "{owner}"' if owner is not None else ""
     for attempt in range(1, clone_attempts + 1):
         try:
-            await admin_conn.execute(f'CREATE DATABASE "{db_name}" WITH TEMPLATE "{tpl_db}"')
+            await admin_conn.execute(
+                f'CREATE DATABASE "{db_name}" WITH TEMPLATE "{tpl_db}"{owner_clause}'
+            )
             return
         except ObjectInUseError as exc:
             if attempt >= clone_attempts:
@@ -847,7 +993,110 @@ async def _connect(dsn: str, *, database: str | None, bound_secs: float) -> asyn
     )
 
 
+@contextlib.asynccontextmanager
+async def _template_session(
+    dsn: str, *, tpl_db: str, bound_secs: float
+) -> AsyncGenerator[asyncpg.Connection, None]:
+    """Open one bounded session to ``tpl_db`` and close it on every exit.
+
+    A build opens up to two of these (the admin pre-migrate session and the
+    migration session), so the close-with-primary-error rule lives here once
+    rather than at every site.
+    """
+    conn = await _connect(dsn, database=tpl_db, bound_secs=bound_secs)
+    exit_error: BaseException | None = None
+    try:
+        yield conn
+    except BaseException as exc:
+        exit_error = exc
+        raise
+    finally:
+        await _close_connection(conn, label=tpl_db, primary_error=exit_error)
+
+
 # ── Validation helpers ───────────────────────────────────────────────────
+
+
+def _require_fingerprinted_hooks(
+    extra_setup: object,
+    pre_migrate_setup: object,
+    extra_fingerprint: str,
+) -> None:
+    """Refuse a template-changing hook that has no fingerprint input."""
+    if (extra_setup is not None or pre_migrate_setup is not None) and not (
+        extra_fingerprint.strip()
+    ):
+        raise ValueError(
+            "extra_setup and pre_migrate_setup change the template's contents, so "
+            "each requires a non-empty extra_fingerprint describing those changes; "
+            "otherwise two different setups share one template name"
+        )
+
+
+def _require_owner(owner: object, *, what: str) -> str | None:
+    """Validate an optional database owner, which is interpolated into ``OWNER`` DDL."""
+    if owner is None:
+        return None
+    if not isinstance(owner, str):
+        raise TypeError(f"{what} must be a PostgreSQL role name, got {type(owner).__name__}")
+    return _require_pg_identifier(owner, what=what)
+
+
+def _require_migrate_role_value(migrate_role: object) -> str:
+    """Narrow an explicitly configured migration role name.
+
+    ``migrate_role`` is hashed into the fingerprint and compared against
+    ``SELECT current_user``, never interpolated into SQL, so it is only
+    rejected when it cannot name a PostgreSQL role at all rather than held to
+    the unquoted-identifier rule.
+    """
+    if not isinstance(migrate_role, str):
+        raise TypeError(
+            f"migrate_role must be a PostgreSQL role name, got {type(migrate_role).__name__}"
+        )
+    if not migrate_role.strip():
+        raise ValueError("migrate_role must be a non-empty PostgreSQL role name")
+    return migrate_role
+
+
+def _resolve_migrate_identity(
+    migrate_dsn: str | None, migrate_role: str | None
+) -> _MigrateIdentity | None:
+    """Resolve the migration connection and the role it must authenticate as.
+
+    Explicit ``migrate_role`` wins; otherwise the role is the DSN's decoded
+    URI username. Both the DSN and the role are validated before any
+    connection, and no DSN, password, or decoded userinfo is ever echoed.
+    """
+    if migrate_dsn is None:
+        if migrate_role is not None:
+            _require_migrate_role_value(migrate_role)
+            raise ValueError(
+                "migrate_role requires migrate_dsn: the role a template's migrations run "
+                "as is only asserted when a separate migration connection is configured"
+            )
+        return None
+    parts = _split_uri_dsn(migrate_dsn, what="migrate_dsn")
+    if migrate_role is not None:
+        return _MigrateIdentity(dsn=migrate_dsn, role=_require_migrate_role_value(migrate_role))
+    if parts.username is None:
+        raise ValueError(
+            "migrate_dsn requires migrate_role or a username in its URI: without one "
+            "the role the template's migrations run as is unknown"
+        )
+    try:
+        role = unquote(parts.username, errors="strict")
+    except UnicodeDecodeError:
+        raise ValueError(
+            "migrate_dsn's URI username is not valid percent-encoded UTF-8, so it cannot "
+            "name the role the template's migrations run as"
+        ) from None
+    if not role.strip():
+        raise ValueError(
+            "migrate_dsn's URI username is empty: migrate_role must name the role the "
+            "template's migrations run as"
+        )
+    return _MigrateIdentity(dsn=migrate_dsn, role=role)
 
 
 def _require_pg_identifier(value: str, *, what: str) -> str:
@@ -978,8 +1227,17 @@ def _hostspec_addresses(netloc: str) -> list[str]:
     return [_hostspec_address(entry) for entry in hostspec.split(",")]
 
 
-def _split_uri_dsn(dsn: str) -> SplitResult:
+def _dsn_requirement(what: str) -> str:
+    return (
+        f"{what} must be a PostgreSQL URI "
+        "(postgresql://[user[:password]@]host[:port]/database) pointing at a "
+        "direct connection rather than a transaction-mode pooler"
+    )
+
+
+def _split_uri_dsn(dsn: str, *, what: str = "admin_dsn") -> SplitResult:
     """Parse a PostgreSQL URI DSN, rejecting anything else without echoing it."""
+    requirement = _dsn_requirement(what)
     try:
         parts = urlsplit(dsn)
         parse_qs(parts.query, strict_parsing=True)
@@ -987,16 +1245,20 @@ def _split_uri_dsn(dsn: str) -> SplitResult:
         # dials each fallback, and any of them may be a Unix-socket path that
         # reached us percent-encoded.
         addresses = _hostspec_addresses(parts.netloc)
+        # Why: urlsplit validates a port only when the property is read. Check
+        # every fallback host so a malformed port fails before any connection.
+        for entry in parts.netloc.rpartition("@")[2].split(","):
+            _ = urlsplit(f"//{entry}").port
     except ValueError:
         # Why from None: URI and strict query parse errors can quote the input,
         # and either may carry a password.
-        raise ValueError(_DSN_REQUIREMENT) from None
+        raise ValueError(requirement) from None
     if (
         parts.scheme not in _ALLOWED_DSN_SCHEMES
         or not parts.netloc
         or any(not address or address.startswith("/") for address in addresses)
     ):
-        raise ValueError(_DSN_REQUIREMENT)
+        raise ValueError(requirement)
     return parts
 
 
