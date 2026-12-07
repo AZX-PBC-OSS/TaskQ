@@ -2070,13 +2070,14 @@ def record_sub_enqueue_failure(actor: str, count: int, error_type: str | None = 
 _ratelimit_refund_failures = get_meter().create_counter(
     "taskq.ratelimit.refund_failures",
     description=(
-        "Rate-limit refund/rollback failures and abandoned in-flight acquires, "
+        "Rate-limit refund/rollback failures and unrecovered in-flight acquires, "
         "labeled by bucket, backend, and error_type (exception class name, a "
         "closed set; see _resolve_error_type). The bucket label is capped at "
         "the first 100 distinct names per meter, overflow collapses onto "
-        "'_other_'; per-bucket attribution is on the "
-        "ratelimit-rollback-failure or ratelimit-cancel-inflight-timeout log "
-        "line emitted at the same site."
+        "'_other_'; on rollback/release and cancellation-settlement paths, "
+        "per-bucket attribution also rides the ratelimit-rollback-failure, "
+        "ratelimit-cancel-inflight-timeout, or ratelimit-cancel-inflight-error "
+        "log line."
     ),
     unit="1",
 )
@@ -2087,8 +2088,9 @@ def record_ratelimit_refund_failure(
 ) -> None:
     """Bump the ratelimit.refund_failures counter.
 
-    Called when a refund/release fails or an in-flight acquire is abandoned
-    at its settlement bound. ``bucket`` is the handle's concrete bucket name,
+    Called when a refund/release fails or an acquire is abandoned at its
+    settlement bound or fails without returning a recoverable decision.
+    ``bucket`` is the handle's concrete bucket name,
     admitted through the same cap as
     ``queue`` / the cron ``actor``: a keyed bucket's name embeds a
     caller-controlled key (``base_name:key``), so carried as-is it would
@@ -2295,8 +2297,12 @@ def record_ratelimit_acquire_dependency_failure(error_type: str) -> None:
     """Bump the ratelimit.acquire_dependency_failures counter.
 
     Called when a rate-limit acquire fails because the limiter's store ,
-    Redis, or the PG fallback behind it, could not answer, and the
-    worker failed the acquire closed as a denial. An AVAILABILITY
+    Redis, or the PG fallback behind it, could not answer: on the active
+    dispatch path, where the worker fails the acquire closed as a denial,
+    and when an in-flight acquire settles with a store error while its
+    caller was being cancelled (the same outage seen from the settlement
+    path, reported there on the ``ratelimit-cancel-inflight-error``
+    warning). An AVAILABILITY
     signal, distinct from ``taskq.reservation.denials``, which counts
     admission decisions: a denial with this counter rising is an outage
     masquerading as contention, and an operator must read the two
@@ -2310,10 +2316,11 @@ def record_ratelimit_acquire_dependency_failure(error_type: str) -> None:
         "taskq.ratelimit.acquire_dependency_failures",
         description=(
             "Rate-limit acquires that failed on a store dependency (Redis "
-            "or the PG fallback) and were failed closed as denials, an "
-            "availability signal, distinct from reservation.denials "
-            "(admission decisions). Attributes: error_type (exception "
-            "class name)."
+            "or the PG fallback): failed closed as denials on the active "
+            "dispatch path, or settled with a store error while their "
+            "caller was cancelled. An availability signal, distinct from "
+            "reservation.denials (admission decisions). Attributes: "
+            "error_type (exception class name)."
         ),
     ).add(1, {"error_type": error_type})
 
@@ -2595,17 +2602,17 @@ def _bounded_cron_actor(actor: str) -> str:
 #: caller-controlled payload data (a tenant id, a session id) with no
 #: cardinality bound. The registry's own entry cap bounds the live
 #: registry, but the counter is emitted from rollback / release failures and
-#: in-flight acquire timeouts with the concrete bucket name, so the OTel
+#: unrecovered in-flight acquires with the concrete bucket name, so the OTel
 #: SDK's cumulative storage would mint one never-released series per
 #: distinct (key, backend, error_type) triple ever seen: a map keyed by
 #: caller-controlled strings that grows monotonically for the life of the
 #: process (the slow-leak shape the registry caps exist to prevent
 #: everywhere else). The same first-N-then-overflow mechanism as ``queue``
 #: bounds it: the first ``_MAX_BUCKET_LABEL_VALUES`` distinct names keep
-#: their own series, later names collapse onto ``_other_``. Per-bucket
-#: attribution is not lost: the concrete handle name rides the
-#: ``ratelimit-rollback-failure`` or ``ratelimit-cancel-inflight-timeout``
-#: log line emitted at the same site, where cardinality is free.
+#: their own series, later names collapse onto ``_other_``. On rollback/release
+#: and cancellation-settlement paths, per-bucket attribution also rides the
+#: ``ratelimit-rollback-failure``, ``ratelimit-cancel-inflight-timeout``,
+#: or ``ratelimit-cancel-inflight-error`` log line, where cardinality is free.
 _MAX_BUCKET_LABEL_VALUES: int = 100
 _BUCKET_LABEL_OVERFLOW: str = "_other_"
 

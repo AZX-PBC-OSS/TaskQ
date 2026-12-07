@@ -65,6 +65,7 @@ from taskq.obs import (
     set_slot_pool_occupancy_source,
 )
 from taskq.progress._buffer import _ProgressBuffer
+from taskq.ratelimit._dependency_guards import pg_infra_exceptions
 from taskq.settings import WorkerSettings
 from taskq.worker._stall_tally import LoopIdleWindow, StallAttributionTally
 from taskq.worker._watchdog import LoopLiveness
@@ -90,16 +91,14 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-POOL_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    TimeoutError,
-    asyncpg.PostgresError,
-    asyncpg.InterfaceError,
-    asyncpg.InternalClientError,
-    OSError,
-)
+POOL_INFRA_EXCEPTIONS: tuple[type[BaseException], ...] = pg_infra_exceptions()
 """What a bounded pool operation failing for infrastructure reasons
 raises, the shared classification for every direct-DSN acquire site:
-the dispatch slot acquire and both readiness pings. The dispatch acquire
+the dispatch slot acquire and both readiness pings. Derived from
+:func:`taskq.ratelimit._dependency_guards.pg_infra_exceptions` — the
+single source every store-infrastructure family builds on — so this
+tuple and the rate-limit dependency family cannot drift apart when a
+new asyncpg error class is classified. The dispatch acquire
 runs no queries, so any PostgresError there is connect-time
 infrastructure, an acquire that must OPEN a fresh connection (a holder
 reconnect after a drop, idle-expiry, or terminate) surfaces server-side

@@ -5,8 +5,9 @@ Regression cover for the sizing trap: the settings validator enforces only
 exit-stack unwind that runs *after* those phases is additive and was invisible.
 Against a dead Postgres/Redis the worker can therefore need materially longer
 than ``termination_grace_period``, get SIGKILLed mid-unwind, and leave terminal
-writes unlanded. The shipped default (85/30/10) covers the modelled worst case;
-custom grace combinations can still fall short, which is why the shortfall is
+writes unlanded. The shipped default (90/30/10) covers the modelled worst case,
+including the rate-limit cancellation-cleanup tail; custom grace combinations
+can still fall short, which is why the shortfall is
 surfaced as a startup warning rather than a validation error (an operator may
 deliberately run a tighter budget than the dead-backend worst case). This is
 the base model; the bootstrap adds declared workflow deps bindings separately.
@@ -19,6 +20,7 @@ import structlog.testing
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     PUBLISH_DRAIN_TIMEOUT_SECS,
+    RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
     worst_case_teardown_tail,
 )
 from taskq.settings import WorkerSettings
@@ -48,21 +50,23 @@ def test_teardown_tail_counts_eight_sequential_closes_plus_publish_drain() -> No
 
 def test_worst_case_shutdown_is_phases_plus_tail() -> None:
     s = _settings(TASKQ_CANCELLATION_GRACE_PERIOD="30", TASKQ_CLEANUP_GRACE_PERIOD="10")
-    assert s.worst_case_shutdown_seconds == 30.0 + 10.0 + worst_case_teardown_tail()
+    assert s.worst_case_shutdown_seconds == (
+        30.0 + 10.0 + worst_case_teardown_tail() + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
+    )
 
 
 def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     """The shipped default must cover the base modelled worst case.
 
     The default must cover the base modelled worst case: a default below it
-    (60s against a 67s worst case at the default graces) makes every
-    default deployment raise its own
+    makes every default deployment raise its own
     ``shutdown-budget-exceeds-termination-grace`` boot
-    warning - the warning pure noise (a downstream redteam
-    finding). The tail counts the conditional per-slot pool's close
-    and the two credential-provider closes (42s), putting the modelled
-    worst case at 82s; 85 keeps 3s of
-    headroom over it. The ~87s sibling-crash path (nine sequential
+    warning - pure noise operators learn to ignore. The tail counts the
+    conditional per-slot pool's close
+    and the two credential-provider closes (42s) plus the rate-limit
+    cancellation-cleanup tail (5s), putting the modelled
+    worst case at 87s; 90 keeps 3s of
+    headroom over it. The ~92s sibling-crash path (nine sequential
     closes) still exceeds the default by 2s on per-slot workers - that
     path is the documented caveat the model deliberately understates;
     operators running the per-slot path with tight crash budgets should
@@ -70,14 +74,14 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     """
     s = _settings()
     assert (s.termination_grace_period, s.cancellation_grace_period, s.cleanup_grace_period) == (
-        85.0,
+        90.0,
         30.0,
         10.0,
     )
     # Still passes the documented validator invariant...
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
     # ...and now covers the real worst case instead of falling short of it.
-    assert s.worst_case_shutdown_seconds == 82.0
+    assert s.worst_case_shutdown_seconds == 87.0
     assert s.shutdown_budget_is_sufficient is True
 
 
@@ -96,9 +100,9 @@ def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -
     )
     assert entry["workflow_deps_bindings"] == 1
     assert entry["workflow_deps_close_tail_seconds"] == CLOSE_TIMEOUT_SECS
-    assert entry["worst_case_seconds"] == 82.0 + CLOSE_TIMEOUT_SECS
-    assert entry["termination_grace_period"] == 85.0
-    assert "87" in entry["remedy"]
+    assert entry["worst_case_seconds"] == 87.0 + CLOSE_TIMEOUT_SECS
+    assert entry["termination_grace_period"] == 90.0
+    assert "92" in entry["remedy"]
 
     with structlog.testing.capture_logs() as no_bindings:
         _emit_workflow_deps_shutdown_budget_warning(_settings(), 0)
@@ -106,7 +110,7 @@ def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -
 
     with structlog.testing.capture_logs() as sufficient:
         _emit_workflow_deps_shutdown_budget_warning(
-            _settings(TASKQ_TERMINATION_GRACE_PERIOD="90"), 1
+            _settings(TASKQ_TERMINATION_GRACE_PERIOD="95"), 1
         )
     assert sufficient == []
 
@@ -117,11 +121,11 @@ def test_sufficient_budget_is_recognised() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    # The unguarded default: valid, and short of the 82s modelled worst case.
+    # The unguarded default: valid, and short of the 87s modelled worst case.
     assert s.shutdown_budget_is_sufficient is False
 
     lowered = _settings(TASKQ_CANCELLATION_GRACE_PERIOD="20", TASKQ_CLEANUP_GRACE_PERIOD="5")
-    assert lowered.worst_case_shutdown_seconds == 67.0
+    assert lowered.worst_case_shutdown_seconds == 72.0
     assert lowered.shutdown_budget_is_sufficient is True
 
 
@@ -151,8 +155,8 @@ def test_no_base_budget_warning_at_default_settings() -> None:
 
 def test_startup_warning_names_the_numbers_and_the_remedy() -> None:
     """The warning has to be actionable: the shortfall is fixed in the
-    orchestrator's pod spec, not in TaskQ, so it must carry the number."""
-    from taskq.worker._bootstrap import _startup_log
+    orchestrator's pod spec, not in TaskQ, so it must carry the numbers."""
+    from taskq.worker._bootstrap import _emit_startup_warnings
 
     # The unguarded default shape (60s grace, 30/10 phases): valid, and
     # short of the modelled worst case - the exact configuration the
@@ -164,15 +168,11 @@ def test_startup_warning_names_the_numbers_and_the_remedy() -> None:
     )
     assert s.shutdown_budget_is_sufficient is False
     with structlog.testing.capture_logs() as logs:
-        _startup_log.warning(
-            "shutdown-budget-exceeds-termination-grace",
-            worst_case_seconds=s.worst_case_shutdown_seconds,
-            termination_grace_period=s.termination_grace_period,
-            close_tail_seconds=worst_case_teardown_tail(),
-        )
+        _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
-    assert entry["worst_case_seconds"] == 82.0
+    assert entry["worst_case_seconds"] == 87.0
     assert entry["close_tail_seconds"] == 42.0
+    assert entry["rate_limit_cleanup_tail_seconds"] == RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     assert entry["log_level"] == "warning"
 
 
@@ -229,9 +229,10 @@ def test_release_exit_tail_composes_the_three_canonical_terms() -> None:
 def test_release_park_lease_cap_arithmetic_at_the_defaults() -> None:
     """cap = lock_lease - heartbeat - terminal-write budget; bound = the rest.
 
-    At the shipped defaults the budget bound binds (60s lease covers the
-    85/30/10 budget with the 45s cap above the 40s bound), so the park
-    runs its full remaining budget and the lease-cap warning stays silent.
+    At the shipped defaults the two bounds meet (60s lease covers the
+    90/30/10 budget with the 45s cap level with the 45s bound), so the
+    park runs its full remaining budget and the lease-cap warning stays
+    silent.
     """
     from taskq.constants import TERMINAL_WRITE_BUDGET_SECS
 
@@ -246,7 +247,7 @@ def test_release_park_lease_cap_arithmetic_at_the_defaults() -> None:
         - s.cleanup_grace_period
         - TERMINAL_WRITE_BUDGET_SECS
     )
-    assert s.release_park_budget_bound == 40.0  # 85 - 30 - 10 - 5
+    assert s.release_park_budget_bound == 45.0  # 90 - 30 - 10 - 5
     assert s.release_park_lease_cap >= s.release_park_budget_bound
 
 
@@ -290,13 +291,13 @@ def test_release_park_lease_capped_warning_is_silent_at_the_defaults() -> None:
 
 
 def test_disown_floor_warning_fires_at_the_defaults_with_the_arithmetic() -> None:
-    """The disown residue: 63 needed, 60 shipped: surfaced, not enforced.
+    """The disown residue: 68 needed, 60 shipped: surfaced, not enforced.
 
     The double-write-failure shape (the RELEASING write and the consumer's
     both failing) leaves the row to lease expiry, and the earliest reclaim
     (last heartbeat + lease) must stay behind the deadline trip + exit
-    tail where an outlived actor dies. At the defaults that demands 63
-    against the shipped 60: a ~3s residue surfaced rather than
+    tail where an outlived actor dies. At the defaults that demands 68
+    against the shipped 60: a ~8s residue surfaced rather than
     hard-failed (the default would not load) or closed by changing the
     arithmetic (a sizing judgment call).
     """
@@ -310,15 +311,15 @@ def test_disown_floor_warning_fires_at_the_defaults_with_the_arithmetic() -> Non
         + s.heartbeat_interval
         + s.release_exit_tail_seconds
     )
-    assert s.release_disown_lease_floor == 63.0  # 85 - 30 - 10 + 10 + 8
-    assert s.lock_lease < s.release_disown_lease_floor  # 60 < 63: the residue is real
+    assert s.release_disown_lease_floor == 68.0  # 90 - 30 - 10 + 10 + 8
+    assert s.lock_lease < s.release_disown_lease_floor  # 60 < 68: the residue is real
 
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "lock-lease-below-disown-exit-floor")
     assert entry["log_level"] == "warning"
-    assert entry["disown_floor"] == 63.0
-    assert entry["residue_seconds"] == 3.0
+    assert entry["disown_floor"] == 68.0
+    assert entry["residue_seconds"] == 8.0
     assert entry["exit_tail_seconds"] == 8.0
     assert "TASKQ_LOCK_LEASE" in entry["remedy"]
 
@@ -327,7 +328,7 @@ def test_disown_floor_warning_is_quiet_once_the_lease_covers_it() -> None:
     """Raise the lease to the floor and the residue warning goes away."""
     from taskq.worker._bootstrap import _emit_startup_warnings
 
-    s = _settings(TASKQ_LOCK_LEASE="65")
+    s = _settings(TASKQ_LOCK_LEASE="70")
     assert s.lock_lease >= s.release_disown_lease_floor
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
@@ -351,14 +352,14 @@ def test_disown_floor_warning_fires_without_the_watchdog() -> None:
 
     s = _settings(TASKQ_WATCHDOG_ENABLED="false")
     assert s.watchdog_enabled is False
-    assert s.lock_lease < s.release_disown_lease_floor  # 60 < 63: the residue is real
+    assert s.lock_lease < s.release_disown_lease_floor  # 60 < 68: the residue is real
 
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "lock-lease-below-disown-exit-floor")
     assert entry["log_level"] == "warning"
-    assert entry["disown_floor"] == 63.0
-    assert entry["residue_seconds"] == 3.0
+    assert entry["disown_floor"] == 68.0
+    assert entry["residue_seconds"] == 8.0
     assert "TASKQ_LOCK_LEASE" in entry["remedy"]
     # The watchdog clause of the remedy is the conditional half: without
     # the watchdog there is no deadline trip, so the remedy must not
@@ -375,8 +376,31 @@ def test_disown_floor_warning_is_quiet_without_the_watchdog_once_the_lease_cover
     the lease silences the warning with the watchdog off too."""
     from taskq.worker._bootstrap import _emit_startup_warnings
 
-    s = _settings(TASKQ_WATCHDOG_ENABLED="false", TASKQ_LOCK_LEASE="65")
+    s = _settings(TASKQ_WATCHDOG_ENABLED="false", TASKQ_LOCK_LEASE="70")
     assert s.lock_lease >= s.release_disown_lease_floor
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     assert [e for e in logs if e["event"] == "lock-lease-below-disown-exit-floor"] == []
+
+
+def test_worst_case_shutdown_models_cancellation_cleanup_tail() -> None:
+    """Worst-case shutdown accounts for additive rate-limit cancellation cleanup.
+
+    An in-flight rate-limit admission or release can be cancelled during
+    shutdown outside the registered-job grace phases; the modelled worst-case
+    shutdown must cover that bounded cleanup budget beyond the 8 resource
+    closes and publish drain, and shipped defaults must cover the total.
+    """
+    from importlib import import_module
+
+    registry_module = import_module("taskq.ratelimit.registry")
+    cleanup_budget: float = registry_module._CANCELLATION_CLEANUP_TIMEOUT_SECS
+    s = _settings()
+    base_without_cancellation_cleanup = (
+        s.cancellation_grace_period
+        + s.cleanup_grace_period
+        + 8 * CLOSE_TIMEOUT_SECS
+        + PUBLISH_DRAIN_TIMEOUT_SECS
+    )
+    assert s.worst_case_shutdown_seconds >= base_without_cancellation_cleanup + cleanup_budget
+    assert s.shutdown_budget_is_sufficient is True

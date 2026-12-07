@@ -21,9 +21,9 @@ worker_group = "examples"
 
 [supervisor]
 # 100.0 (the default) because a child's held release needs the 40s
-# graces floor and its clean exit ~82s; anything under 40 trips
+# graces floor and its clean exit ~87s; anything under 40 trips
 # workgroup.shutdown_grace_below_release_floor at startup, anything
-# under 82 trips workgroup.shutdown_grace_below_clean_exit_floor.
+# under 87 trips workgroup.shutdown_grace_below_clean_exit_floor.
 shutdown_grace = 100.0
 backoff_initial = 0.5
 backoff_max = 30.0

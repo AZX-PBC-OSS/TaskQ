@@ -65,6 +65,7 @@ from taskq.exceptions import RateLimitStoreCorrupt
 from taskq.ratelimit._config_validation import (
     require_non_negative_float,
     require_positive_float,
+    require_positive_timedelta,
 )
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg, _require_redis
@@ -167,23 +168,12 @@ def _validate_count(count: float, *, operation: str) -> float:
     stored state (NaN compares false against every balance, wedging the
     bucket). A ``bool`` is an ``int`` subclass whose ``True``/``False`` would
     silently become one or zero tokens, so it is rejected rather than coerced.
-    Returns the value as a plain ``float``.
+    Routes through the shared configuration validator
+    (:func:`taskq.ratelimit._config_validation.require_non_negative_float`)
+    so the count contract and every other numeric field share one
+    implementation, and returns the value as a plain ``float``.
     """
-    # Why the isinstance checks despite the ``float`` annotation: the
-    # annotation is the caller contract, the guard is its enforcement, and
-    # both untyped Python callers and the registry's evaluated cost reach
-    # here.
-    if isinstance(count, bool) or not isinstance(count, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime callers are untyped; the annotation does not enforce the guard's subject.
-        raise ValueError(f"{operation} count must be a number, got {type(count).__name__}")
-    try:
-        value = float(count)
-    except OverflowError as exc:
-        raise ValueError(
-            f"{operation} count must be finite, got an int past the float range"
-        ) from exc
-    if not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"{operation} count must be a finite float >= 0, got {value!r}")
-    return value
+    return require_non_negative_float(count, field=f"{operation} count")
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +426,17 @@ class TokenBucket:
         # diagnostic.
         require_positive_float(capacity, field="capacity")
         require_non_negative_float(refill_per_second, field="refill_per_second")
+
+        if ttl is not None:
+            # Redis EXPIRE operates in whole seconds and _compute_ttl_seconds
+            # truncates with int(), so a sub-second or fractional-second ttl
+            # would be silently reinterpreted (a fixed-quota bucket expiring
+            # and re-preseeding full capacity every second). Reject rather
+            # than clamp, the same never-silently-reinterpret rule
+            # require_positive_int applies to other configured values.
+            require_positive_timedelta(ttl, field="ttl")
+            if ttl < timedelta(seconds=1) or ttl.microseconds != 0:
+                raise ValueError(f"ttl must be whole seconds >= timedelta(seconds=1), got {ttl!r}")
 
         self._name = name
         self._capacity = capacity

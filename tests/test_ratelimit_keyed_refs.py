@@ -14,6 +14,7 @@ given - that path is exercised against real Postgres in
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import Enum, StrEnum
 
 import pytest
@@ -167,10 +168,15 @@ _BAD_SLOTS = [
     1.0,
     1.5,
     *_BAD_NUMBERS,
+    pytest.param("2", id="numeric-string"),
+    pytest.param(Decimal("2"), id="decimal"),
     pytest.param(10**400, id="overflow-int"),
 ]
 _BAD_LEASES = [
     *_BAD_NUMBERS,
+    pytest.param("60", id="numeric-string"),
+    pytest.param(Decimal("2"), id="decimal"),
+    pytest.param("PT1H", id="iso-duration-string"),
     pytest.param(10**400, id="overflow-int"),
     pytest.param(1e308, id="out-of-range-float"),
     pytest.param(1e-10, id="rounds-to-zero"),
@@ -179,6 +185,10 @@ _BAD_LEASES = [
     pytest.param(timedelta(0), id="zero-timedelta"),
     pytest.param(timedelta(seconds=-1), id="negative-timedelta"),
 ]
+"""Both matrices carry the discriminating inputs Pydantic's default
+coercion used to accept: numeric strings and ``Decimal`` for ``slots`` and
+numeric ``lease`` seconds, and the ISO-8601 duration string for ``lease``.
+A revert to permissive coercion fails exactly on those rows."""
 
 
 class TestKeyedReservationRefSlotsValidation:

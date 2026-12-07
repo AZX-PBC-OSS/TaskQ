@@ -169,7 +169,8 @@ SIGTERM-to-SIGKILL window for its children.
 Why 100.0: the window must cover a child's modelled worst-case clean
 exit, ``WorkerSettings.worst_case_shutdown_seconds`` = cancellation
 grace (30s) + cleanup grace (10s) + the bounded-close teardown tail
-(8 sequential closes x 5s + 2s publish drain = 42s) = 82s, plus ~22%
+(8 sequential closes x 5s + 2s publish drain = 42s) + the rate-limit
+cancellation-cleanup tail (5s) = 87s, plus ~15%
 margin for loop jitter and the shutdown watchdog's non-instantaneous
 deadline trip (the dump interval and bounded metrics flush land inside
 the tail, but the tail is a model, not a bound the supervisor enforces).
@@ -472,7 +473,8 @@ def worst_case_shutdown_seconds(settings: WorkerSettings) -> float:
     """The children's modelled worst-case wall clock from SIGTERM to exit.
 
     Delegates to ``WorkerSettings.worst_case_shutdown_seconds`` (cancellation
-    grace + cleanup grace + the bounded-close teardown tail) so the
+    grace + cleanup grace + the bounded-close teardown tail + the rate-limit
+    cancellation-cleanup tail) so the
     supervisor surface and the worker's own model stay one number, no
     drift. Exposed here so ``taskq workgroup validate`` and operators'
     sizing scripts can compare a config's ``shutdown_grace`` against the
@@ -492,7 +494,8 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
     child before its held release lands, and the interrupted row rides the
     lease-expiry crash path instead (slower, and it spends the attempt the
     release would have refunded). The floor for a CLEAN child exit is the
-    whole ``worst_case_shutdown_seconds`` (graces + bounded-close tail);
+    whole ``worst_case_shutdown_seconds`` (graces + bounded-close tail +
+    rate-limit cancellation-cleanup tail);
     between the two floors the release lands but the SIGKILL truncates the
     exit unwind. The ceiling matters only when the children run with the
     watchdog disabled (no deadline trip bounds their exit): then the
@@ -517,7 +520,8 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
                 f"shutdown_grace {scfg.shutdown_grace}s lets a child's held release land "
                 f"(release floor {release_floor}s) but still SIGKILLs it before its clean "
                 f"exit completes (clean-exit floor {clean_exit_floor}s, the graces plus "
-                "the bounded-close teardown tail): the SIGKILL truncates the child's exit "
+                "the bounded-close and rate-limit cleanup tails): the SIGKILL truncates "
+                "the child's exit "
                 "unwind, so terminal writes that needed the tail land via the "
                 "lease-expiry crash path instead. Raise supervisor.shutdown_grace to at "
                 f"least {clean_exit_floor}s."

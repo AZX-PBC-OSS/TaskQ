@@ -365,7 +365,9 @@ async def test_cancelled_composition_refunds_variable_cost_charge_to_postgres(
             "the in-flight acquire's committed spend must be refunded too"
         )
         assert released == [pending_name], (
-            "only the in-flight bucket's commit needed refunding in this composition"
+            "released records the gated in-flight bucket's refund (the keyed "
+            "bucket and reservation were refunded too, asserted above via "
+            "their store reads rather than the gated double's log)"
         )
 
         async with module_pg_pool.acquire() as conn:

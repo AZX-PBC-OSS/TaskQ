@@ -74,3 +74,54 @@ def test_refill_zero_no_error_ttl_86400() -> None:
     """refill_per_second=0 is valid; ttl defaults to 86400s."""
     tb = TokenBucket(name="fixed", capacity=50, refill_per_second=0, backend="memory")
     assert tb.ttl == timedelta(seconds=86400)
+
+
+@pytest.mark.parametrize(
+    "ttl",
+    [
+        timedelta(0),
+        timedelta(seconds=-1),
+        timedelta(milliseconds=500),
+        timedelta(milliseconds=1500),
+        True,
+        False,
+        60,
+        60.0,
+        "60s",
+    ],
+    ids=[
+        "zero-timedelta",
+        "negative-timedelta",
+        "sub-second",
+        "fractional-second",
+        "bool-true",
+        "bool-false",
+        "int-seconds",
+        "float-seconds",
+        "str",
+    ],
+)
+def test_explicit_ttl_must_be_a_positive_timedelta(ttl: object) -> None:
+    """Explicit ``ttl=`` must be a positive ``timedelta`` rather than clamping
+    zero/negative values to a 1 s Redis key lifetime or crashing later."""
+    with pytest.raises(ValueError, match="ttl"):
+        TokenBucket(
+            name="b",
+            capacity=10,
+            refill_per_second=1.0,
+            backend="memory",
+            ttl=ttl,  # type: ignore[arg-type]  # Why: invalid runtime values are the guard's subject.
+        )
+
+
+def test_explicit_ttl_accepts_whole_seconds_at_the_one_second_boundary() -> None:
+    """``ttl=timedelta(seconds=1)`` is the accepted minimum: whole seconds
+    match Redis ``EXPIRE`` exactly, so nothing is clamped or truncated."""
+    tb = TokenBucket(
+        name="b",
+        capacity=10,
+        refill_per_second=1.0,
+        backend="memory",
+        ttl=timedelta(seconds=1),
+    )
+    assert tb.ttl == timedelta(seconds=1)

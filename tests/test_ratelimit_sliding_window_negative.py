@@ -134,6 +134,20 @@ def test_window_must_be_representable_in_milliseconds(style: str) -> None:
         )
 
 
+@pytest.mark.parametrize("style", ["log", "gcra"])
+def test_window_at_exactly_one_millisecond_is_accepted(style: str) -> None:
+    """The millisecond-resolution boundary itself constructs: one millisecond
+    is representable in both stores' integer-millisecond arithmetic."""
+    sw = SlidingWindow(
+        name="test",
+        limit=1,
+        window=timedelta(milliseconds=1),
+        backend="memory",
+        style=style,
+    )
+    assert sw.window == timedelta(milliseconds=1)
+
+
 # ── style="invalid" raises ValueError ────────────────────────
 
 
@@ -425,3 +439,56 @@ async def test_acquire_pg_gcra_raises_without_pg_pool() -> None:
     )
     with pytest.raises(RuntimeError, match="pg_pool not injected"):
         await _acquire_pg_gcra(sw, pg_pool=None, settings=None)
+
+
+@pytest.mark.parametrize("style", ["log", "gcra"])
+@pytest.mark.parametrize(
+    "ttl",
+    [
+        timedelta(0),
+        timedelta(seconds=-1),
+        timedelta(seconds=30),
+        True,
+        False,
+        60,
+        "60s",
+    ],
+    ids=[
+        "zero-timedelta",
+        "negative-timedelta",
+        "shorter-than-window",
+        "bool-true",
+        "bool-false",
+        "int-seconds",
+        "str",
+    ],
+)
+def test_explicit_ttl_must_cover_window(style: str, ttl: object) -> None:
+    """Explicit ``ttl=`` must be a ``timedelta`` at least as long as ``window``
+    so Redis cannot evict admissions before the window closes or fail reply
+    validation with ``RateLimitStoreCorrupt``."""
+    with pytest.raises(ValueError, match="ttl"):
+        SlidingWindow(
+            name="test",
+            limit=10,
+            window=timedelta(seconds=60),
+            backend="memory",
+            style=style,  # type: ignore[arg-type]  # Why: style is parametrised as str matching neighbouring tests.
+            ttl=ttl,  # type: ignore[arg-type]  # Why: invalid runtime values are the guard's subject.
+        )
+
+
+@pytest.mark.parametrize("style", ["log", "gcra"])
+def test_explicit_ttl_at_exactly_the_window_is_accepted(style: str) -> None:
+    """``ttl == window`` is the exact correctness invariant both Redis
+    ``PEXPIRE`` and the reply validation need, so the boundary itself must
+    construct, not reject."""
+    sw = SlidingWindow(
+        name="test",
+        limit=10,
+        window=timedelta(seconds=60),
+        backend="memory",
+        style=style,  # type: ignore[arg-type]  # Why: style is parametrised as str matching neighbouring tests.
+        ttl=timedelta(seconds=60),
+    )
+    assert sw.ttl == timedelta(seconds=60)

@@ -6,9 +6,6 @@ cancellation translation against real Postgres and Redis via testcontainers.
 """
 
 import asyncio
-import contextlib
-import gc
-from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -41,47 +38,19 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.jobs import make_job_row
 from taskq.worker._consumer import consume_one_job
-from tests._ratelimit_store_gates import GatedReservation, GatedTokenBucket, RecordingSlidingWindow
+from tests._ratelimit_store_gates import (
+    GatedReservation,
+    GatedTokenBucket,
+    RecordingSlidingWindow,
+    assert_no_unretrieved_task_outcomes,
+    expect_cancellation,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
 
 
 def _unique_name() -> str:
     return f"test_{new_base62()}"
-
-
-@contextlib.contextmanager
-def _assert_no_unretrieved_task_outcomes() -> Generator[None]:
-    """Fail when asyncio collects a task whose outcome nobody retrieved.
-
-    The loop reports a never-retrieved task when it is collected, not when it
-    fails, so stale tasks left by earlier tests are collected before the
-    handler is installed and the reports are checked after a final collection.
-    """
-    gc.collect()
-    loop = asyncio.get_running_loop()
-    reports: list[dict[str, object]] = []
-    previous = loop.get_exception_handler()
-    loop.set_exception_handler(lambda _loop, context: reports.append(dict(context)))
-    try:
-        yield
-        gc.collect()
-        unreported = [
-            report for report in reports if "never retrieved" in str(report.get("message", ""))
-        ]
-        assert not unreported, unreported
-    finally:
-        loop.set_exception_handler(previous)
-
-
-async def _expect_cancellation(task: "asyncio.Task[object]", *, reason: str) -> None:
-    """Assert *task* re-raised the exact cancellation it was given."""
-    with pytest.raises(asyncio.CancelledError) as cancelled:
-        await task
-    assert cancelled.value.args == (reason,)
-    # Drop the traceback so nothing it references outlives the test's own
-    # collection window for the unretrieved-task check.
-    del cancelled
 
 
 # ── Rollback failure → over-acquisition bounded by TTL ──────────────
@@ -466,7 +435,7 @@ async def test_cancelled_composition_restores_real_store_tokens_and_slots(
         for primitive in (reservation, window, bucket):
             registry.register(primitive)
 
-        with _assert_no_unretrieved_task_outcomes():
+        async with assert_no_unretrieved_task_outcomes():
             composition = asyncio.create_task(
                 registry.acquire_for_actor(
                     rate_limits=[sw_name, tb_name],
@@ -493,7 +462,7 @@ async def test_cancelled_composition_restores_real_store_tokens_and_slots(
             composition.cancel(reason)
             await asyncio.sleep(0)
             bucket.return_gate.set()
-            await _expect_cancellation(composition, reason=reason)
+            await expect_cancellation(composition, reason=reason)
 
             bucket_state = await bucket.peek(
                 redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
@@ -722,7 +691,7 @@ async def test_cancelled_consumer_acquire_restores_real_store_resources(
         async def never_called_actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
             raise AssertionError("actor body should not run for a cancelled acquisition")
 
-        with _assert_no_unretrieved_task_outcomes():
+        async with assert_no_unretrieved_task_outcomes():
             dispatch = asyncio.create_task(
                 consume_one_job(
                     as_backend(fake_backend),
@@ -748,7 +717,7 @@ async def test_cancelled_consumer_acquire_restores_real_store_resources(
             dispatch.cancel(reason)
             await asyncio.sleep(0)
             bucket.return_gate.set()
-            await _expect_cancellation(dispatch, reason=reason)
+            await expect_cancellation(dispatch, reason=reason)
 
             bucket_state = await bucket.peek(
                 redis_client=redis_client, pg_pool=module_pg_pool, settings=settings
@@ -783,9 +752,9 @@ async def test_cancelled_consumer_teardown_frees_slot_and_keeps_tokens_spent(
 
     The actor has run, so its rate-limit token is spent for good; only the
     reservation slot is a resource to return. The cancellation arrives while
-    the real slot release is in flight, which must not stop that release, and
-    the eventual outcome must be read (no unretrieved task) even though the
-    consumer has already re-raised.
+    the real slot release is in flight, which must not stop that release; the
+    consumer re-raises it only after the release has finished, with no
+    unretrieved task outcome left behind.
     """
     schema = module_pg_schema.schema_name
     settings = WorkerSettings.load_from_dict(
@@ -820,7 +789,7 @@ async def test_cancelled_consumer_teardown_frees_slot_and_keeps_tokens_spent(
             actor_calls.append("ran")
             return None
 
-        with _assert_no_unretrieved_task_outcomes():
+        async with assert_no_unretrieved_task_outcomes():
             dispatch = asyncio.create_task(
                 consume_one_job(
                     as_backend(fake_backend),
@@ -842,10 +811,20 @@ async def test_cancelled_consumer_teardown_frees_slot_and_keeps_tokens_spent(
 
             reason = "cancelled during post-acquisition teardown"
             dispatch.cancel(reason)
+            # Let the cancellation and any detached consumer unwind settle
+            # without a wall-clock grace: a consumer that detaches its release
+            # finishes here, while the bounded registry release remains gated.
             await asyncio.sleep(0)
-            reservation.release_gate.set()
-            await reservation.release_finished.wait()
-            await _expect_cancellation(dispatch, reason=reason)
+            await asyncio.sleep(0)
+            try:
+                assert not dispatch.done(), (
+                    "the consumer unwound before its reservation release; worker teardown "
+                    "can close the pool while that detached release still needs it"
+                )
+            finally:
+                reservation.release_gate.set()
+                await reservation.release_finished.wait()
+                await expect_cancellation(dispatch, reason=reason)
 
             bucket_state = await bucket.peek(
                 redis_client=redis_client, pg_pool=module_pg_pool, settings=settings

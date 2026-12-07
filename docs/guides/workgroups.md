@@ -28,7 +28,7 @@ worker_group = "default"
 
 # Optional: global supervisor behaviour.
 [supervisor]
-shutdown_grace = 100.0      # seconds to wait for children during shutdown (covers a child's 82s worst-case clean exit with margin)
+shutdown_grace = 100.0      # seconds to wait for children during shutdown (covers a child's 87s worst-case clean exit with margin)
 backoff_initial = 0.5       # first restart delay (seconds)
 backoff_max = 30.0          # ceiling on restart delay
 backoff_factor = 2.0        # multiplier per successive crash
@@ -63,7 +63,7 @@ max_concurrency = 2
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `shutdown_grace` | `float` | `100.0` | Seconds to wait for children to exit gracefully after SIGTERM. Children still alive after this window are SIGKILL'd. Sized from the children's modelled worst-case clean exit (`cancellation_grace_period` 30s + `cleanup_grace_period` 10s + the ~42s bounded-close teardown tail = 82s) plus ~22% margin for loop jitter and the watchdog's non-instantaneous deadline trip. The previous 30.0 default sat below even the 40s release floor, so a default workgroup SIGKILLed children before a held release landed and interrupted jobs rode the lease-expiry crash path. A startup warning names the numbers when a configured grace falls below either floor. |
+| `shutdown_grace` | `float` | `100.0` | Seconds to wait for children to exit gracefully after SIGTERM. Children still alive after this window are SIGKILL'd. Sized from the children's modelled worst-case clean exit (`cancellation_grace_period` 30s + `cleanup_grace_period` 10s + the ~42s bounded-close teardown tail + the 5s rate-limit cancellation-cleanup tail = 87s) plus ~15% margin for loop jitter and the watchdog's non-instantaneous deadline trip. The previous 30.0 default sat below even the 40s release floor, so a default workgroup SIGKILLed children before a held release landed and interrupted jobs rode the lease-expiry crash path. A startup warning names the numbers when a configured grace falls below either floor. |
 | `backoff_initial` | `float` | `0.5` | Delay before the first restart attempt (seconds). |
 | `backoff_max` | `float` | `30.0` | Ceiling on restart delay. The delay never exceeds this value. |
 | `backoff_factor` | `float` | `2.0` | Multiplier applied to the delay on each successive crash. Must be >= 1.0. |

@@ -1992,10 +1992,10 @@ What to audit:
   config; `release-park-lease-capped` fires when that cap binds before the
   budget bound (interrupted sync actors release earlier with longer holds
   safe but slower). `lock-lease-below-disown-exit-floor` fires at the
-  shipped defaults (60 vs 63): both release writers failing their writes
-  leaves a ~3s window in which the reclaim sweep can take the disowned row
-  before the trip ends its actor. Raising `TASKQ_LOCK_LEASE` to 63+ closes
-  the residue; whether to spend those 3 seconds of lease on a
+  shipped defaults (60 vs 68): both release writers failing their writes
+  leaves a ~8s window in which the reclaim sweep can take the disowned row
+  before the trip ends its actor. Raising `TASKQ_LOCK_LEASE` to 68+ closes
+  the residue; whether to spend those 8 seconds of lease on a
   double-write-failure shape is an operator call this release surfaces
   rather than makes.
 * **`abandoned` now means "operator cancel".** A graceful shutdown never
@@ -3226,6 +3226,25 @@ Notes:
   without validation, a SQL-injection surface; it is now validated against
   the canonical schema-identifier regex before interpolation, and
   `taskq.testing.pg` follows the same rule.
+- **Rate-limit constructor and ref inputs are no longer coerced.**
+  > **Unreleased.** Breaking for declarations that relied on coercion.
+
+  The six rate-limit declaration surfaces — `TokenBucket`, `SlidingWindow`,
+  `ConcurrencyReservation`, `RateLimitRef`, `KeyedReservationRef`,
+  `KeyedRateLimitRef` — now reject values Pydantic's default coercion or
+  silent clamping previously accepted: `SlidingWindow(limit=10.0)`,
+  `ConcurrencyReservation(slots=1.0)`, `TokenBucket(capacity=Decimal("10"))`,
+  `KeyedReservationRef(lease="PT1H")`, and `RateLimitRef(count="2")` (numeric
+  strings and `Decimal` are refused on every numeric field) each raise
+  `ValueError` / `pydantic.ValidationError` at construction instead of
+  silently becoming the coerced number. Explicit `ttl=` is validated too:
+  `TokenBucket(ttl=timedelta(0))` and
+  `TokenBucket(ttl=timedelta(milliseconds=1500))` — previously clamped to a
+  1 s Redis key lifetime and silently truncated respectively — and
+  `SlidingWindow(ttl=timedelta(seconds=30))` with
+  `window=timedelta(seconds=60)` — previously letting Redis evict admissions
+  still inside the window — now raise `ValueError`. Fix the value at the
+  declaration site; there is no configuration that re-enables coercion.
 
 ---
 
@@ -3348,7 +3367,7 @@ to strand jobs quietly will now stop your process from starting.
 
 ---
 
-## The default termination grace period rose from 75 seconds to 85
+## The default termination grace period rose from 75 seconds to 90
 
 > **Unreleased.** Action required before upgrading for any deployment that
 > set its platform's stop grace against the old 75 s number: Kubernetes
@@ -3356,20 +3375,26 @@ to strand jobs quietly will now stop your process from starting.
 > timeout, Docker Compose `stop_grace_period`, or systemd `TimeoutStopSec`.
 
 `TASKQ_TERMINATION_GRACE_PERIOD` (the worker's own SIGTERM-to-forced-exit
-budget) now defaults to 85 s, up from 75 s. Nothing rejects the old value:
+budget) now defaults to 90 s, up from 75 s. Nothing rejects the old value:
 an explicitly set number keeps working, and a deployment that never set the
 variable picks the new default up on its next image roll.
 
-**Why.** Two provider-release closes joined the modelled teardown tail. The
+**Why.** Two provider-release closes joined the modelled teardown tail, and
+the rate-limit cancellation cleanup joined the model. The
 bounded-close unwind that runs at the end of every shutdown (see
 `taskq._close.worst_case_teardown_tail`) went from 6 sequential closes
 (~32 s) to 8 (~42 s): the credential providers a managed-identity
 deployment resolves (one Postgres, one Redis) each close once, after every
-resource built through them. At the default phase graces (30 s + 10 s) the
-modelled worst case rose from 72 s to 82 s, so the old 75 s default no
-longer covered it and the new 85 s default does.
+resource built through them. Separately, a consumer cancelled mid-admission
+during the unwind pays a bounded rate-limit rollback (settlement plus
+handles) of up to 5 s before those closes start
+(`taskq._close.RATE_LIMIT_CLEANUP_TIMEOUT_SECS`), additive because it runs
+after the grace phases, before the exit-stack closes. At the default phase
+graces (30 s + 10 s) the
+modelled worst case rose from 72 s to 87 s, so the old 75 s default no
+longer covered it and the new 90 s default does.
 
-**The action.** A platform grace pinned to 75 s now sits ~10 s below what
+**The action.** A platform grace pinned to 75 s now sits ~12 s below what
 the worker needs, so the platform SIGKILLs the worker mid-teardown, right
 in the provider-release step that motivated the change. The kill truncates
 in-flight terminal writes, the jobs' leases expire, and the leader's
@@ -3377,10 +3402,11 @@ crash-reclaim sweep re-runs the work later: the shutdown degrades to the
 crash-reclaim path instead of finishing cleanly. Before upgrading:
 
 - raise the platform grace above the worker's worst case: at the shipped
-  defaults, 85 s is the safe floor; or
+  defaults, 87 s is the safe floor and 90 s leaves margin; or
 - compute it from your settings:
-  `TASKQ_CANCELLATION_GRACE_PERIOD + TASKQ_CLEANUP_GRACE_PERIOD + ~42 s`.
-  The formula and its caveats (the conditional per-slot pool, the ~87 s
+  `TASKQ_CANCELLATION_GRACE_PERIOD + TASKQ_CLEANUP_GRACE_PERIOD + ~42 s
+  bounded-close tail + 5 s rate-limit cancellation-cleanup tail`.
+  The formula and its caveats (the conditional per-slot pool, the ~92 s
   sibling-crash path) are in
   [deployment.md](deployment.md#health-probes)'s fail-closed grace notes;
 - and keep the platform grace at or above `TASKQ_TERMINATION_GRACE_PERIOD`

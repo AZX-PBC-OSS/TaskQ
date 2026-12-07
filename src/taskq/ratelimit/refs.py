@@ -22,7 +22,6 @@ to give each tenant its own independent token budget, with each tenant's
 bucket materializing on first use.
 """
 
-import math
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -106,6 +105,13 @@ class RateLimitRef(BaseModel):
     float range are rejected at construction with a
     :class:`~pydantic.ValidationError`, matching the fail-fast contract of
     the underlying rate-limit primitives.
+
+    Why strictly ``> 0`` here while a dynamic ``KeyedRateLimitRef.cost_fn``
+    and a direct ``TokenBucket.acquire(count=0)`` allow ``0`` as a no-op
+    spend: a static zero-token declaration would impose no limit and
+    usually hides a configuration mistake, so it fails at construction;
+    a dynamic or per-call zero is a legitimate "this particular job costs
+    nothing" outcome.
     """
 
     name: str
@@ -374,41 +380,31 @@ class KeyedRateLimitRef(BaseModel):
 
         Returns ``1.0`` when no ``cost_fn`` is declared, the fixed-cost
         default. Otherwise calls ``cost_fn(payload)`` and validates its
-        return value strictly: a ``bool`` (an ``int`` subclass whose
-        ``True``/``False`` would silently become 1/0 tokens), any
-        non-numeric value, a non-finite value (``nan``/``inf``), a value
-        past the float range, and a negative value are all rejected with
+        return value through the shared configuration validator
+        (:func:`taskq.ratelimit._config_validation.require_non_negative_float`,
+        the same contract ``TokenBucket.acquire`` enforces on a count): a
+        ``bool`` (an ``int`` subclass whose ``True``/``False`` would
+        silently become 1/0 tokens), any non-numeric value, a non-finite
+        value (``nan``/``inf``), a value past the float range, and a
+        negative value are all rejected with
         :class:`~taskq.exceptions.RateLimitCostError`. The error names the
-        ref type and ``base_name`` only, never a payload value or the
-        derived number: it is persisted as the job's ``error_message`` and
-        payloads are caller-controlled.
+        ref type, ``base_name``, and the returned type only, never a
+        payload value or the derived number: it is persisted as the job's
+        ``error_message`` and payloads are caller-controlled.
         """
         if self.cost_fn is None:
             return 1.0
         raw = self.cost_fn(payload)
-        # Why the isinstance checks despite the ``float`` return annotation: the
-        # annotation is the caller contract, the guard is its runtime
-        # enforcement (untyped callers, a dict-returning lambda).
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: cost_fn is caller code; its declared float return is verified at runtime, never trusted.
-            raise RateLimitCostError(
-                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                f"returned {type(raw).__name__}, not a number: the per-job cost "
-                "must be a finite float >= 0"
-            )
         try:
-            cost = float(raw)
-        except OverflowError as exc:
+            return require_non_negative_float(raw, field="cost")
+        except ValueError:
+            # from None: the shared validator's message names the rejected
+            # value, which is exactly the payload-derived number this error
+            # must not persist into the job's error_message.
             raise RateLimitCostError(
                 f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                "returned a value past the float range: the per-job cost must "
-                "be a finite float >= 0"
-            ) from exc
-        if not math.isfinite(cost) or cost < 0.0:
-            raise RateLimitCostError(
-                f"{type(self).__name__}(base_name={self.base_name!r}).cost_fn "
-                "returned a value that is not a finite float >= 0"
-            )
-        return cost
+                f"returned {type(raw).__name__}; expected a finite float >= 0"
+            ) from None
 
     @field_validator("base_name")
     @classmethod

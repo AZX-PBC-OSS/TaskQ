@@ -9,6 +9,7 @@ required ``payload_type`` field on ``KeyedRateLimitRef`` /
 """
 
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -65,6 +66,8 @@ class TestRateLimitRef:
         pytest.param(True, id="bool-true"),
         pytest.param(False, id="bool-false"),
         pytest.param("not-a-number", id="string"),
+        pytest.param("2", id="numeric-string"),
+        pytest.param(Decimal("2"), id="decimal"),
         pytest.param(None, id="none"),
         pytest.param(10**400, id="overflow-int"),
     ],
@@ -72,7 +75,10 @@ class TestRateLimitRef:
 class TestRateLimitRefCountValidation:
     """``count`` must be a finite number > 0: booleans would silently coerce
     to 1/0 tokens, NaN defeats every ``> 0`` comparison, and ints past the
-    float range must fail as a ValidationError, not an OverflowError."""
+    float range must fail as a ValidationError, not an OverflowError. The
+    numeric-string and Decimal cases are the discriminating ones: Pydantic's
+    default coercion accepted both as a count, so a revert to permissive
+    coercion would trip exactly here."""
 
     def test_rejects_invalid_count(self, bad_count: object) -> None:
         with pytest.raises(ValidationError, match="count") as exc_info:
@@ -257,9 +263,14 @@ _BAD_NUMBERS = [
     pytest.param(True, id="bool-true"),
     pytest.param(False, id="bool-false"),
     pytest.param("not-a-number", id="string"),
+    pytest.param("10", id="numeric-string"),
+    pytest.param(Decimal("2"), id="decimal"),
     pytest.param(None, id="none"),
     pytest.param(10**400, id="overflow-int"),
 ]
+"""Numeric-field rejections, including the discriminating cases Pydantic's
+default coercion used to accept (``"10"``, ``Decimal("2")``): a revert to
+permissive coercion fails exactly on those, not on the always-invalid ones."""
 
 
 def _keyed_rate_limit_ref_kwargs(**overrides: object) -> dict[str, object]:

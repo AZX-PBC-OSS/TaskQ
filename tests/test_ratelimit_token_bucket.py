@@ -137,9 +137,9 @@ async def test_count_exceeds_capacity_denied() -> None:
         (True, "acquire count must be a number, got bool"),
         ("2", "acquire count must be a number, got str"),
         (None, "acquire count must be a number, got NoneType"),
-        (float("nan"), "acquire count must be a finite float >= 0, got nan"),
-        (float("inf"), "acquire count must be a finite float >= 0, got inf"),
-        (-0.5, "acquire count must be a finite float >= 0, got -0.5"),
+        (float("nan"), "acquire count must be finite, got nan"),
+        (float("inf"), "acquire count must be finite, got inf"),
+        (-0.5, "acquire count must be >= 0, got -0.5"),
         (10**400, "acquire count must be finite, got an int past the float range"),
     ],
     ids=[
@@ -155,7 +155,8 @@ async def test_count_exceeds_capacity_denied() -> None:
 async def test_acquire_rejects_invalid_count(bad_count: object, message: str) -> None:
     """A bool, non-number, non-finite, negative, or out-of-range count is a
     ValueError before any token arithmetic (negative would ADD tokens,
-    nan/inf would corrupt the stored state), with its established message."""
+    nan/inf would corrupt the stored state), with the shared validator's
+    message (the same one every numeric config field raises)."""
     tb = _bucket(capacity=10, refill=0)
     with pytest.raises(ValueError) as exc_info:
         await tb.acquire(bad_count, clock=FakeClock(_START))  # type: ignore[arg-type]  # Why: hostile runtime values are the guard's subject.
@@ -163,6 +164,29 @@ async def test_acquire_rejects_invalid_count(bad_count: object, message: str) ->
     assert str(exc_info.value) == message
     state = await tb.peek(clock=FakeClock(_START))
     assert state.tokens_remaining == 10.0
+
+
+async def test_acquire_zero_count_is_a_no_op_spend() -> None:
+    """``count=0`` spends nothing, including on an already-drained bucket.
+
+    Zero is the documented no-op end of the ``>= 0`` count contract (the
+    same value a ``cost_fn`` may legitimately return for a zero-cost job);
+    it must neither deny nor move the balance, or a zero-cost charge would
+    surface as a denial and a zero-cost refund would credit tokens.
+    """
+    clock = FakeClock(_START)
+    tb = _bucket(capacity=4, refill=0)
+    drained = await tb.acquire(count=4.0, clock=clock)
+    assert drained.allowed
+    assert drained.remaining == 0.0
+
+    zero_cost = await tb.acquire(count=0.0, clock=clock)
+
+    assert zero_cost.allowed is True
+    assert zero_cost.requested == 0.0
+    assert zero_cost.remaining == 0.0
+    state = await tb.peek(clock=clock)
+    assert state.tokens_remaining == 0.0
 
 
 @pytest.mark.parametrize(

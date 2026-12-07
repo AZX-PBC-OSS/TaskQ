@@ -380,6 +380,18 @@ class SlidingWindow:
         self._style: SlidingWindowStyle = style
 
         if ttl is not None:
+            # Redis PEXPIRE must not evict admissions that are still inside
+            # the window (silent over-admission), and an honest denial's
+            # retry_after can exceed a short ttl, which the reply validation
+            # would misreport as RateLimitStoreCorrupt. ttl >= window is the
+            # exact invariant both need; anything shorter is a config bug
+            # that must fail at construction, not corrupt admission state.
+            require_positive_timedelta(ttl, field="ttl")
+            if ttl < window:
+                raise ValueError(
+                    f"ttl must cover the window so Redis PEXPIRE cannot evict "
+                    f"live admissions (window={window!r}), got {ttl!r}"
+                )
             self._ttl = ttl
         elif style == "gcra":
             self._ttl = window + _TTL_SAFETY_MARGIN

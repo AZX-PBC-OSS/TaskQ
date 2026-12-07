@@ -1,4 +1,5 @@
-"""Real-store rate-limit primitives with deterministic cancellation gates.
+"""Real-store rate-limit primitives with deterministic cancellation gates,
+plus the shared cancellation-outcome guards for the composition suites.
 
 Cancellation safety is only observable if the cancellation lands at a known
 point relative to a real Redis/Postgres write. A sleep makes that a race; these
@@ -8,13 +9,18 @@ store call is still the real one, and each successful release the primitive
 performs is appended to a caller-supplied log so a test can assert the
 composition's reverse release order.
 
-Shared by the real-store integration suites that own composition rollback and
-refund routing; this is test infrastructure, not a production seam.
+Shared by the composition unit and real-store integration suites that own
+rollback and refund routing; this is test infrastructure, not a production seam.
 """
 
 import asyncio
+import gc
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING
+
+import pytest
 
 from taskq.backend._protocol import RateLimitBackend
 from taskq.ratelimit.decision import RateLimitDecision
@@ -31,7 +37,13 @@ if TYPE_CHECKING:
     from taskq.backend.clock import Clock
     from taskq.settings import WorkerSettings
 
-__all__ = ["GatedReservation", "GatedTokenBucket", "RecordingSlidingWindow"]
+__all__ = [
+    "GatedReservation",
+    "GatedTokenBucket",
+    "RecordingSlidingWindow",
+    "assert_no_unretrieved_task_outcomes",
+    "expect_cancellation",
+]
 
 
 class GatedTokenBucket(TokenBucket):
@@ -191,3 +203,57 @@ class GatedReservation(ConcurrencyReservation):
         await super().release(slot_index, worker_id, pool)
         self.release_log.append(self.name)
         self.release_finished.set()
+
+
+async def expect_cancellation[T](task: "asyncio.Task[T]", *, reason: str) -> None:
+    """Await a task that must end cancelled, dropping the traceback it raises.
+
+    The traceback holds the cancelled task's frames, and through them every
+    task those frames referenced; releasing it is what lets a test observe an
+    unretrieved in-flight outcome by collecting in its own window (inside
+    :func:`assert_no_unretrieved_task_outcomes`).
+    """
+    try:
+        await task
+    except asyncio.CancelledError as cancellation:
+        assert cancellation.args == (reason,)
+        del cancellation
+    else:
+        pytest.fail("the task did not re-raise the cancellation")
+
+
+@asynccontextmanager
+async def assert_no_unretrieved_task_outcomes() -> AsyncGenerator[None]:
+    """Fail when asyncio collects a task whose outcome nobody retrieved.
+
+    The loop reports a never-retrieved task when it is collected, not when
+    it fails, so stale tasks left by earlier tests are collected before the
+    handler is installed, and the reports are checked after a final
+    collection plus one loop tick (the report callbacks are pending
+    callbacks; without the tick they fire after the check). The failure
+    predicate matches Future/Task reports only: asyncio sets
+    ``context["future"]`` on task and future reports, while unrelated
+    loop-callback exceptions carry ``context["handle"]`` with no
+    ``future`` — conflating the two would fail a test for a neighbour's
+    callback error. The ``"never retrieved"`` message match is kept as the
+    second arm so a CPython wording change on either report shape still
+    trips the check.
+    """
+    gc.collect()
+    loop = asyncio.get_running_loop()
+    reports: list[dict[str, object]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(dict(context)))
+    try:
+        yield
+        gc.collect()
+        await asyncio.sleep(0)
+        offenders = [
+            report
+            for report in reports
+            if report.get("future") is not None
+            or "never retrieved" in str(report.get("message", ""))
+        ]
+        assert not offenders, offenders
+    finally:
+        loop.set_exception_handler(previous)

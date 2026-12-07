@@ -1230,7 +1230,7 @@ async def test_a_graceful_shutdown_releases_the_deps_before_the_pools_close(
             if e["event"] == "workflow-deps-shutdown-budget-exceeds-termination-grace"
         )
         assert budget["workflow_deps_bindings"] == 1
-        assert budget["worst_case_seconds"] == 82.0 + scope._TEARDOWN_TIMEOUT_SECS  # pyright: ignore[reportPrivateUsage]  # Why: the startup warning must model the same per-resource bound the scope applies.
+        assert budget["worst_case_seconds"] == 87.0 + scope._TEARDOWN_TIMEOUT_SECS  # pyright: ignore[reportPrivateUsage]  # Why: the startup warning must model the same per-resource bound the scope applies.
         if failing_release:
             # a failing release is reported with its cause and must not stop
             # the worker's exit stack (the pools above still closed).

@@ -7,10 +7,10 @@ All tests use in-memory backends (``backend="memory"``) with ``FakeClock``
 
 import asyncio
 import contextlib
-import gc
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
+from time import monotonic
 from typing import Any, Literal
 from uuid import UUID
 
@@ -23,7 +23,11 @@ import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.constants import DEFAULT_RESERVATION_BACKOFF, RESERVATION_RETRY_HINT_MARGIN
-from taskq.exceptions import ReservationUnavailable
+from taskq.exceptions import (
+    RateLimitDependencyUnavailable,
+    RateLimitStoreCorrupt,
+    ReservationUnavailable,
+)
 from taskq.ratelimit.composition import (
     AcquiredResource,
     RateLimitHandle,
@@ -35,8 +39,14 @@ from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation, SlotLease
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.otel import counter_data_points
+from tests._ratelimit_store_gates import (
+    GatedTokenBucket,
+    assert_no_unretrieved_task_outcomes,
+    expect_cancellation,
+)
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -363,43 +373,8 @@ class _HangingRefundBucket(TokenBucket):
         await asyncio.Event().wait()
 
 
-class _GatedAcquireBucket(_RecordingRefundBucket):
-    """Token bucket that commits its spend, then parks before returning.
-
-    Models a store write that commits just before the acquire returns: the
-    cancellation lands while the decision is still on its way back, so only
-    the returned decision can drive a refund. ``return_gate`` opens the
-    acquire after the test has delivered the cancellation.
-    """
-
-    __slots__ = ("acquire_started", "return_gate")
-
-    def __init__(
-        self,
-        name: str,
-        *,
-        capacity: float,
-        refill_per_second: float,
-        release_log: list[str],
-    ) -> None:
-        super().__init__(
-            name,
-            capacity=capacity,
-            refill_per_second=refill_per_second,
-            release_log=release_log,
-        )
-        self.acquire_started = asyncio.Event()
-        self.return_gate = asyncio.Event()
-
-    async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
-        decision = await super().acquire(count, **kwargs)
-        self.acquire_started.set()
-        await self.return_gate.wait()
-        return decision
-
-
 class _GatedAcquireWindow(SlidingWindow):
-    """Sliding-window twin of :class:`_GatedAcquireBucket`."""
+    """Sliding-window twin of the shared :class:`GatedTokenBucket`."""
 
     __slots__ = ("acquire_started", "release_log", "return_gate")
 
@@ -429,30 +404,39 @@ class _GatedAcquireWindow(SlidingWindow):
 
 
 class _FailedInFlightBucket(TokenBucket):
-    """Token bucket whose acquire parks, then fails on a store error.
+    """Token bucket whose acquire commits, parks, then fails on a store error.
 
     ``task`` is the owned task running the acquire, so a test can drop its last
     reference and observe whether the failure was retrieved.
     """
 
-    __slots__ = ("acquire_started", "return_gate", "task")
+    __slots__ = ("_error", "acquire_started", "return_gate", "task")
 
-    def __init__(self, name: str, *, capacity: float, refill_per_second: float) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        capacity: float,
+        refill_per_second: float,
+        error: Exception | None = None,
+    ) -> None:
         super().__init__(
             name=name,
             capacity=capacity,
             refill_per_second=refill_per_second,
             backend="memory",
         )
+        self._error = error or RuntimeError("bucket store read failed")
         self.acquire_started = asyncio.Event()
         self.return_gate = asyncio.Event()
         self.task: asyncio.Task[object] | None = None
 
     async def acquire(self, count: float = 1.0, **kwargs: Any) -> RateLimitDecision:
+        await super().acquire(count, **kwargs)
         self.task = asyncio.current_task()
         self.acquire_started.set()
         await self.return_gate.wait()
-        raise RuntimeError("bucket store read failed")
+        raise self._error
 
 
 class _DeniedInFlightBucket(TokenBucket):
@@ -739,61 +723,37 @@ def refund_failures_reader(
 
 
 @pytest.fixture
+def acquire_dependency_failures_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[InMemoryMetricReader]:
+    """Per-test meter reader for lazy ``taskq.ratelimit.acquire_dependency_failures``."""
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter(obs_mod.INSTRUMENTATION_NAME)
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    was_enabled = otel_mod.otel_enabled()
+    otel_mod.set_otel_enabled(True)
+    try:
+        yield reader
+    finally:
+        otel_mod.set_otel_enabled(was_enabled)
+
+
+@pytest.fixture
 def shrink_cleanup_timeout(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
-    """Shrink the per-step cancellation-cleanup bound so timeout paths stay fast.
+    """Shrink the shared cancellation-cleanup envelope so timeout paths stay fast.
 
     The submodule is shadowed on the package by its ``registry`` singleton,
     so the module object is resolved directly rather than by attribute path.
     """
+
     registry_module = import_module("taskq.ratelimit.registry")
 
     def shrink(seconds: float) -> None:
         monkeypatch.setattr(registry_module, "_CANCELLATION_CLEANUP_TIMEOUT_SECS", seconds)
 
     return shrink
-
-
-def _capture_loop_exception_reports() -> tuple[list[dict[str, object]], Callable[[], None]]:
-    """Capture asyncio's loop exception reports; return them plus a restore hook.
-
-    Unreferenced tasks an earlier test left behind are collected first: their
-    reports would otherwise land in this test's window and be attributed to the
-    wrong code.
-    """
-    gc.collect()
-    reports: list[dict[str, object]] = []
-    loop = asyncio.get_running_loop()
-    previous = loop.get_exception_handler()
-    loop.set_exception_handler(lambda _loop, context: reports.append(dict(context)))
-
-    def restore() -> None:
-        loop.set_exception_handler(previous)
-
-    return reports, restore
-
-
-async def _expect_cancellation[T](task: "asyncio.Task[T]", *, reason: str) -> None:
-    """Await a task that must end cancelled, dropping the traceback it raises.
-
-    The traceback holds the cancelled task's frames, and through them every
-    task those frames referenced; releasing it is what lets a test observe an
-    unretrieved in-flight outcome by collecting in its own window.
-    """
-    try:
-        await task
-    except asyncio.CancelledError as cancellation:
-        assert cancellation.args == (reason,)
-        del cancellation
-    else:
-        pytest.fail("the task did not re-raise the cancellation")
-
-
-def _assert_no_unretrieved_outcome(reports: list[dict[str, object]]) -> None:
-    """Assert no task outcome was left for asyncio to report as never retrieved."""
-    offenders = [
-        report for report in reports if "never retrieved" in str(report.get("message", ""))
-    ]
-    assert not offenders, offenders
 
 
 @pytest.mark.parametrize(
@@ -822,8 +782,8 @@ async def test_cancelled_composition_refunds_inflight_and_completed_acquires(
     fixed_quota = _RecordingRefundBucket(
         "fixed", capacity=4.0, refill_per_second=0.0, release_log=release_log
     )
-    inflight = _GatedAcquireBucket(
-        "inflight", capacity=4.0, refill_per_second=0.0, release_log=release_log
+    inflight = GatedTokenBucket(
+        "inflight", capacity=4.0, refill_per_second=0.0, backend="memory", release_log=release_log
     )
     for primitive in (reservation, fixed_quota, inflight):
         reg.register(primitive)
@@ -837,14 +797,14 @@ async def test_cancelled_composition_refunds_inflight_and_completed_acquires(
             clock=clock,
         )
     )
-    await inflight.acquire_started.wait()
+    await asyncio.wait_for(inflight.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     for _ in range(settlement_cancels):
         acquire_task.cancel("settlement cancel")
         await asyncio.sleep(0)
     inflight.return_gate.set()
-    await _expect_cancellation(acquire_task, reason="composition cancel")
+    await expect_cancellation(acquire_task, reason="composition cancel")
 
     assert release_log == ["inflight", "fixed", "r"]
     assert (await reg.peek("fixed", clock=clock)).tokens_remaining == 4.0
@@ -880,7 +840,7 @@ async def test_cancelled_composition_refunds_inflight_sliding_window_admission(
             clock=clock,
         )
     )
-    await window.acquire_started.wait()
+    await asyncio.wait_for(window.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     window.return_gate.set()
@@ -898,10 +858,11 @@ async def test_cancelled_composition_refunds_inflight_variable_cost_acquire() ->
     release_log: list[str] = []
     # The ref resolves to this statically registered concrete name, reusing it
     # as-is, so the double's committed spend is the one under test.
-    bucket = _GatedAcquireBucket(
+    bucket = GatedTokenBucket(
         "api-per-tenant:acme",
         capacity=10.0,
         refill_per_second=0.0,
+        backend="memory",
         release_log=release_log,
     )
     reg.register(bucket)
@@ -925,7 +886,7 @@ async def test_cancelled_composition_refunds_inflight_variable_cost_acquire() ->
             clock=clock,
         )
     )
-    await bucket.acquire_started.wait()
+    await asyncio.wait_for(bucket.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     bucket.return_gate.set()
@@ -960,7 +921,7 @@ async def test_cancelled_composition_releases_inflight_reservation_lease() -> No
             clock=clock,
         )
     )
-    await reservation.acquire_started.wait()
+    await asyncio.wait_for(reservation.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     reservation.return_gate.set()
@@ -997,12 +958,12 @@ async def test_recovered_reservation_release_keeps_the_lease_fence() -> None:
             clock=clock,
         )
     )
-    await reservation.acquire_started.wait()
+    await asyncio.wait_for(reservation.acquire_started.wait(), timeout=5.0)
     assert isinstance(reservation.acquired_lease, SlotLease)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     reservation.return_gate.set()
-    await reservation.release_started.wait()
+    await asyncio.wait_for(reservation.release_started.wait(), timeout=5.0)
 
     # Let the recovered lease expire and be re-acquired by the same worker
     # before its rollback release lands. An unfenced plain-int release would
@@ -1011,7 +972,7 @@ async def test_recovered_reservation_release_keeps_the_lease_fence() -> None:
     successor_job = new_uuid()
     successor_lease = await reservation.acquire(successor_job, worker_id)
     reservation.release_gate.set()
-    await _expect_cancellation(acquire_task, reason="composition cancel")
+    await expect_cancellation(acquire_task, reason="composition cancel")
 
     slot = reservation.table.get_slot("r", 0)
     assert slot is not None
@@ -1031,8 +992,7 @@ async def test_cancelled_composition_retrieves_inflight_denial_and_rolls_back() 
     reg.register(reservation)
     reg.register(denied)
 
-    reports, restore = _capture_loop_exception_reports()
-    try:
+    async with assert_no_unretrieved_task_outcomes():
         with structlog.testing.capture_logs() as logs:
             acquire_task = asyncio.create_task(
                 reg.acquire_for_actor(
@@ -1043,11 +1003,11 @@ async def test_cancelled_composition_retrieves_inflight_denial_and_rolls_back() 
                     clock=clock,
                 )
             )
-            await denied.acquire_started.wait()
+            await asyncio.wait_for(denied.acquire_started.wait(), timeout=5.0)
             acquire_task.cancel("composition cancel")
             await asyncio.sleep(0)
             denied.return_gate.set()
-            await _expect_cancellation(acquire_task, reason="composition cancel")
+            await expect_cancellation(acquire_task, reason="composition cancel")
 
         assert release_log == ["r"]
         slot = reservation.table.get_slot("r", 0)
@@ -1059,29 +1019,53 @@ async def test_cancelled_composition_retrieves_inflight_denial_and_rolls_back() 
             event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
         ] == []
 
+        # Drop the settled acquire's last reference so an unretrieved outcome
+        # is reported inside this test's window rather than whenever a later
+        # garbage collection happens to collect it.
         assert denied.task is not None and denied.task.done()
         denied.task = None
-        gc.collect()
-        await asyncio.sleep(0)
-        _assert_no_unretrieved_outcome(reports)
-    finally:
-        restore()
 
 
-async def test_cancelled_composition_retrieves_inflight_acquire_error_and_rolls_back() -> None:
-    """An in-flight acquire error is retrieved, not refunded or re-raised."""
+@pytest.mark.parametrize(
+    ("error", "expected_dependency_failures"),
+    [
+        pytest.param(
+            RateLimitDependencyUnavailable(
+                "store unreachable at postgresql://u:supersecret@db/app"
+            ),
+            1,
+            id="store-dependency",
+        ),
+        pytest.param(
+            RuntimeError("unexpected store failure at postgresql://u:supersecret@db/app"),
+            0,
+            id="unexpected-error",
+        ),
+    ],
+)
+async def test_cancelled_composition_retrieves_inflight_acquire_error_and_rolls_back(
+    acquire_dependency_failures_reader: InMemoryMetricReader,
+    refund_failures_reader: InMemoryMetricReader,
+    error: Exception,
+    expected_dependency_failures: int,
+) -> None:
+    """A settled in-flight error is surfaced and classified by dependency family."""
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
     release_log: list[str] = []
     reservation = _RecordingReservation(
         "r", slots=1, lease=timedelta(seconds=10), clock=clock, release_log=release_log
     )
-    failing = _FailedInFlightBucket("failing", capacity=4.0, refill_per_second=1.0)
+    failing = _FailedInFlightBucket(
+        "failing",
+        capacity=4.0,
+        refill_per_second=1.0,
+        error=error,
+    )
     reg.register(reservation)
     reg.register(failing)
 
-    reports, restore = _capture_loop_exception_reports()
-    try:
+    async with assert_no_unretrieved_task_outcomes():
         with structlog.testing.capture_logs() as logs:
             acquire_task = asyncio.create_task(
                 reg.acquire_for_actor(
@@ -1092,33 +1076,58 @@ async def test_cancelled_composition_retrieves_inflight_acquire_error_and_rolls_
                     clock=clock,
                 )
             )
-            await failing.acquire_started.wait()
+            await asyncio.wait_for(failing.acquire_started.wait(), timeout=5.0)
             acquire_task.cancel("composition cancel")
             await asyncio.sleep(0)
             failing.return_gate.set()
-            await _expect_cancellation(acquire_task, reason="composition cancel")
+            await expect_cancellation(acquire_task, reason="composition cancel")
 
         assert release_log == ["r"]
         slot = reservation.table.get_slot("r", 0)
         assert slot is not None
         assert slot.job_id is None
-        # A settled error lost nothing, so it is neither a refund failure nor a
-        # settlement timeout.
+        # The acquire committed before failing, so its spend is unrecoverable:
+        # report that residual without mistaking it for a settlement timeout.
+        assert (await reg.peek("failing", clock=clock)).tokens_remaining == 3.0
         assert [
             event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
         ] == []
+        warnings = [event for event in logs if event.get("log_level") == "warning"]
+        assert len(warnings) == 1, f"expected one redacted warning for settled error, got {logs}"
+        warning = warnings[0]
+        assert "failing" in warning.values()
+        assert type(error).__name__ in warning.values()
+        assert "supersecret" not in str(warning)
 
+        refund_points = counter_data_points(
+            refund_failures_reader, "taskq.ratelimit.refund_failures"
+        )
+        assert len(refund_points) == 1
+        assert refund_points[0].attributes == {
+            "bucket": "failing",
+            "backend": "memory",
+            "error_type": type(error).__name__,
+        }
+
+        dep_points = counter_data_points(
+            acquire_dependency_failures_reader,
+            "taskq.ratelimit.acquire_dependency_failures",
+        )
+        assert len(dep_points) == expected_dependency_failures
+        if expected_dependency_failures:
+            assert dep_points[0].attributes == {"error_type": type(error).__name__}
+
+        # Drop the settled acquire's last reference so an unretrieved outcome
+        # is reported inside this test's window rather than whenever a later
+        # garbage collection happens to collect it.
         assert failing.task is not None and failing.task.done()
         failing.task = None
-        gc.collect()
-        await asyncio.sleep(0)
-        _assert_no_unretrieved_outcome(reports)
-    finally:
-        restore()
 
 
-async def test_acquire_error_propagates_and_rolls_back_without_cancellation() -> None:
-    """The owned-task wrapper preserves an ordinary store error and rollback."""
+async def test_acquire_error_propagates_and_rolls_back_without_cancellation(
+    refund_failures_reader: InMemoryMetricReader,
+) -> None:
+    """An ordinary post-commit error propagates and reports its unrecovered spend."""
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
     release_log: list[str] = []
@@ -1143,6 +1152,14 @@ async def test_acquire_error_propagates_and_rolls_back_without_cancellation() ->
     slot = reservation.table.get_slot("r", 0)
     assert slot is not None
     assert slot.job_id is None
+    assert (await reg.peek("failing", clock=clock)).tokens_remaining == 3.0
+    points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    assert points[0].attributes == {
+        "bucket": "failing",
+        "backend": "memory",
+        "error_type": "RuntimeError",
+    }
 
 
 async def test_cancelled_composition_records_nothing_for_inflight_denied_decision() -> None:
@@ -1177,11 +1194,11 @@ async def test_cancelled_composition_records_nothing_for_inflight_denied_decisio
             clock=clock,
         )
     )
-    await tight.acquire_started.wait()
+    await asyncio.wait_for(tight.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     tight.return_gate.set()
-    await _expect_cancellation(acquire_task, reason="composition cancel")
+    await expect_cancellation(acquire_task, reason="composition cancel")
 
     assert release_log == ["r"]
     slot = reservation.table.get_slot("r", 0)
@@ -1215,8 +1232,7 @@ async def test_cancelled_composition_bounds_and_reports_hung_inflight_acquire(
     for primitive in (reservation, fixed_quota, hung):
         reg.register(primitive)
 
-    reports, restore = _capture_loop_exception_reports()
-    try:
+    async with assert_no_unretrieved_task_outcomes():
         with structlog.testing.capture_logs() as logs:
             acquire_task = asyncio.create_task(
                 reg.acquire_for_actor(
@@ -1227,13 +1243,13 @@ async def test_cancelled_composition_bounds_and_reports_hung_inflight_acquire(
                     clock=clock,
                 )
             )
-            await hung.acquire_started.wait()
+            await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
             acquire_task.cancel("composition cancel")
             await asyncio.sleep(0)
             for _ in range(settlement_cancels):
                 acquire_task.cancel("settlement cancel")
                 await asyncio.sleep(0)
-            await _expect_cancellation(acquire_task, reason="composition cancel")
+            await expect_cancellation(acquire_task, reason="composition cancel")
         assert release_log == ["fixed", "r"]
         assert (await reg.peek("fixed", clock=clock)).tokens_remaining == 4.0
         slot = reservation.table.get_slot("r", 0)
@@ -1250,7 +1266,11 @@ async def test_cancelled_composition_bounds_and_reports_hung_inflight_acquire(
         assert len(timeouts) == 1
         assert timeouts[0]["handle_name"] == "hung"
         assert timeouts[0]["backend"] == "memory"
-        assert timeouts[0]["timeout_seconds"] == 0.02
+        # Settlement drew half the 0.02s envelope (two earlier handles are
+        # already held and must keep the other half for their rollback); the
+        # exact split is pinned by the settlement-split tests below.
+        assert 0.0 <= timeouts[0]["timeout_seconds"] <= 0.01
+        assert timeouts[0]["cleanup_budget_seconds"] == 0.02
         points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
         assert len(points) == 1
         assert points[0].attributes == {
@@ -1264,11 +1284,6 @@ async def test_cancelled_composition_bounds_and_reports_hung_inflight_acquire(
         # later garbage collection happens to collect it.
         assert hung.task is not None and hung.task.done()
         hung.task = None
-        gc.collect()
-        await asyncio.sleep(0)
-        _assert_no_unretrieved_outcome(reports)
-    finally:
-        restore()
 
 
 async def test_rollback_timeout_is_reported_and_controlling_exception_preserved(
@@ -1306,7 +1321,11 @@ async def test_rollback_timeout_is_reported_and_controlling_exception_preserved(
     assert len(failures) == 1
     assert failures[0]["handle_name"] == "hanging"
     assert failures[0]["error_class"] == "TimeoutError"
-    assert failures[0]["timeout_seconds"] == 0.02
+    # The hanging refund drew its proportional slice of the 0.02s envelope
+    # (two handles were held), not the whole envelope: the reservation's
+    # release behind it still gets a real budget.
+    assert 0.0 <= failures[0]["timeout_seconds"] <= 0.01
+    assert failures[0]["cleanup_budget_seconds"] == 0.02
     points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
     assert len(points) == 1
     assert points[0].attributes == {
@@ -1340,12 +1359,15 @@ async def test_release_timeout_is_best_effort_and_siblings_still_release(
     assert len(failures) == 1
     assert failures[0]["handle_name"] == "hanging"
     assert failures[0]["error_class"] == "TimeoutError"
-    assert failures[0]["timeout_seconds"] == 0.02
+    # The hanging release drew its proportional slice of the 0.02s envelope
+    # (two handles to release), leaving the sibling a real budget behind it.
+    assert 0.0 <= failures[0]["timeout_seconds"] <= 0.01
+    assert failures[0]["cleanup_budget_seconds"] == 0.02
     points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
     assert len(points) == 1
     assert points[0].attributes == {
         "bucket": "hanging",
-        "backend": "postgres",
+        "backend": "unknown",
         "error_type": "TimeoutError",
     }
 
@@ -1364,8 +1386,8 @@ async def test_rollback_absorbs_second_cancellation_and_reports_failure(
         "fixed", capacity=4.0, refill_per_second=0.0, release_log=release_log
     )
     failing = _GatedFailRefundBucket("failing", capacity=4.0, refill_per_second=0.0)
-    inflight = _GatedAcquireBucket(
-        "inflight", capacity=4.0, refill_per_second=0.0, release_log=release_log
+    inflight = GatedTokenBucket(
+        "inflight", capacity=4.0, refill_per_second=0.0, backend="memory", release_log=release_log
     )
     for primitive in (reservation, fixed, failing, inflight):
         reg.register(primitive)
@@ -1379,17 +1401,17 @@ async def test_rollback_absorbs_second_cancellation_and_reports_failure(
             clock=clock,
         )
     )
-    await inflight.acquire_started.wait()
+    await asyncio.wait_for(inflight.acquire_started.wait(), timeout=5.0)
     acquire_task.cancel("composition cancel")
     await asyncio.sleep(0)
     inflight.return_gate.set()
-    await failing.release_started.wait()
+    await asyncio.wait_for(failing.release_started.wait(), timeout=5.0)
     acquire_task.cancel("rollback cancel")
     await asyncio.sleep(0)
     assert failing.release_count == 1
     failing.release_gate.set()
     with structlog.testing.capture_logs() as logs:
-        await _expect_cancellation(acquire_task, reason="composition cancel")
+        await expect_cancellation(acquire_task, reason="composition cancel")
 
     assert failing.release_count == 1
     assert release_log == ["inflight", "fixed", "r"]
@@ -1435,7 +1457,7 @@ async def test_cancellation_during_denial_rollback_wins_over_reservation_unavail
             clock=clock,
         )
     )
-    await failing.release_started.wait()
+    await asyncio.wait_for(failing.release_started.wait(), timeout=5.0)
     acquire_task.cancel("shutdown")
     await asyncio.sleep(0)
     failing.release_gate.set()
@@ -1518,11 +1540,10 @@ async def test_release_absorbs_second_cancellation_and_reports_failure(
     sibling = _RecordingHandle("sibling", order)
     handles: list[AcquiredResource] = [sibling, failing]
 
-    reports, restore = _capture_loop_exception_reports()
-    try:
+    async with assert_no_unretrieved_task_outcomes():
         with structlog.testing.capture_logs() as logs:
             release_task = asyncio.create_task(reg.release_for_actor(handles))
-            await failing.release_started.wait()
+            await asyncio.wait_for(failing.release_started.wait(), timeout=5.0)
             release_task.cancel("first cancel")
             await asyncio.sleep(0)
             release_task.cancel("second cancel")
@@ -1545,15 +1566,9 @@ async def test_release_absorbs_second_cancellation_and_reports_failure(
         assert len(points) == 1
         assert points[0].attributes == {
             "bucket": "failing",
-            "backend": "postgres",
+            "backend": "unknown",
             "error_type": "RuntimeError",
         }
-
-        gc.collect()
-        await asyncio.sleep(0)
-        assert not any("never retrieved" in str(report.get("message", "")) for report in reports)
-    finally:
-        restore()
 
 
 async def test_release_propagates_handle_cancellation_after_releasing_siblings(
@@ -1568,7 +1583,7 @@ async def test_release_propagates_handle_cancellation_after_releasing_siblings(
     sibling = _RecordingHandle("sibling", order)
 
     release_task = asyncio.create_task(reg.release_for_actor([sibling, cancelled]))
-    await cancelled.release_started.wait()
+    await asyncio.wait_for(cancelled.release_started.wait(), timeout=5.0)
     cancelled.release_gate.set()
     with pytest.raises(asyncio.CancelledError) as exc_info:
         await release_task
@@ -1592,7 +1607,7 @@ async def test_release_repeated_cancellation_still_reports_timeout_and_releases_
 
     with structlog.testing.capture_logs() as logs:
         release_task = asyncio.create_task(reg.release_for_actor([sibling, hanging]))
-        await hanging.release_started.wait()
+        await asyncio.wait_for(hanging.release_started.wait(), timeout=5.0)
         release_task.cancel("first cancel")
         await asyncio.sleep(0)
         release_task.cancel("second cancel")
@@ -1611,7 +1626,7 @@ async def test_release_repeated_cancellation_still_reports_timeout_and_releases_
     assert len(points) == 1
     assert points[0].attributes == {
         "bucket": "hanging",
-        "backend": "postgres",
+        "backend": "unknown",
         "error_type": "TimeoutError",
     }
 
@@ -1658,7 +1673,7 @@ async def test_release_cancellation_keeps_tokens_spent_and_wakes_reservation_wai
     wake = reg.bucket_release_event("r")
 
     release_task = asyncio.create_task(reg.release_for_actor(handles))
-    await gated.release_started.wait()
+    await asyncio.wait_for(gated.release_started.wait(), timeout=5.0)
     release_task.cancel()
     gated.release_gate.set()
     with pytest.raises(asyncio.CancelledError):
@@ -1673,3 +1688,257 @@ async def test_release_cancellation_keeps_tokens_spent_and_wakes_reservation_wai
     slot = gated.table.get_slot("r", 0)
     assert slot is not None
     assert slot.job_id is None
+
+
+async def test_cancellation_cleanup_budget_does_not_multiply_per_handle(
+    shrink_cleanup_timeout: Callable[[float], None],
+) -> None:
+    """Multi-handle cleanup must share one bounded budget, not N * timeout."""
+    budget = 0.05
+    shrink_cleanup_timeout(budget)
+    reg = RateLimitRegistry()
+    order: list[str] = []
+    handles: list[AcquiredResource] = [_HangingHandle(f"hung-{i}", order) for i in range(6)]
+
+    with structlog.testing.capture_logs():
+        started = monotonic()
+        await reg.release_for_actor(handles)
+        elapsed = monotonic() - started
+
+    assert elapsed < 3 * budget, (
+        f"releasing 6 hung handles took {elapsed:.3f}s against a {budget:.3f}s budget; "
+        "cleanup scaled linearly with handle count instead of sharing a total bound"
+    )
+
+
+@pytest.mark.parametrize(
+    ("held_handles", "expected_settlement_share"),
+    [
+        pytest.param(2, 0.10, id="two-held-reserve-half-for-rollback"),
+        pytest.param(0, 0.20, id="none-held-get-the-whole-envelope"),
+    ],
+)
+async def test_settlement_timeout_reports_its_share_of_the_cleanup_budget(
+    shrink_cleanup_timeout: Callable[[float], None],
+    held_handles: int,
+    expected_settlement_share: float,
+) -> None:
+    """Settlement's timeout line names the slice it actually ran under.
+
+    A composition already holding handles reserves half the shared
+    envelope for their rollback, so its settlement abandons at the halfway
+    mark; a composition holding none gives settlement the whole envelope.
+    ``timeout_seconds`` must report that slice — the two shapes are
+    indistinguishable on the log otherwise — with ``cleanup_budget_seconds``
+    naming the shared envelope both are sliced from.
+    """
+    budget = 0.2
+    shrink_cleanup_timeout(budget)
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    rate_limits = [f"held-{i}" for i in range(held_handles)]
+    for name in rate_limits:
+        reg.register(_token_bucket(name, capacity=4.0, refill=0.0))
+    hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
+    reg.register(hung)
+    rate_limits.append("hung")
+
+    with structlog.testing.capture_logs() as logs:
+        acquire_task = asyncio.create_task(
+            reg.acquire_for_actor(
+                rate_limits=rate_limits,
+                reservations=[],
+                job_id=new_uuid(),
+                worker_id=new_uuid(),
+                clock=clock,
+            )
+        )
+        await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
+        acquire_task.cancel("composition cancel")
+        await asyncio.sleep(0)
+        await expect_cancellation(acquire_task, reason="composition cancel")
+
+    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["handle_name"] == "hung"
+    assert timeouts[0]["timeout_seconds"] == pytest.approx(expected_settlement_share, abs=0.01), (
+        timeouts[0]
+    )
+    assert timeouts[0]["cleanup_budget_seconds"] == budget
+
+
+async def test_settlement_and_rollback_share_one_cleanup_deadline(
+    shrink_cleanup_timeout: Callable[[float], None],
+) -> None:
+    """A hung settlement and the rollback behind it share one deadline.
+
+    An unshared design would hand the rollback its own fresh envelope
+    after settlement spent its half (the single hung handle's slice would
+    be the full budget, and the whole cleanup would run to 1.5x the
+    envelope). The shared carrier must keep the rollback's slice strictly
+    below the full budget and the whole cleanup inside the one envelope.
+    """
+    budget = 0.2
+    shrink_cleanup_timeout(budget)
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    hanging_refund = _HangingRefundBucket(
+        "hanging-refund", capacity=4.0, refill_per_second=1.0, backend="memory"
+    )
+    hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
+    reg.register(hanging_refund)
+    reg.register(hung)
+
+    with structlog.testing.capture_logs() as logs:
+        started = monotonic()
+        acquire_task = asyncio.create_task(
+            reg.acquire_for_actor(
+                rate_limits=["hanging-refund", "hung"],
+                reservations=[],
+                job_id=new_uuid(),
+                worker_id=new_uuid(),
+                clock=clock,
+            )
+        )
+        await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
+        acquire_task.cancel("composition cancel")
+        await asyncio.sleep(0)
+        await expect_cancellation(acquire_task, reason="composition cancel")
+        elapsed = monotonic() - started
+
+    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=0.01), timeouts[0]
+    assert timeouts[0]["cleanup_budget_seconds"] == budget
+
+    failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
+    assert len(failures) == 1
+    assert failures[0]["handle_name"] == "hanging-refund"
+    assert failures[0]["error_class"] == "TimeoutError"
+    # Strictly below the full budget an unshared, freshly started rollback
+    # deadline would grant the single handle: settlement spent its half of
+    # the shared envelope first.
+    assert 0.0 <= failures[0]["timeout_seconds"] <= budget / 2 + 0.01, failures[0]
+    assert failures[0]["cleanup_budget_seconds"] == budget
+    # The whole cleanup (settlement plus rollback) stayed inside the one
+    # envelope; an unshared rollback would run it to ~1.5x.
+    assert elapsed < budget + 0.05, (
+        f"cleanup took {elapsed:.3f}s against a single {budget:.3f}s shared envelope"
+    )
+
+
+async def test_unknown_handle_release_failure_does_not_fabricate_postgres_backend(
+    refund_failures_reader: InMemoryMetricReader,
+) -> None:
+    """An unrecognised AcquiredResource failure reports 'unknown', not 'postgres'."""
+    reg = RateLimitRegistry()
+    order: list[str] = []
+    failing = _GatedFailHandle("custom-handle", order, fail_with=RuntimeError("release failed"))
+    failing.release_gate.set()
+
+    with structlog.testing.capture_logs():
+        await reg.release_for_actor([failing])
+
+    points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    assert points[0].attributes == {
+        "bucket": "custom-handle",
+        "backend": "unknown",
+        "error_type": "RuntimeError",
+    }
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "error"], ids=["timeout", "settled-error"])
+async def test_cancelled_pg_fallback_attributes_postgres_backend(
+    shrink_cleanup_timeout: Callable[[float], None],
+    refund_failures_reader: InMemoryMetricReader,
+    acquire_dependency_failures_reader: InMemoryMetricReader,
+    outcome: str,
+) -> None:
+    """Timeout and error settlement name PG once the fallback is serving."""
+
+    class _FallbackBucket(TokenBucket):
+        """Redis-configured bucket whose PG fallback outcome is test-gated."""
+
+        __slots__ = ("pg_started", "return_gate")
+
+        def __init__(self, name: str) -> None:
+            super().__init__(name, capacity=4.0, refill_per_second=0.0, backend="redis")
+            self.pg_started = asyncio.Event()
+            self.return_gate = asyncio.Event()
+
+        async def _acquire_redis(
+            self, count: float, redis_client: Any, settings: Any
+        ) -> RateLimitDecision:
+            raise RateLimitStoreCorrupt("corrupt redis reply")
+
+        async def _acquire_pg(
+            self,
+            count: float,
+            pg_pool: Any,
+            settings: Any,
+            *,
+            lock_timeout_ms: float | None = None,
+        ) -> RateLimitDecision:
+            self.pg_started.set()
+            if outcome == "error":
+                await self.return_gate.wait()
+                raise RateLimitDependencyUnavailable("postgres fallback unavailable")
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    shrink_cleanup_timeout(0.02)
+    reg = RateLimitRegistry()
+    bucket = _FallbackBucket("fallback-hung")
+    reg.register(bucket)
+    settings = WorkerSettings.load_from_dict(
+        {"rate_limit_pg_fallback_enabled": True}, validate=False
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        acquire_task = asyncio.create_task(
+            reg.acquire_for_actor(
+                rate_limits=["fallback-hung"],
+                reservations=[],
+                job_id=new_uuid(),
+                worker_id=new_uuid(),
+                settings=settings,
+            )
+        )
+        await asyncio.wait_for(bucket.pg_started.wait(), timeout=5.0)
+        acquire_task.cancel("fallback cancel")
+        await asyncio.sleep(0)
+        bucket.return_gate.set()
+        await expect_cancellation(acquire_task, reason="fallback cancel")
+        await asyncio.sleep(0)
+
+    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
+    errors = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-error"]
+    refund_points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+    dependency_points = counter_data_points(
+        acquire_dependency_failures_reader,
+        "taskq.ratelimit.acquire_dependency_failures",
+    )
+    if outcome == "timeout":
+        assert len(timeouts) == 1
+        assert timeouts[0]["backend"] == "postgres"
+        assert errors == []
+        assert len(refund_points) == 1
+        assert refund_points[0].attributes == {
+            "bucket": "fallback-hung",
+            "backend": "postgres",
+            "error_type": "TimeoutError",
+        }
+        assert dependency_points == []
+    else:
+        assert timeouts == []
+        assert len(errors) == 1
+        assert errors[0]["backend"] == "postgres"
+        assert len(refund_points) == 1
+        assert refund_points[0].attributes == {
+            "bucket": "fallback-hung",
+            "backend": "postgres",
+            "error_type": "RateLimitDependencyUnavailable",
+        }
+        assert len(dependency_points) == 1
+        assert dependency_points[0].attributes == {"error_type": "RateLimitDependencyUnavailable"}
