@@ -33,21 +33,21 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import timedelta
-from typing import cast
+from typing import NamedTuple, cast
 from unittest.mock import Mock
 from uuid import UUID
 
 import asyncpg
 import pytest
 
-from taskq._ids import new_base62, new_uuid
+from taskq._ids import new_uuid
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._dispatch_sql import dispatch_batch as dispatch_batch_sql
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.exceptions import SingletonCollisionError
-from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker._leader_sweeps import _stranded_jobs_loop
@@ -109,12 +109,21 @@ class _DetectorDeps:
         return bool(WorkerDeps.leading(cast(WorkerDeps, self)))
 
 
+class _DetectorTick(NamedTuple):
+    """One detector-loop run: the last gauge, its log events, and the
+    (actor, reason)-keyed snapshot behind that gauge."""
+
+    gauge: dict[str, int]
+    events: list[dict[str, object]]
+    by_reason: dict[tuple[str, str], int]
+
+
 async def _run_detector(
     pg_dsn: str, pool: asyncpg.Pool, schema: str, monkeypatch: pytest.MonkeyPatch
-) -> tuple[dict[str, int], list[dict[str, object]]]:
-    """Run the REAL detector loop for a few fast ticks; return the last gauge
-    and every log event the loop emitted (the per-shape warnings are the only
-    surface the per-condition counts and queue names reach)."""
+) -> _DetectorTick:
+    """Run the real detector loop for a few fast ticks and return its last
+    tick (the per-shape warnings are the only surface the per-condition counts
+    and queue names reach)."""
     import structlog.testing
 
     settings = WorkerSettings.load_from_dict(
@@ -135,9 +144,9 @@ async def _run_detector(
     published_by_reason: list[dict[tuple[str, str], int]] = []
 
     def _capture(data: Mapping[tuple[str, str], int]) -> None:
-        # The gauge is keyed (actor, reason); the per-actor total these
-        # attacks assert on is the sum over reasons, and the last
-        # per-reason snapshot is kept for the liveness assertions.
+        # The gauge is keyed (actor, reason); the per-actor total these tests
+        # assert on is the sum over reasons, and the last per-reason snapshot
+        # is returned for the liveness assertions.
         published_by_reason.append(dict(data))
         folded: dict[str, int] = {}
         for (actor, _reason), count in data.items():
@@ -153,21 +162,19 @@ async def _run_detector(
         shutdown.set()
         await asyncio.wait_for(task, timeout=5.0)
     assert published, "detector loop never published a tick"
-    _last_by_reason[0] = published_by_reason[-1]
-    return published[-1], [dict(event) for event in captured]
-
-
-#: The most recent (actor, reason)-keyed gauge snapshot ``_run_detector``
-#: saw, for the tests that assert on the reason label.
-_last_by_reason: list[dict[tuple[str, str], int]] = [{}]
+    return _DetectorTick(
+        gauge=published[-1],
+        events=[dict(event) for event in captured],
+        by_reason=published_by_reason[-1],
+    )
 
 
 async def _run_stranded_detector_once(
     pg_dsn: str, pool: asyncpg.Pool, schema: str, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, int]:
-    """Run the REAL detector loop for a few fast ticks; return the last gauge."""
-    gauge, _events = await _run_detector(pg_dsn, pool, schema, monkeypatch)
-    return gauge
+    """Run the real detector loop for a few fast ticks; return the last gauge."""
+    tick = await _run_detector(pg_dsn, pool, schema, monkeypatch)
+    return tick.gauge
 
 
 async def _seed_strand_shapes(conn: asyncpg.Connection, schema: str) -> tuple[UUID, UUID]:
@@ -208,7 +215,10 @@ async def _seed_strand_shapes(conn: asyncpg.Connection, schema: str) -> tuple[UU
 
 
 async def test_stranded_detector_sees_both_strand_shapes(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The detector must count both dispatch-invisible strand shapes. The
     HISTORICAL BASE under attack counted only the deleted-actor_config
@@ -220,35 +230,29 @@ async def test_stranded_detector_sees_both_strand_shapes(
     `test_stranded_detector_third_leg_root_missing_precedence_and_isolation`
     below - the real tick, the real gauge entry, and the real warning
     event.)"""
-    schema = f"torp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await _seed_strand_shapes(conn, schema)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await _seed_strand_shapes(conn, schema)
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        gauge = await _run_stranded_detector_once(pg_dsn, pool, schema, monkeypatch)
+    gauge = await _run_stranded_detector_once(
+        module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch
+    )
 
-        assert _SHAPE_I_ACTOR in gauge and _SHAPE_II_ACTOR in gauge, (
-            "Contract: the stranded-jobs detector must see every permanently-undispatchable "
-            "pending row (or an equivalent signal must alarm on it). Current behavior violates "
-            f"it: the detector published {gauge!r} - shape (i) (a pending row WITH actor_config "
-            f"on queue {_NO_WORKER_QUEUE!r}, which no worker serves: dispatch's lateral "
-            "annihilates it via `j2.queue = sq.queue_name`, "
-            "src/taskq/backend/_dispatch_sql.py:229, and schedule_to_close NULL keeps the "
-            "deadline sweep off it) is invisible; only shape (ii) (deleted actor_config) is "
-            "counted."
-        )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    assert _SHAPE_I_ACTOR in gauge and _SHAPE_II_ACTOR in gauge, (
+        "Contract: the stranded-jobs detector must see every permanently-undispatchable "
+        "pending row (or an equivalent signal must alarm on it). Current behavior violates "
+        f"it: the detector published {gauge!r} - shape (i) (a pending row WITH actor_config "
+        f"on queue {_NO_WORKER_QUEUE!r}, which no worker serves: dispatch's lateral "
+        "annihilates it via `j2.queue = sq.queue_name`, "
+        "src/taskq/backend/_dispatch_sql.py:229, and schedule_to_close NULL keeps the "
+        "deadline sweep off it) is invisible; only shape (ii) (deleted actor_config) is "
+        "counted."
+    )
 
 
-async def test_stranded_singleton_blocker_refuses_every_enqueue_forever(pg_dsn: str) -> None:
+async def test_stranded_singleton_blocker_refuses_every_enqueue_forever(
+    module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+) -> None:
     """Amplifier evidence: a singleton blocker stranded in the no-exit pending
     cell makes every later enqueue for that actor raise SingletonCollisionError
     with retry_after=None - permanently, because nothing can exit the blocker.
@@ -257,39 +261,33 @@ async def test_stranded_singleton_blocker_refuses_every_enqueue_forever(pg_dsn: 
     with no advisory retry hint (schedule_to_close is NULL, so
     src/taskq/backend/_enqueue.py:550-574 computes retry_after=None).
     """
-    schema = f"torp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        _, shape_ii_job = await _seed_strand_shapes(conn, schema)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    _, shape_ii_job = await _seed_strand_shapes(conn, schema)
 
-        backend = _pool_free_backend(schema)
-        args = make_enqueue_args(actor=_SHAPE_II_ACTOR, metadata={"singleton": True})
+    backend = _pool_free_backend(schema)
+    args = make_enqueue_args(actor=_SHAPE_II_ACTOR, metadata={"singleton": True})
 
-        refusals: list[tuple[UUID | None, object]] = []
-        for _attempt in range(2):
-            with pytest.raises(SingletonCollisionError) as excinfo:
-                await backend.enqueue_with_conn(conn, args)
-            refusals.append((excinfo.value.blocking_job_id, excinfo.value.retry_after))
-            # Space the attempts: the blocker cannot exit between them - no
-            # worker serves its actor (actor_config deleted), the deadline
-            # sweep ignores it (schedule_to_close NULL), and it is not running.
-            await asyncio.sleep(0.05)
+    refusals: list[tuple[UUID | None, object]] = []
+    for _attempt in range(2):
+        with pytest.raises(SingletonCollisionError) as excinfo:
+            await backend.enqueue_with_conn(conn, args)
+        refusals.append((excinfo.value.blocking_job_id, excinfo.value.retry_after))
+        # Space the attempts: the blocker cannot exit between them - no
+        # worker serves its actor (actor_config deleted), the deadline
+        # sweep ignores it (schedule_to_close NULL), and it is not running.
+        await asyncio.sleep(0.05)
 
-        assert all(
-            blocking == shape_ii_job and retry_after is None for blocking, retry_after in refusals
-        ), (
-            "Contract: a singleton refusal must not be permanent - the blocking row must be "
-            "exitable, or the refusal must carry a retry hint. Current behavior violates it: "
-            f"both enqueue attempts (spaced 50ms apart) were refused with blocking_job_id="
-            f"{shape_ii_job!r} (the stranded blocker) and retry_after=None - the blocker sits "
-            f"in the no-exit pending cell (actor_config deleted, schedule_to_close NULL), so "
-            "every enqueue for this actor is refused forever with no advisory hint."
-        )
-    finally:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    assert all(
+        blocking == shape_ii_job and retry_after is None for blocking, retry_after in refusals
+    ), (
+        "Contract: a singleton refusal must not be permanent - the blocking row must be "
+        "exitable, or the refusal must carry a retry hint. Current behavior violates it: "
+        f"both enqueue attempts (spaced 50ms apart) were refused with blocking_job_id="
+        f"{shape_ii_job!r} (the stranded blocker) and retry_after=None - the blocker sits "
+        f"in the no-exit pending cell (actor_config deleted, schedule_to_close NULL), so "
+        "every enqueue for this actor is refused forever with no advisory hint."
+    )
 
 
 # ── The assignment-routed strand shape ───────────────────────────────
@@ -355,7 +353,7 @@ async def _claims(
 
 
 async def test_repended_row_routed_to_an_unserved_queue_is_undispatchable(
-    pg_dsn: str,
+    module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
 ) -> None:
     """A re-pended row whose actor's stored assignment names a queue no
     worker serves can never be claimed, however many consumers run.
@@ -373,45 +371,40 @@ async def test_repended_row_routed_to_an_unserved_queue_is_undispatchable(
     what makes "unclaimable" a statement about the fleet's subscriptions
     rather than about the row being malformed.
     """
-    schema = f"tarq_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        job_id = await _seed_assignment_routed_strand(conn, schema)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    job_id = await _seed_assignment_routed_strand(conn, schema)
 
-        by_label_consumer = await _claims(conn, schema, [_SERVED_LABEL_QUEUE])
-        assert job_id not in by_label_consumer, (
-            "setup expectation: the row's routing queue is the actor's stored "
-            "assignment, so a consumer of the label queue must not claim it"
-        )
+    by_label_consumer = await _claims(conn, schema, [_SERVED_LABEL_QUEUE])
+    assert job_id not in by_label_consumer, (
+        "setup expectation: the row's routing queue is the actor's stored "
+        "assignment, so a consumer of the label queue must not claim it"
+    )
 
-        row = await conn.fetchrow(
-            f'SELECT status, queue FROM "{schema}".jobs WHERE id = $1', job_id
-        )
-        assert row is not None
-        assert row["status"] == "pending", (
-            "the row must still be pending and due after the label consumer's "
-            f"rounds; it is {row['status']!r}"
-        )
-        assert row["queue"] == _SERVED_LABEL_QUEUE, (
-            "the row must still carry the label naming a served queue, which is "
-            "what makes the strand invisible to every label-keyed surface"
-        )
+    row = await conn.fetchrow(f'SELECT status, queue FROM "{schema}".jobs WHERE id = $1', job_id)
+    assert row is not None
+    assert row["status"] == "pending", (
+        "the row must still be pending and due after the label consumer's "
+        f"rounds; it is {row['status']!r}"
+    )
+    assert row["queue"] == _SERVED_LABEL_QUEUE, (
+        "the row must still carry the label naming a served queue, which is "
+        "what makes the strand invisible to every label-keyed surface"
+    )
 
-        by_assignment_consumer = await _claims(conn, schema, [_UNSERVED_ASSIGNMENT_QUEUE])
-        assert job_id in by_assignment_consumer, (
-            "control: a consumer of the actor's stored assignment queue must "
-            "claim the row, proving it is dispatchable work stranded by the "
-            "fleet's subscriptions rather than an unclaimable row"
-        )
-    finally:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    by_assignment_consumer = await _claims(conn, schema, [_UNSERVED_ASSIGNMENT_QUEUE])
+    assert job_id in by_assignment_consumer, (
+        "control: a consumer of the actor's stored assignment queue must "
+        "claim the row, proving it is dispatchable work stranded by the "
+        "fleet's subscriptions rather than an unclaimable row"
+    )
 
 
 async def test_stranded_detector_sees_the_assignment_routed_strand(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The stranded-jobs gauge must count a re-pended row whose actor's
     stored assignment names a queue no worker serves.
@@ -429,31 +422,23 @@ async def test_stranded_detector_sees_the_assignment_routed_strand(
     due, the queue on their label is served, the gauge is zero, and the
     retries never run.
     """
-    schema = f"tarq_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await _seed_assignment_routed_strand(conn, schema)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await _seed_assignment_routed_strand(conn, schema)
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        gauge = await _run_stranded_detector_once(pg_dsn, pool, schema, monkeypatch)
+    gauge = await _run_stranded_detector_once(
+        module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch
+    )
 
-        assert gauge.get(_ASSIGNMENT_ACTOR, 0) >= 1, (
-            "the stranded-jobs gauge must count the re-pended row routed to "
-            f"{_UNSERVED_ASSIGNMENT_QUEUE!r}, which no worker serves; the gauge "
-            f"published {gauge!r}. The detector tests the row's queue LABEL "
-            f"({_SERVED_LABEL_QUEUE!r}, which a live worker does serve) against "
-            "the workers table, but a re-pended row is routed by its actor's "
-            "stored assignment - so the one surface that can see a fleet-wide "
-            "strand reports healthy while the work can never be claimed"
-        )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    assert gauge.get(_ASSIGNMENT_ACTOR, 0) >= 1, (
+        "the stranded-jobs gauge must count the re-pended row routed to "
+        f"{_UNSERVED_ASSIGNMENT_QUEUE!r}, which no worker serves; the gauge "
+        f"published {gauge!r}. The detector tests the row's queue LABEL "
+        f"({_SERVED_LABEL_QUEUE!r}, which a live worker does serve) against "
+        "the workers table, but a re-pended row is routed by its actor's "
+        "stored assignment - so the one surface that can see a fleet-wide "
+        "strand reports healthy while the work can never be claimed"
+    )
 
 
 # ── Per-shape attribution: one row, one category, the right queue name ──────
@@ -466,7 +451,10 @@ _STRAY_UNSERVED_LABEL = "stray-unserved-label-queue"
 
 
 async def test_repend_with_no_actor_config_reports_only_the_config_shape(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A re-pended row whose actor has no config row is one strand, reported
     in the config category alone.
@@ -481,66 +469,60 @@ async def test_repend_with_no_actor_config_reports_only_the_config_shape(
     problem that does not exist while the real cause (seed the actor's
     config row) goes unnamed.
     """
-    schema = f"tshp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await conn.execute(
-            f'INSERT INTO "{schema}".jobs '
-            "(id, actor, queue, payload, max_attempts, retry_kind, status, attempt, "
-            " scheduled_at, started_at, assignment_routed) "
-            "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'pending', 1, "
-            " clock_timestamp(), clock_timestamp(), true)",
-            new_uuid(),
-            _GHOST_ACTOR,
-            _GHOST_LABEL_QUEUE,
-        )
-        # A live worker serving the row's label queue: the strongest form of
-        # the contrast - even with the label served, the NULL-assignment arm
-        # must not report an unserved queue.
-        await conn.execute(
-            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',
-            new_uuid(),
-            "worker-host",
-            4242,
-            [_GHOST_LABEL_QUEUE],
-        )
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, attempt, "
+        " scheduled_at, started_at, assignment_routed) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'pending', 1, "
+        " clock_timestamp(), clock_timestamp(), true)",
+        new_uuid(),
+        _GHOST_ACTOR,
+        _GHOST_LABEL_QUEUE,
+    )
+    # A live worker serving the row's label queue: the strongest form of
+    # the contrast - even with the label served, the NULL-assignment arm
+    # must not report an unserved queue.
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',
+        new_uuid(),
+        "worker-host",
+        4242,
+        [_GHOST_LABEL_QUEUE],
+    )
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        gauge, events = await _run_detector(pg_dsn, pool, schema, monkeypatch)
+    tick = await _run_detector(module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch)
+    gauge, events = tick.gauge, tick.events
 
-        assert gauge.get(_GHOST_ACTOR) == 1, (
-            "the config-missing re-pend is one stranded row and must count once "
-            f"in the gauge; published {gauge!r}"
-        )
-        config_events = [e for e in events if e.get("event") == "stranded-jobs-no-actor-config"]
-        assert [e.get("actor") for e in config_events] == [_GHOST_ACTOR], (
-            "the row must be reported as the missing-config strand exactly once; "
-            f"events={config_events!r}"
-        )
-        assert config_events[0].get("pending_count") == 1
-        unserved_events = [
-            e
-            for e in events
-            if e.get("event") == "stranded-jobs-unserved-queue" and e.get("actor") == _GHOST_ACTOR
-        ]
-        assert unserved_events == [], (
-            "a row stranded for a missing config row must not ALSO be reported as "
-            "an unserved-queue strand - with no config row there is no assignment "
-            f"to test, and its label ({_GHOST_LABEL_QUEUE!r}, served by a live "
-            f"worker) is not its routing queue; events={unserved_events!r}"
-        )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    assert gauge.get(_GHOST_ACTOR) == 1, (
+        "the config-missing re-pend is one stranded row and must count once "
+        f"in the gauge; published {gauge!r}"
+    )
+    config_events = [e for e in events if e.get("event") == "stranded-jobs-no-actor-config"]
+    assert [e.get("actor") for e in config_events] == [_GHOST_ACTOR], (
+        "the row must be reported as the missing-config strand exactly once; "
+        f"events={config_events!r}"
+    )
+    assert config_events[0].get("pending_count") == 1
+    unserved_events = [
+        e
+        for e in events
+        if e.get("event") == "stranded-jobs-unserved-queue" and e.get("actor") == _GHOST_ACTOR
+    ]
+    assert unserved_events == [], (
+        "a row stranded for a missing config row must not ALSO be reported as "
+        "an unserved-queue strand - with no config row there is no assignment "
+        f"to test, and its label ({_GHOST_LABEL_QUEUE!r}, served by a live "
+        f"worker) is not its routing queue; events={unserved_events!r}"
+    )
 
 
 async def test_unserved_event_names_the_queue_dispatch_would_route_by(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The queue an unserved-queue warning names must be the queue dispatch
     would actually route the row by - the queue the detector TESTED.
@@ -553,64 +535,56 @@ async def test_unserved_event_names_the_queue_dispatch_would_route_by(
     the operator to subscribe consumers to a queue that is already served
     - or to retire one that is not the problem.
     """
-    schema = f"tshp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await conn.executemany(
-            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
-            [(_STRAY_ACTOR, _STRAY_SERVED_ASSIGNMENT)],
-        )
-        # The post-move producer stray: label-routed (never re-pended), so
-        # dispatch serves it by its own label - the retired queue.
-        await conn.execute(
-            f'INSERT INTO "{schema}".jobs '
-            "(id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at) "
-            "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'pending', clock_timestamp())",
-            new_uuid(),
-            _STRAY_ACTOR,
-            _STRAY_UNSERVED_LABEL,
-        )
-        await _seed_assignment_routed_strand(conn, schema)
-        # One worker serving the queues that are served in this scenario:
-        # the stray actor's current assignment and the re-pended row's label.
-        await conn.execute(
-            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',
-            new_uuid(),
-            "worker-host",
-            4242,
-            [_STRAY_SERVED_ASSIGNMENT, _SERVED_LABEL_QUEUE],
-        )
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await conn.executemany(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        [(_STRAY_ACTOR, _STRAY_SERVED_ASSIGNMENT)],
+    )
+    # The post-move producer stray: label-routed (never re-pended), so
+    # dispatch serves it by its own label - the retired queue.
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'pending', clock_timestamp())",
+        new_uuid(),
+        _STRAY_ACTOR,
+        _STRAY_UNSERVED_LABEL,
+    )
+    await _seed_assignment_routed_strand(conn, schema)
+    # One worker serving the queues that are served in this scenario:
+    # the stray actor's current assignment and the re-pended row's label.
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',
+        new_uuid(),
+        "worker-host",
+        4242,
+        [_STRAY_SERVED_ASSIGNMENT, _SERVED_LABEL_QUEUE],
+    )
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        _gauge, events = await _run_detector(pg_dsn, pool, schema, monkeypatch)
+    events = (
+        await _run_detector(module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch)
+    ).events
 
-        unserved = {
-            e.get("actor"): e for e in events if e.get("event") == "stranded-jobs-unserved-queue"
-        }
-        stray_event = unserved.get(_STRAY_ACTOR)
-        assert stray_event is not None and stray_event.get("queues") == [_STRAY_UNSERVED_LABEL], (
-            f"the label-routed stray is dispatched by its own label, so the event "
-            f"must name the unserved label {_STRAY_UNSERVED_LABEL!r} - naming the "
-            f"actor's assignment {_STRAY_SERVED_ASSIGNMENT!r} (which a live worker "
-            f"serves) reports the healthy queue as the problem; event={stray_event!r}"
-        )
-        repend_event = unserved.get(_ASSIGNMENT_ACTOR)
-        assert repend_event is not None and repend_event.get("queues") == [
-            _UNSERVED_ASSIGNMENT_QUEUE
-        ], (
-            f"the re-pended row is dispatched by its actor's assignment, so the "
-            f"event must name the unserved assignment {_UNSERVED_ASSIGNMENT_QUEUE!r} "
-            f"- naming the label {_SERVED_LABEL_QUEUE!r} (served) reports the "
-            f"healthy queue as the problem; event={repend_event!r}"
-        )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    unserved = {
+        e.get("actor"): e for e in events if e.get("event") == "stranded-jobs-unserved-queue"
+    }
+    stray_event = unserved.get(_STRAY_ACTOR)
+    assert stray_event is not None and stray_event.get("queues") == [_STRAY_UNSERVED_LABEL], (
+        f"the label-routed stray is dispatched by its own label, so the event "
+        f"must name the unserved label {_STRAY_UNSERVED_LABEL!r} - naming the "
+        f"actor's assignment {_STRAY_SERVED_ASSIGNMENT!r} (which a live worker "
+        f"serves) reports the healthy queue as the problem; event={stray_event!r}"
+    )
+    repend_event = unserved.get(_ASSIGNMENT_ACTOR)
+    assert repend_event is not None and repend_event.get("queues") == [
+        _UNSERVED_ASSIGNMENT_QUEUE
+    ], (
+        f"the re-pended row is dispatched by its actor's assignment, so the "
+        f"event must name the unserved assignment {_UNSERVED_ASSIGNMENT_QUEUE!r} "
+        f"- naming the label {_SERVED_LABEL_QUEUE!r} (served) reports the "
+        f"healthy queue as the problem; event={repend_event!r}"
+    )
 
 
 # ── Liveness: a dead-but-unswept worker row does not serve a queue ──────
@@ -644,108 +618,94 @@ async def _seed_worker(conn: asyncpg.Connection, schema: str, *, seen_ago_secs: 
 
 
 async def test_stale_worker_row_does_not_serve_a_queue(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A worker row whose last_seen_at is older than the liveness window is
     not dispatching; until the stale-worker sweep removes it, the row must
     not hide an unserved queue. The gauge names the reason, and a fresh
     worker on the same queue clears it."""
-    schema = f"torp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await _seed_unserved_queue_job(conn, schema)
-        # admin_worker_liveness_seconds defaults to 30: this row is dead.
-        await _seed_worker(conn, schema, seen_ago_secs=120.0)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await _seed_unserved_queue_job(conn, schema)
+    # admin_worker_liveness_seconds defaults to 30: this row is dead.
+    await _seed_worker(conn, schema, seen_ago_secs=120.0)
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        gauge = await _run_stranded_detector_once(pg_dsn, pool, schema, monkeypatch)
-        assert gauge.get(_SHAPE_I_ACTOR, 0) == 1, (
-            f"a stale worker row must not count as serving {_NO_WORKER_QUEUE!r}; "
-            f"published {gauge!r}"
-        )
-        assert _last_by_reason[0] == {(_SHAPE_I_ACTOR, "unserved_queue"): 1}
+    tick = await _run_detector(module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch)
+    assert tick.gauge.get(_SHAPE_I_ACTOR, 0) == 1, (
+        f"a stale worker row must not count as serving {_NO_WORKER_QUEUE!r}; "
+        f"published {tick.gauge!r}"
+    )
+    assert tick.by_reason == {(_SHAPE_I_ACTOR, "unserved_queue"): 1}
 
-        await _seed_worker(conn, schema, seen_ago_secs=1.0)
-        gauge = await _run_stranded_detector_once(pg_dsn, pool, schema, monkeypatch)
-        assert gauge == {}, f"a live worker serves the queue; published {gauge!r}"
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    await _seed_worker(conn, schema, seen_ago_secs=1.0)
+    tick = await _run_detector(module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch)
+    assert tick.gauge == {}, f"a live worker serves the queue; published {tick.gauge!r}"
 
 
 async def test_queue_depth_loop_samples_live_workers_per_queue(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """taskq.queue.live_workers counts only workers inside the liveness
     window, per subscribed queue, from the same tick as the depth - so a
     queue with depth and no live worker is joinable on ``queue``."""
     from taskq.worker._leader_sweeps import _queue_depth_loop
 
-    schema = f"torp_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        await _seed_unserved_queue_job(conn, schema)
-        await _seed_worker(conn, schema, seen_ago_secs=120.0)  # dead: not counted
-        await conn.execute(
-            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '
-            "VALUES ($1, 'h', 1, $2, clock_timestamp())",
-            new_uuid(),
-            ["default", "reports"],
-        )
-        await conn.execute(
-            f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '
-            "VALUES ($1, 'h', 2, $2, clock_timestamp())",
-            new_uuid(),
-            ["default"],
-        )
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    await _seed_unserved_queue_job(conn, schema)
+    await _seed_worker(conn, schema, seen_ago_secs=120.0)  # dead: not counted
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '
+        "VALUES ($1, 'h', 1, $2, clock_timestamp())",
+        new_uuid(),
+        ["default", "reports"],
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '
+        "VALUES ($1, 'h', 2, $2, clock_timestamp())",
+        new_uuid(),
+        ["default"],
+    )
 
-        settings = WorkerSettings.load_from_dict(
-            {
-                "TASKQ_PG_DSN": pg_dsn,
-                "TASKQ_SCHEMA_NAME": schema,
-                "TASKQ_QUEUE_DEPTH_INTERVAL": "0.05",
-            },
-            validate=False,
-        )
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        ctx = SweepContext(
-            deps=_DetectorDeps(settings, pool),  # type: ignore[arg-type]  # Why: duck-typed WorkerDeps carrying exactly the fields the loop reads.
-            backend=None,  # type: ignore[arg-type]  # Why: the depth loop never touches ctx.backend.
-            clock=SystemClock(),
-            worker_id=new_uuid(),
-        )
-        depths: list[dict[str, int]] = []
-        live: list[dict[str, int]] = []
-        monkeypatch.setattr(
-            "taskq.worker._leader_sweeps.update_queue_depth_cache", lambda d: depths.append(dict(d))
-        )
-        monkeypatch.setattr(
-            "taskq.worker._leader_sweeps.update_queue_live_workers_cache",
-            lambda d: live.append(dict(d)),
-        )
-        shutdown = asyncio.Event()
-        task = asyncio.create_task(_queue_depth_loop(ctx, shutdown))
-        await asyncio.sleep(0.25)
-        shutdown.set()
-        await asyncio.wait_for(task, timeout=5.0)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": module_pg_schema.pg_dsn,
+            "TASKQ_SCHEMA_NAME": schema,
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "0.05",
+        },
+        validate=False,
+    )
+    ctx = SweepContext(
+        deps=_DetectorDeps(settings, module_pg_pool),  # type: ignore[arg-type]  # Why: duck-typed WorkerDeps carrying exactly the fields the loop reads.
+        backend=None,  # type: ignore[arg-type]  # Why: the depth loop never touches ctx.backend.
+        clock=SystemClock(),
+        worker_id=new_uuid(),
+    )
+    depths: list[dict[str, int]] = []
+    live: list[dict[str, int]] = []
+    monkeypatch.setattr(
+        "taskq.worker._leader_sweeps.update_queue_depth_cache", lambda d: depths.append(dict(d))
+    )
+    monkeypatch.setattr(
+        "taskq.worker._leader_sweeps.update_queue_live_workers_cache",
+        lambda d: live.append(dict(d)),
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_queue_depth_loop(ctx, shutdown))
+    await asyncio.sleep(0.25)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=5.0)
 
-        assert depths and depths[-1] == {_NO_WORKER_QUEUE: 1}
-        assert live and live[-1] == {"default": 2, "reports": 1}, (
-            f"the dead worker's {_NO_WORKER_QUEUE!r} subscription must not count; got {live[-1]!r}"
-        )
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    assert depths and depths[-1] == {_NO_WORKER_QUEUE: 1}
+    assert live and live[-1] == {"default": 2, "reports": 1}, (
+        f"the dead worker's {_NO_WORKER_QUEUE!r} subscription must not count; got {live[-1]!r}"
+    )
 
 
 # ── The third leg: workflow_root_missing — one real tick, the full ──────
@@ -896,11 +856,14 @@ async def _seed_third_leg_estate(conn: asyncpg.Connection, schema: str) -> dict[
 
 
 async def test_stranded_detector_third_leg_root_missing_precedence_and_isolation(
-    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round-4 NEW-2: the detector's third leg has a BEHAVIOURAL control —
-    one real detector tick over a real PostgreSQL estate carrying every
-    classification beside the two existing legs:
+    """The detector's third leg is behaviourally controlled here: one real
+    detector tick over a real PostgreSQL estate carrying every classification
+    beside the two existing legs:
 
     * the tick SUCCEEDS (a malformed ``flow_id`` value is isolated by the
       guard BEFORE the uuid cast — the tick never aborts, and the two
@@ -914,61 +877,52 @@ async def test_stranded_detector_third_leg_root_missing_precedence_and_isolation
     * the ``workflow_root_missing`` GAUGE entry and the
       ``stranded-jobs-workflow-root-missing`` WARNING event, with the
       bounded lexicographic flow-id detail naming the affected runs."""
-    schema = f"trml_{new_base62()}".lower()
-    conn = await asyncpg.connect(pg_dsn)
-    pool: asyncpg.Pool | None = None
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(conn, schema=schema)
-        ids = await _seed_third_leg_estate(conn, schema)
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    ids = await _seed_third_leg_estate(conn, schema)
 
-        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-        gauge, events = await _run_detector(pg_dsn, pool, schema, monkeypatch)
+    tick = await _run_detector(module_pg_schema.pg_dsn, module_pg_pool, schema, monkeypatch)
+    gauge, events = tick.gauge, tick.events
 
-        # THE TICK SUCCEEDED: a malformed flow_id never aborted the query.
-        query_failures = [e for e in events if e.get("event") == "stranded-jobs-query-failed"]
-        assert query_failures == [], (
-            f"the malformed flow_id value must be isolated by the cast guard — "
-            f"the tick never aborts: {query_failures}"
-        )
+    # THE TICK SUCCEEDED: a malformed flow_id never aborted the query.
+    query_failures = [e for e in events if e.get("event") == "stranded-jobs-query-failed"]
+    assert query_failures == [], (
+        f"the malformed flow_id value must be isolated by the cast guard — "
+        f"the tick never aborts: {query_failures}"
+    )
 
-        # THE COMPLETE REASON SET — every row owns exactly one reason.
-        assert _last_by_reason[0] == {
-            (_ACTOR_MALFORMED, "no_actor_config"): 1,
-            (_ACTOR_NOCONFIG, "no_actor_config"): 1,
-            (_ACTOR_UNSERVED, "unserved_queue"): 1,
-            (_ACTOR_RM_NOCONFIG, "workflow_root_missing"): 1,
-            (_ACTOR_RM_UNSERVED, "workflow_root_missing"): 1,
-        }, (
-            f"the exact reason set: the malformed flow_id row isolates to "
-            f"no_actor_config, the absent-flow and present-root rows enter "
-            f"nothing, and BOTH root-missing rows classify ONLY "
-            f"workflow_root_missing (the precedence — never a double "
-            f"count); published {_last_by_reason[0]!r}"
-        )
-        # THE GAUGE ENTRY (the reason's own (actor, count) face).
-        assert gauge.get(_ACTOR_RM_NOCONFIG) == 1 and gauge.get(_ACTOR_RM_UNSERVED) == 1, gauge
-        assert _ACTOR_ABSENT not in gauge and _ACTOR_PRESENT not in gauge, gauge
+    # THE COMPLETE REASON SET — every row owns exactly one reason.
+    assert tick.by_reason == {
+        (_ACTOR_MALFORMED, "no_actor_config"): 1,
+        (_ACTOR_NOCONFIG, "no_actor_config"): 1,
+        (_ACTOR_UNSERVED, "unserved_queue"): 1,
+        (_ACTOR_RM_NOCONFIG, "workflow_root_missing"): 1,
+        (_ACTOR_RM_UNSERVED, "workflow_root_missing"): 1,
+    }, (
+        f"the exact reason set: the malformed flow_id row isolates to "
+        f"no_actor_config, the absent-flow and present-root rows enter "
+        f"nothing, and BOTH root-missing rows classify ONLY "
+        f"workflow_root_missing (the precedence — never a double "
+        f"count); published {tick.by_reason!r}"
+    )
+    # THE GAUGE ENTRY (the reason's own (actor, count) face).
+    assert gauge.get(_ACTOR_RM_NOCONFIG) == 1 and gauge.get(_ACTOR_RM_UNSERVED) == 1, gauge
+    assert _ACTOR_ABSENT not in gauge and _ACTOR_PRESENT not in gauge, gauge
 
-        # THE WARNING EVENT: its own kind, the bounded flow-id detail
-        # naming the affected runs.
-        warnings = [e for e in events if e.get("event") == "stranded-jobs-workflow-root-missing"]
-        by_actor = {e.get("actor"): e for e in warnings}
-        assert set(by_actor) == {_ACTOR_RM_NOCONFIG, _ACTOR_RM_UNSERVED}, (
-            f"the root-missing warning fires for exactly the root-missing actors: {warnings}"
-        )
-        for actor in (_ACTOR_RM_NOCONFIG, _ACTOR_RM_UNSERVED):
-            event = by_actor[actor]
-            assert event.get("pending_count") == 1, event
-        missing_flow = ids["missing_flow"]
-        assert set(by_actor[_ACTOR_RM_NOCONFIG].get("flow_ids") or []) == {missing_flow}, by_actor[
-            _ACTOR_RM_NOCONFIG
-        ]
-        assert set(by_actor[_ACTOR_RM_UNSERVED].get("flow_ids") or []) == {missing_flow}, by_actor[
-            _ACTOR_RM_UNSERVED
-        ]
-    finally:
-        if pool is not None:
-            await pool.close()
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await conn.close()
+    # THE WARNING EVENT: its own kind, the bounded flow-id detail
+    # naming the affected runs.
+    warnings = [e for e in events if e.get("event") == "stranded-jobs-workflow-root-missing"]
+    by_actor = {e.get("actor"): e for e in warnings}
+    assert set(by_actor) == {_ACTOR_RM_NOCONFIG, _ACTOR_RM_UNSERVED}, (
+        f"the root-missing warning fires for exactly the root-missing actors: {warnings}"
+    )
+    for actor in (_ACTOR_RM_NOCONFIG, _ACTOR_RM_UNSERVED):
+        event = by_actor[actor]
+        assert event.get("pending_count") == 1, event
+    missing_flow = ids["missing_flow"]
+    assert set(by_actor[_ACTOR_RM_NOCONFIG].get("flow_ids") or []) == {missing_flow}, by_actor[
+        _ACTOR_RM_NOCONFIG
+    ]
+    assert set(by_actor[_ACTOR_RM_UNSERVED].get("flow_ids") or []) == {missing_flow}, by_actor[
+        _ACTOR_RM_UNSERVED
+    ]

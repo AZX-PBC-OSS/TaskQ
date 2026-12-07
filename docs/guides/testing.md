@@ -28,6 +28,7 @@ application code never pulls in test-only helpers.
 9. [Chaos testing](#chaos-testing)
 10. [Property-based testing](#property-based-testing)
 11. [Integration tests](#integration-tests)
+12. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -517,15 +518,25 @@ default loop scopes at `module` (`asyncio_default_fixture_loop_scope` /
 created them, so module-scoped fixtures and the tests consuming them must
 share one loop per module.
 
+`module_pg_schema` migrates a per-module schema. A suite that would rather
+migrate once and clone per module supplies its own `module_pg_schema`
+override; see
+[PostgreSQL template databases](#postgresql-template-databases) for the
+composition and its lifecycle.
+
 For reference, TaskQ's OWN suite (`tests/conftest.py`) defines these
 additional fixtures: they are repo-private, not published:
 
 | Fixture | Scope | Yields | Notes |
 |---|---|---|---|
 | `pg_container` | session | `PostgresContainer` | Postgres 18 Alpine by default (`TASKQ_TEST_PG_IMAGE` overrides, e.g. the CI matrix's 18/19 legs), `max_connections=1000`. |
-| `pg_dsn` | module | `str` | Per-module database on the shared container (worker-qualified hashed name), dropped on module teardown. |
+| `pg_dsn` | module | `str` | Per-module database on the shared container. Modules using `module_pg_schema` get a clone of the invocation's sealed, pre-migrated template (schema `tq_mod`); modules taking raw `pg_dsn` alone get a blank database. Dropped on module teardown. |
 | `settings` | function | `TaskQSettings` | Per-test env via `monkeypatch`, then `TaskQSettings.load()`. |
 | `pg_conn` | function | `asyncpg.Connection` | Drops schema before each test. Prefer `clean_pg_conn`. |
+
+On an externally provisioned cluster (`TASKQ_TEST_PG_DSN`), the invocation's
+last live worker drops the `tq_inv_*` template it built; persistent
+`tq_tpl_*` templates on that cluster are never touched.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 import pytest
@@ -1001,6 +1012,282 @@ An explicit `xdist_group` can express an affinity the injected module group
 cannot: the two `listen` modules share one group because they hold the same
 fixed LISTEN channels on the shared database. Those declarations are
 load-bearing rather than an optimisation, so the hook leaves them alone.
+
+---
+
+## PostgreSQL template databases
+
+Every module that applies the migrations from scratch pays for the whole
+migration set before its first test. `taskq.testing.template` builds that
+schema once in a *template* database, seals it, and clones it per module with
+`CREATE DATABASE ... TEMPLATE`; each clone is already migrated and, when
+requested, seeded, and costs a database copy instead of a migration replay.
+
+The template's name is a fingerprint of everything that determines its
+contents: the migration set with its rendered checksums, the schema name,
+the seeded actor set (when seeding is requested), and an `extra_fingerprint`
+you supply for any additional setup. With the default prefix, the same inputs
+derive the same name in every process and every run, so a cluster that
+already holds the template serves the next run. Changed inputs derive a
+different name, so an existing template can never serve stale contents.
+
+```python
+from taskq.testing.template import migration_fingerprint, template_db_name
+
+print(migration_fingerprint(schema="taskq", seed_default_actors=True))
+print(template_db_name(schema="taskq", seed_default_actors=True))
+```
+
+### Downstream conftest recipe
+
+The published `module_pg_schema` hashes a per-module schema name and calls
+`apply_pending`. A suite that clones a pre-migrated database overrides it with
+the schema the template already carries, and keeps `clean_pg_conn` for the
+per-test reset. Set `TASKQ_TEST_PG_DSN` to the administrative URI and
+`TASKQ_TEST_RUN_TOKEN` to a fresh, invocation-unique value inherited by every
+xdist worker; the value may be arbitrary text because the recipe hashes it:
+
+```python no-exec — not executed: a complete conftest.py file, not a fragment
+from __future__ import annotations
+
+import hashlib
+import os
+from collections.abc import AsyncIterator
+
+import asyncpg
+import pytest
+import pytest_asyncio
+
+from taskq.testing.fixtures import ModulePgSchema, clean_pg_conn  # noqa: F401  # re-exported for test modules
+from taskq.testing.template import (
+    create_migrated_scratch_db,
+    drop_scratch_db,
+    drop_template_db,
+    template_db_name,
+)
+
+ADMIN_DSN = os.environ["TASKQ_TEST_PG_DSN"]
+# Hash the arbitrary per-run token into a bounded identifier component. Each
+# xdist worker owns a distinct template and scratch namespace, so its session
+# teardown cannot drop databases another worker is still using.
+RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
+TEMPLATE_SCHEMA = "taskq"
+EXTRA_FINGERPRINT = "downstream-recipe-pg-trgm-v1"
+
+
+@pytest.fixture(scope="session")
+def template_prefix(request: pytest.FixtureRequest) -> str:
+    worker_input = getattr(request.config, "workerinput", {})
+    worker_id = worker_input.get("workerid", "master")
+    return f"tq_recipe_{RUN_TOKEN}_{worker_id}_"
+
+
+def _scratch_db_name(module_name: str, template_prefix: str) -> str:
+    module_digest = hashlib.sha256(f"{template_prefix}:{module_name}".encode()).hexdigest()[:12]
+    return f"tq_sc_{RUN_TOKEN}_{module_digest}"
+
+
+async def _install_pg_trgm(conn: asyncpg.Connection, schema: str) -> None:
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+
+
+@pytest_asyncio.fixture(scope="module")
+async def module_pg_schema(
+    request: pytest.FixtureRequest, template_prefix: str
+) -> AsyncIterator[ModulePgSchema]:
+    db_name = _scratch_db_name(request.module.__name__, template_prefix)
+    dsn = await create_migrated_scratch_db(
+        ADMIN_DSN,
+        db_name,
+        schema=TEMPLATE_SCHEMA,
+        seed_default_actors=True,
+        template_prefix=template_prefix,
+        extra_setup=_install_pg_trgm,
+        extra_fingerprint=EXTRA_FINGERPRINT,
+    )
+    try:
+        yield ModulePgSchema(schema_name=TEMPLATE_SCHEMA, pg_dsn=dsn)
+    finally:
+        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
+
+
+@pytest_asyncio.fixture(scope="session", autouse=True, loop_scope="session")
+async def prune_invocation_template(template_prefix: str) -> AsyncIterator[None]:
+    yield
+    await drop_template_db(
+        ADMIN_DSN,
+        template_db_name(
+            schema=TEMPLATE_SCHEMA,
+            seed_default_actors=True,
+            prefix=template_prefix,
+            extra_fingerprint=EXTRA_FINGERPRINT,
+        ),
+        expected_prefix=template_prefix,
+    )
+```
+
+The override yields the published `ModulePgSchema`, so every fixture built on
+it (`clean_pg_conn`, `module_pg_pool`, `module_jobs_app`, ...) keeps working
+unchanged. Fixtures that request `pg_dsn` directly (`jobs_app`,
+`backend_pair`) still need a `pg_dsn` provider of your own; point it at the
+clone or at a database you provision separately. `clean_pg_conn` truncates
+TaskQ's tables and reseeds `DEFAULT_ACTORS` before each test; tables your own
+`extra_setup` adds are yours to reset. The scratch database name is
+caller-owned and must not start with a protected template prefix:
+`create_migrated_scratch_db` refuses a `db_name` in the configured
+`template_prefix` namespace *and* in the persistent `tq_tpl_` namespace
+(`DEFAULT_TEMPLATE_PREFIX`) alike, while `drop_scratch_db` always protects
+`DEFAULT_TEMPLATE_PREFIX` in addition to any caller-supplied
+`protected_prefixes` — the recipe's `protected_prefixes=(template_prefix,)`
+extends, never replaces, persistent-template protection, and a bare string
+passed as `protected_prefixes` is rejected as a `TypeError`.
+`drop_scratch_db` also refuses built-in databases, the connection's own
+database, and any database marked as a template. `template_db_name` appends
+a 32-character fingerprint, so the prefix must leave room inside
+PostgreSQL's 63-byte identifier limit; an over-long name is rejected rather
+than truncated. `tests/test_testing_template_downstream_recipe.py` runs this
+composition as an isolated downstream pytest project, including the teardown
+assertions.
+
+Read the recipe's pieces separately:
+
+* `create_migrated_scratch_db` ensures the template, clones it into
+  `db_name`, and returns a DSN for the clone that preserves every other part
+  of `admin_dsn` (credentials, multi-host list, port, SSL/query parameters).
+  A clone that collides with a live session on the template is retried
+  boundedly on SQLSTATE 55006; foreign sessions are never terminated.
+* `drop_scratch_db` is the clone's teardown, safe to repeat.
+* `drop_template_db` is the template's teardown. It clears `IS_TEMPLATE`
+  before dropping so a sealed template can be removed, and it refuses a name
+  that does not start with `expected_prefix`. If the drop statement itself
+  fails, a template that was sealed is re-sealed best effort (a restore
+  failure is logged, never raised), so a transient failure cannot leave an
+  intact template looking like a crashed partial build.
+
+### `extra_setup` and `extra_fingerprint`
+
+`extra_setup` runs on the template connection after the migrations and
+before sealing, so its effect ships inside every clone:
+
+```python no-exec — not executed: the body of the extra_setup callback passed to module_pg_schema above
+async def install_extensions(conn: asyncpg.Connection, schema: str) -> None:
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+```
+
+The callback must be deterministic - no wall-clock stamps, random
+identifiers, or connection-specific state - and must not close or keep the
+connection it is handed. Its inputs belong in `extra_fingerprint`: the helper
+cannot verify contents, so a changed setup without a changed fingerprint
+silently reuses the older template. Bump the fingerprint whenever the setup
+changes. The callback runs as the role in `admin_dsn`, so creating an
+extension needs a role the test cluster allows to do so.
+
+PostgreSQL copies a template's in-database objects and their ACLs, not its
+database-level state:
+
+* `ALTER DATABASE ... SET` settings and database-level `GRANT`s are **not**
+  copied from the template. Re-apply them in the clone's setup.
+* Schema ownership and in-database grants **do** travel with the template. A
+  template meant for a second role must grant that role access inside
+  `extra_setup`, and the grant belongs in the fingerprint.
+* Roles and tablespaces are cluster-wide, so clones share them.
+
+### DSN and lock scope
+
+`admin_dsn` must be a PostgreSQL URI pointing at a *direct* connection. A
+transaction-mode pooler may move consecutive statements onto different
+sessions, which breaks the session advisory lock, `CREATE DATABASE`, and the
+template seal; use the database's own address. The URI needs a network host
+(`postgresql://user:pass@host:5432/postgres`); a host-less socket form is
+rejected even though the driver could dial it, and so is a socket path in any
+host of a multi-host list - the driver dials each fallback in turn.
+
+PostgreSQL scopes session advisory locks to the database the session is
+connected to. Every process that shares templates must therefore pass an
+`admin_dsn` for the **same** database on the cluster - a cluster's `postgres`
+database is the natural choice. Two first builds issued from different
+databases of one cluster are not serialised; the sealed template they produce
+remains reusable.
+
+Every entry point that takes the template build lock
+(`ensure_migrated_template_db`, `create_migrated_scratch_db` through it, and
+`drop_template_db`) bounds its work two ways: `lock_timeout_secs` bounds the
+wait for the lock, and `operation_timeout_secs` bounds every connection and
+statement — connect, build, clone, drop. `create_migrated_scratch_db` and
+`ensure_migrated_template_db` expose both knobs (both default to 120 s);
+`drop_template_db` exposes both with shorter teardown defaults
+(`lock_timeout_secs=60.0`, `operation_timeout_secs=30.0`), and
+`drop_scratch_db` takes no lock and exposes only `operation_timeout_secs`.
+Because the lock wait runs as a statement on the admin connection, the
+effective wait bound is `min(lock_timeout_secs, operation_timeout_secs)`: a
+slow-migration build that raises `operation_timeout_secs` does not extend the
+lock wait, and a caller that wants to fail fast on contention lowers
+`lock_timeout_secs` on its own.
+
+### Reuse, pruning, and WAL volume
+
+The recipe above is *invocation-scoped*: the run token qualifies the template
+name, the xdist worker id gives each worker its own template and scratch
+namespace, and each worker's session teardown removes only what that worker
+built. That is the right default for an ephemeral cluster or when several runs
+share one cluster.
+
+A *persistent* deployment instead keeps the default `tq_tpl_` prefix and
+omits the session prune, so every run reuses one sealed template per
+fingerprint. Templates then accumulate one database per distinct fingerprint;
+prune the ones you no longer need explicitly:
+
+```python no-exec — not executed: fragment; list and prune stale templates with your own policy
+from taskq.testing.template import DEFAULT_TEMPLATE_PREFIX, drop_template_db
+
+await drop_template_db(
+    admin_dsn,
+    "tq_tpl_0123456789abcdef0123456789abcdef",
+    expected_prefix=DEFAULT_TEMPLATE_PREFIX,
+)
+```
+
+Size the disk and WAL budget on a persistent cluster. PostgreSQL 18's
+`CREATE DATABASE ... TEMPLATE` defaults to `STRATEGY = WAL_LOG`, which writes
+the template's blocks to the write-ahead log. That is what lets concurrent
+clones proceed without a checkpoint or clone-wide serialisation, and it means
+each clone writes roughly the template's size to WAL. With archiving or
+replication slots configured, that traffic is part of the cluster's WAL
+volume, not a read-only copy.
+
+### Process-local caches keyed by schema
+
+Cloned databases in one pytest process usually share one schema name, so
+process-global caches keyed by schema name can outlive the database they
+describe. The workflow engine keeps two: the emit sweep cursor and the emit
+capability verdict, both keyed by schema. TaskQ's own suite clears them at
+module boundaries for exactly this reason. If your suite runs workflow code
+across modules, either give each cloned database a schema name of its own
+(which means one template per name) or clear the schema-keyed caches between
+modules the way TaskQ's harness does; reusing one schema name across cloned
+databases is safe only while nothing in the process remembers it.
+
+### TimescaleDB
+
+A template built with TimescaleDB and cloned by this helper works, including
+concurrent clones and hypertables. One requirement: TimescaleDB starts a
+background worker session in every database that carries the extension, and
+a template must have no other session when it is cloned. Keep the workers
+out of the template by setting the database-level `timescaledb.restoring`
+setting **before** `CREATE EXTENSION` in `extra_setup`:
+
+```python no-exec — not executed: the TimescaleDB arm of an extra_setup callback
+async def install_timescale(conn: asyncpg.Connection, schema: str) -> None:
+    await conn.execute(
+        "DO $$ BEGIN EXECUTE format("
+        "'ALTER DATABASE %I SET timescaledb.restoring = on', current_database()); END $$"
+    )
+    await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+```
+
+The setting is not copied to clones, so they run with normal background
+workers. Verified against the pinned `timescale/timescaledb:2.32.1-pg18`
+image; see `tests/test_testing_template.py` for the live case.
 
 ---
 

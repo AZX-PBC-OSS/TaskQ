@@ -36,12 +36,15 @@ to ``tests/web_admin/``.
 import asyncio
 import contextlib
 import glob
+import hashlib
 import inspect
 import os
 import signal
 import sys
+import threading
+import time
 import types
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -127,6 +130,13 @@ from taskq.testing.pg import (
 from taskq.testing.settings import (
     make_integration_settings,
     make_integration_settings_dict,
+)
+from taskq.testing.template import (
+    DEFAULT_TEMPLATE_PREFIX,
+    create_migrated_scratch_db,
+    drop_scratch_db,
+    drop_template_db,
+    template_db_name,
 )
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.health import HealthServer
@@ -1193,7 +1203,8 @@ def pg_container(
     ``TASKQ_TEST_PG_DSN`` (set): the container boot is SKIPPED and this DSN
     is used as-is - the local dev loop's own warm cluster. Per-module
     databases are still created and dropped on it (the caller owns the
-    cluster's lifecycle).
+    cluster's lifecycle), and this invocation's template database is dropped
+    by its last live worker.
     """
     # The local dev loop's override (build-protocol §7b: the dev loop is
     # local): an externally-provisioned cluster (e.g. the phase worktree's
@@ -1202,19 +1213,10 @@ def pg_container(
     # (CI, the plain dev run), the shared per-invocation pair boots below.
     external_dsn = os.environ.get("TASKQ_TEST_PG_DSN")
     if external_dsn:
-        from filelock import FileLock
-
-        state_dir = invocation_state_dir(tmp_path_factory)
-        holder_key = f"pg-template:{_template_db_name(state_dir)}"
-        lock = FileLock(str(state_dir / _PG_TEMPLATE_LOCK_FILENAME))
-        with lock:
-            claim_container_holders((holder_key,), state_dir=state_dir)
-        try:
-            yield _PgContainerShim(dsn=external_dsn)
-        finally:
-            with lock:
-                if release_container_holders((holder_key,), state_dir=state_dir):
-                    _cleanup_template_db_locked(external_dsn, state_dir)
+        with _external_pg_container(
+            external_dsn, invocation_state_dir(tmp_path_factory)
+        ) as container:
+            yield container
         return
     skip_test_without_docker()
     with shared_service_pair(invocation_state_dir(tmp_path_factory)) as services:
@@ -1240,56 +1242,87 @@ def _module_db_name(request: pytest.FixtureRequest) -> str:
     the pair is per-invocation and other invocations' names live in other
     clusters), sized well under PostgreSQL's 63-char identifier limit.
     """
-    import hashlib
-
     token = run_isolation_token()
     full = request.module.__name__.replace(".", "_").replace("/", "_").lower()
     return "tq_db_" + hashlib.md5(f"{token}_{full}".encode()).hexdigest()[:12]  # noqa: S324 # Why: non-cryptographic hash for test database naming; collisions across ~100 modules are negligible.
 
 
-def _pg_admin(base_dsn: str, *statements: str) -> None:
-    """Run admin statements (CREATE/DROP DATABASE) against the container.
+#: Grace on top of an operation's own bound before the private thread is
+#: declared wedged. The bound below cancels the work; this only catches a
+#: thread that cannot even reach its own cancellation point.
+_THREAD_JOIN_GRACE_SECS = 10.0
 
-    Uses a private event loop on a private thread: sync fixtures may be
-    requested from inside an already-running loop (pytest-asyncio drives
-    async fixtures/tests via ``asyncio.Runner`` in the main thread), so
-    creating a loop in the calling thread is not safe - a fresh thread
-    has no such constraint. asyncpg is the only PG driver installed.
+#: Bound on each admin/template operation a sync fixture runs on its private
+#: loop. A hang guard, not a performance budget: a ``DROP DATABASE ... WITH
+#: (FORCE)`` queued behind parallel modules' teardowns on a CPU-starved CI
+#: runner has exceeded 30s, and the template helper's own lock and statement
+#: bounds are 120s, so this has to sit above them for their diagnosis to win.
+_PG_OPERATION_TIMEOUT_SECS = 180.0
+
+#: Bound on the one-shot clock-divergence read at container start. A broken
+#: container should report itself in seconds rather than stall session setup
+#: for the length of an admin operation's budget.
+_PG_CLOCK_READ_TIMEOUT_SECS = 30.0
+
+
+def _run_on_private_loop[T](
+    operation: Callable[[], Awaitable[T]], *, timeout_secs: float, what: str
+) -> T:
+    """Run one async database operation to completion on a private thread.
+
+    Sync fixtures may be requested from inside an already-running loop
+    (pytest-asyncio drives async fixtures/tests via ``asyncio.Runner`` in the
+    main thread), so creating a loop in the calling thread is not safe - a
+    fresh thread has no such constraint. ``timeout_secs`` bounds the
+    operation; a timeout that arrives without a message of its own is named
+    here with *what* ran out of time.
     """
-    import asyncio
-    import threading
-
+    result: list[T] = []
     error: list[BaseException] = []
 
     def _target() -> None:
         async def _go() -> None:
-            conn = await asyncpg.connect(base_dsn)
-            try:
-                for stmt in statements:
-                    await conn.execute(stmt)
-            finally:
-                await conn.close()
+            async with asyncio.timeout(timeout_secs):
+                result.append(await operation())
 
         try:
             asyncio.run(_go())
+        except TimeoutError as exc:
+            # Why: asyncio.timeout's own TimeoutError carries no message, so an
+            # anonymous expiry is named here and a deeper timeout keeps its own
+            # diagnosis and traceback.
+            error.append(
+                exc if str(exc) else TimeoutError(f"{what} timed out after {timeout_secs:g}s")
+            )
         except BaseException as exc:  # Why: re-raised in the calling thread below.
             error.append(exc)
 
-    t = threading.Thread(target=_target, daemon=True)
-    t.start()
-    # Why: a hang guard, not a performance budget. The 30s first tried here
-    # failed four module teardowns on one congested CI runner - a
-    # ``drop database ... with (force)`` against the shared container,
-    # queued behind parallel modules' teardowns under CPU starvation, took
-    # longer than 30s to land (the daemon thread completes it regardless;
-    # the TimeoutError poisoned the leg). A true hang - a dead container
-    # the connect can never finish against - still errors, just later, and
-    # the job-level timeout bounds the leg either way.
-    t.join(timeout=120)
-    if t.is_alive():
-        raise TimeoutError(f"database admin timed out: {statements!r}")
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_secs + _THREAD_JOIN_GRACE_SECS)
+    if thread.is_alive():
+        raise TimeoutError(f"{what} timed out after {timeout_secs:g}s")
     if error:
         raise error[0]
+    return result[0]
+
+
+def _pg_admin(base_dsn: str, *statements: str) -> None:
+    """Run admin statements (CREATE/DROP DATABASE) against the cluster."""
+
+    async def _run() -> None:
+        conn = await asyncpg.connect(base_dsn)
+        try:
+            for stmt in statements:
+                await conn.execute(stmt)
+        finally:
+            await conn.close()
+
+    _run_on_private_loop(
+        _run,
+        timeout_secs=_PG_OPERATION_TIMEOUT_SECS,
+        what=f"database admin {statements!r}",
+    )
 
 
 def _pg_clock_delta(base_dsn: str) -> float:
@@ -1298,42 +1331,27 @@ def _pg_clock_delta(base_dsn: str) -> float:
     Read once at container startup so divergence is attributed loudly
     instead of silently corrupting wall-clock comparisons: the two clocks
     are independent and can diverge or step (VM pause/resume and NTP drift
-    are common causes). Same private-thread pattern as ``_pg_admin``.
+    are common causes).
 
     One-shot diagnostic, not a guard: it cannot see divergence that begins
     after session start (a mid-run VM pause steps the clocks with no
     follow-up probe) - same-statement single-domain comparisons (this
     suite's timing tests) are unaffected either way.
     """
-    import asyncio
-    import threading
-    import time
 
-    result: list[float] = []
-    error: list[BaseException] = []
-
-    def _target() -> None:
-        async def _go() -> None:
-            conn = await asyncpg.connect(base_dsn)
-            try:
-                pg_epoch = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())")
-            finally:
-                await conn.close()
-            result.append(float(pg_epoch) - time.time())
-
+    async def _read() -> float:
+        conn = await asyncpg.connect(base_dsn)
         try:
-            asyncio.run(_go())
-        except BaseException as exc:  # Why: re-raised in the calling thread below.
-            error.append(exc)
+            pg_epoch = await conn.fetchval("SELECT EXTRACT(EPOCH FROM clock_timestamp())")
+        finally:
+            await conn.close()
+        return float(pg_epoch) - time.time()
 
-    t = threading.Thread(target=_target, daemon=True)
-    t.start()
-    t.join(timeout=30)
-    if t.is_alive():
-        raise TimeoutError("clock-divergence probe timed out")
-    if error:
-        raise error[0]
-    return result[0]
+    return _run_on_private_loop(
+        _read,
+        timeout_secs=_PG_CLOCK_READ_TIMEOUT_SECS,
+        what="database clock read",
+    )
 
 
 #: Fixed schema name pre-migrated inside the per-invocation Postgres template
@@ -1345,8 +1363,15 @@ def _pg_clock_delta(base_dsn: str) -> float:
 #: ``_IDENT_RE``, and leaves ``schema_name[:-2] + "_b"`` (``"tq_m_b"``)
 #: distinct and valid for two-schema isolation tests.
 _PG_TEMPLATE_SCHEMA = "tq_mod"
+
+#: Hex chars of the invocation digest qualifying template names. Sixteen prefix
+#: bytes plus the helper's 32-char fingerprint stay well under PostgreSQL's
+#: 63-byte identifier limit.
+_INVOCATION_TEMPLATE_TOKEN_CHARS = 8
+
+#: Serialises an external worker's claim with the last holder's release+drop.
+#: Template builds and clone retries stay in ``taskq.testing.template``.
 _PG_TEMPLATE_LOCK_FILENAME = "pg_template.lock"
-_PG_TEMPLATE_READY_FILENAME = "pg_template.ready"
 _PG_TEMPLATE_TOUCHED_FILENAME = "pg_template.touched"
 
 #: Set on the module node's stash by ``pg_dsn`` as ``(module_dsn, schema_name)``
@@ -1358,34 +1383,99 @@ def _replace_dsn_database(dsn: str, db_name: str) -> str:
     """Return *dsn* with its database path segment replaced by *db_name*.
 
     Preserves scheme, credentials, host, port, query parameters (such as
-    ``?sslmode=require``), and fragment.
+    ``?sslmode=require``), and fragment. Used for the blank per-module
+    database this conftest creates itself; a template clone's DSN comes back
+    from ``create_migrated_scratch_db``.
     """
     parts = urlsplit(dsn)
     return urlunsplit(parts._replace(path=f"/{db_name}"))
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Write *text* via a PID-unique sibling temp file and ``os.replace``."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+def _invocation_template_prefix(state_dir: Path) -> str:
+    """Prefix qualifying this invocation's template database names.
 
-
-def _template_db_name(state_dir: Path) -> str:
-    """Derive a per-invocation Postgres template database name.
-
-    Hashed from the per-invocation state directory (shared across all xdist
-    workers of one invocation, distinct across overlapping invocations and
-    subprocess pytest runs), bounded well under PostgreSQL's 63-char limit.
+    Digested from the invocation's state directory - shared by every xdist
+    worker of one invocation, distinct across concurrent invocations and
+    subprocess pytest runs - so an external cluster's teardown drops this
+    invocation's template and never a persistent ``tq_tpl_*`` template that a
+    downstream suite reuses.
     """
-    import hashlib
+    token = hashlib.sha256(str(state_dir).encode()).hexdigest()[:_INVOCATION_TEMPLATE_TOKEN_CHARS]
+    return f"tq_inv_{token}_"
 
-    return "tq_tpl_" + hashlib.md5(str(state_dir).encode()).hexdigest()[:12]  # noqa: S324  # Why: non-cryptographic hash for test template database naming; collisions across concurrent invocations are negligible.
+
+def _invocation_template_db(state_dir: Path) -> str:
+    """Name of the invocation's migrated template database for ``tq_mod``."""
+    return template_db_name(
+        schema=_PG_TEMPLATE_SCHEMA,
+        seed_default_actors=True,
+        prefix=_invocation_template_prefix(state_dir),
+    )
+
+
+def _template_holder_key(tpl_db: str) -> str:
+    """Holder-registry key for one invocation's template database."""
+    return f"pg-template:{tpl_db}"
+
+
+def _claim_invocation_template(state_dir: Path) -> str:
+    """Register this worker as a holder of the invocation's template database.
+
+    Returns the template's name. The registry keeps the drop invocation-scoped:
+    only the last live worker of the invocation removes what the invocation
+    built on a cluster it does not own.
+    """
+    tpl_db = _invocation_template_db(state_dir)
+    claim_container_holders((_template_holder_key(tpl_db),), state_dir=state_dir)
+    return tpl_db
+
+
+def _release_invocation_template(base_dsn: str, state_dir: Path, tpl_db: str) -> bool:
+    """Drop the invocation's template database once its last worker exits.
+
+    Returns whether this caller was the last holder. ``expected_prefix`` keeps
+    the drop inside this invocation: a persistent ``tq_tpl_*`` template, or
+    another invocation's, is never touched.
+    """
+    if not release_container_holders((_template_holder_key(tpl_db),), state_dir=state_dir):
+        return False
+    touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
+    if not touched_path.exists():
+        # A raw-only run never acquired a template. In particular, its supported
+        # socket DSN must not reach the template helper's network-only validation.
+        return True
+    _run_on_private_loop(
+        lambda: drop_template_db(
+            base_dsn, tpl_db, expected_prefix=_invocation_template_prefix(state_dir)
+        ),
+        timeout_secs=_PG_OPERATION_TIMEOUT_SECS,
+        what=f"template database teardown for {tpl_db!r}",
+    )
+    touched_path.unlink(missing_ok=True)
+    return True
+
+
+@contextlib.contextmanager
+def _external_pg_container(dsn: str, state_dir: Path) -> Generator[_PgContainerShim, None, None]:
+    """Use an externally provisioned cluster for the length of one invocation.
+
+    The cluster's lifecycle belongs to the caller (``TASKQ_TEST_PG_DSN``), so
+    this worker only registers as a holder of the invocation's template
+    database; the invocation's last live worker drops that template on the way
+    out, leaving every other database on the cluster alone.
+    """
+    from filelock import FileLock
+
+    lock = FileLock(str(state_dir / _PG_TEMPLATE_LOCK_FILENAME))
+    with lock:
+        tpl_db = _claim_invocation_template(state_dir)
+    try:
+        yield _PgContainerShim(dsn=dsn)
+    finally:
+        # A claim must not land after the registry says "last holder" but before
+        # its drop: that new worker would have its template removed underneath it.
+        with lock:
+            _release_invocation_template(dsn, state_dir, tpl_db)
 
 
 def _module_uses_pg_schema(request: pytest.FixtureRequest) -> bool:
@@ -1405,158 +1495,47 @@ def _module_uses_pg_schema(request: pytest.FixtureRequest) -> bool:
     )
 
 
-def _create_module_db_from_template(
-    base_dsn: str,
-    db_name: str,
-    state_dir: Path,
-) -> None:
-    """Ensure the invocation's pre-migrated template DB exists, then clone it.
+def _create_module_db_from_template(base_dsn: str, db_name: str, state_dir: Path) -> str:
+    """Clone the invocation's sealed template database into the module database.
 
-    Both one-time template initialization and ``CREATE DATABASE ... TEMPLATE``
-    cloning are serialized under a per-invocation ``FileLock`` so parallel
-    xdist workers never hit PostgreSQL's ``ObjectInUseError (55006)`` from
-    concurrent template reads or an in-flight migration connection.
+    The invocation's template is built once from pristine ``template0`` and
+    sealed (``IS_TEMPLATE``, connections disallowed), so any clone of it is
+    complete with it and costs a ``CREATE DATABASE`` instead of a full
+    migration replay per module. The scratch target is cleared first: a run
+    interrupted against an external cluster can leave the module's database
+    behind, and the template helper never drops an existing target.
     """
-    import threading
-    import time
+    prefix = _invocation_template_prefix(state_dir)
+    protected_prefixes = (DEFAULT_TEMPLATE_PREFIX, prefix)
+    # Record intent before building so the last external worker cleans up even
+    # if the build is interrupted; raw-only runs have no template to prune.
+    (state_dir / _PG_TEMPLATE_TOUCHED_FILENAME).touch()
 
-    from filelock import FileLock
+    async def _setup() -> str:
+        await drop_scratch_db(base_dsn, db_name, protected_prefixes=protected_prefixes)
+        return await create_migrated_scratch_db(
+            base_dsn,
+            db_name,
+            schema=_PG_TEMPLATE_SCHEMA,
+            seed_default_actors=True,
+            template_prefix=prefix,
+        )
 
-    from taskq.migrate import apply_pending
-
-    tpl_db = _template_db_name(state_dir)
-    tpl_dsn = _replace_dsn_database(base_dsn, tpl_db)
-    ready_path = state_dir / _PG_TEMPLATE_READY_FILENAME
-    touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
-    expected_marker = f"{base_dsn}\n{tpl_db}\n{_PG_TEMPLATE_SCHEMA}"
-
-    def _run_in_thread() -> None:
-        error: list[BaseException] = []
-
-        def _target() -> None:
-            async def _wait_no_template_backends(admin_conn: asyncpg.Connection) -> None:
-                deadline = time.monotonic() + 10.0
-                while True:
-                    active = await admin_conn.fetchval(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = $1 AND datname <> current_database() "
-                        "AND pid <> pg_backend_pid()",
-                        tpl_db,
-                    )
-                    if not active:
-                        return
-                    if time.monotonic() >= deadline:
-                        with contextlib.suppress(asyncpg.InsufficientPrivilegeError):
-                            await admin_conn.execute(
-                                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                                "WHERE datname = $1 AND datname <> current_database() "
-                                "AND pid <> pg_backend_pid()",
-                                tpl_db,
-                            )
-                        await asyncio.sleep(0.05)
-                        return
-                    await asyncio.sleep(0.01)
-
-            async def _go() -> None:
-                async with asyncio.timeout(120):
-                    admin_conn = await asyncpg.connect(base_dsn)
-                    try:
-                        marker_ok = False
-                        with contextlib.suppress(OSError):
-                            marker_ok = ready_path.read_text(encoding="utf-8") == expected_marker
-
-                        tpl_exists = bool(
-                            await admin_conn.fetchval(
-                                "SELECT 1 FROM pg_database WHERE datname = $1",
-                                tpl_db,
-                            )
-                        )
-
-                        if not (marker_ok and tpl_exists):
-                            # Record touch before creating so external-DSN session
-                            # teardown always cleans up even after an interrupted build.
-                            _atomic_write_text(touched_path, tpl_db)
-                            with contextlib.suppress(OSError):
-                                ready_path.unlink()
-
-                            await admin_conn.execute(
-                                f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)'
-                            )
-                            await admin_conn.execute(f'CREATE DATABASE "{tpl_db}"')
-
-                            tpl_conn = await asyncpg.connect(tpl_dsn)
-                            try:
-                                await apply_pending(tpl_conn, schema=_PG_TEMPLATE_SCHEMA)
-                                await seed_actors(tpl_conn, _PG_TEMPLATE_SCHEMA)
-                            finally:
-                                await tpl_conn.close()
-
-                            await _wait_no_template_backends(admin_conn)
-                            _atomic_write_text(ready_path, expected_marker)
-
-                        await admin_conn.execute(
-                            f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)'
-                        )
-                        # Bounded retry on ObjectInUseError in case a background
-                        # server worker (e.g. autovacuum) transiently attaches to
-                        # the template database.
-                        for attempt in range(40):
-                            try:
-                                await admin_conn.execute(
-                                    f'CREATE DATABASE "{db_name}" TEMPLATE "{tpl_db}"'
-                                )
-                                break
-                            except asyncpg.ObjectInUseError:
-                                if attempt == 39:
-                                    raise
-                                if attempt >= 2:
-                                    with contextlib.suppress(asyncpg.InsufficientPrivilegeError):
-                                        await admin_conn.execute(
-                                            "SELECT pg_terminate_backend(pid) "
-                                            "FROM pg_stat_activity "
-                                            "WHERE datname = $1 "
-                                            "AND datname <> current_database() "
-                                            "AND pid <> pg_backend_pid()",
-                                            tpl_db,
-                                        )
-                                await asyncio.sleep(min(0.02 * (attempt + 1), 0.2))
-                    finally:
-                        await admin_conn.close()
-
-            try:
-                asyncio.run(_go())
-            except BaseException as exc:  # Why: re-raised in the calling thread below.
-                error.append(exc)
-
-        t = threading.Thread(target=_target, daemon=True)
-        t.start()
-        t.join(timeout=130)
-        if t.is_alive():
-            raise TimeoutError(f"template database setup/clone timed out for {db_name!r}")
-        if error:
-            raise error[0]
-
-    with FileLock(str(state_dir / _PG_TEMPLATE_LOCK_FILENAME)):
-        _run_in_thread()
+    return _run_on_private_loop(
+        _setup,
+        timeout_secs=_PG_OPERATION_TIMEOUT_SECS,
+        what=f"module database setup for {db_name!r}",
+    )
 
 
-def _cleanup_template_db_locked(base_dsn: str, state_dir: Path) -> None:
-    """Drop the invocation's template DB when the last external-DSN holder exits.
-
-    Caller must hold ``FileLock(str(state_dir / _PG_TEMPLATE_LOCK_FILENAME))``.
-    """
-    tpl_db = _template_db_name(state_dir)
-    ready_path = state_dir / _PG_TEMPLATE_READY_FILENAME
-    touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
-    if not touched_path.exists() and not ready_path.exists():
-        return
-    try:
-        _pg_admin(base_dsn, f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
-    finally:
-        with contextlib.suppress(OSError):
-            ready_path.unlink()
-        with contextlib.suppress(OSError):
-            touched_path.unlink()
+def _drop_module_db(base_dsn: str, db_name: str, state_dir: Path) -> None:
+    """Force-drop the module's database, leaving every template untouched."""
+    protected_prefixes = (DEFAULT_TEMPLATE_PREFIX, _invocation_template_prefix(state_dir))
+    _run_on_private_loop(
+        lambda: drop_scratch_db(base_dsn, db_name, protected_prefixes=protected_prefixes),
+        timeout_secs=_PG_OPERATION_TIMEOUT_SECS,
+        what=f"module database teardown for {db_name!r}",
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1574,35 +1553,39 @@ def pg_dsn(
     hashed with the run isolation token (see ``_publish_run_isolation_token``),
     so the same module gets distinct databases on parallel xdist workers of
     one invocation. Modules that consume ``module_pg_schema`` clone the
-    invocation's pre-migrated template database (~20ms) instead of replaying
-    all migrations per module; modules taking raw ``pg_dsn`` alone get a
-    blank database. The database is dropped (FORCE) on module teardown (cheap
-    on the tuned shared cluster - see ``taskq.testing._shared_containers``);
-    a drop-if-exists at setup clears stale state from crashed runs.
+    invocation's sealed, pre-migrated template database (~20ms) instead of
+    replaying all migrations per module; modules taking raw ``pg_dsn`` alone
+    get a blank database. The database is dropped (FORCE) on module teardown
+    (cheap on the tuned shared cluster - see
+    ``taskq.testing._shared_containers``); a drop-if-exists at setup clears
+    stale state from crashed runs.
     """
     base_dsn = pg_container.get_connection_url()
     db_name = _module_db_name(request)
-    use_template = _module_uses_pg_schema(request)
+    state_dir = invocation_state_dir(tmp_path_factory)
 
+    use_template = _module_uses_pg_schema(request)
     if use_template:
-        _create_module_db_from_template(base_dsn, db_name, invocation_state_dir(tmp_path_factory))
+        module_dsn = _create_module_db_from_template(base_dsn, db_name, state_dir)
+        request.node.stash[_PG_TEMPLATE_SCHEMA_KEY] = (module_dsn, _PG_TEMPLATE_SCHEMA)
     else:
         _pg_admin(
             base_dsn,
             f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)',
             f'CREATE DATABASE "{db_name}"',
         )
-
-    module_dsn = _replace_dsn_database(base_dsn, db_name)
-    if use_template:
-        request.node.stash[_PG_TEMPLATE_SCHEMA_KEY] = (module_dsn, _PG_TEMPLATE_SCHEMA)
+        module_dsn = _replace_dsn_database(base_dsn, db_name)
     try:
         yield module_dsn
     finally:
+        if _PG_TEMPLATE_SCHEMA_KEY in request.node.stash:
+            del request.node.stash[_PG_TEMPLATE_SCHEMA_KEY]
         if use_template:
-            with contextlib.suppress(KeyError):
-                del request.node.stash[_PG_TEMPLATE_SCHEMA_KEY]
-        _pg_admin(base_dsn, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+            _drop_module_db(base_dsn, db_name, state_dir)
+        else:
+            # Raw blank databases retain socket-DSN support; only the template
+            # lifecycle requires the helper's network-only administrative DSN.
+            _pg_admin(base_dsn, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
 
 
 def _clear_workflow_schema_caches(schema: str) -> None:

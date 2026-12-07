@@ -10,6 +10,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import asyncpg
 import pytest
 from pydantic import BaseModel
 
@@ -23,6 +24,7 @@ from taskq.exceptions import (
     SingletonCollisionError,
 )
 from taskq.testing.clock import FakeClock
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -529,104 +531,72 @@ class TestTU12SingletonCollisionTypedError:
 class TestTI1BasicPG:
     """basic COPY FROM insert against real PG."""
 
-    async def test_100_items_count_correct(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_100_items_count_correct(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti1"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
         items = [_make_item(i) for i in range(100)]
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(items, batch_id=batch_id)
 
         assert count == 100
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            row_count = await conn.fetchval(
-                f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                dumps_str({"batch_id": str(batch_id)}),
-            )
-            assert row_count == 100
-        finally:
-            await conn.close()
+        row_count = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+            dumps_str({"batch_id": str(batch_id)}),
+        )
+        assert row_count == 100
 
 
 @pytest.mark.integration
 class TestTI2BatchIdInAllRows:
     """All inserted rows carry the same batch_id."""
 
-    async def test_500_items_same_batch_id(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_500_items_same_batch_id(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti2"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
         items = [_make_item(i) for i in range(500)]
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(items, batch_id=batch_id)
 
         assert count == 500
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rows = await conn.fetch(
-                f'SELECT id, metadata FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                dumps_str({"batch_id": str(batch_id)}),
-            )
-            assert len(rows) == 500
-            for rec in rows:
-                md = rec["metadata"]
-                if isinstance(md, str):
-                    from taskq._json import loads
+        rows = await clean_pg_conn.fetch(
+            f'SELECT id, metadata FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+            dumps_str({"batch_id": str(batch_id)}),
+        )
+        assert len(rows) == 500
+        for rec in rows:
+            md = rec["metadata"]
+            if isinstance(md, str):
+                from taskq._json import loads
 
-                    md = loads(md)
-                assert str(md.get("batch_id")) == str(batch_id)
-        finally:
-            await conn.close()
+                md = loads(md)
+            assert str(md.get("batch_id")) == str(batch_id)
 
 
 @pytest.mark.integration
 class TestTI3SingleItem:
     """single item COPY FROM against real PG."""
 
-    async def test_single_item(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_single_item(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti3"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(
                 [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=99))],
                 batch_id=batch_id,
@@ -634,54 +604,38 @@ class TestTI3SingleItem:
 
         assert count == 1
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rec = await conn.fetchrow(
-                f'SELECT * FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                dumps_str({"batch_id": str(batch_id)}),
-            )
-            assert rec is not None
-            assert rec["status"] in ("pending", "")
-            assert rec["payload"] is not None
-        finally:
-            await conn.close()
+        rec = await clean_pg_conn.fetchrow(
+            f'SELECT * FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+            dumps_str({"batch_id": str(batch_id)}),
+        )
+        assert rec is not None
+        assert rec["status"] in ("pending", "")
+        assert rec["payload"] is not None
 
 
 @pytest.mark.integration
 class TestTI4LargeBatch10K:
     """10K item batch via COPY FROM."""
 
-    async def test_10k_items(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_10k_items(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti4"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
         items = [_make_item(i % 1000) for i in range(10_000)]
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(items, batch_id=batch_id)
 
         assert count == 10_000
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            row_count = await conn.fetchval(
-                f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                dumps_str({"batch_id": str(batch_id)}),
-            )
-            assert row_count == 10_000
-        finally:
-            await conn.close()
+        row_count = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+            dumps_str({"batch_id": str(batch_id)}),
+        )
+        assert row_count == 10_000
 
 
 @pytest.mark.integration
@@ -689,25 +643,17 @@ class TestTI5PerformanceComparison:
     """COPY FROM faster than UNNEST for 1K items."""
 
     @pytest.mark.slow  # perf comparison, not correctness; relaxed multiplier under load
-    async def test_copy_faster_than_unnest_1k(self, pg_dsn: str) -> None:
+    async def test_copy_faster_than_unnest_1k(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """For 1K items (max for enqueue_batch), COPY FROM must be faster than UNNEST."""
-        import asyncpg
-
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti5"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items_1k = [_make_item(i % 1000) for i in range(1_000)]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             # Time COPY FROM
             batch_id_fast = new_uuid()
             start = time.monotonic()
@@ -716,14 +662,10 @@ class TestTI5PerformanceComparison:
             assert count_fast == 1_000
 
             # Clean up inserted rows
-            conn = await asyncpg.connect(pg_dsn)
-            try:
-                await conn.execute(
-                    f'DELETE FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                    dumps_str({"batch_id": str(batch_id_fast)}),
-                )
-            finally:
-                await conn.close()
+            await clean_pg_conn.execute(
+                f'DELETE FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+                dumps_str({"batch_id": str(batch_id_fast)}),
+            )
 
             # Time unnest (regular enqueue_batch)
             batch_id_unnest = new_uuid()
@@ -743,25 +685,17 @@ class TestTI6PerformanceComparison4000:
     """COPY FROM faster than UNNEST for 1K items (second run)."""
 
     @pytest.mark.slow  # perf comparison, not correctness; relaxed multiplier under load
-    async def test_copy_faster_than_unnest_1k_second(self, pg_dsn: str) -> None:
+    async def test_copy_faster_than_unnest_1k_second(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """For 1K items, COPY FROM must be faster than UNNEST (repeatability)."""
-        import asyncpg
-
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti6"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items_1k = [_make_item(i % 1000) for i in range(1_000)]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             # Time COPY FROM
             batch_id_fast = new_uuid()
             start = time.monotonic()
@@ -770,14 +704,10 @@ class TestTI6PerformanceComparison4000:
             assert count_fast == 1_000
 
             # Clean up
-            conn = await asyncpg.connect(pg_dsn)
-            try:
-                await conn.execute(
-                    f'DELETE FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
-                    dumps_str({"batch_id": str(batch_id_fast)}),
-                )
-            finally:
-                await conn.close()
+            await clean_pg_conn.execute(
+                f'DELETE FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608
+                dumps_str({"batch_id": str(batch_id_fast)}),
+            )
 
             # Time unnest
             batch_id_unnest = new_uuid()
@@ -796,41 +726,27 @@ class TestTI6PerformanceComparison4000:
 class TestTI7TransactionalBatchFast:
     """Transactional batch_fast - rollback means no rows."""
 
-    async def test_rollback_means_no_rows(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_rollback_means_no_rows(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti7"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
-            tx_conn = await asyncpg.connect(pg_dsn)
-            tr = tx_conn.transaction()
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
+            tr = clean_pg_conn.transaction()
             await tr.start()
             try:
                 await tq.enqueue_batch_fast(
                     [_make_item(i) for i in range(3)],
                     batch_id=batch_id,
-                    connection=tx_conn,
+                    connection=clean_pg_conn,
                 )
             finally:
                 await tr.rollback()
-                await tx_conn.close()
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0
 
 
 @pytest.mark.integration
@@ -839,20 +755,12 @@ class TestTI8DuplicateIdempotencyKeyFails:
     typed DuplicateIdempotencyKeyError (classification only - the
     all-or-nothing abort is deliberate; nothing is written)."""
 
-    async def test_duplicate_key_fails_entire_batch(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_duplicate_key_fails_entire_batch(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti8"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         batch_id = new_uuid()
         dup_key = f"dup-key-{new_uuid()}"
         items = [
@@ -861,40 +769,28 @@ class TestTI8DuplicateIdempotencyKeyFails:
             EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=3)),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items, batch_id=batch_id)
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
         assert exc_info.value.idempotency_key == dup_key
 
         # Verify no rows inserted
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0
 
-    async def test_key_raced_against_stored_pair_raises_typed_error(self, pg_dsn: str) -> None:
+    async def test_key_raced_against_stored_pair_raises_typed_error(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """The raced variant: the pair was already committed by an earlier
         (non-fast) batch, and the COPY violates the composite arbiter
         against the stored row - same typed classification, whole COPY
         aborted, nothing from this batch written."""
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti8b"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         key = f"raced-key-{new_uuid()}"
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             # Commit the pair through the dedup-capable path first.
             await tq.enqueue_batch(
                 [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=0), idempotency_key=key)]
@@ -910,13 +806,9 @@ class TestTI8DuplicateIdempotencyKeyFails:
                 )
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            # Only the pre-stored row: the COPY aborted before writing.
-            assert count == 1
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        # Only the pre-stored row: the COPY aborted before writing.
+        assert count == 1
 
 
 @pytest.mark.integration
@@ -928,20 +820,12 @@ class TestTIScopeRoundTripThroughCopy:
     wrong columns, exactly the bug class the archive-sweep fix addresses.
     """
 
-    async def test_scope_and_key_land_in_correct_columns(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_scope_and_key_land_in_correct_columns(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_scope_rt"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         key = f"copy-key-{new_uuid()}"
         items = [
             EnqueueItem(
@@ -965,43 +849,31 @@ class TestTIScopeRoundTripThroughCopy:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(items)
 
         assert count == 3
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rows = await conn.fetch(
-                f'SELECT payload, idempotency_scope, idempotency_key FROM "{schema}".jobs'  # noqa: S608
-            )
-            by_scope = {r["idempotency_scope"]: r for r in rows}
-            assert by_scope["run-A"]["idempotency_key"] == key
-            assert by_scope["run-B"]["idempotency_key"] == key
-            assert by_scope[""]["idempotency_key"] == f"{key}-other"
-            # And not bled into neighboring text columns.
-            assert all(r["idempotency_scope"] in ("run-A", "run-B", "") for r in rows)
-        finally:
-            await conn.close()
+        rows = await clean_pg_conn.fetch(
+            f'SELECT payload, idempotency_scope, idempotency_key FROM "{schema}".jobs'  # noqa: S608
+        )
+        by_scope = {r["idempotency_scope"]: r for r in rows}
+        assert by_scope["run-A"]["idempotency_key"] == key
+        assert by_scope["run-B"]["idempotency_key"] == key
+        assert by_scope[""]["idempotency_key"] == f"{key}-other"
+        # And not bled into neighboring text columns.
+        assert all(r["idempotency_scope"] in ("run-A", "run-B", "") for r in rows)
 
-    async def test_same_scope_duplicate_key_aborts_batch(self, pg_dsn: str) -> None:
+    async def test_same_scope_duplicate_key_aborts_batch(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """The composite-index analogue of TestTI8: same key and same
         explicit scope within one COPY batch violates
         jobs_idempotency_scope_key_uniq and aborts the whole batch with
         the typed classification."""
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_scope_dup"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         key = f"copy-dup-{new_uuid()}"
         items = [
             EnqueueItem(
@@ -1018,37 +890,26 @@ class TestTIScopeRoundTripThroughCopy:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
         assert exc_info.value.idempotency_scope == "run-A"
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0
 
 
 @pytest.mark.integration
 class TestTI9PayloadValidationFailureIntegration:
     """Payload validation failure - entire batch rejected, no partial insert."""
 
-    async def test_no_partial_insert(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_no_partial_insert(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_ti9"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
+        schema = module_pg_schema.schema_name
 
         class _BadPayload(BaseModel):
             name: str = "bad"
@@ -1056,16 +917,12 @@ class TestTI9PayloadValidationFailureIntegration:
         items = [_make_item(i) for i in range(5)]
         items.append(EnqueueItem(actor_ref=_test_actor, payload=_BadPayload()))
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(PayloadValidationError):
                 await tq.enqueue_batch_fast(items)
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0
 
 
 @pytest.mark.integration
@@ -1087,20 +944,12 @@ class TestTIScopeAttributionVerification:
     that vanished between the abort and the lookup - and even there it
     degrades to unattributed rather than guessing."""
 
-    async def test_comma_space_scope_duplicate_attributed_exactly(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_comma_space_scope_duplicate_attributed_exactly(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_scope_attr"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         key = f"comma-scope-{new_uuid()}"
         items = [
             EnqueueItem(
@@ -1117,7 +966,7 @@ class TestTIScopeAttributionVerification:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
@@ -1126,7 +975,9 @@ class TestTIScopeAttributionVerification:
         assert exc_info.value.idempotency_scope == "run,A"
         assert exc_info.value.idempotency_key == key
 
-    async def test_ambiguous_comma_space_pairs_attribute_exactly(self, pg_dsn: str) -> None:
+    async def test_ambiguous_comma_space_pairs_attribute_exactly(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """Two DISTINCT candidate pairs render to the same detail text -
         ``(a, b, c)`` is both ``("a, b", "c")`` and ``("a", "b, c")`` - but
         only one of them repeats inside the batch, and the batch's own
@@ -1136,19 +987,9 @@ class TestTIScopeAttributionVerification:
         ambiguous rendering); exact in-batch attribution superseded it -
         the answer never came from the detail text, so the text's
         ambiguity no longer costs the operator the pair."""
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_scope_ambig"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [
             # The in-batch duplicate - the actual violator.
             EnqueueItem(
@@ -1173,7 +1014,7 @@ class TestTIScopeAttributionVerification:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
@@ -1181,12 +1022,8 @@ class TestTIScopeAttributionVerification:
         assert exc_info.value.idempotency_scope == "a, b"
         assert exc_info.value.idempotency_key == "c"
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0
 
 
 @pytest.mark.integration
@@ -1215,7 +1052,7 @@ class TestInBatchDuplicateAttributionIsExact:
     """
 
     async def test_in_batch_duplicate_named_despite_ambiguous_violation_text(
-        self, pg_dsn: str
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
     ) -> None:
         """Two distinct candidate pairs render to the same violation detail -
         ``(a, b, c)`` reads as both ``("a, b", "c")`` and ``("a", "b, c")`` -
@@ -1223,19 +1060,9 @@ class TestInBatchDuplicateAttributionIsExact:
         must name that repeating pair, because the batch says which it is
         without the detail text having to.
         """
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_inbatch_exact"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [
             # The in-batch duplicate - the actual violator, repeated.
             EnqueueItem(
@@ -1260,7 +1087,7 @@ class TestInBatchDuplicateAttributionIsExact:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
 
@@ -1274,33 +1101,19 @@ class TestInBatchDuplicateAttributionIsExact:
             f"to None, got {exc_info.value.idempotency_key!r}"
         )
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0, "the refusal is all-or-nothing; no row may survive it"
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0, "the refusal is all-or-nothing; no row may survive it"
 
     async def test_in_batch_duplicate_named_when_the_key_is_too_long_to_render(
-        self, pg_dsn: str
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
     ) -> None:
         """A key long enough that the server's violation detail cannot carry
         it verbatim still yields exact attribution: the pair comes from the
         batch, so the detail's length is irrelevant to naming it.
         """
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_inbatch_longkey"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         # Long enough to dominate the server's violation detail, still inside
         # the documented idempotency-key byte bound.
         long_key = f"{'k' * 900}-{new_uuid()}"
@@ -1319,7 +1132,7 @@ class TestInBatchDuplicateAttributionIsExact:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
 
@@ -1328,25 +1141,17 @@ class TestInBatchDuplicateAttributionIsExact:
             "attribution must survive a key the server's violation detail cannot reproduce in full"
         )
 
-    async def test_two_distinct_duplicate_pairs_name_the_first_repeat(self, pg_dsn: str) -> None:
+    async def test_two_distinct_duplicate_pairs_name_the_first_repeat(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """Two DIFFERENT pairs each repeat in one COPY batch. Postgres
         aborts on the pair whose repeat the statement reaches first in
         batch order; the attribution must name that pair - the same
         answer the in-memory mirror gives by the shared rule - and never
         the later duplicate."""
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_inbatch_two_dups"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [
             EnqueueItem(
                 actor_ref=_test_actor,
@@ -1377,22 +1182,18 @@ class TestInBatchDuplicateAttributionIsExact:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as exc_info:
                 await tq.enqueue_batch_fast(items)
 
         assert exc_info.value.idempotency_scope == "s1"
         assert exc_info.value.idempotency_key == "k1"
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0, "the refusal is all-or-nothing; no row may survive it"
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0, "the refusal is all-or-nothing; no row may survive it"
 
     async def test_large_batch_duplicate_attributed_exactly_pg_and_memory_agree(
-        self, pg_dsn: str
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
     ) -> None:
         """A 10K-item batch with a single in-batch duplicate pair buried near
         the end must be attributed exactly on PG, and the in-memory twin must
@@ -1405,19 +1206,9 @@ class TestInBatchDuplicateAttributionIsExact:
         large batch -- the backend-parity obligation the spec calls out,
         exercised at a size close to what an operator would actually submit.
         """
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_inbatch_large"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         n = 10_000
         dup_key = f"large-batch-dup-{new_uuid()}"
         dup_scope = "large-batch-scope"
@@ -1441,19 +1232,15 @@ class TestInBatchDuplicateAttributionIsExact:
             )
             return items
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(DuplicateIdempotencyKeyError) as pg_exc:
                 await tq.enqueue_batch_fast(_build_items())
 
         assert pg_exc.value.idempotency_scope == dup_scope
         assert pg_exc.value.idempotency_key == dup_key
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0, "the refusal is all-or-nothing; no row may survive it"
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0, "the refusal is all-or-nothing; no row may survive it"
 
         backend = _make_backend()
         client = _make_client(backend)
@@ -1476,25 +1263,17 @@ class TestTIPastScheduledAtNormalized:
     decision the post-COPY fixup UPDATE has no part in).
     """
 
-    async def test_past_scheduled_at_not_stored_stale(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_past_scheduled_at_not_stored_stale(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_past_scheduled"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         # A scheduled_at well in the past relative to the live PG clock.
         past = _START
         batch_id = new_uuid()
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             count = await tq.enqueue_batch_fast(
                 [EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), scheduled_at=past)],
                 batch_id=batch_id,
@@ -1502,21 +1281,17 @@ class TestTIPastScheduledAtNormalized:
 
         assert count == 1
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rec = await conn.fetchrow(
-                f'SELECT status, scheduled_at FROM "{schema}".jobs '  # noqa: S608
-                f"WHERE metadata @> $1::jsonb",
-                dumps_str({"batch_id": str(batch_id)}),
-            )
-            assert rec is not None
-            # Past ⇒ pending (immediately dispatchable), and the caller's
-            # explicit absolute is preserved verbatim - byte-for-byte the
-            # INSERT arms' semantics.
-            assert rec["status"] == "pending"
-            assert rec["scheduled_at"] == past
-        finally:
-            await conn.close()
+        rec = await clean_pg_conn.fetchrow(
+            f'SELECT status, scheduled_at FROM "{schema}".jobs '  # noqa: S608
+            f"WHERE metadata @> $1::jsonb",
+            dumps_str({"batch_id": str(batch_id)}),
+        )
+        assert rec is not None
+        # Past ⇒ pending (immediately dispatchable), and the caller's
+        # explicit absolute is preserved verbatim - byte-for-byte the
+        # INSERT arms' semantics.
+        assert rec["status"] == "pending"
+        assert rec["scheduled_at"] == past
 
 
 @pytest.mark.integration
@@ -1530,20 +1305,12 @@ class TestTISingletonCollisionTypedError:
     including an unrelated actor's item - may survive it.
     """
 
-    async def test_in_batch_singleton_duplicate_raises_typed_error(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_in_batch_singleton_duplicate_raises_typed_error(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_singleton_dup"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [
             EnqueueItem(
                 actor_ref=_test_actor,
@@ -1557,7 +1324,7 @@ class TestTISingletonCollisionTypedError:
             ),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(SingletonCollisionError) as exc_info:
                 await tq.enqueue_batch_fast(items)
         assert not isinstance(exc_info.value, asyncpg.UniqueViolationError)
@@ -1565,32 +1332,20 @@ class TestTISingletonCollisionTypedError:
         # the attribution names the colliding actor exactly.
         assert exc_info.value.actor == "batch_fast_test_actor"
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
-            assert count == 0, "the refusal is all-or-nothing; no row may survive it"
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608
+        assert count == 0, "the refusal is all-or-nothing; no row may survive it"
 
-    async def test_stored_singleton_collision_aborts_whole_copy(self, pg_dsn: str) -> None:
+    async def test_stored_singleton_collision_aborts_whole_copy(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         """The collision can equally be against a job committed by an
         earlier call: a batch carrying one singleton item for an actor that
         already holds a live singleton job raises the typed refusal and
         admits none of its other, unrelated items either."""
-        import asyncpg
-
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_fast_singleton_stored"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        schema = module_pg_schema.schema_name
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             await tq.enqueue_batch_fast(
                 [
                     EnqueueItem(
@@ -1619,12 +1374,8 @@ class TestTISingletonCollisionTypedError:
         # the colliding actor exactly (no in-batch repeat exists here).
         assert exc_info.value.actor == "batch_fast_test_actor"
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rows = await conn.fetch(f'SELECT actor FROM "{schema}".jobs')  # noqa: S608
-            assert [r["actor"] for r in rows] == ["batch_fast_test_actor"], (
-                "the aborted COPY admitted the unrelated actor's item; "
-                "the single-statement COPY aborts with nothing written"
-            )
-        finally:
-            await conn.close()
+        rows = await clean_pg_conn.fetch(f'SELECT actor FROM "{schema}".jobs')  # noqa: S608
+        assert [r["actor"] for r in rows] == ["batch_fast_test_actor"], (
+            "the aborted COPY admitted the unrelated actor's item; "
+            "the single-statement COPY aborts with nothing written"
+        )

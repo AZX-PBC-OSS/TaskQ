@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
+import asyncpg
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -25,6 +26,7 @@ from taskq.client._jobs import JobsClient
 from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
 from taskq.exceptions import BackpressureError, PayloadValidationError
 from taskq.testing.clock import FakeClock
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -498,21 +500,13 @@ class TestTU11IsCompleteProperty:
 class TestTI1FivehundredItemBatch:
     """500-item batch, verify 500 rows with same batch_id."""
 
-    async def test_500_item_batch(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_500_item_batch(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti1"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        schema = module_pg_schema.schema_name
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             items = [_make_item(i) for i in range(500)]
             handle = await tq.enqueue_batch(items)
 
@@ -520,39 +514,27 @@ class TestTI1FivehundredItemBatch:
         assert len(handle.job_handles) == 500
 
         # Verify all rows stored with the same batch_id
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            from taskq._json import dumps_str
+        from taskq._json import dumps_str
 
-            batch_id_str = str(handle.batch_id)
-            rows = await conn.fetch(
-                f'SELECT id FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
-                dumps_str({"batch_id": batch_id_str}),
-            )
-            assert len(rows) == 500
-        finally:
-            await conn.close()
+        batch_id_str = str(handle.batch_id)
+        rows = await clean_pg_conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
+            dumps_str({"batch_id": batch_id_str}),
+        )
+        assert len(rows) == 500
 
 
 @pytest.mark.integration
 class TestTI2GINIndexUsed:
     """GIN index used by metadata @> query - two batches, query X returns only X."""
 
-    async def test_batch_x_returns_exactly_5(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_batch_x_returns_exactly_5(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti2"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        schema = module_pg_schema.schema_name
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             # Enqueue batch X (5 items)
             items_x = [_make_item(i) for i in range(5)]
             handle_x = await tq.enqueue_batch(items_x)
@@ -562,58 +544,40 @@ class TestTI2GINIndexUsed:
             await tq.enqueue_batch(items_y)
 
         # Query batch X specifically
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            from taskq._json import dumps_str
+        from taskq._json import dumps_str
 
-            rows = await conn.fetch(
-                f'SELECT id FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
-                dumps_str({"batch_id": str(handle_x.batch_id)}),
-            )
-            assert len(rows) == 5
-        finally:
-            await conn.close()
+        rows = await clean_pg_conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
+            dumps_str({"batch_id": str(handle_x.batch_id)}),
+        )
+        assert len(rows) == 5
 
 
 @pytest.mark.integration
 class TestTI3TransactionalBatch:
     """Transactional batch with connection parameter - rollback = no rows."""
 
-    async def test_rollback_means_no_rows(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_rollback_means_no_rows(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti3"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
-            # Open a connection manually and use a transaction we roll back
-            tx_conn = await asyncpg.connect(pg_dsn)
-            tr = tx_conn.transaction()
+        schema = module_pg_schema.schema_name
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
+            # Use a transaction we roll back
+            tr = clean_pg_conn.transaction()
             await tr.start()
             try:
                 await tq.enqueue_batch(
                     [_make_item(i) for i in range(3)],
-                    connection=tx_conn,
+                    connection=clean_pg_conn,
                 )
             finally:
                 await tr.rollback()
-                await tx_conn.close()
 
         # Verify no rows were persisted
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')
-            assert count == 0
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')
+        assert count == 0
 
 
 # ── BatchCompletionStatus against real PG ────────────────────────
@@ -623,35 +587,23 @@ class TestTI3TransactionalBatch:
 class TestTI4BatchCompletionStatusRealPG:
     """BatchCompletionStatus against real PG."""
 
-    async def test_status_after_all_succeeded(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_status_after_all_succeeded(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti4"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        schema = module_pg_schema.schema_name
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             items = [_make_item(i) for i in range(50)]
             handle = await tq.enqueue_batch(items)
 
         # Mark all 50 jobs as succeeded via raw SQL
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(
-                f"UPDATE \"{schema}\".jobs SET status = 'succeeded' WHERE metadata @> $1::jsonb",
-                dumps_str({"batch_id": str(handle.batch_id)}),
-            )
-            status = await handle.status(conn, schema=schema)
-        finally:
-            await conn.close()
+        await clean_pg_conn.execute(
+            f"UPDATE \"{schema}\".jobs SET status = 'succeeded' WHERE metadata @> $1::jsonb",
+            dumps_str({"batch_id": str(handle.batch_id)}),
+        )
+        status = await handle.status(clean_pg_conn, schema=schema)
 
         assert status.succeeded == 50
         assert status.pending == 0
@@ -670,41 +622,29 @@ class TestTI4BatchCompletionStatusRealPG:
 class TestTI5IdempotencyKeyCollisionIntegration:
     """Per-item idempotency_key collision integration test."""
 
-    async def test_two_items_same_idempotency_key(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_two_items_same_idempotency_key(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti5"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         key = f"idem-collision-{new_uuid()}"
         items = [
             EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=1), idempotency_key=key),
             EnqueueItem(actor_ref=_test_actor, payload=_Payload(value=2), idempotency_key=key),
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             handle = await tq.enqueue_batch(items)
 
         assert len(handle.job_handles) == 2
         assert handle.job_handles[0].job_id == handle.job_handles[1].job_id
         assert handle.job_handles[1].was_existing is True
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            rows = await conn.fetch(
-                f'SELECT id FROM "{schema}".jobs WHERE idempotency_key = $1',
-                key,
-            )
-        finally:
-            await conn.close()
+        rows = await clean_pg_conn.fetch(
+            f'SELECT id FROM "{schema}".jobs WHERE idempotency_key = $1',
+            key,
+        )
 
         assert len(rows) == 1
 
@@ -716,20 +656,12 @@ class TestTI5IdempotencyKeyCollisionIntegration:
 class TestTI6SingleInsertStatement:
     """Single INSERT statement verified - exactly one fetch call during INSERT."""
 
-    async def test_single_fetch_call_for_insert(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_single_fetch_call_for_insert(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti6"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [_make_item(i) for i in range(500)]
         insert_call_count = 0
         original_fetch = asyncpg.Connection.fetch
@@ -750,7 +682,7 @@ class TestTI6SingleInsertStatement:
             return result  # type: ignore[return-value]  # Why: asyncpg Record list returned from real fetch; wrapper delegates faithfully
 
         with patch.object(asyncpg.Connection, "fetch", _counting_fetch):
-            async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+            async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
                 handle = await tq.enqueue_batch(items)
 
         assert insert_call_count == 1
@@ -801,67 +733,52 @@ def _extract_execution_time_ms(plan: dict[str, object]) -> float:
 class TestTIGinIndexUsed:
     """GIN index used by ``metadata @> $1::jsonb``."""
 
-    async def test_gin_index_scan_on_containment_query(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_gin_index_scan_on_containment_query(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tigin"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
+        schema = module_pg_schema.schema_name
 
         # Seed 10 000 jobs across 5 batch IDs via copy_records_to_table
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            batch_ids = [str(new_uuid()) for _ in range(5)]
-            records: list[tuple[object, ...]] = []
-            for i in range(10_000):
-                batch_id = batch_ids[i % 5]
-                records.append(
-                    (
-                        new_uuid(),
-                        "seed_actor",
-                        "default",
-                        "{}",
-                        "pending",
-                        3,
-                        "transient",
-                        dumps_str({"batch_id": batch_id}),
-                    )
+        batch_ids = [str(new_uuid()) for _ in range(5)]
+        records: list[tuple[object, ...]] = []
+        for i in range(10_000):
+            batch_id = batch_ids[i % 5]
+            records.append(
+                (
+                    new_uuid(),
+                    "seed_actor",
+                    "default",
+                    "{}",
+                    "pending",
+                    3,
+                    "transient",
+                    dumps_str({"batch_id": batch_id}),
                 )
-            await conn.copy_records_to_table(
-                "jobs",
-                schema_name=schema,
-                records=records,
-                columns=[
-                    "id",
-                    "actor",
-                    "queue",
-                    "payload",
-                    "status",
-                    "max_attempts",
-                    "retry_kind",
-                    "metadata",
-                ],
             )
-        finally:
-            await conn.close()
+        await clean_pg_conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            records=records,
+            columns=[
+                "id",
+                "actor",
+                "queue",
+                "payload",
+                "status",
+                "max_attempts",
+                "retry_kind",
+                "metadata",
+            ],
+        )
 
         target_batch = batch_ids[0]
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            explain_rows = await conn.fetch(
-                f"EXPLAIN (ANALYZE, FORMAT JSON) "
-                f'SELECT * FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
-                dumps_str({"batch_id": target_batch}),
-            )
-        finally:
-            await conn.close()
+        explain_rows = await clean_pg_conn.fetch(
+            f"EXPLAIN (ANALYZE, FORMAT JSON) "
+            f'SELECT * FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
+            dumps_str({"batch_id": target_batch}),
+        )
 
         from taskq._json import loads as _json_loads
 
@@ -886,67 +803,52 @@ class TestTIGinIndexUsed:
 class TestTIGinNegSequentialScanForTextExtraction:
     """Sequential scan confirmed for ``metadata->>'batch_id' = $1``."""
 
-    async def test_text_extraction_uses_seq_scan(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_text_extraction_uses_seq_scan(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tigin_neg"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
+        schema = module_pg_schema.schema_name
 
         # Seed 10 000 jobs across 5 batch IDs via copy_records_to_table
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            batch_ids = [str(new_uuid()) for _ in range(5)]
-            records: list[tuple[object, ...]] = []
-            for i in range(10_000):
-                batch_id = batch_ids[i % 5]
-                records.append(
-                    (
-                        new_uuid(),
-                        "seed_actor",
-                        "default",
-                        "{}",
-                        "pending",
-                        3,
-                        "transient",
-                        dumps_str({"batch_id": batch_id}),
-                    )
+        batch_ids = [str(new_uuid()) for _ in range(5)]
+        records: list[tuple[object, ...]] = []
+        for i in range(10_000):
+            batch_id = batch_ids[i % 5]
+            records.append(
+                (
+                    new_uuid(),
+                    "seed_actor",
+                    "default",
+                    "{}",
+                    "pending",
+                    3,
+                    "transient",
+                    dumps_str({"batch_id": batch_id}),
                 )
-            await conn.copy_records_to_table(
-                "jobs",
-                schema_name=schema,
-                records=records,
-                columns=[
-                    "id",
-                    "actor",
-                    "queue",
-                    "payload",
-                    "status",
-                    "max_attempts",
-                    "retry_kind",
-                    "metadata",
-                ],
             )
-        finally:
-            await conn.close()
+        await clean_pg_conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            records=records,
+            columns=[
+                "id",
+                "actor",
+                "queue",
+                "payload",
+                "status",
+                "max_attempts",
+                "retry_kind",
+                "metadata",
+            ],
+        )
 
         target_batch = batch_ids[0]
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            explain_rows = await conn.fetch(
-                f"EXPLAIN (FORMAT JSON) "
-                f"SELECT * FROM \"{schema}\".jobs WHERE metadata->>'batch_id' = $1",
-                target_batch,
-            )
-        finally:
-            await conn.close()
+        explain_rows = await clean_pg_conn.fetch(
+            f"EXPLAIN (FORMAT JSON) "
+            f"SELECT * FROM \"{schema}\".jobs WHERE metadata->>'batch_id' = $1",
+            target_batch,
+        )
 
         from taskq._json import loads as _json_loads
 
@@ -973,21 +875,13 @@ class TestTI7500ActorAggregatedMaxPending:
     whole 500-actor batch, all within their caps, all admitted.
     """
 
-    async def test_500_actors_single_count_pending_call(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_500_actors_single_count_pending_call(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq.backend.postgres import PostgresBackend
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_ti7"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         mp_actors: list[Any] = []
         for i in range(500):
             fn = _make_mp_actor_fn(i)
@@ -1018,7 +912,7 @@ class TestTI7500ActorAggregatedMaxPending:
             )  # type: ignore[arg-type]  # Why: wrapper delegates with same args
 
         with patch.object(PostgresBackend, "enqueue_batch", _counting_enqueue_batch):
-            async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+            async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
                 handle = await tq.enqueue_batch(items)
 
         assert handle.size == 500
@@ -1046,23 +940,15 @@ class TestTC2ThousandItemBatchPerformance:
     """1000-item batch performance - completes within 5 seconds."""
 
     @pytest.mark.slow  # perf tier, not a correctness oracle - relaxed bound under load
-    async def test_1000_items_within_5s(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_1000_items_within_5s(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tc2"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [_make_item(i) for i in range(1000)]
         start = time.monotonic()
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             handle = await tq.enqueue_batch(items)
         elapsed = time.monotonic() - start
 
@@ -1114,19 +1000,12 @@ class TestTP1HypothesisBatchSizeInvariant:
 class TestTN1MixedValidInvalidPayloadsFailEntirely:
     """Mixed valid/invalid payloads - entire batch rejected, no partial insert."""
 
-    async def test_no_partial_insert(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_no_partial_insert(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tn1"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
+        schema = module_pg_schema.schema_name
 
         class _BadPayload(BaseModel):
             name: str = "bad"
@@ -1134,19 +1013,14 @@ class TestTN1MixedValidInvalidPayloadsFailEntirely:
         items = [_make_item(i) for i in range(5)]
         items.append(EnqueueItem(actor_ref=_test_actor, payload=_BadPayload()))
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(PayloadValidationError):
                 await tq.enqueue_batch(items)
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(
-                f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
-                _test_actor.name,
-            )
-        finally:
-            await conn.close()
-
+        count = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+            _test_actor.name,
+        )
         assert count == 0
 
 
@@ -1166,20 +1040,13 @@ class TestTN2MaxPendingExceededError:
     tests/test_backend_equivalence.py.
     """
 
-    async def test_max_pending_exceeded_raises(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_max_pending_exceeded_raises(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq.exceptions import BatchMaxPendingExceededError
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tn2"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
+        schema = module_pg_schema.schema_name
 
         @actor(name="batch_mp_limited_actor", max_pending=5)
         async def _limited_actor(_p: _Payload) -> None:
@@ -1189,7 +1056,7 @@ class TestTN2MaxPendingExceededError:
             EnqueueItem(actor_ref=_limited_actor, payload=_Payload(value=i)) for i in range(10)
         ]
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with pytest.raises(BatchMaxPendingExceededError) as exc_info:
                 await tq.enqueue_batch(items)
 
@@ -1197,11 +1064,7 @@ class TestTN2MaxPendingExceededError:
         assert exc_info.value.refused_indices == {_limited_actor.name: list(range(10))}
         assert isinstance(exc_info.value, BackpressureError)
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs')
 
         assert count == 0
 
@@ -1213,21 +1076,13 @@ class TestTN2MaxPendingExceededError:
 class TestTN3EmptyBatchRaisesValueErrorBeforeDB:
     """Empty batch raises ValueError before DB interaction."""
 
-    async def test_empty_batch_no_db_call(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_empty_batch_no_db_call(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq.backend.postgres import PostgresBackend
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tn3"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         enqueue_batch_calls = 0
         original_enqueue_batch = PostgresBackend.enqueue_batch
 
@@ -1247,7 +1102,7 @@ class TestTN3EmptyBatchRaisesValueErrorBeforeDB:
                 enforce_max_pending=enforce_max_pending,
             )  # type: ignore[arg-type]  # Why: wrapper delegates with same args
 
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with (
                 patch.object(PostgresBackend, "enqueue_batch", _counting_enqueue_batch),
                 pytest.raises(ValueError, match="empty"),
@@ -1264,21 +1119,13 @@ class TestTN3EmptyBatchRaisesValueErrorBeforeDB:
 class TestTN4OversizedBatchRaisesValueErrorBeforeDB:
     """Oversized batch (1001 items) raises ValueError before DB interaction."""
 
-    async def test_1001_items_no_db_call(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_1001_items_no_db_call(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq.backend.postgres import PostgresBackend
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tn4"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         enqueue_batch_calls = 0
         original_enqueue_batch = PostgresBackend.enqueue_batch
 
@@ -1299,7 +1146,7 @@ class TestTN4OversizedBatchRaisesValueErrorBeforeDB:
             )  # type: ignore[arg-type]  # Why: wrapper delegates with same args
 
         items = [_make_item(i) for i in range(1001)]
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             with (
                 patch.object(PostgresBackend, "enqueue_batch", _counting_enqueue_batch),
                 pytest.raises(ValueError, match="1000"),
@@ -1316,35 +1163,23 @@ class TestTN4OversizedBatchRaisesValueErrorBeforeDB:
 class TestTN5Exactly1000ItemsSucceedsIntegration:
     """Exactly 1000 items succeeds against real PG (UNNEST INSERT handles 1000 rows)."""
 
-    async def test_1000_items_integration(self, pg_dsn: str) -> None:
-        import asyncpg
-
+    async def test_1000_items_integration(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
         from taskq import TaskQ
         from taskq._json import dumps_str
-        from taskq.migrate import apply_pending
 
-        schema = "taskq_test_batch_tn5"
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-            await apply_pending(conn, schema=schema)
-        finally:
-            await conn.close()
-
+        schema = module_pg_schema.schema_name
         items = [_make_item(i) for i in range(1000)]
-        async with TaskQ(dsn=pg_dsn, schema=schema) as tq:
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
             handle = await tq.enqueue_batch(items)
 
         assert handle.size == 1000
 
-        conn = await asyncpg.connect(pg_dsn)
-        try:
-            count = await conn.fetchval(
-                f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
-                dumps_str({"batch_id": str(handle.batch_id)}),
-            )
-        finally:
-            await conn.close()
+        count = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',
+            dumps_str({"batch_id": str(handle.batch_id)}),
+        )
 
         assert count == 1000
 

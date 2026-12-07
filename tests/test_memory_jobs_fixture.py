@@ -5,8 +5,9 @@ run_until_drained, or tick_cancel_polling. ``taskq.testing`` must
 expose these names.
 
 ``taskq.testing`` must not transitively import asyncpg, redis,
-or testcontainers. Verified via subprocess to avoid polluting the
-running test process's ``sys.modules``.
+or testcontainers, and ``taskq.testing.template`` must import without the
+driver or the test-only stack until a database is touched. Verified via
+subprocess to avoid polluting the running test process's ``sys.modules``.
 
 Sanity: ``memory_jobs`` yields an InMemoryBackend whose clock starts at
 ``datetime(2025, 1, 1, tzinfo=UTC)``.
@@ -187,6 +188,30 @@ def test_retention_policy_floor_get_type_hints_resolves_without_asyncpg() -> Non
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_template_module_imports_without_the_driver_or_test_stack() -> None:
+    """importing taskq.testing.template is lightweight.
+
+    The module defers the asyncpg driver, the migration runner, and every
+    test-only dependency until a database operation actually runs, so a
+    consumer can import the helper in a process that has none of them.
+    """
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import taskq.testing.template; import sys; "
+            "leaked = [name for name in "
+            "('asyncpg', 'redis', 'testcontainers', 'pytest', 'filelock') "
+            "if name in sys.modules]; "
+            "assert not leaked, leaked",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0
 
 
 # ── Regression: backend_pair pg param must not boot containers in unit tier ──

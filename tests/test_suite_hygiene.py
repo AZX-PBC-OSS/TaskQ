@@ -89,6 +89,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import inspect
 import itertools
 import os
 import re
@@ -325,7 +326,7 @@ def test_no_inline_worker_readiness_predicate_outside_the_central_gate() -> None
 # defect in miniature (``_create_worker`` listed; ``RUN_TOKEN_ENV_VAR`` /
 # ``run_isolation_token`` / ``RedisContainerLike`` missing). No star-import
 # consumer relied on the lie, so ``__all__`` itself was corrected; this pin
-# holds the two contract-carrying testing modules to the rule so the surface
+# holds every contract-carrying testing module to the rule so the surface
 # cannot quietly rot again: ``__all__`` lists no underscore-private name and
 # misses no public module-level definition.
 #
@@ -1341,7 +1342,7 @@ class _GuardStubRequest:
 
 _GUARD_RAW_FIXTURE = cast(
     "Callable[[_GuardStubRequest], AsyncIterator[None]]",
-    _fail_on_leaked_asyncio_tasks._fixture_function,  # pyright: ignore[reportAttributeAccessIssue]  # Why: pytest 8+ wraps fixture functions in FixtureFunctionDefinition; the raw async-gen function is the only way to drive the fixture's setup/teardown by hand.
+    inspect.unwrap(_fail_on_leaked_asyncio_tasks),
 )
 
 
