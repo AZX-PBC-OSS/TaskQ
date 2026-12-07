@@ -120,8 +120,8 @@ hypertable. For a very large table, pre-build the same index with
 `CREATE INDEX CONCURRENTLY` out of band; the migration's `IF NOT EXISTS` then
 makes its own build a no-op. The directive below is therefore used by the
 bundle only for `DROP INDEX CONCURRENTLY`, whose wait is over table/index
-lock holders rather than old snapshots (`01.00.44_02`, `01.00.44_10` and
-`01.00.51_04`). That distinction is pinned by
+lock holders rather than old snapshots (`01.00.44_02`, `01.00.44_10`,
+`01.00.51_04` and `01.00.52_05`'s `post` phase). That distinction is pinned by
 `tests/test_migrations_unit.py`'s allowlist.
 
 A migration opts out of the transaction wrapper with a header directive in its
@@ -572,7 +572,9 @@ costs one extra insert.
 - `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (default **90 days**): the leader's
   `dlq_prune` sweep deletes closed episodes older than it in bounded committed
   batches. **Open** episodes are never age-deleted, however old they are;
-  `0` disables the sweep ([configuration.md](configuration.md#the-0-convention));
+  `0` disables the sweep ([configuration.md](configuration.md#the-0-convention)).
+  A later round narrows "closed" further — see `01.00.52`'s prune-readiness
+  rules below.
 - `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` (default **`false`**): the second gate the
   Admin UI's redrive routes need on top of `TASKQ_ADMIN_ACTIONS_ENABLED`.
   Discard stays on the actions gate alone because it never runs work. The
@@ -910,6 +912,228 @@ header.
 'job_attempts_worker%') ORDER BY indexname` shows the resulting inventory —
 the five indexes this round builds; `job_attempts_worker_id_idx` must be
 absent.
+
+## Dead-letter redrive / retry mutual exclusion and prune readiness (01.00.52)
+
+A redriven dead-letter episode owns its source job's re-run. Before this round
+nothing stopped `retry_job` from re-pending the source as well, so a redrive
+followed by — or raced with — an operator retry of the source executed the same
+non-idempotent work twice. The round also keeps the guard that prevents it
+alive for as long as it is needed, without letting the retention prune starve
+behind it. Five `pre`-phase migrations and one `post`-phase migration; nothing
+alters data.
+
+**What the round installs.**
+
+- `01.00.52_01` builds `dead_letter_entries_redriven_source_idx`,
+  `(source_job_id) WHERE state = 'redriven'`, so the guard's `'redriven'` arm is
+  served by a tiny partial index beside `01.00.48`'s
+  `dead_letter_entries_open_source_uniq` instead of walking the closed history.
+- `01.00.52_02` installs both halves of that exclusion. `dead_letter_source_retry_guard`
+  is a `BEFORE UPDATE OF status` trigger on `{schema}.jobs` with its function
+  `guard_redriven_source_retry()`: it fires when a terminal row leaves its
+  resting state (the retry doors re-pend it as `pending`) and suppresses the
+  UPDATE (`RETURN NULL`) when the row has a `'redriven'` episode, so
+  `Backend.retry_job` matches no row and reports its existing `False`.
+  `dead_letter_redriven_hot_delete_guard` is a `BEFORE DELETE` trigger on
+  `{schema}.dead_letter_entries` with its function `guard_redriven_hot_delete()`:
+  it suppresses the DELETE while the episode's source row is still in hot
+  `jobs`. The two ship in one file because neither is safe alone — a retry
+  refusal whose episode the prune may delete re-opens the double execution the
+  moment it ages out — and migration files commit independently. Arbitrating at
+  the table is what covers every writer, every legacy `'redriven'` row already
+  in an estate, and every pre-`01.00.52` binary still running during the roll.
+- `01.00.52_03` adds the nullable `source_in_hot_jobs boolean` column (with a
+  `COMMENT ON COLUMN` recording its tri-state contract: `NULL` unverified,
+  `TRUE` source in hot `jobs`, `FALSE` source gone) so prune readiness is
+  recorded on the episode rather than probed per candidate.
+- `01.00.52_04` builds the prune's two candidate indexes:
+  `dead_letter_entries_closed_ready_prune_idx`
+  `(closed_at) WHERE state IN ('discarded', 'source_reopened') OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)`
+  and `dead_letter_entries_redriven_unverified_prune_idx`
+  `(closed_at) WHERE state = 'redriven' AND source_in_hot_jobs IS NULL`.
+- `01.00.52_05` (`pre`) installs two triggers, catalog-only:
+  `dead_letter_redriven_hot_source_stamp` stamps the verdict the moment an
+  episode becomes `'redriven'`, and `dead_letter_source_deleted_unblock` flips
+  it to `FALSE` when the source leaves hot `jobs` (archive move or delete). It
+  also narrows `01.00.52_02`'s delete guard, whose `WHEN` clause becomes
+  `state = 'redriven' AND source_in_hot_jobs IS DISTINCT FROM FALSE`: a
+  verified-`FALSE` row is prune-ready and never reaches the guard, so the
+  prune's ready window reads no `jobs`.
+- `01.00.52_05` (`post`) drops the superseded
+  `dead_letter_entries_closed_prune_idx` with `DROP INDEX CONCURRENTLY`. The
+  `post` file is paired at `01.00.52_05`, so `taskq migrate up --phase post` is
+  refused until `01.00.52_05:pre`'s whole round has applied.
+
+**What changes for operators** is the retry contract, not a new verb: retrying
+a source that already has a redriven episode is refused — `TaskQ.retry_job`
+returns `False`, `POST /admin/jobs/{id}/retry` answers `409` and records no
+`job.retry` audit row, and `taskq job retry` exits `1`. The redrive clone is an
+ordinary job: if it fails, retrying it succeeds. Redrive refusals
+(`not_open`, `source_unavailable`, `skipped_*`) are untouched. The
+`dlq_prune` sweep now deletes only *prune-ready* closed episodes — `discarded`
+and `source_reopened` rows, and `'redriven'` rows whose source has left hot
+`jobs` — oldest-closed first, in bounded committed batches
+([maintenance-sweeps.md](maintenance-sweeps.md#1-what-the-sweeps-are)).
+
+**Rollout sequence.** Apply `--phase pre` before and during the worker roll,
+and `--phase post` once, after the last worker is on this release
+([deployment.md](deployment.md)). During `pre` the old index stays live and the
+delete guard protects the new contract: a pre-`01.00.52` leader still runs the
+`01.00.48` prune statement, which is written to fail closed against any
+hot-source `'redriven'` row — including legacy rows whose verdict is still
+`NULL` — so a mixed fleet cannot drop a guard it cannot see. That old leader's
+window can still be filled by retained rows, so its prune reports `0` and its
+drain stops until those sources leave hot `jobs` or it is upgraded: it stays
+index-served and safe, but only a `01.00.52` leader gets the starvation-free
+ready window. A `01.00.52` leader running briefly against a schema that has not
+applied this round warns once per tick (`UndefinedColumnError` is in the
+`dlq_prune` tolerance set) instead of counting toward the fatal
+unexpected-error streak.
+
+**Lock behaviour, stated honestly.** Every object this round adds lives on
+`dead_letter_entries` (a plain rowstore table, never a TimescaleDB hypertable,
+so the concurrent pre-build below is available on every deployment shape) or is
+a catalog-only trigger install:
+
+- `01.00.52_01` and `01.00.52_04` are transactional `CREATE INDEX` files. Each
+  takes `SHARE` on `dead_letter_entries` — reads proceed, writes queue for the
+  build — held to COMMIT. `01.00.52_04` builds both of its indexes in one
+  transaction, so its write-block window is the two builds summed.
+- `01.00.52_03` adds a nullable column with no default, which is a catalog-only
+  `ACCESS EXCLUSIVE` on the table: no row is rewritten, no index built, no
+  table scanned.
+- `01.00.52_02` and `01.00.52_05`'s `pre` file create or replace functions and
+  install triggers. Both are catalog writes; each `CREATE TRIGGER` takes a brief
+  `SHARE ROW EXCLUSIVE` lock on its target (`01.00.52_02` on `jobs` and
+  `dead_letter_entries`, `01.00.52_05` on both again), and neither table is
+  scanned or rewritten.
+- `01.00.52_05`'s `post` file carries `-- taskq:no-transaction`
+  (`DROP INDEX CONCURRENTLY` takes `ShareUpdateExclusive`, never blocks
+  writers, and waits only on transactions holding a lock on the table or index).
+  It is a single statement, so nothing earlier can commit independently, and
+  `IF EXISTS` makes a re-run after an interrupted drop idempotent.
+
+Pre-build DDL for a large live `dead_letter_entries` (substitute the schema).
+Run it out of band and each migration's `IF NOT EXISTS` becomes a no-op. Every
+predicate must be the file's, character for character: a partial index serves a
+query only when the planner can prove the query's quals imply its predicate.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_source_idx
+    ON "{schema}".dead_letter_entries (source_job_id)
+    WHERE state = 'redriven';
+```
+
+The two `01.00.52_04` definitions read `01.00.52_03`'s new column, so they can
+only be pre-built after it exists: on a large table, apply the round up to that
+file (`taskq migrate up --phase pre --target 01.00.52_03`), then pre-build
+both, then apply the rest. Keep the fleet on the previous release across that
+pause: a `01.00.52` leader pruning against a schema paused here parks a hot
+episode's verdict `TRUE`, and only `01.00.52_05`'s unblock trigger can clear it
+once the source leaves — so such a row would outlive its reason for being
+retained.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_ready_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state IN ('discarded', 'source_reopened')
+       OR (state = 'redriven' AND source_in_hot_jobs IS FALSE);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_unverified_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state = 'redriven' AND source_in_hot_jobs IS NULL;
+```
+
+An interrupted `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index that
+`IF NOT EXISTS` would accept by name; check for one before retrying.
+
+Revert DDL, per migration (each file's header repeats it). For a whole-round
+revert, use this dependency order; dropping the column before its dependent
+triggers or indexes would fail:
+
+```sql
+-- 01.00.52_05:post
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state <> 'open';
+
+-- 01.00.52_05:pre
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_source_stamp ON "{schema}".dead_letter_entries;
+DROP TRIGGER IF EXISTS dead_letter_source_deleted_unblock ON "{schema}".jobs;
+DROP FUNCTION IF EXISTS "{schema}".stamp_redriven_source_hot();
+DROP FUNCTION IF EXISTS "{schema}".unblock_dead_letter_source_delete();
+-- The delete guard stays with 01.00.52_02; this file only narrowed it.
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
+CREATE TRIGGER dead_letter_redriven_hot_delete_guard
+    BEFORE DELETE ON "{schema}".dead_letter_entries
+    FOR EACH ROW
+    WHEN (OLD.state OPERATOR(pg_catalog.=) 'redriven')
+    EXECUTE FUNCTION "{schema}".guard_redriven_hot_delete();
+
+-- 01.00.52_04:pre
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_closed_ready_prune_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_redriven_unverified_prune_idx;
+
+-- 01.00.52_03:pre
+ALTER TABLE "{schema}".dead_letter_entries DROP COLUMN IF EXISTS source_in_hot_jobs;
+
+-- 01.00.52_02:pre
+DROP TRIGGER IF EXISTS dead_letter_source_retry_guard ON "{schema}".jobs;
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
+DROP FUNCTION IF EXISTS "{schema}".guard_redriven_source_retry();
+DROP FUNCTION IF EXISTS "{schema}".guard_redriven_hot_delete();
+
+-- 01.00.52_01:pre
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_redriven_source_idx;
+```
+
+Reverting `01.00.52_04` while `01.00.52_05:post` has already dropped the old
+index leaves the prune with no candidate index; recreate
+`dead_letter_entries_closed_prune_idx` (the first statement above) before the
+prune runs again, or revert the whole round together.
+
+**Legacy rows.** An episode closed before this round has
+`source_in_hot_jobs IS NULL`. Each prune call resolves at most `batch_size` of
+them — deleting the ones whose source is already gone and stamping the rest
+`TRUE`, which takes them out of both candidate indexes until the source leaves
+hot `jobs` — so the backlog drains a bounded batch per tick rather than in one
+unbounded pass.
+
+**Verifying:**
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname IN (
+    'dead_letter_entries_redriven_source_idx',
+    'dead_letter_entries_closed_ready_prune_idx',
+    'dead_letter_entries_redriven_unverified_prune_idx',
+    'dead_letter_entries_closed_prune_idx'
+)
+ORDER BY c.relname;
+```
+
+After `--phase post` the retired `dead_letter_entries_closed_prune_idx` must be
+absent and the other three valid. This schema-scoped query shows the four
+triggers:
+
+```sql
+SELECT t.tgname
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND t.tgname IN (
+    'dead_letter_source_retry_guard',
+    'dead_letter_redriven_hot_source_stamp',
+    'dead_letter_source_deleted_unblock',
+    'dead_letter_redriven_hot_delete_guard'
+)
+ORDER BY t.tgname;
+```
 
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 

@@ -3088,10 +3088,13 @@ class Backend(Protocol):
         source job is still in the hot ``jobs`` table: that episode is the record
         ``retry_job``'s redriven-source guard reads. ``'discarded'`` and
         ``'source_reopened'`` episodes, and ``'redriven'`` ones whose source has
-        left the hot table, are prune-eligible once aged. Returns the number of
-        rows deleted; the caller repeats the call to drain a deeper backlog. The
-        maintenance leader's ``dlq_prune`` sweep drives that drain when
-        closed-episode retention is enabled.
+        left the hot table, are prune-eligible once aged. Two arms share the
+        ``batch_size`` budget: ready rows delete first, then any remaining
+        budget resolves legacy unverified ``'redriven'`` rows with at most one
+        hot-``jobs`` probe each. Returns the number of rows deleted; the caller
+        repeats the call to drain a deeper backlog. The maintenance leader's
+        ``dlq_prune`` sweep drives that drain when closed-episode retention is
+        enabled.
         """
         ...
 

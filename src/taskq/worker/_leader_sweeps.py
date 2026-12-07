@@ -644,9 +644,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
     async def dlq_prune_call() -> int:
         # The closed-episode prune: an episode is a REFERENCE to its source
-        # job, so once it is closed and no retry can still act on it
-        # (discarded / source_reopened, or redriven with the source gone from
-        # hot jobs) the row is dead weight and nothing else ever deletes it.
+        # job, so once it is closed and prune-ready (discarded /
+        # source_reopened, or redriven with the source gone from hot jobs) the
+        # row is dead weight and nothing else ever deletes it.
         # Open episodes are never age-deleted, and a redriven episode whose
         # source is still in jobs is retained however old it is - it is the
         # record the source-retry guard reads (src/taskq/backend/_dlq.py). The

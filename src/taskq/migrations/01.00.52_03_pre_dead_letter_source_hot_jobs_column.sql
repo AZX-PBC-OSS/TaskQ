@@ -1,7 +1,8 @@
 -- Prune readiness for closed dead-letter episodes: one tri-state column on
 -- "{schema}".dead_letter_entries. Forward-only; there is no down migration.
--- To revert, drop the column. The literal "{schema}" token is substituted at
--- apply time by the migration runner.
+-- To revert, first remove 01.00.52_05's triggers and 01.00.52_04's indexes,
+-- then drop the column. The literal "{schema}" token is substituted at apply
+-- time by the migration runner.
 --
 -- WHY. The closed-episode prune must retain a 'redriven' episode while its
 -- source job is still in the hot jobs table: that episode is the record the

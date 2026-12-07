@@ -1311,6 +1311,92 @@ deleted AS (
 SELECT count(*)::int FROM deleted"""
 
 
+@pytest.mark.parametrize(
+    "pause_target",
+    ["01.00.52_02", "01.00.52_03"],
+    ids=["before the verdict column", "at the documented index-build pause"],
+)
+async def test_paused_pre_phase_apply_never_exposes_a_guarded_redriven_episode(
+    pg_dsn: str, pause_target: str
+) -> None:
+    """A redriven episode stays guarded across every partial-apply window.
+
+    Migration files commit independently, so the pre phase can sit at any file
+    boundary: the upgrade guide pauses at 01.00.52_03 to pre-build an index out
+    of band, and an interrupted apply can stop one file earlier, where the
+    verdict column does not exist yet. The retry guard and the delete guard
+    that preserves its episode therefore ship in one file, and an old leader's
+    legacy prune running against either window must still fail closed.
+    """
+    schema = f"dlq_pre_guard_order_{new_base62()}".lower()
+    try:
+        admin = await asyncpg.connect(pg_dsn)
+        try:
+            await apply_pending(admin, schema=schema, phase="pre", target=pause_target)
+            assert "01.00.52_05:pre" not in set(await list_applied(admin, schema))
+            guards = {
+                str(row["tgname"])
+                for row in await admin.fetch(
+                    """
+                    SELECT t.tgname
+                    FROM pg_trigger t
+                    JOIN pg_class c ON c.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = $1
+                      AND t.tgname = ANY($2::text[])
+                    """,
+                    schema,
+                    ["dead_letter_source_retry_guard", "dead_letter_redriven_hot_delete_guard"],
+                )
+            }
+        finally:
+            await admin.close()
+
+        assert guards == {
+            "dead_letter_source_retry_guard",
+            "dead_letter_redriven_hot_delete_guard",
+        }, (
+            "the retry guard must never be installed without the delete guard that "
+            f"preserves the episode it reads, got {sorted(guards)}"
+        )
+
+        async with open_fleet(
+            pg_dsn,
+            schema=schema,
+            pods=("old-release",),
+            actors=((DEFAULT_ACTOR, DEFAULT_QUEUE),),
+            migrate=False,
+        ) as fleet:
+            backend = fleet.pod("old-release").backend
+            worker_id = fresh_worker_id()
+            await ensure_worker(backend, worker_id)
+            source_id = await _failed_job(backend, worker_id)
+            entry = await _entry_for_source(backend, source_id)
+            redriven = await backend.redrive_dead_letter(entry.dead_letter_id)
+            assert redriven.status == "redriven"
+            assert await backend.retry_job(source_id) is False
+
+            conn = await asyncpg.connect(pg_dsn)
+            try:
+                await _age_episode(conn, schema, entry.dead_letter_id, age=timedelta(days=10))
+                deleted = await conn.fetchval(
+                    _LEGACY_PRUNE_SQL.format(schema=schema), timedelta(days=1), 100
+                )
+            finally:
+                await conn.close()
+
+            assert (deleted, await backend.retry_job(source_id)) == (0, False), (
+                "an old leader must not delete the redriven episode and re-enable "
+                "its source while the pre-phase apply is still in progress"
+            )
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
 async def test_legacy_prune_during_the_pre_phase_window_fails_closed(
     pg_dsn: str,
 ) -> None:
@@ -1323,19 +1409,19 @@ async def test_legacy_prune_during_the_pre_phase_window_fails_closed(
     index-served (never a sequential walk of the closed population).
     """
     schema = f"dlq_pre_rollout_{new_base62()}".lower()
-    admin = await asyncpg.connect(pg_dsn)
     try:
-        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        await apply_pending(admin, schema=schema, phase="pre")
-        applied = set(await list_applied(admin, schema))
-        assert "01.00.52_05:pre" in applied
-        assert "01.00.52_05:post" not in applied, (
-            "the schema must hold the rolling-deploy window, not the finished upgrade"
-        )
-    finally:
-        await admin.close()
+        admin = await asyncpg.connect(pg_dsn)
+        try:
+            await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            await apply_pending(admin, schema=schema, phase="pre")
+            applied = set(await list_applied(admin, schema))
+            assert "01.00.52_05:pre" in applied
+            assert "01.00.52_05:post" not in applied, (
+                "the schema must hold the rolling-deploy window, not the finished upgrade"
+            )
+        finally:
+            await admin.close()
 
-    try:
         async with open_fleet(
             pg_dsn,
             schema=schema,

@@ -885,6 +885,8 @@ taskq job retry JOB_ID
 
 Every terminal status is a valid source: `failed`, `crashed`, `cancelled`, and also `succeeded` (a re-run after a bad deploy - the status records what the actor returned, never that its side effects were right) and `abandoned`. A `pending`, `scheduled`, or `running` job is refused: re-pending a row while an attempt is live can execute the job twice concurrently, and a job that is already queued has nothing to put back.
 
+**A source with a redriven dead-letter episode is refused, not re-pended.** `taskq dlq redrive` already queued a clone of that job and that clone is the re-run; re-pending the source too would execute the same work twice. The refusal is the same conflict the other doors report (`TaskQ.retry_job` returns `False`, the Admin UI answers `409`), nothing is written, and the source stays terminal. `taskq dlq show <dead_letter_id>` names the episode and its clone. The clone itself is an ordinary job: if it fails, `taskq job retry <clone_id>` re-pends it. A redrive refusal that leaves the episode open does not engage this guard; the other retry rules still apply.
+
 **A workflow row is refused, not re-pended.** A graph node (a `step_key` under a `flow_id`) or the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and, for a `failed` node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`. Other terminal node states, cancelled runs, and roots require a new run. Nothing is written — the root stays terminal and the node keeps its status and ledger row. `wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with a coincidental `flow_id` are re-pended as usual.
 
 The attempt counter is **not** reset: the re-pended job climbs to fresh attempt numbers, and `max_attempts` rises to at least `attempt + 1` so at least one fresh execution is possible.
@@ -894,7 +896,7 @@ The attempt counter is **not** reset: the re-pended job climbs to fresh attempt 
 | Code | Condition |
 |---|---|
 | `0` | Job re-pended (prints the read-back status, `pending`) |
-| `1` | Invalid job id, no job with that id, the job is not in a terminal state, it left a terminal state between the pre-check and the write (a concurrent claim won the race; no rows changed), or it is a workflow graph node / `__flow__` root (`WorkflowRetryRequiredError` — for a failed node in a non-cancelled run use `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run) |
+| `1` | Invalid job id, no job with that id, the job is not in a terminal state, it left a terminal state between the pre-check and the write (a concurrent claim won the race; no rows changed), its attempt ceiling cannot rise, it already has a redriven dead-letter clone (the clone is the re-run), or it is a workflow graph node / `__flow__` root (`WorkflowRetryRequiredError` — for a failed node in a non-cancelled run use `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run) |
 
 ---
 
@@ -1081,7 +1083,11 @@ taskq dlq redrive [DEAD_LETTER_ID] [--actor NAME] [--queue NAME] [--error-class 
 ```
 
 The clone is a new job (`pending`, attempt `0`, a new id) carrying the source's payload, tags and
-retry settings; the source row stays terminal. `--max-attempts` sets the clone's ceiling (default:
+retry settings; the source row stays terminal **and becomes unretryable**: while its episode is
+`redriven`, `taskq job retry <source_id>`, the Admin UI's retry button and `TaskQ.retry_job` all
+refuse the source, because the clone is the re-run and two pending copies would execute the same
+work twice. The clone is an ordinary job, so if it fails its own episode is opened and retrying it
+is normal. `--max-attempts` sets the clone's ceiling (default:
 the actor's stored `actor_config.max_attempts`, else the source's), and `--time-budget` gives it a
 new `schedule_to_close` (formats: `45`, `30m`, `2h`, `7d`). Without `--time-budget` the source's
 deadline is kept — unless it has already elapsed, in which case the clone gets none. Episode-owned

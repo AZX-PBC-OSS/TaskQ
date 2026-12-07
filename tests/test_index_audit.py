@@ -3769,18 +3769,19 @@ async def test_the_timer_sweep_bounds_its_scan_with_a_stable_instant(pg_dsn: str
     )
 
 
-# ── 7. dead-letter retry guard plan pin ───────────────────────────────
+# ── 7. dead-letter source lifecycle guard plan pins ───────────────────
 #
-# The guard runs on every retry out of failed/crashed, so its episode lookup
-# must never walk the closed dead-letter history. The query below is the
-# statement the installed `01.00.52_02` function runs (its predicate, order
-# and row lock included); `tests/test_dlq_trigger_pg.py` pins that the
-# migration carries exactly this shape, and this pin proves the planner
-# serves it from the two tiny partial indexes.
+# The retry guard runs on every terminal-source retry, and the unblock guard
+# runs on every terminal-source archive/delete. Neither episode lookup may
+# walk the closed dead-letter history. The statements below are the ones the
+# installed `01.00.52_02`/`05` functions run; this pin proves the planner
+# serves them from the two tiny partial indexes.
 
 
-async def test_retry_guard_lookup_rides_the_two_partial_indexes(pg_dsn: str) -> None:
-    """The guard's `(open OR redriven)` episode lookup is a BitmapOr over
+async def test_source_lifecycle_guard_lookups_ride_the_two_partial_indexes(
+    pg_dsn: str,
+) -> None:
+    """The retry and unblock guards' `(open OR redriven)` lookups ride
     ``dead_letter_entries_open_source_uniq`` and
     ``dead_letter_entries_redriven_source_idx``; the closed/discarded
     population is never scanned."""
@@ -3837,18 +3838,41 @@ WHERE dle.source_job_id = $1
 ORDER BY dle.dead_letter_id
 FOR UPDATE"""
         plan = await _explain_json(conn, lookup, source_job_id, analyze=True)
+
+        unblock_lookup = f"""\
+SELECT dle.dead_letter_id
+FROM "{schema}".dead_letter_entries AS dle
+WHERE dle.source_job_id = $1
+  AND (dle.state = 'open' OR dle.state = 'redriven')
+  AND dle.source_in_hot_jobs IS DISTINCT FROM FALSE
+ORDER BY dle.dead_letter_id
+FOR UPDATE"""
+        unblock_plan = await _explain_json(conn, unblock_lookup, source_job_id, analyze=True)
+        unblock_update = f"""\
+UPDATE "{schema}".dead_letter_entries AS dle
+SET source_in_hot_jobs = FALSE
+WHERE dle.source_job_id = $1
+  AND (dle.state = 'open' OR dle.state = 'redriven')
+  AND dle.source_in_hot_jobs IS DISTINCT FROM FALSE"""
+        unblock_update_plan = await _explain_json(conn, unblock_update, source_job_id)
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
 
-    flat = _plan_nodes(plan)
-    assert not [
-        node
-        for node in flat
-        if node.get("Relation Name") == "dead_letter_entries"
-        and node.get("Node Type") == "Seq Scan"
-    ], f"the guard walks the dead-letter history: {flat!r}"
-    index_names = {node.get("Index Name") for node in flat}
-    assert "dead_letter_entries_open_source_uniq" in index_names, flat
-    assert "dead_letter_entries_redriven_source_idx" in index_names, flat
-    assert any(node.get("Node Type") == "BitmapOr" for node in flat), flat
+    for operation, planned in (
+        ("retry", plan),
+        ("unblock lookup", unblock_plan),
+        ("unblock update", unblock_update_plan),
+    ):
+        flat = _plan_nodes(planned)
+        assert not [
+            node
+            for node in flat
+            if node.get("Relation Name") == "dead_letter_entries"
+            and node.get("Node Type") == "Seq Scan"
+        ], f"the {operation} guard walks the dead-letter history: {flat!r}"
+        index_names = {node.get("Index Name") for node in flat}
+        assert "dead_letter_entries_open_source_uniq" in index_names, (operation, flat)
+        assert "dead_letter_entries_redriven_source_idx" in index_names, (operation, flat)
+
+    assert any(node.get("Node Type") == "BitmapOr" for node in _plan_nodes(plan))

@@ -3825,7 +3825,9 @@ def job_retry(
     """Re-pend a resting generic job (every terminal status, including
     `succeeded` and `abandoned`). Failed workflow graph nodes in non-cancelled
     runs use `taskq flows retry`; other terminal graph nodes, cancelled runs,
-    and roots require a new run. The attempt counter is not reset."""
+    and roots require a new run. A job that already has a redriven dead-letter
+    episode is refused (exit 1): its redrive clone is the re-run. The attempt
+    counter is not reset."""
     settings = TaskQSettings.load()
     asyncio.run(_job_retry(settings, job_id))
 

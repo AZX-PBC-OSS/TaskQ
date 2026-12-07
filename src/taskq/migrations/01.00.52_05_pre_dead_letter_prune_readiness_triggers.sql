@@ -1,7 +1,8 @@
 -- Database-owned prune readiness for closed dead-letter episodes.
--- Forward-only; there is no down migration. To revert, drop the three
--- triggers and their functions. The literal "{schema}" token is substituted
--- at apply time by the migration runner.
+-- Forward-only; there is no down migration. To revert, drop the two triggers
+-- and functions this file installs and restore the delete guard's wider WHEN
+-- clause. The literal "{schema}" token is substituted at apply time by the
+-- migration runner.
 --
 -- WHY. 01.00.52_03 records, per closed episode, whether its source job is
 -- still in the hot jobs table, and 01.00.52_04's prune indexes read that
@@ -11,8 +12,8 @@
 -- application code would leave the other writers, and every rolling-deploy
 -- binary, able to break it.
 --
--- THE THREE WRITERS
--- -----------------
+-- THE TWO WRITERS
+-- ----------------
 -- 1. dead_letter_redriven_hot_source_stamp (BEFORE INSERT OR UPDATE OF state
 --    ON dead_letter_entries): the moment an episode becomes 'redriven',
 --    stamp TRUE when its source row is in jobs, else FALSE. This is what
@@ -27,24 +28,31 @@
 --    is the normal shape; succeeded/cancelled/abandoned are reachable in a
 --    legacy estate whose pre-guard retry re-pended an already-redriven
 --    source. Active rows are not archived and need no terminal-episode work.
--- 3. dead_letter_redriven_hot_delete_guard (BEFORE DELETE ON
---    dead_letter_entries): fail closed on any attempt to delete a 'redriven'
---    episode that is not verified absent from jobs. During the --phase pre
---    rollout window an old leader still runs the 01.00.48 prune statement,
---    and a raw operator DELETE exists in every deployment; both must be able
---    to lose a race with a redrive without dropping the guard. TRUE is
---    refused without a lookup; a legacy NULL is checked once and refused when
---    its source is present. It never fires for 'discarded',
---    'source_reopened', 'open', or a verified-FALSE 'redriven' row, so the
---    new prune deletes its ready window with no jobs read at all.
+--
+-- THE NARROWED GUARD
+-- -----------------
+-- dead_letter_redriven_hot_delete_guard is 01.00.52_02's, installed there as a
+-- state-only check against jobs: it fails closed on any attempt to delete a
+-- 'redriven' episode whose source row is still hot, which is what protects the
+-- window before this file applies. Here only its WHEN clause narrows, to
+-- OLD.source_in_hot_jobs IS DISTINCT FROM FALSE. A verified-TRUE row is still
+-- refused (the function re-reads jobs and finds the source in place; the prune
+-- never offers such a row), a legacy-NULL row is still checked once, and a
+-- verified-FALSE row - exactly what the new prune's ready arm deletes - no
+-- longer calls the guard at all, so the ready window reads no jobs.
+--
+-- The function itself stays defined once, in 01.00.52_02: that is what lets
+-- this file be reverted on its own, by restoring the wider WHEN clause, back
+-- to the guard that shipped beside the retry guard rather than leaving the
+-- retry guard unaccompanied.
 --
 -- LOCK ORDER. The jobs-delete trigger locks the episodes it flips in
 -- dead_letter_id order, the same order the redriven-source retry guard takes
 -- them: both run with the source row's lock already held (the DELETE's, the
 -- retry's UPDATE's), so the global order is source row then episodes in
 -- dead_letter_id order and no reverse edge exists. The prune takes only
--- episode row locks, and the two guard triggers read jobs with plain
--- SELECTs that acquire no job lock, so nothing can build a cycle.
+-- episode row locks, and the delete guard reads jobs with a plain SELECT that
+-- acquires no job lock, so nothing can build a cycle.
 --
 -- SEARCH_PATH SAFETY. Every function runs with invoker rights, so every
 -- operator is OPERATOR(pg_catalog.<op>), every built-in is pg_catalog
@@ -58,13 +66,18 @@
 -- dead_letter_entries triggers takes a brief lock on that table, the jobs
 -- trigger on jobs; neither scans nor rewrites either.
 --
--- Revert DDL:
+-- Revert DDL (the guard's function and trigger stay with 01.00.52_02; this
+-- file only restores their wider WHEN clause):
 --   DROP TRIGGER IF EXISTS dead_letter_redriven_hot_source_stamp ON "{schema}".dead_letter_entries;
 --   DROP TRIGGER IF EXISTS dead_letter_source_deleted_unblock ON "{schema}".jobs;
---   DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
 --   DROP FUNCTION IF EXISTS "{schema}".stamp_redriven_source_hot();
 --   DROP FUNCTION IF EXISTS "{schema}".unblock_dead_letter_source_delete();
---   DROP FUNCTION IF EXISTS "{schema}".guard_redriven_hot_delete();
+--   DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
+--   CREATE TRIGGER dead_letter_redriven_hot_delete_guard
+--       BEFORE DELETE ON "{schema}".dead_letter_entries
+--       FOR EACH ROW
+--       WHEN (OLD.state OPERATOR(pg_catalog.=) 'redriven')
+--       EXECUTE FUNCTION "{schema}".guard_redriven_hot_delete();
 
 CREATE OR REPLACE FUNCTION "{schema}".stamp_redriven_source_hot()
 RETURNS pg_catalog.trigger
@@ -108,25 +121,6 @@ BEGIN
 END;
 $unblock$;
 
-CREATE OR REPLACE FUNCTION "{schema}".guard_redriven_hot_delete()
-RETURNS pg_catalog.trigger
-LANGUAGE plpgsql
-AS $guard$
-BEGIN
-    IF OLD.source_in_hot_jobs IS TRUE THEN
-        RETURN NULL;
-    END IF;
-    IF EXISTS (
-        SELECT 1
-        FROM "{schema}".jobs AS j
-        WHERE j.id OPERATOR(pg_catalog.=) OLD.source_job_id
-    ) THEN
-        RETURN NULL;
-    END IF;
-    RETURN OLD;
-END;
-$guard$;
-
 DROP TRIGGER IF EXISTS dead_letter_redriven_hot_source_stamp ON "{schema}".dead_letter_entries;
 
 CREATE TRIGGER dead_letter_redriven_hot_source_stamp
@@ -152,6 +146,8 @@ WHEN (
 )
 EXECUTE FUNCTION "{schema}".unblock_dead_letter_source_delete();
 
+-- 01.00.52_02's delete guard, narrowed now that the verdict column exists: a
+-- verified-FALSE row is prune-ready and never reaches the function.
 DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
 
 CREATE TRIGGER dead_letter_redriven_hot_delete_guard

@@ -572,7 +572,10 @@ def dlq_redrive(
 
     Workflow nodes, batch members, and indefinite-retry rows whose deadline
     has elapsed are refused rather than cloned: each has an owner of its
-    own, and the refusal names it. Any refusal exits non-zero.
+    own, and the refusal names it. Any refusal exits non-zero. A completed
+    redrive leaves the source terminal and unretryable while its episode
+    remains `redriven`: `taskq job retry` on that source exits non-zero,
+    because the clone is the re-run.
     """
     supplied = _supplied_filters(
         actor=actor, queue=queue, error_class=error_class, reason=reason, owner_kind=owner_kind

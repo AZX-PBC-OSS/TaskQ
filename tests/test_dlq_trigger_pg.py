@@ -10,11 +10,12 @@ raw UPDATE that impersonates its final statement.
 
 The module also pins the migration split: ``48_01`` may only create the new
 table and its indexes (no lock or scan of ``jobs``), ``48_02`` may only
-replace functions and reinstall triggers (catalog-only), and the ``52_03``
-to ``52_05`` prune-readiness round adds only a null-filled column, two
-partial indexes and three catalog-only triggers, retiring the superseded
-prune index in a separate post-phase file. The migration runner wraps a
-whole FILE in one transaction, so that split is the lock-class contract.
+replace functions and reinstall triggers (catalog-only), ``52_02`` installs
+the redrive/retry exclusion guards as one catalog-only file, and the
+``52_03`` to ``52_05`` prune-readiness round adds only a null-filled column,
+two partial indexes and two catalog-only triggers, retiring the superseded
+prune index in a separate post-phase file. The migration runner wraps a whole
+FILE in one transaction, so that split is the lock-class contract.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ pytestmark = pytest.mark.integration
 _SCHEMA_FILE = "01.00.48_01_pre_dead_letter_entries.sql"
 _TRIGGER_FILE = "01.00.48_02_pre_dead_letter_trigger.sql"
 _REDRIVEN_INDEX_FILE = "01.00.52_01_pre_dead_letter_redriven_source_index.sql"
-_RETRY_GUARD_FILE = "01.00.52_02_pre_dead_letter_retry_guard.sql"
+_EXCLUSION_GUARD_FILE = "01.00.52_02_pre_dead_letter_redrive_retry_exclusion_guards.sql"
 _SOURCE_HOT_JOBS_FILE = "01.00.52_03_pre_dead_letter_source_hot_jobs_column.sql"
 _PRUNE_INDEX_FILE = "01.00.52_04_pre_dead_letter_prune_readiness_indexes.sql"
 _PRUNE_TRIGGER_FILE = "01.00.52_05_pre_dead_letter_prune_readiness_triggers.sql"
@@ -131,18 +132,20 @@ def test_redriven_episode_index_is_a_transactional_partial_index() -> None:
         assert forbidden not in statement.upper()
 
 
-def test_retry_guard_file_is_catalog_only_and_qualified() -> None:
-    """52_02 installs one invoker-rights function and one trigger; every
-    operator it evaluates resolves through ``pg_catalog`` explicitly, in the
-    function body and in the WHEN clause alike."""
-    migration = {m.filename: m for m in discover()}[_RETRY_GUARD_FILE]
+def test_exclusion_guard_file_is_catalog_only_and_qualified() -> None:
+    """52_02 installs both halves of the redrive/retry exclusion contract, one
+    invoker-rights function and trigger per side; every operator it evaluates
+    resolves through ``pg_catalog`` explicitly, in the function bodies and in
+    the WHEN clauses alike."""
+    migration = {m.filename: m for m in discover()}[_EXCLUSION_GUARD_FILE]
     assert migration.use_transaction
 
     bodies = _statement_bodies(migration.render("taskq"))
-    assert bodies[0].lstrip().upper().startswith("CREATE OR REPLACE FUNCTION")
-    for body in bodies[1:]:
+    for body in bodies:
         stripped = body.lstrip().upper()
-        assert stripped.startswith(("DROP TRIGGER", "CREATE TRIGGER")), stripped.splitlines()[0]
+        assert stripped.startswith(
+            ("CREATE OR REPLACE FUNCTION", "DROP TRIGGER", "CREATE TRIGGER")
+        ), stripped.splitlines()[0]
 
     joined = "\n".join(bodies)
     for fragment in (
@@ -152,13 +155,15 @@ def test_retry_guard_file_is_catalog_only_and_qualified() -> None:
         "FOR UPDATE",
         "RETURN NULL",
         "BEFORE UPDATE OF status",
+        "BEFORE DELETE ON",
         "dead_letter_source_retry_guard",
+        "dead_letter_redriven_hot_delete_guard",
         "dead_letter_entries",
         "__flow__",
     ):
         assert fragment in joined, fragment
     for forbidden in ("INSERT INTO", "DELETE FROM", "ALTER TABLE"):
-        assert forbidden not in joined.upper()
+        assert forbidden not in joined.upper(), forbidden
 
 
 # ── Capture: the reason ladder ──────────────────────────────────────────
@@ -409,7 +414,8 @@ def test_prune_readiness_index_file_builds_the_two_candidate_indexes() -> None:
 
 
 def test_prune_readiness_trigger_file_is_catalog_only_and_qualified() -> None:
-    """52_05 installs three invoker-rights functions and their triggers."""
+    """52_05 installs two invoker-rights functions and their triggers, and
+    narrows 52_02's delete guard to the verdict it now maintains."""
     migration = {m.filename: m for m in discover()}[_PRUNE_TRIGGER_FILE]
     assert migration.use_transaction
 

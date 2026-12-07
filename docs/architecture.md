@@ -395,6 +395,9 @@ not that the result was right, and `abandoned` means a deploy interrupted the
 job. A `running` job is refused, because re-pending a row while an attempt is
 live races that attempt's terminal write and the job could execute twice; a
 `pending` or `scheduled` job is refused because it is already queued to run.
+A source whose dead-letter episode is `redriven` is refused too: the redrive
+clone is the re-run, so re-pending the source would execute the same work
+twice. (The clone itself is an ordinary job.)
 A workflow graph node or `__flow__` root raises `WorkflowRetryRequiredError`
 without writing. The workflow node retry accepts only a `failed` node in a
 non-cancelled run; other terminal node states, cancelled runs, and roots require

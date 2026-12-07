@@ -657,10 +657,9 @@ async def _prune_closed_dead_letters(
 ) -> int:
     """Delete one bounded batch of prune-ready closed episodes older than *retention*.
 
-    A closed episode is ready when no retry can still act on it:
-    ``'discarded'`` and ``'source_reopened'`` episodes always are, and a
-    ``'redriven'`` episode is once its source row has left the hot ``jobs``
-    table (``source_in_hot_jobs`` FALSE). An ``'open'`` episode is never
+    ``'discarded'`` and ``'source_reopened'`` episodes are prune-ready once
+    aged, and a ``'redriven'`` episode is once its source row has left the hot
+    ``jobs`` table (``source_in_hot_jobs`` FALSE). An ``'open'`` episode is never
     age-deleted, and an aged ``'redriven'`` episode whose source is still hot
     is retained: it is the record ``retry_job``'s redriven-source guard
     reads, so deleting it would let the already-redriven source run twice.
@@ -675,7 +674,7 @@ async def _prune_closed_dead_letters(
       budget resolves that many episodes whose verdict predates the column
       (``source_in_hot_jobs`` NULL): each is checked against ``jobs`` once,
       deleted when absent and parked TRUE when present, which takes it out of
-      both candidate indexes for good.
+      both candidate indexes until its source leaves hot ``jobs``.
 
     The maintenance leader's ``dlq_prune`` sweep repeats the call to drain a
     deeper backlog.
