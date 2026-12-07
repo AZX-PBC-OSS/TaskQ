@@ -14,8 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment
 
+from taskq._json_response import orjson_response_class
 from taskq.backend._protocol import ConnLike
-from taskq.client._taskq import orjson_response_class
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import fetch_actor_stats, resolve_stats_window
 from taskq.web.admin._constants import (

@@ -19,7 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from taskq.constants import (
     require_schema,
 )
-from taskq.web.admin._state import resolve_state_optional
+from taskq.web.admin._state import (
+    is_namespaced_admin_state,
+    resolve_live_pg_pool,
+    resolve_state_optional,
+)
 from taskq.web.admin.auth._session import (
     AuthBundle,
     IdentityClaims,
@@ -384,16 +388,30 @@ class _PostgresSamlReplayStore:
 
 
 def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlReplayStore:
-    """The shared Postgres store when the app carries the admin pool, else *fallback*.
+    """The shared Postgres store when the app carries a live admin pool, else *fallback*.
 
     The admin app populates ``app.state.taskq_pg_pool`` and
     ``app.state.taskq_schema`` via ``setup_admin_state`` (falling back to
     legacy ``pg_pool`` / ``schema`` attributes when absent), so every SAML
     callback served through it shares one store. Bare apps carry neither key
-    and keep the bundle's in-process store.
+    and keep the bundle's in-process store, as does a half-wired app whose
+    pool names no schema (assuming one would be guessing which table to
+    share).
+
+    A TaskQ-wired app must never fall back to process-local replay state: its
+    siblings share the Postgres rows, so a local store would silently accept
+    a replay on that replica. When the wiring is TaskQ's and the pool is not
+    resolvable (a deferred binding that was never completed, a closed
+    ``TaskQ`` client) this raises
+    :class:`~taskq.web.admin._state.AdminPoolUnavailableError`, which
+    the callback's error path turns into a refused login - fail closed, never
+    a session minted on weaker state.
     """
     state = request.app.state
-    pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
+    if is_namespaced_admin_state(state):
+        pool = resolve_live_pg_pool(state)
+    else:
+        pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
     schema = resolve_state_optional(state, "taskq_schema", "schema", None)
     if pool is not None and isinstance(schema, str):
         return _PostgresSamlReplayStore(pool, schema)

@@ -33,7 +33,11 @@ from taskq.backend._protocol import (
     QueueName,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; redefining it here would let the enqueue and actor chokepoints drift.
 )
-from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES, check_priority_domain
+from taskq.constants import (
+    _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: the shared tag length bound; constants is its home so the admin package can read it without importing the client.
+    MAX_IDEMPOTENCY_KEY_BYTES,
+    check_priority_domain,
+)
 from taskq.obs import otel_enabled, record_published_message, safe_start_span
 from taskq.retry import time_budget_as_interval
 
@@ -114,7 +118,6 @@ unbounded ``text[]`` and ``_MAX_TAG_LENGTH`` is the only real bound.
 before a trailing newline, so ``"tag\\n"`` satisfied ``^...$`` (see
 ``_IDENT_RE``'s docstring in taskq.constants, same trap, same fix).
 """
-_MAX_TAG_LENGTH: int = 255
 
 
 def _validate_and_dedup_tags(tags: list[str] | None) -> tuple[str, ...]:

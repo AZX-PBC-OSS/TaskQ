@@ -976,6 +976,16 @@ def check_max_attempts_domain(value: int, *, what: str = "max_attempts") -> None
         )
 
 
+_MAX_TAG_LENGTH: Final[int] = 255
+"""Longest tag accepted at the enqueue boundary, in characters.
+
+``jobs.tags`` is an unbounded ``text[]``, so this is the only real bound on
+one tag. It lives here rather than in ``client/_args.py`` because the admin
+pages' tag filter enforces the same contract, and importing it from the
+client module would drag the TaskQ client (and the worker it builds) into
+the admin package's import graph.
+"""
+
 BTREE_MAX_ITEM_BYTES: Final[int] = 2704
 """Postgres btree v4 maximum index-entry size, in bytes.
 

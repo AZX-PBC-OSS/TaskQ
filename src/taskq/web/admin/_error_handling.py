@@ -26,6 +26,7 @@ from jinja2 import Environment
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
 
 logger = structlog.get_logger("taskq.web.admin")
@@ -492,6 +493,12 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
         return JSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
     handlers: dict[Any, _Renderer] = dict.fromkeys(_PG_UNAVAILABLE_FAMILY, _pg_unavailable)
+    # The admin's own "no live pool" state (a closed TaskQ client, an unbound
+    # deferred wiring) is the same outage to the operator and the same 503 to
+    # the caller. Registered on its own rather than added to
+    # ``_PG_UNAVAILABLE_FAMILY`` so the family stays exactly the asyncpg/socket
+    # failure classes: a host RuntimeError is a bug (500), never an outage.
+    handlers[AdminPoolUnavailableError] = _pg_unavailable
     handlers[StarletteHTTPException] = _http_exception
     handlers[RequestValidationError] = _validation_error
     return handlers

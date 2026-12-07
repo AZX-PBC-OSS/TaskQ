@@ -16,7 +16,7 @@ import functools
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -26,7 +26,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 
 import structlog.testing
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sse_starlette.event import ServerSentEvent
@@ -36,6 +36,7 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._taskq import orjson_response_class
 from taskq.constants import progress_channel
 from taskq.progress._events import ProgressEvent
+from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the refusal this router translates; the leaf exists so this module never imports the admin package.
 from taskq.web.progress import (
     _event_generator,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
     _resolve_last_event_id,  # pyright: ignore[reportPrivateUsage]  # Why: unit tests import private symbols to exercise them directly.
@@ -171,8 +172,7 @@ class _StubRedis:
 
 class _HungPubSub(_StubPubSub):
     """_StubPubSub whose aclose() hangs on a gate (dead broker) and whose
-    subscribe() can be made to raise - drives the bounded pubsub-close pins
-    (review N5)."""
+    subscribe() can be made to raise - drives the bounded pubsub-close pins."""
 
     def __init__(
         self,
@@ -214,8 +214,8 @@ def _make_stream_endpoint(
     """Build the router and return the raw ``progress_stream`` endpoint.
 
     Driving the handler body directly (instead of via TestClient) lets async
-    tests wrap the call in ``asyncio.timeout`` so a hung cleanup wedges the
-    RED state fast instead of blocking a portal thread. *max_sse_connections*
+    tests wrap the call in ``asyncio.timeout`` so a hung cleanup fails fast
+    instead of blocking a portal thread. *max_sse_connections*
     tightens the stream budget for the admission-sensitive pins.
     """
     redis = _StubRedis(pubsub)
@@ -242,7 +242,7 @@ def _mock_request() -> MagicMock:
 
 
 def _assert_web_progress_timeout_event(captured: list[dict[str, Any]]) -> None:
-    """Pin the bounded-close timeout event and its web-progress label (N5)."""
+    """Pin the bounded-close timeout event and its web-progress label."""
     timeout_events = [e for e in captured if e.get("event") == "redis-teardown-close-timeout"]
     assert len(timeout_events) == 1, f"expected 1 redis timeout event, got {captured!r}"
     assert timeout_events[0].get("label") == "web-progress", (
@@ -931,6 +931,123 @@ def test_invalid_schema_raises_value_error() -> None:
         create_router(pool, None, schema="bad schema; DROP TABLE jobs;--")
 
 
+# ── Deferred pool resolution ────────────────────────────────────────────
+#
+# A host may construct the progress router before its pool exists and hand
+# the pool in per request (the admin router always does, so its deferred and
+# ``client=`` wiring reach these routes). No live pool is the same outage a
+# dead database is: a 503 with the admin's own ``postgres_unavailable``
+# envelope and retry hint, never a 500 and never a stream that starts first.
+
+
+def test_create_router_requires_a_pool_source() -> None:
+    """Neither a constructed pool nor a resolver leaves the routes nothing to
+    read, so the factory refuses at construction."""
+    with pytest.raises(ValueError, match="pg_pool or resolve_pg_pool"):
+        create_router(None, None)
+
+
+def test_pool_resolver_serves_when_no_pool_was_constructed() -> None:
+    """``pg_pool=None`` plus a resolver is the deferred shape: the resolver's
+    pool answers the poll-state read."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def resolve_pool(request: Request) -> Any:
+        return pool
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+
+
+def test_pool_resolver_retains_fastapi_dependency_injection() -> None:
+    """A resolver remains a real FastAPI dependency, not a one-argument callback.
+
+    Hosts can inject their live pool provider alongside the request; translating
+    readiness failures must not bypass that dependency graph.
+    """
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def configured_pool() -> Any:
+        return pool
+
+    def resolve_pool(
+        request: Request, resolved: Annotated[Any, Depends(configured_pool)] = None
+    ) -> Any:
+        return resolved
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+
+
+def test_pool_resolver_remains_dependency_overridable() -> None:
+    """The resolver object stays the dependency key FastAPI hosts override."""
+    pool = _StubPool(_pg_row(progress_seq=9))
+
+    def unavailable_pool(request: Request) -> Any:
+        raise AdminPoolUnavailableError("not ready")
+
+    def override_pool(request: Request) -> Any:
+        return pool
+
+    router = create_router(None, None, resolve_pg_pool=unavailable_pool)
+    app = FastAPI()
+    app.dependency_overrides[unavailable_pool] = override_pool
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 9
+
+
+def test_pool_resolver_reporting_no_pool_answers_the_postgres_outage() -> None:
+    """A resolver with no pool available answers the machine 503 on both the
+    poll endpoint and the stream endpoint, before any subscription is made."""
+
+    def resolve_pool(request: Request) -> None:
+        return None
+
+    router = create_router(None, None, resolve_pg_pool=resolve_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+    client = TestClient(app, raise_server_exceptions=False)
+
+    for path in (
+        f"/jobs/api/job/{_JOB_ID}/state",
+        f"/jobs/api/job/{_JOB_ID}/progress/stream",
+    ):
+        response = client.get(path)
+        assert response.status_code == 503, path
+        assert response.json() == {"detail": "postgres_unavailable"}
+        assert response.headers["retry-after"] == "2"
+
+
+def test_pool_resolver_admin_unavailable_error_answers_the_postgres_outage() -> None:
+    """The admin state's own readiness refusal (a closed ``TaskQ`` client) is
+    translated here rather than surfacing as a 500."""
+
+    def _closed_client_pool(request: Request) -> Any:
+        raise AdminPoolUnavailableError("the client is closed")
+
+    router = create_router(None, None, resolve_pg_pool=_closed_client_pool)
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app, raise_server_exceptions=False).get(f"/jobs/api/job/{_JOB_ID}/state")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+
+
 # ── Cleanup on disconnect ───────────────────────────────────────────────
 
 
@@ -1374,7 +1491,7 @@ async def test_sse_missing_terminal_key_defaults_to_progress() -> None:
     assert json.loads(data_events[-1].data)["step"] == 2
 
 
-# ── Bounded pubsub closes (review N5) ──────────────────────────────
+# ── Bounded pubsub closes ─────────────────────────────────────────
 #
 # Every pubsub close the SSE bridge initiates (generator finally :233,
 # subscribe-failed :342, PG-error :359, 404 :366) is bounded via

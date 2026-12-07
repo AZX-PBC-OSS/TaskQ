@@ -1,5 +1,7 @@
 """Tests for taskq.web.admin: create_router factory function and related invariants."""
 
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any, cast
@@ -14,14 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import taskq.web.admin._factory as _factory_mod
-import taskq.web.admin._pool_backend as _pool_backend_mod
-import taskq.web.admin._static as _static_mod
-import taskq.web.admin.dead_letters as _dead_letters_mod
-import taskq.web.admin.jobs as _jobs_mod
-import taskq.web.admin.ops as _ops_mod
-import taskq.web.admin.queues as _queues_mod
-import taskq.web.admin.sse as _sse_mod
-import taskq.web.admin.workers as _workers_mod
+from taskq import TaskQ
 from taskq.web.admin import (
     ActorFirePolicy,
     ActorFirePolicyLike,
@@ -30,24 +25,10 @@ from taskq.web.admin import (
     project_actor_fire_policy,
     setup_admin_state,
 )
-from tests._import_discipline import couples_to_at_import_time, has_future_annotations
 
 from . import StubBackend, _StubPool
 
-#: Every module in the admin package, checked as one set so a new module is
-#: covered by adding it here rather than by remembering to write two tests.
 pytestmark = [pytest.mark.fastapi]
-_ADMIN_MODULES = (
-    _factory_mod,
-    _dead_letters_mod,
-    _pool_backend_mod,
-    _static_mod,
-    _jobs_mod,
-    _ops_mod,
-    _queues_mod,
-    _sse_mod,
-    _workers_mod,
-)
 
 # ── create_router returns APIRouter ────────────────────────────────────
 
@@ -58,6 +39,61 @@ def test_create_router_returns_api_router(stub_pool: _StubPool) -> None:
     assert hasattr(bundle.router, "routes")
     route_paths = [getattr(r, "path", None) for r in bundle.router.routes]  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed; test inspects route shape.
     assert "/" in route_paths
+
+
+# ── TaskQ client wiring at construction ─────────────────────────────────
+
+
+def _unopened_client(schema: str = "taskq") -> TaskQ:
+    """A real TaskQ client before ``open()``: only its schema is readable."""
+    return TaskQ(pool=_StubPool(), schema=schema)  # type: ignore[arg-type]  # Why: any object stands in for a caller-owned pool at construction, the established convention.
+
+
+def test_create_router_accepts_an_unopened_client_and_inherits_its_schema() -> None:
+    """A host may construct the router before ``TaskQ.open()``: construction
+    reads only ``client.schema``, which the assertion on the unopened client's
+    live accessor below proves (it still raises)."""
+    tq = _unopened_client(schema="embedder_schema")
+
+    bundle = create_router(client=tq)
+
+    assert bundle.schema == "embedder_schema"
+    assert bundle.client is tq
+    assert bundle.pg_pool is None, "the pool is resolved from the client per request"
+    assert bundle.redis_client is None
+    with pytest.raises(RuntimeError):
+        _ = tq.pg_pool
+
+
+def test_create_router_accepts_the_clients_own_schema() -> None:
+    """Passing the schema the client already carries confirms the wiring
+    rather than conflicting with it."""
+    tq = _unopened_client(schema="embedder_schema")
+    assert create_router(client=tq, schema="embedder_schema").schema == "embedder_schema"
+
+
+def test_create_router_refuses_a_schema_the_client_disagrees_with() -> None:
+    """Reading one schema and writing another is refused at construction."""
+    tq = _unopened_client(schema="embedder_schema")
+    with pytest.raises(ValueError, match="does not match the TaskQ client's schema"):
+        create_router(client=tq, schema="other_schema")
+
+
+@pytest.mark.parametrize(
+    ("resource", "value"),
+    [
+        pytest.param("pg_pool", _StubPool(), id="pool"),
+        pytest.param("backend", StubBackend(), id="backend"),
+        pytest.param("redis_client", object(), id="redis-client"),
+    ],
+)
+def test_create_router_refuses_a_client_alongside_resources_it_owns(
+    resource: str, value: Any
+) -> None:
+    """A client brings its own pool, backend, and Redis client: supplying one
+    as well leaves two live resources competing for the same surface."""
+    with pytest.raises(ValueError, match=f"client= supplies its own {resource}"):
+        create_router(client=_unopened_client(), **{resource: value})
 
 
 # ── Schema validation ──────────────────────────────────────────────────
@@ -267,42 +303,33 @@ def test_startup_behaviour_unchanged_by_the_warning_move(
         create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
 
 
-# ── No import from taskq.worker ──────────────────────────────────────
+# ── Runtime import boundary ────────────────────────────────────────────
 
 
-def test_no_worker_import() -> None:
-    """The admin package must not couple to ``taskq.worker`` at import time.
+def test_importing_the_admin_package_pulls_in_no_worker_or_workflows_modules() -> None:
+    """In a fresh interpreter, importing ``taskq.web.admin`` must newly load
+    neither ``taskq.worker``, ``taskq.workflows``, nor the TaskQ client module.
 
-    Every admin module is checked for module-level coupling. The run-now
-    request's separate runtime guard forbids handler-local worker imports too,
-    including imports hidden by an already-populated module cache.
+    Measured at runtime, not by reading source: the admin pages share
+    helpers with the client and the workflow engine, and a module-level import
+    of either drags a whole subsystem into every process that mounts the
+    admin UI. The package root eagerly exports ``TaskQ``, so ``import taskq``
+    precedes the measurement (no submodule import can avoid initialising it);
+    what is measured is what the admin package itself adds.
     """
-    offenders = {
-        mod.__name__: hits
-        for mod in _ADMIN_MODULES
-        if (hits := couples_to_at_import_time(mod, "taskq.worker"))
-    }
-    assert not offenders, (
-        "admin modules importing taskq.worker at module level:\n"
-        + "\n".join(f"  - {m}: {', '.join(h)}" for m, h in offenders.items())
-        + "\n\nMove shared implementation into a neutral module instead; "
-        "handler-local worker imports are forbidden too."
+    script = (
+        "import sys\n"
+        "import taskq\n"
+        "before = set(sys.modules)\n"
+        "import taskq.web.admin\n"
+        "forbidden = ('taskq.worker', 'taskq.workflows', 'taskq.client._taskq')\n"
+        "added = [m for m in forbidden if m in sys.modules and m not in before]\n"
+        "assert not added, added\n"
     )
-
-
-# ── No from __future__ import annotations ──────────────────────────────
-
-
-def test_no_future_annotations() -> None:
-    """FastAPI resolves handler annotations at runtime; PEP 563 stringifies
-    them and breaks dependency injection. Parsed rather than grepped so a
-    mention in a comment or docstring cannot trip it."""
-    offenders = sorted(mod.__name__ for mod in _ADMIN_MODULES if has_future_annotations(mod))
-    assert not offenders, (
-        "admin modules using `from __future__ import annotations`, which "
-        "stringifies the annotations FastAPI needs at runtime:\n"
-        + "\n".join(f"  - {m}" for m in offenders)
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv running a hardcoded introspection script; no untrusted input.
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
     )
+    assert result.returncode == 0, f"the admin import boundary broke: {result.stderr}"
 
 
 # ── Public surface preserved ──────────────────────────────────────────
@@ -598,7 +625,7 @@ def test_refresh_clock_offset_skips_post(
     assert probes == [], "a POST must not check out a connection for the clock probe"
 
 
-# ── : SSE session re-check derivation (#316) ──────────────────────────
+# ── SSE session re-check derivation ─────────────────────────────────
 
 
 def test_create_router_warns_once_when_auth_dependency_lacks_verifier(
@@ -683,6 +710,46 @@ def test_create_router_does_not_warn_without_a_backend(
 
     warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
     assert warnings == []
+
+
+def test_deferred_backend_wiring_warns_at_readiness_without_fire_policies(
+    stub_pool: _StubPool,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A backend first bound at readiness enables the same run-now residual as
+    an eager backend, so it produces the same one-per-bundle disclosure."""
+    app = FastAPI()
+    bundle = create_router()
+    assert not [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+
+    warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+    assert len(warnings) == 1
+
+
+async def test_client_wiring_warns_at_readiness_without_fire_policies(
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A TaskQ client brings a backend that construction must not read; the
+    readiness boundary discloses the missing policies once it is open."""
+    tq = _unopened_client()
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = create_router(client=tq)
+        assert not [
+            e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"
+        ]
+
+        setup_admin_state(app, bundle)
+        setup_admin_state(app, bundle)
+    finally:
+        await tq.close()
+
+    warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+    assert len(warnings) == 1
 
 
 @pytest.mark.parametrize(

@@ -1,31 +1,140 @@
-"""The admin package's zero-dependency ``app.state`` lookup leaf.
+"""The admin package's ``app.state`` lookup and live-resource resolution leaf.
 
-``_factory.py``'s dependencies and ``auth/saml.py``'s replay-store wiring
-both resolve TaskQ's namespaced ``app.state`` keys with the same
-legacy-fallback rule. The rule lives in this leaf rather than in
-``_factory`` because the factory imports the auth package, whose
-``__init__`` imports ``saml`` — importing the factory from saml would be
-an import cycle, so the shared mechanism sits below both, importing
+``_factory.py``'s request dependencies, ``auth/saml.py``'s replay-store wiring,
+and the nested progress router all resolve TaskQ's namespaced ``app.state``
+keys with the same legacy-fallback and live-client rules. The rules live in
+this leaf rather than in ``_factory`` because the factory imports the auth
+package, whose ``__init__`` imports ``saml`` — importing the factory from saml
+would be an import cycle, so the shared mechanism sits below both, importing
 nothing from the admin package.
+
+Live resolution, never a cached copy: a host that constructs the admin router
+before its lifespan opens the pool, or that hands over a :class:`TaskQ` client
+which :meth:`TaskQ.reload_credentials` later rotates, has the current resource
+read on every request. A closed client or an unbound deferred pool is reported
+as :class:`~taskq.web._readiness.AdminPoolUnavailableError`, which the error
+boundary renders as the same ``503 postgres_unavailable`` outage a dead
+database answers.
 """
 
 from typing import Any
 
+import asyncpg
+
+from taskq.backend._protocol import Backend
+from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the shared exception leaf owns the class; the client raises it and this resolver catches it without importing TaskQ at runtime.
+from taskq.web._readiness import AdminPoolUnavailableError
+
 __all__ = [
+    "AdminPoolUnavailableError",
+    "is_namespaced_admin_state",
+    "resolve_live_backend",
+    "resolve_live_pg_pool",
+    "resolve_live_redis_client",
     "resolve_state_attr",
     "resolve_state_optional",
 ]
 
+#: Pool/client wiring markers. Any one present means TaskQ wired the app, so
+#: its lifecycle state is authoritative and the legacy fallback no longer applies.
+_NAMESPACED_ADMIN_STATE_KEYS: tuple[str, ...] = (
+    "taskq_client",
+    "taskq_pg_pool",
+    "taskq_schema",
+)
+
 
 def resolve_state_attr(state: Any, namespaced: str, legacy: str) -> Any:
-    """Read TaskQ's namespaced ``app.state`` key, falling back to the legacy key only when absent."""
-    if hasattr(state, namespaced):
+    """Read a required key, using legacy state only without TaskQ wiring."""
+    if is_namespaced_admin_state(state) or hasattr(state, namespaced):
         return getattr(state, namespaced)
     return getattr(state, legacy)
 
 
 def resolve_state_optional(state: Any, namespaced: str, legacy: str, default: Any = None) -> Any:
-    """Read an optional TaskQ-namespaced ``app.state`` key with legacy fallback when absent."""
-    if hasattr(state, namespaced):
-        return getattr(state, namespaced)
+    """Read an optional key, using legacy state only without TaskQ wiring."""
+    if is_namespaced_admin_state(state) or hasattr(state, namespaced):
+        return getattr(state, namespaced, default)
     return getattr(state, legacy, default)
+
+
+def is_namespaced_admin_state(state: Any) -> bool:
+    """Whether TaskQ wired *state* (rather than a host's own legacy attributes)."""
+    return any(hasattr(state, key) for key in _NAMESPACED_ADMIN_STATE_KEYS)
+
+
+def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
+    """The live PostgreSQL pool *state* currently serves from.
+
+    Client wiring resolves the client's live pool on every call, so a
+    credential rotation reaches the admin surface with no second copy of the
+    pool handle here. A closed (or not yet opened) client, and a deferred raw
+    wiring whose readiness was never established, raise
+    :class:`AdminPoolUnavailableError` instead of handing back ``None``.
+    """
+    client: Any = getattr(state, "taskq_client", None)
+    if client is not None:
+        try:
+            pool: asyncpg.Pool | None = client.pg_pool
+        except _ClientNotOpenError as exc:
+            raise AdminPoolUnavailableError(
+                "the TaskQ client this admin UI was mounted with is not open, so "
+                "no PostgreSQL pool is available: call TaskQ.open() before serving "
+                "admin requests (a closed client fails closed until it is reopened)."
+            ) from exc
+        if pool is None:  # pragma: no cover - an open TaskQ always has a pool
+            raise AdminPoolUnavailableError(
+                "the TaskQ client this admin UI was mounted with reported no PostgreSQL pool."
+            )
+        return pool
+
+    pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
+    if pool is None:
+        raise AdminPoolUnavailableError(
+            "no PostgreSQL pool is bound to this admin UI: pass pg_pool to "
+            "create_router, or bind it in setup_admin_state(app, bundle, "
+            "pg_pool=...) before serving admin requests."
+        )
+    return pool
+
+
+def resolve_live_backend(state: Any) -> Backend | None:
+    """The host's Backend, or ``None`` when mutations are not configured.
+
+    A TaskQ client brings its own backend (the same one the trigger app
+    enqueues through), resolved live so it follows the client's rotation. Raw
+    wiring uses the host-supplied backend and keeps the legacy fallback.
+    """
+    client: Any = getattr(state, "taskq_client", None)
+    if client is not None:
+        try:
+            backend: Backend | None = client.backend
+        except _ClientNotOpenError as exc:
+            raise AdminPoolUnavailableError(
+                "the TaskQ client this admin UI was mounted with is not open, so "
+                "its Backend is unavailable: call TaskQ.open() before serving "
+                "admin requests."
+            ) from exc
+        return backend
+    return resolve_state_optional(state, "taskq_backend", "backend", None)
+
+
+def resolve_live_redis_client(state: Any) -> Any | None:
+    """The live Redis client, or ``None`` when Redis is not configured.
+
+    A TaskQ client answers with whichever handle it holds — caller-supplied
+    or opened from ``redis_url`` — so both deployment shapes reach the admin
+    routes identically. Raw wiring keeps the legacy fallback.
+    """
+    client: Any = getattr(state, "taskq_client", None)
+    if client is not None:
+        try:
+            redis_client: Any | None = client.redis_client
+        except _ClientNotOpenError as exc:
+            raise AdminPoolUnavailableError(
+                "the TaskQ client this admin UI was mounted with is not open, so "
+                "its Redis client is unavailable: call TaskQ.open() before "
+                "serving admin requests."
+            ) from exc
+        return redis_client
+    return resolve_state_optional(state, "taskq_redis_client", "redis_client", None)

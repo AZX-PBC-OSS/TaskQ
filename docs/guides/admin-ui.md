@@ -865,7 +865,7 @@ deployment stands:
 
 | Log line | When | Meaning |
 |---|---|---|
-| `admin-ui-no-redis-client` | startup, once | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the router was created without the client: the wiring gap. Set the client through `create_router` to close it. |
+| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no client: the gap. Set the client through `create_router`/`setup_admin_state`, or wire a `TaskQ` client, to close it. |
 | `progress-stream-polling-degraded` | first refused progress stream, once per router | The progress stream answered `503 redis_not_configured` and the dashboard polls the state endpoint instead. Fires with or without `TASKQ_REDIS_URL`; it names what actually happened. |
 
 A deployment with no TaskQ Redis configured at all is the legitimate polling mode: the badge
@@ -1099,8 +1099,9 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool` | required | Asyncpg connection pool. Must be open for the lifetime of the router. |
-| `schema` | `str` | `"taskq"` | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds it in `setup_admin_state()`. |
+| `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), and its live pool, backend, and Redis client serve every route, following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
+| `schema` | `str \| None` | `None` (`"taskq"` without `client`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
@@ -1112,7 +1113,7 @@ bundle = create_router(
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 
-`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it inside your lifespan so the pool is already open, then populate `app.state` via `setup_admin_state()` and mount the router:
+`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router:
 
 ```python
 from contextlib import asynccontextmanager
@@ -1149,10 +1150,11 @@ app = FastAPI(lifespan=lifespan)
 
 `setup_admin_state()` stores all TaskQ admin state under TaskQ-namespaced
 attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
-`taskq_redis_client`, `taskq_templates`, `taskq_settings`, `taskq_base_path`,
-`taskq_backend`, `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
-`taskq_session_verifier`, `taskq_workflow_app`, `taskq_db_clock_offset`, and
-`taskq_redis_health_cache`. A host application that
+`taskq_redis_client`, `taskq_client` (the `TaskQ` client when the router was
+wired with `client=`, otherwise `None`), `taskq_templates`, `taskq_settings`,
+`taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,
+`taskq_actor_fire_policies`, `taskq_session_verifier`, `taskq_workflow_app`,
+`taskq_db_clock_offset`, and `taskq_redis_health_cache`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
 without clobbering any host attributes. `taskq_exception_handlers` is internal

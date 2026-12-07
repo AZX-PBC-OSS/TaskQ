@@ -1,4 +1,4 @@
-"""Cross-replica shared replay store for the SAML admin auth (defect #264).
+"""Cross-replica shared replay store for the SAML admin auth.
 
 The SAML auth's assertion-replay gate and answered-AuthnRequest gate were
 process-local dicts: in any deployment with more than one process, bundle A's
@@ -369,6 +369,10 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     keys still select the shared store (the fallback keeps hand-assembled
     ``app.state`` setups working), and when both sets exist the namespaced
     keys win.
+
+    A TaskQ-wired app is different: its siblings share the Postgres rows, so
+    a process-local fallback would silently accept a replay on this replica.
+    No resolvable live pool there refuses the store instead of falling back.
     """
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; these are not public API.
         _InProcessSamlReplayStore,
@@ -412,3 +416,87 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     assert isinstance(_replay_store_for(half_wired, fallback), _InProcessSamlReplayStore), (
         "a pool without a schema must not half-share; the store needs both keys"
     )
+
+    legacy_without_schema = _request_with_state(pg_pool=object())
+    assert isinstance(
+        _replay_store_for(legacy_without_schema, fallback), _InProcessSamlReplayStore
+    ), "the legacy pool-only wiring keeps its in-process fallback"
+
+
+def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
+    """A TaskQ-wired app never falls back to process-local replay state.
+
+    Every sibling replica writes the shared rows, so a local store here would
+    accept a replay the other replicas refuse. An unbound deferred wiring and
+    a closed client both refuse the login instead.
+    """
+    from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the lifecycle error the real client raises, raised here by its stand-in.
+    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the refusal under test; a private leaf, not a public surface.
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; not public API.
+        _InProcessSamlReplayStore,
+        _replay_store_for,
+    )
+
+    class _ClosedClient:
+        """A TaskQ client after ``close()``: its live resources refuse."""
+
+        schema = "taskq"
+
+        @property
+        def pg_pool(self) -> Any:
+            raise _ClientNotOpenError("TaskQ is not open, call open() before pg_pool")
+
+    fallback = _InProcessSamlReplayStore()
+
+    for unbound in (
+        _request_with_state(taskq_client=None),
+        _request_with_state(taskq_client=None, pg_pool=object(), schema="taskq"),
+        _request_with_state(taskq_schema="taskq"),
+        _request_with_state(taskq_schema="taskq", pg_pool=object(), schema="legacy"),
+        _request_with_state(taskq_pg_pool=None),
+        _request_with_state(taskq_pg_pool=None, pg_pool=object(), schema="taskq"),
+        _request_with_state(taskq_client=None, taskq_pg_pool=None, taskq_schema="taskq"),
+    ):
+        with pytest.raises(AdminPoolUnavailableError):
+            _replay_store_for(unbound, fallback)
+
+    closed = _request_with_state(
+        taskq_client=_ClosedClient(), taskq_pg_pool=None, taskq_schema="taskq"
+    )
+    with pytest.raises(AdminPoolUnavailableError):
+        _replay_store_for(closed, fallback)
+
+
+def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool() -> None:
+    """The fail-closed selection reaches the served callback: a namespaced app
+    with no resolvable pool answers the error redirect and mints no session.
+
+    A bare app keeps the in-process store and proceeds to its normal
+    validation, which is the behaviour the fallback exists for.
+    """
+    from taskq.web.admin.auth._session import SESSION_COOKIE_NAME  # pyright: ignore[reportPrivateUsage]  # Why: the cookie whose absence proves no session was minted.
+
+    def _callback_client(**state: Any) -> TestClient:
+        bundle = create_saml_auth(_config(), base_path="/admin")
+        app = FastAPI()
+        for key, value in state.items():
+            setattr(app.state, key, value)
+        app.include_router(bundle.router, prefix="/admin")
+        return TestClient(app, raise_server_exceptions=False)
+
+    wired = _callback_client(taskq_pg_pool=None, taskq_schema="taskq")
+    refused = wired.post(
+        "/admin/callback", data={"SAMLResponse": "not-a-response"}, follow_redirects=False
+    )
+    assert refused.status_code == 302, refused.text[:200]
+    assert refused.headers["location"].startswith("/admin?error="), (
+        "a TaskQ-wired app with no live pool must land on the auth-failure redirect"
+    )
+    assert SESSION_COOKIE_NAME not in refused.cookies, "no session may be minted"
+
+    bare = _callback_client()
+    bare_resp = bare.post(
+        "/admin/callback", data={"SAMLResponse": "not-a-response"}, follow_redirects=False
+    )
+    assert bare_resp.status_code == 302
+    assert SESSION_COOKIE_NAME not in bare_resp.cookies

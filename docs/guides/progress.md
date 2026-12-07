@@ -298,14 +298,14 @@ yourself at a different prefix. Without Redis configured, the stream endpoint re
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool` | required | Connection pool for snapshot reads. |
-| `redis_client` | `redis.asyncio.Redis \| None` | required | Redis client. Pass `None` to disable streaming (SSE returns 503). |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | Connection pool for snapshot reads. May be omitted when `resolve_pg_pool` supplies the live pool per request; one of the two is required (`ValueError` otherwise). |
+| `redis_client` | `redis.asyncio.Redis \| None` | `None` | Redis client. Pass `None` to disable streaming (SSE returns 503). |
 | `schema` | `str` | `"taskq"` | PostgreSQL schema; must match the backend. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI `Depends`-compatible callable applied to all routes. Outside dev (`TASKQ_ENVIRONMENT` not `dev`/`development`) the factory raises `RuntimeError` when omitted: the default is not usable in non-dev unless `TASKQ_PROGRESS_REQUIRE_AUTH=false` suppresses the check (only for mounts behind an authenticating ingress). Serving without auth always logs a `progress-router-no-auth` warning. |
-| `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams (#316): invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
+| `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams: invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Interval for keepalive SSE comments. The keepalive tick is also the session re-check cadence, so the effective interval is capped at 60 s: a revoked session ends a quiet stream within at most 60 s, whatever this is set to. |
 | `max_sse_connections` | `int \| None` | `None` (`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS`, default 50) | Maximum concurrent progress streams this process will serve; further connections get HTTP 429. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
-| `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. |
+| `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. A resolver that reports no pool (`None`, or the admin's `AdminPoolUnavailableError` for a closed `TaskQ` client) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. |
 | `resolve_redis_client` | `Callable[[Request], Any] \| None` | `None` | Per-request resolver for the Redis client, used instead of `redis_client` when given — same credential-rotation pattern as `resolve_pg_pool`. A FastAPI dependency: it may declare `request: Request`. |
 | `include_in_schema` | `bool` | `False` | Whether this router's routes appear in the host app's OpenAPI schema. Streaming endpoints make poor codegen targets (the SSE wire shape is not expressible as a JSON schema), so the routes stay out unless a host explicitly opts in. |
 | `route_class` | `type[HeadForGetRoute]` | `HeadForGetRoute` | The `APIRoute` subclass every route is built with. The admin bundle passes its own subclass so an admin progress request renders the admin's error surfaces ahead of a host exception handler; leave the default when mounting the router yourself. |
@@ -555,7 +555,7 @@ the truth (a consumer that misses every knock still converges by the
 `Last-Event-ID` replay; the push buys latency, never correctness).
 The 1s poll stays as the FALLBACK BELT: a missed knock (a PgBouncer
 transaction-pooling port silently breaking LISTEN — the approval
-guide's landmine #1) costs one poll interval, never correctness.
+guide's documented failure mode) costs one poll interval, never correctness.
 
 The listener is the approval listener's sibling — same discipline, same
 four operational landmines (a DIRECT connection bypassing PgBouncer,

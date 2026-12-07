@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -47,8 +47,19 @@ from taskq.web.admin._error_handling import (
     install_admin_error_handlers,
 )
 from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
-from taskq.web.admin._state import resolve_state_attr, resolve_state_optional
+from taskq.web.admin._state import (
+    resolve_live_backend,
+    resolve_live_pg_pool,
+    resolve_live_redis_client,
+    resolve_state_attr,
+    resolve_state_optional,
+)
 from taskq.web.admin.auth._session import current_sso_logout_token
+
+if TYPE_CHECKING:
+    # Why: the admin package must stay importable without the TaskQ client (and
+    # the worker it builds), so the client is named for typing only.
+    from taskq.client._taskq import TaskQ
 
 logger = structlog.get_logger("taskq.web.admin")
 
@@ -242,15 +253,21 @@ _STATIC_DIR: Path = Path(__file__).resolve().parent.parent / "static"
 
 
 def get_pg_pool(request: Request) -> asyncpg.Pool:
-    """Dependency: yields the asyncpg pool from ``app.state``.
+    """Dependency: the live asyncpg pool from ``app.state``.
+
+    Resolved on every request, so a pool the host binds in
+    ``setup_admin_state`` after mounting, or one a ``TaskQ`` client rotates,
+    is the one serving. Raises
+    :class:`~taskq.web.admin._state.AdminPoolUnavailableError` when the client
+    is closed or no pool was ever bound; the error boundary renders that as
+    the ``503 postgres_unavailable`` outage.
 
     The raw pool - for the streams and library calls that manage their own
     checkouts. Request handlers that run queries take :class:`BoundedPool`
     through :func:`get_admin_pool` instead, whose every checkout is
     bounded.
     """
-    pool: asyncpg.Pool = resolve_state_attr(request.app.state, "taskq_pg_pool", "pg_pool")
-    return pool
+    return resolve_live_pg_pool(request.app.state)
 
 
 def get_settings(request: Request) -> TaskQSettings:
@@ -359,8 +376,12 @@ def get_realtime_health_cache(request: Request) -> _RedisHealthCache:
 
 
 def get_backend(request: Request) -> Backend | None:
-    """Dependency: yields the Backend from ``app.state`` if configured."""
-    return resolve_state_optional(request.app.state, "taskq_backend", "backend", None)
+    """Dependency: the Backend this app serves mutations through, if any.
+
+    Resolved live: a ``TaskQ`` client brings its own backend (the one the
+    trigger app enqueues through), and raw wiring uses the host-supplied one.
+    """
+    return resolve_live_backend(request.app.state)
 
 
 # ``ActorFirePolicyLike`` (the structural fire-policy contract the run-now
@@ -439,7 +460,7 @@ def get_read_backend(
         return cached
     app = request.app
     built = read_backend_over_pool(
-        lambda: resolve_state_attr(app.state, "taskq_pg_pool", "pg_pool"),
+        lambda: resolve_live_pg_pool(app.state),
         schema=schema,
         acquire_timeout=settings.admin_acquire_timeout,
     )
@@ -457,9 +478,13 @@ def get_workflow_app(request: Request) -> Any | None:
 
 
 def get_redis_client(request: Request) -> Any | None:
-    """Dependency: yields the redis client from ``app.state``."""
-    client: Any | None = resolve_state_attr(request.app.state, "taskq_redis_client", "redis_client")
-    return client
+    """Dependency: the live Redis client, or ``None`` when none is configured.
+
+    A ``TaskQ`` client answers with whichever handle it holds, caller-supplied
+    or opened from ``redis_url``, so both deployment shapes reach the same
+    routes.
+    """
+    return resolve_live_redis_client(request.app.state)
 
 
 def get_session_verifier(request: Request) -> Callable[[Request], Awaitable[bool]] | None:
@@ -750,11 +775,16 @@ class AdminBundle:
     cache instances. ``setup_admin_state`` publishes them on ``app.state``
     so a host can inspect the live state; while this is the app's active
     bundle, its routes render from those same objects, never copies.
+
+    ``pg_pool`` is ``None`` on a bundle constructed before its lifespan (the
+    deferred shape) and is filled in by ``setup_admin_state``. When the host
+    wired a :class:`TaskQ` client, ``client`` is that client and the live
+    pool, backend, and Redis client are read from it on every request.
     """
 
     router: APIRouter
     templates: Environment
-    pg_pool: asyncpg.Pool
+    pg_pool: asyncpg.Pool | None
     schema: str
     redis_client: Any | None
     settings: TaskQSettings
@@ -785,6 +815,16 @@ class AdminBundle:
     # factory was not given one explicitly; setup_admin_state copies it onto
     # app.state where the /sse/{topic} endpoint resolves it per request.
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None
+    # The TaskQ client this bundle serves from, when the host wired one. Its
+    # live pool, backend, and Redis client are resolved per request, so the
+    # client's credential rotation needs no re-wiring here.
+    client: "TaskQ | None" = None
+    # Set once the Redis-absent startup warning was emitted for this bundle,
+    # so a repeated setup_admin_state never duplicates it.
+    _redis_warning_emitted: bool = False
+    # The run-now policy warning has the same once-per-bundle lifecycle. Eager
+    # backends disclose at construction; deferred and client backends at setup.
+    _actor_fire_policy_warning_emitted: bool = False
 
 
 def _legacy_taskq_keys_being_shadowed(state: Any, bundle: AdminBundle) -> list[str]:
@@ -814,7 +854,129 @@ def _legacy_taskq_keys_being_shadowed(state: Any, bundle: AdminBundle) -> list[s
     return shadowed
 
 
-def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
+def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None") -> str:
+    """The schema the whole wiring agrees on, validated as a SQL identifier.
+
+    ``None`` is the omitted-value sentinel: a client's own schema when one is
+    given, otherwise the default. An explicit schema that disagrees with the
+    client is refused here rather than discovered on the first page view,
+    because the two halves would then read one schema and write another.
+    """
+    if client is not None:
+        if schema is not None and schema != client.schema:
+            raise ValueError(
+                f"schema={schema!r} does not match the TaskQ client's schema "
+                f"{client.schema!r}; omit schema to inherit the client's"
+            )
+        return require_schema(client.schema)
+    return require_schema(schema if schema is not None else "taskq")
+
+
+def _reject_client_resource_conflicts(
+    *,
+    client: "TaskQ | None",
+    pg_pool: asyncpg.Pool | None,
+    backend: Backend | None,
+    redis_client: Any | None,
+    where: str,
+) -> None:
+    """Refuse a client wired together with resources it already owns.
+
+    Both would be live at once with no rule for which one wins: the client's
+    rotation would move half the surface and leave the other half on the
+    caller's handle. Spelled out at construction and readiness time so a host
+    learns at startup, not from a page that reads a different database than
+    the one its mutations write.
+    """
+    if client is None:
+        return
+    supplied = [
+        name
+        for name, value in (
+            ("pg_pool", pg_pool),
+            ("backend", backend),
+            ("redis_client", redis_client),
+        )
+        if value is not None
+    ]
+    if supplied:
+        raise ValueError(
+            f"{where}: client= supplies its own {', '.join(supplied)}, so passing "
+            "them together would leave two live resources competing for the same "
+            "admin surface; drop the conflicting argument(s)"
+        )
+
+
+def _warn_if_actor_fire_policies_unwired(bundle: AdminBundle, *, backend_configured: bool) -> None:
+    """Disclose backend-mediated run-now fires that lack declared policies."""
+    if bundle._actor_fire_policy_warning_emitted:  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the bundle's warning bookkeeping.
+        return
+    if not backend_configured or bundle.actor_fire_policies is not None:
+        return
+    bundle._actor_fire_policy_warning_emitted = True  # pyright: ignore[reportPrivateUsage]  # Why: as above; one emission per bundle.
+    logger.warning(
+        "admin-ui-no-actor-fire-policies",
+        detail=(
+            "this router enables run-now (a Backend is configured) but "
+            "carries no actor fire policies, so every run-now fire uses "
+            "the stored actor_config row alone: no declared singleton "
+            "stamp, max_pending fallback, priority, start_to_close, or "
+            "schedule_to_close_interval"
+        ),
+        remedy=(
+            "project the host's actor registry into the router: "
+            "create_router(actor_fire_policies={name: "
+            "project_actor_fire_policy(ref) for name, ref in "
+            "actors.items()})"
+        ),
+    )
+
+
+def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> None:
+    """Disclose an admin surface that lost its Redis client, once per bundle.
+
+    TaskQ configured Redis but the final wiring carries no client, so the
+    portal renders polling mode and the progress stream answers 503
+    ``redis_not_configured``: live SSE progress is silently absent while the
+    dashboard keeps working, a degradation the operator otherwise discovers
+    only by staring at the mode badge. A deployment with no TaskQ Redis
+    configured at all is the legitimate polling mode; only the gap is loud.
+    """
+    # Why the ignore: the flag is this module's own bookkeeping on its own
+    # dataclass; pyright scopes a leading underscore to the declaring class,
+    # not the module that declares the class.
+    if bundle._redis_warning_emitted:  # pyright: ignore[reportPrivateUsage]
+        return
+    if bundle.settings.redis_url is None or redis_client is not None:
+        return
+    bundle._redis_warning_emitted = True  # pyright: ignore[reportPrivateUsage]  # Why: as above; one emission per bundle across repeated setup calls.
+    logger.warning(
+        "admin-ui-no-redis-client",
+        detail=(
+            "the admin portal has no Redis client: live SSE progress "
+            "is unavailable, the dashboard falls back to polling"
+        ),
+        remedy=(
+            "TaskQ has Redis configured (TASKQ_REDIS_URL is set) but the "
+            "admin wiring carries no client: pass it as "
+            "create_router(redis_client=...) or "
+            "setup_admin_state(app, bundle, redis_client=...), or wire a "
+            "TaskQ client with create_router(client=...); without it the "
+            "per-job progress stream answers 503 redis_not_configured and "
+            "every job page polls Postgres instead of streaming"
+        ),
+    )
+
+
+def setup_admin_state(
+    app: HostApplication,
+    bundle: AdminBundle,
+    *,
+    pg_pool: asyncpg.Pool | None = None,
+    backend: Backend | None = None,
+    redis_client: Any | None = None,
+    client: "TaskQ | None" = None,
+) -> None:
     """Populate TaskQ-namespaced ``app.state`` attributes from *bundle*.
 
     Call this in your FastAPI lifespan after creating the bundle and before
@@ -822,6 +984,18 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
     names (such as ``app.state.taskq_settings`` and ``app.state.taskq_pg_pool``)
     so embedding TaskQ admin inside a host FastAPI app never clobbers generic
     host state like ``app.state.settings`` or ``app.state.templates``.
+
+    This is the readiness boundary: a bundle constructed before its host's
+    lifespan (``create_router()`` with no pool) binds its live resources here,
+    and the bindings persist on the bundle, so a repeated
+    ``setup_admin_state(app, bundle)`` with no arguments keeps serving them.
+    ``client=`` serves from a :class:`TaskQ` client instead (its own pool,
+    backend, and Redis client, resolved live on every request); the client
+    must be open. A bundle that still has no PostgreSQL pool when this returns
+    refuses to start rather than serving a router with nothing to read.
+    Rebinding an already-bound bundle to a *different* pool or client is a
+    wiring bug and raises ``ValueError``; installing a different, rebuilt
+    bundle replaces the app's state outright.
 
     When *app.state* already carries TaskQ-typed values on the legacy
     un-namespaced keys (a host upgraded from the old manual wiring — see
@@ -862,6 +1036,76 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
     renderers, installed wrappers, and the host handlers those slots
     displaced), not a supported host configuration surface.
     """
+    resolved_client = client if client is not None else bundle.client
+    if bundle.client is not None and client is not None and client is not bundle.client:
+        raise ValueError(
+            "setup_admin_state: this bundle already serves from a TaskQ client; "
+            "rebinding it to a different client would leave the router split "
+            "between two clients - build a new bundle instead"
+        )
+    if bundle.pg_pool is not None and pg_pool is not None and pg_pool is not bundle.pg_pool:
+        raise ValueError(
+            "setup_admin_state: this bundle is already bound to a PostgreSQL pool; "
+            "rebinding it to a different pool would leave the router split between "
+            "two pools - build a new bundle instead"
+        )
+    if resolved_client is not None and resolved_client.schema != bundle.schema:
+        # The bundle's SQL, templates, and app.state schema are fixed at
+        # construction; serving them from a client on another schema would read
+        # one schema and write another.
+        raise ValueError(
+            f"setup_admin_state: the client's schema {resolved_client.schema!r} "
+            f"does not match this bundle's schema {bundle.schema!r}; build the "
+            "bundle with create_router(client=...) so both halves agree"
+        )
+    _reject_client_resource_conflicts(
+        client=resolved_client,
+        pg_pool=pg_pool if pg_pool is not None else bundle.pg_pool,
+        backend=backend if backend is not None else bundle.backend,
+        redis_client=redis_client if redis_client is not None else bundle.redis_client,
+        where="setup_admin_state",
+    )
+
+    bound_pool: asyncpg.Pool | None
+    bound_backend: Backend | None
+    bound_redis_client: Any | None
+    if resolved_client is not None:
+        # Readiness: reading the live resources is what proves the client is
+        # open (an unopened client raises its own RuntimeError naming open()).
+        # They are not stored on the bundle - every request resolves them from
+        # the client, so its credential rotation needs no re-wiring here.
+        _ = resolved_client.pg_pool
+        resolved_redis_client = resolved_client.redis_client
+        bound_pool = None
+        bound_backend = None
+        bound_redis_client = None
+    else:
+        resolved_pool = pg_pool if pg_pool is not None else bundle.pg_pool
+        if resolved_pool is None:
+            raise RuntimeError(
+                "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
+                "pg_pool=... here, pass it to create_router, or wire a TaskQ "
+                "client with create_router(client=...); the admin routes have "
+                "nothing to read without one."
+            )
+        resolved_redis_client = redis_client if redis_client is not None else bundle.redis_client
+        bound_pool = resolved_pool
+        bound_backend = backend if backend is not None else bundle.backend
+        bound_redis_client = resolved_redis_client
+
+    bundle.client = resolved_client
+    bundle.pg_pool = bound_pool
+    bundle.backend = bound_backend
+    bundle.redis_client = bound_redis_client
+
+    # One write per key, so switching wiring modes (a rebuilt bundle from raw
+    # to client, or back) never leaves a stale resource from the other mode for
+    # a route to read.
+    app.state.taskq_client = resolved_client
+    app.state.taskq_pg_pool = bound_pool
+    app.state.taskq_backend = bound_backend
+    app.state.taskq_redis_client = bound_redis_client
+
     shadowed = _legacy_taskq_keys_being_shadowed(app.state, bundle)
     if shadowed:
         logger.warning(
@@ -876,21 +1120,26 @@ def setup_admin_state(app: HostApplication, bundle: AdminBundle) -> None:
                 "(docs/guides/upgrading.md has both migration directions)."
             ),
         )
-    app.state.taskq_pg_pool = bundle.pg_pool
+
+    _warn_if_redis_unwired(bundle, resolved_redis_client)
+    _warn_if_actor_fire_policies_unwired(
+        bundle, backend_configured=resolved_client is not None or bound_backend is not None
+    )
     app.state.taskq_schema = bundle.schema
-    app.state.taskq_redis_client = bundle.redis_client
     app.state.taskq_templates = bundle.templates
     app.state.taskq_settings = bundle.settings
     app.state.taskq_base_path = bundle.base_path
     app.state.taskq_db_clock_offset = bundle.db_clock_offset
     app.state.taskq_redis_health_cache = bundle.redis_health_cache
-    app.state.taskq_backend = bundle.backend
     app.state.taskq_rate_limit_registry = (
         bundle.rate_limit_registry if bundle.rate_limit_registry is not None else _rl_singleton
     )
     app.state.taskq_actor_fire_policies = bundle.actor_fire_policies
     app.state.taskq_session_verifier = bundle.session_verifier
     app.state.taskq_workflow_app = bundle.workflow_app
+    # The read adapter caches the schema it was built for, so it must not
+    # outlive the wiring that built it; the next read rebuilds it.
+    app.state.taskq_pool_backend = None
     install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
 
 
@@ -972,9 +1221,9 @@ def _validate_redirect_base_path(base_path: str) -> str:
 
 
 def create_router(
-    pg_pool: asyncpg.Pool,
+    pg_pool: asyncpg.Pool | None = None,
     *,
-    schema: str = "taskq",
+    schema: str | None = None,
     redis_client: Any
     | None = None,  # Why: redis is an optional dependency (taskq[redis]); only runtime use is `is not None` boolean check, erasure boundary documented per erasure-boundary policy
     auth_dependency: Callable[..., Any] | None = None,
@@ -986,6 +1235,7 @@ def create_router(
     workflow_app: Any = None,
     include_in_schema: bool = False,
     redirect_bare_prefix: bool = False,
+    client: "TaskQ | None" = None,
 ) -> AdminBundle:
     """Create the admin UI FastAPI router.
 
@@ -994,6 +1244,20 @@ def create_router(
     ``request.app.state``.  Call ``setup_admin_state(app, bundle)`` in your
     lifespan to populate those keys, then mount ``bundle.router`` at your
     chosen prefix via ``app.include_router``.
+
+    ``pg_pool`` may be omitted: a host whose pool only exists inside its
+    lifespan, or that would rather serve from a :class:`TaskQ` client, builds
+    the router before anything is open and binds the live resources in
+    ``setup_admin_state``. The router reads them per request, so nothing is
+    captured here.
+
+    ``client`` wires the admin UI to ``TaskQ``: its schema is inherited (pass
+    ``schema`` only to confirm it), and its live pool, backend, and Redis
+    client serve every route, following ``reload_credentials()`` with no
+    re-wiring. Constructing with a client touches ``client.schema`` only, so
+    this may be called before ``TaskQ.open()``; the client must be open by
+    ``setup_admin_state``. Combining ``client`` with ``pg_pool``, ``backend``,
+    or ``redis_client`` raises ``ValueError``.
 
     ``base_path`` must match the prefix passed to ``include_router`` (e.g.
     ``"/admin"``).  It is injected as a Jinja2 global so templates can build
@@ -1054,63 +1318,16 @@ def create_router(
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
     """
-    require_schema(schema)
+    resolved_schema = _resolve_wiring_schema(schema, client)
+    _reject_client_resource_conflicts(
+        client=client,
+        pg_pool=pg_pool,
+        backend=backend,
+        redis_client=redis_client,
+        where="create_router",
+    )
 
     settings = TaskQSettings.load()
-
-    # Why this warning exists (the admin side of a Redis-required-but-absent
-    # wiring gap) and why it is conditioned on the settings: TaskQ Redis
-    # configured but this router
-    # created without the client is a wiring gap - the pages render
-    # polling mode and the progress stream answers 503
-    # ``redis_not_configured``, so live SSE progress is simply absent
-    # while the dashboard keeps working, a degradation the operator
-    # otherwise discovers only by staring at the mode badge. A deployment
-    # with no TaskQ Redis configured at all is the legitimate polling
-    # mode: the badge says so accurately and no warning fires. Only the
-    # gap (settings expect Redis, app state lacks the client) is loud.
-    # Once per admin app: create_router runs once per router.
-    if settings.redis_url is not None and redis_client is None:
-        logger.warning(
-            "admin-ui-no-redis-client",
-            detail=(
-                "the admin portal has no Redis client: live SSE progress "
-                "is unavailable, the dashboard falls back to polling"
-            ),
-            remedy=(
-                "TaskQ has Redis configured (TASKQ_REDIS_URL is set) but "
-                "this admin router was created without the client: pass "
-                "it as create_router(redis_client=...) so it reaches "
-                "app.state via setup_admin_state (taskq ui serve wires it "
-                "automatically); without it the per-job progress stream "
-                "answers 503 redis_not_configured and every job page "
-                "polls Postgres instead of streaming"
-            ),
-        )
-
-    # The registry-less residual on a backend-enabled router: run-now is
-    # reachable here (the backend-mediated mutation routes answer), but its
-    # fires use the stored actor_config row alone -- no declared singleton,
-    # max_pending fallback, priority, or timeouts. Read-only mounts and the
-    # standalone taskq ui serve (backend=None) never serve run-now, so no
-    # warning fires there. Once per router: create_router runs once.
-    if backend is not None and actor_fire_policies is None:
-        logger.warning(
-            "admin-ui-no-actor-fire-policies",
-            detail=(
-                "this router enables run-now (a Backend is configured) but "
-                "carries no actor fire policies, so every run-now fire uses "
-                "the stored actor_config row alone: no declared singleton "
-                "stamp, max_pending fallback, priority, start_to_close, or "
-                "schedule_to_close_interval"
-            ),
-            remedy=(
-                "project the host's actor registry into the router: "
-                "create_router(actor_fire_policies={name: "
-                "project_actor_fire_policy(ref) for name, ref in "
-                "actors.items()})"
-            ),
-        )
 
     # Session re-check derivation : prefer the explicit parameter, fall
     # back to the attribute the taskq auth dependencies attach. An auth
@@ -1264,7 +1481,7 @@ def create_router(
     progress_router = _create_progress_router(
         pg_pool,
         redis_client,
-        schema=schema,
+        schema=resolved_schema,
         auth_dependency=auth_dependency,
         resolve_pg_pool=get_pg_pool,
         resolve_redis_client=get_redis_client,
@@ -1281,11 +1498,11 @@ def create_router(
         include_in_schema=include_in_schema,
     )
 
-    return AdminBundle(
+    bundle = AdminBundle(
         router=router,
         templates=env,
         pg_pool=pg_pool,
-        schema=schema,
+        schema=resolved_schema,
         redis_client=redis_client,
         settings=settings,
         base_path=base_path,
@@ -1296,7 +1513,12 @@ def create_router(
         actor_fire_policies=actor_fire_policies,
         session_verifier=session_verifier,
         workflow_app=workflow_app,
+        client=client,
     )
+    # An eager backend can disclose here without touching a client's live
+    # resources. Deferred and client backends disclose at readiness instead.
+    _warn_if_actor_fire_policies_unwired(bundle, backend_configured=backend is not None)
+    return bundle
 
 
 def _discover_and_register(

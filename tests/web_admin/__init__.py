@@ -118,6 +118,14 @@ class StubConnection:
         # only has to be enterable.
         return StubTransaction()
 
+    def get_server_version(self) -> Any:
+        # A real connection answers the capability probe from its startup
+        # packet, so a TaskQ client opened over this pool settles the probe
+        # from metadata rather than needing a scripted statement.
+        from tests._pg_capability_stub import server_version_metadata
+
+        return server_version_metadata()
+
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:
         answer = self._answer(query)
         if answer is None:

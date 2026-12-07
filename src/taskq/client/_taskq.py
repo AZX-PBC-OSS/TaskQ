@@ -38,19 +38,16 @@ import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import lru_cache, partial
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import UUID
 
 import structlog
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from taskq._json import dumps
-
 if TYPE_CHECKING:
     import asyncpg
     import redis.asyncio as redis_async
-    from starlette.responses import JSONResponse
 
     from taskq._redis_client import RedisProtocol
     from taskq.auth import PgCredentialProvider, ReloadSchedule
@@ -60,6 +57,7 @@ if TYPE_CHECKING:
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
 from taskq._forkguard import guarded_connection_class, install_fork_guard
+from taskq._json_response import orjson_response_class
 from taskq._redis_client import validate_redis_protocol
 from taskq.actor import ActorRef
 from taskq.backend._pg_capabilities import (
@@ -322,70 +320,6 @@ def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
         _lock_budget_pairs(settings),
         floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS,
     )
-
-
-@lru_cache(maxsize=1)
-def _orjson_json_response_class() -> "type[JSONResponse]":
-    """Build (once) the orjson-backed :class:`starlette.responses.JSONResponse`.
-
-    Defined inside a factory rather than at module scope because starlette
-    is an *optional* dependency (the ``fastapi`` extra): importing it at
-    module level would make :class:`TaskQ` unusable without the extra, and
-    this module is the core client entry point. :func:`lru_cache` keeps the
-    class a process-wide singleton so ``issubclass``/``isinstance`` checks
-    and FastAPI response-model wiring see one type.
-
-    Why not ``fastapi.responses.ORJSONResponse``: FastAPI is not (and must
-    not become) a dependency of the client module; the subclass below
-    carries the identical contract against starlette alone.
-    """
-    from starlette.responses import JSONResponse
-
-    class OrjsonJSONResponse(JSONResponse):
-        """JSONResponse whose body is rendered by :func:`taskq._json.dumps`.
-
-        Why the override: starlette's ``JSONResponse.render`` calls stdlib
-        ``json.dumps`` internally, which violates the project rule that no
-        taskq module serialises through stdlib ``json`` (module docstring
-        of :mod:`taskq._json`), and lands the slowest serializer on the
-        response hot path.
-
-        Contract versus the stdlib renderer (pinned by tests):
-        byte-identical bodies and the same ``application/json`` media type
-        for every JSON-representable payload (orjson emits raw UTF-8 like
-        ``ensure_ascii=False`` and compact separators like starlette's
-        ``separators=(",", ":")``); datetimes render as ISO-8601 where
-        stdlib raises ``TypeError``. One deliberate divergence: a
-        non-finite float serialises to ``null`` (orjson semantics) where
-        stdlib's ``allow_nan=False`` would raise, the same trade
-        ``ORJSONResponse`` makes.
-        """
-
-        def render(self, content: object) -> bytes:
-            return dumps(content)
-
-    return OrjsonJSONResponse
-
-
-def orjson_response_class() -> "type[JSONResponse]":
-    """Return the orjson-backed :class:`starlette.responses.JSONResponse`.
-
-    Drop-in replacement for starlette's stdlib-json ``JSONResponse`` (same
-    constructor, same ``application/json`` media type, byte-identical
-    bodies for JSON-representable payloads), bodies are rendered through
-    :func:`taskq._json.dumps` per the project's never-import-stdlib-json
-    rule. Requires the ``fastapi`` extra (starlette) at call time.
-
-    Usage with :class:`TaskQ`, see the :class:`JobEvent` docstring for the
-    full pattern::
-
-        OrjsonJSONResponse = orjson_response_class()
-
-        @app.get("/tasks/{job_id}")
-        async def read_task(job_id: UUID) -> Response:
-            return OrjsonJSONResponse(await tq.get_state(job_id))
-    """
-    return _orjson_json_response_class()
 
 
 class JobEvent(BaseModel):

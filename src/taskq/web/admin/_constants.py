@@ -7,7 +7,7 @@ from fastapi import HTTPException, Request
 
 from taskq._json import check_no_nul_str
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
-from taskq.client._args import (
+from taskq.constants import (
     _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the enqueue-side tag length contract rather than redefining a drifting copy of it.
 )
 

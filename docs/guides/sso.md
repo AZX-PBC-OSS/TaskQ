@@ -420,7 +420,12 @@ record (rows expire by TTL, never by pressure). The store needs the admin
 app's Postgres pool, which `taskq ui serve` always wires; mounting the SAML
 router on a bare app of your own (no `taskq_pg_pool`/`taskq_schema` in
 `app.state` — the legacy un-namespaced keys work too) falls back to
-per-process records with exactly the old limits. Over HTTPS a
+per-process records with exactly the old limits. An app the admin UI wired (any
+of `taskq_client`, `taskq_schema`, or `taskq_pg_pool` present) does **not** fall
+back: when its pool is not live — a deferred binding that never completed, a
+closed `TaskQ` client — the callback is
+refused, because a per-process record on a replica whose siblings share the
+shared store would accept a replay there. Over HTTPS a
 captured POST still implies a compromised client, a MITM, or a TLS break,
 each of which already yields session theft directly.
 
@@ -523,7 +528,7 @@ the re-check automatically. A host supplying its own `auth_dependency`
 **must** pass a `session_verifier` (`Callable[[Request], Awaitable[bool]]`)
 to `create_router` explicitly to keep the re-check: a third-party dependency
 carries no verifier attribute for the router to derive, the stream then
-authenticates once (the pre-#316 behavior), and both routers warn at
+authenticates once rather than re-checking each frame, and both routers warn at
 startup -- `admin-sse-no-session-verifier` and
 `progress-stream-no-session-verifier`, once per router, not per request.
 
