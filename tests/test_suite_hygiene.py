@@ -325,7 +325,7 @@ def test_no_inline_worker_readiness_predicate_outside_the_central_gate() -> None
 # defect in miniature (``_create_worker`` listed; ``RUN_TOKEN_ENV_VAR`` /
 # ``run_isolation_token`` / ``RedisContainerLike`` missing). No star-import
 # consumer relied on the lie, so ``__all__`` itself was corrected; this pin
-# holds the two contract-carrying testing modules to the rule so the surface
+# holds every contract-carrying testing module to the rule so the surface
 # cannot quietly rot again: ``__all__`` lists no underscore-private name and
 # misses no public module-level definition.
 #
@@ -380,7 +380,7 @@ def _testing_module_all_contract(module: str) -> tuple[set[str], set[str], set[s
     return publics, declared, imported
 
 
-@pytest.mark.parametrize("module", ["fixtures", "otel"])
+@pytest.mark.parametrize("module", ["fixtures", "otel", "template"])
 def test_testing_module_all_lists_public_surface_only(module: str) -> None:
     """A testing module's ``__all__`` IS its contract: it must contain
     every public module-level definition and no underscore-private name.
