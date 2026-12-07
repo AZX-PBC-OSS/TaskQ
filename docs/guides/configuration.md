@@ -414,7 +414,7 @@ Queue names live in three places — the `@actor(queue=...)` literal, the worker
 | `TASKQ_EXCEPTION_REDACTION_ENABLED` | `bool` | `true` | When `false`, Postgres `DETAIL:` lines (which quote caller-supplied row values) are no longer dropped from exception text on spans and logs. Debugging aid only; the worker logs an `exception-redaction-disabled` WARNING at every startup while it is off. Credential and secret masking (URI credentials, libpq parameters, auth headers, OAuth/JWT tokens, presigned-URL signatures, vendor secrets) is always applied and is unaffected. | n/a |
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name emitted as `messaging.consumer.group.name` on spans. | n/a |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | Log renderer. `json` for production; `console` for human-readable dev output. Only these two values are valid. | Must be `json` or `console` |
-| `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level. | n/a |
+| `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level with `configure_logging=True`; only the `"taskq"` logger level with `configure_logging=False`. | n/a |
 | `TASKQ_LOG_EVENTS_LEVEL` | `str` | `info` | The operational-event-stream verbosity knob: which structlog event lines the worker emits. `info` (default) is today's stream byte-identical; `warning` emits only the failure/anomaly stream; `off` emits only WARNING-and-above (for deployments consuming OTel spans or tailing `job_events`); `debug` adds the per-tick internals. The `job_events` ledger is untouched at every level — the knob suppresses the streaming duplicate only. See [the semantics table](#the-event-stream-verbosity) below. | Must be `info`, `warning`, `off`, or `debug` (case-insensitive) |
 | `TASKQ_OTEL_AUTOCONFIGURE` | `bool` | `true` | When `true`, the `taskq worker` CLI installs SDK tracer and meter providers from the standard OTel environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER`) and from `TASKQ_METRICS_PORT`, through the same configurator `opentelemetry-instrument` uses; only when the `[otel]` extra is installed and no provider is set yet. Set `false` when the embedding application or a vendor distro configures the SDK itself. `OTEL_SDK_DISABLED=true` is honoured either way. See [observability.md: setup](observability.md#1-opentelemetry-setup). | n/a |
 | `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` | `int` | `2000` | Bound on exception message text on spans and logs, after scrubbing. Matches the admin UI's traceback bound so there is one number for how much error text is kept, not two. Truncation appends the dropped character count, so an operator can see text was cut and raise this. The stack trace is a separate field and is not bounded by this. | Min: 100 |
@@ -457,6 +457,22 @@ Key properties:
   by a stale table.
 - **The ledger is untouchable.** With `off`, `job_events` still receives every
   event (asserted end-to-end in the system tier).
+- **Host-owned chains have two preconditions.** Under
+  `configure_logging=False` (see
+  [observability.md: embedding in a host that owns logging](observability.md#embedding-taskq-in-a-host-that-owns-logging)),
+  the knob applies only when `taskq.obs.events_level_filter` is in the
+  configured processor chain AND TaskQ's logger names (`"taskq"` /
+  `"taskq.*"`) resolve before the filter runs:
+  `structlog.stdlib.LoggerFactory()` loggers carry `.name`, while
+  `PrintLoggerFactory` / `WriteLoggerFactory` loggers do not, so the filter
+  fails open for them unless an earlier host processor sets
+  `event_dict["logger"]` / `["logger_name"]`. At `warning` / `off` with
+  either precondition unmet, worker startup warns once on
+  `logging.getLogger("taskq")` — tokens `events-level-filter-not-installed`
+  and `events-level-filter-unnamed-logger-factory` — before `TASKQ_LOG_LEVEL`
+  is applied, so a level of `ERROR` cannot hide the diagnostic. At `info` /
+  `debug` no warning is emitted (a missing filter is inert there: the two
+  DEBUG_ONLY call sites gate themselves on `is_debug_events_enabled()`).
 
 With OTel configured, the spans carry the same events (see
 [observability.md](observability.md#4-structured-logging)): `warning`/`off`

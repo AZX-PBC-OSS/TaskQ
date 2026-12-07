@@ -112,7 +112,7 @@ def test_the_info_method_member_is_suppressed_at_off_like_its_siblings() -> None
             ("cron-conn-repair-escalated", "warning", False),
         ):
             try:
-                obs_structlog._events_level_filter(
+                obs_structlog.events_level_filter(
                     logging.getLogger("taskq.worker.leader"), method, {"event": name}
                 )
                 dropped = False

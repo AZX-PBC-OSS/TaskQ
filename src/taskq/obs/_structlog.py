@@ -284,6 +284,7 @@ from taskq.obs._redact_exc import (
 )
 
 __all__ = [
+    "ExcInfoSafeBoundLogger",
     "bind_job_context",
     "events_level_filter",
     "get_events_level",
@@ -605,9 +606,6 @@ def events_level_filter(
     return event_dict
 
 
-_events_level_filter = events_level_filter
-
-
 def install_events_level_filter() -> bool:
     """Install :func:`events_level_filter` into the active structlog
     processor list without replacing the host application's configuration.
@@ -732,7 +730,7 @@ def _render_exc_info_safe(
     return event_dict
 
 
-class _ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
+class ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
     """``BoundLogger`` whose ``.exception()`` never sets ``exc_info`` on the record.
 
     Why: structlog's own ``exception()`` proxies to ``logging.Logger.exception``,
@@ -740,16 +738,25 @@ class _ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
     ``record.exc_info`` is populated with the live ``sys.exc_info()`` triple no
     matter what the processor chain did to the event dict. Every root handler
     then reads it: ``setup_logging`` installs on the ROOT logger and
-    ``worker_main`` calls it unconditionally, and Azure Monitor's
-    ``configure_azure_monitor()`` attaches its ``LoggingHandler`` alongside,
-    reads ``record.exc_info`` directly, and ships the raw ``str(exc)`` plus the
-    full traceback to the App Insights ``exceptions`` table, Postgres DETAIL
-    row values and all.
+    ``worker_main`` calls it by default (``configure_logging=True``), and Azure
+    Monitor's ``configure_azure_monitor()`` attaches its ``LoggingHandler``
+    alongside, reads ``record.exc_info`` directly, and ships the raw
+    ``str(exc)`` plus the full traceback to the App Insights ``exceptions``
+    table, Postgres DETAIL row values and all.
 
     No processor can close that, because the leak is added *after* the chain
     runs. Routing to ``error`` instead keeps ``exc_info`` inside the event dict,
     where :func:`_render_exc_info_safe` replaces it with scrubbed
     ``exception.*`` fields before the record exists.
+
+    Mandatory pairing on a host-owned chain: a host configuring
+    ``wrapper_class=ExcInfoSafeBoundLogger`` must also install a processor
+    that pops ``exc_info`` from the event dict and renders it through
+    :func:`~taskq.obs.safe_exception_parts` (``parts =
+    safe_exception_parts(event_dict.pop("exc_info", None)); if parts is not
+    None: event_dict.update(parts)``). Without it, ``logger.exception(...)``
+    leaves ``"exc_info": true`` in the event dict with no rendered message or
+    traceback.
     """
 
     def exception(self, event: str | None = None, *args: object, **kw: object) -> object:
@@ -798,9 +805,10 @@ def _shared_processors() -> list[structlog.types.Processor]:
         structlog.stdlib.filter_by_level,
         # Second, and equally unwrapped: the TASKQ_LOG_EVENTS_LEVEL knob
         # (see the module docstring's classification table). The cheapest
-        # point before the serialization cost - one frozenset lookup on
-        # the event name, then the suppressed line is gone before
-        # merge_contextvars, the renderers, or the scrubbers run.
+        # point before the serialization cost - a logger-namespace check,
+        # then one frozenset lookup on the event name, and the suppressed
+        # line is gone before merge_contextvars, the renderers, or the
+        # scrubbers run.
         events_level_filter,
         _safe_processor_wrapper(structlog.contextvars.merge_contextvars),
         _safe_processor_wrapper(structlog.stdlib.add_log_level),
@@ -947,7 +955,7 @@ def setup_logging(
                 *shared_processors,
                 structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
             ],
-            wrapper_class=_ExcInfoSafeBoundLogger,
+            wrapper_class=ExcInfoSafeBoundLogger,
             logger_factory=structlog.stdlib.LoggerFactory(),
             cache_logger_on_first_use=True,
         )

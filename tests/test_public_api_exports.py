@@ -171,7 +171,7 @@ def test_job_row_is_backend_reexport() -> None:
     assert taskq.JobRow is taskq.backend.JobRow
 
 
-def test_retention_policy_floor_and_cache_reset_identity_reexports() -> None:
+def test_retention_policy_floor_and_clear_availability_cache_identity_reexports() -> None:
     """Retention floor helpers are identity-identical across all public modules."""
     import taskq.timescale as timescale_mod
     from taskq.backend import _retention_floor
@@ -197,7 +197,10 @@ def test_retention_policy_floor_and_cache_reset_identity_reexports() -> None:
 
 def test_obs_logging_exports_and_identities() -> None:
     """Host-logging helpers and filter are publicly exported from ``taskq.obs``."""
+    import structlog
+
     import taskq.obs as obs_mod
+    from taskq.obs import _redact_exc as obs_redact_exc
     from taskq.obs import _structlog as obs_structlog
 
     expected = (
@@ -212,7 +215,17 @@ def test_obs_logging_exports_and_identities() -> None:
         assert name in obs_structlog.__all__, f"taskq.obs._structlog.{name} missing from __all__"
         assert getattr(obs_mod, name) is getattr(obs_structlog, name)
 
-    assert obs_structlog._events_level_filter is obs_mod.events_level_filter
+    # The exc_info-safe wrapper: exported on both the package and its
+    # defining submodule, the same class object.
+    assert "ExcInfoSafeBoundLogger" in obs_mod.__all__
+    assert "ExcInfoSafeBoundLogger" in obs_structlog.__all__
+    assert obs_mod.ExcInfoSafeBoundLogger is obs_structlog.ExcInfoSafeBoundLogger
+    assert issubclass(obs_mod.ExcInfoSafeBoundLogger, structlog.stdlib.BoundLogger)
+
+    # The exc_info renderer a host processor pairs with that wrapper.
+    assert "safe_exception_parts" in obs_mod.__all__
+    assert "safe_exception_parts" in obs_redact_exc.__all__
+    assert obs_mod.safe_exception_parts is obs_redact_exc.safe_exception_parts
 
 
 # The DLQ subset of _NEW_EXPORTS: every exported DLQ carrier must be the

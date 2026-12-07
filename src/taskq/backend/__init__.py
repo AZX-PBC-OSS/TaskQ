@@ -4,7 +4,10 @@ Re-exports the :class:`Backend` protocol, dataclass carriers, and
 ``BACKEND_PROTOCOL_VERSION`` from :mod:`taskq.backend._protocol`, and
 the concrete :class:`PostgresBackend` from :mod:`taskq.backend.postgres`.
 Also re-exports state machine constants and the transition guard from
-:mod:`taskq.backend.statemachine`.
+:mod:`taskq.backend.statemachine`, and the TimescaleDB retention-policy
+floor helpers from :mod:`taskq.backend._retention_floor`
+(``retention_policy_floor`` and ``clear_timescaledb_availability_cache``,
+both also re-exported from :mod:`taskq.timescale`).
 
 The protocol definitions live in a dedicated submodule so that concrete
 backend implementations can import them without creating a circular

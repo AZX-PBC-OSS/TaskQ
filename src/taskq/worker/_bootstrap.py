@@ -82,6 +82,8 @@ from taskq.exceptions import DIError, MissingProvider, UnknownQueueError
 from taskq.obs import (
     ErrorReporter,
     clear_slot_pool_occupancy_source,
+    events_level_filter,
+    get_events_level,
     get_meter,
     set_events_level,
     set_exception_message_max_chars,
@@ -3473,9 +3475,12 @@ def run_worker_to_exit(coro: Coroutine[Any, Any, int]) -> int:
     The dedicated-worker-process entrypoint shape, for entries that drive
     :func:`_main` (or another worker coroutine) directly instead of going
     through :func:`worker_main` - they bypass ``setup_logging`` on purpose
-    and must keep doing so. Same guard, same reason: see
-    :func:`_sigterm_teardown_guard`. The caller's next act after this
-    returns should be ``sys.exit`` of the returned code.
+    and must keep doing so, and with it :func:`worker_main_async`'s whole
+    ``configure_logging`` seam (``settings.log_level`` applied to
+    ``logging.getLogger("taskq")``, ``set_events_level``, and the opt-out
+    diagnostics): a direct entry owns its logging wiring itself. Same
+    guard, same reason: see :func:`_sigterm_teardown_guard`. The caller's
+    next act after this returns should be ``sys.exit`` of the returned code.
     """
     return _run_worker_runner(coro, guard_sigterm=True)
 
@@ -3580,14 +3585,38 @@ def worker_main(
     untouched) and applies ``settings.log_events_level`` via
     :func:`~taskq.obs.set_events_level` and ``settings.log_level`` on
     ``logging.getLogger("taskq")`` only (``WorkerSettings`` remains
-    authoritative for both, including defaults). Hosts using
-    ``structlog.make_filtering_bound_logger(min_level)`` own their static
-    wrapper floor (which runs before stdlib levels are consulted), and hosts
-    passing ``configure_logging=False`` own exception rendering and redaction
-    in their own processor pipeline (reusing
-    :func:`~taskq.obs.safe_exception_message`,
-    :func:`~taskq.obs.safe_traceback_text`, and
-    :func:`~taskq.obs.redact_payload` as needed).
+    authoritative for both, including defaults).
+
+    For ``log_events_level`` to reach the host chain, (a)
+    ``taskq.obs.events_level_filter`` must be in the configured processors
+    (see :func:`~taskq.obs.install_events_level_filter`) and (b) TaskQ
+    logger names must resolve before the filter runs —
+    ``structlog.stdlib.LoggerFactory()`` loggers carry ``.name``, but
+    ``PrintLoggerFactory`` / ``WriteLoggerFactory`` loggers do not, so the
+    filter fails open for them unless an earlier processor sets
+    ``event_dict["logger"]`` / ``event_dict["logger_name"]``. With
+    ``log_events_level`` at ``"warning"`` / ``"off"`` and either
+    precondition unmet, a one-line warning carrying the token
+    ``"events-level-filter-not-installed"`` or
+    ``"events-level-filter-unnamed-logger-factory"`` is emitted on
+    ``logging.getLogger("taskq")`` before ``settings.log_level`` applies, so
+    a configured ``TASKQ_LOG_LEVEL=ERROR`` cannot swallow it.
+
+    Hosts using ``structlog.make_filtering_bound_logger(min_level)`` own
+    their static wrapper floor (which runs before stdlib levels are
+    consulted). Opting-out hosts also own exception redaction: processors
+    cannot close the stdlib ``LogRecord.exc_info`` channel
+    (``logging.Logger.exception()`` attaches the live triple after the
+    chain runs, and vendor handlers read it directly), so pair
+    ``wrapper_class=taskq.obs.ExcInfoSafeBoundLogger`` with a processor
+    rendering ``event_dict.pop("exc_info", None)`` through
+    :func:`~taskq.obs.safe_exception_parts` — or clear/scrub both
+    ``record.exc_info`` and ``record.exc_text`` in a handler-side
+    ``logging.Filter`` when the wrapper cannot be swapped (an earlier handler
+    may already have cached the raw formatted traceback on ``exc_text``) —
+    reusing :func:`~taskq.obs.render_exception`,
+    :func:`~taskq.obs.safe_exception_message`, and
+    :func:`~taskq.obs.redact_payload` for explicit exception/payload fields.
 
     Returns the exit code from :func:`_main`, 0 on clean shutdown,
     3 if any jobs failed in drain mode, 4 if ``idle_max_runtime`` was
@@ -3613,6 +3642,42 @@ def worker_main(
         ),
         guard_sigterm=ignore_sigterm_on_exit,
     )
+
+
+def _warn_when_events_level_filter_cannot_apply() -> None:
+    """Warn on the logging opt-out path when the events-level filter cannot apply.
+
+    Two preconditions must hold for ``TASKQ_LOG_EVENTS_LEVEL`` to reach a
+    host-owned chain: ``taskq.obs.events_level_filter`` must be in the
+    configured processor list, and TaskQ's logger names (``"taskq"`` /
+    ``"taskq.*"``) must resolve before the filter runs. Both checks are
+    read-only against ``structlog.get_config()`` — the opt-out contract never
+    mutates the host's chain — and the diagnostics ride stdlib
+    ``logging.getLogger("taskq")``, which reaches the host's own handlers
+    whatever ``logger_factory`` or renderer it configured.
+    """
+    config: dict[str, object] = structlog.get_config()
+    processors: object = config.get("processors")
+    if not isinstance(processors, Sequence) or events_level_filter not in processors:
+        logging.getLogger("taskq").warning(
+            "events-level-filter-not-installed: log_events_level=%s but "
+            "taskq.obs.events_level_filter was not found in the configured "
+            "structlog processor chain, so classified event lines keep "
+            "emitting; add taskq.obs.events_level_filter to the chain or "
+            "call taskq.obs.install_events_level_filter()",
+            get_events_level(),
+        )
+    factory: object = config.get("logger_factory")
+    if isinstance(factory, (structlog.PrintLoggerFactory, structlog.WriteLoggerFactory)):
+        logging.getLogger("taskq").warning(
+            "events-level-filter-unnamed-logger-factory: the configured "
+            "logger_factory (%s) produces loggers without a .name attribute, "
+            "so taskq.obs.events_level_filter cannot verify the taskq logger "
+            "namespace and fails open (classified events keep emitting); use "
+            "structlog.stdlib.LoggerFactory() or an earlier processor that "
+            "sets event_dict['logger'] / event_dict['logger_name']",
+            type(factory).__name__,
+        )
 
 
 async def worker_main_async(
@@ -3675,11 +3740,14 @@ async def worker_main_async(
     exiting - then runs with SIGTERM ignored. Use it only when that
     remaining work is bounded teardown and exit, never when the process
     keeps running or forks children afterwards.
+
     ``configure_logging`` follows :func:`worker_main`'s exact contract:
     ``True`` (default) calls :func:`~taskq.obs.setup_logging`; ``False``
     preserves the host's ``structlog`` and root-handler configuration while
     applying ``settings.log_events_level`` and setting
-    ``logging.getLogger("taskq")`` to ``settings.log_level``.
+    ``logging.getLogger("taskq")`` to ``settings.log_level`` — including the
+    filter-precondition warnings and the exception-redaction ownership
+    :func:`worker_main` documents for the opt-out path.
     """
     from taskq.scheduler import get_registered_crons
 
@@ -3692,6 +3760,8 @@ async def worker_main_async(
         )
     else:
         set_events_level(settings.log_events_level)
+        if get_events_level() in ("warning", "off"):
+            _warn_when_events_level_filter_cannot_apply()
         logging.getLogger("taskq").setLevel(settings.log_level)
     try:
         return await _main(

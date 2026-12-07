@@ -495,6 +495,20 @@ fully passed its retention. Two consequences to know:
   `watch_reclaims` consumer must keep its lag inside
   `event_retention_period` (or one chunk interval, whichever is larger) on
   the hypertable mode.
+* **A cached "not installed" answer is process-local and bounded.** The
+  availability pre-check's negative answer is cached per underlying
+  connection for 300 seconds, so a vanilla deployment pays one
+  `pg_extension` read per TTL window instead of one guaranteed-failing
+  probe per sweep. `taskq.backend.clear_timescaledb_availability_cache()`
+  (also re-exported as `taskq.timescale.clear_timescaledb_availability_cache`)
+  drops those cached negatives immediately — **in the calling process
+  only**. The conversion path calls it itself after confirming the install
+  (the migrate process's own connections must re-ask); an operator that
+  installs or enables the extension out-of-process can call it inside a
+  specific worker to refresh that one process now. It cannot reach other
+  already-running worker processes: those retire their cached negatives via
+  the 300-second TTL while their sweeps keep running full-range — the
+  vanilla behavior, safe, just not yet floored.
 * **The chunk drop is a third deleter, and the gap signal does not see it.**
   Migration 01.00.20_02's watermark (`job_events_prune_state.pruned_through_id`)
   is what makes a stale consumer cursor fail visible with

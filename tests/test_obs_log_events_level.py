@@ -12,13 +12,22 @@ the audit trail. These tests pin:
 - ``off`` keeps WARNING-and-above only (never blinds the operator to
   failures);
 - ``debug`` ADDS the per-tick internals (``loop-lag``, ``poll-cadence``);
-- unclassified events fail open at every level.
+- unclassified events fail open at every level;
+- logger-namespace scoping holds for host loggers, the
+  ``event_dict["logger"]`` / ``["logger_name"]`` fallbacks, and the
+  unnamed structlog logger factories (``PrintLoggerFactory`` /
+  ``WriteLoggerFactory``);
+- the public state accessors (``get_events_level`` /
+  ``is_logging_configured``) and ``install_events_level_filter`` behave
+  as documented.
 
 The filter is tested through ``capture_logs(processors=[...])``: the
 context manager applies exactly the processors passed, so the filter
-runs in isolation. The end-to-end proof (a real worker subprocess with
-the env var set: the failed-job line survives, the state-change lines
-gone, the ledger untouched) lives in
+runs in isolation. Tests that need the process-global structlog
+configuration (installation, factory behaviour) configure it directly;
+the suite's autouse logging guard restores it. The end-to-end proof (a
+real worker subprocess with the env var set: the failed-job line
+survives, the state-change lines gone, the ledger untouched) lives in
 ``tests/system_e2e/test_log_events_levels.py``.
 """
 
@@ -396,7 +405,7 @@ def test_shared_chain_includes_the_filter() -> None:
     """The filter sits in the shared chain immediately after the level
     gate - the cheapest point before the serialization cost."""
     chain = obs_structlog._shared_processors()
-    filter_positions = [i for i, p in enumerate(chain) if p is obs_structlog._events_level_filter]
+    filter_positions = [i for i, p in enumerate(chain) if p is obs_structlog.events_level_filter]
     assert len(filter_positions) == 1
     filter_pos = filter_positions[0]
     # Everything before it is only the level gate and the safe-wrapper
@@ -473,6 +482,63 @@ def test_event_dict_logger_name_fallback_scopes_taskq_vs_host(
     # Non-string values in event_dict also fail open cleanly.
     non_str_event: structlog.types.EventDict = {"event": "state-change", key: 123}
     assert obs_mod.events_level_filter(None, "info", non_str_event) is non_str_event
+
+
+@pytest.mark.parametrize("factory_kind", ["print", "write"])
+def test_unnamed_logger_factories_fail_open_with_filter_installed(
+    events_level: object,
+    factory_kind: str,
+) -> None:
+    """``PrintLoggerFactory`` / ``WriteLoggerFactory`` loggers carry no ``.name``
+    attribute, so an installed ``events_level_filter`` cannot resolve the TaskQ
+    namespace and passes classified events at every level. An earlier host
+    processor that populates ``event_dict['logger']`` restores the scoping."""
+    import io
+
+    sink = io.StringIO()
+    factory: structlog.PrintLoggerFactory | structlog.WriteLoggerFactory = (
+        structlog.PrintLoggerFactory(file=sink)
+        if factory_kind == "print"
+        else structlog.WriteLoggerFactory(file=sink)
+    )
+    survived: list[str] = []
+
+    def record_survivors(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        survived.append(str(event_dict["event"]))
+        raise structlog.DropEvent
+
+    def supply_logger_name(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        event_dict["logger"] = "taskq.worker.consumer"
+        return event_dict
+
+    processors: list[structlog.types.Processor] = [
+        obs_mod.events_level_filter,
+        record_survivors,
+    ]
+    structlog.configure(
+        processors=processors,
+        logger_factory=factory,
+        cache_logger_on_first_use=False,
+    )
+    taskq_log = structlog.get_logger("taskq.worker.consumer")
+
+    obs_mod.set_events_level("warning")
+    taskq_log.info("state-change")
+    assert survived == ["state-change"], (
+        "an unnamed-factory logger must fail open: the installed filter cannot "
+        "resolve its namespace and passes the classified event"
+    )
+
+    # An earlier host processor that names the logger restores the scoping.
+    processors.insert(0, supply_logger_name)
+    survived.clear()
+    taskq_log.info("state-change")
+    assert survived == []
+    assert sink.getvalue() == ""
 
 
 # ── Public state accessors ───────────────────────────────────────────

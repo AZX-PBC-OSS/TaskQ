@@ -625,12 +625,15 @@ Metric query helpers:
 
 ### Autouse fixtures
 
-`taskq.testing.otel` exports two `autouse` pytest fixtures imported into
+`taskq.testing.otel` exports three `autouse` pytest fixtures imported into
 `conftest.py`:
 
 - `_otel_enabled_guard`: snapshots and restores `_otel_enabled` around each test.
-- `_logging_configured_guard`: resets structlog configuration and removes
-  `ProcessorFormatter` handlers around each test.
+- `_otel_gauge_cache_guard`: resets the process-global OTel gauge caches around
+  each test.
+- `_logging_configured_guard`: resets structlog configuration, removes
+  `ProcessorFormatter` handlers, and restores the root and `"taskq"` logger
+  levels around each test.
 
 These run automatically for any test that imports from `taskq.testing.otel`.
 See [Observability: testing observability](observability.md#6-testing-observability)

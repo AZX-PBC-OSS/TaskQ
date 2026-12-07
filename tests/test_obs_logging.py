@@ -114,6 +114,47 @@ def test_unpin_cached_loggers_restores_capture_for_pinned_proxy(
     assert [e["event"] for e in captured] == ["unpinned-proxy-event"]
 
 
+def test_logging_configured_guard_resets_and_restores_logging_state() -> None:
+    """``logging_configured_guard`` resets logging/structlog state on entry and
+    restores ``logging.getLogger('taskq').level`` and root level on exit."""
+    from taskq.testing.otel import logging_configured_guard
+
+    taskq_logger = logging.getLogger("taskq")
+    saved_taskq_level = taskq_logger.level
+    saved_root_level = logging.root.level
+    taskq_logger.setLevel(logging.ERROR)
+    obs_mod.setup_logging(level="INFO", events_level="warning")
+    try:
+        with logging_configured_guard():
+            assert taskq_logger.level == logging.NOTSET
+            assert obs_mod.is_logging_configured() is False
+            assert obs_mod.get_events_level() == "info"
+            assert not any(
+                isinstance(h, logging.StreamHandler)
+                and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+                for h in logging.root.handlers
+            )
+
+            taskq_logger.setLevel(logging.DEBUG)
+            logging.root.setLevel(logging.DEBUG)
+            obs_mod.setup_logging(level="DEBUG", events_level="off")
+            assert obs_mod.is_logging_configured() is True
+            assert obs_mod.get_events_level() == "off"
+
+        assert taskq_logger.level == logging.ERROR
+        assert logging.root.level == logging.INFO
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "info"
+        assert not any(
+            isinstance(h, logging.StreamHandler)
+            and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+            for h in logging.root.handlers
+        )
+    finally:
+        taskq_logger.setLevel(saved_taskq_level)
+        logging.root.setLevel(saved_root_level)
+
+
 # ── mandatory fields on every log line ────────────────────────────
 
 
@@ -467,7 +508,7 @@ def test_configured_wrapper_class_is_stdlib_bound_logger() -> None:
     obs_mod.setup_logging()
 
     cfg = structlog.get_config()
-    # A subclass, not the class itself: `_ExcInfoSafeBoundLogger` overrides
+    # A subclass, not the class itself: `ExcInfoSafeBoundLogger` overrides
     # `.exception()` so it never reaches `logging.Logger.exception`, which
     # hard-codes `exc_info=True` onto the record for every root handler to
     # read. The stdlib-bridge contract this test guards is the base class.

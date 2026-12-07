@@ -188,6 +188,7 @@ from taskq.obs._redact_exc import (
     record_exception_text,
     render_exception,
     safe_exception_message,
+    safe_exception_parts,
     safe_repr,
     safe_str,
     safe_traceback_text,
@@ -196,6 +197,7 @@ from taskq.obs._redact_exc import (
     set_exception_redaction_enabled,
 )
 from taskq.obs._structlog import (
+    ExcInfoSafeBoundLogger,
     bind_job_context,
     events_level_filter,
     get_events_level,
@@ -221,6 +223,7 @@ __all__ = [
     "ConsumedOutcome",
     "ErrorReporter",
     "ErrorReporterType",
+    "ExcInfoSafeBoundLogger",
     "ExceptionText",
     "ExporterWiring",
     "NullErrorReporter",
@@ -322,6 +325,7 @@ __all__ = [
     "render_exception",
     "reset_claim_health_state",
     "safe_exception_message",
+    "safe_exception_parts",
     "safe_repr",
     "safe_start_span",
     "safe_str",

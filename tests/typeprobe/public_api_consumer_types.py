@@ -24,10 +24,12 @@ from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
 from taskq.obs import (
+    ExcInfoSafeBoundLogger,
     events_level_filter,
     get_events_level,
     install_events_level_filter,
     is_logging_configured,
+    safe_exception_parts,
     set_events_level,
 )
 from taskq.timescale import (
@@ -71,13 +73,24 @@ async def query_retention_floors(
 
 def configure_embedded_host_logging() -> tuple[str, bool, bool]:
     """Declarative and imperative ``taskq.obs`` host-logging APIs type-check cleanly."""
+
+    def render_exc_info(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        parts = safe_exception_parts(event_dict.pop("exc_info", None))
+        if parts is not None:
+            event_dict.update(parts)
+        return event_dict
+
     processors: list[structlog.types.Processor] = [
         structlog.stdlib.filter_by_level,
         events_level_filter,
+        render_exc_info,
         structlog.processors.JSONRenderer(),
     ]
     structlog.configure(
         processors=processors,
+        wrapper_class=ExcInfoSafeBoundLogger,
         logger_factory=structlog.stdlib.LoggerFactory(),
     )
     installed: bool = install_events_level_filter()

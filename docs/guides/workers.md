@@ -115,7 +115,9 @@ The guard needs the main thread: the disposition is process-global and `signal.s
 
 `SIGINT` is untouched everywhere; its `KeyboardInterrupt` contract stays live throughout.
 
-**Host-managed logging (`configure_logging=False`).** Both `worker_main` and `worker_main_async` default to `configure_logging=True`, calling `taskq.obs.setup_logging()` with `settings.log_level`, `settings.log_format`, and `settings.log_events_level`. Services that configure `structlog` and stdlib root handlers themselves should pass `configure_logging=False`: TaskQ leaves the host's `structlog` chain, `logging.root.handlers`, and `logging.root.level` untouched while still applying `TASKQ_LOG_LEVEL` to `logging.getLogger("taskq")` and `TASKQ_LOG_EVENTS_LEVEL` via `taskq.obs.set_events_level()`. Include `taskq.obs.events_level_filter` in your processor list (or call `taskq.obs.install_events_level_filter()` once at worker bootstrap) to wire event-stream filtering. See [Structured logging — embedding in a host that owns logging](observability.md#embedding-taskq-in-a-host-that-owns-logging) for full details and caveats.
+### Host-managed logging (`configure_logging=False`)
+
+Both `worker_main` and `worker_main_async` default to `configure_logging=True`, calling `taskq.obs.setup_logging()` with `settings.log_level`, `settings.log_format`, and `settings.log_events_level`. Services that configure `structlog` and stdlib root handlers themselves should pass `configure_logging=False`: TaskQ leaves the host's `structlog` chain, `logging.root.handlers`, and `logging.root.level` untouched while still applying `TASKQ_LOG_LEVEL` to `logging.getLogger("taskq")` and `TASKQ_LOG_EVENTS_LEVEL` via `taskq.obs.set_events_level()`. Include `taskq.obs.events_level_filter` in your processor list (or call `taskq.obs.install_events_level_filter()` once at worker bootstrap) to wire event-stream filtering. See [Structured logging — embedding in a host that owns logging](observability.md#embedding-taskq-in-a-host-that-owns-logging) for full details and caveats.
 
 ---
 
@@ -1081,7 +1083,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_OTEL_ENABLED` | `bool` | `True` | Enable OTel span and metric creation |
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on CONSUMER spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |
-| `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level |
+| `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level with `configure_logging=True`; only the `"taskq"` logger level with `configure_logging=False` |
 | `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue assignment and capacity fields are never boot-rewritten); see [ActorConfig sync](#actorconfig-sync) |
 | `TASKQ_PRUNE_SCHEDULE_UTC` | `str` | `03:00` | Daily fire time for the prune sweep (Sweep 5) in `HH:MM` UTC. Ignored when `TASKQ_PRUNE_CRON_EXPR` is set. |
 | `TASKQ_PRUNE_CRON_EXPR` | `str \| None` | `None` | Full 5-field cron for the prune sweep; overrides `TASKQ_PRUNE_SCHEDULE_UTC`. |

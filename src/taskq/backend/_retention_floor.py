@@ -17,7 +17,9 @@ here with no module-level asyncpg import — ``ConnLike`` is imported at
 runtime from :mod:`taskq.backend._protocol` (which defines
 ``type ConnLike = object`` at runtime and keeps ``asyncpg`` strictly
 under ``TYPE_CHECKING``), so ``typing.get_type_hints(retention_policy_floor)``
-resolves cleanly without pulling ``asyncpg`` into ``sys.modules``.
+resolves cleanly without pulling ``asyncpg`` into ``sys.modules``. The
+one other runtime import, ``taskq.connections.unwrap_physical_conn``,
+is itself stdlib-only, so the module stays asyncpg-free end to end.
 Public callers import ``retention_policy_floor`` from :mod:`taskq`,
 :mod:`taskq.backend`, or :mod:`taskq.timescale`, and
 ``clear_timescaledb_availability_cache`` from :mod:`taskq.backend` or
@@ -218,17 +220,6 @@ async def retention_policy_floor(
       and connection wrappers whose fetched rows are not keyed the way
       the real driver's are (a row without the ``drop_after``/``db_now``
       keys must read as "no answer", never as a crash).
-
-    The probe's template keeps the smoke guard's one plan carve-out:
-    ``tests/test_sql_templates_smoke_pg.py`` keeps its parse teeth on
-    this probe but excuses it from the PLAN demand a server without the
-    views cannot meet (``_PLAN_ON_VANILLA_BY_DESIGN``, keyed on the
-    statement's own ``timescaledb_information.hypertables`` marker). At
-    RUNTIME the availability gate answers the absent-extension server
-    before this statement is built — the statement the guard excuses
-    never reaches a vanilla wire. The fail-open below keeps its teeth
-    for the residual shapes: the views' permission gaps, an extension
-    removed under a long-lived connection, and every parse failure.
 
     A probe or parse failure must never break a sweep: the failure is
     logged at debug and the sweep keeps today's exact behavior.  *now*

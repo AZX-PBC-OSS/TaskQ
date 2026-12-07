@@ -2482,7 +2482,8 @@ class WorkerSettings(TaskQSettings):
     log_level: str = Field(
         default="INFO",
         validator=_log_level_validator,
-        description="TASKQ_LOG_LEVEL. Root logger level.",
+        description="TASKQ_LOG_LEVEL. Root logger level when configure_logging=True; "
+        "the taskq logger's level when configure_logging=False.",
     )
     log_events_level: str = Field(
         default="info",
