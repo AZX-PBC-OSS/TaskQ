@@ -59,7 +59,7 @@ import numbers
 import random
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Final
-from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
@@ -686,16 +686,49 @@ def _require_clone_attempts(value: int) -> int:
     return attempts
 
 
+def _hostspec_address(entry: str) -> str:
+    """The percent-decoded host of one entry in a URI authority host list."""
+    if entry.startswith("["):
+        # Bracketed IPv6 keeps its colons; ']' ends the address.
+        return unquote(entry[1:].partition("]")[0])
+    return unquote(entry.partition(":")[0])
+
+
+def _hostspec_addresses(netloc: str) -> list[str]:
+    """Return the address asyncpg would dial for every host in *netloc*.
+
+    Mirrors asyncpg's parsing of a URI authority: the userinfo is split off at
+    the first ``@``, the remainder is a comma-separated host list, and each
+    entry is either a bracketed IPv6 address or ``host[:port]``.  Addresses are
+    percent-decoded, as asyncpg decodes them before dialling.  This is a
+    separate parser from :func:`taskq.aws._parse_hostspec` by design: the AWS
+    signer reads the first host exactly as written, and defaults rather than
+    rejects, while this one must classify what the driver will actually dial.
+    """
+    _, separator, hostspec = netloc.partition("@")
+    if not separator:
+        hostspec = netloc
+    return [_hostspec_address(entry) for entry in hostspec.split(",")]
+
+
 def _split_uri_dsn(dsn: str) -> SplitResult:
     """Parse a PostgreSQL URI DSN, rejecting anything else without echoing it."""
     try:
         parts = urlsplit(dsn)
         parse_qs(parts.query, strict_parsing=True)
+        # Classify every host in the authority, not just the first: asyncpg
+        # dials each fallback, and any of them may be a Unix-socket path that
+        # reached us percent-encoded.
+        addresses = _hostspec_addresses(parts.netloc)
     except ValueError:
         # Why from None: URI and strict query parse errors can quote the input,
         # and either may carry a password.
         raise ValueError(_DSN_REQUIREMENT) from None
-    if parts.scheme not in _ALLOWED_DSN_SCHEMES or not parts.netloc:
+    if (
+        parts.scheme not in _ALLOWED_DSN_SCHEMES
+        or not parts.netloc
+        or any(not address or address.startswith("/") for address in addresses)
+    ):
         raise ValueError(_DSN_REQUIREMENT)
     return parts
 

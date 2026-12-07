@@ -5,15 +5,22 @@ against real engines: a shared PostgreSQL 18 container for the lifecycle,
 fingerprint, concurrency, crash-recovery, DSN and guard contracts; dedicated
 disposable containers for cluster-level role changes and for TimescaleDB.
 
-Every template and scratch database a test creates is registered with the
-``templates`` fixture and dropped at module teardown, so an externally
-provisioned cluster (``TASKQ_TEST_PG_DSN``) does not accumulate them.
+Databases created on the shared cluster are registered with the ``templates``
+fixture and dropped at module teardown, so an externally provisioned cluster
+(``TASKQ_TEST_PG_DSN``) does not accumulate them. Their names carry the
+suite's run token, so concurrent invocations and parallel workers sharing one
+cluster can never derive, clone from, or drop each other's databases - and
+never a persistent downstream ``tq_tpl_*`` template.
+
+The role and TimescaleDB tests keep fixed names: each runs against a
+container this module creates and owns, which no other process can reach.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import re
 import subprocess
@@ -36,6 +43,7 @@ from taskq.testing._shared_containers import (
     skip_test_without_docker,
     with_ephemeral_data,
 )
+from taskq.testing.fixtures import RUN_TOKEN_ENV_VAR, run_isolation_token
 from taskq.testing.template import (
     DEFAULT_TEMPLATE_PREFIX,
     create_migrated_scratch_db,
@@ -61,6 +69,63 @@ _NEVER_DIALED_DSN = "postgresql://taskq:taskq@127.0.0.1:1/taskq"
 _HEX_64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _PG_IDENTIFIER = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
+#: Hex chars of the run token qualifying every database name built here.
+_RUN_TOKEN_CHARS = 8
+
+
+# ── Run-scoped database names ────────────────────────────────────────────
+
+
+def _run_token() -> str:
+    """Short hex label of this invocation's and xdist worker's namespace.
+
+    ``run_isolation_token`` is the suite's established seam: the invocation's
+    basetemp path, which is distinct per concurrent invocation and per worker.
+    """
+    return hashlib.sha256(run_isolation_token().encode("utf-8")).hexdigest()[:_RUN_TOKEN_CHARS]
+
+
+def _template_prefix() -> str:
+    """Prefix of every template this module builds on a shared cluster."""
+    return f"tq_tmpl_{_run_token()}_"
+
+
+def _template_name(
+    *,
+    schema: str = "taskq",
+    seed_default_actors: bool = False,
+    extra_fingerprint: str = "",
+) -> str:
+    """Run-scoped name of the template for these inputs."""
+    return template_db_name(
+        schema=schema,
+        seed_default_actors=seed_default_actors,
+        prefix=_template_prefix(),
+        extra_fingerprint=extra_fingerprint,
+    )
+
+
+def _scratch_name(label: str) -> str:
+    """Run-scoped scratch database name for *label*."""
+    return f"tq_scratch_{_run_token()}_{label}"
+
+
+async def _ensure_template(admin_dsn: str, **kwargs: Any) -> str:
+    """Ensure this run's template for these inputs, never a persistent one."""
+    return await ensure_migrated_template_db(admin_dsn, prefix=_template_prefix(), **kwargs)
+
+
+async def _clone_scratch(admin_dsn: str, db_name: str, **kwargs: Any) -> str:
+    """Clone this run's template into ``db_name`` and return its DSN."""
+    return await create_migrated_scratch_db(
+        admin_dsn, db_name, template_prefix=_template_prefix(), **kwargs
+    )
+
+
+async def _drop_template(admin_dsn: str, tpl_db: str) -> None:
+    """Drop one of this run's templates, refusing any other prefix."""
+    await drop_template_db(admin_dsn, tpl_db, expected_prefix=_template_prefix())
+
 
 # ── Fixtures and helpers ─────────────────────────────────────────────────
 
@@ -74,7 +139,7 @@ class _TemplateHarness:
     scratch: list[str] = field(default_factory=list)
 
     async def ensure(self, **kwargs: Any) -> str:
-        name = await ensure_migrated_template_db(self.admin_dsn, **kwargs)
+        name = await _ensure_template(self.admin_dsn, **kwargs)
         if name not in self.templates:
             self.templates.append(name)
         return name
@@ -85,7 +150,7 @@ class _TemplateHarness:
         # helper's fail-closed duplicate refusal stays covered by the test that
         # creates a target twice through the public API.
         await drop_scratch_db(self.admin_dsn, db_name)
-        dsn = await create_migrated_scratch_db(self.admin_dsn, db_name, **kwargs)
+        dsn = await _clone_scratch(self.admin_dsn, db_name, **kwargs)
         self.scratch.append(db_name)
         return dsn
 
@@ -98,7 +163,7 @@ class _TemplateHarness:
         for db_name in reversed(self.scratch):
             await drop_scratch_db(self.admin_dsn, db_name)
         for tpl_db in reversed(self.templates):
-            await drop_template_db(self.admin_dsn, tpl_db)
+            await _drop_template(self.admin_dsn, tpl_db)
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -232,6 +297,24 @@ def test_template_db_name_embeds_the_fingerprint_after_the_prefix() -> None:
     assert name == "tq_unit_" + migration_fingerprint(extra_fingerprint="name-contract")[:32]
     assert _PG_IDENTIFIER.match(name)
     assert len(name.encode("utf-8")) <= 63
+
+
+def test_template_db_name_defaults_to_the_persistent_prefix() -> None:
+    """Without a prefix, the name is the reusable downstream template's."""
+    assert template_db_name() == f"{DEFAULT_TEMPLATE_PREFIX}{migration_fingerprint()[:32]}"
+
+
+def test_run_scoped_names_separate_concurrent_invocations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixed names would collide across invocations sharing one cluster."""
+    template_name = _template_name()
+    scratch_name = _scratch_name("shared_label")
+
+    monkeypatch.setenv(RUN_TOKEN_ENV_VAR, f"{run_isolation_token()}-second-invocation")
+
+    assert _template_name() != template_name
+    assert _scratch_name("shared_label") != scratch_name
 
 
 def test_template_db_name_accepts_the_identifier_length_boundary() -> None:
@@ -419,6 +502,56 @@ async def test_non_uri_admin_dsn_is_rejected_without_echoing_credentials() -> No
     assert secret not in str(excinfo.value)
 
 
+async def test_hostless_uri_with_userinfo_is_rejected_before_connecting(
+    forbid_connections: None,
+) -> None:
+    dsn = "postgresql://taskq@/taskq?host=/var/run/postgresql"
+
+    with pytest.raises(ValueError, match="PostgreSQL URI"):
+        await ensure_migrated_template_db(dsn)
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://taskq@%2Fvar%2Frun%2Fpostgresql/taskq",
+        "postgresql://taskq@%2Fvar%2Frun%2Fpostgresql,127.0.0.1:5432/taskq",
+        "postgresql://taskq@127.0.0.1:5432,%2Fvar%2Frun%2Fpostgresql/taskq",
+    ],
+    ids=["sole-host", "first-of-two", "later-host"],
+)
+async def test_percent_encoded_socket_host_is_rejected_before_connecting(
+    forbid_connections: None,
+    dsn: str,
+) -> None:
+    # asyncpg percent-decodes and dials every host in the list, so a socket in
+    # any position - not only the one urlsplit reports as the hostname - must be
+    # refused before a connection is attempted.
+    with pytest.raises(ValueError, match="PostgreSQL URI"):
+        await ensure_migrated_template_db(dsn)
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://taskq@[::1]:5432/taskq",
+        "postgresql://taskq@[::1]:5432,127.0.0.1:5432/taskq",
+    ],
+    ids=["ipv6", "ipv6-with-ipv4-fallback"],
+)
+async def test_ipv6_network_hosts_pass_validation_before_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+    dsn: str,
+) -> None:
+    async def _stop_at_connection(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("connection reached")
+
+    monkeypatch.setattr(asyncpg, "connect", _stop_at_connection)
+
+    with pytest.raises(RuntimeError, match=r"^connection reached$"):
+        await ensure_migrated_template_db(dsn)
+
+
 async def test_malformed_uri_query_is_rejected_without_echoing_credentials() -> None:
     userinfo_secret = "do-not-echo-userinfo-password"
     query_secret = "do-not-echo-query-password"
@@ -439,8 +572,8 @@ async def test_ensure_builds_seals_and_reuses_one_template(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_lifecycle", "extra_fingerprint": "reuse"}
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
 
     first = await templates.ensure(**params)
     assert first == tpl_db
@@ -450,7 +583,7 @@ async def test_ensure_builds_seals_and_reuses_one_template(
     assert bool(state["datallowconn"]) is False, "a template must not be connectable"
     oid = int(state["oid"])
 
-    second = await ensure_migrated_template_db(pg_dsn, **params)
+    second = await _ensure_template(pg_dsn, **params)
     assert second == first
     reused = await _template_state(pg_dsn, tpl_db)
     assert reused is not None
@@ -464,8 +597,8 @@ async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
         "schema": "tq_converge_tasks",
         "extra_fingerprint": "concurrent-tasks",
     }
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
 
     build_count = 0
@@ -476,10 +609,7 @@ async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
         await conn.fetchval("SELECT 1")
 
     results = await asyncio.gather(
-        *(
-            ensure_migrated_template_db(pg_dsn, extra_setup=_record_build, **params)
-            for _ in range(4)
-        )
+        *(_ensure_template(pg_dsn, extra_setup=_record_build, **params) for _ in range(4))
     )
     assert set(results) == {tpl_db}, "every concurrent caller must converge on one template"
     assert build_count == 1, "waiters must reuse the sealed build, not each rebuild it"
@@ -492,7 +622,7 @@ async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
     # A clone made by a caller of the concurrent group is complete, never
     # partial: a waiter that cloned before the seal would see an empty schema.
     scratch_dsn = await templates.clone(
-        "tq_converge_tasks_clone",
+        _scratch_name("converge_tasks_clone"),
         schema=params["schema"],
         extra_fingerprint=params["extra_fingerprint"],
     )
@@ -505,7 +635,7 @@ async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
         assert int(ledger_rows) > 0
     finally:
         await conn.close()
-    await templates.drop_scratch("tq_converge_tasks_clone")
+    await templates.drop_scratch(_scratch_name("converge_tasks_clone"))
 
 
 async def test_lock_timeout_reports_the_shorter_operation_bound(
@@ -515,8 +645,8 @@ async def test_lock_timeout_reports_the_shorter_operation_bound(
         "schema": "tq_lock_timeout",
         "extra_fingerprint": "effective-timeout",
     }
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
     build_started = asyncio.Event()
     finish_build = asyncio.Event()
@@ -525,13 +655,11 @@ async def test_lock_timeout_reports_the_shorter_operation_bound(
         build_started.set()
         await finish_build.wait()
 
-    build = asyncio.create_task(
-        ensure_migrated_template_db(pg_dsn, extra_setup=_block_setup, **params)
-    )
+    build = asyncio.create_task(_ensure_template(pg_dsn, extra_setup=_block_setup, **params))
     try:
         await asyncio.wait_for(build_started.wait(), timeout=10)
         with pytest.raises(TimeoutError) as excinfo:
-            await ensure_migrated_template_db(
+            await _ensure_template(
                 pg_dsn,
                 extra_setup=_block_setup,
                 lock_timeout_secs=30,
@@ -559,12 +687,15 @@ _CONVERGENCE_SCRIPT = textwrap.dedent(
 
 
     async def main() -> None:
-        admin_dsn, schema, extra_fingerprint, scratch_name = sys.argv[1:5]
-        tpl_db = template_db_name(schema=schema, extra_fingerprint=extra_fingerprint)
+        admin_dsn, schema, extra_fingerprint, template_prefix, scratch_name = sys.argv[1:6]
+        tpl_db = template_db_name(
+            schema=schema, prefix=template_prefix, extra_fingerprint=extra_fingerprint
+        )
         scratch_dsn = await create_migrated_scratch_db(
             admin_dsn,
             scratch_name,
             schema=schema,
+            template_prefix=template_prefix,
             extra_fingerprint=extra_fingerprint,
         )
         try:
@@ -574,9 +705,12 @@ _CONVERGENCE_SCRIPT = textwrap.dedent(
                 ledger = await conn.fetchval(
                     "SELECT to_regclass($1)", f"{schema}.schema_migrations"
                 )
+                template_oid = await conn.fetchval(
+                    "SELECT oid FROM pg_database WHERE datname = $1", tpl_db
+                )
             finally:
                 await conn.close()
-            print(tpl_db, jobs is not None, ledger is not None)
+            print(tpl_db, template_oid, jobs is not None, ledger is not None)
         finally:
             await drop_scratch_db(admin_dsn, scratch_name)
 
@@ -587,7 +721,11 @@ _CONVERGENCE_SCRIPT = textwrap.dedent(
 
 
 def _run_convergence_child(
-    admin_dsn: str, schema: str, extra_fingerprint: str, scratch_name: str
+    admin_dsn: str,
+    schema: str,
+    extra_fingerprint: str,
+    template_prefix: str,
+    scratch_name: str,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603  # Why: fixed interpreter and a static script; arguments are test-owned values, no shell.
         [
@@ -597,6 +735,7 @@ def _run_convergence_child(
             admin_dsn,
             schema,
             extra_fingerprint,
+            template_prefix,
             scratch_name,
         ],
         cwd=_REPO_ROOT,
@@ -612,11 +751,11 @@ async def test_concurrent_ensure_processes_converge_and_clone_complete_databases
 ) -> None:
     schema = "tq_converge_procs"
     extra_fingerprint = "concurrent-processes"
-    tpl_db = template_db_name(schema=schema, extra_fingerprint=extra_fingerprint)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(schema=schema, extra_fingerprint=extra_fingerprint)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
 
-    scratch_names = [f"tq_process_clone_{index}" for index in range(3)]
+    scratch_names = [_scratch_name(f"process_clone_{index}") for index in range(3)]
     for scratch_name in scratch_names:
         await _drop_quietly(pg_dsn, scratch_name)
     try:
@@ -627,24 +766,28 @@ async def test_concurrent_ensure_processes_converge_and_clone_complete_databases
                     pg_dsn,
                     schema,
                     extra_fingerprint,
+                    _template_prefix(),
                     scratch_name,
                 )
                 for scratch_name in scratch_names
             )
         )
-        outputs: list[tuple[str, bool, bool]] = []
+        outputs: list[tuple[str, int, bool, bool]] = []
         for result in results:
             assert result.returncode == 0, (
                 f"concurrent child failed: {result.stdout}\n{result.stderr}"
             )
-            name, jobs, ledger = result.stdout.strip().split()
-            outputs.append((name, jobs == "True", ledger == "True"))
+            name, oid, jobs, ledger = result.stdout.strip().split()
+            outputs.append((name, int(oid), jobs == "True", ledger == "True"))
     finally:
         for scratch_name in scratch_names:
             await _drop_quietly(pg_dsn, scratch_name)
 
-    assert {name for name, _, _ in outputs} == {tpl_db}
-    assert all(jobs and ledger for _, jobs, ledger in outputs), (
+    assert {name for name, _, _, _ in outputs} == {tpl_db}
+    assert len({oid for _, oid, _, _ in outputs}) == 1, (
+        "every process must observe the same build, not rebuild the template in turn"
+    )
+    assert all(jobs and ledger for _, _, jobs, ledger in outputs), (
         "a concurrent process cloned an incomplete template"
     )
     state = await _template_state(pg_dsn, tpl_db)
@@ -678,10 +821,10 @@ async def test_fingerprint_inputs_invalidate_the_template(
     # actor rows; the full seed carries DEFAULT_ACTORS (cloned before the
     # actor set changes below); the reduced seed carries only the injected
     # actors.
-    unseeded_clone = await templates.clone("tq_invalidation_unseeded", schema=schema)
+    unseeded_clone = await templates.clone(_scratch_name("invalidation_unseeded"), schema=schema)
     assert await _actor_rows(unseeded_clone, schema) == []
     seeded_clone = await templates.clone(
-        "tq_invalidation_seeded", schema=schema, seed_default_actors=True
+        _scratch_name("invalidation_seeded"), schema=schema, seed_default_actors=True
     )
     assert await _actor_rows(seeded_clone, schema) == sorted(original_actors)
 
@@ -701,7 +844,7 @@ async def test_fingerprint_inputs_invalidate_the_template(
     assert len(oids) == 5, "distinct fingerprints must build distinct databases"
 
     reduced_clone = await templates.clone(
-        "tq_invalidation_reduced", schema=schema, seed_default_actors=True
+        _scratch_name("invalidation_reduced"), schema=schema, seed_default_actors=True
     )
     assert await _actor_rows(reduced_clone, schema) == ["actor_a", "actor_b"]
     # The reduced-seed clone is the template built after the actor change.
@@ -716,7 +859,7 @@ async def test_concurrent_clones_from_one_template_succeed(
     before = await _template_state(pg_dsn, tpl_db)
     assert before is not None
 
-    names = [f"tq_concurrent_clone_{index}" for index in range(4)]
+    names = [_scratch_name(f"concurrent_clone_{index}") for index in range(4)]
     dsns = await asyncio.gather(*(templates.clone(name, **params) for name in names))
     try:
         assert len(set(dsns)) == len(names)
@@ -822,7 +965,7 @@ async def test_clone_retries_object_in_use_without_terminating_sessions(
     await templates.ensure(**params)
     connections = _install_failing_clone_connection(monkeypatch, failures=2)
 
-    scratch_dsn = await templates.clone("tq_retry_scratch", clone_attempts=5, **params)
+    scratch_dsn = await templates.clone(_scratch_name("retry_scratch"), clone_attempts=5, **params)
 
     assert _create_database_attempts(connections) == 3
     retries = [event for event in structlog_capture if event["event"] == "template-clone-retry"]
@@ -839,7 +982,7 @@ async def test_clone_retries_object_in_use_without_terminating_sessions(
         assert await conn.fetchval("SELECT to_regclass($1)", "tq_retry.jobs") is not None
     finally:
         await conn.close()
-    await templates.drop_scratch("tq_retry_scratch")
+    await templates.drop_scratch(_scratch_name("retry_scratch"))
 
 
 async def test_clone_gives_up_after_the_attempt_bound(
@@ -851,10 +994,10 @@ async def test_clone_gives_up_after_the_attempt_bound(
     params: dict[str, Any] = {"schema": "tq_retry_bound", "extra_fingerprint": "bounded"}
     await templates.ensure(**params)
     connections = _install_failing_clone_connection(monkeypatch, failures=10)
-    scratch_name = "tq_retry_bound_scratch"
+    scratch_name = _scratch_name("retry_bound_scratch")
 
     with pytest.raises(asyncpg.exceptions.ObjectInUseError) as excinfo:
-        await create_migrated_scratch_db(pg_dsn, scratch_name, clone_attempts=3, **params)
+        await _clone_scratch(pg_dsn, scratch_name, clone_attempts=3, **params)
 
     assert _create_database_attempts(connections) == 3
     assert (
@@ -874,8 +1017,8 @@ async def test_ensure_replaces_an_unsealed_partial_template(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_crash_unsealed", "extra_fingerprint": "partial"}
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
 
     await _create_database(pg_dsn, tpl_db)
@@ -895,7 +1038,7 @@ async def test_ensure_replaces_an_unsealed_partial_template(
     )
 
     scratch_dsn = await templates.clone(
-        "tq_crash_unsealed_clone",
+        _scratch_name("crash_unsealed_clone"),
         schema=params["schema"],
         extra_fingerprint=params["extra_fingerprint"],
     )
@@ -906,15 +1049,15 @@ async def test_ensure_replaces_an_unsealed_partial_template(
         )
     finally:
         await conn.close()
-    await templates.drop_scratch("tq_crash_unsealed_clone")
+    await templates.drop_scratch(_scratch_name("crash_unsealed_clone"))
 
 
 async def test_ensure_replaces_a_template_marked_but_connectable(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_crash_marked", "extra_fingerprint": "marked"}
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
 
     await _create_database(pg_dsn, tpl_db)
@@ -937,8 +1080,8 @@ async def test_failed_extra_setup_removes_the_partial_template_and_propagates(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_crash_setup", "extra_fingerprint": "setup-failure"}
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
     failure = RuntimeError("hypertable conversion failed")
 
@@ -947,7 +1090,7 @@ async def test_failed_extra_setup_removes_the_partial_template_and_propagates(
         raise failure
 
     with pytest.raises(RuntimeError) as excinfo:
-        await ensure_migrated_template_db(pg_dsn, extra_setup=_failing_setup, **params)
+        await _ensure_template(pg_dsn, extra_setup=_failing_setup, **params)
 
     assert excinfo.value is failure, "the original setup failure must not be masked"
     assert await _template_state(pg_dsn, tpl_db) is None, (
@@ -958,7 +1101,7 @@ async def test_failed_extra_setup_removes_the_partial_template_and_propagates(
     async def _working_setup(conn: asyncpg.Connection, schema: str) -> None:
         await conn.execute(f'CREATE TABLE "{schema}".half_built (id integer)')
 
-    rebuilt = await ensure_migrated_template_db(pg_dsn, extra_setup=_working_setup, **params)
+    rebuilt = await _ensure_template(pg_dsn, extra_setup=_working_setup, **params)
     assert rebuilt == tpl_db
     state = await _template_state(pg_dsn, tpl_db)
     assert state is not None
@@ -985,7 +1128,7 @@ async def test_cancellation_during_cleanup_still_closes_the_admin_connection(
     monkeypatch.setattr(asyncpg, "connect", _connect)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await ensure_migrated_template_db(pg_dsn, **params)
+            await _ensure_template(pg_dsn, **params)
 
         assert len(connections) == 1
         assert connections[0].is_closed(), (
@@ -1000,8 +1143,8 @@ async def test_cancelled_extra_setup_removes_partial_template_and_releases_lock(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_crash_cancel", "extra_fingerprint": "cancelled"}
-    tpl_db = template_db_name(**params)
-    await drop_template_db(pg_dsn, tpl_db)
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
     templates.templates.append(tpl_db)
 
     async def _cancel_setup(conn: asyncpg.Connection, schema: str) -> None:
@@ -1010,16 +1153,14 @@ async def test_cancelled_extra_setup_removes_partial_template_and_releases_lock(
         task.cancel()
         await asyncio.sleep(0)
 
-    build = asyncio.create_task(
-        ensure_migrated_template_db(pg_dsn, extra_setup=_cancel_setup, **params)
-    )
+    build = asyncio.create_task(_ensure_template(pg_dsn, extra_setup=_cancel_setup, **params))
     with pytest.raises(asyncio.CancelledError):
         await build
 
     assert await _template_state(pg_dsn, tpl_db) is None, (
         "cancellation must clean up the partial database"
     )
-    rebuilt = await ensure_migrated_template_db(pg_dsn, lock_timeout_secs=1, **params)
+    rebuilt = await _ensure_template(pg_dsn, lock_timeout_secs=1, **params)
     assert rebuilt == tpl_db, "cancellation must release the template build lock"
 
 
@@ -1031,12 +1172,12 @@ async def test_clone_refuses_a_duplicate_target_without_echoing_credentials(
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_duplicate", "extra_fingerprint": "duplicate"}
     await templates.ensure(**params)
-    scratch_name = "tq_duplicate_scratch"
+    scratch_name = _scratch_name("duplicate_scratch")
     await _drop_quietly(pg_dsn, scratch_name)
     await templates.clone(scratch_name, **params)
 
     with pytest.raises(asyncpg.exceptions.DuplicateDatabaseError) as excinfo:
-        await create_migrated_scratch_db(pg_dsn, scratch_name, **params)
+        await _clone_scratch(pg_dsn, scratch_name, **params)
 
     password = urlsplit(pg_dsn).password
     if password:
@@ -1063,7 +1204,7 @@ async def test_drop_scratch_refuses_a_template_marked_database(
         await drop_scratch_db(pg_dsn, tpl_db, protected_prefixes=())
 
     assert await _template_state(pg_dsn, tpl_db) is not None
-    await drop_template_db(pg_dsn, tpl_db)
+    await _drop_template(pg_dsn, tpl_db)
     assert await _template_state(pg_dsn, tpl_db) is None
 
 
@@ -1095,10 +1236,10 @@ async def test_scratch_dsn_preserves_every_uri_component(
         f"postgresql://{userinfo}{multi_host}{parts.path}"
         "?application_name=template_helper&sslmode=disable#template-helper"
     )
-    scratch_name = "tq_uri_scratch"
+    scratch_name = _scratch_name("uri_scratch")
     await _drop_quietly(pg_dsn, scratch_name)
 
-    returned = await create_migrated_scratch_db(exotic_dsn, scratch_name)
+    returned = await _clone_scratch(exotic_dsn, scratch_name)
     templates.scratch.append(scratch_name)
 
     returned_parts = urlsplit(returned)
