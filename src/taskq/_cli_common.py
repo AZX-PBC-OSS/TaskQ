@@ -46,12 +46,13 @@ __all__ = [
     "PgCredentialProviderOption",
     "cli_client",
     "cli_pg_connection",
+    "cli_pg_provider",
     "cli_principal",
     "duration_flag",
     "format_max_attempts",
     "load_pg_credential_provider",
     "load_redis_credential_provider",
-    "open_cli_dsn_connection",
+    "open_within_connect_budget",
     "resolve_provider_ref",
 ]
 
@@ -79,25 +80,6 @@ PgCredentialProviderOption = Annotated[
 """The ``--pg-credential-provider`` flag every Postgres-backed leaf command
 shares, declared once so the flag, its help, and its env-var precedence
 cannot drift between command groups."""
-
-
-async def open_cli_dsn_connection(
-    settings: TaskQSettings, *, dsn: str | None = None
-) -> asyncpg.Connection:
-    """Open a one-shot CLI connection with the operator's TLS mode.
-
-    Every settings-driven ``taskq`` command that dials Postgres directly for
-    one command's lifetime goes through here, so ``TASKQ_PG_DIRECT_TLS`` is
-    applied - and its sslmode conflict rejected - identically on all of
-    them, instead of each command deciding on its own. *dsn* overrides the
-    settings DSN for the commands that resolve one themselves.
-    """
-    target = dsn if dsn is not None else str(settings.pg_dsn)
-    return await asyncpg.connect(
-        target,
-        timeout=settings.pg_connect_timeout,
-        **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
-    )
 
 
 @contextlib.asynccontextmanager
@@ -136,7 +118,7 @@ async def cli_pg_connection(
     parks the command for as long as the endpoint takes to answer.
     """
     target = dsn if dsn is not None else str(settings.pg_dsn)
-    provider = _cli_pg_provider(settings, pg_provider_ref)
+    provider = cli_pg_provider(settings, pg_provider_ref)
     async with AsyncExitStack() as stack:
         # Pushed first, so it unwinds last: everything built through the
         # provider is down before the credential source is released.
@@ -145,9 +127,15 @@ async def cli_pg_connection(
                 close_provider_bounded, provider, close_label, CLOSE_TIMEOUT_SECS
             )
         if provider is None:
-            conn = await open_cli_dsn_connection(settings, dsn=target)
+            # The operator's TLS mode, applied - and its sslmode conflict
+            # rejected - in this one place for every read command.
+            conn = await asyncpg.connect(
+                target,
+                timeout=settings.pg_connect_timeout,
+                **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
+            )
         else:
-            conn = await _open_cli_resource(
+            conn = await open_within_connect_budget(
                 make_dedicated_conn_factory(
                     target,
                     provider,
@@ -184,7 +172,7 @@ async def cli_client(
     the factory does, so a hung token endpoint would otherwise outlast the
     operator's configured connect budget by its full duration.
     """
-    provider = _cli_pg_provider(settings, pg_provider_ref)
+    provider = cli_pg_provider(settings, pg_provider_ref)
     async with AsyncExitStack() as stack:
         if provider is not None:
             stack.push_async_callback(
@@ -195,17 +183,19 @@ async def cli_client(
         if provider is None:
             await tq.open()
         else:
-            await _open_cli_resource(tq.open(), budget=settings.pg_connect_timeout)
+            await open_within_connect_budget(tq.open(), budget=settings.pg_connect_timeout)
         yield tq
 
 
-async def _open_cli_resource[T](opening: Awaitable[T], *, budget: float) -> T:
-    """Await the provider-backed *opening* within the operator's *budget*.
+async def open_within_connect_budget[T](opening: Awaitable[T], *, budget: float) -> T:
+    """Await a provider-backed *opening* within the operator's *budget*.
 
     The credential fetch runs before asyncpg sees the DSN, so this is the only
     bound covering a hung token endpoint; ``wait_for`` alone would surface a
     bare ``TimeoutError`` naming neither the budget nor what was being waited
-    on.
+    on. *opening* is whatever the adapter builds through the provider - a
+    dedicated connection, a client, a pool - because the fetch is the first
+    thing each of them does.
     """
     try:
         return await asyncio.wait_for(opening, timeout=budget)
@@ -227,7 +217,7 @@ def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None
     return flag if flag is not None else configured
 
 
-def _cli_pg_provider(
+def cli_pg_provider(
     settings: TaskQSettings, pg_provider_ref: str | None
 ) -> PgCredentialProvider | None:
     """The provider a scoped adapter opens through, or ``None`` for static auth."""

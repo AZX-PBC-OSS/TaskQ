@@ -25,7 +25,7 @@ These variables are read by all commands via `TaskQSettings.load()` or `WorkerSe
 
 Worker-specific variables (pool sizes, heartbeat timing, cancellation grace periods, etc.) are documented in [workers.md](workers.md#workersettings-reference).
 
-The core Postgres-backed commands (`migrate`, `queues`, `actor-config`, `queue migrate`, `insights`, `dlq`, `job`, `doctor`, and `ui serve`) also accept `--pg-credential-provider <module:attr>` and read `TASKQ_PG_CREDENTIAL_PROVIDER` when the flag is omitted; the flag wins over the environment. Name a `PgCredentialProvider` there to authenticate every connection that command opens with a rotating credential instead of the DSN's static password, or `taskq.auth:USE_STATIC_CREDENTIALS` to keep the static DSN deliberately. See [Managed identities](managed-identities.md).
+The Postgres-backed commands (`worker`, `migrate`, `queues`, `actor-config`, `queue migrate`, `insights`, `dlq`, `job`, `flows`, `wf cache`, `doctor`, and `ui serve`) also accept `--pg-credential-provider <module:attr>` and read `TASKQ_PG_CREDENTIAL_PROVIDER` when the flag is omitted; the flag wins over the environment. Name a `PgCredentialProvider` there to authenticate every connection that command opens with a rotating credential instead of the DSN's static password, or `taskq.auth:USE_STATIC_CREDENTIALS` to keep the static DSN deliberately. See [Managed identities](managed-identities.md).
 
 ---
 
@@ -1706,6 +1706,8 @@ The workflow-run surface: **one question, one command** — each verb answers ex
 
 **The typed door.** `resolve` and `signal` validate the shell's JSON against the bound gate's declared pydantic models BEFORE any row moves: a wrong payload answers the named pydantic error (`pydantic refused the payload: verdict: Input should be 'approve' or 'reject'`) with exit 1, and the hold SURVIVES — nothing is delivered. The `--app` option names the module:attr of the `WorkflowApp` (the bound gates' source); without it the verbs refuse rather than deliver untyped.
 
+**Postgres authentication.** Every verb accepts `--pg-credential-provider <module:attr>` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its short-lived pool or dedicated connection through the named `PgCredentialProvider`, so a passwordless managed-identity or Vault deployment can run the workflow surface. `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
+
 **The output contract.** Every report renders an honest degraded state: an unknown run id is `no run <id>` + the remedy (exit 1); a run with no holds prints the healthy-zero line (a blank section never reads as a healthy zero); a stuck finding always names its remedy. Exit codes: 0 = the answer rendered (a no-op resolve is 0 — the idempotence), 1 = the refusal or the failure.
 
 **Read-only.** `list`, `status`, `holds` issue only reads (pinned by a test that walks the fetchers' source) — safe to run against production mid-incident.
@@ -1745,6 +1747,7 @@ taskq wf cache list [--address-prefix PREFIX] [--limit N]
 |--------|---------|-------------|
 | `--address-prefix TEXT` | `""` | Filter both cache rows and hit receipts to addresses starting with `PREFIX`. |
 | `--limit INTEGER` | `50` | Maximum number of cache rows and hit receipts to show (must be `>= 1`). |
+| `--pg-credential-provider TEXT` | `None` | `module:attr` reference to a `PgCredentialProvider` for this command's Postgres connection. Overrides `TASKQ_PG_CREDENTIAL_PROVIDER`. See [Managed identities](managed-identities.md). |
 
 Read-only. Exits `0` on success (printing `(no cache rows, no hit receipts)` when empty), or `1` if `--limit < 1`, the schema name is invalid, or the workflow tables have not been migrated yet.
 
@@ -1763,5 +1766,6 @@ taskq wf cache evict [--address-prefix PREFIX] [--flow RUN_ID] [--step STEP_KEY]
 | `--step TEXT` | `None` | Match cache addresses referenced by `wf_cache_hit` receipts for `STEP_KEY`. |
 | `--all` | `false` | Match every row in `wf_step_cache` (both fresh and expired). |
 | `--yes` | `false` | Execute the `DELETE`. Without `--yes`, runs as a dry run only. |
+| `--pg-credential-provider TEXT` | `None` | `module:attr` reference to a `PgCredentialProvider` for this command's Postgres connection. Overrides `TASKQ_PG_CREDENTIAL_PROVIDER`. See [Managed identities](managed-identities.md). |
 
 At least one selector (`--address-prefix`, `--flow`, `--step`, or `--all`) is required; invoking `taskq wf cache evict` with no selector exits `1` rather than deleting the table. Combining multiple non-`--all` selectors intersects them (`AND`). Exits `1` if `--flow` is not a valid UUID, if `--step` matches no `wf_cache_hit` receipts, or if the workflow tables have not been migrated yet.

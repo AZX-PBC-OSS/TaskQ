@@ -7,10 +7,12 @@ Two halves:
   console script never passed ``connections=``, so ``TASKQ_RELOAD_INTERVAL``
   and SIGHUP rotated nothing on a stock ``taskq worker`` (and therefore on
   every workgroup-supervised child, which are ``taskq worker`` subprocesses).
-* Every Postgres-backed command opens through one of two scoped adapters
-  (``taskq._cli_common.cli_pg_connection`` / ``cli_client``). The command
-  tables and adapter cases below pin the flag's wiring, the provider's use,
-  the connect budget, and the LIFO teardown each command inherits.
+* Every Postgres-backed command opens through one of three scoped
+  adapters (``taskq._cli_common.cli_pg_connection`` / ``cli_client`` for the
+  core commands, ``taskq.cli._flows_pool`` for the workflows commands). The
+  command tables and adapter cases below pin the flag's wiring, the
+  provider's use, the connect budget, and the LIFO teardown each command
+  inherits.
 
 These tests drive the CLI and then exercise the resource the CLI actually
 handed the worker or command - a rotation and a teardown that reach a real
@@ -26,7 +28,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, NoReturn, cast
@@ -160,6 +162,18 @@ def none_provider() -> object:
     return None
 
 
+class _FlowApp:
+    """The ``--app`` surface the flows write verbs load: a registry with
+    ``.get(workflow)``. The verbs stop at their Postgres adapter before any
+    graph is consulted."""
+
+    def get(self, workflow: str) -> object:
+        raise KeyError(workflow)
+
+
+FLOW_APP = _FlowApp()
+
+
 def make_static_credentials() -> object:
     return USE_STATIC_CREDENTIALS
 
@@ -223,19 +237,40 @@ class _RecordingConn:
 
 
 class _RecordingPool:
-    """A TaskQ pool stand-in: answers the floor probe, records its close."""
+    """A TaskQ pool stand-in: answers the floor probe, records its close.
+
+    *label* names the resource in the shared teardown order: a client's pool
+    closes as ``"client"``, the flows commands' own short-lived pool as
+    ``"pool"``.
+    """
+
+    def __init__(self, label: str = "client") -> None:
+        self._label = label
 
     def acquire(self, timeout: float | None = None) -> Any:
         return pg_capability_checkout()
 
     async def close(self) -> None:
-        TEARDOWN_EVENTS.append("client")
+        TEARDOWN_EVENTS.append(self._label)
 
     def terminate(self) -> None:
-        TEARDOWN_EVENTS.append("client-terminate")
+        TEARDOWN_EVENTS.append(f"{self._label}-terminate")
 
     def is_closing(self) -> bool:
         return False
+
+
+class _StalledProbePool(_RecordingPool):
+    """A pool whose capability-probe checkout never answers."""
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        return _never_answering_checkout()
+
+
+@contextlib.asynccontextmanager
+async def _never_answering_checkout() -> AsyncGenerator[Any, None]:
+    await asyncio.Event().wait()  # never set: the server accepted the socket and stalls
+    yield None  # pragma: no cover - unreachable until the probe's bound fires
 
 
 #: Module-level refs the CLI resolves by ``module:attr``.
@@ -1360,9 +1395,10 @@ def test_migrate_status_uses_dotenv_provider(
     assert token.startswith("pg-token-")
 
 
-# ── the shared --pg-credential-provider flag on every core command ─────
+# ── the shared --pg-credential-provider flag on every Postgres command ─
 
 _DEAD_LETTER_ID = UUID("018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f")
+_FLOW_APP_REF = f"{_MODULE}:FLOW_APP"
 
 #: Every Postgres-backed leaf command the shared flag and the scoped
 #: adapters reach, with the smallest argv that gets the command to its
@@ -1411,6 +1447,37 @@ _CREDENTIAL_PROVIDER_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = 
         "job cancel-where dry run",
         ("job", "cancel-where", "--queue", "default", "--dry-run"),
     ),
+    ("flows list", ("flows", "list")),
+    ("flows status", ("flows", "status", str(_DEAD_LETTER_ID))),
+    ("flows holds", ("flows", "holds", str(_DEAD_LETTER_ID))),
+    (
+        "flows signal",
+        (
+            "flows",
+            "signal",
+            str(_DEAD_LETTER_ID),
+            "review",
+            '{"verdict": "ok"}',
+            "--app",
+            _FLOW_APP_REF,
+        ),
+    ),
+    (
+        "flows resolve",
+        (
+            "flows",
+            "resolve",
+            str(_DEAD_LETTER_ID),
+            '{"verdict": "ok"}',
+            "--app",
+            _FLOW_APP_REF,
+        ),
+    ),
+    ("flows abandon", ("flows", "abandon", str(_DEAD_LETTER_ID))),
+    ("flows cancel", ("flows", "cancel", str(_DEAD_LETTER_ID))),
+    ("flows retry", ("flows", "retry", str(_DEAD_LETTER_ID), "review")),
+    ("wf cache list", ("wf", "cache", "list")),
+    ("wf cache evict", ("wf", "cache", "evict", "--all")),
 )
 
 
@@ -1436,16 +1503,17 @@ def _stop_at_adapter(forwarded: list[str | None]) -> Callable[..., NoReturn]:
     _CREDENTIAL_PROVIDER_COMMANDS,
     ids=[label for label, _argv in _CREDENTIAL_PROVIDER_COMMANDS],
 )
-def test_every_core_command_accepts_and_forwards_the_provider_flag(
+def test_every_command_accepts_and_forwards_the_provider_flag(
     monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
 ) -> None:
-    """Every core command takes --pg-credential-provider, and the flag beats
-    TASKQ_PG_CREDENTIAL_PROVIDER; omitting it forwards ``None`` so the
-    adapter resolves the configured ref."""
+    """Every Postgres-backed command takes --pg-credential-provider, and the
+    flag beats TASKQ_PG_CREDENTIAL_PROVIDER; omitting it forwards ``None`` so
+    the adapter resolves the configured ref."""
     forwarded: list[str | None] = []
     recorder = _stop_at_adapter(forwarded)
     monkeypatch.setattr("taskq.cli.cli_pg_connection", recorder)
     monkeypatch.setattr("taskq.cli._job_ops_client", recorder)
+    monkeypatch.setattr("taskq.cli._flows_pool", recorder)
     monkeypatch.setattr("taskq._cli_dlq.cli_client", recorder)
     monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
     flag_ref = f"{_MODULE}:CLOSING_PG_PROVIDER"
@@ -1493,6 +1561,72 @@ def test_leaf_command_static_sentinel_keeps_the_dsn_path(monkeypatch: pytest.Mon
     assert [entry["event"] for entry in logs] == ["credential-provider-static-fallback"]
 
 
+def test_flows_command_fails_closed_on_a_resolution_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flows command whose ref cannot be used exits 1 with the operator
+    message instead of building a DSN pool."""
+    create_pool = AsyncMock()
+    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+
+    result = runner.invoke(
+        app,
+        [
+            "flows",
+            "holds",
+            str(_DEAD_LETTER_ID),
+            "--pg-credential-provider",
+            f"{_MODULE}:none_provider",
+        ],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr)
+    create_pool.assert_not_awaited()
+
+
+def test_flows_command_static_sentinel_keeps_the_dsn_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The static sentinel on a flows command builds the plain DSN pool and
+    warns, rather than resolving a provider."""
+    captured: dict[str, Any] = {}
+
+    async def _create_pool(*args: Any, **kwargs: Any) -> _RecordingPool:
+        captured["dsn"] = args[0]
+        captured.update(kwargs)
+        return _RecordingPool("pool")
+
+    class _NoHolds:
+        def __init__(self, _pool: Any, *, schema: str) -> None:
+            assert schema
+
+        async def list(self, _run_id: str) -> list[Any]:
+            return []
+
+    monkeypatch.setattr(asyncpg, "create_pool", _create_pool)
+    monkeypatch.setattr("taskq.workflows.api._hitl.HitlClient", _NoHolds)
+
+    with structlog.testing.capture_logs() as logs:
+        result = runner.invoke(
+            app,
+            [
+                "flows",
+                "holds",
+                str(_DEAD_LETTER_ID),
+                "--pg-credential-provider",
+                USE_STATIC_CREDENTIALS_REF,
+            ],
+        )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["dsn"] == "postgresql://app@db.example:5432/taskq"
+    assert "password" not in captured, "the static path resolved a credential"
+    fallbacks = [entry for entry in logs if entry["event"] == "credential-provider-static-fallback"]
+    assert len(fallbacks) == 1, logs
+    assert TEARDOWN_EVENTS == ["pool"]
+
+
 # ── the scoped adapters: provider use, connect budget, LIFO teardown ──
 
 
@@ -1524,6 +1658,8 @@ def test_queues_read_opens_through_the_provider_and_closes_it_last(
     connection closes before the provider."""
     built = _patch_recording_resources(monkeypatch)
     monkeypatch.setattr("taskq.cli.list_queues", AsyncMock(return_value=[]))
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://app@db.example:5432/taskq?sslmode=require")
 
     result = runner.invoke(
         app, ["queues", "list", "--pg-credential-provider", f"{_MODULE}:TEARDOWN_PROVIDER"]
@@ -1534,6 +1670,7 @@ def test_queues_read_opens_through_the_provider_and_closes_it_last(
     (conn,) = built
     password = cast("Callable[[], Awaitable[str]]", conn.connect_kwargs["password"])
     assert await_sync(password) == "pg-token"
+    assert conn.connect_kwargs["direct_tls"] is True
     assert TEARDOWN_EVENTS == ["conn", "provider"]
 
 
@@ -1683,6 +1820,185 @@ async def test_cli_client_closes_a_partially_opened_client_before_the_provider(
     assert TEARDOWN_EVENTS == ["client", "provider"]
 
 
+# ── the flows commands' short-lived pool: provider, floor, LIFO teardown ──
+
+
+def _patch_flows_pool_factory(
+    monkeypatch: pytest.MonkeyPatch, factory: Callable[[], _RecordingPool]
+) -> list[dict[str, Any]]:
+    """Answer both arms of ``_flows_pool``'s pool creation, recording the kwargs.
+
+    The DSN arm calls ``asyncpg.create_pool(dsn, ...)`` positionally and the
+    provider arm goes through ``make_pg_pool_factory``'s keyword call; the
+    recording normalises both so a case can assert on the pool a flows
+    command would have dialled. Returns the recorded calls.
+    """
+    calls: list[dict[str, Any]] = []
+
+    async def _create_pool(*args: Any, **kwargs: Any) -> _RecordingPool:
+        calls.append({"dsn": args[0] if args else kwargs.get("dsn"), **kwargs})
+        return factory()
+
+    monkeypatch.setattr(asyncpg, "create_pool", _create_pool)
+    return calls
+
+
+async def _drive_flows_pool(mode: str, entered: asyncio.Event | None = None) -> None:
+    import taskq.cli as cli_mod
+
+    async with cli_mod._flows_pool(  # pyright: ignore[reportPrivateUsage]  # Why: the flows commands' one pool builder is the unit under test.
+        TaskQSettings.load(), pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"
+    ) as pool:
+        assert isinstance(pool, _RecordingPool)
+        if entered is not None:
+            entered.set()
+        if mode == "exception":
+            raise RuntimeError("the command body failed")
+        if mode == "typer-exit":
+            raise typer.Exit(code=1)
+        if mode == "cancel":
+            await asyncio.Event().wait()  # never set: the command parks until cancelled
+
+
+async def test_flows_pool_opens_through_the_provider_with_the_dsn_paths_pool_behaviour(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching authentication must not switch pool behaviour.
+
+    The provider-backed flows pool carries the same sizing, statement-cache,
+    per-query bound, fork guard, and lifecycle treatment as the DSN pool; only
+    the credential source differs (the token rides the password callable, and
+    the credential path is TLS-required), and the provider is released last.
+    """
+    # A zero idle lifetime removes the per-build jitter, so the two arms can be
+    # compared exactly; the value itself also proves the lifecycle kwargs were
+    # applied rather than the factory's 300 s default.
+    import taskq.cli as cli_mod
+
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://app@db.example:5432/taskq?sslmode=require",
+            "TASKQ_PG_DIRECT_TLS": "true",
+            "TASKQ_PG_CONNECT_TIMEOUT": "3.5",
+            "TASKQ_STATEMENT_CACHE_SIZE": "17",
+            "TASKQ_MAX_CACHED_STATEMENT_LIFETIME": "23",
+            "TASKQ_MAX_CACHEABLE_STATEMENT_SIZE": "32768",
+            "TASKQ_POOL_MAX_INACTIVE_LIFETIME": "0",
+        }
+    )
+    calls = _patch_flows_pool_factory(monkeypatch, lambda: _RecordingPool("pool"))
+
+    async with cli_mod._flows_pool(  # pyright: ignore[reportPrivateUsage]  # Why: the flows commands' one pool builder is the unit under test.
+        settings, pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"
+    ):
+        pass
+    (provider_call,) = calls
+    calls.clear()
+    async with cli_mod._flows_pool(settings):  # pyright: ignore[reportPrivateUsage]  # Why: the DSN arm is the comparison baseline.
+        pass
+    (dsn_call,) = calls
+
+    # Only the credential source may differ, so compare EVERY other kwarg: a
+    # pool option added to one arm and not the other fails here.
+    provider_only = {"dsn", "password", "init"}
+    dsn_only = {"dsn", "init"}
+    assert {key: value for key, value in provider_call.items() if key not in provider_only} == {
+        key: value for key, value in dsn_call.items() if key not in dsn_only
+    }, "the provider arm's pool behaviour drifted from the DSN arm's"
+    assert provider_call["max_inactive_connection_lifetime"] == 0.0
+    assert provider_call["direct_tls"] is True
+    assert dsn_call["direct_tls"] is True
+    assert provider_call["timeout"] == 3.5
+    assert provider_call["statement_cache_size"] == 17
+    assert provider_call["max_cached_statement_lifetime"] == 23
+    assert provider_call["max_cacheable_statement_size"] == 32768
+    assert callable(provider_call["init"]), "the per-connection setup was dropped"
+    assert dsn_call["dsn"] == str(settings.pg_dsn)
+    assert provider_call["dsn"].startswith(str(settings.pg_dsn))
+    assert "sslmode=require" in provider_call["dsn"], "the token path left TLS optional"
+    password = cast("Callable[[], Awaitable[str]]", provider_call["password"])
+    assert await password() == "pg-token"
+    assert TEARDOWN_EVENTS == ["pool", "provider", "pool"]
+
+
+#: The three exits a command body can leave through, with the exception each
+#: one lets past the pool's scope.
+_FLOWS_POOL_BODY_EXITS: Final[tuple[tuple[str, tuple[type[BaseException], ...]], ...]] = (
+    ("success", ()),
+    ("exception", (RuntimeError,)),
+    ("typer-exit", (typer.Exit,)),
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    _FLOWS_POOL_BODY_EXITS,
+    ids=[mode for mode, _expected in _FLOWS_POOL_BODY_EXITS],
+)
+async def test_flows_pool_closes_the_pool_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: tuple[type[BaseException], ...]
+) -> None:
+    """A flows pool unwinds pool-then-provider on success, an exception, and a
+    ``typer.Exit`` refusal."""
+    _patch_flows_pool_factory(monkeypatch, lambda: _RecordingPool("pool"))
+    with contextlib.suppress(*expected):
+        await _drive_flows_pool(mode)
+    assert TEARDOWN_EVENTS == ["pool", "provider"]
+
+
+async def test_flows_pool_closes_the_pool_before_the_provider_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled flows command (the operator's Ctrl-C) unwinds the same LIFO."""
+    _patch_flows_pool_factory(monkeypatch, lambda: _RecordingPool("pool"))
+    entered = asyncio.Event()
+    task = asyncio.create_task(_drive_flows_pool("cancel", entered))
+    await wait_for(entered, timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert TEARDOWN_EVENTS == ["pool", "provider"]
+
+
+async def test_flows_pool_closes_the_pool_before_the_provider_when_the_floor_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A below-floor server refuses the command, and the refused pool still
+    closes before the provider."""
+    import taskq.cli as cli_mod
+    from taskq.exceptions import UnsupportedPostgresVersionError
+
+    class _BelowFloorPool(_RecordingPool):
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout(170004)
+
+    _patch_flows_pool_factory(monkeypatch, lambda: _BelowFloorPool("pool"))
+    with pytest.raises(UnsupportedPostgresVersionError, match="17"):
+        async with cli_mod._flows_pool(  # pyright: ignore[reportPrivateUsage]  # Why: the floor refusal happens inside the pool's own scope, before a command body can run.
+            TaskQSettings.load(), pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"
+        ):
+            pytest.fail("a below-floor server must not yield a usable pool")
+    assert TEARDOWN_EVENTS == ["pool", "provider"]
+
+
+async def test_flows_pool_closes_the_pool_before_the_provider_when_the_probe_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe that accepts the checkout and never answers fails on its bound
+    and unwinds the same LIFO; ``_UI_POOL_COMMAND_TIMEOUT_SECS`` is shrunk as
+    the observation seam so the case costs milliseconds."""
+    import taskq.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_UI_POOL_COMMAND_TIMEOUT_SECS", 0.05)
+    _patch_flows_pool_factory(monkeypatch, lambda: _StalledProbePool("pool"))
+    with pytest.raises(TimeoutError):
+        async with cli_mod._flows_pool(  # pyright: ignore[reportPrivateUsage]  # Why: the probe bound lives inside the pool's own scope.
+            TaskQSettings.load(), pg_provider_ref=f"{_MODULE}:TEARDOWN_PROVIDER"
+        ):
+            pytest.fail("a stalled capability probe must not yield a usable pool")
+    assert TEARDOWN_EVENTS == ["pool", "provider"]
+
+
 # ── ui serve --migrate keeps its borrowed factory and provider ─────
 
 
@@ -1734,6 +2050,7 @@ _HUNG_CREDENTIAL_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("migrate up", ("migrate", "up")),
     ("dlq list", ("dlq", "list")),
     ("job cancel", ("job", "cancel", str(_DEAD_LETTER_ID))),
+    ("flows holds", ("flows", "holds", str(_DEAD_LETTER_ID))),
 )
 
 
@@ -1749,8 +2066,9 @@ def test_hung_credential_fetch_fails_within_pg_connect_timeout(
     pg_connect_timeout budget (not TaskQ.open's own 30 s reload bound), and
     the provider is still released.
 
-    Both adapters are covered: ``queues list`` and ``migrate up`` open a
-    dedicated connection, ``dlq list`` and ``job cancel`` open a client.
+    All three adapters are covered: ``queues list`` and ``migrate up`` open a
+    dedicated connection, ``dlq list`` and ``job cancel`` open a client, and
+    ``flows holds`` builds the flows pool.
     """
     monkeypatch.setenv("TASKQ_PG_CONNECT_TIMEOUT", "1")
     started = time.monotonic()

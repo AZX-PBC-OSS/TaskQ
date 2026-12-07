@@ -17,16 +17,17 @@ import json
 import sys
 import types
 from asyncio import to_thread
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from taskq._ids import new_uuid
+from taskq.auth import PgCredential
 from taskq.backend._protocol import JobId
 from taskq.cli import app
 from taskq.retry import RetryPolicy
@@ -270,6 +271,110 @@ async def test_flows_pool_floor_probe_respects_a_split_direct_dsn(
 
     assert seen["dsn"] == "postgresql://u:p@direct/taskq"
     assert seen["prefer_sql"] is False
+
+
+class _TokenProvider:
+    """A credential provider issuing a static token (the ``module:attr`` target)."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="pg-token")
+
+
+TOKEN_PROVIDER = _TokenProvider()
+TOKEN_PROVIDER_REF = f"{__name__}:TOKEN_PROVIDER"
+
+
+async def test_flows_pool_provider_backed_pool_dials_the_split_direct_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching to a credential provider must not move a flows command onto
+    the pooler: the provider-backed pool dials the same split direct DSN the
+    static pool does, requires TLS, and carries the provider's token as the
+    password callable rather than in the DSN string."""
+    import taskq.cli as cli_mod
+    from taskq.settings import WorkerSettings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    seen: dict[str, Any] = {}
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(**kwargs: Any) -> _FakePool:
+        seen.update(kwargs)
+        return _FakePool()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN": "postgresql://u:p@pooler/taskq",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler/taskq",
+        }
+    )
+
+    async with cli_mod._flows_pool(  # pyright: ignore[reportPrivateUsage]  # Why: the provider-backed arm of the pool's one construction site is under test.
+        settings, pg_provider_ref=TOKEN_PROVIDER_REF
+    ):
+        pass
+
+    dsn = str(seen["dsn"])
+    assert dsn.startswith("postgresql://u:p@direct/taskq"), dsn
+    assert dsn != "postgresql://u:p@pooler/taskq", "the provider path left the direct role"
+    assert "sslmode=require" in dsn, "a token-bearing connection left TLS optional"
+    password = cast("Callable[[], Awaitable[str]]", seen["password"])
+    assert await password() == "pg-token", "the provider's credential never reached asyncpg"
+
+
+async def test_flows_list_provider_connection_preserves_the_read_verbs_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read verbs keep their configured DSN on the provider path.
+
+    Worker-role endpoints may share the process environment, but this
+    command's dedicated connection must still dial its own configured DSN.
+    """
+    import taskq.cli as cli_mod
+
+    seen: dict[str, Any] = {}
+
+    class _FakeConn:
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return []
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(**kwargs: Any) -> _FakeConn:
+        seen.update(kwargs)
+        return _FakeConn()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://u:p@read-role/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:p@direct/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler/taskq")
+
+    result = await to_thread(
+        runner.invoke,
+        app,
+        ["flows", "list", "--pg-credential-provider", TOKEN_PROVIDER_REF],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    dsn = str(seen["dsn"])
+    assert dsn.startswith("postgresql://u:p@read-role/taskq"), dsn
+    assert "direct" not in dsn and "pooler" not in dsn
+    assert "sslmode=require" in dsn
+    password = cast("Callable[[], Awaitable[str]]", seen["password"])
+    assert await password() == "pg-token"
 
 
 async def test_flows_pool_refuses_a_below_floor_server(

@@ -735,7 +735,8 @@ def test_migrate_up_connect_failure_reports_generic_and_skips_close(
         AsyncMock(side_effect=OSError("connection refused")),
     )
     close_spy = AsyncMock()
-    monkeypatch.setattr(cli_mod, "close_conn_bounded", close_spy)
+    # The scoped adapter owns the close; patch the seam it actually calls.
+    monkeypatch.setattr("taskq._cli_common.close_conn_bounded", close_spy)
 
     result = runner.invoke(app, ["migrate", "up"])
     assert result.exit_code == 1

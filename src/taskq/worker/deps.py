@@ -837,52 +837,58 @@ async def open_worker_deps(
     builders.
     """
     conns = connections if connections is not None else WorkerConnections()
-
-    # Log the connection budget at startup
-    budget = compute_connection_budget(settings, num_worker_pods=1)
-    logger.info(
-        "worker-startup-budget",
-        host_direct=_dsn_host(settings.pg_dsn_direct),
-        host_pooled=_dsn_host(settings.pg_dsn_pooled),
-        direct=budget.total_direct,
-        pooled=budget.total_pooled,
-        total_pg=budget.total_pg,
-        pgbouncer_recommended=budget.pgbouncer_recommended,
-        connections_overrides=conns.has_any(),
-    )
-
-    # DSNs are only needed for the DSN-fallback paths.  When every PG role
-    # is overridden the DSNs are never read, so tolerate ``None`` there;
-    # otherwise guard explicitly so that str(None) == "None" is never
-    # silently passed to asyncpg.
-    direct_dsn: str | None = None
-    pooled_dsn: str | None = None
-    if _needs_pg_dsn(conns, for_direct=True, include_leader=settings.leader_enabled):
-        if settings.pg_dsn_direct is None:
-            raise ValueError("pg_dsn_direct is None, was WorkerSettings.load() called?")
-        direct_dsn = str(settings.pg_dsn_direct)
-    if _needs_pg_dsn(conns, for_direct=False):
-        if settings.pg_dsn_pooled is None:
-            raise ValueError("pg_dsn_pooled is None, was WorkerSettings.load() called?")
-        pooled_dsn = str(settings.pg_dsn_pooled)
-
-    # Fail fast: a caller-owned leader_conn with no factory and no direct
-    # DSN can never be rebuilt after a drop, the election watchdog would
-    # otherwise retry asyncpg.connect(str(None)) forever, so leadership
-    # would silently never recover. (notify_conn gets a pass: LISTEN is
-    # best-effort with a poll fallback, and the listener disables itself
-    # gracefully when a caller-owned conn drops with no rebuild path.)
-    if (
-        settings.leader_enabled
-        and conns.leader_conn is not None
-        and conns.leader_conn_factory is None
-        and settings.pg_dsn_direct is None
-    ):
-        raise ValueError(
-            "leader_conn is caller-owned with no leader_conn_factory and no "
-            "pg_dsn_direct, a dropped leader connection could never be "
-            "rebuilt. Provide leader_conn_factory (or configure pg_dsn_direct)."
+    providers = connection_credential_providers(conns)
+    try:
+        # Log the connection budget at startup
+        budget = compute_connection_budget(settings, num_worker_pods=1)
+        logger.info(
+            "worker-startup-budget",
+            host_direct=_dsn_host(settings.pg_dsn_direct),
+            host_pooled=_dsn_host(settings.pg_dsn_pooled),
+            direct=budget.total_direct,
+            pooled=budget.total_pooled,
+            total_pg=budget.total_pg,
+            pgbouncer_recommended=budget.pgbouncer_recommended,
+            connections_overrides=conns.has_any(),
         )
+
+        # DSNs are only needed for the DSN-fallback paths.  When every PG role
+        # is overridden the DSNs are never read, so tolerate ``None`` there;
+        # otherwise guard explicitly so that str(None) == "None" is never
+        # silently passed to asyncpg.
+        direct_dsn: str | None = None
+        pooled_dsn: str | None = None
+        if _needs_pg_dsn(conns, for_direct=True, include_leader=settings.leader_enabled):
+            if settings.pg_dsn_direct is None:
+                raise ValueError("pg_dsn_direct is None, was WorkerSettings.load() called?")
+            direct_dsn = str(settings.pg_dsn_direct)
+        if _needs_pg_dsn(conns, for_direct=False):
+            if settings.pg_dsn_pooled is None:
+                raise ValueError("pg_dsn_pooled is None, was WorkerSettings.load() called?")
+            pooled_dsn = str(settings.pg_dsn_pooled)
+
+        # Fail fast: a caller-owned leader_conn with no factory and no direct
+        # DSN can never be rebuilt after a drop, the election watchdog would
+        # otherwise retry asyncpg.connect(str(None)) forever, so leadership
+        # would silently never recover. (notify_conn gets a pass: LISTEN is
+        # best-effort with a poll fallback, and the listener disables itself
+        # gracefully when a caller-owned conn drops with no rebuild path.)
+        if (
+            settings.leader_enabled
+            and conns.leader_conn is not None
+            and conns.leader_conn_factory is None
+            and settings.pg_dsn_direct is None
+        ):
+            raise ValueError(
+                "leader_conn is caller-owned with no leader_conn_factory and no "
+                "pg_dsn_direct, a dropped leader connection could never be "
+                "rebuilt. Provide leader_conn_factory (or configure pg_dsn_direct)."
+            )
+    except BaseException:
+        # The exit stack does not exist yet, so preflight owns the providers.
+        for provider in providers:
+            await close_provider_bounded(provider, "worker-startup", CLOSE_TIMEOUT_SECS)
+        raise
 
     # Track ownership of dedicated connections so the lifo teardown guards
     # only close TaskQ-owned conns (caller-owned conns are left alone).
@@ -892,7 +898,6 @@ async def open_worker_deps(
     # Credential providers the TaskQ-owned factories were built over close
     # once each, after every pool and client built through them. A factory
     # built some other way declares no provider, so its caller keeps ownership.
-    providers = connection_credential_providers(conns)
 
     # Two stacks, one lifo sequence at teardown. ``base_stack`` owns the
     # open-sequence role pools (dispatcher / heartbeat / worker): their

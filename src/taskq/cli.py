@@ -50,11 +50,12 @@ from taskq._cli_common import (
     PgCredentialProviderOption,
     cli_client,
     cli_pg_connection,
+    cli_pg_provider,
     duration_flag,
     format_max_attempts,
     load_pg_credential_provider,
     load_redis_credential_provider,
-    open_cli_dsn_connection,
+    open_within_connect_budget,
     resolve_provider_ref,
 )
 from taskq._cli_common import (
@@ -63,7 +64,6 @@ from taskq._cli_common import (
 from taskq._cli_dlq import dlq_app
 from taskq._close import (
     CLOSE_TIMEOUT_SECS,
-    close_conn_bounded,
     close_pool_bounded,
     close_provider_bounded,
     close_redis_bounded,
@@ -836,17 +836,6 @@ def migrate_up(
             pg_provider_ref=pg_credential_provider,
         )
     )
-
-
-async def _connect_pg(settings: TaskQSettings, dsn: str | None = None) -> asyncpg.Connection:
-    """Open a one-shot CLI connection with the operator's TLS mode.
-
-    The one-shot opener for the workflows commands, which resolve their own
-    DSN; the core commands open through :func:`cli_pg_connection` instead.
-    *dsn* overrides the settings DSN for the commands that resolve one
-    through :func:`_dsn_of`.
-    """
-    return await open_cli_dsn_connection(settings, dsn=dsn)
 
 
 async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
@@ -4272,7 +4261,9 @@ def _parse_run_id(run_id: str) -> UUID:
 
 
 @contextlib.asynccontextmanager
-async def _flows_pool(settings: TaskQSettings) -> AsyncGenerator[asyncpg.Pool, None]:
+async def _flows_pool(
+    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+) -> AsyncGenerator[asyncpg.Pool, None]:
     """A short-lived pool for one flows command (the job write path's
     lifecycle convention — the engine's operators are pool-shaped).
 
@@ -4287,40 +4278,85 @@ async def _flows_pool(settings: TaskQSettings) -> AsyncGenerator[asyncpg.Pool, N
     The one deliberate difference: ``min_size=0``. ``TASKQ_POOL_MIN_SIZE``
     exists to keep a long-lived fleet warm, and these pools live for exactly
     one command, so a maintained floor would only delay the close.
+
+    *pg_provider_ref* is the command's ``--pg-credential-provider`` value,
+    falling back to ``TASKQ_PG_CREDENTIAL_PROVIDER``; a ref resolving to
+    ``taskq.auth:USE_STATIC_CREDENTIALS`` (deliberately) or no ref at all
+    keeps the static DSN pool. A provider-backed pool fetches the credential
+    inside the factory, before asyncpg sees the DSN, so its open is bounded by
+    ``pg_connect_timeout`` — the same budget the TCP/TLS handshake gets.
+
+    Teardown is LIFO on the calling loop: the pool closes first (registered
+    after the provider, before the floor probe), the provider last. The
+    :class:`~contextlib.AsyncExitStack` is what holds that order on all four
+    exits — success, a below-floor refusal or command exception, a
+    ``typer.Exit`` refusal, and cancellation.
     """
     _flows_guard(settings)
     dsn = str(
         settings.resolved_pg_dsn_direct if isinstance(settings, WorkerSettings) else settings.pg_dsn
     )
     stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-    pool = await asyncpg.create_pool(
-        dsn,
-        # Same per-query bound and cache treatment as every other
-        # TaskQ-built pool: a black-holed PG must not wedge a flows
-        # command, and the workflow engine's statements are textually
-        # stable, so they belong in the cache. The bound is the admin
-        # pool's (this CLI runs the same engine statements the admin UI
-        # does, and TaskQSettings carries no dispatcher knob).
-        command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
-        statement_cache_size=stmt_kwargs["statement_cache_size"],
-        max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
-        max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
-        init=pool_connection_init(
-            label="flows",
-            keepalive=settings.pg_tcp_keepalive,
-            pooler=role_reaches_pooler(settings, direct_role=True),
-            probe_timeout=settings.pg_connect_timeout,
-        ),
-        connection_class=guarded_connection_class(),
-        **pool_lifecycle_kwargs(settings),
-        **pool_size_kwargs(1, 2, min_size=0),
-        **direct_tls_kwargs(settings.pg_direct_tls, dsn=dsn),
+    # Same per-connection setup on both arms: the fork guard's connection class
+    # and this hook are what make the pool a TaskQ pool, not a bare asyncpg one.
+    per_connection_init = pool_connection_init(
+        label="flows",
+        keepalive=settings.pg_tcp_keepalive,
+        pooler=role_reaches_pooler(settings, direct_role=True),
+        probe_timeout=settings.pg_connect_timeout,
     )
-    try:
+    provider = cli_pg_provider(settings, pg_provider_ref)
+    async with AsyncExitStack() as stack:
+        # Pushed first, so it unwinds last: the pool built through the
+        # provider is down before the credential source is released.
+        if provider is not None:
+            stack.push_async_callback(close_provider_bounded, provider, "flows", CLOSE_TIMEOUT_SECS)
+            pool = await open_within_connect_budget(
+                make_pg_pool_factory(
+                    dsn,
+                    provider,
+                    # Provider-backed pools keep no maintained floor: idle
+                    # connections must recycle onto a fresh credential.
+                    init_size=1,
+                    max_size=2,
+                    pool_min_size=0,
+                    # The admin pool's per-query bound: this CLI runs the same
+                    # engine statements the admin UI does, and TaskQSettings
+                    # carries no dispatcher knob.
+                    command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                    statement_cache_size=stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                    init=per_connection_init,
+                    connection_class=guarded_connection_class(),
+                    direct_tls=settings.pg_direct_tls,
+                    lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+                )(),
+                budget=settings.pg_connect_timeout,
+            )
+        else:
+            pool = await asyncpg.create_pool(
+                dsn,
+                # Same per-query bound and cache treatment as every other
+                # TaskQ-built pool: a black-holed PG must not wedge a flows
+                # command, and the workflow engine's statements are textually
+                # stable, so they belong in the cache.
+                command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                statement_cache_size=stmt_kwargs["statement_cache_size"],
+                max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+                init=per_connection_init,
+                connection_class=guarded_connection_class(),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(1, 2, min_size=0),
+                **direct_tls_kwargs(settings.pg_direct_tls, dsn=dsn),
+            )
+        # Registered second, so it unwinds first: the floor probe and the
+        # command body both run inside this scope, and the pool is down before
+        # the provider is released.
+        stack.push_async_callback(close_pool_bounded, pool, "flows", CLOSE_TIMEOUT_SECS)
         await _probe_pg_floor(pool, settings)
         yield pool
-    finally:
-        await close_pool_bounded(pool, "flows", CLOSE_TIMEOUT_SECS)
 
 
 # The cross-run step cache's operator surface (the cache's
@@ -4392,6 +4428,7 @@ def cache_list(
         typer.Option("--address-prefix", help="Only rows whose address starts with this prefix."),
     ] = "",
     limit: Annotated[int, typer.Option("--limit", help="How many rows to show.")] = 50,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """The step cache's rows and the hits' receipts — the cache's
     observability face (the poison-pill door's first half)."""
@@ -4400,47 +4437,55 @@ def cache_list(
         raise typer.Exit(code=1)
     settings = TaskQSettings.load()
     _flows_guard(settings)
-    asyncio.run(_cache_list(settings, address_prefix, limit))
+    asyncio.run(
+        _cache_list(settings, address_prefix, limit, pg_provider_ref=pg_credential_provider)
+    )
 
 
-async def _cache_list(settings: TaskQSettings, address_prefix: str, limit: int) -> None:
+async def _cache_list(
+    settings: TaskQSettings,
+    address_prefix: str,
+    limit: int,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
     schema = settings.schema_name
-    conn = await _connect_pg(settings)
-    try:
-        where = ""
-        params: list[Any] = []
-        if address_prefix:
-            where = f"WHERE content_address LIKE ${len(params) + 1}"
-            params.append(address_prefix + "%")
-        rows = await conn.fetch(
-            _cache_row_select_sql(where).format(schema=schema, limit=len(params) + 1),
-            *params,
-            limit,
-        )
-        receipts = await conn.fetch(
-            f"""
-            SELECT id, step_key, metadata->'wf_cache_hit'->>'address' AS address,
-                   metadata->'wf_cache_hit'->>'run_id' AS produced_by,
-                   metadata->'wf_cache_hit'->>'stored_at' AS stored_at
-            FROM "{schema}".jobs
-            WHERE metadata ? 'wf_cache_hit'
-              AND ($1::text = '' OR metadata->'wf_cache_hit'->>'address' LIKE $1)
-            ORDER BY created_at DESC
-            LIMIT $2
-            """,  # noqa: S608
-            address_prefix + "%" if address_prefix else "",
-            limit,
-        )
-    except asyncpg.exceptions.UndefinedTableError:
-        typer.echo(
-            f"the schema {schema!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "wf-cache-list", CLOSE_TIMEOUT_SECS)
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-list"
+    ) as conn:
+        try:
+            where = ""
+            params: list[Any] = []
+            if address_prefix:
+                where = f"WHERE content_address LIKE ${len(params) + 1}"
+                params.append(address_prefix + "%")
+            rows = await conn.fetch(
+                _cache_row_select_sql(where).format(schema=schema, limit=len(params) + 1),
+                *params,
+                limit,
+            )
+            receipts = await conn.fetch(
+                f"""
+                SELECT id, step_key, metadata->'wf_cache_hit'->>'address' AS address,
+                       metadata->'wf_cache_hit'->>'run_id' AS produced_by,
+                       metadata->'wf_cache_hit'->>'stored_at' AS stored_at
+                FROM "{schema}".jobs
+                WHERE metadata ? 'wf_cache_hit'
+                  AND ($1::text = '' OR metadata->'wf_cache_hit'->>'address' LIKE $1)
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,  # noqa: S608
+                address_prefix + "%" if address_prefix else "",
+                limit,
+            )
+        except asyncpg.exceptions.UndefinedTableError:
+            typer.echo(
+                f"the schema {schema!r} has no workflow tables yet — "
+                "the surface needs the migrations: run `taskq migrate` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
     if not rows and not receipts:
         typer.echo("(no cache rows, no hit receipts)")
@@ -4484,6 +4529,7 @@ def cache_evict(
         bool,
         typer.Option("--yes", help="Delete. Without this flag the command is a DRY RUN."),
     ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Evict cache rows — DRY-RUN by default: the command prints what
     WOULD go and touches nothing; pass --yes to delete. The poison-pill
@@ -4508,6 +4554,7 @@ def cache_evict(
             step_key,
             all_rows,
             yes,
+            pg_provider_ref=pg_credential_provider,
         )
     )
 
@@ -4519,9 +4566,10 @@ async def _cache_evict(
     step_key: str | None,
     all_rows: bool,
     yes: bool,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     schema = settings.schema_name
-    conn = await _connect_pg(settings)
     clauses: list[str] = []
     params: list[Any] = []
 
@@ -4529,67 +4577,70 @@ async def _cache_evict(
         params.append(value)
         return clause.replace("$N", f"${len(params)}")
 
-    try:
-        if all_rows:
-            pass
-        else:
-            if address_prefix:
-                clauses.append(bind("content_address LIKE $N", address_prefix + "%"))
-            if step_key is not None:
-                addresses = await _cache_matching_addresses(
-                    conn, schema, step_key=step_key, flow=None
-                )
-                if not addresses:
-                    typer.echo(
-                        f"no wf_cache_hit receipts name step {step_key!r} — nothing "
-                        "known to evict for it (the receipts are the only address "
-                        "↔ step pairing); use --address-prefix for a manual target",
-                        err=True,
+    async with cli_pg_connection(
+        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-evict"
+    ) as conn:
+        try:
+            if all_rows:
+                pass
+            else:
+                if address_prefix:
+                    clauses.append(bind("content_address LIKE $N", address_prefix + "%"))
+                if step_key is not None:
+                    addresses = await _cache_matching_addresses(
+                        conn, schema, step_key=step_key, flow=None
                     )
-                    raise typer.Exit(code=1)
-                placeholders = ", ".join(f"${len(params) + 1 + i}" for i in range(len(addresses)))
-                params.extend(addresses)
-                clauses.append(f"content_address IN ({placeholders})")
-            if flow is not None:
-                clauses.append(bind("run_id = $N::uuid", flow))
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        count_rows = await conn.fetch(
-            f"""
-            SELECT content_address, expires_at > clock_timestamp() AS fresh, run_id
-            FROM "{schema}".wf_step_cache
-            {where}
-            ORDER BY content_address
-            """,  # noqa: S608
-            *params,
-        )
-        if not count_rows:
-            typer.echo("(nothing matches — no rows would be evicted)")
-            return
-        for row in count_rows:
-            state = "fresh" if row["fresh"] else "expired"
-            typer.echo(f"  {row['content_address']}  {state}  produced_by={row['run_id']}")
-        if not yes:
-            typer.echo(
-                f"DRY RUN — {len(count_rows)} row(s) WOULD be evicted; pass --yes to evict them"
+                    if not addresses:
+                        typer.echo(
+                            f"no wf_cache_hit receipts name step {step_key!r} — nothing "
+                            "known to evict for it (the receipts are the only address "
+                            "↔ step pairing); use --address-prefix for a manual target",
+                            err=True,
+                        )
+                        raise typer.Exit(code=1)
+                    placeholders = ", ".join(
+                        f"${len(params) + 1 + i}" for i in range(len(addresses))
+                    )
+                    params.extend(addresses)
+                    clauses.append(f"content_address IN ({placeholders})")
+                if flow is not None:
+                    clauses.append(bind("run_id = $N::uuid", flow))
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            count_rows = await conn.fetch(
+                f"""
+                SELECT content_address, expires_at > clock_timestamp() AS fresh, run_id
+                FROM "{schema}".wf_step_cache
+                {where}
+                ORDER BY content_address
+                """,  # noqa: S608
+                *params,
             )
-            return
-        deleted = await conn.execute(
-            # S608: the schema identifier is the settings boundary the
-            # guard re-checked; the WHERE's values are $-bound.
-            f'DELETE FROM "{schema}".wf_step_cache {where}',  # noqa: S608
-            *params,
-        )
-        typer.echo(f"evicted: {deleted.split('=')[-1]} row(s)")
-    except asyncpg.exceptions.UndefinedTableError:
-        typer.echo(
-            f"the schema {schema!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "wf-cache-evict", CLOSE_TIMEOUT_SECS)
+            if not count_rows:
+                typer.echo("(nothing matches — no rows would be evicted)")
+                return
+            for row in count_rows:
+                state = "fresh" if row["fresh"] else "expired"
+                typer.echo(f"  {row['content_address']}  {state}  produced_by={row['run_id']}")
+            if not yes:
+                typer.echo(
+                    f"DRY RUN — {len(count_rows)} row(s) WOULD be evicted; pass --yes to evict them"
+                )
+                return
+            deleted = await conn.execute(
+                # S608: the schema identifier is the settings boundary the
+                # guard re-checked; the WHERE's values are $-bound.
+                f'DELETE FROM "{schema}".wf_step_cache {where}',  # noqa: S608
+                *params,
+            )
+            typer.echo(f"evicted: {deleted.split('=')[-1]} row(s)")
+        except asyncpg.exceptions.UndefinedTableError:
+            typer.echo(
+                f"the schema {schema!r} has no workflow tables yet — "
+                "the surface needs the migrations: run `taskq migrate` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
 
 @flows_app.command("list")
@@ -4597,19 +4648,22 @@ def flows_list(
     limit: Annotated[
         int, typer.Option("--limit", help="How many recent runs to show.")
     ] = _FLOWS_LIST_LIMIT,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Which runs exist, newest first, with their derived statuses."""
     if limit < 1:
-        # TRIO-3: a negative/zero limit is a named refusal (the SQL's
-        # LIMIT clause rejects it as a bare InvalidRowCountInLimitClauseError
-        # traceback otherwise).
+        # A negative/zero limit is a named refusal (the SQL's LIMIT clause
+        # rejects it as a bare InvalidRowCountInLimitClauseError traceback
+        # otherwise).
         typer.echo(f"invalid --limit {limit}: the limit counts runs and must be >= 1", err=True)
         raise typer.Exit(code=1)
     settings = TaskQSettings.load()
-    asyncio.run(_flows_list(settings, limit))
+    asyncio.run(_flows_list(settings, limit, pg_provider_ref=pg_credential_provider))
 
 
-async def _flows_list(settings: TaskQSettings, limit: int) -> None:
+async def _flows_list(
+    settings: TaskQSettings, limit: int, *, pg_provider_ref: str | None = None
+) -> None:
     from taskq.workflows._cli import (
         FLOW_ROOT_STEP_KEY,
         FlowListRow,
@@ -4628,48 +4682,51 @@ async def _flows_list(settings: TaskQSettings, limit: int) -> None:
     # members never produced.
     ordinary_sql = ordinary_member_predicate("n")
 
-    conn = await _connect_pg(settings, _dsn_of(settings))
-    try:
-        rows = await conn.fetch(
-            f"""
-            WITH runs AS (
-                SELECT id, actor, status, created_at, metadata->>'workflow' AS workflow
-                FROM "{settings.schema_name}".jobs
-                WHERE step_key = '{FLOW_ROOT_STEP_KEY}'
-                ORDER BY created_at DESC
-                LIMIT $1
+    async with cli_pg_connection(
+        settings,
+        dsn=_dsn_of(settings),
+        pg_provider_ref=pg_provider_ref,
+        close_label="flows-list",
+    ) as conn:
+        try:
+            rows = await conn.fetch(
+                f"""
+                WITH runs AS (
+                    SELECT id, actor, status, created_at, metadata->>'workflow' AS workflow
+                    FROM "{settings.schema_name}".jobs
+                    WHERE step_key = '{FLOW_ROOT_STEP_KEY}'
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                )
+                SELECT r.id, r.workflow, r.actor, r.status AS root_status, r.created_at,
+                       n.status AS node_status, n.deps_pending,
+                       n.metadata->>'blocking_reason' AS blocking_reason,
+                       n.step_key,
+                       {absorbed_sql} AS absorbed,
+                       s.id AS hold_id, s.signal_name, s.map_index AS hold_map_index,
+                       s.expires_at AS hold_expires_at
+                FROM runs r
+                LEFT JOIN "{settings.schema_name}".jobs n
+                  ON (n.metadata->>'flow_id')::uuid = r.id
+                 AND n.metadata ? 'flow_id'
+                 AND n.step_key <> '{FLOW_ROOT_STEP_KEY}'
+                 AND {ordinary_sql}
+                LEFT JOIN "{settings.schema_name}".wf_signals s
+                  ON s.workflow_id = r.id AND s.status = 'held' AND s.node_key = n.step_key
+                ORDER BY r.created_at DESC, r.id, n.id
+                """,  # noqa: S608  # Why: only the identifier-validated schema and the constant root key interpolate; the limit is a bound parameter.
+                limit,
             )
-            SELECT r.id, r.workflow, r.actor, r.status AS root_status, r.created_at,
-                   n.status AS node_status, n.deps_pending,
-                   n.metadata->>'blocking_reason' AS blocking_reason,
-                   n.step_key,
-                   {absorbed_sql} AS absorbed,
-                   s.id AS hold_id, s.signal_name, s.map_index AS hold_map_index,
-                   s.expires_at AS hold_expires_at
-            FROM runs r
-            LEFT JOIN "{settings.schema_name}".jobs n
-              ON (n.metadata->>'flow_id')::uuid = r.id
-             AND n.metadata ? 'flow_id'
-             AND n.step_key <> '{FLOW_ROOT_STEP_KEY}'
-             AND {ordinary_sql}
-            LEFT JOIN "{settings.schema_name}".wf_signals s
-              ON s.workflow_id = r.id AND s.status = 'held' AND s.node_key = n.step_key
-            ORDER BY r.created_at DESC, r.id, n.id
-            """,  # noqa: S608  # Why: only the identifier-validated schema and the constant root key interpolate; the limit is a bound parameter.
-            limit,
-        )
-    except asyncpg.exceptions.UndefinedTableError:
-        # TRIO-1: the schema was never migrated — the named remedy, never
-        # a traceback.
-        typer.echo(
-            f"the schema {settings.schema_name!r} has no workflow tables yet — "
-            "the surface needs the migrations: run `taskq migrate` against this "
-            "database, then retry",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    finally:
-        await close_conn_bounded(conn, "flows-list", CLOSE_TIMEOUT_SECS)
+        except asyncpg.exceptions.UndefinedTableError:
+            # The schema was never migrated — the named remedy, never a
+            # traceback.
+            typer.echo(
+                f"the schema {settings.schema_name!r} has no workflow tables yet — "
+                "the surface needs the migrations: run `taskq migrate` against this "
+                "database, then retry",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
     by_run: dict[Any, dict[str, Any]] = {}
     for row in rows:
@@ -4746,14 +4803,21 @@ def flows_status(
             "versioning-drift line renders.",
         ),
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """What happened / where is it blocked / what happens next."""
     settings = TaskQSettings.load()
-    asyncio.run(_flows_status(settings, run_id, app_ref=app_ref))
+    asyncio.run(
+        _flows_status(settings, run_id, app_ref=app_ref, pg_provider_ref=pg_credential_provider)
+    )
 
 
 async def _flows_status(
-    settings: TaskQSettings, run_id: str, *, app_ref: str | None = None
+    settings: TaskQSettings,
+    run_id: str,
+    *,
+    app_ref: str | None = None,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows._cli import FlowNodeRow, FlowRunHoldRow, format_flow_status
     from taskq.workflows._sql import WorkflowSql
@@ -4762,8 +4826,12 @@ async def _flows_status(
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
     wsql = WorkflowSql.build(settings.schema_name)
-    conn = await _connect_pg(settings, _dsn_of(settings))
-    try:
+    async with cli_pg_connection(
+        settings,
+        dsn=_dsn_of(settings),
+        pg_provider_ref=pg_provider_ref,
+        close_label="flows-status",
+    ) as conn:
         root = await conn.fetchrow(
             f"SELECT status, actor, metadata->>'workflow' AS workflow, "  # noqa: S608  # Why: schema identifier-validated above.
             "cancel_requested_at, "
@@ -4811,8 +4879,6 @@ async def _flows_status(
                 "ORDER BY bucket_name, slot_index",
                 parsed,
             )
-    finally:
-        await close_conn_bounded(conn, "flows-status", CLOSE_TIMEOUT_SECS)
 
     holds_by_key = {row["node_key"]: row for row in held}
     nodes = [
@@ -4940,6 +5006,7 @@ def _held_context(run_id: str, signal_row: Any) -> Any:
 @flows_app.command("holds")
 def flows_holds(
     run_id: Annotated[str, typer.Argument(help="The workflow run's id (UUID).")],
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """What is this run waiting on (the pending HITL holds)."""
     from taskq.workflows._cli import format_holds
@@ -4950,12 +5017,12 @@ def flows_holds(
     parsed = _parse_run_id(run_id)
 
     async def run() -> None:
-        async with _flows_pool(settings) as pool:
+        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
             try:
                 holds = await HitlClient(pool, schema=settings.schema_name).list(str(parsed))
             except asyncpg.exceptions.UndefinedTableError:
-                # TRIO-2: the schema never grew the workflow tables — the
-                # named remedy, never the traceback.
+                # The schema never grew the workflow tables — the named remedy,
+                # never the traceback.
                 typer.echo(
                     f"the schema {settings.schema_name!r} has no wf_signals table yet — "
                     "the holds surface needs the migrations: run `taskq migrate` "
@@ -5079,6 +5146,7 @@ def flows_signal(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Deliver a typed signal to a held node (by run + node)."""
     from taskq.workflows._cli import parse_decision
@@ -5092,7 +5160,17 @@ def flows_signal(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     app_obj = _load_flows_app(app_ref)
-    asyncio.run(_flows_signal(settings, parsed, node, decision, app_obj, reason))
+    asyncio.run(
+        _flows_signal(
+            settings,
+            parsed,
+            node,
+            decision,
+            app_obj,
+            reason,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 async def _flows_signal(
@@ -5102,10 +5180,12 @@ async def _flows_signal(
     decision: dict[str, object],
     app_obj: Any,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         held = [h for h in await client.list(str(run_id)) if h.node_key == node]
         if not held:
@@ -5183,6 +5263,7 @@ def flows_resolve(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Reply to a hold BY ID (the reply handle every surface shows)."""
     from taskq.workflows._cli import parse_decision
@@ -5199,7 +5280,16 @@ def flows_resolve(
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     app_obj = _load_flows_app(app_ref)
-    asyncio.run(_flows_resolve(settings, parsed, decision_dict, app_obj, reason))
+    asyncio.run(
+        _flows_resolve(
+            settings,
+            parsed,
+            decision_dict,
+            app_obj,
+            reason,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
 
 
 @contextlib.contextmanager
@@ -5226,10 +5316,12 @@ async def _flows_resolve(
     decision: dict[str, object],
     app_obj: Any,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         hold = await client.get(str(hold_id))
         if hold is None:
@@ -5258,6 +5350,7 @@ def flows_abandon(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Abandon a hold by id (the operator door: the wait fails closed on
     its next drive — the body sees ``Expired``). Timer holds refuse: the
@@ -5268,17 +5361,19 @@ def flows_abandon(
     except ValueError:
         typer.echo(f"invalid hold id (expected a UUID): {hold_id!r}", err=True)
         raise typer.Exit(code=1) from None
-    asyncio.run(_flows_abandon(settings, parsed, reason))
+    asyncio.run(_flows_abandon(settings, parsed, reason, pg_provider_ref=pg_credential_provider))
 
 
 async def _flows_abandon(
     settings: TaskQSettings,
     hold_id: UUID,
     reason: str | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
-    async with _flows_pool(settings) as pool:
+    async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         with _handle_flows_write_race(
             f"the hold {hold_id}", "the hold is being abandoned OR resolved/cancelled"
@@ -5293,6 +5388,7 @@ def flows_cancel(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Stop a workflow run (the engine's cancel cascade)."""
     from taskq.workflows import cancel_workflow_run
@@ -5302,7 +5398,7 @@ def flows_cancel(
     parsed = _parse_run_id(run_id)
 
     async def run() -> None:
-        async with _flows_pool(settings) as pool:
+        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
             # Distinguish a nonexistent run id from an already-terminal run:
             # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
             exists = await pool.fetchval(
@@ -5347,6 +5443,7 @@ def flows_retry(
     reason: Annotated[
         str | None, typer.Option("--reason", help="Why — recorded on the audit row.")
     ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Re-run a failed node and re-open its blocked closure."""
     from taskq.workflows import retry_workflow_node
@@ -5362,7 +5459,7 @@ def flows_retry(
             f"the run {parsed}", "the node is being re-opened OR the run cancelled"
         ):
             try:
-                async with _flows_pool(settings) as pool:
+                async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
                     reopened = await retry_workflow_node(
                         pool,
                         schema=settings.schema_name,
