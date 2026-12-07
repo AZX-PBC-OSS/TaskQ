@@ -73,6 +73,16 @@ Requirements and contracts:
   name with :func:`clone_scratch_db` instead of re-passing every
   template-build input; its ``owner`` sets the scratch database's owner.
 
+A drop that is blocked - PostgreSQL's object-in-use error, or a statement
+that runs out of time - would otherwise reach the operator as a bare
+exception. Both drop functions then take one bounded snapshot of
+``pg_catalog.pg_stat_activity`` over a fresh connection and emit a single
+``database-drop-blocked`` warning naming the sessions that hold the database:
+pid, role, application, state, wait event, timings and blocking pids, never
+SQL text, query ids or client addresses. The snapshot is best effort; when it
+fails or is cancelled, ``database-drop-diagnostics-failed`` reports that by
+exception type alone and the drop error still propagates.
+
 This module is importable without the ``asyncpg`` driver: the driver and the
 migration runner are imported lazily inside the functions that need them, so
 ``import taskq.testing.template`` stays lightweight.
@@ -88,7 +98,8 @@ import numbers
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from datetime import datetime
+from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
@@ -155,6 +166,42 @@ _SETUP_CLEANUP_TIMEOUT_SECS: Final[float] = 30.0
 than the operation bound, so a stuck cleanup cannot outlive the caller's own
 timeout by much."""
 
+_DROP_DIAGNOSTIC_TIMEOUT_SECS: Final[float] = 2.0
+"""Bound on the whole blocked-drop diagnostic. A diagnostic must never keep
+the caller waiting on a cluster that is already misbehaving.
+"""
+
+_DROP_DIAGNOSTIC_SESSION_LIMIT: Final[int] = 20
+"""Sessions one snapshot reports: enough to name the holders of a database,
+few enough that one warning stays readable."""
+
+_DROP_DIAGNOSTIC_LINE_LIMIT: Final[int] = 120
+"""Characters allowed per database-sourced string in the snapshot."""
+
+_DROP_DIAGNOSTIC_QUERY: Final[str] = """
+SELECT
+    pid,
+    usename,
+    application_name,
+    state,
+    wait_event_type,
+    wait_event,
+    backend_type,
+    xact_start,
+    state_change,
+    pg_catalog.pg_blocking_pids(pid) AS blocking_pids
+FROM pg_catalog.pg_stat_activity
+WHERE datname = $1
+ORDER BY xact_start NULLS LAST, pid
+LIMIT $2
+"""
+"""The sessions holding one database, oldest transaction first.
+
+Never selects ``query``, ``query_id``, ``client_addr``, ``client_hostname``
+or ``client_port``: the snapshot is written to a log record, and query text
+and client addresses are neither needed to find the holder nor safe to keep.
+"""
+
 _CLONE_RETRY_BASE_DELAY_SECS: Final[float] = 0.1
 _CLONE_RETRY_MAX_DELAY_SECS: Final[float] = 2.0
 
@@ -166,6 +213,13 @@ site-mutable contents and ``postgres`` carries the cluster's own state, so a
 clone of either is not a reproducible base."""
 
 _ALLOWED_DSN_SCHEMES: Final[frozenset[str]] = frozenset({"postgres", "postgresql"})
+
+
+type DropOperation = Literal["scratch", "template"]
+"""Which entry point dropped the database; carried on the diagnostic event."""
+
+type DropBlockReason = Literal["timeout", "in_use"]
+"""Why the drop was blocked: it timed out, or sessions hold the database."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +639,11 @@ async def drop_scratch_db(
     and a bare string passed as ``protected_prefixes`` is rejected with
     ``TypeError``. A missing database is a no-op, so teardown is safe to
     repeat.
+
+    A drop that PostgreSQL refuses because sessions still hold the database,
+    or that exhausts its statement timeout, is reported with one bounded
+    ``database-drop-blocked`` snapshot of those sessions before the original
+    error propagates.
     """
     if isinstance(protected_prefixes, (str, bytes)):
         raise TypeError(
@@ -601,6 +660,7 @@ async def drop_scratch_db(
         operation_timeout_secs, what="operation_timeout_secs"
     )
     _split_uri_dsn(admin_dsn)
+    host = dsn_host(admin_dsn)
     admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
     primary_error: BaseException | None = None
     try:
@@ -614,7 +674,14 @@ async def drop_scratch_db(
                 f"refusing to drop {db_name!r}: it is marked as a template "
                 "database; use drop_template_db"
             )
-        await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+        async with _blocked_drop_diagnostics(
+            admin_dsn,
+            db_name,
+            operation="scratch",
+            operation_timeout_secs=operation_timeout,
+            host=host,
+        ):
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
     except BaseException as exc:
         primary_error = exc
         raise
@@ -640,7 +707,10 @@ async def drop_template_db(
     statement fails, a database that was sealed is re-sealed best effort (a
     restore failure is logged, never raised), so the original drop error
     propagates unchanged and an intact template is not left looking like a
-    crashed partial build.
+    crashed partial build. Before that error propagates, a drop blocked by
+    sessions holding the database - or one that exhausts its statement
+    timeout - is reported with one bounded ``database-drop-blocked`` snapshot
+    of those sessions.
     """
     _require_pg_identifier(tpl_db, what="tpl_db")
     _require_pg_identifier(expected_prefix, what="expected_prefix")
@@ -671,7 +741,20 @@ async def drop_template_db(
             host=host,
         )
         lock_acquired = True
-        if await _discard_template(admin_conn, tpl_db, restore_seal=True, host=host):
+        dropped = await _discard_template(
+            admin_conn,
+            tpl_db,
+            restore_seal=True,
+            host=host,
+            drop_diagnostics=_blocked_drop_diagnostics(
+                admin_dsn,
+                tpl_db,
+                operation="template",
+                operation_timeout_secs=operation_timeout,
+                host=host,
+            ),
+        )
+        if dropped:
             logger.info("template-db-dropped", template=tpl_db, host=host)
     except BaseException as exc:
         primary_error = exc
@@ -684,6 +767,160 @@ async def drop_template_db(
                 )
         finally:
             await _close_connection(admin_conn, label=tpl_db, primary_error=primary_error)
+
+
+# ── Blocked-drop diagnostics ─────────────────────────────────────────────
+
+
+@contextlib.asynccontextmanager
+async def _blocked_drop_diagnostics(
+    admin_dsn: str,
+    db_name: str,
+    *,
+    operation: DropOperation,
+    operation_timeout_secs: float,
+    host: str,
+) -> AsyncGenerator[None, None]:
+    """Report the sessions holding *db_name* when the enclosed drop is blocked.
+
+    Wraps exactly the drop step, so only the failures a blocked ``DROP
+    DATABASE`` produces open a diagnostic connection; the original exception
+    always propagates unchanged, and a diagnostic that fails or is cancelled
+    is reported rather than replacing it.
+    """
+    try:
+        yield
+    except BaseException as exc:
+        reason = _drop_blocked_reason(exc)
+        if reason is not None:
+            await _report_blocked_drop(
+                admin_dsn,
+                db_name,
+                operation=operation,
+                reason=reason,
+                operation_timeout_secs=operation_timeout_secs,
+                host=host,
+            )
+        raise
+
+
+def _drop_blocked_reason(exc: BaseException) -> DropBlockReason | None:
+    """Classify a drop failure as blocked, or ``None`` for any other error.
+
+    Only the failures a held-open database produces are candidates. A missing
+    database, a permission error or a validation failure must not open a
+    second connection, because no session is holding the database open.
+    """
+    # Why a function-level import: this module must import without the driver.
+    from asyncpg.exceptions import ObjectInUseError, QueryCanceledError
+
+    if isinstance(exc, ObjectInUseError):
+        return "in_use"
+    if isinstance(exc, (TimeoutError, QueryCanceledError)):
+        return "timeout"
+    return None
+
+
+async def _report_blocked_drop(
+    admin_dsn: str,
+    db_name: str,
+    *,
+    operation: DropOperation,
+    reason: DropBlockReason,
+    operation_timeout_secs: float,
+    host: str,
+) -> None:
+    """Emit one bounded, sanitized snapshot of the sessions holding *db_name*.
+
+    A fresh connection is used on purpose: the connection whose drop failed
+    may be aborted or out of time. The snapshot is bounded as a whole, never
+    selects query text or client addresses, and reduces every database-sourced
+    string to one bounded line - ``application_name`` and ``usename`` are
+    chosen by whoever opened the session, and a log line is read by a
+    terminal.
+    """
+    bound = min(_DROP_DIAGNOSTIC_TIMEOUT_SECS, operation_timeout_secs)
+    deadline = asyncio.get_running_loop().time() + bound
+    try:
+        async with asyncio.timeout_at(deadline):
+            conn = await _connect(admin_dsn, database=None, bound_secs=bound)
+            try:
+                rows = await conn.fetch(
+                    _DROP_DIAGNOSTIC_QUERY, db_name, _DROP_DIAGNOSTIC_SESSION_LIMIT
+                )
+            finally:
+                try:
+                    # Why the same deadline: a timeout cancels only once, so a
+                    # close hung after that cancellation still needs this scope.
+                    async with asyncio.timeout_at(deadline):
+                        await conn.close()
+                except BaseException:
+                    # Why not the shared close helper: it logs raw close errors.
+                    # This side channel emits types only and must always terminate.
+                    conn.terminate()
+                    raise
+        sessions = [_diagnostic_session(row) for row in rows]
+        logger.warning(
+            "database-drop-blocked",
+            operation=operation,
+            reason=reason,
+            database=db_name,
+            host=host,
+            sessions=sessions,
+            session_count=len(sessions),
+            session_limit=_DROP_DIAGNOSTIC_SESSION_LIMIT,
+        )
+    except BaseException as exc:
+        # Why swallowed and reported by type only: diagnostics are a bounded
+        # side channel, so a failed or cancelled snapshot is reported with its
+        # exception type and never with its message, which can carry a DSN.
+        logger.warning(
+            "database-drop-diagnostics-failed",
+            operation=operation,
+            reason=reason,
+            database=db_name,
+            host=host,
+            error_type=type(exc).__name__,
+        )
+
+
+def _diagnostic_session(row: asyncpg.Record) -> dict[str, object]:
+    """One logged session record from a ``pg_stat_activity`` row."""
+    return {
+        "pid": int(row["pid"]),
+        "usename": _bounded_diagnostic_field(row["usename"]),
+        "application_name": _bounded_diagnostic_field(row["application_name"]),
+        "state": _bounded_diagnostic_field(row["state"]),
+        "wait_event_type": _bounded_diagnostic_field(row["wait_event_type"]),
+        "wait_event": _bounded_diagnostic_field(row["wait_event"]),
+        "backend_type": _bounded_diagnostic_field(row["backend_type"]),
+        "xact_start": _iso_timestamp(row["xact_start"]),
+        "state_change": _iso_timestamp(row["state_change"]),
+        "blocking_pids": [int(pid) for pid in row["blocking_pids"]],
+    }
+
+
+def _bounded_diagnostic_field(value: object) -> str | None:
+    """Reduce a database-sourced string to one bounded line, preserving null."""
+    if value is None:
+        return None
+    # Why: imported here rather than at module level, like the driver, so
+    # importing this module does not pull in the text toolkit.
+    from taskq._text import bounded_line
+
+    return bounded_line(value, _DROP_DIAGNOSTIC_LINE_LIMIT)
+
+
+def _iso_timestamp(value: object) -> str | None:
+    """ISO-8601 text for a ``timestamptz`` column, ``None`` when it is null."""
+    if value is None:
+        return None
+    # Why the guard instead of a cast: the only caller reads one fixed query,
+    # so a column whose type changed is a defect that must be named rather
+    # than silently formatted as a default.
+    if not isinstance(value, datetime):
+        raise TypeError(f"pg_stat_activity timestamp column returned {type(value).__name__}")
+    return value.isoformat()
 
 
 # ── Build and clone internals ────────────────────────────────────────────
@@ -963,6 +1200,7 @@ async def _discard_template(
     *,
     restore_seal: bool = False,
     host: str = "",
+    drop_diagnostics: contextlib.AbstractAsyncContextManager[None] | None = None,
 ) -> bool:
     """Remove a template or an incomplete build; report whether it existed.
 
@@ -983,15 +1221,18 @@ async def _discard_template(
     was_sealed = bool(state["datistemplate"]) and not bool(state["datallowconn"])
     if bool(state["datistemplate"]):
         await admin_conn.execute(f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = false')
-    try:
-        await admin_conn.execute(f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
-    except BaseException:
-        if restore_seal and was_sealed:
-            # Why the suppress: a cancellation raised during the restore must
-            # not replace the drop failure the caller needs to see.
-            with contextlib.suppress(BaseException):
-                await _restore_seal(admin_conn, tpl_db, host=host)
-        raise
+    # Why inside the discard: state inspection and unsealing can time out too,
+    # but only a DROP failure is evidence that sessions hold the database.
+    async with drop_diagnostics or contextlib.nullcontext():
+        try:
+            await admin_conn.execute(f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
+        except BaseException:
+            if restore_seal and was_sealed:
+                # Why the suppress: a cancellation raised during the restore must
+                # not replace the drop failure the caller needs to see.
+                with contextlib.suppress(BaseException):
+                    await _restore_seal(admin_conn, tpl_db, host=host)
+            raise
     return True
 
 
