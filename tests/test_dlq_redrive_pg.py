@@ -45,6 +45,7 @@ from tests._fleet import open_fleet
 from ._dlq_fixtures import (
     DEFAULT_ACTOR,
     DEFAULT_QUEUE,
+    age_closed_episodes,
     enqueue_and_claim,
     ensure_worker,
     fail_running_job,
@@ -838,17 +839,6 @@ async def _seed_closed_episode(
     return dead_letter_id
 
 
-async def _age_episode(
-    conn: asyncpg.Connection, schema: str, dead_letter_id: UUID, *, age: timedelta
-) -> None:
-    await conn.execute(
-        f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; every value is $N-bound.
-        "SET closed_at = clock_timestamp() - $2::interval WHERE dead_letter_id = $1",
-        dead_letter_id,
-        age,
-    )
-
-
 async def _forget_hot_jobs_verdict(
     conn: asyncpg.Connection, schema: str, dead_letter_id: UUID
 ) -> None:
@@ -894,8 +884,9 @@ async def test_prune_retains_a_redriven_episode_until_its_source_leaves_hot_jobs
 
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
-        await _age_episode(conn, schema, redriven_id, age=timedelta(days=10))
-        await _age_episode(conn, schema, discarded_id, age=timedelta(days=10))
+        await age_closed_episodes(
+            conn, schema, age=timedelta(days=10), dead_letter_ids=[redriven_id, discarded_id]
+        )
         assert (await _episode_verdict(conn, schema, redriven_id)) == ("redriven", True), (
             "the redrive must stamp the source as present in hot jobs"
         )
@@ -1378,7 +1369,12 @@ async def test_paused_pre_phase_apply_never_exposes_a_guarded_redriven_episode(
 
             conn = await asyncpg.connect(pg_dsn)
             try:
-                await _age_episode(conn, schema, entry.dead_letter_id, age=timedelta(days=10))
+                await age_closed_episodes(
+                    conn,
+                    schema,
+                    age=timedelta(days=10),
+                    dead_letter_ids=[entry.dead_letter_id],
+                )
                 deleted = await conn.fetchval(
                     _LEGACY_PRUNE_SQL.format(schema=schema), timedelta(days=1), 100
                 )

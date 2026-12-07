@@ -1028,11 +1028,12 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_source_idx
 The two `01.00.52_04` definitions read `01.00.52_03`'s new column, so they can
 only be pre-built after it exists: on a large table, apply the round up to that
 file (`taskq migrate up --phase pre --target 01.00.52_03`), then pre-build
-both, then apply the rest. Keep the fleet on the previous release across that
-pause: a `01.00.52` leader pruning against a schema paused here parks a hot
-episode's verdict `TRUE`, and only `01.00.52_05`'s unblock trigger can clear it
-once the source leaves — so such a row would outlive its reason for being
-retained.
+both, then apply the rest. Keep the fleet on the previous release from the
+`01.00.52_03` commit until `01.00.52_05` has installed the unblock trigger,
+including across this pause and the file boundary in an ordinary apply: a
+`01.00.52` leader pruning in that interval parks a hot episode's verdict `TRUE`,
+and only `01.00.52_05`'s unblock trigger can clear it once the source leaves —
+so such a row would outlive its reason for being retained.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_ready_prune_idx
