@@ -18,6 +18,7 @@ import taskq
 import taskq.backend
 import taskq.dlq
 import taskq.events
+import taskq.testing.template
 
 # -- New exports --
 
@@ -320,6 +321,44 @@ def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     assert taskq.events.EventRow is not taskq.JobEvent
     assert callable(taskq.TaskQ.watch_events)
     assert callable(taskq.TaskQ.stream)
+
+
+# -- taskq.testing.template surface --
+
+#: The names ``taskq.testing.template`` promises as its public surface. Pinned
+#: as data so a removal or rename fails here instead of at a downstream
+#: suite's import site; the module imports without the asyncpg driver or any
+#: optional extra, so this contract holds in the fast non-integration lane.
+_TESTING_TEMPLATE_EXPORTS = [
+    "DEFAULT_TEMPLATE_PREFIX",
+    "create_migrated_scratch_db",
+    "drop_scratch_db",
+    "drop_template_db",
+    "ensure_migrated_template_db",
+    "migration_fingerprint",
+    "template_db_name",
+]
+
+
+def test_testing_template_all_is_exactly_the_promised_surface() -> None:
+    """``taskq.testing.template.__all__`` IS the module's contract: the pinned
+    public surface, no private names, no duplicates, nothing stale."""
+    declared = taskq.testing.template.__all__
+    assert set(declared) == set(_TESTING_TEMPLATE_EXPORTS)
+    assert len(declared) == len(set(declared)), "__all__ must not repeat a name"
+    assert not any(name.startswith("_") for name in declared)
+
+
+@pytest.mark.parametrize("name", _TESTING_TEMPLATE_EXPORTS)
+def test_testing_template_export_is_declared_and_resolvable(name: str) -> None:
+    """Every promised template-helper symbol is listed and resolves to what
+    it claims to be: a non-empty prefix constant or a callable helper."""
+    assert name in taskq.testing.template.__all__
+    symbol = getattr(taskq.testing.template, name)
+    if name == "DEFAULT_TEMPLATE_PREFIX":
+        assert isinstance(symbol, str) and symbol, "the prefix must be a non-empty string"
+    else:
+        assert callable(symbol)
 
 
 # -- All __all__ entries are importable --

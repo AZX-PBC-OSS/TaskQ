@@ -287,6 +287,7 @@ async def create_migrated_scratch_db(
     extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     extra_fingerprint: str = "",
     clone_attempts: int = 8,
+    lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
 ) -> str:
     """Clone the migrated template into ``db_name`` and return its DSN.
@@ -294,7 +295,9 @@ async def create_migrated_scratch_db(
     Fails closed: an existing ``db_name`` is never dropped or reused, so a
     stale target surfaces as PostgreSQL's duplicate-database error. The
     template must be sealed before the clone is attempted (this function
-    ensures it), which is what guarantees a clone is never partial.
+    ensures it), which is what guarantees a clone is never partial. The lock
+    wait for the template build is bounded by ``lock_timeout_secs`` and every
+    connection and statement by ``operation_timeout_secs``.
 
     Concurrent clones are retried only on SQLSTATE 55006
     (``object_in_use``, the template has an open session), with bounded
@@ -303,6 +306,7 @@ async def create_migrated_scratch_db(
     _require_pg_identifier(template_prefix, what="template_prefix")
     _require_scratch_db_name(db_name, template_prefix=template_prefix)
     attempts = _require_clone_attempts(clone_attempts)
+    lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
     )
@@ -314,6 +318,7 @@ async def create_migrated_scratch_db(
         prefix=template_prefix,
         extra_setup=extra_setup,
         extra_fingerprint=extra_fingerprint,
+        lock_timeout_secs=lock_timeout,
         operation_timeout_secs=operation_timeout,
     )
     host = dsn_host(admin_dsn)
@@ -345,14 +350,25 @@ async def drop_scratch_db(
     """Drop a scratch database, refusing every protected target.
 
     Refuses built-in databases, the connection's own database, names matching
-    a protected prefix, and any database currently marked as a template. A
-    missing database is a no-op, so teardown is safe to repeat.
+    a protected prefix, and any database currently marked as a template.
+    ``DEFAULT_TEMPLATE_PREFIX`` (the persistent ``tq_tpl_`` namespace) is
+    always protected alongside any caller-supplied ``protected_prefixes``,
+    which therefore extend rather than replace persistent-template
+    protection; repeated prefixes are deduplicated in the refusal message,
+    and a bare string passed as ``protected_prefixes`` is rejected with
+    ``TypeError``. A missing database is a no-op, so teardown is safe to
+    repeat.
     """
+    if isinstance(protected_prefixes, (str, bytes)):
+        raise TypeError(
+            f"protected_prefixes must be a sequence of prefixes, not a single "
+            f"string or bytes value: {protected_prefixes!r}"
+        )
     _require_scratch_db_name(db_name)
-    if db_name.startswith(tuple(protected_prefixes)):
+    prefixes = _protected_template_prefixes(*protected_prefixes)
+    if db_name.startswith(prefixes):
         raise ValueError(
-            f"refusing to drop protected database {db_name!r}: it starts with one "
-            f"of {tuple(protected_prefixes)!r}"
+            f"refusing to drop protected database {db_name!r}: it starts with one of {prefixes!r}"
         )
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
@@ -393,7 +409,11 @@ async def drop_template_db(
     do not start with ``expected_prefix``. Clears ``IS_TEMPLATE`` first
     (PostgreSQL refuses to drop a database that is still marked as a
     template) and then drops with ``FORCE`` so a leaked clone connection
-    cannot strand teardown. A missing template is a no-op.
+    cannot strand teardown. A missing template is a no-op. If the drop
+    statement fails, a database that was sealed is re-sealed best effort (a
+    restore failure is logged, never raised), so the original drop error
+    propagates unchanged and an intact template is not left looking like a
+    crashed partial build.
     """
     _require_pg_identifier(tpl_db, what="tpl_db")
     _require_pg_identifier(expected_prefix, what="expected_prefix")
@@ -424,7 +444,7 @@ async def drop_template_db(
             host=host,
         )
         lock_acquired = True
-        if await _discard_template(admin_conn, tpl_db):
+        if await _discard_template(admin_conn, tpl_db, restore_seal=True, host=host):
             logger.info("template-db-dropped", template=tpl_db, host=host)
     except BaseException as exc:
         primary_error = exc
@@ -507,24 +527,68 @@ async def _create_clone(
 
 def _clone_retry_delay(attempt: int) -> float:
     """Jittered exponential backoff for one clone retry attempt."""
+    # Cap the exponent before multiplying: clone_attempts has no upper bound,
+    # and an enormous shift overflows before the delay cap can apply.
+    max_exponent = math.ceil(math.log2(_CLONE_RETRY_MAX_DELAY_SECS / _CLONE_RETRY_BASE_DELAY_SECS))
     exponential = min(
         _CLONE_RETRY_MAX_DELAY_SECS,
-        _CLONE_RETRY_BASE_DELAY_SECS * 2 ** (attempt - 1),
+        _CLONE_RETRY_BASE_DELAY_SECS * 2 ** min(attempt - 1, max_exponent),
     )
     return exponential * random.uniform(0.5, 1.0)  # noqa: S311  # Why: retry jitter, not a security-sensitive random value.
 
 
-async def _discard_template(admin_conn: asyncpg.Connection, tpl_db: str) -> bool:
-    """Remove a template or an incomplete build; report whether it existed."""
+async def _discard_template(
+    admin_conn: asyncpg.Connection,
+    tpl_db: str,
+    *,
+    restore_seal: bool = False,
+    host: str = "",
+) -> bool:
+    """Remove a template or an incomplete build; report whether it existed.
+
+    With ``restore_seal``, a *sealed* database (``IS_TEMPLATE`` with
+    connections disallowed) whose drop statement fails is re-sealed best
+    effort: the unseal and the drop cannot run in one transaction (PostgreSQL
+    forbids ``DROP DATABASE`` inside a transaction block), so without the
+    restore a failed explicit drop would leave an intact template looking
+    like a crashed partial build to the next :func:`ensure_migrated_template_db`.
+    A database that was never sealed stays disposable: it is a partial build,
+    and re-marking it as a template would lie about its completeness.
+    """
     state = await admin_conn.fetchrow(
-        "SELECT datistemplate FROM pg_database WHERE datname = $1", tpl_db
+        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1", tpl_db
     )
     if state is None:
         return False
+    was_sealed = bool(state["datistemplate"]) and not bool(state["datallowconn"])
     if bool(state["datistemplate"]):
         await admin_conn.execute(f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = false')
-    await admin_conn.execute(f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
+    try:
+        await admin_conn.execute(f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
+    except BaseException:
+        if restore_seal and was_sealed:
+            # Why the suppress: a cancellation raised during the restore must
+            # not replace the drop failure the caller needs to see.
+            with contextlib.suppress(BaseException):
+                await _restore_seal(admin_conn, tpl_db, host=host)
+        raise
     return True
+
+
+async def _restore_seal(admin_conn: asyncpg.Connection, tpl_db: str, *, host: str) -> None:
+    """Re-mark a sealed template whose drop failed; log, never raise."""
+    try:
+        await admin_conn.execute(f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true')
+    except Exception as exc:
+        # The drop failure is what the caller must see, so a restore failure
+        # is reported rather than raised - and ties this drop to the
+        # template-db-incomplete-replaced rebuild it can cause later.
+        logger.warning(
+            "template-seal-restore-failed",
+            template=tpl_db,
+            host=host,
+            error=repr(exc),
+        )
 
 
 # ── Advisory lock, connections, and cleanup ──────────────────────────────
@@ -650,6 +714,17 @@ def _require_pg_identifier(value: str, *, what: str) -> str:
     return value
 
 
+def _protected_template_prefixes(*caller_prefixes: str) -> tuple[str, ...]:
+    """The always-protected template prefixes plus the caller's, deduplicated.
+
+    ``DEFAULT_TEMPLATE_PREFIX`` (the persistent ``tq_tpl_`` namespace) is
+    always first and never removable: a database there must be protected
+    regardless of the caller's own prefixes, so custom prefixes extend the
+    set rather than replace it.
+    """
+    return tuple(dict.fromkeys((DEFAULT_TEMPLATE_PREFIX, *caller_prefixes)))
+
+
 def _require_scratch_db_name(
     db_name: str,
     *,
@@ -658,10 +733,16 @@ def _require_scratch_db_name(
     _require_pg_identifier(db_name, what="db_name")
     if db_name in _BUILTIN_DATABASES:
         raise ValueError(f"db_name must not be a built-in PostgreSQL database: {db_name!r}")
-    if template_prefix is not None and db_name.startswith(template_prefix):
-        raise ValueError(
-            f"db_name must not start with the template prefix {template_prefix!r}: {db_name!r}"
-        )
+    if template_prefix is not None:
+        # Why DEFAULT_TEMPLATE_PREFIX too: a scratch database minted in the
+        # persistent tq_tpl_ namespace could never be dropped by
+        # drop_scratch_db, which always protects that prefix.
+        protected = _protected_template_prefixes(template_prefix)
+        if db_name.startswith(protected):
+            raise ValueError(
+                f"db_name must not start with a protected template prefix "
+                f"(one of {protected!r}): {db_name!r}"
+            )
     return db_name
 
 

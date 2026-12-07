@@ -89,6 +89,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import inspect
 import itertools
 import os
 import re
@@ -380,7 +381,7 @@ def _testing_module_all_contract(module: str) -> tuple[set[str], set[str], set[s
     return publics, declared, imported
 
 
-@pytest.mark.parametrize("module", ["fixtures", "otel", "template"])
+@pytest.mark.parametrize("module", ["fixtures", "otel"])
 def test_testing_module_all_lists_public_surface_only(module: str) -> None:
     """A testing module's ``__all__`` IS its contract: it must contain
     every public module-level definition and no underscore-private name.
@@ -1341,7 +1342,7 @@ class _GuardStubRequest:
 
 _GUARD_RAW_FIXTURE = cast(
     "Callable[[_GuardStubRequest], AsyncIterator[None]]",
-    _fail_on_leaked_asyncio_tasks._fixture_function,  # pyright: ignore[reportAttributeAccessIssue]  # Why: pytest 8+ wraps fixture functions in FixtureFunctionDefinition; the raw async-gen function is the only way to drive the fixture's setup/teardown by hand.
+    inspect.unwrap(_fail_on_leaked_asyncio_tasks),
 )
 
 

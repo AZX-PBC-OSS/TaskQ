@@ -38,6 +38,7 @@ import pytest_asyncio
 import structlog
 
 from taskq.testing import pg as testing_pg
+from taskq.testing import template as template_module
 from taskq.testing._shared_containers import (
     creator_labels,
     skip_test_without_docker,
@@ -53,6 +54,7 @@ from taskq.testing.template import (
     migration_fingerprint,
     template_db_name,
 )
+from tests._ns_patch import patch_ns
 
 pytestmark = pytest.mark.integration
 
@@ -222,9 +224,12 @@ async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
     conn = await asyncpg.connect(admin_dsn)
     try:
         rows = await conn.fetch(
-            f'SELECT actor FROM "{schema}".actor_config ORDER BY actor'  # noqa: S608  # Why: schema is a fixture-owned validated identifier, no external input.
+            f'SELECT actor FROM "{schema}".actor_config'  # noqa: S608  # Why: schema is a fixture-owned validated identifier, no external input.
         )
-        return [str(row["actor"]) for row in rows]
+        # Why sorted here, not ORDER BY: the cluster's collation (e.g.
+        # en_US.utf8) may order identifiers differently from Python's
+        # codepoint order, and callers compare against sorted() output.
+        return sorted(str(row["actor"]) for row in rows)
     finally:
         await conn.close()
 
@@ -250,21 +255,40 @@ def test_migration_fingerprint_is_a_full_sha256_digest() -> None:
     assert migration_fingerprint() == fingerprint
 
 
+@pytest.mark.parametrize(
+    "field",
+    ["sql_template", "version", "phase", "filename"],
+    ids=["sql-template", "version", "phase", "filename"],
+)
 def test_migration_fingerprint_tracks_migration_contents(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, field: str
 ) -> None:
     from taskq import migrate
 
     migrations = migrate.discover()
+    first = migrations[0]
+    if field == "sql_template":
+        mutated = replace(
+            first,
+            sql_template=first.sql_template + "\n-- content included in the fingerprint\n",
+        )
+    elif field == "version":
+        mutated = replace(first, version=f"{first.version}_alt")
+    elif field == "phase":
+        # Toggle rather than hardcode: the first migration's phase is free to
+        # change without silently reverting this mutation to a no-op.
+        mutated = replace(first, phase="post" if first.phase == "pre" else "pre")
+    else:
+        mutated = replace(first, filename=f"{first.version}_alt.sql")
+
     baseline = migration_fingerprint()
     changed = migrations.copy()
-    changed[0] = replace(
-        changed[0],
-        sql_template=changed[0].sql_template + "\n-- content included in the fingerprint\n",
-    )
+    changed[0] = mutated
     monkeypatch.setattr(migrate, "discover", lambda: changed)
 
-    assert migration_fingerprint() != baseline
+    assert migration_fingerprint() != baseline, (
+        f"a changed migration {field} must change the fingerprint"
+    )
 
 
 def test_migration_fingerprint_changes_with_every_content_input() -> None:
@@ -398,6 +422,20 @@ async def test_create_rejects_invalid_clone_attempts(
         )
 
 
+@pytest.mark.parametrize(
+    "value",
+    [0, 0.0, -1.0, float("nan"), float("inf"), True, "1.0", None],
+    ids=["zero", "zero-float", "negative", "nan", "inf", "bool", "string", "none"],
+)
+async def test_create_rejects_invalid_lock_timeouts(
+    forbid_connections: None, value: object
+) -> None:
+    with pytest.raises(ValueError, match="lock_timeout_secs"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", lock_timeout_secs=value
+        )
+
+
 async def test_create_rejects_invalid_operation_timeouts(
     forbid_connections: None,
 ) -> None:
@@ -450,6 +488,18 @@ async def test_create_rejects_invalid_or_protected_scratch_names(
         await create_migrated_scratch_db(_NEVER_DIALED_DSN, db_name)
 
 
+async def test_create_rejects_persistent_template_namespace_names_under_a_custom_prefix(
+    forbid_connections: None,
+) -> None:
+    persistent_template = f"{DEFAULT_TEMPLATE_PREFIX}0123456789abcdef0123456789abcdef"
+    with pytest.raises(ValueError, match="protected template prefix"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN,
+            persistent_template,
+            template_prefix="tq_recipe_deadbeef_w0_",
+        )
+
+
 @pytest.mark.parametrize(
     "db_name",
     ["", "not a name", "x" * 64, "postgres", "template0", "template1", "tq_tpl_abc"],
@@ -460,6 +510,62 @@ async def test_drop_scratch_rejects_invalid_or_protected_names(
 ) -> None:
     with pytest.raises(ValueError):
         await drop_scratch_db(_NEVER_DIALED_DSN, db_name)
+
+
+@pytest.mark.parametrize(
+    "protected_prefixes",
+    [("tq_inv_deadbeef_",), ()],
+    ids=["custom-prefix", "empty"],
+)
+async def test_drop_scratch_custom_protected_prefixes_still_protects_default_template_prefix(
+    forbid_connections: None,
+    protected_prefixes: tuple[str, ...],
+) -> None:
+    persistent_template = f"{DEFAULT_TEMPLATE_PREFIX}0123456789abcdef0123456789abcdef"
+    with pytest.raises(ValueError, match="protected database"):
+        await drop_scratch_db(
+            _NEVER_DIALED_DSN,
+            persistent_template,
+            protected_prefixes=protected_prefixes,
+        )
+
+
+@pytest.mark.parametrize(
+    "db_name",
+    ["app_scratch", "tq_scratch"],
+    ids=["disjoint-initial-char", "overlapping-initial-char"],
+)
+async def test_drop_scratch_rejects_bare_string_protected_prefixes(
+    forbid_connections: None,
+    db_name: str,
+) -> None:
+    with pytest.raises(TypeError, match="protected_prefixes"):
+        await drop_scratch_db(
+            _NEVER_DIALED_DSN,
+            db_name,
+            protected_prefixes="tq_inv_",
+        )
+
+
+async def test_drop_scratch_refusal_deduplicates_protected_prefixes(
+    forbid_connections: None,
+) -> None:
+    persistent_template = f"{DEFAULT_TEMPLATE_PREFIX}0123456789abcdef0123456789abcdef"
+    with pytest.raises(ValueError, match="protected database") as excinfo:
+        await drop_scratch_db(
+            _NEVER_DIALED_DSN,
+            persistent_template,
+            protected_prefixes=(DEFAULT_TEMPLATE_PREFIX, "tq_inv_deadbeef_"),
+        )
+
+    # The message embeds the database name too, and it starts with the same
+    # prefix, so count the quoted prefix (the tuple's entry) rather than the
+    # raw prefix text.
+    message = str(excinfo.value)
+    assert message.count(f"{DEFAULT_TEMPLATE_PREFIX!r}") == 1, (
+        "a caller repeating DEFAULT_TEMPLATE_PREFIX must see it listed once"
+    )
+    assert message.count("'tq_inv_deadbeef_'") == 1
 
 
 async def test_drop_scratch_rejects_invalid_operation_timeouts(
@@ -672,6 +778,44 @@ async def test_lock_timeout_reports_the_shorter_operation_bound(
         await build
 
 
+async def test_create_scratch_db_honors_lock_timeout_under_contention(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_clone_lock_timeout",
+        "extra_fingerprint": "clone-lock-bound",
+    }
+    tpl_db = _template_name(**params)
+    scratch_name = _scratch_name("lock_timeout_scratch")
+    await _drop_template(pg_dsn, tpl_db)
+    await _drop_quietly(pg_dsn, scratch_name)
+    templates.templates.append(tpl_db)
+    build_started = asyncio.Event()
+    finish_build = asyncio.Event()
+
+    async def _block_setup(conn: asyncpg.Connection, schema: str) -> None:
+        build_started.set()
+        await finish_build.wait()
+
+    build = asyncio.create_task(_ensure_template(pg_dsn, extra_setup=_block_setup, **params))
+    try:
+        await asyncio.wait_for(build_started.wait(), timeout=10)
+        with pytest.raises(TimeoutError) as excinfo:
+            await _clone_scratch(
+                pg_dsn,
+                scratch_name,
+                extra_setup=_block_setup,
+                lock_timeout_secs=0.5,
+                operation_timeout_secs=30,
+                **params,
+            )
+        assert "timed out after 0.5s" in str(excinfo.value)
+        assert await _template_state(pg_dsn, scratch_name) is None
+    finally:
+        finish_build.set()
+        await build
+
+
 _CONVERGENCE_SCRIPT = textwrap.dedent(
     """
     import asyncio
@@ -879,8 +1023,8 @@ async def test_concurrent_clones_from_one_template_succeed(
     assert int(after["oid"]) == int(before["oid"]), "cloning must never rebuild the template"
 
 
-class _CleanupCancellingConnection:
-    """Delegating connection that cancels its caller during one cleanup stage."""
+class _CancellingConnection:
+    """Delegating connection that cancels its caller at one database stage."""
 
     def __init__(self, inner: asyncpg.Connection, *, cancel_on: str) -> None:
         self._inner = inner
@@ -890,8 +1034,9 @@ class _CleanupCancellingConnection:
         return getattr(self._inner, name)
 
     async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
-        if self._cancel_on == "unlock" and query.lstrip().upper().startswith(
-            "SELECT PG_ADVISORY_UNLOCK"
+        normalized = query.lstrip().upper()
+        if (self._cancel_on == "unlock" and normalized.startswith("SELECT PG_ADVISORY_UNLOCK")) or (
+            self._cancel_on == "drop" and normalized.startswith("DROP DATABASE")
         ):
             task = asyncio.current_task()
             assert task is not None
@@ -927,6 +1072,38 @@ class _CreateFailingConnection:
             raise asyncpg.exceptions.ObjectInUseError(
                 "source database is being accessed by other users"
             )
+        return await self._inner.execute(query, *args, **kwargs)
+
+
+class _DropFailingConnection:
+    """Delegating connection that fails DROP and optionally seal restoration."""
+
+    def __init__(
+        self,
+        inner: asyncpg.Connection,
+        *,
+        error: Exception,
+        restore_error: Exception | None = None,
+    ) -> None:
+        self._inner = inner
+        self._error = error
+        self._restore_error = restore_error
+        self._failed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        normalized = query.lstrip().upper()
+        if not self._failed and normalized.startswith("DROP DATABASE"):
+            self._failed = True
+            raise self._error
+        if (
+            self._restore_error is not None
+            and normalized.startswith("ALTER DATABASE")
+            and "IS_TEMPLATE = TRUE" in normalized
+        ):
+            raise self._restore_error
         return await self._inner.execute(query, *args, **kwargs)
 
 
@@ -1008,6 +1185,30 @@ async def test_clone_gives_up_after_the_attempt_bound(
     if password:
         assert password not in str(excinfo.value)
         assert password not in repr(structlog_capture)
+
+
+async def test_clone_retries_remain_bounded_for_large_attempt_counts(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params: dict[str, Any] = {"schema": "tq_retry_large", "extra_fingerprint": "large-bounded"}
+    await templates.ensure(**params)
+    # Past 1024 doublings the pre-fix float conversion overflowed before the
+    # delay cap could apply, so the attempt bound must cross that boundary.
+    connections = _install_failing_clone_connection(monkeypatch, failures=1026)
+    scratch_name = _scratch_name("retry_large_scratch")
+
+    async def _skip_delay(_delay: float) -> None:
+        return None
+
+    patch_ns(monkeypatch, template_module, "asyncio", sleep=_skip_delay)
+    monkeypatch.setattr(template_module, "logger", structlog.testing.CapturingLogger())
+    with pytest.raises(asyncpg.exceptions.ObjectInUseError):
+        await _clone_scratch(pg_dsn, scratch_name, clone_attempts=1026, **params)
+
+    assert _create_database_attempts(connections) == 1026
+    assert await _template_state(pg_dsn, scratch_name) is None
 
 
 # ── Crash recovery ───────────────────────────────────────────────────────
@@ -1130,7 +1331,7 @@ async def test_cancellation_during_cleanup_still_closes_the_admin_connection(
     async def _connect(dsn: str, **kwargs: Any) -> Any:
         inner = await real_connect(dsn, **kwargs)
         connections.append(inner)
-        return _CleanupCancellingConnection(inner, cancel_on=cancel_on)
+        return _CancellingConnection(inner, cancel_on=cancel_on)
 
     monkeypatch.setattr(asyncpg, "connect", _connect)
     try:
@@ -1171,6 +1372,173 @@ async def test_cancelled_extra_setup_removes_partial_template_and_releases_lock(
     assert rebuilt == tpl_db, "cancellation must release the template build lock"
 
 
+async def test_failed_drop_template_preserves_seal_and_reuses_template(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_drop_failed_seal",
+        "extra_fingerprint": "drop-failed-seal",
+    }
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
+    await templates.ensure(**params)
+
+    before = await _template_state(pg_dsn, tpl_db)
+    assert before is not None
+    assert bool(before["datistemplate"]) is True
+    assert bool(before["datallowconn"]) is False
+    original_oid = int(before["oid"])
+
+    drop_error = asyncpg.exceptions.QueryCanceledError(
+        "canceling statement due to statement timeout"
+    )
+    real_connect = asyncpg.connect
+
+    async def _connect_failing_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _DropFailingConnection(inner, error=drop_error)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncpg, "connect", _connect_failing_drop)
+        with pytest.raises(asyncpg.exceptions.QueryCanceledError) as excinfo:
+            await _drop_template(pg_dsn, tpl_db)
+    assert excinfo.value is drop_error
+
+    after_failed_drop = await _template_state(pg_dsn, tpl_db)
+    assert after_failed_drop is not None
+    assert bool(after_failed_drop["datistemplate"]) is True, (
+        "a failed explicit drop must restore the template seal"
+    )
+    assert bool(after_failed_drop["datallowconn"]) is False
+
+    reused = await _ensure_template(pg_dsn, **params)
+    assert reused == tpl_db
+    after_ensure = await _template_state(pg_dsn, tpl_db)
+    assert after_ensure is not None
+    assert int(after_ensure["oid"]) == original_oid, (
+        "the next ensure must reuse the sealed template instead of rebuilding it"
+    )
+    assert not any(
+        event["event"] == "template-db-incomplete-replaced" for event in structlog_capture
+    )
+
+
+async def test_cancelled_drop_template_restores_the_seal(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_drop_cancelled",
+        "extra_fingerprint": "drop-cancelled",
+    }
+    tpl_db = await templates.ensure(**params)
+    real_connect = asyncpg.connect
+
+    async def _connect_cancelling_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _CancellingConnection(inner, cancel_on="drop")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncpg, "connect", _connect_cancelling_drop)
+        with pytest.raises(asyncio.CancelledError):
+            await _drop_template(pg_dsn, tpl_db)
+
+    state = await _template_state(pg_dsn, tpl_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is True
+    assert bool(state["datallowconn"]) is False
+
+
+async def test_failed_drop_template_logs_when_seal_restoration_fails(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_drop_restore_failed",
+        "extra_fingerprint": "drop-restore-failed",
+    }
+    tpl_db = await templates.ensure(**params)
+    drop_error = asyncpg.exceptions.QueryCanceledError(
+        "canceling statement due to statement timeout"
+    )
+    restore_error = RuntimeError("seal restore failed")
+    real_connect = asyncpg.connect
+
+    async def _connect_failing_drop_and_restore(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _DropFailingConnection(
+            inner,
+            error=drop_error,
+            restore_error=restore_error,
+        )
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncpg, "connect", _connect_failing_drop_and_restore)
+        with pytest.raises(asyncpg.exceptions.QueryCanceledError) as excinfo:
+            await _drop_template(pg_dsn, tpl_db)
+
+    assert excinfo.value is drop_error, "a restore failure must not replace the drop error"
+    state = await _template_state(pg_dsn, tpl_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is False
+    assert bool(state["datallowconn"]) is False
+    events = [
+        event for event in structlog_capture if event["event"] == "template-seal-restore-failed"
+    ]
+    assert len(events) == 1
+    assert events[0]["template"] == tpl_db
+    assert events[0]["host"] == urlsplit(pg_dsn).hostname
+    assert events[0]["error"] == repr(restore_error)
+
+
+async def test_failed_drop_template_does_not_seal_a_marked_but_connectable_database(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params: dict[str, Any] = {
+        "schema": "tq_drop_failed_unsealed",
+        "extra_fingerprint": "drop-failed-unsealed",
+    }
+    tpl_db = _template_name(**params)
+    await _drop_template(pg_dsn, tpl_db)
+    templates.templates.append(tpl_db)
+
+    # A crashed build's debris: marked as a template but still connectable,
+    # i.e. never sealed.
+    await _create_database(pg_dsn, tpl_db)
+    await _execute(pg_dsn, f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true')
+
+    drop_error = asyncpg.exceptions.QueryCanceledError(
+        "canceling statement due to statement timeout"
+    )
+    real_connect = asyncpg.connect
+
+    async def _connect_failing_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _DropFailingConnection(inner, error=drop_error)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncpg, "connect", _connect_failing_drop)
+        with pytest.raises(asyncpg.exceptions.QueryCanceledError) as excinfo:
+            await _drop_template(pg_dsn, tpl_db)
+    assert excinfo.value is drop_error
+
+    state = await _template_state(pg_dsn, tpl_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is False, (
+        "a marked-but-connectable database is a partial build, not a sealed "
+        "template; a failed drop must not re-mark it as one"
+    )
+    assert bool(state["datallowconn"]) is True
+
+
 # ── Destructive guards against the real cluster ──────────────────────────
 
 
@@ -1206,9 +1574,10 @@ async def test_drop_scratch_refuses_a_template_marked_database(
     tpl_db = await templates.ensure(**params)
 
     with pytest.raises(ValueError, match="marked as a template"):
-        # Why empty protected prefixes: exercise the datistemplate guard on its
-        # own, without the name guard firing first.
-        await drop_scratch_db(pg_dsn, tpl_db, protected_prefixes=())
+        # tpl_db uses the run-scoped tq_tmpl_* prefix, outside the
+        # always-protected tq_tpl_ namespace, so the datistemplate guard is
+        # the one that fires.
+        await drop_scratch_db(pg_dsn, tpl_db)
 
     assert await _template_state(pg_dsn, tpl_db) is not None
     await _drop_template(pg_dsn, tpl_db)

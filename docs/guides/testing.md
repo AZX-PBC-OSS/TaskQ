@@ -1133,13 +1133,21 @@ unchanged. Fixtures that request `pg_dsn` directly (`jobs_app`,
 clone or at a database you provision separately. `clean_pg_conn` truncates
 TaskQ's tables and reseeds `DEFAULT_ACTORS` before each test; tables your own
 `extra_setup` adds are yours to reset. The scratch database name is
-caller-owned and must not start with the template prefix; `drop_scratch_db`
-also refuses built-in databases, the connection's own database, and any
-database marked as a template. `template_db_name` appends a 32-character
-fingerprint, so the prefix must leave room inside PostgreSQL's 63-byte
-identifier limit; an over-long name is rejected rather than truncated.
-`tests/test_testing_template_downstream_recipe.py` runs this composition as
-an isolated downstream pytest project, including the teardown assertions.
+caller-owned and must not start with a protected template prefix:
+`create_migrated_scratch_db` refuses a `db_name` in the configured
+`template_prefix` namespace *and* in the persistent `tq_tpl_` namespace
+(`DEFAULT_TEMPLATE_PREFIX`) alike, while `drop_scratch_db` always protects
+`DEFAULT_TEMPLATE_PREFIX` in addition to any caller-supplied
+`protected_prefixes` — the recipe's `protected_prefixes=(template_prefix,)`
+extends, never replaces, persistent-template protection, and a bare string
+passed as `protected_prefixes` is rejected as a `TypeError`.
+`drop_scratch_db` also refuses built-in databases, the connection's own
+database, and any database marked as a template. `template_db_name` appends
+a 32-character fingerprint, so the prefix must leave room inside
+PostgreSQL's 63-byte identifier limit; an over-long name is rejected rather
+than truncated. `tests/test_testing_template_downstream_recipe.py` runs this
+composition as an isolated downstream pytest project, including the teardown
+assertions.
 
 Read the recipe's pieces separately:
 
@@ -1151,7 +1159,10 @@ Read the recipe's pieces separately:
 * `drop_scratch_db` is the clone's teardown, safe to repeat.
 * `drop_template_db` is the template's teardown. It clears `IS_TEMPLATE`
   before dropping so a sealed template can be removed, and it refuses a name
-  that does not start with `expected_prefix`.
+  that does not start with `expected_prefix`. If the drop statement itself
+  fails, a template that was sealed is re-sealed best effort (a restore
+  failure is logged, never raised), so a transient failure cannot leave an
+  intact template looking like a crashed partial build.
 
 ### `extra_setup` and `extra_fingerprint`
 
@@ -1197,6 +1208,21 @@ connected to. Every process that shares templates must therefore pass an
 database is the natural choice. Two first builds issued from different
 databases of one cluster are not serialised; the sealed template they produce
 remains reusable.
+
+Every entry point that takes the template build lock
+(`ensure_migrated_template_db`, `create_migrated_scratch_db` through it, and
+`drop_template_db`) bounds its work two ways: `lock_timeout_secs` bounds the
+wait for the lock, and `operation_timeout_secs` bounds every connection and
+statement — connect, build, clone, drop. `create_migrated_scratch_db` and
+`ensure_migrated_template_db` expose both knobs (both default to 120 s);
+`drop_template_db` exposes both with shorter teardown defaults
+(`lock_timeout_secs=60.0`, `operation_timeout_secs=30.0`), and
+`drop_scratch_db` takes no lock and exposes only `operation_timeout_secs`.
+Because the lock wait runs as a statement on the admin connection, the
+effective wait bound is `min(lock_timeout_secs, operation_timeout_secs)`: a
+slow-migration build that raises `operation_timeout_secs` does not extend the
+lock wait, and a caller that wants to fail fast on contention lowers
+`lock_timeout_secs` on its own.
 
 ### Reuse, pruning, and WAL volume
 

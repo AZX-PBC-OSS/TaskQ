@@ -13,9 +13,12 @@ schema_migrations intact.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from contextlib import AsyncExitStack
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import asyncpg
 import pytest
@@ -31,13 +34,10 @@ from taskq.testing.pg import (
     seed_actors,
     truncate_schema,
 )
-from taskq.testing.template import (
-    drop_scratch_db,
-    drop_template_db,
-    ensure_migrated_template_db,
-)
+from taskq.testing.template import drop_scratch_db, drop_template_db
 from tests.conftest import (
     _PG_TEMPLATE_SCHEMA,  # pyright: ignore[reportPrivateUsage]  # Why: the conftest's pre-migrated schema name is the contract under test; mirrors the conftest imports above.
+    _PG_TEMPLATE_TOUCHED_FILENAME,  # pyright: ignore[reportPrivateUsage]  # Why: the claim/drop race test arranges an invocation that actually used its template.
     _claim_invocation_template,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra helper under test; mirrors the conftest imports above.
     _create_module_db_from_template,  # pyright: ignore[reportPrivateUsage]  # Why: stale module-database recovery is the fixture contract under test.
     _external_pg_container,  # pyright: ignore[reportPrivateUsage]  # Why: the external-cluster container used under test; mirrors the conftest imports above.
@@ -46,6 +46,7 @@ from tests.conftest import (
     _release_invocation_template,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra teardown helper under test; mirrors the conftest imports above.
     _run_on_private_loop,  # pyright: ignore[reportPrivateUsage]  # Why: the synchronous fixture bridge's active-loop and timeout contract is under test.
 )
+from tests.conftest import pg_dsn as pg_dsn_fixture
 
 _MOD_SEEN: set[str] = set()
 _REDIS_DB_SEEN: set[str] = set()
@@ -280,24 +281,25 @@ async def test_external_cluster_teardown_drops_only_the_invocation_template(
     # Why unique: a persistent template is cluster-global, so a fixed name would
     # collide with a concurrent run against the same external cluster.
     downstream_tpl = f"tq_tpl_{new_base62()}"
+    scratch_name = f"tq_external_{new_base62()}".lower()
 
     await _create_sealed_template_database(pg_dsn, downstream_tpl)
     try:
         with _external_pg_container(pg_dsn, state_dir) as container:
             assert container.get_connection_url() == pg_dsn
-            await ensure_migrated_template_db(
-                pg_dsn, schema=_PG_TEMPLATE_SCHEMA, seed_default_actors=True, prefix=prefix
-            )
+            _create_module_db_from_template(pg_dsn, scratch_name, state_dir)
             # A second claim stands in for a sibling xdist worker still holding
             # the invocation's template when this worker exits.
             _claim_invocation_template(state_dir)
 
         assert await _database_mark(pg_dsn, tpl_db) == (True, False)
+        await drop_scratch_db(pg_dsn, scratch_name)
 
         assert _release_invocation_template(pg_dsn, state_dir, tpl_db) is True
         assert await _database_mark(pg_dsn, tpl_db) is None
         assert await _database_mark(pg_dsn, downstream_tpl) == (True, False)
     finally:
+        await drop_scratch_db(pg_dsn, scratch_name)
         await drop_template_db(pg_dsn, tpl_db, expected_prefix=prefix)
         await drop_template_db(pg_dsn, downstream_tpl)
 
@@ -313,6 +315,7 @@ def test_external_cluster_teardown_serializes_a_concurrent_new_holder(
     """
     state_dir = tmp_path / "invocation"
     state_dir.mkdir()
+    (state_dir / _PG_TEMPLATE_TOUCHED_FILENAME).touch()
     claim_entered = threading.Event()
     finish_claimant = threading.Event()
     claimant_threads: list[threading.Thread] = []
@@ -360,6 +363,49 @@ async def test_sync_database_bridge_times_out_with_the_caller_loop_active() -> N
             timeout_secs=0.01,
             what="module database setup",
         )
+
+
+def test_raw_pg_dsn_supports_socket_setup_and_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw blank-database module keeps the external socket-DSN contract.
+
+    Template clones deliberately require a network host, but a module that only
+    requests ``pg_dsn`` has always used the driver directly for both creation
+    and deletion; teardown must not impose the template helper's DSN policy.
+    """
+    socket_dsn = "postgresql://taskq:taskq@/taskq?host=/tmp/taskq-test-socket"
+    statements: list[str] = []
+
+    class _AdminConnection:
+        async def execute(self, statement: str) -> None:
+            statements.append(statement)
+
+        async def close(self) -> None:
+            return None
+
+    async def _connect(*_args: object, **_kwargs: object) -> _AdminConnection:
+        return _AdminConnection()
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    request = SimpleNamespace(
+        module=SimpleNamespace(__name__="tests.test_raw_socket_database"),
+        session=SimpleNamespace(items=[]),
+        node=SimpleNamespace(stash={}),
+    )
+    fixture = inspect.unwrap(pg_dsn_fixture)
+    state_dir = tmp_path / "raw-socket-invocation"
+    state_dir.mkdir()
+    isolated_factory = SimpleNamespace(getbasetemp=lambda: state_dir)
+    with _external_pg_container(socket_dsn, state_dir) as container:
+        lifecycle = fixture(container, request, isolated_factory)
+
+        module_dsn = next(lifecycle)
+        assert urlsplit(module_dsn).path != "/taskq"
+        with pytest.raises(StopIteration):
+            next(lifecycle)
+
+    assert [statement.split()[0] for statement in statements] == ["DROP", "CREATE", "DROP"]
 
 
 # ── module_redis_url is module-scoped ──────────────────────────

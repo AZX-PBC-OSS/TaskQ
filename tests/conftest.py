@@ -1372,6 +1372,7 @@ _INVOCATION_TEMPLATE_TOKEN_CHARS = 8
 #: Serialises an external worker's claim with the last holder's release+drop.
 #: Template builds and clone retries stay in ``taskq.testing.template``.
 _PG_TEMPLATE_LOCK_FILENAME = "pg_template.lock"
+_PG_TEMPLATE_TOUCHED_FILENAME = "pg_template.touched"
 
 #: Set on the module node's stash by ``pg_dsn`` as ``(module_dsn, schema_name)``
 #: when the module's database was cloned from the pre-migrated template DB.
@@ -1438,6 +1439,11 @@ def _release_invocation_template(base_dsn: str, state_dir: Path, tpl_db: str) ->
     """
     if not release_container_holders((_template_holder_key(tpl_db),), state_dir=state_dir):
         return False
+    touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
+    if not touched_path.exists():
+        # A raw-only run never acquired a template. In particular, its supported
+        # socket DSN must not reach the template helper's network-only validation.
+        return True
     _run_on_private_loop(
         lambda: drop_template_db(
             base_dsn, tpl_db, expected_prefix=_invocation_template_prefix(state_dir)
@@ -1445,6 +1451,7 @@ def _release_invocation_template(base_dsn: str, state_dir: Path, tpl_db: str) ->
         timeout_secs=_PG_OPERATION_TIMEOUT_SECS,
         what=f"template database teardown for {tpl_db!r}",
     )
+    touched_path.unlink(missing_ok=True)
     return True
 
 
@@ -1500,6 +1507,9 @@ def _create_module_db_from_template(base_dsn: str, db_name: str, state_dir: Path
     """
     prefix = _invocation_template_prefix(state_dir)
     protected_prefixes = (DEFAULT_TEMPLATE_PREFIX, prefix)
+    # Record intent before building so the last external worker cleans up even
+    # if the build is interrupted; raw-only runs have no template to prune.
+    (state_dir / _PG_TEMPLATE_TOUCHED_FILENAME).touch()
 
     async def _setup() -> str:
         await drop_scratch_db(base_dsn, db_name, protected_prefixes=protected_prefixes)
@@ -1554,7 +1564,8 @@ def pg_dsn(
     db_name = _module_db_name(request)
     state_dir = invocation_state_dir(tmp_path_factory)
 
-    if _module_uses_pg_schema(request):
+    use_template = _module_uses_pg_schema(request)
+    if use_template:
         module_dsn = _create_module_db_from_template(base_dsn, db_name, state_dir)
         request.node.stash[_PG_TEMPLATE_SCHEMA_KEY] = (module_dsn, _PG_TEMPLATE_SCHEMA)
     else:
@@ -1569,7 +1580,12 @@ def pg_dsn(
     finally:
         if _PG_TEMPLATE_SCHEMA_KEY in request.node.stash:
             del request.node.stash[_PG_TEMPLATE_SCHEMA_KEY]
-        _drop_module_db(base_dsn, db_name, state_dir)
+        if use_template:
+            _drop_module_db(base_dsn, db_name, state_dir)
+        else:
+            # Raw blank databases retain socket-DSN support; only the template
+            # lifecycle requires the helper's network-only administrative DSN.
+            _pg_admin(base_dsn, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
 
 
 def _clear_workflow_schema_caches(schema: str) -> None:
