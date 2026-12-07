@@ -101,7 +101,11 @@ _FUNCTION_CONTRACTS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
     "fetch_cron_ledger": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
     "fetch_stranded_jobs": (
         ("conn",),
-        {"schema": _NO_DEFAULT, "worker_liveness_seconds": _NO_DEFAULT},
+        {
+            "schema": _NO_DEFAULT,
+            "worker_liveness_seconds": _NO_DEFAULT,
+            "workflows_enabled": True,
+        },
     ),
 }
 
@@ -203,6 +207,17 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("stamp_unresolved_cnt", "int8"),
         ("stamp_unresolved_flow_ids", "text[]"),
     ],
+    "fetch_stranded_jobs(workflows_enabled=False)": [
+        ("actor", "text"),
+        ("cnt", "int8"),
+        ("no_actor_config_cnt", "int8"),
+        ("unserved_queue_cnt", "int8"),
+        ("unserved_queues", "text[]"),
+        ("workflow_root_missing_cnt", "int8"),
+        ("root_missing_flow_ids", "text[]"),
+        ("stamp_unresolved_cnt", "int8"),
+        ("stamp_unresolved_flow_ids", "text[]"),
+    ],
 }
 
 
@@ -219,6 +234,9 @@ def _render_statements(schema: str) -> dict[str, str]:
         "fetch_drain_estimates": m._build_drain_sql(schema),  # pyright: ignore[reportPrivateUsage]
         "fetch_cron_ledger": _build_cron_ledger_sql(schema),
         "fetch_stranded_jobs": m._STRANDED_JOBS_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
+        "fetch_stranded_jobs(workflows_enabled=False)": m._STRANDED_JOBS_CORE_SQL.format(
+            schema=schema
+        ),  # pyright: ignore[reportPrivateUsage]
     }
 
 

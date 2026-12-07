@@ -28,6 +28,7 @@ from asyncpg.connect_utils import (
 )
 
 from taskq.auth import (
+    DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     LEASE_RELOAD_FRACTION,
     PgCredential,
     PgCredentialProvider,
@@ -1547,3 +1548,528 @@ async def test_password_callable_failure_never_ships_an_opaque_body_token(
     own_output = capsys.readouterr().err
     assert token not in own_output
     assert "hunter2" not in own_output
+
+
+# ---- static_username, RedisCredential.lease_duration, reset=, acquisition timeout ----
+
+
+def test_pg_credential_rejects_static_username_without_username() -> None:
+    """static_username=True is meaningless without a username and fails fast."""
+    with pytest.raises(ValueError, match="static_username"):
+        PgCredential(password="tok", username=None, static_username=True)
+
+
+@pytest.mark.parametrize(
+    "bad_duration",
+    [0, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf")],
+)
+def test_credential_carriers_reject_invalid_lease_duration(bad_duration: Any) -> None:
+    """Both PgCredential and RedisCredential reject non-positive, boolean, and non-finite leases."""
+    with pytest.raises(ValueError, match="lease_duration"):
+        PgCredential(password="pw", username="u", lease_duration=bad_duration)
+    with pytest.raises(ValueError, match="lease_duration"):
+        RedisCredential(username="u", password="pw", lease_duration=bad_duration)
+
+
+def test_redis_credential_accepts_optional_positive_lease_duration() -> None:
+    """RedisCredential defaults lease_duration to None and preserves positive values."""
+    assert RedisCredential(username="u", password="p").lease_duration is None
+    with_lease = RedisCredential(username="u", password="p", lease_duration=1800)
+    assert with_lease.lease_duration == 1800
+
+
+async def test_static_username_sets_user_refreshes_per_connection_without_pin_warning() -> None:
+    """A static_username=True credential (Entra UAMI) sets user= on asyncpg,
+    re-fetches tokens per physical connection, and does not trigger pinned-pair
+    reload warnings or mark ReloadSchedule.pins_pair."""
+
+    class _StaticUserRotatingProvider:
+        def __init__(self) -> None:
+            self.token = "uami-tok-1"
+            self.calls = 0
+
+        async def get_pg_credential(self) -> PgCredential:
+            self.calls += 1
+            return PgCredential(
+                password=self.token,
+                username="my-app-uami",
+                static_username=True,
+            )
+
+    provider = _StaticUserRotatingProvider()
+    schedule = ReloadSchedule()
+    factory = make_pg_pool_factory(
+        "postgresql://ignored@host:5432/db",
+        provider,
+        reload_schedule=schedule,
+    )
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create,
+    ):
+        await factory()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["user"] == "my-app-uami"
+    assert schedule.pins_pair is False
+    assert schedule.interval is None
+    warnings, derived = _lease_events(captured)
+    assert warnings == []
+    assert derived == []
+
+    password_arg = call_kwargs["password"]
+    assert await _pw(password_arg) == "uami-tok-1"
+    provider.token = "uami-tok-2"
+    assert await _pw(password_arg) == "uami-tok-2"
+    assert provider.calls == 3
+
+
+async def test_static_username_dedicated_conn_refreshes_per_connection() -> None:
+    """Dedicated connections with static_username=True pass user= and refresh tokens."""
+
+    class _StaticUserRotatingProvider:
+        def __init__(self) -> None:
+            self.token = "conn-uami-1"
+
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(
+                password=self.token,
+                username="my-app-uami",
+                static_username=True,
+            )
+
+    provider = _StaticUserRotatingProvider()
+    schedule = ReloadSchedule()
+    factory = make_dedicated_conn_factory(
+        "postgresql://ignored@host:5432/db",
+        provider,
+        reload_schedule=schedule,
+    )
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())) as mock_connect,
+    ):
+        await factory()
+
+    call_kwargs = mock_connect.call_args.kwargs
+    assert call_kwargs["user"] == "my-app-uami"
+    warnings, derived = _lease_events(captured)
+    assert warnings == []
+    assert derived == []
+    assert schedule.pins_pair is False
+
+    provider.token = "conn-uami-2"
+    assert await _pw(call_kwargs["password"]) == "conn-uami-2"
+
+
+async def test_static_username_fails_closed_when_refreshed_username_changes() -> None:
+    """If a static_username=True provider later returns a different principal name,
+    the password callable fails closed rather than sending principal B's token
+    under principal A's user=, and never logs the token."""
+
+    class _DriftingPrincipalProvider:
+        def __init__(self) -> None:
+            self.username = "principal-a"
+            self.token = "secret-token-principal-a"
+
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(
+                password=self.token,
+                username=self.username,
+                static_username=True,
+            )
+
+    provider = _DriftingPrincipalProvider()
+    factory = make_pg_pool_factory("postgresql://ignored@host:5432/db", provider)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    password_arg = mock_create.call_args.kwargs["password"]
+    assert await _pw(password_arg) == "secret-token-principal-a"
+
+    provider.username = "principal-b"
+    provider.token = "secret-token-principal-b-DO-NOT-LOG"
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(RuntimeError, match=r"principal-a.*principal-b"),
+    ):
+        await _pw(password_arg)
+
+    entry = next(log for log in captured if log["event"] == "pg-credential-username-changed")
+    assert entry["role"] == "pool"
+    assert entry["pinned_username"] == "principal-a"
+    assert entry["refreshed_username"] == "principal-b"
+    assert "secret-token-principal-b-DO-NOT-LOG" not in repr(entry)
+
+
+async def test_third_party_credential_without_static_username_attr_still_pins_pair() -> None:
+    """A structurally compatible credential lacking static_username keeps pair-pinning."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _LegacyShapeCredential:
+        password: str
+        username: str | None = None
+        lease_duration: float | None = None
+
+    class _LegacyProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_pg_credential(self) -> Any:
+            self.calls += 1
+            return _LegacyShapeCredential(
+                password=f"pw-{self.calls}",
+                username=f"user-{self.calls}",
+                lease_duration=600,
+            )
+
+    provider = _LegacyProvider()
+    schedule = ReloadSchedule()
+    factory = make_pg_pool_factory(
+        "postgresql://ignored@host:5432/db",
+        provider,
+        reload_schedule=schedule,
+    )
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["user"] == "user-1"
+    assert await _pw(call_kwargs["password"]) == "pw-1"
+    assert provider.calls == 1
+    assert schedule.pins_pair is True
+    assert schedule.interval == 300.0
+
+
+async def test_make_pg_pool_factory_forwards_reset_verbatim_and_survives_reloads() -> None:
+    """reset= reaches asyncpg.create_pool verbatim on initial build and every reload."""
+    provider = _FakePgProvider(password="tok")
+
+    async def reset(conn: Any) -> None:
+        await conn.execute(f"{conn.get_reset_query()}\nSET search_path TO app, public")
+
+    factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider, reset=reset)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+        await factory()
+
+    assert mock_create.await_count == 2
+    for call in mock_create.call_args_list:
+        assert call.kwargs["reset"] is reset
+
+
+async def test_make_pg_pool_factory_omits_reset_when_not_provided() -> None:
+    """Without reset=, no reset kwarg reaches create_pool so asyncpg uses default reset."""
+    provider = _FakePgProvider(password="tok")
+    factory = make_pg_pool_factory("postgresql://user@host:5432/db", provider)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create:
+        await factory()
+
+    assert "reset" not in mock_create.call_args.kwargs
+
+
+async def test_make_redis_client_factory_enforces_acquisition_timeout() -> None:
+    """A stalled custom RedisCredentialProvider times out cleanly instead of hanging reconnects."""
+    never_set = asyncio.Event()
+
+    class _HangingRedisProvider:
+        async def get_redis_credential(self) -> RedisCredential:
+            await never_set.wait()
+            return RedisCredential(username="u", password="p")
+
+    factory = make_redis_client_factory(
+        "rediss://cache.test.invalid:6380/0",
+        _HangingRedisProvider(),
+        acquisition_timeout=0.05,
+    )
+    with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url:
+        await factory()
+
+    adapter = mock_from_url.call_args.kwargs["credential_provider"]
+    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
+        await adapter.get_credentials_async()
+
+    entry = next(log for log in captured if log["event"] == "redis-credential-fetch-timed-out")
+    assert entry["timeout_s"] == 0.05
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, -0.1, True, False, float("nan"), float("inf"), float("-inf")],
+)
+def test_make_redis_client_factory_rejects_invalid_acquisition_timeout(bad_timeout: Any) -> None:
+    """Invalid acquisition_timeout values fail fast at factory construction."""
+    assert DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS == 30.0
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        make_redis_client_factory(
+            "rediss://cache.test.invalid:6380/0",
+            _FakeRedisProvider(),
+            acquisition_timeout=bad_timeout,
+        )
+
+
+@pytest.mark.parametrize(
+    ("url", "expect_keepalive"),
+    [
+        ("redis://cache.test.invalid:6379/0", True),
+        ("rediss://cache.test.invalid:6380/0", True),
+        ("unix:///var/run/redis/redis.sock", False),
+    ],
+    ids=["redis", "rediss", "unix"],
+)
+async def test_make_redis_client_factory_applies_shared_resilience_defaults(
+    url: str,
+    expect_keepalive: bool,
+) -> None:
+    """Credential-provider Redis factories inherit TaskQ's shared resilience defaults
+    with a fresh Retry and retry_on_error list on every reload call."""
+    from redis.asyncio import Connection, SSLConnection, UnixDomainSocketConnection
+    from redis.asyncio.retry import Retry
+    from redis.backoff import ExponentialBackoff
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    from taskq._redis_client import (
+        HEALTH_CHECK_INTERVAL_SECS,
+        RETRY_BACKOFF_BASE_SECS,
+        RETRY_BACKOFF_CAP_SECS,
+        RETRY_RETRIES,
+        SOCKET_CONNECT_TIMEOUT_SECS,
+        SOCKET_TIMEOUT_SECS,
+    )
+
+    provider = _FakeRedisProvider()
+    factory = make_redis_client_factory(url, provider)
+
+    first = await factory()
+    second = await factory()
+    try:
+        first_kwargs = first.connection_pool.connection_kwargs
+        second_kwargs = second.connection_pool.connection_kwargs
+
+        for kwargs in (first_kwargs, second_kwargs):
+            assert kwargs["decode_responses"] is False
+            assert kwargs["health_check_interval"] == HEALTH_CHECK_INTERVAL_SECS == 30.0
+            assert kwargs["socket_timeout"] == SOCKET_TIMEOUT_SECS == 5.0
+            assert kwargs["socket_connect_timeout"] == SOCKET_CONNECT_TIMEOUT_SECS == 5.0
+            if expect_keepalive:
+                assert kwargs["socket_keepalive"] is True
+            else:
+                assert "socket_keepalive" not in kwargs
+
+            retry = kwargs["retry"]
+            assert isinstance(retry, Retry)
+            assert retry.get_retries() == RETRY_RETRIES == 1
+            backoff = retry._backoff  # pyright: ignore[reportPrivateUsage]  # Why: redis-py exposes no public accessor for the retry backoff configuration.
+            assert isinstance(backoff, ExponentialBackoff)
+            assert backoff._cap == RETRY_BACKOFF_CAP_SECS == 0.1  # pyright: ignore[reportPrivateUsage]  # Why: redis-py exposes no public accessor for backoff cap.
+            assert backoff._base == RETRY_BACKOFF_BASE_SECS == 0.02  # pyright: ignore[reportPrivateUsage]  # Why: redis-py exposes no public accessor for backoff base.
+            assert set(kwargs["retry_on_error"]) == {RedisConnectionError, RedisTimeoutError}
+
+        assert first_kwargs["retry"] is not second_kwargs["retry"]
+        assert first_kwargs["retry_on_error"] is not second_kwargs["retry_on_error"]
+
+        conn_cls = first.connection_pool.connection_class
+        if url.startswith("rediss://"):
+            assert issubclass(conn_cls, SSLConnection)
+        elif url.startswith("unix://"):
+            assert issubclass(conn_cls, UnixDomainSocketConnection)
+        else:
+            assert issubclass(conn_cls, Connection)
+            assert not issubclass(conn_cls, SSLConnection)
+            assert not issubclass(conn_cls, UnixDomainSocketConnection)
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_make_redis_client_factory_caller_overrides_without_mutating_kwargs() -> None:
+    """Caller kwargs override resilience defaults cleanly across reloads without mutation."""
+    from redis.asyncio import SSLConnection
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    custom_retry = Retry(NoBackoff(), retries=3)
+    custom_errors = [RedisTimeoutError]
+    caller_kwargs: dict[str, Any] = {
+        "decode_responses": True,
+        "health_check_interval": 15.0,
+        "socket_timeout": 12.0,
+        "socket_connect_timeout": 8.0,
+        "socket_keepalive": False,
+        "retry": custom_retry,
+        "retry_on_error": custom_errors,
+    }
+    snapshot = dict(caller_kwargs)
+
+    provider = _FakeRedisProvider()
+    factory = make_redis_client_factory(
+        "rediss://cache.test.invalid:6380/0",
+        provider,
+        **caller_kwargs,
+    )
+
+    first = await factory()
+    second = await factory()
+    try:
+        assert caller_kwargs == snapshot
+        for client in (first, second):
+            assert issubclass(client.connection_pool.connection_class, SSLConnection)
+            kwargs = client.connection_pool.connection_kwargs
+            assert kwargs["decode_responses"] is True
+            assert kwargs["health_check_interval"] == 15.0
+            assert kwargs["socket_timeout"] == 12.0
+            assert kwargs["socket_connect_timeout"] == 8.0
+            assert kwargs["socket_keepalive"] is False
+            assert kwargs["retry"] is custom_retry
+            assert kwargs["retry_on_error"] is custom_errors
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+@pytest.mark.parametrize(
+    ("url", "protocol", "expected_protocol", "expect_in_kwargs"),
+    [
+        ("rediss://cache.test.invalid:6380/0", None, None, False),
+        ("rediss://cache.test.invalid:6380/0?protocol=2", None, 2, False),
+        ("rediss://cache.test.invalid:6380/0", 2, 2, True),
+        ("rediss://cache.test.invalid:6380/0", 3, 3, True),
+    ],
+    ids=["default_none", "url_query_preserved", "explicit_resp2", "explicit_resp3"],
+)
+async def test_make_redis_client_factory_protocol_handling(
+    url: str,
+    protocol: int | None,
+    expected_protocol: int | None,
+    expect_in_kwargs: bool,
+) -> None:
+    """make_redis_client_factory supports protocol=2|3|None and preserves URL query when None."""
+    factory = make_redis_client_factory(url, _FakeRedisProvider(), protocol=protocol)
+    client = await factory()
+    try:
+        kwargs = client.connection_pool.connection_kwargs
+        if expected_protocol is None:
+            assert "protocol" not in kwargs
+        else:
+            if expect_in_kwargs:
+                assert kwargs["protocol"] == expected_protocol
+            conn = client.connection_pool.make_connection()
+            assert conn.protocol == expected_protocol
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("url", ["rediss://cache.test.invalid:6380/0", None], ids=["url", "none"])
+@pytest.mark.parametrize("invalid", [True, False, 0, 1, 4, -1, 2.0, "2"])
+def test_make_redis_client_factory_rejects_invalid_protocol_eagerly(
+    url: str | None,
+    invalid: object,
+) -> None:
+    """Invalid protocol values raise ValueError eagerly at factory creation even when url=None."""
+    with pytest.raises(ValueError, match="redis protocol"):
+        make_redis_client_factory(
+            url,
+            _FakeRedisProvider(),
+            protocol=invalid,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("redis_protocol", [None, 2, 3], ids=["unset", "resp2", "resp3"])
+async def test_build_worker_connections_forwards_redis_protocol(
+    redis_protocol: int | None,
+) -> None:
+    """build_worker_connections forwards settings.redis_protocol to make_redis_client_factory."""
+    from taskq.auth import build_worker_connections
+    from taskq.settings import WorkerSettings
+
+    env: dict[str, str] = {
+        "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq",
+        "TASKQ_REDIS_URL": "rediss://cache.test.invalid:6380/0",
+    }
+    if redis_protocol is not None:
+        env["TASKQ_REDIS_PROTOCOL"] = str(redis_protocol)
+    settings = WorkerSettings.load_from_dict(env)
+
+    connections = build_worker_connections(settings, redis_provider=_FakeRedisProvider())
+    assert connections.redis_client_factory is not None
+    client = await connections.redis_client_factory()
+    try:
+        kwargs = client.connection_pool.connection_kwargs
+        if redis_protocol is None:
+            assert "protocol" not in kwargs
+        else:
+            assert kwargs["protocol"] == redis_protocol
+            assert client.connection_pool.make_connection().protocol == redis_protocol
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_make_redis_client_factory_live_acl_auth_and_pubsub_resp2(
+    private_redis_url: str,
+) -> None:
+    """Real Redis/Dragonfly integration: temporary ACL user authenticates via
+    make_redis_client_factory with RESP2, passes PING, and completes pubsub."""
+    import redis.asyncio as redis_async
+
+    from taskq._ids import new_base62
+
+    username = f"taskq_acl_{new_base62(8).lower()}"
+    password = f"pw_{new_base62(16)}"
+
+    admin = redis_async.from_url(private_redis_url, decode_responses=False)
+    client: Any = None
+    try:
+        await admin.execute_command(
+            "ACL",
+            "SETUSER",
+            username,
+            "on",
+            f">{password}",
+            "~*",
+            "&*",
+            "+@all",
+        )
+        provider = _FakeRedisProvider(username=username, password=password)
+        factory = make_redis_client_factory(private_redis_url, provider, protocol=2)
+        client = await factory()
+
+        assert await client.ping() is True
+        assert provider.calls >= 1
+
+        conn = await client.connection_pool.get_connection()
+        try:
+            assert conn.protocol == 2
+        finally:
+            await client.connection_pool.release(conn)
+
+        channel = f"taskq:test:auth:resp2:{new_base62(8)}"
+        pubsub = client.pubsub()
+        try:
+            await pubsub.subscribe(channel)
+            receivers = await client.publish(channel, b"acl-resp2-payload")
+            assert receivers >= 1
+            received: dict[str, Any] | None = None
+            async with asyncio.timeout(2.0):
+                async for msg in pubsub.listen():
+                    if msg.get("type") == "message":
+                        received = msg
+                        break
+            assert received is not None
+            assert received["data"] == b"acl-resp2-payload"
+        finally:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+    finally:
+        if client is not None:
+            await client.aclose()
+        await admin.aclose()

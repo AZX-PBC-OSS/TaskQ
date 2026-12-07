@@ -440,7 +440,10 @@ class JobsClient:
             from taskq._redis_client import build_redis_client
 
             try:
-                client = build_redis_client(str(settings.redis_url))
+                client = build_redis_client(
+                    str(settings.redis_url),
+                    protocol=settings.redis_protocol,
+                )
             except ImportError as exc:
                 raise ImportError(
                     "redis_url is configured but the [redis] extra is not installed. "
@@ -519,6 +522,7 @@ class JobsClient:
         span_id: str | None = None,
         metadata: dict[str, object] | None = None,
         tags: list[str] | None = None,
+        connection: "asyncpg.Connection | None" = None,
     ) -> JobHandle[R]:
         """Enqueue a job for the given actor and return a typed handle.
 
@@ -667,6 +671,47 @@ class JobsClient:
           flag: their queues are the items' actors' own declared routes,
           the thing registration populates; use single enqueues for
           dynamic names.
+
+        **connection (transactional enqueue):**
+
+        - When ``connection`` is supplied, the job row is inserted on that
+          caller-owned ``asyncpg.Connection`` via
+          :meth:`~taskq.backend._protocol.Backend.enqueue_with_conn`
+          instead of checking out a connection from the backend pool.
+
+        - Inside a caller-managed ``async with conn.transaction():`` block,
+          the job INSERT commits or rolls back atomically with the
+          caller's domain writes. The PostgreSQL INSERT trigger's wake
+          ``NOTIFY`` is transactional: listeners receive the notification
+          only after the outer transaction commits, and receive nothing if
+          it rolls back.
+
+        - Transaction-scoped advisory locks (``unique_for`` and
+          ``max_pending``) span the caller's open transaction until its
+          commit or rollback; keep transactional enqueues short to avoid
+          holding advisory locks across slow I/O.
+
+        - ``singleton`` collisions (``SingletonCollisionError``) and
+          bounded ``idempotency_key`` speculative-lock timeouts
+          (``IdempotencyKeyLockTimeoutError``) execute inside a PostgreSQL
+          savepoint when ``connection`` is already in a transaction, so a
+          caught refusal rolls back only the savepoint and leaves the
+          outer transaction usable. Cross-actor
+          ``IdempotencyKeyActorMismatchError`` is raised after the
+          ``ON CONFLICT`` lookup and likewise preserves the outer
+          transaction.
+
+        - When ``connection`` is passed outside an open transaction
+          (``not conn.is_in_transaction()``), plain enqueues autocommit
+          directly on ``connection`` and transaction-scoped preflight arms
+          (``max_pending``, ``unique_for``) open a short internal
+          transaction on ``connection`` for the duration of the check and
+          INSERT.
+
+        - :class:`~taskq.testing.in_memory.InMemoryBackend` accepts
+          ``connection`` through ``enqueue_with_conn`` with full dedup,
+          singleton, and mismatch parity (without simulating SQL
+          transaction rollback).
         """
         resolved_queue = queue if queue is not None else ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
@@ -731,7 +776,10 @@ class JobsClient:
                     actor=ref.name, queue=ref.queue, unique_for=args.unique_for
                 )
             with self._translate_schema_errors():
-                row = await self._backend.enqueue(args)
+                if connection is not None:
+                    row = await self._backend.enqueue_with_conn(connection, args)
+                else:
+                    row = await self._backend.enqueue(args)
 
         if row.id == args.id:
             logger.debug(

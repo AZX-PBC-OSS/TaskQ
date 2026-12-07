@@ -1167,6 +1167,7 @@ async def prune_terminal_jobs(
     drain_gate: Callable[[], bool] | None = None,
     statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     sizer: SweepBatchSizer | None = None,
+    workflows_enabled: bool = True,
 ) -> PruneResult:
     """Archive-and-delete terminal jobs past their retention, one bounded,
     self-committing batch at a time.
@@ -1216,8 +1217,14 @@ async def prune_terminal_jobs(
     for status in TERMINAL_STATUSES:
         retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
         cutoffs[status] = db_now - retention
-        candidate_sql = _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
-        write_sql = _ARCHIVE_CTE_SQL.format(schema=schema)
+        candidate_sql = (
+            _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
+            if workflows_enabled
+            else _unguarded_candidate_sql(schema)
+        )
+        write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
+            schema=schema
+        )
 
         while True:
             if drain_gate is not None and not drain_gate():
@@ -1291,8 +1298,14 @@ async def prune_terminal_jobs(
 
     if actor_overrides:
         for actor_name, actor_retention in actor_overrides.items():
-            candidate_sql = _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
-            write_sql = _ARCHIVE_CTE_SQL.format(schema=schema)
+            candidate_sql = (
+                _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
+                if workflows_enabled
+                else _unguarded_candidate_actor_sql(schema)
+            )
+            write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
+                schema=schema
+            )
             for status in TERMINAL_STATUSES:
                 if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
                     continue

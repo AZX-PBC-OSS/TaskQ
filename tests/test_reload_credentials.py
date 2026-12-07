@@ -1027,3 +1027,213 @@ async def test_sighup_sets_reload_event() -> None:
     for sig in (_signal.SIGTERM, _signal.SIGINT, _signal.SIGHUP):
         with contextlib.suppress(NotImplementedError):
             loop.remove_signal_handler(sig)
+
+
+# ── Reload coordinator: Redis DI LoopScope refresh ─────────────────────
+
+
+async def _bootstrap_loop_scope_with_redis(redis_client: object | None) -> Any:
+    """Bootstrap a LoopScope with an optional LOOP-scope redis.asyncio.Redis value."""
+    import redis.asyncio as redis_async
+
+    from taskq._di.registry import ProviderRegistry
+    from taskq._di.scope import Scope
+    from taskq._di.scopes import LoopScope, ProcessScope
+
+    async def _stub_resolver(func: object, **kw: object) -> dict[str, object]:
+        return {}
+
+    registry = ProviderRegistry()
+    if redis_client is not None:
+        registry.register_value(redis_async.Redis, Scope.LOOP, redis_client)
+    loop_scope = LoopScope(resolver=_stub_resolver)  # type: ignore[arg-type]
+    await loop_scope.bootstrap(registry, ProcessScope(resolver=_stub_resolver))  # type: ignore[arg-type]
+    return loop_scope
+
+
+async def test_coordinator_refreshes_di_redis_client_after_reload() -> None:
+    """After a Redis credential rotation, _reload_coordinator_loop refreshes
+    loop_scope.get(redis.asyncio.Redis) when refresh_redis_client_di=True."""
+    import redis.asyncio as redis_async
+    import structlog.testing
+
+    from taskq.worker._bootstrap import _reload_coordinator_loop
+
+    settings = _make_settings()
+    old_redis_aclosed = asyncio.Event()
+    old_redis = MagicMock()
+    old_redis.aclose = AsyncMock(side_effect=lambda: old_redis_aclosed.set())
+    new_redis = MagicMock()
+    new_redis.aclose = AsyncMock()
+    redis_fakes = [old_redis, new_redis]
+    idx = 0
+
+    async def redis_factory() -> Any:
+        nonlocal idx
+        client = redis_fakes[idx]
+        idx += 1
+        return client
+
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+        redis_client_factory=redis_factory,
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with open_worker_deps(settings, connections=conns) as deps:
+            loop_scope = await _bootstrap_loop_scope_with_redis(deps.redis_client)
+            assert loop_scope.get(redis_async.Redis) is old_redis
+            shutdown = asyncio.Event()
+            task = asyncio.create_task(
+                _reload_coordinator_loop(
+                    deps,
+                    shutdown,
+                    loop_scope=loop_scope,
+                    refresh_redis_client_di=True,
+                )
+            )
+            try:
+                deps.request_reload()
+                await wait_for(
+                    old_redis_aclosed,
+                    timeout=5.0,
+                    description="the reload's background drain closing old_redis",
+                )
+                assert deps.redis_client is new_redis
+                assert loop_scope.get(redis_async.Redis) is new_redis
+            finally:
+                shutdown.set()
+                await asyncio.wait_for(task, timeout=2.0)
+                await loop_scope.shutdown()
+            # LoopScope teardown must not close the value-registered client;
+            # open_worker_deps remains the sole teardown owner.
+            new_redis.aclose.assert_not_awaited()
+
+    old_redis.aclose.assert_awaited_once()
+    new_redis.aclose.assert_awaited_once()
+    refreshed_events = [e for e in logs if e.get("event") == "di-redis-client-refreshed"]
+    assert len(refreshed_events) == 1
+    assert refreshed_events[0].get("log_level") == "info"
+    assert set(refreshed_events[0].keys()) <= {"event", "log_level"}
+
+
+async def test_coordinator_leaves_user_redis_di_provider_untouched_when_flag_off() -> None:
+    """When the user registered their own redis.asyncio.Redis DI provider
+    (refresh_redis_client_di=False), rotating deps.redis_client must not
+    overwrite the LoopScope cache entry."""
+    import redis.asyncio as redis_async
+
+    from taskq.worker._bootstrap import _reload_coordinator_loop
+
+    settings = _make_settings()
+    old_redis_aclosed = asyncio.Event()
+    old_redis = MagicMock()
+    old_redis.aclose = AsyncMock(side_effect=lambda: old_redis_aclosed.set())
+    new_redis = MagicMock()
+    new_redis.aclose = AsyncMock()
+    user_redis = MagicMock()
+    redis_fakes = [old_redis, new_redis]
+    idx = 0
+
+    async def redis_factory() -> Any:
+        nonlocal idx
+        client = redis_fakes[idx]
+        idx += 1
+        return client
+
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+        redis_client_factory=redis_factory,
+    )
+    async with open_worker_deps(settings, connections=conns) as deps:
+        loop_scope = await _bootstrap_loop_scope_with_redis(user_redis)
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(
+            _reload_coordinator_loop(
+                deps,
+                shutdown,
+                loop_scope=loop_scope,
+                refresh_redis_client_di=False,
+            )
+        )
+        try:
+            deps.request_reload()
+            await wait_for(
+                old_redis_aclosed,
+                timeout=5.0,
+                description="the reload's background drain closing old_redis",
+            )
+            assert deps.redis_client is new_redis
+            assert loop_scope.get(redis_async.Redis) is user_redis
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=2.0)
+            await loop_scope.shutdown()
+
+
+async def test_coordinator_warns_when_redis_client_not_cached_in_loop_scope() -> None:
+    """When refresh_redis_client_di=True but LoopScope has no cached Redis
+    client, the coordinator logs di-redis-client-refresh-skipped and continues."""
+    import structlog.testing
+
+    from taskq.worker._bootstrap import _reload_coordinator_loop
+
+    settings = _make_settings()
+    old_redis_aclosed = asyncio.Event()
+    old_redis = MagicMock()
+    old_redis.aclose = AsyncMock(side_effect=lambda: old_redis_aclosed.set())
+    new_redis = MagicMock()
+    new_redis.aclose = AsyncMock()
+    redis_fakes = [old_redis, new_redis]
+    idx = 0
+
+    async def redis_factory() -> Any:
+        nonlocal idx
+        client = redis_fakes[idx]
+        idx += 1
+        return client
+
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+        redis_client_factory=redis_factory,
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with open_worker_deps(settings, connections=conns) as deps:
+            loop_scope = await _bootstrap_loop_scope_with_redis(None)
+            shutdown = asyncio.Event()
+            task = asyncio.create_task(
+                _reload_coordinator_loop(
+                    deps,
+                    shutdown,
+                    loop_scope=loop_scope,
+                    refresh_redis_client_di=True,
+                )
+            )
+            try:
+                deps.request_reload()
+                await wait_for(
+                    old_redis_aclosed,
+                    timeout=5.0,
+                    description="the reload's background drain closing old_redis",
+                )
+                assert deps.redis_client is new_redis
+            finally:
+                shutdown.set()
+                await asyncio.wait_for(task, timeout=2.0)
+                await loop_scope.shutdown()
+
+    skipped = [e for e in logs if e.get("event") == "di-redis-client-refresh-skipped"]
+    assert len(skipped) == 1
+    assert skipped[0].get("log_level") == "warning"
+    assert skipped[0].get("reason") == "not-cached"

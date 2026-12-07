@@ -36,8 +36,6 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 
-pytestmark = [pytest.mark.fastapi]
-
 pytestmark = pytest.mark.integration
 
 
@@ -87,18 +85,16 @@ def _worker_settings_dict(pg_dsn: str, socket_path: str, schema: str) -> dict[st
         "TASKQ_PG_DSN": pg_dsn,
         "TASKQ_SCHEMA_NAME": schema,
         "TASKQ_HEALTH_SOCKET_PATH": socket_path,
-        # Shorten shutdown grace periods for fast test teardown.
-        # Must satisfy the cascade floor (4 * (0.5 + 2 * 0.1) = 2.8
-        # <= 3.0, hence the tiny heartbeat command timeout) and
-        # cancel+cleanup < lock_lease (/).
-        # Watchdog off: these tests exercise the health server and shutdown
-        # phases, not the detectors - and the 3s lease leaves no room for a
-        # lag budget that is both inside the lease and above the check
-        # interval, so the honest fast-test config is the invariant's
-        # watchdog-disabled exemption.
-        "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-        "TASKQ_LOCK_LEASE": "3.0",
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.1",
+        # Keep realistic heartbeat headroom so coverage/xdist contention never
+        # triggers false heartbeat self-isolation while short grace periods
+        # preserve fast idle SIGTERM teardown. Satisfies the cascade floor
+        # max(2.0, 1.5) + 4 * (2.0 + 1.5) = 16.0 <= 30.0 (and conservative
+        # 4 * (2.0 + 2 * 1.5) = 20.0 <= 30.0) and cancel+cleanup < lock_lease.
+        # Watchdog off: these tests exercise health endpoints and shutdown
+        # phases rather than the event-loop lag detectors.
+        "TASKQ_HEARTBEAT_INTERVAL": "2.0",
+        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "1.5",
+        "TASKQ_LOCK_LEASE": "30.0",
         "TASKQ_WATCHDOG_ENABLED": "false",
         "TASKQ_CANCELLATION_GRACE_PERIOD": "1.0",
         "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
@@ -182,6 +178,22 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.Comple
     )
 
 
+def _format_cli_failure(
+    result: subprocess.CompletedProcess[str],
+    proc: subprocess.Popen[bytes] | None,
+) -> str:
+    """Include worker exit status and stderr when the worker exited unexpectedly."""
+    details = f"rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+    if proc is not None and proc.poll() is not None:
+        try:
+            _worker_out, worker_err = proc.communicate(timeout=1)
+            worker_stderr = worker_err.decode(errors="replace")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            worker_stderr = "<unavailable>"
+        details += f"; worker exited rc={proc.returncode} stderr={worker_stderr!r}"
+    return details
+
+
 def _cleanup_worker(
     proc: subprocess.Popen[bytes] | None,
     socket_path: str | None,
@@ -224,7 +236,7 @@ def test_ti1_live_and_ready_happy(pg_dsn: str, health_schema_name: str) -> None:
             "live",
             env=_worker_env(pg_dsn, socket_path, health_schema_name),
         )
-        assert live_result.returncode == 0, f"stderr: {live_result.stderr}"
+        assert live_result.returncode == 0, _format_cli_failure(live_result, proc)
         assert json.loads(live_result.stdout.strip()) == {"status": "ok"}
 
         ready_result = _run_cli(
@@ -232,7 +244,7 @@ def test_ti1_live_and_ready_happy(pg_dsn: str, health_schema_name: str) -> None:
             "ready",
             env=_worker_env(pg_dsn, socket_path, health_schema_name),
         )
-        assert ready_result.returncode == 0, f"stderr: {ready_result.stderr}"
+        assert ready_result.returncode == 0, _format_cli_failure(ready_result, proc)
         body = json.loads(ready_result.stdout.strip())
         assert body["ready"] is True
         assert body["redis_configured"] is False
@@ -281,13 +293,14 @@ def test_ti2_ready_fails_when_pg_stopped(
 ) -> None:
     pg_dsn, pg_container, health_schema_name = paused_pg
     socket_path = _next_sock_path()
-    # Keep heartbeat self-isolation above the 2 s PG pause window so this test
-    # exercises /ready degradation and recovery rather than worker isolation.
+    # Keep heartbeat self-isolation well above the 2 s PG pause window and
+    # coverage/CPU contention so this test exercises /ready degradation and
+    # recovery rather than worker isolation.
     pause_env = {
         "TASKQ_HEARTBEAT_INTERVAL": "1.5",
-        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.2",
+        "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "1.0",
         "TASKQ_MAX_HEARTBEAT_FAILURES": "5",
-        "TASKQ_LOCK_LEASE": "15.0",
+        "TASKQ_LOCK_LEASE": "30.0",
     }
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -297,7 +310,7 @@ def test_ti2_ready_fails_when_pg_stopped(
         worker_env = _worker_env(pg_dsn, socket_path, health_schema_name, extra_env=pause_env)
 
         pre = _run_cli("health", "ready", env=worker_env)
-        assert pre.returncode == 0
+        assert pre.returncode == 0, _format_cli_failure(pre, proc)
         assert json.loads(pre.stdout.strip())["ready"] is True
 
         docker_container = pg_container._container  # type: ignore[attr-defined] # Why: testcontainers' _container is not part of the public PostgresContainer API; accessing the Docker SDK object to pause/unpause is unavoidable here.
@@ -306,8 +319,7 @@ def test_ti2_ready_fails_when_pg_stopped(
         try:
             post_stop = _run_cli("health", "ready", env=worker_env)
             assert post_stop.returncode == 1, (
-                f"expected exit 1 after PG pause, got {post_stop.returncode}; "
-                f"stdout={post_stop.stdout!r} stderr={post_stop.stderr!r}"
+                f"expected exit 1 after PG pause; {_format_cli_failure(post_stop, proc)}"
             )
             # When the PG ping times out the worker may take longer than the CLI's
             # 2 s request timeout to respond - in that case stdout is empty and the
@@ -321,9 +333,7 @@ def test_ti2_ready_fails_when_pg_stopped(
             docker_container.unpause()
 
         post_start = _run_cli("health", "ready", env=worker_env)
-        assert post_start.returncode == 0, (
-            f"stdout: {post_start.stdout}, stderr: {post_start.stderr}"
-        )
+        assert post_start.returncode == 0, _format_cli_failure(post_start, proc)
         assert json.loads(post_start.stdout.strip())["ready"] is True
     finally:
         _cleanup_worker(proc, socket_path)
@@ -428,7 +438,6 @@ async def test_ti4_shutdown_phase_after_sigterm(
         "TASKQ_QUEUES": "consv_q",
         "TASKQ_CANCELLATION_GRACE_PERIOD": "3.0",
         "TASKQ_CLEANUP_GRACE_PERIOD": "1.0",
-        "TASKQ_LOCK_LEASE": "10.0",
     }
     worker_env = _worker_env(pg_dsn, socket_path, health_schema_name, extra_env=extra_env)
     proc = _spawn_worker(
@@ -442,7 +451,7 @@ async def test_ti4_shutdown_phase_after_sigterm(
         await asyncio.to_thread(_wait_for_socket, socket_path, proc)
 
         pre = await asyncio.to_thread(_run_cli, "health", "ready", env=worker_env)
-        assert pre.returncode == 0, f"pre-signal ready failed: {pre.stderr}"
+        assert pre.returncode == 0, f"pre-signal ready failed: {_format_cli_failure(pre, proc)}"
 
         async with TaskQ(dsn=pg_dsn, schema=health_schema_name) as client:
             handle = await client.enqueue(consv_slow, ConsvPayload())
@@ -492,7 +501,7 @@ def test_ti5_metrics_endpoint(pg_dsn: str, health_schema_name: str) -> None:
         worker_env = _worker_env(pg_dsn, socket_path, health_schema_name)
 
         result = _run_cli("health", "metrics", env=worker_env)
-        assert result.returncode == 0, f"stderr: {result.stderr}"
+        assert result.returncode == 0, _format_cli_failure(result, proc)
         body = result.stdout.strip()
         assert "taskq_active_jobs" in body
         assert "taskq_is_leader" in body
@@ -533,7 +542,7 @@ def test_ti6_stale_socket_sigkill(pg_dsn: str, health_schema_name: str) -> None:
             if live.returncode != 0:
                 raise AssertionError(
                     f"iteration {iteration}: worker B liveness failed - "
-                    f"stdout={live.stdout!r}, stderr={live.stderr!r}"
+                    f"{_format_cli_failure(live, proc_b)}"
                 )
             break
         finally:

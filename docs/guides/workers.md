@@ -583,6 +583,13 @@ A watchdog coroutine probes `leader_monitor_conn` (a second dedicated direct con
 
 Non-leader workers re-attempt election every `heartbeat_interval` seconds.
 
+### Dedicated-leader and least-privilege deployments
+
+Two boolean switches decouple maintenance leadership and workflow sweeps from job-processing replicas:
+
+- **`TASKQ_LEADER_ENABLED=false`** (default `true`): opts a worker out of leader election entirely. `open_worker_deps` does not open `leader_conn` (saving one dedicated direct Postgres connection per replica and avoiding `maintenance_leader` table access), the worker does not subscribe to the leadership wake channel, and `MaintenanceLeader.run()` logs `leader-election-disabled` and starts only the two worker-local loops: `leader.sweep` (which runs process-local keyed rate-limit/reservation eviction and pending reclaim drains while skipping all leader-gated sweeps) and `leader.backlog_detection`. Use this on high-replica job-processing fleets backed by a small dedicated maintenance deployment with `TASKQ_LEADER_ENABLED=true`, or when the worker's Postgres role does not hold grants on `maintenance_leader`. At least one worker per schema must keep `TASKQ_LEADER_ENABLED=true` so expired-lock reclaim, scheduled promotion, cron, and retention sweeps continue running.
+- **`TASKQ_WORKFLOWS_ENABLED=false`** (default `true`): disables workflow-specific maintenance work on the leader without disabling core maintenance. The leader logs `workflows-disabled`, omits `leader.wf_emit_capacity` (never subscribing to `wf_emit_capacity` or querying `wf_emit_intent`), skips all workflow sweep arms in `_sweep_loop`, uses the core unguarded result-TTL query, and skips `WORKFLOW_PROGRESS_SQL` and run-hold sampling in `_queue_depth_loop` and `_reservation_slots_loop`. Use this when a deployment runs plain actors only and connects with a least-privilege Postgres role whose grants exclude the `wf_*` tables. When `TASKQ_WORKFLOWS_ENABLED=true`, missing `wf_*` table privileges are never swallowed: they propagate through `UnexpectedLoopErrorGuard` so misconfigured grants fail loudly.
+
 ---
 
 ## Graceful shutdown

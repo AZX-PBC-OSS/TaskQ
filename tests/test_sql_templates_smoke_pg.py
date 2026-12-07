@@ -720,6 +720,10 @@ def _build_inventory(schema: str) -> dict[str, list[str]]:
             add(f"taskq.backend._sql_templates:SqlTemplates.{field.name}", value)
 
     add(_STRANDED_SOURCE, taskq.insights._STRANDED_JOBS_SQL.format(schema=schema))  # pyright: ignore[reportPrivateUsage]  # Why: the shared stranded-jobs statement is the production text both doctor and the leader's detector run; importing it keeps the guard on the real statement instead of a restated copy.
+    add(
+        "taskq.insights:_STRANDED_JOBS_CORE_SQL",
+        taskq.insights._STRANDED_JOBS_CORE_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]  # Why: also validate the core-only stranded-jobs variant used when workflows_enabled=False.
+    )
     # The doctor package's own statements: none carries a ``{schema}``
     # placeholder (they bind the schema as a parameter), and the package is
     # outside the walk's roots, so they are registered here explicitly — the

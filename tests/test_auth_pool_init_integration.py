@@ -94,3 +94,59 @@ async def test_init_hook_registers_codec_on_every_physical_connection(pg_dsn: st
         assert provider.calls >= 4
     finally:
         await pool.close()
+
+
+async def test_reset_hook_preserves_search_path_across_release_and_reacquire(
+    pg_dsn: str,
+) -> None:
+    """Pairing init= with reset= preserves search_path across release/reacquire
+    on the same backend PID while still resetting per-checkout session GUCs."""
+    schema = "reset_hook_search_path_test"
+    admin = await asyncpg.connect(pg_dsn)
+    try:
+        await admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await admin.execute(f"CREATE SCHEMA {schema}")
+    finally:
+        await admin.close()
+
+    async def init(conn: asyncpg.Connection) -> None:
+        await conn.execute(f"SET search_path TO {schema}, public")
+
+    async def reset(conn: asyncpg.Connection) -> None:
+        reset_sql = conn.get_reset_query()
+        await conn.execute(f"{reset_sql}\nSET search_path TO {schema}, public")
+
+    provider = _StaticPgProvider(password="taskq")
+    factory = make_pg_pool_factory(
+        f"{pg_dsn}?sslmode=disable",
+        provider,
+        init_size=1,
+        max_size=1,
+        init=init,
+        reset=reset,
+    )
+
+    pool = await factory()
+    try:
+        async with pool.acquire() as conn1:
+            pid1 = await conn1.fetchval("SELECT pg_backend_pid()")
+            search_path_first = await conn1.fetchval("SHOW search_path")
+            assert search_path_first == f"{schema}, public"
+
+            baseline_work_mem = await conn1.fetchval("SHOW work_mem")
+            mutated_work_mem = "12MB" if baseline_work_mem != "12MB" else "16MB"
+            await conn1.execute(f"SET work_mem = '{mutated_work_mem}'")
+            assert await conn1.fetchval("SHOW work_mem") == mutated_work_mem
+
+        async with pool.acquire() as conn2:
+            pid2 = await conn2.fetchval("SELECT pg_backend_pid()")
+            assert pid2 == pid1
+            assert await conn2.fetchval("SHOW search_path") == f"{schema}, public"
+            assert await conn2.fetchval("SHOW work_mem") == baseline_work_mem
+    finally:
+        await pool.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        finally:
+            await cleanup.close()

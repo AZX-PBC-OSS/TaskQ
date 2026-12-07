@@ -33,7 +33,7 @@ implementations available as extras:
 | --- | --- | --- |
 | `taskq-py[aad]` | `taskq.aad` | Microsoft Entra ID (Azure AD): PG + Redis |
 | `taskq-py[aws]` | `taskq.aws` | AWS IAM RDS: PG |
-| `taskq-py[vault]` | `taskq.vault` | HashiCorp Vault database secrets engine: PG |
+| `taskq-py[vault]` | `taskq.vault` | HashiCorp Vault database secrets engine: PG + Redis |
 | _(none needed)_ | `taskq.auth` | Base interfaces + factory builders: implement your own provider |
 
 ---
@@ -82,7 +82,7 @@ Three consequences:
 | Worker: per-slot transaction pool | n/a (deliberately no `WorkerConnections` slot) | n/a (worker-internal) | Opened when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`; built by TaskQ on the direct DSN, or provider-backed via `pg_credential_provider` on `worker_main` / `worker_main_async` |
 | Worker: notify conn | `WorkerConnections.notify_conn` | `notify_conn_factory` | LISTEN is issued by TaskQ; a dropped conn is rebuilt through the same factory |
 | Worker: leader conn | `WorkerConnections.leader_conn` | `leader_conn_factory` | Advisory-lock conn |
-| Worker: Redis | `WorkerConnections.redis_client` | `redis_client_factory` | |
+| Worker: Redis | `WorkerConnections.redis_client` | `redis_client_factory` | Populates the worker's `redis.asyncio.Redis` DI binding (backing Redis rate limiters and actor injection) without creating a second URL-only client; factory-backed clients refresh the DI binding automatically on credential rotation |
 | Client: main pool | `TaskQ(pool=...)` (caller-owned) | `TaskQ(pool_factory=...)` or `TaskQ(dsn=..., pg_provider=...)` | TaskQ-owned; rotated on its `ReloadSchedule` (`reload_interval=` or the granted lease), on demand with `await tq.reload_credentials()` |
 | Client: Redis | `TaskQ(redis_client=...)` ✓ existing | n/a | |
 | Client: `watch_reclaims` LISTEN conn | `TaskQ(listen_conn=...)` | `TaskQ(pg_conn_factory=...)` | Replaces the DSN-only LISTEN transport; `stream()` polls through the main pool and needs neither |
@@ -139,7 +139,35 @@ The factories are zero-arg async callables matching the `PoolFactory` /
 `ConnFactory` / `RedisFactory` type aliases in `taskq.connections`. Each
 invocation fetches a fresh credential and calls `asyncpg.create_pool` /
 `asyncpg.connect` / `redis.from_url`. Redis reconnects re-fetch
-automatically via the redis-py `CredentialProvider` adapter.
+automatically via the redis-py `CredentialProvider` adapter, bounded by
+`acquisition_timeout` (default `DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`,
+30 s) so a stalled custom provider cannot hang reconnects indefinitely.
+
+**Preserving session state across pool releases (`init=` + `reset=`)**:
+`make_pg_pool_factory` forwards `reset=` verbatim to `asyncpg.create_pool`
+(omitted when `None` so asyncpg runs its default `Connection.reset()`).
+Because asyncpg's default reset issues `RESET ALL`, session GUCs configured
+in `init=` — such as a custom `search_path` — are cleared when a connection
+returns to the pool. Pass `reset=` to combine asyncpg's standard cleanup
+(`conn.get_reset_query()`) with restoring your baseline `search_path` in a
+single round trip:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def init_conn(conn):
+    await conn.execute("SET search_path TO app, public")
+
+
+async def reset_conn(conn):
+    await conn.execute(f"{conn.get_reset_query()}\nSET search_path TO app, public")
+
+
+pool_factory = make_pg_pool_factory(
+    dsn,
+    provider,
+    init=init_conn,
+    reset=reset_conn,
+)
+```
 
 TaskQ's role-aware worker/client builders pass the raised statement-cacheable
 cap and install the direct dispatcher's `force_custom_plan` protection. The
@@ -148,38 +176,44 @@ default because it has no role or pooler-topology argument. If a standalone
 factory is used for a dispatcher, do not raise that cap without installing the
 same plan protection; `build_worker_connections` is the role-aware alternative.
 
-> **Resilience kwargs are the factory's job.** Clients TaskQ builds itself
-> (from `TASKQ_REDIS_URL`) come from `taskq._redis_client.build_redis_client`,
-> which sets `health_check_interval=30`, `socket_keepalive=True`, a 5s
-> `socket_timeout` (pinned to redis-py 8.x's asyncio default — the bound
-> the fail-closed wall stands on), and a
-> 1-attempt exponential-backoff `Retry` (0.02s base, 0.1s cap — the retry
-> buys the reconnect, never the outage) with
-> `retry_on_error=[ConnectionError, TimeoutError]`.
-> A factory-built or caller-supplied redis client skips that builder, so
-> `make_redis_client_factory` callers should pass the same kwargs in its
-> `**client_kwargs` (or pass the builder's output through and add
-> `credential_provider=`):
+> **Resilience defaults are shared automatically by `make_redis_client_factory`.**
+> Both `taskq._redis_client.build_redis_client` (used for `TASKQ_REDIS_URL`)
+> and `make_redis_client_factory` apply the same shared resilience defaults via
+> `taskq._redis_client.build_redis_resilience_kwargs`:
+> `health_check_interval=30`, TCP `socket_keepalive=True` (omitted on
+> `unix://` URLs), 5 s `socket_timeout` and `socket_connect_timeout` (pinned to
+> redis-py 8.x's asyncio defaults — the bounds the fail-closed wall stands on),
+> and a fresh per-call 1-attempt exponential-backoff `Retry` (0.02 s base, 0.1 s
+> cap — the retry buys the reconnect, never the outage) with
+> `retry_on_error=[ConnectionError, TimeoutError]`. `make_redis_client_factory`
+> also accepts `protocol=` (`2`, `3`, or `None`) and forwards any explicit
+> `**client_kwargs` overrides cleanly across reloads.
 >
-> ```python
+> Only **custom hand-built** Redis clients — caller-owned `redis_client=`
+> instances or custom non-TaskQ `redis_client_factory=` callables — bypass
+> these defaults and must set them manually:
+>
+> ```python no-exec — not executed: fragment, names bound by an earlier fence
+> import redis.asyncio as redis_async
 > from redis.asyncio.retry import Retry
 > from redis.backoff import ExponentialBackoff
 > from redis.exceptions import ConnectionError, TimeoutError
 >
-> redis_factory = make_redis_client_factory(
+> client = redis_async.from_url(
 >     url,
->     provider,
+>     decode_responses=False,
 >     health_check_interval=30,
->     socket_keepalive=True,
+>     socket_keepalive=True,  # omit for unix:// URLs
 >     socket_timeout=5,
+>     socket_connect_timeout=5,
 >     retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), retries=1),
 >     retry_on_error=[ConnectionError, TimeoutError],
 > )
 > ```
 >
-> Without them, Azure's ~10-minute idle-connection reap surfaces as raw
-> `ConnectionError`s: into `JobHandle.progress_stream`'s / `TaskQ.stream`'s
-> pubsub consumers, and as `rate-limit-redis-transient-retry` /
+> Without them, idle-connection reaps (such as Azure's ~10-minute timeout)
+> surface as raw `ConnectionError`s into `JobHandle.progress_stream` /
+> `TaskQ.stream` pubsub consumers, and as `rate-limit-redis-transient-retry` /
 > `progress-publish-failure` warning noise on the worker.
 
 **How the credential reaches asyncpg**: the PG factories pass it as
@@ -429,9 +463,11 @@ What a reload does:
   cannot wedge the reload.
 * The swap is atomic: the old pool stops serving new acquisitions
   immediately, so new work starts on the new pool. DI-injected
-  `db: asyncpg.Pool` actors also resolve the new pool (the LOOP-scope
-  cache is refreshed after a successful worker-pool reload), and
-  progress flushing follows the swap on its next tick.
+  `db: asyncpg.Pool` actors and `redis.asyncio.Redis` consumers (both
+  Redis-backed rate limiters and DI-injected actors) also resolve the new
+  instances (the LOOP-scope cache is refreshed after a successful
+  worker-pool or Redis client reload unless overridden by a user-registered
+  DI provider), and progress flushing follows the swap on its next tick.
 * The old pool is closed in the background with a **bounded drain**
   (`drain_timeout`, default 5 s): in-flight actors holding the old pool
   get that long to finish. On timeout the old pool is **terminated**;
@@ -557,6 +593,30 @@ The credential you pass is **caller-owned** (close it in your lifespan).
 Pass `credential=None` (the default) and the provider lazily creates
 **one** `DefaultAzureCredential` and reuses it for its lifetime.
 
+**Postgres username derivation (`xms_mirid`)**: Azure user-assigned
+managed identity (UAMI) tokens carry the ARM resource ID in the JWT
+`xms_mirid` claim (`.../userAssignedIdentities/<name>`). By default
+(`derive_username=True` on `EntraIdPgProvider`, `derive_pg_username=True`
+on `EntraIdProvider`), the provider extracts that identity name and
+returns `PgCredential(password=token, username=name, static_username=True)`.
+Because `static_username=True` identifies a stable principal paired with
+a rotating token, asyncpg receives `user=` while `password=` still
+refreshes on every physical connection without triggering pinned-pair
+reload warnings. Pass `username=` / `pg_username=` to set the Postgres
+principal explicitly (overrides derivation), or set
+`derive_username=False` / `derive_pg_username=False` to always preserve
+the DSN's user. System-assigned identities and non-UAMI tokens have no
+`/userAssignedIdentities/<name>` claim and automatically fall back to the
+DSN user.
+
+**Acquisition deadline (`timeout=`)**: every Entra helper and provider
+(`fetch_pg_access_token`, `fetch_redis_credentials`, `EntraIdPgProvider`,
+`EntraIdRedisProvider`, `EntraIdProvider`) accepts `timeout=` in seconds
+(default `DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`, 30 s) to bound
+IMDS / Entra token fetches. Timed-out calls log `aad-token-fetch-timed-out`
+and raise `TimeoutError`; one-shot fetchers still close any lazily created
+default credential in `finally`.
+
 **Scopes**: `https://ossrdbms-aad.database.windows.net/.default` (PG),
 `https://redis.azure.com/.default` (Redis).
 
@@ -611,11 +671,32 @@ pip install 'taskq-py[vault]'
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 import hvac
-from taskq import WorkerConnections, make_pg_pool_factory
-from taskq.vault import VaultDynamicDbProvider
+from taskq import WorkerConnections, make_pg_pool_factory, make_redis_client_factory
+from taskq.vault import (
+    VaultDynamicDbProvider,
+    VaultDynamicProvider,
+    VaultDynamicRedisProvider,
+)
 
-client = hvac.Client(url="https://vault.example", token="...")
-provider = VaultDynamicDbProvider(client, role="taskq-readonly")
+# Set timeout= on hvac.Client as well so the underlying socket closes promptly
+# if Vault stalls while running in asyncio.to_thread.
+client = hvac.Client(url="https://vault.example", token="...", timeout=10)
+
+# Postgres-only:
+pg_provider = VaultDynamicDbProvider(client, role="taskq-readonly", timeout=15.0)
+
+# Redis-only (Vault database secrets engine Redis ACL plugin):
+redis_provider = VaultDynamicRedisProvider(client, role="taskq-redis", timeout=15.0)
+
+# Combined Postgres + Redis (use redis_mount_point= when mounted separately):
+provider = VaultDynamicProvider(
+    client,
+    pg_role="taskq-readonly",
+    redis_role="taskq-redis",
+    pg_mount_point="database",
+    redis_mount_point=None,  # defaults to pg_mount_point
+    timeout=15.0,
+)
 
 WorkerConnections(
     dispatcher_pool_factory=make_pg_pool_factory(
@@ -623,34 +704,46 @@ WorkerConnections(
         provider,
         max_size=settings.dispatcher_pool_size,
     ),
+    redis_client_factory=make_redis_client_factory(settings.redis_url, provider),
     # ...
 )
 ```
 
 Vault's database secrets engine issues a **fresh username + password** on
-each `generate_credentials` call, with a configurable lease TTL. Unlike
-token providers, `PgCredential.username` is always set: the DSN's user
-is overridden, and the pair is only valid together, so the factory
-builders pin **one lease per pool / dedicated connection**: `user=` is
-the lease's username and every physical connection authenticates with
-that lease's password (a pool never burns a lease per connection).
+each `generate_credentials` call, with a configurable lease TTL, for both
+PostgreSQL and Redis (via Vault's Redis database secrets plugin). For
+Postgres, unlike token providers, `PgCredential.username` is always set:
+the DSN's user is overridden, and the pair is only valid together, so the
+factory builders pin **one lease per pool / dedicated connection**:
+`user=` is the lease's username and every physical connection authenticates
+with that lease's password (a pool never burns a lease per connection).
 Rotation is the pool rebuild, and it is scheduled for you: the provider
 reports the TTL Vault granted as `PgCredential.lease_duration`, and with no
 `TASKQ_RELOAD_INTERVAL` set the worker, `taskq ui serve` and `TaskQ` rebuild
 each pool at half that TTL, before Vault revokes the previous user (see
 [Token refresh for long-lived pools](#token-refresh-for-long-lived-pools)).
-Set `TASKQ_RELOAD_INTERVAL` to choose the cadence yourself. Each issued
-lease is logged as `vault-lease-issued` with its `lease_id` and
-`lease_duration`, and the derived cadence as `pg-lease-reload-derived`, so
-the rebuild schedule can be checked against the TTL Vault actually
-granted. A role whose secret carries no lease (`lease_duration` 0) derives
-nothing and warns at build.
-`hvac` is synchronous; the provider offloads `generate_credentials` to a
-thread via `asyncio.to_thread`.
+Set `TASKQ_RELOAD_INTERVAL` to choose the cadence yourself. For Redis,
+`VaultDynamicRedisProvider` (and `VaultDynamicProvider`) returns
+`RedisCredential(username=..., password=..., lease_duration=...)` and plugs
+into `make_redis_client_factory`, where redis-py re-fetches credentials on
+reconnect. `VaultDynamicProvider` tracks `last_pg_lease_duration` and
+`last_redis_lease_duration` independently.
 
-**Prerequisites**: enable the database secrets engine; configure a
-connection and role pointing at your Postgres. The DSN's host/port/dbname
-must point at the Postgres Vault provisions creds for.
+Each issued lease is logged as `vault-lease-issued` with `service`, `role`,
+`mount_point`, `username`, `lease_id`, `lease_duration`, and `renewable`
+(never the password), and the derived Postgres cadence as
+`pg-lease-reload-derived`, so the rebuild schedule can be checked against
+the TTL Vault actually granted. A role whose secret carries no lease
+(`lease_duration` 0) derives nothing and warns at build.
+`hvac` is synchronous; the providers offload `generate_credentials` to a
+thread via `asyncio.to_thread` bounded by `timeout=` (default
+`DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`, 30 s). Configure `timeout=`
+on `hvac.Client(...)` too so the worker thread does not remain blocked on a
+stalled HTTP socket after the async deadline fires.
+
+**Prerequisites**: enable the database secrets engine; configure connections
+and roles pointing at your Postgres and/or Redis instances. The DSN / Redis
+URL must point at the servers Vault provisions credentials for.
 
 ---
 
@@ -803,6 +896,17 @@ worker_main(
 
 Mixing a pre-constructed pool **and** a factory for the same role raises
 `ValueError` at startup: pick one.
+
+Passing `WorkerConnections.redis_client` or `redis_client_factory` automatically
+populates the worker's `Scope.LOOP` `redis.asyncio.Redis` DI binding (backing
+both Redis-backed rate limiters and actors that inject `redis.asyncio.Redis`)
+without opening a second URL-only client—even when `TASKQ_REDIS_URL` is also
+set—unless you pre-registered your own `redis.asyncio.Redis` provider on
+`di_registry`. When a factory-backed Redis client rotates during credential
+hot-reload, the worker refreshes that DI binding automatically so rate limiters
+and subsequent actor invocations resolve the live client while `open_worker_deps`
+remains the sole teardown owner (closing factory-built clients once and never
+closing caller-owned clients).
 
 The worker's per-slot transaction pool (opened when a LOOP-scope `asyncpg.Connection` is
 registered and `max_concurrency > 1`) has **no** `WorkerConnections` slot, by design: it is

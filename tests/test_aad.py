@@ -8,27 +8,39 @@ when the extra is not installed.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import threading
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog.testing
 
 pytest.importorskip("azure.identity.aio", reason="requires taskq[aad]")
 pytest.importorskip("aiohttp", reason="requires taskq[aad]")
 
 from taskq.aad import (
     PG_TOKEN_SCOPE,
+    REDIS_TOKEN_SCOPE,
     AadCredential,
     EntraIdPgProvider,
     EntraIdProvider,
     EntraIdRedisProvider,
+    _decode_jwt_identity_name,
     _default_credential,
     fetch_pg_access_token,
     fetch_redis_credentials,
 )
-from taskq.auth import PgCredential, PgCredentialProvider, RedisCredential, RedisCredentialProvider
+from taskq.auth import (
+    PgCredential,
+    PgCredentialProvider,
+    RedisCredential,
+    RedisCredentialProvider,
+    ReloadSchedule,
+    make_pg_pool_factory,
+)
 
 # ── Fake credential ────────────────────────────────────────────────────
 
@@ -65,10 +77,10 @@ class _FakeAsyncCredential:
         return _FakeAccessToken(self.token)
 
 
-def _make_jwt(oid: str | None = "obj-id-abc") -> str:
-    """Build a minimal JWT with an ``oid`` claim (header.payload.sig)."""
+def _make_jwt(oid: str | None = "obj-id-abc", **extra_claims: Any) -> str:
+    """Build a minimal JWT with an optional ``oid`` and extra claims (header.payload.sig)."""
     header = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).rstrip(b"=")
-    payload_dict: dict[str, Any] = {"iss": "test", "aud": "test"}
+    payload_dict: dict[str, Any] = {"iss": "test", "aud": "test", **extra_claims}
     if oid is not None:
         payload_dict["oid"] = oid
     payload = base64.urlsafe_b64encode(json.dumps(payload_dict).encode()).rstrip(b"=")
@@ -410,3 +422,326 @@ async def test_one_shot_fetcher_closes_the_default_credential_when_the_fetch_fai
     with pytest.raises(RuntimeError, match="IMDS"):
         await fetch_pg_access_token()
     assert _Failing.closed == 1
+
+
+# ── User-assigned managed identity PG username derivation ──────────────
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourcegroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-uami"
+            ),
+            "my-uami",
+        ),
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/UserAssignedIdentities/My-Mixed-UAMI"
+            ),
+            "My-Mixed-UAMI",
+        ),
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourcegroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/trailing-slash/"
+            ),
+            "trailing-slash",
+        ),
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourcegroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/"
+            ),
+            None,
+        ),
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourcegroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my-uami/federatedIdentityCredentials/fic-1"
+            ),
+            None,
+        ),
+        (
+            _make_jwt(
+                xms_mirid="/subscriptions/sub-1/resourcegroups/rg-1/providers/Microsoft.Compute/virtualMachines/vm-1"
+            ),
+            None,
+        ),
+        (_make_jwt(), None),
+        (_make_jwt(xms_mirid=12345), None),
+        (_make_jwt(xms_mirid=["my-uami"]), None),
+        (_make_jwt(xms_mirid=None), None),
+        ("opaque-non-jwt-token", None),
+        ("bad.!!!not-base64!!!.", None),
+    ],
+)
+def test_decode_jwt_identity_name_handles_uami_and_edge_cases(
+    token: str, expected: str | None
+) -> None:
+    """_decode_jwt_identity_name extracts only a direct user-assigned identity segment."""
+    assert _decode_jwt_identity_name(token) == expected
+
+
+async def test_entra_id_pg_provider_derives_uami_username_with_static_username_true() -> None:
+    """When xms_mirid identifies a UAMI, EntraIdPgProvider derives username with static_username=True."""
+    jwt = _make_jwt(
+        xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/taskq-worker-uami"
+    )
+    provider = EntraIdPgProvider(_FakeAsyncCredential(token=jwt))
+    result = await provider.get_pg_credential()
+    assert result == PgCredential(
+        password=jwt,
+        username="taskq-worker-uami",
+        static_username=True,
+    )
+
+
+async def test_entra_id_pg_provider_explicit_username_beats_derived_uami() -> None:
+    """Explicit username= overrides JWT derivation and sets static_username=True."""
+    jwt = _make_jwt(
+        xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/derived-name"
+    )
+    provider = EntraIdPgProvider(_FakeAsyncCredential(token=jwt), username="explicit-pg-role")
+    result = await provider.get_pg_credential()
+    assert result == PgCredential(
+        password=jwt,
+        username="explicit-pg-role",
+        static_username=True,
+    )
+
+
+async def test_entra_id_pg_provider_derive_username_false_preserves_dsn_user() -> None:
+    """derive_username=False skips xms_mirid extraction and leaves username=None."""
+    jwt = _make_jwt(
+        xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/derived-name"
+    )
+    provider = EntraIdPgProvider(_FakeAsyncCredential(token=jwt), derive_username=False)
+    result = await provider.get_pg_credential()
+    assert result == PgCredential(password=jwt, username=None, static_username=False)
+
+
+async def test_entra_id_provider_pg_and_redis_usernames_stay_independent() -> None:
+    """EntraIdProvider resolves pg_username/derive_pg_username and redis_username independently."""
+    jwt = _make_jwt(
+        oid="redis-oid-123",
+        xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uami-pg",
+    )
+    cred = _FakeAsyncCredential(token=jwt)
+
+    derived = EntraIdProvider(cred, redis_username="explicit-redis-oid")
+    pg_cred = await derived.get_pg_credential()
+    redis_cred = await derived.get_redis_credential()
+    assert pg_cred == PgCredential(password=jwt, username="uami-pg", static_username=True)
+    assert redis_cred == RedisCredential(username="explicit-redis-oid", password=jwt)
+
+    explicit = EntraIdProvider(
+        cred,
+        pg_username="explicit-pg-role",
+        derive_pg_username=False,
+        redis_username="explicit-redis-role",
+    )
+    assert await explicit.get_pg_credential() == PgCredential(
+        password=jwt, username="explicit-pg-role", static_username=True
+    )
+    assert await explicit.get_redis_credential() == RedisCredential(
+        username="explicit-redis-role", password=jwt
+    )
+
+    disabled = EntraIdProvider(cred, derive_pg_username=False)
+    assert await disabled.get_pg_credential() == PgCredential(
+        password=jwt, username=None, static_username=False
+    )
+    assert await disabled.get_redis_credential() == RedisCredential(
+        username="redis-oid-123", password=jwt
+    )
+
+
+async def test_entra_id_uami_pool_factory_sets_user_refreshes_tokens_without_warning() -> None:
+    """End-to-end EntraIdPgProvider + make_pg_pool_factory: UAMI sets user=,
+    refreshes tokens per physical connection, and emits zero pinned-pair warnings."""
+    mirid = "/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/app-uami"
+    jwt1 = _make_jwt(xms_mirid=mirid, jti="tok-1")
+    jwt2 = _make_jwt(xms_mirid=mirid, jti="tok-2")
+    cred = _FakeAsyncCredential(token=jwt1)
+    provider = EntraIdPgProvider(cred)
+    schedule = ReloadSchedule()
+    factory = make_pg_pool_factory(
+        "postgresql://ignored@host:5432/db",
+        provider,
+        reload_schedule=schedule,
+    )
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create,
+    ):
+        await factory()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["user"] == "app-uami"
+    assert schedule.pins_pair is False
+    assert not any(log["event"] == "pg-lease-pair-pinned-without-reload" for log in captured)
+
+    cred.token = jwt2
+    password_callable = call_kwargs["password"]
+    assert await password_callable() == jwt2
+
+
+@pytest.mark.parametrize("bad_username", ["", "   "])
+async def test_entra_providers_reject_empty_usernames(bad_username: str) -> None:
+    """Empty or whitespace-only usernames are rejected immediately."""
+    with pytest.raises(ValueError, match="username"):
+        EntraIdPgProvider(_FakeAsyncCredential(), username=bad_username)
+    with pytest.raises(ValueError, match="username"):
+        EntraIdRedisProvider(_FakeAsyncCredential(), username=bad_username)
+    with pytest.raises(ValueError, match="pg_username"):
+        EntraIdProvider(_FakeAsyncCredential(), pg_username=bad_username)
+    with pytest.raises(ValueError, match="redis_username"):
+        EntraIdProvider(_FakeAsyncCredential(), redis_username=bad_username)
+    with pytest.raises(ValueError, match="username"):
+        await fetch_redis_credentials(_FakeAsyncCredential(), username=bad_username)
+
+
+# ── Acquisition deadlines & error logging ──────────────────────────────
+
+
+async def test_get_token_enforces_deadline_for_async_credential() -> None:
+    """A stalled async credential times out cleanly and logs aad-token-fetch-timed-out."""
+    never_set = asyncio.Event()
+
+    class _HangingAsyncCredential:
+        async def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            await never_set.wait()
+            return _FakeAccessToken("unreachable")
+
+    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
+        await fetch_pg_access_token(_HangingAsyncCredential(), timeout=0.05)
+
+    entry = next(log for log in captured if log["event"] == "aad-token-fetch-timed-out")
+    assert entry["scope"] == PG_TOKEN_SCOPE
+    assert entry["timeout_s"] == 0.05
+
+
+async def test_get_token_enforces_deadline_for_sync_credential() -> None:
+    """A stalled sync credential in a thread times out cleanly without leaking threads."""
+    release = threading.Event()
+
+    class _BlockingSyncCredential:
+        def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            release.wait(timeout=5.0)
+            return _FakeAccessToken("late-token")
+
+    try:
+        with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
+            await fetch_redis_credentials(
+                _BlockingSyncCredential(),
+                username="oid-1",
+                timeout=0.05,
+            )
+    finally:
+        release.set()
+
+    entry = next(log for log in captured if log["event"] == "aad-token-fetch-timed-out")
+    assert entry["scope"] == REDIS_TOKEN_SCOPE
+    assert entry["timeout_s"] == 0.05
+
+
+async def test_get_token_enforces_single_deadline_for_sync_wrapper_returning_awaitable() -> None:
+    """A sync get_token wrapper returning a hanging awaitable shares the same timeout budget."""
+    never_set = asyncio.Event()
+
+    async def _slow() -> _FakeAccessToken:
+        await never_set.wait()
+        return _FakeAccessToken("never")
+
+    class _SyncReturningAwaitableCredential:
+        def get_token(self, *scopes: str, **_kw: object) -> Any:
+            return _slow()
+
+    provider = EntraIdPgProvider(_SyncReturningAwaitableCredential(), timeout=0.05)
+    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
+        await provider.get_pg_credential()
+
+    entry = next(log for log in captured if log["event"] == "aad-token-fetch-timed-out")
+    assert entry["scope"] == PG_TOKEN_SCOPE
+    assert entry["timeout_s"] == 0.05
+
+
+async def test_get_token_logs_error_type_without_raw_exception_body() -> None:
+    """Provider failures log only scope and error_type, never raw exception text or tokens."""
+    secret = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.sig-DO-NOT-LOG"
+
+    class _LeakyErrorCredential:
+        async def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            raise RuntimeError(f"IMDS error body: access_token={secret}")
+
+    with structlog.testing.capture_logs() as captured, pytest.raises(RuntimeError):
+        await fetch_pg_access_token(_LeakyErrorCredential())
+
+    entry = next(log for log in captured if log["event"] == "aad-token-fetch-failed")
+    assert entry["scope"] == PG_TOKEN_SCOPE
+    assert entry["error_type"] == "RuntimeError"
+    assert secret not in repr(entry)
+    assert "IMDS error body" not in repr(entry)
+
+
+async def test_get_token_never_swallows_cancellation() -> None:
+    """Task cancellation propagates directly and is not logged as a token fetch failure."""
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    class _CancellableCredential:
+        async def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            started.set()
+            await never_set.wait()
+            return _FakeAccessToken("never")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(fetch_pg_access_token(_CancellableCredential(), timeout=10.0))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not any(log["event"] == "aad-token-fetch-failed" for log in captured)
+
+
+async def test_one_shot_fetchers_close_default_credential_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lazy default credentials in one-shot fetchers are closed even when acquisition times out."""
+    never_set = asyncio.Event()
+
+    class _HangingDefault(_CountingCredential):
+        async def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            await never_set.wait()
+            return _FakeAccessToken("never")
+
+    _HangingDefault.constructed = 0
+    _HangingDefault.closed = 0
+    monkeypatch.setattr("taskq.aad._default_credential", _HangingDefault)
+
+    with pytest.raises(TimeoutError):
+        await fetch_pg_access_token(timeout=0.05)
+    with pytest.raises(TimeoutError):
+        await fetch_redis_credentials(username="oid", timeout=0.05)
+
+    assert _HangingDefault.constructed == 2
+    assert _HangingDefault.closed == 2
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf")],
+)
+async def test_aad_apis_reject_invalid_timeout(bad_timeout: Any) -> None:
+    """Invalid timeout values fail fast before constructing or invoking any credential."""
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        await fetch_pg_access_token(_FakeAsyncCredential(), timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        await fetch_redis_credentials(_FakeAsyncCredential(), username="oid", timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        EntraIdPgProvider(_FakeAsyncCredential(), timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        EntraIdRedisProvider(_FakeAsyncCredential(), timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        EntraIdProvider(_FakeAsyncCredential(), timeout=bad_timeout)

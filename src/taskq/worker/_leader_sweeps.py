@@ -489,6 +489,8 @@ class _SweepSpec:
     #: (``hasattr`` gates: only PostgresBackend implements the
     #: maintenance sweeps, so an in-memory backend skips them).
     gated_on: tuple[str, ...] = ()
+    #: True for workflow-specific sweeps gated on ``settings.workflows_enabled``.
+    requires_workflows: bool = False
     #: The settings attribute whose ``timedelta(0)`` disable sentinel
     #: turns the sweep off for the deployment. For the retention arms it
     #: is the row-age window; for a ``cadence_gated`` arm it is how often
@@ -607,6 +609,21 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         async with ctx.deps.dispatcher_pool.acquire(
             timeout=ctx.deps.settings.dispatcher_command_timeout
         ) as conn:
+            if not ctx.deps.settings.workflows_enabled:
+                from taskq.backend._sweeps import (
+                    _SWEEP_RESULT_TTL_BASE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: workflows are explicitly disabled, so the unguarded core result-TTL SQL avoids probing wf_edge under least-privilege roles.
+                    _run_single_statement_sweep,  # pyright: ignore[reportPrivateUsage]  # Why: reuses the shared single-statement sweep runner rather than duplicating schema validation and rowcount parsing.
+                )
+                from taskq.backend.postgres import PostgresBackend
+
+                if isinstance(ctx.backend, PostgresBackend):
+                    return await _run_single_statement_sweep(
+                        conn,
+                        schema=ctx.deps.settings.schema_name,
+                        sql_template=_SWEEP_RESULT_TTL_BASE_SQL,
+                        name="sweep_expired_results",
+                        batch_size=ctx.deps.settings.event_writer_batch_size,
+                    )
             return cast(
                 "int",
                 await ctx.backend.sweep_expired_results(  # type: ignore[reportAttributeAccessIssue]  # Why: guarded by the spec's hasattr gate; only PostgresBackend implements these maintenance sweeps.
@@ -1343,6 +1360,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-join-rederive-failed",
             warn_kind="sweep_wf_join_rederive_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_join_rederive_tick"),
@@ -1361,6 +1379,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-terminal-hook-settle-failed",
             warn_kind="sweep_wf_terminal_hook_settle_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_terminal_hook_settle_tick"),
@@ -1371,6 +1390,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-outbox-drain-failed",
             warn_kind="sweep_wf_outbox_drain_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_outbox_drain_tick"),
@@ -1384,6 +1404,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-signal-sweep-failed",
             warn_kind="sweep_wf_signal_sweep_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=False,
             dbg_tick=_dbg_tick("wf_signal_sweep_tick"),
@@ -1397,6 +1418,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-child-join-wake-failed",
             warn_kind="sweep_wf_child_join_wake_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_child_join_wake_tick"),
@@ -1416,6 +1438,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-hold-stamp-reconcile-failed",
             warn_kind="sweep_wf_hold_stamp_reconcile_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_hold_stamp_reconcile_tick"),
@@ -1430,6 +1453,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-emit-intent-drain-failed",
             warn_kind="sweep_wf_emit_intent_drain_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             drain=False,
             dbg_tick=_dbg_tick("wf_emit_intent_drain_tick"),
         ),
@@ -1442,6 +1466,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-emit-marker-sweep-failed",
             warn_kind="sweep_wf_emit_marker_sweep_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             drain=False,
             dbg_tick=_dbg_tick("wf_emit_marker_sweep_tick"),
         ),
@@ -1457,6 +1482,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-outbox-retention-failed",
             warn_kind="sweep_wf_outbox_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_outbox_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
@@ -1475,6 +1501,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-loop-budget-failed",
             warn_kind="sweep_wf_loop_budget_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedColumnError,),
             drain=False,
             dbg_tick=_dbg_tick("wf_loop_budget_tick"),
@@ -1490,6 +1517,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-phantom-reap-failed",
             warn_kind="sweep_wf_phantom_reap_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_phantom_reap_tick"),
         ),
@@ -1505,6 +1533,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-cancelled-claims-failed",
             warn_kind="sweep_wf_cancelled_claims_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_cancelled_claims_tick"),
@@ -1524,6 +1553,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-run-reservation-reclaim-failed",
             warn_kind="sweep_wf_run_reservation_reclaim_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             drain=True,
             dbg_tick=_dbg_tick("wf_run_reservation_reclaim_tick"),
         ),
@@ -1541,6 +1571,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-nodeless-root-reap-failed",
             warn_kind="sweep_wf_nodeless_root_reap_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_nodeless_root_reap_tick"),
         ),
@@ -1555,6 +1586,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-progress-ring-prune-failed",
             warn_kind="sweep_wf_progress_ring_prune_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             drain=True,
             dbg_tick=_dbg_tick("wf_progress_ring_prune_tick"),
@@ -1574,6 +1606,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-step-cache-retention-failed",
             warn_kind="sweep_wf_step_cache_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_step_cache_sweep_period",
             cadence_gated=True,
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
@@ -1601,6 +1634,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-edge-retention-failed",
             warn_kind="sweep_wf_edge_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_edge_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_edge_retention_tick"),
@@ -1614,6 +1648,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-join-fire-retention-failed",
             warn_kind="sweep_wf_join_fire_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_join_fire_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_join_fire_retention_tick"),
@@ -1627,6 +1662,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-step-ledger-retention-failed",
             warn_kind="sweep_wf_step_ledger_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_step_ledger_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_step_ledger_retention_tick"),
@@ -1641,6 +1677,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-signals-retention-failed",
             warn_kind="sweep_wf_signals_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_signals_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_signals_retention_tick"),
@@ -1659,6 +1696,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             warn_event="sweep-wf-node-progress-retention-failed",
             warn_kind="sweep_wf_node_progress_retention_failed",
             gated_on=("workflow_sweeps_capable",),
+            requires_workflows=True,
             period_setting="workflow_node_progress_retention_period",
             extra_except=(asyncpg.exceptions.UndefinedTableError,),
             dbg_tick=_dbg_tick("wf_node_progress_retention_tick"),
@@ -1773,6 +1811,8 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             iteration_clean = True
             try:
                 for spec in specs:
+                    if spec.requires_workflows and not ctx.deps.settings.workflows_enabled:
+                        continue
                     # The hasattr gates keep the maintenance sweeps off the
                     # backends that do not implement them (InMemoryBackend):
                     # a pure attribute probe, the same check per spec the
@@ -2209,6 +2249,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         drain_gate=drain_gate,
                         statement_timeout_ms=statement_timeout_ms,
                         sizer=prune_sizer,
+                        workflows_enabled=ctx.deps.settings.workflows_enabled,
                     )
                     if not ctx.deps.leading():
                         # The drain was cut, not exhausted: the gate
@@ -2752,22 +2793,25 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # sampler SQL lives beside `absorbed_exists` in
                     # `_sql_status` so the gauge's absorption record can never
                     # drift from the derivation's.
-                    try:
-                        from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL
-                        from taskq.workflows.definitions import get_registry
+                    if ctx.deps.settings.workflows_enabled:
+                        try:
+                            from taskq.workflows._sql_status import WORKFLOW_PROGRESS_SQL
+                            from taskq.workflows.definitions import get_registry
 
-                        wf_rows = await conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=schema))
-                        registered = frozenset(get_registry()._workflows)  # pyright: ignore[reportPrivateUsage]  # Why: the sampler reads the same registry the definitions' import populated; the registry exposes membership via `in` — the names walk is the declared-workflow dimension's source.
-                        collapsed: dict[tuple[str, str], int] = {}
-                        for row in wf_rows:
-                            name = str(row["workflow"])
-                            if name not in registered:
-                                name = "_other_"
-                            key = (name, str(row["state"]))
-                            collapsed[key] = collapsed.get(key, 0) + int(row["count"])
-                        update_wf_progress_cache(collapsed)
-                    except Exception as exc:
-                        _sampler_read_failed(ctx, "wf_progress", "wf-progress-sampling-failed", exc)
+                            wf_rows = await conn.fetch(WORKFLOW_PROGRESS_SQL.format(schema=schema))
+                            registered = frozenset(get_registry()._workflows)  # pyright: ignore[reportPrivateUsage]  # Why: the sampler reads the same registry the definitions' import populated; the registry exposes membership via `in` — the names walk is the declared-workflow dimension's source.
+                            collapsed: dict[tuple[str, str], int] = {}
+                            for row in wf_rows:
+                                name = str(row["workflow"])
+                                if name not in registered:
+                                    name = "_other_"
+                                key = (name, str(row["state"]))
+                                collapsed[key] = collapsed.get(key, 0) + int(row["count"])
+                            update_wf_progress_cache(collapsed)
+                        except Exception as exc:
+                            _sampler_read_failed(
+                                ctx, "wf_progress", "wf-progress-sampling-failed", exc
+                            )
                 cache: dict[str, int] = {row["queue"]: row["count"] for row in rows}
                 live_workers = {str(row["queue"]): int(row["count"]) for row in worker_rows}
                 capacity = {str(row["queue"]): int(row["actor_capacity"]) for row in capacity_rows}
@@ -3361,7 +3405,9 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
     # live runs from holds orphaned behind repeated reclaim failures. Gated on
     # the backend's workflow capability like every other workflow arm, and read
     # on the same leader-only tick.
-    run_backlog = hasattr(ctx.backend, "workflow_sweeps_capable")
+    run_backlog = (
+        hasattr(ctx.backend, "workflow_sweeps_capable") and ctx.deps.settings.workflows_enabled
+    )
     while not shutdown.is_set():
         ctx.deps.liveness.tick(
             "leader.reservation_slots", period=ctx.deps.settings.reservation_slots_interval
@@ -3588,7 +3634,10 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
                 timeout=ctx.deps.settings.dispatcher_command_timeout
             ) as conn:
                 stranded_rows = await fetch_stranded_jobs(
-                    conn, schema=schema, worker_liveness_seconds=liveness_secs
+                    conn,
+                    schema=schema,
+                    worker_liveness_seconds=liveness_secs,
+                    workflows_enabled=ctx.deps.settings.workflows_enabled,
                 )
         except Exception as exc:
             # error_class/error_message (not the shared helper's error=repr(exc))

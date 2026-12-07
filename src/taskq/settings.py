@@ -35,6 +35,7 @@ from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 
 from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS, worst_case_teardown_tail
 from taskq._json import check_no_nul_str
+from taskq._redis_client import validate_redis_protocol
 from taskq.backend._protocol import (
     # Cycle-safe by import direction: nothing in _protocol's own chain
     # imports taskq.settings, and taskq/__init__ always finishes loading
@@ -291,6 +292,22 @@ def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float |
     return _finite_float(value, ctx)
 
 
+def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> int | None:
+    """Validate ``redis_protocol`` against the supported RESP versions (2 or 3).
+
+    Declared on an ``int | None`` field rather than ``Literal[2, 3] | None``
+    because dotenvmodel coerces environment strings (including ``""`` ->
+    ``None``) for ``int | None`` and always executes validator hooks under
+    both ``validate=True`` and ``validate=False``.
+    """
+    if value is None:
+        return None
+    try:
+        return validate_redis_protocol(value)
+    except ValueError as exc:
+        raise ValueError(f"{ctx.field_name}: {exc}") from exc
+
+
 def _pool_min_size_validator(value: str, ctx: ValidatorContext) -> str:
     """Refuse a ``pool_min_size`` that is neither ``auto`` nor a count.
 
@@ -455,6 +472,16 @@ class TaskQSettings(DotEnvConfig):
     redis_url: RedisDsn | None = Field(
         default=None,
         description="Optional Redis URL. Required for real-time progress fanout.",
+    )
+    redis_protocol: int | None = Field(
+        default=None,
+        validator=_redis_protocol_validator,
+        description="TASKQ_REDIS_PROTOCOL. Optional Redis wire protocol version "
+        "(2 for RESP2, 3 for RESP3). Default None leaves any ?protocol= query "
+        "parameter in TASKQ_REDIS_URL or redis-py's default (RESP3) intact. "
+        "Set to 2 for brokers such as Dragonfly or deployments requiring RESP2. "
+        "When the Redis URL carries a ?protocol= query parameter, the URL "
+        "parameter takes precedence in redis-py's from_url.",
     )
     environment: str | None = Field(
         default=None,
@@ -1823,6 +1850,23 @@ class WorkerSettings(TaskQSettings):
         "either way - a follower that never hears it elects on the next "
         "heartbeat tick.",
         validator=_finite_float,
+    )
+    leader_enabled: bool = Field(
+        default=True,
+        description="TASKQ_LEADER_ENABLED. Enable maintenance leader election "
+        "and leader-gated maintenance loops on this worker. Set to False on "
+        "dedicated job-processing replicas when another replica owns cluster "
+        "maintenance, or when the database role has no grants on "
+        "maintenance_leader: skips opening leader_conn and runs only the "
+        "worker-local sweep (keyed eviction) and backlog-detection loops.",
+    )
+    workflows_enabled: bool = Field(
+        default=True,
+        description="TASKQ_WORKFLOWS_ENABLED. Enable workflow-specific "
+        "maintenance sweeps, workflow progress/run-hold samplers, and the "
+        "emit-capacity drain loop on this worker. Set to False for deployments "
+        "that run plain actors only or use a least-privilege database role "
+        "without grants on the wf_* tables.",
     )
     max_heartbeat_failures: int = Field(
         default=3,

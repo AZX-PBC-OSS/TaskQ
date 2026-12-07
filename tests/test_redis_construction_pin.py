@@ -50,12 +50,13 @@ def _from_url_call_sites() -> list[tuple[Path, int]]:
     """Every ``redis.asyncio.from_url(...)`` call in src/taskq, as (path, lineno).
 
     Matches the module-level ``from_url`` function of the ASYNC redis
-    namespace (however aliased) — the bare-construction shape the audit
-    enumerated. The credential-provider factory's
-    ``redis_async.Redis.from_url(...)`` classmethod call is the documented
-    caller-owned path (see docs/guides/managed-identities.md) and the
-    sync ``redis_sync.from_url`` scaffolding in ``testing/`` is out of
-    scope, so neither is flagged.
+    namespace (however aliased) — the bare-construction shape that skips
+    TaskQ's resilience defaults. The credential-provider factory in
+    ``taskq.auth`` uses ``redis_async.Redis.from_url(...)`` with the shared
+    :func:`taskq._redis_client.build_redis_resilience_kwargs` helper (only
+    caller-owned ``redis_client=`` instances and custom non-TaskQ factories
+    bypass it), and the sync ``redis_sync.from_url`` scaffolding in
+    ``testing/`` is out of scope, so neither is flagged.
     """
     sites: list[tuple[Path, int]] = []
     for path in sorted(_SRC.rglob("*.py")):

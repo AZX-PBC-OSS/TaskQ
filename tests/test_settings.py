@@ -2698,3 +2698,93 @@ def test_cascade_env_var_names_lists_the_dotenv_keys_only(
     monkeypatch.setenv("TASKQ_ONLY_IN_ENVIRON", "1")
 
     assert TaskQSettings.cascade_env_var_names() == frozenset({"TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS"})
+
+
+# ── Workflow and leader switches ─────────────────────────────────────────
+
+
+def test_workflows_enabled_defaults_true_and_parses_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """workflows_enabled defaults to True and parses false via dict and env."""
+    assert _load().workflows_enabled is True
+    assert _load(TASKQ_WORKFLOWS_ENABLED="false").workflows_enabled is False
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_WORKFLOWS_ENABLED", "false")
+    assert WorkerSettings.load().workflows_enabled is False
+
+
+def test_leader_enabled_defaults_true_and_parses_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """leader_enabled defaults to True and parses false via dict and env."""
+    assert _load().leader_enabled is True
+    assert _load(TASKQ_LEADER_ENABLED="false").leader_enabled is False
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_LEADER_ENABLED", "false")
+    assert WorkerSettings.load().leader_enabled is False
+
+
+# ── Redis RESP protocol configuration ─────────────────────────────────
+
+
+def test_redis_protocol_defaults_none_and_loads_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """redis_protocol defaults to None and parses from TASKQ_REDIS_PROTOCOL."""
+    assert TaskQSettings.load_from_dict({"TASKQ_PG_DSN": _DSN}).redis_protocol is None
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "2")
+    assert TaskQSettings.load().redis_protocol == 2
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("2", 2),
+        ("3", 3),
+        (2, 2),
+        (3, 3),
+    ],
+    ids=["none", "empty_str", "str_2", "str_3", "int_2", "int_3"],
+)
+def test_redis_protocol_accepts_valid_values(
+    validate: bool,
+    raw: object,
+    expected: int | None,
+) -> None:
+    data: dict[str, object] = {"TASKQ_PG_DSN": _DSN}
+    if raw is not None:
+        data["TASKQ_REDIS_PROTOCOL"] = raw
+    settings = TaskQSettings.load_from_dict(data, validate=validate)
+    assert settings.redis_protocol == expected
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    "raw",
+    ["0", "1", "4", "-1", "true", "2.0", "resp2", True, False, 0, 4, 2.0],
+    ids=[
+        "str_0",
+        "str_1",
+        "str_4",
+        "str_neg1",
+        "str_true",
+        "str_2_0",
+        "str_resp2",
+        "bool_true",
+        "bool_false",
+        "int_0",
+        "int_4",
+        "float_2_0",
+    ],
+)
+def test_redis_protocol_rejects_invalid_values(validate: bool, raw: object) -> None:
+    with pytest.raises((ConstraintViolationError, TypeCoercionError, DotEnvModelError)):
+        TaskQSettings.load_from_dict(
+            {"TASKQ_PG_DSN": _DSN, "TASKQ_REDIS_PROTOCOL": raw},
+            validate=validate,
+        )

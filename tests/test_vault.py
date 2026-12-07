@@ -8,6 +8,7 @@ extra is not installed.
 from __future__ import annotations
 
 import inspect
+import threading
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,8 +19,19 @@ pytest.importorskip("hvac", reason="requires taskq[vault]")
 
 import hvac.exceptions
 
-from taskq.auth import PgCredential, PgCredentialProvider, make_pg_pool_factory
-from taskq.vault import VaultDynamicDbProvider
+from taskq.auth import (
+    PgCredential,
+    PgCredentialProvider,
+    RedisCredential,
+    RedisCredentialProvider,
+    make_pg_pool_factory,
+    make_redis_client_factory,
+)
+from taskq.vault import (
+    VaultDynamicDbProvider,
+    VaultDynamicProvider,
+    VaultDynamicRedisProvider,
+)
 
 # ── Fake hvac client ───────────────────────────────────────────────────
 
@@ -250,3 +262,211 @@ async def test_pool_built_on_a_vault_lease_derives_its_rebuild_cadence() -> None
         await factory()
     assert schedule.interval == 1800.0
     assert schedule.derived is True
+
+
+# ── VaultDynamicRedisProvider & VaultDynamicProvider ───────────────────
+
+
+async def test_vault_redis_provider_returns_dynamic_credential_and_logs_without_password() -> None:
+    """VaultDynamicRedisProvider issues a RedisCredential carrying username, password,
+    and lease_duration, tracks last_lease_duration, and logs without leaking password."""
+    client = _fake_hvac_client_with_distinct_leases()
+    provider = VaultDynamicRedisProvider(client, role="taskq-redis", mount_point="redis-db")
+    assert isinstance(provider, RedisCredentialProvider)
+    assert provider.last_lease_duration is None
+
+    with structlog.testing.capture_logs() as logs:
+        cred = await provider.get_redis_credential()
+
+    assert cred == RedisCredential(
+        username="v-taskq-redis-1",
+        password="pw-1",
+        lease_duration=3600.0,
+    )
+    assert provider.last_lease_duration == 3600.0
+    client.secrets.database.generate_credentials.assert_called_once_with(
+        name="taskq-redis", mount_point="redis-db"
+    )
+    entry = next(log for log in logs if log["event"] == "vault-lease-issued")
+    assert entry["service"] == "redis"
+    assert entry["role"] == "taskq-redis"
+    assert entry["mount_point"] == "redis-db"
+    assert entry["username"] == "v-taskq-redis-1"
+    assert entry["lease_duration"] == 3600
+    assert "pw-1" not in repr(entry)
+
+
+async def test_vault_redis_provider_end_to_end_through_make_redis_client_factory() -> None:
+    """make_redis_client_factory adapts VaultDynamicRedisProvider so every reconnect
+    fetches a fresh Vault Redis ACL credential pair."""
+    client = _fake_hvac_client_with_distinct_leases()
+    provider = VaultDynamicRedisProvider(client, role="taskq-redis")
+    factory = make_redis_client_factory("rediss://redis.internal:6380/0", provider)
+
+    with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url:
+        await factory()
+
+    adapter = mock_from_url.call_args.kwargs["credential_provider"]
+    first = await adapter.get_credentials_async()
+    second = await adapter.get_credentials_async()
+    assert first == ("v-taskq-redis-1", "pw-1")
+    assert second == ("v-taskq-redis-2", "pw-2")
+
+
+async def test_vault_dynamic_provider_single_and_split_mounts_track_leases_independently() -> None:
+    """VaultDynamicProvider satisfies both protocols, shares pg_mount_point by default,
+    supports a separate redis_mount_point, and tracks PG and Redis lease TTLs separately."""
+    client = MagicMock()
+
+    def _generate(name: str, mount_point: str) -> dict[str, Any]:
+        ttl = 3600 if name == "pg-role" else 900
+        return {
+            "lease_id": f"{mount_point}/creds/{name}/lease-1",
+            "lease_duration": ttl,
+            "renewable": True,
+            "data": {"username": f"u-{name}-{mount_point}", "password": f"p-{name}"},
+        }
+
+    client.secrets.database.generate_credentials.side_effect = _generate
+
+    single_mount = VaultDynamicProvider(
+        client,
+        pg_role="pg-role",
+        redis_role="redis-role",
+        pg_mount_point="shared-db",
+    )
+    assert isinstance(single_mount, PgCredentialProvider)
+    assert isinstance(single_mount, RedisCredentialProvider)
+    assert single_mount.last_pg_lease_duration is None
+    assert single_mount.last_redis_lease_duration is None
+
+    pg_cred = await single_mount.get_pg_credential()
+    assert pg_cred == PgCredential(
+        username="u-pg-role-shared-db", password="p-pg-role", lease_duration=3600.0
+    )
+    assert single_mount.last_pg_lease_duration == 3600.0
+    assert single_mount.last_redis_lease_duration is None
+
+    redis_cred = await single_mount.get_redis_credential()
+    assert redis_cred == RedisCredential(
+        username="u-redis-role-shared-db", password="p-redis-role", lease_duration=900.0
+    )
+    assert single_mount.last_pg_lease_duration == 3600.0
+    assert single_mount.last_redis_lease_duration == 900.0
+
+    split_mount = VaultDynamicProvider(
+        client,
+        pg_role="pg-role",
+        redis_role="redis-role",
+        pg_mount_point="pg-mount",
+        redis_mount_point="redis-mount",
+    )
+    pg_split = await split_mount.get_pg_credential()
+    redis_split = await split_mount.get_redis_credential()
+    assert pg_split.username == "u-pg-role-pg-mount"
+    assert redis_split.username == "u-redis-role-redis-mount"
+
+
+@pytest.mark.parametrize("bad_value", ["", "   "])
+def test_vault_providers_reject_empty_role_or_mount_point(bad_value: str) -> None:
+    """Empty or whitespace-only role / mount_point names fail fast at construction."""
+    client = _fake_hvac_client()
+    with pytest.raises(ValueError, match="role"):
+        VaultDynamicDbProvider(client, role=bad_value)
+    with pytest.raises(ValueError, match="mount_point"):
+        VaultDynamicDbProvider(client, role="ok", mount_point=bad_value)
+    with pytest.raises(ValueError, match="role"):
+        VaultDynamicRedisProvider(client, role=bad_value)
+    with pytest.raises(ValueError, match="mount_point"):
+        VaultDynamicRedisProvider(client, role="ok", mount_point=bad_value)
+    with pytest.raises(ValueError, match="pg_role"):
+        VaultDynamicProvider(client, pg_role=bad_value, redis_role="ok")
+    with pytest.raises(ValueError, match="redis_role"):
+        VaultDynamicProvider(client, pg_role="ok", redis_role=bad_value)
+    with pytest.raises(ValueError, match="pg_mount_point"):
+        VaultDynamicProvider(client, pg_role="ok", redis_role="ok", pg_mount_point=bad_value)
+    with pytest.raises(ValueError, match="redis_mount_point"):
+        VaultDynamicProvider(client, pg_role="ok", redis_role="ok", redis_mount_point=bad_value)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf")],
+)
+def test_vault_providers_reject_invalid_timeout(bad_timeout: Any) -> None:
+    """Invalid acquisition timeouts are rejected at provider construction."""
+    client = _fake_hvac_client()
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        VaultDynamicDbProvider(client, role="ok", timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        VaultDynamicRedisProvider(client, role="ok", timeout=bad_timeout)
+    with pytest.raises(ValueError, match="acquisition timeout"):
+        VaultDynamicProvider(client, pg_role="ok", redis_role="ok", timeout=bad_timeout)
+
+
+async def test_vault_providers_raise_runtime_error_when_response_is_none() -> None:
+    """A None response from hvac raises RuntimeError naming mount_point/creds/role."""
+    client = MagicMock()
+    client.secrets.database.generate_credentials.return_value = None
+
+    pg = VaultDynamicDbProvider(client, role="pg-role", mount_point="db-pg")
+    with pytest.raises(RuntimeError, match="db-pg/creds/pg-role"):
+        await pg.get_pg_credential()
+
+    redis = VaultDynamicRedisProvider(client, role="redis-role", mount_point="db-redis")
+    with pytest.raises(RuntimeError, match="db-redis/creds/redis-role"):
+        await redis.get_redis_credential()
+
+
+async def test_vault_redis_provider_propagates_hvac_error() -> None:
+    """hvac.exceptions.VaultError propagates unchanged from VaultDynamicRedisProvider."""
+    client = _fake_hvac_client()
+    client.secrets.database.generate_credentials.side_effect = hvac.exceptions.VaultError(
+        "permission denied"
+    )
+    provider = VaultDynamicRedisProvider(client, role="redis-role")
+    with pytest.raises(hvac.exceptions.VaultError):
+        await provider.get_redis_credential()
+
+
+async def test_vault_providers_enforce_acquisition_timeout() -> None:
+    """A stalled hvac call times out cleanly, logs vault-credential-fetch-timed-out,
+    and releases its worker thread cleanly via an event."""
+    release = threading.Event()
+    client = MagicMock()
+
+    def _blocked_generate(**_kwargs: Any) -> dict[str, Any]:
+        release.wait(timeout=5.0)
+        return {"data": {"username": "late-user", "password": "late-password-DO-NOT-LOG"}}
+
+    client.secrets.database.generate_credentials.side_effect = _blocked_generate
+    provider = VaultDynamicRedisProvider(
+        client, role="slow-redis", mount_point="vault-db", timeout=0.05
+    )
+
+    try:
+        with structlog.testing.capture_logs() as logs, pytest.raises(TimeoutError):
+            await provider.get_redis_credential()
+    finally:
+        release.set()
+
+    entry = next(log for log in logs if log["event"] == "vault-credential-fetch-timed-out")
+    assert entry["service"] == "redis"
+    assert entry["role"] == "slow-redis"
+    assert entry["mount_point"] == "vault-db"
+    assert entry["timeout_s"] == 0.05
+    assert "late-password-DO-NOT-LOG" not in repr(entry)
+
+
+@pytest.mark.parametrize("raw", [float("nan"), float("inf"), float("-inf")])
+async def test_vault_non_finite_lease_duration_maps_to_none(raw: float) -> None:
+    """Non-finite lease durations from Vault are treated as no lease instead of failing validation."""
+    client = MagicMock()
+    client.secrets.database.generate_credentials.return_value = {
+        "lease_duration": raw,
+        "data": {"username": "v-u", "password": "v-p"},
+    }
+    provider = VaultDynamicRedisProvider(client, role="taskq-redis")
+    cred = await provider.get_redis_credential()
+    assert cred.lease_duration is None
+    assert provider.last_lease_duration is None

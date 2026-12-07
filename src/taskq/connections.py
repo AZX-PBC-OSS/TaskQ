@@ -1442,19 +1442,17 @@ class WorkerConnections:
     redis_client_factory: RedisFactory | None = None
     """Factory for the Redis client. TaskQ-owned.
 
-    The client a factory returns replaces the one TaskQ builds from
-    ``TASKQ_REDIS_URL`` — including its resilience defaults. TaskQ-built
-    clients set ``health_check_interval=30``, ``socket_keepalive=True``,
-    a 5s ``socket_timeout`` (pinned to redis-py 8.x's asyncio default —
-    the bound the fail-closed wall stands on), and a 1-attempt
-    exponential-backoff ``Retry`` (0.02s base, 0.1s cap — see
-    ``taskq._redis_client``'s ``RETRY_RETRIES`` for why one) with
-    ``retry_on_error=[ConnectionError, TimeoutError]`` (see
-    ``taskq._redis_client``). A factory-built
-    client must set these kwargs itself — without them an idle-closed
-    broker connection surfaces as a raw ``ConnectionError`` in the
-    progress-stream pubsub and as the limiter's fail-closed warning noise
-    (see ``docs/guides/managed-identities.md``)."""
+    Factories created via :func:`taskq.auth.make_redis_client_factory`
+    inherit TaskQ's shared resilience defaults automatically via
+    :func:`taskq._redis_client.build_redis_resilience_kwargs`
+    (``health_check_interval=30``, ``socket_keepalive=True`` on TCP URLs,
+    5s ``socket_timeout`` and ``socket_connect_timeout``, a 1-attempt
+    exponential-backoff ``Retry`` with ``retry_on_error=[ConnectionError,
+    TimeoutError]``, and optional RESP ``protocol``). A custom non-TaskQ
+    factory replaces the TaskQ-built client and must apply these kwargs
+    itself — without them an idle-closed broker connection surfaces as a
+    raw ``ConnectionError`` in the progress-stream pubsub and as
+    rate-limiter warning noise (see ``docs/guides/managed-identities.md``)."""
 
     def __post_init__(self) -> None:
         """Reject concrete + factory for the same role (configuration error)."""

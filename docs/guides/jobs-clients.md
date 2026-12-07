@@ -261,6 +261,7 @@ async def enqueue(
     payload: P,
     *,
     queue: QueueName | None = None,
+    allow_unregistered: bool = False,
     scheduled_at: datetime | None = None,
     priority: int | None = None,
     schedule_to_close: datetime | None = None,
@@ -274,6 +275,7 @@ async def enqueue(
     span_id: str | None = None,
     metadata: dict[str, object] | None = None,
     tags: list[str] | None = None,
+    connection: "asyncpg.Connection | None" = None,
 ) -> JobHandle[R]: ...
 ```
 
@@ -287,6 +289,7 @@ Serialises the payload through `ref.payload_type`, enqueues the job, and returns
 | `ref` | `ActorRef[P, R]` | required | The actor to dispatch. |
 | `payload` | `P` | required | The payload model instance. Re-validated through `ref.payload_type` before insertion. |
 | `queue` | `QueueName \| None` | `ref.queue` | Override the actor's default queue **for this job's first placement only**; retries and every other re-pend route by the actor's current queue assignment; see [Queue overrides: first placement only](#queue-overrides-first-placement-only). Must match `[A-Za-z0-9_][A-Za-z0-9_.-]*` (note `:` is excluded; it separates segments in the `taskq:global:queue:` concurrency-cap namespace). |
+| `allow_unregistered` | `bool` | `False` | Per-call escape from `TASKQ_QUEUES_STRICT` for genuinely dynamic queue names that no registered actor assignment predicts. The unserved-queue warning still logs on an escaped call; inert when strict mode is off. |
 | `scheduled_at` | `datetime \| None` | `None` | When to make the job eligible for dispatch. `None` means immediate: the backend's server stamps `scheduled_at` and decides `pending`/`scheduled` (the single-arbiter rule; immune to app↔DB clock skew). Pass a future **timezone-aware** `datetime` for deferred execution; naive datetimes raise `ValueError`. |
 | `priority` | `int \| None` | `None` | Dispatch priority. Higher values are dispatched first within the same queue. |
 | `schedule_to_close` | `datetime \| None` | derived from `retry.time_budget` | **Deprecated** (emits `DeprecationWarning`): an absolute datetime crosses clock domains (the app clock that produced it vs the database clock that evaluates it) and can misbehave under skew. Declare `retry.time_budget` on the actor instead: the interval form is anchored to the database clock. When supplied (timezone-aware; naive raises `ValueError`) it overrides the `time_budget`-derived interval. Hard deadline: if the job has not reached a terminal state by this datetime it fails with `DeadlineExceeded`. |
@@ -300,6 +303,7 @@ Serialises the payload through `ref.payload_type`, enqueues the job, and returns
 | `span_id` | `str \| None` | extracted from OTel span | Span ID for distributed tracing. See `trace_id`. |
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata stored in the `jobs.metadata` JSONB column. Merged with the library-injected `singleton` key when applicable. The caller's dict is never mutated. **Reserved keys are stripped, not rejected**: a `batch_id` or `cron_schedule_id` in a caller-supplied metadata dict is silently removed on the way to the row (a single-job enqueue cannot self-assert batch membership or cron provenance) — every other key lands as written. |
 | `tags` | `list[str] \| None` | `[]` | Per-job tags stored in `jobs.tags text[]`. Must match `\A\w(?:[\w\-]*\w)?\Z` (1-255 chars). Used for filtering and categorization in queries and the admin UI. See [Tags](#tags). |
+| `connection` | `asyncpg.Connection \| None` | `None` | Caller-owned PostgreSQL connection to run the job INSERT on instead of checking out from the pool. Inside `async with conn.transaction():`, the job commits or rolls back atomically with surrounding domain writes. See [Transactional enqueue (`connection=`)](#transactional-enqueue-connection). |
 
 ### Queue overrides: first placement only
 
@@ -571,6 +575,85 @@ if handle.was_existing:
 
 When an active OTel span is valid, `trace_id` and `span_id` are extracted automatically. Pass
 `trace_id=` and `span_id=` explicitly to override or to propagate an external trace context.
+
+### Transactional enqueue (`connection=`)
+
+Pass an `asyncpg.Connection` via `connection=` to run the job INSERT on your own database
+connection instead of checking one out from TaskQ's pool. Both `TaskQ.enqueue()` and
+`JobsClient.enqueue()` accept `connection=` as a keyword-only parameter.
+
+- **Atomic commit and rollback:** Inside `async with conn.transaction():`, your domain writes and
+  the job row commit together or roll back together.
+- **Transactional wake `NOTIFY`:** The `jobs` INSERT trigger's `pg_notify` wake signal is
+  transactional in PostgreSQL — idle workers receive the wake only after your outer transaction
+  commits, and receive nothing if it rolls back.
+- **Advisory locks (`unique_for`, `max_pending`):** Transaction-scoped advisory locks taken during
+  the enqueue are held until your outer transaction commits or rolls back. Keep caller transactions
+  short and avoid external network I/O while holding the transaction open.
+- **Savepoint isolation:** When `connection` is already in a transaction, `singleton` collisions
+  (`SingletonCollisionError`) and bounded `idempotency_key` speculative-lock waits
+  (`IdempotencyKeyLockTimeoutError`) run inside a PostgreSQL savepoint. Catching the error rolls
+  back only the savepoint and leaves your outer transaction usable. Cross-actor
+  `IdempotencyKeyActorMismatchError` also leaves your outer transaction intact.
+- **Bare connections:** Passing a connection that is not currently inside a transaction
+  (`not conn.is_in_transaction()`) autocommits plain enqueues directly and opens a short internal
+  transaction for `max_pending` and `unique_for` preflight checks.
+- **In-memory testing:** `InMemoryBackend` accepts `connection=` via `enqueue_with_conn` with full
+  idempotency, mismatch, singleton, and `unique_for` parity, without simulating SQL transaction
+  rollback.
+
+```python
+import asyncio
+import asyncpg
+from pydantic import BaseModel
+from taskq import TaskQ, actor
+from taskq.migrate import apply_pending_locked
+from taskq.settings import TaskQSettings
+
+
+class ReceiptPayload(BaseModel):
+    order_id: str
+
+
+@actor(queue="billing")
+async def send_receipt(payload: ReceiptPayload) -> None:
+    print(f"sending receipt for {payload.order_id}")
+
+
+async def main() -> None:
+    settings = TaskQSettings.load()
+    schema = str(settings.schema_name)
+
+    conn = await asyncpg.connect(str(settings.pg_dsn))
+    try:
+        await apply_pending_locked(conn=conn, schema=schema)
+        await conn.execute(
+            f'CREATE TABLE IF NOT EXISTS "{schema}".orders (order_id TEXT PRIMARY KEY)'
+        )
+
+        async with TaskQ(dsn=str(settings.pg_dsn), schema=schema) as tq:
+            async with conn.transaction():
+                await conn.execute(
+                    f'INSERT INTO "{schema}".orders (order_id) VALUES ($1)',
+                    "order-101",
+                )
+                handle = await tq.enqueue(
+                    send_receipt,
+                    ReceiptPayload(order_id="order-101"),
+                    idempotency_key="receipt:order-101",
+                    connection=conn,
+                )
+
+            # Both the domain row and the job row are now committed together.
+            stored = await tq.get(handle.job_id)
+            assert stored is not None
+            print(f"committed order and job {stored.job_id}")
+    finally:
+        await conn.close()
+
+
+asyncio.run(main())
+```
 
 ---
 

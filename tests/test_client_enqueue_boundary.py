@@ -23,9 +23,12 @@ import pytest
 from pydantic import BaseModel
 
 from taskq.actor import actor
+from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.backend.clock import SystemClock
 from taskq.client._jobs import JobsClient
+from taskq.exceptions import IdempotencyKeyActorMismatchError, UnknownQueueError
 from taskq.retry import RetryPolicy
+from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -151,3 +154,173 @@ async def test_negative_schedule_to_close_interval_rejected() -> None:
     client = _make_client()
     with pytest.raises(ValueError, match=r"schedule_to_close_interval.*non-negative"):
         await client.enqueue(_neg_budget_actor, _Payload())
+
+
+# ── Transactional connection routing and facade forwarding ───────────────
+
+
+class _Result(BaseModel):
+    doubled: int
+
+
+@actor(name="client_boundary_typed_actor")
+async def _typed_actor(payload: _Payload) -> _Result:
+    return _Result(doubled=payload.value * 2)
+
+
+@actor(name="client_boundary_other_actor")
+async def _other_actor(_payload: _Payload) -> None:
+    pass
+
+
+@actor(name="client_boundary_unique_actor", unique_for=timedelta(minutes=5))
+async def _unique_actor(_payload: _Payload) -> None:
+    pass
+
+
+class _RecordingBackend(InMemoryBackend):
+    """InMemoryBackend subclass that records autonomous vs connection-bound enqueues."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.enqueue_calls: list[EnqueueArgs] = []
+        self.enqueue_with_conn_calls: list[tuple[object, EnqueueArgs]] = []
+
+    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+        self.enqueue_calls.append(args)
+        return await super().enqueue(args)
+
+    async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:
+        self.enqueue_with_conn_calls.append((conn, args))
+        return await super().enqueue_with_conn(conn, args)
+
+
+async def test_jobs_client_enqueue_with_connection_routes_to_enqueue_with_conn() -> None:
+    """Passing connection= to JobsClient.enqueue dispatches through
+    Backend.enqueue_with_conn (never Backend.enqueue) and preserves
+    JobHandle typing and was_existing semantics."""
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    sentinel_conn = object()
+
+    first = await client.enqueue(
+        _typed_actor,
+        _Payload(value=7),
+        idempotency_key="conn-routing-key",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: unit boundary sentinel verifies pass-through without a live asyncpg connection.
+    )
+    second = await client.enqueue(
+        _typed_actor,
+        _Payload(value=7),
+        idempotency_key="conn-routing-key",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: unit boundary sentinel verifies pass-through without a live asyncpg connection.
+    )
+
+    assert backend.enqueue_calls == []
+    assert len(backend.enqueue_with_conn_calls) == 2
+    assert backend.enqueue_with_conn_calls[0][0] is sentinel_conn
+    assert backend.enqueue_with_conn_calls[1][0] is sentinel_conn
+    assert first.was_existing is False
+    assert second.was_existing is True
+    assert second.job_id == first.job_id
+    assert first.row.actor == _typed_actor.name
+
+
+async def test_jobs_client_enqueue_without_connection_routes_to_enqueue() -> None:
+    """Omitting connection= (or passing None) dispatches through Backend.enqueue."""
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_typed_actor, _Payload(value=3), connection=None)
+
+    assert len(backend.enqueue_calls) == 1
+    assert backend.enqueue_with_conn_calls == []
+    assert handle.was_existing is False
+
+
+async def test_taskq_enqueue_forwards_connection_and_allow_unregistered() -> None:
+    """TaskQ.enqueue forwards both connection= and allow_unregistered= to JobsClient.enqueue."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    backend.register_actor_config(actor="served_actor", queue="served_queue")
+    strict_settings = TaskQSettings.load_from_dict({"TASKQ_QUEUES_STRICT": "true"})
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = JobsClient(backend=backend, clock=SystemClock(), settings=strict_settings)  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+    sentinel_conn = object()
+
+    with pytest.raises(UnknownQueueError):
+        await tq.enqueue(
+            _typed_actor,
+            _Payload(value=1),
+            queue="dynamic_unregistered_queue",
+            connection=sentinel_conn,  # type: ignore[arg-type]  # Why: unit boundary sentinel verifies pass-through without a live asyncpg connection.
+        )
+    assert backend.enqueue_with_conn_calls == []
+
+    handle = await tq.enqueue(
+        _typed_actor,
+        _Payload(value=1),
+        queue="dynamic_unregistered_queue",
+        allow_unregistered=True,
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: unit boundary sentinel verifies pass-through without a live asyncpg connection.
+    )
+
+    assert backend.enqueue_calls == []
+    assert len(backend.enqueue_with_conn_calls) == 1
+    assert backend.enqueue_with_conn_calls[0][0] is sentinel_conn
+    assert handle.was_existing is False
+    assert handle.row.queue == "dynamic_unregistered_queue"
+
+
+async def test_in_memory_enqueue_with_connection_parity() -> None:
+    """InMemoryBackend preserves idempotency dedup, cross-actor mismatch refusal,
+    and unique_for dedup through JobsClient.enqueue(..., connection=...)."""
+    client = _make_client()
+    sentinel_conn = object()
+
+    # Same-actor idempotency dedup
+    first = await client.enqueue(
+        _boundary_actor,
+        _Payload(value=1),
+        idempotency_key="parity-idem-key",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts any connection stand-in.
+    )
+    dup = await client.enqueue(
+        _boundary_actor,
+        _Payload(value=1),
+        idempotency_key="parity-idem-key",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts any connection stand-in.
+    )
+    assert first.was_existing is False
+    assert dup.was_existing is True
+    assert dup.job_id == first.job_id
+
+    # Cross-actor idempotency mismatch raises without inserting a new row
+    with pytest.raises(IdempotencyKeyActorMismatchError) as exc_info:
+        await client.enqueue(
+            _other_actor,
+            _Payload(value=2),
+            idempotency_key="parity-idem-key",
+            connection=sentinel_conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts any connection stand-in.
+        )
+    assert exc_info.value.actor == _other_actor.name
+    assert exc_info.value.existing_actor == _boundary_actor.name
+    assert exc_info.value.existing_job_id == first.job_id
+
+    # unique_for dedup
+    unique_first = await client.enqueue(
+        _unique_actor,
+        _Payload(value=10),
+        identity_key="entity-42",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts any connection stand-in.
+    )
+    unique_dup = await client.enqueue(
+        _unique_actor,
+        _Payload(value=10),
+        identity_key="entity-42",
+        connection=sentinel_conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts any connection stand-in.
+    )
+    assert unique_first.was_existing is False
+    assert unique_dup.was_existing is True
+    assert unique_dup.job_id == unique_first.job_id

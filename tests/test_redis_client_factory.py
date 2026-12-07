@@ -14,7 +14,9 @@ lives in ``tests/test_redis_construction_pin.py``.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 from redis.asyncio import Connection as RedisAsyncConnection
@@ -26,7 +28,15 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from taskq._forkguard import guarded_redis_connection_class
-from taskq._redis_client import build_redis_client
+from taskq._redis_client import (
+    HEALTH_CHECK_INTERVAL_SECS,
+    RETRY_RETRIES,
+    SOCKET_CONNECT_TIMEOUT_SECS,
+    SOCKET_TIMEOUT_SECS,
+    build_redis_client,
+    build_redis_resilience_kwargs,
+    validate_redis_protocol,
+)
 
 _SRC = Path(__file__).resolve().parents[1] / "src" / "taskq"
 
@@ -147,8 +157,193 @@ def test_build_redis_client_returns_fresh_retry_per_call() -> None:
 
 
 @pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        (2, 2),
+        (3, 3),
+    ],
+    ids=["none", "resp2", "resp3"],
+)
+def test_validate_redis_protocol_accepts_supported_values(
+    raw: object,
+    expected: int | None,
+) -> None:
+    assert validate_redis_protocol(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [True, False, 0, 1, 4, -1, 2.0, 3.0, "2", "3", "resp2", object()],
+    ids=[
+        "bool_true",
+        "bool_false",
+        "zero",
+        "one",
+        "four",
+        "negative",
+        "float_2",
+        "float_3",
+        "str_2",
+        "str_3",
+        "str_resp2",
+        "object",
+    ],
+)
+def test_validate_redis_protocol_rejects_invalid_values(invalid: object) -> None:
+    with pytest.raises(ValueError, match="redis protocol"):
+        validate_redis_protocol(invalid)
+
+
+def test_build_redis_resilience_kwargs_defaults_and_freshness() -> None:
+    first = build_redis_resilience_kwargs("redis://localhost:6379/0")
+    second = build_redis_resilience_kwargs("redis://localhost:6379/0")
+
+    assert first["health_check_interval"] == HEALTH_CHECK_INTERVAL_SECS
+    assert first["socket_timeout"] == SOCKET_TIMEOUT_SECS
+    assert first["socket_connect_timeout"] == SOCKET_CONNECT_TIMEOUT_SECS
+    assert first["socket_keepalive"] is True
+    assert "protocol" not in first
+
+    assert isinstance(first["retry"], Retry)
+    assert first["retry"].get_retries() == RETRY_RETRIES
+    assert isinstance(first["retry"]._backoff, ExponentialBackoff)
+    assert set(first["retry_on_error"]) == {RedisConnectionError, RedisTimeoutError}
+
+    assert first["retry"] is not second["retry"]
+    assert first["retry_on_error"] is not second["retry_on_error"]
+
+
+@pytest.mark.parametrize(
+    ("url", "expect_keepalive"),
+    [
+        ("redis://localhost:6379/0", True),
+        ("rediss://localhost:6380/0", True),
+        ("unix:///var/run/redis/redis.sock", False),
+        ("UNIX:///var/run/redis/redis.sock", False),
+    ],
+    ids=["redis", "rediss", "unix", "unix_uppercase"],
+)
+def test_build_redis_resilience_kwargs_keepalive_by_scheme(
+    url: str,
+    expect_keepalive: bool,
+) -> None:
+    kwargs = build_redis_resilience_kwargs(url)
+    if expect_keepalive:
+        assert kwargs["socket_keepalive"] is True
+    else:
+        assert "socket_keepalive" not in kwargs
+
+
+@pytest.mark.parametrize("protocol", [2, 3], ids=["resp2", "resp3"])
+def test_build_redis_resilience_kwargs_sets_protocol_when_provided(protocol: int) -> None:
+    kwargs = build_redis_resilience_kwargs("redis://localhost:6379/0", protocol=protocol)
+    assert kwargs["protocol"] == protocol
+
+
+def test_build_redis_resilience_kwargs_rejects_invalid_protocol() -> None:
+    with pytest.raises(ValueError, match="redis protocol"):
+        build_redis_resilience_kwargs("redis://localhost:6379/0", protocol=4)
+
+
+def test_build_redis_client_protocol_default_and_url_query_preservation() -> None:
+    default_client = build_redis_client("redis://localhost:6379/0")
+    assert "protocol" not in default_client.connection_pool.connection_kwargs
+
+    url_resp2 = build_redis_client("redis://localhost:6379/0?protocol=2")
+    assert url_resp2.connection_pool.make_connection().protocol == 2
+
+    url_wins = build_redis_client("redis://localhost:6379/0?protocol=2", protocol=3)
+    assert url_wins.connection_pool.make_connection().protocol == 2
+
+
+@pytest.mark.parametrize("invalid", [True, False, 0, 1, 4, -1, 2.0, "2"])
+def test_build_redis_client_rejects_invalid_protocol(invalid: object) -> None:
+    with pytest.raises(ValueError, match="redis protocol"):
+        build_redis_client("redis://localhost:6379/0", protocol=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_base", "expect_keepalive"),
+    [
+        ("redis://localhost:6379/0", RedisAsyncConnection, True),
+        ("rediss://localhost:6380/0", RedisAsyncSSLConnection, True),
+        ("unix:///var/run/redis/redis.sock", RedisAsyncUnixDomainSocketConnection, False),
+    ],
+    ids=["redis", "rediss", "unix"],
+)
+@pytest.mark.parametrize("protocol", [2, 3], ids=["resp2", "resp3"])
+def test_build_redis_client_scheme_and_protocol_matrix(
+    url: str,
+    expected_base: type[Any],
+    expect_keepalive: bool,
+    protocol: int,
+) -> None:
+    client = build_redis_client(url, protocol=protocol)
+    kwargs = client.connection_pool.connection_kwargs
+
+    assert issubclass(client.connection_pool.connection_class, expected_base)
+    if expect_keepalive:
+        assert kwargs["socket_keepalive"] is True
+    else:
+        assert "socket_keepalive" not in kwargs
+
+    conn = client.connection_pool.make_connection()
+    assert isinstance(conn, expected_base)
+    assert conn.protocol == protocol
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_build_redis_client_resp2_live_operations(clean_redis_url: str) -> None:
+    from taskq.ratelimit.token_bucket import TokenBucket
+    from taskq.settings import WorkerSettings
+
+    settings = WorkerSettings.load_from_dict(
+        {"TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq"}
+    )
+    client = build_redis_client(clean_redis_url, protocol=2)
+    try:
+        assert await client.ping() is True
+
+        conn = await client.connection_pool.get_connection()
+        try:
+            assert conn.protocol == 2
+        finally:
+            await client.connection_pool.release(conn)
+
+        bucket = TokenBucket(
+            "resp2_live_bucket", capacity=5, refill_per_second=1.0, backend="redis"
+        )
+        decision = await bucket.acquire(1.0, redis_client=client, settings=settings)
+        assert decision.allowed is True
+        assert decision.backend == "redis"
+
+        channel = "taskq:test:resp2:roundtrip"
+        pubsub = client.pubsub()
+        try:
+            await pubsub.subscribe(channel)
+            receivers = await client.publish(channel, b"resp2-payload")
+            assert receivers >= 1
+            received: dict[str, Any] | None = None
+            async with asyncio.timeout(2.0):
+                async for msg in pubsub.listen():
+                    if msg.get("type") == "message":
+                        received = msg
+                        break
+            assert received is not None
+            assert received["data"] == b"resp2-payload"
+        finally:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
     "module",
     (
+        "auth.py",
         "worker/deps.py",
         "ratelimit/_provider.py",
         "client/_jobs.py",

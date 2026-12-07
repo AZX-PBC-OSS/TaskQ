@@ -58,6 +58,7 @@ if TYPE_CHECKING:
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
 from taskq._forkguard import guarded_connection_class, install_fork_guard
+from taskq._redis_client import validate_redis_protocol
 from taskq.actor import ActorRef
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
@@ -220,6 +221,9 @@ its key-length cap and the strict-queue gate are the same operator knobs the
 worker fleet reads, and a client that ignored them would accept a key length
 or an unserved-queue submit the fleet would refuse."""
 
+_REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
+"""The ``TaskQSettings`` Redis client fields folded into the client overlay."""
+
 
 def _settings_env_overlay() -> dict[str, str]:
     """The operator's env-resolved client knobs, as a ``load_from_dict``
@@ -240,8 +244,9 @@ def _settings_env_overlay() -> dict[str, str]:
     Covered knobs: the enqueue lock budgets (they feed the derived
     ``command_timeout`` of the client pool), the TLS/pooler declarations,
     the statement-cache tuning, and the connection-lifecycle knobs
-    (:data:`_POOL_SETTINGS_FIELDS`), plus the client's own enqueue behaviour
-    (:data:`_CLIENT_BEHAVIOUR_FIELDS`). ``pg_direct_tls`` matters because the
+    (:data:`_POOL_SETTINGS_FIELDS`), the client's own enqueue behaviour
+    (:data:`_CLIENT_BEHAVIOUR_FIELDS`), and Redis client protocol settings
+    (:data:`_REDIS_SETTINGS_FIELDS`). ``pg_direct_tls`` matters because the
     client opens its own pool and LISTEN connection, so it must see the
     same TLS mode the worker fleet does; ``pg_is_pooled`` because the same
     declaration decides whether the capability probe may trust the startup
@@ -259,6 +264,7 @@ def _settings_env_overlay() -> dict[str, str]:
             *_ENQUEUE_LOCK_BUDGET_FIELDS,
             *_POOL_SETTINGS_FIELDS,
             *_CLIENT_BEHAVIOUR_FIELDS,
+            *_REDIS_SETTINGS_FIELDS,
         )
     ]
     return TaskQSettings.resolve_cascade_values(env_names)
@@ -554,6 +560,11 @@ class TaskQ:
         An already-open ``redis.asyncio.Redis`` client. The caller retains
         ownership; ``close()`` will not close it. Mutually exclusive with
         ``redis_url``.
+    redis_protocol:
+        Optional Redis RESP wire protocol version (``2`` for RESP2, ``3`` for
+        RESP3) applied to the TaskQ-built Redis client. Overrides
+        ``TASKQ_REDIS_PROTOCOL`` from the environment when set. Requires
+        ``redis_url`` and is mutually exclusive with ``redis_client``.
     pg_conn_factory:
         A zero-arg async factory returning an ``asyncpg.Connection`` for the
         LISTEN/NOTIFY transport used by :meth:`watch_reclaims`. Mutually
@@ -613,6 +624,7 @@ class TaskQ:
         max_pool_size: int = 5,
         redis_url: str | None = None,
         redis_client: Any | None = None,
+        redis_protocol: int | None = None,
         pg_conn_factory: "ConnFactory | None" = None,
         listen_conn: "asyncpg.Connection | None" = None,
         poll_timeout: float = 30.0,
@@ -696,6 +708,16 @@ class TaskQ:
             # the os.getenv(..., "") anti-pattern would pass the is-not-None
             # guard and silently disable Redis instead of failing at startup.
             raise ValueError("TaskQ 'redis_url' must be a non-empty URL or None")
+        validated_redis_protocol = validate_redis_protocol(redis_protocol)
+        if validated_redis_protocol is not None and redis_client is not None:
+            raise ValueError(
+                "TaskQ 'redis_protocol' cannot be used with caller-owned 'redis_client'"
+            )
+        if validated_redis_protocol is not None and redis_url is None:
+            raise ValueError(
+                "TaskQ 'redis_protocol' requires 'redis_url': there is no TaskQ-built "
+                "Redis client to configure"
+            )
         if pg_conn_factory is not None and listen_conn is not None:
             raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
 
@@ -737,6 +759,7 @@ class TaskQ:
         # pool, whose timeout is its owner's choice.
         self._pool_command_timeout: float | None = None
         self._redis_url = redis_url
+        self._redis_protocol = validated_redis_protocol
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
@@ -846,6 +869,8 @@ class TaskQ:
             load_data["TASKQ_PG_DSN"] = self._settings_dsn
         if self._redis_url is not None:
             load_data["TASKQ_REDIS_URL"] = self._redis_url
+        if self._redis_protocol is not None:
+            load_data["TASKQ_REDIS_PROTOCOL"] = str(self._redis_protocol)
         if self._settings_dsn is None:
             # A caller-owned pool or pool factory: this process dials no
             # TaskQ-built connection, so the direct-TLS rule has no endpoint
@@ -1238,6 +1263,7 @@ class TaskQ:
         payload: P,
         *,
         queue: QueueName | None = None,
+        allow_unregistered: bool = False,
         scheduled_at: datetime | None = None,
         priority: int | None = None,
         schedule_to_close: datetime | None = None,
@@ -1251,6 +1277,7 @@ class TaskQ:
         span_id: str | None = None,
         metadata: dict[str, object] | None = None,
         tags: list[str] | None = None,
+        connection: "asyncpg.Connection | None" = None,
     ) -> JobHandle[R]:
         """Enqueue a job and return a typed handle.
 
@@ -1264,6 +1291,16 @@ class TaskQ:
         :meth:`JobsClient.enqueue` for the full enqueue contract:
         dedup, ``max_pending``, and idempotency semantics.
 
+        Pass ``allow_unregistered=True`` to bypass ``TASKQ_QUEUES_STRICT``
+        for a genuinely dynamic queue name on this call (the unserved-queue
+        diagnostic warning still fires).
+
+        Pass ``connection=`` (an ``asyncpg.Connection``) to execute the
+        job INSERT on that caller-managed connection so the job commits or
+        rolls back atomically with surrounding domain writes (and wake
+        notifications fire only on COMMIT). See :meth:`JobsClient.enqueue`
+        for advisory-lock, savepoint, and bare-connection details.
+
         ``schedule_to_close`` (absolute datetime) is deprecated, it crosses
         clock domains (the app clock that produced it vs the database clock
         that evaluates it).  Declare ``retry.time_budget`` on the actor
@@ -1273,6 +1310,7 @@ class TaskQ:
             ref,
             payload,
             queue=queue,
+            allow_unregistered=allow_unregistered,
             scheduled_at=scheduled_at,
             priority=priority,
             schedule_to_close=schedule_to_close,
@@ -1286,6 +1324,7 @@ class TaskQ:
             span_id=span_id,
             metadata=metadata,
             tags=tags,
+            connection=connection,
         )
 
     async def enqueue_batch[R: BaseModel | None](

@@ -190,15 +190,19 @@ def _validate_error_reporter_scope(registry: ProviderRegistry) -> None:
     )
 
 
-def _redis_configured(settings: WorkerSettings, registry: ProviderRegistry) -> bool:
-    """Redis is available to rate limiters via TASKQ_REDIS_URL or DI.
+def _redis_configured(
+    settings: WorkerSettings,
+    registry: ProviderRegistry,
+    *,
+    redis_client: object | None = None,
+) -> bool:
+    """Redis is available to rate limiters via WorkerConnections, TASKQ_REDIS_URL, or DI.
 
-    A user-supplied ``redis.asyncio.Redis`` provider is the documented
-    alternative to ``TASKQ_REDIS_URL`` (``register_redis_pool`` defers to
-    user registrations), so a registered provider satisfies the requirement
-    even when the env var is unset.
+    A caller-supplied ``WorkerConnections.redis_client`` / ``redis_client_factory``
+    (resolved onto ``deps.redis_client``) or a user-supplied ``redis.asyncio.Redis``
+    DI provider satisfies the requirement even when ``TASKQ_REDIS_URL`` is unset.
     """
-    if settings.redis_url is not None:
+    if redis_client is not None or settings.redis_url is not None:
         return True
     if not _redis_extra_installed():
         return False
@@ -222,18 +226,12 @@ def _emit_progress_fanout_unconfigured_warning(redis_client: object | None) -> N
     The predicate is *redis_client*, ``WorkerDeps.redis_client`` at the
     call site: the exact object the publish block tests. It is
     deliberately not ``_redis_configured``, the rate-limit gate's
-    predicate: the two consumers resolve Redis through different
-    machinery, so "configured" is not one predicate. Rate limiters
-    resolve through DI (``register_redis_pool`` → ``get_redis_pool``),
-    and a user-registered ``redis.asyncio.Redis`` provider serves them
-    while never reaching ``WorkerDeps.redis_client``, so the gate's
-    predicate would suppress this warning for a deployment whose fanout
-    is actually off (a false negative). Conversely, a caller-owned
-    ``WorkerConnections.redis_client`` or ``redis_client_factory`` wires
-    the fanout with no URL and no DI provider, and the gate's predicate
-    would warn on a working fanout (a false positive). ``deps`` is fully
-    resolved before the call site runs, so the check is exact at the
-    moment it fires.
+    predicate: a user-registered ``redis.asyncio.Redis`` DI provider
+    serves rate limiters while never reaching ``WorkerDeps.redis_client``,
+    so the gate's predicate would suppress this warning for a deployment
+    whose progress fanout is actually off (a false negative). ``deps`` is
+    fully resolved before the call site runs, so the check is exact at
+    the moment it fires.
 
     Placement: after the rate-limit gate, so a boot about to crash on
     Redis-backed limits does not also warn about progress fanout. Every
@@ -2099,7 +2097,7 @@ async def _main(
             list(actor_registry.values()) if actor_registry else None
         )
         register_rate_limit_registry(registry, resolved_rl_registry)
-        if not _redis_configured(settings, registry):
+        if not _redis_configured(settings, registry, redis_client=deps.redis_client):
             # Why: a Redis-backed rate limit with no Redis configured only
             # fails per-dispatch (get_redis_pool raises after the job has
             # burned retries), fail fast at bootstrap, naming the
@@ -2108,19 +2106,43 @@ async def _main(
             if redis_backed:
                 msg = (
                     "Redis-backed rate limit(s) declared by served actors but no Redis "
-                    f"is configured: {', '.join(redis_backed)}. Set TASKQ_REDIS_URL or "
-                    "register a redis.asyncio.Redis DI provider."
+                    f"is configured: {', '.join(redis_backed)}. Set TASKQ_REDIS_URL, "
+                    "pass WorkerConnections(redis_client=...) / redis_client_factory=..., "
+                    "or register a redis.asyncio.Redis DI provider."
                 )
                 raise RuntimeError(msg)
         # Why: after the rate-limit gate so a boot about to crash on
         # Redis-backed limits does not also warn about progress fanout.
         # Without this, the worker-side publish skip in context.py is the
-        # only silent link in issue #341's loud degradation chain. The
-        # predicate is the resolved client (the exact object the publish
-        # block tests), not the gate's _redis_configured - the derivation
-        # is in the helper's docstring.
+        # only silent link in the loud degradation chain. The predicate is
+        # the resolved client (the exact object the publish block tests),
+        # not the gate's _redis_configured - the derivation is in the
+        # helper's docstring.
         _emit_progress_fanout_unconfigured_warning(redis_client=deps.redis_client)
-        if settings.redis_url is not None:
+        # Only register deps.redis_client in DI when the user hasn't provided
+        # their own redis.asyncio.Redis provider, and only then may the reload
+        # coordinator refresh the DI cache after a credential rotation.
+        # register_value registers no teardown in LoopScope: open_worker_deps
+        # remains the sole teardown owner (closing iff owns_redis=True).
+        redis_client_registered_in_di = False
+        if deps.redis_client is not None:
+            if _redis_extra_installed():
+                import redis.asyncio as redis_async
+
+                if not registry.has_provider(redis_async.Redis):
+                    registry.register_value(redis_async.Redis, Scope.LOOP, deps.redis_client)
+                    redis_client_registered_in_di = True
+            else:
+                redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
+                if redis_backed:
+                    msg = (
+                        "A Redis client is configured on the worker but the [redis] extra "
+                        "is not installed; it is required by rate limit(s): "
+                        f"{', '.join(redis_backed)}. Install it with: "
+                        "pip install 'taskq-py[redis]'"
+                    )
+                    raise RuntimeError(msg)
+        elif settings.redis_url is not None:
             if not _redis_extra_installed():
                 # Why: without this check the missing extra surfaces later as
                 # a bare MissingProvider at di validate, no hint that the
@@ -2272,14 +2294,15 @@ async def _main(
         # (the startup-warnings ordering pin: the observability emits precede
         # every config-sync round trip).
         _wf_execution = None
-        try:
-            from taskq.workflows import _worker_execution as _wf_execution_mod
-
-            _wf_execution = _wf_execution_mod
-        except ImportError:  # pragma: no cover - the engine module is unimportable here
-            _wf_execution = None
         wf_execution_capable = False
         _wf_cohort_configs: list[ActorConfig] = []
+        if settings.workflows_enabled:
+            try:
+                from taskq.workflows import _worker_execution as _wf_execution_mod
+
+                _wf_execution = _wf_execution_mod
+            except ImportError:  # pragma: no cover - the engine module is unimportable here
+                _wf_execution = None
         if _wf_execution is not None:
             wf_execution_capable = _wf_execution.workflow_execution_capable()
             if wf_execution_capable:
@@ -2915,6 +2938,7 @@ async def _main(
                             shutdown_event,
                             loop_scope=loop_scope,
                             refresh_worker_pool_di=worker_pool_registered_in_di,
+                            refresh_redis_client_di=redis_client_registered_in_di,
                         ),
                         name="worker.reload_coordinator",
                     )
@@ -3289,6 +3313,7 @@ async def _reload_coordinator_loop(
     *,
     loop_scope: LoopScope | None = None,
     refresh_worker_pool_di: bool = False,
+    refresh_redis_client_di: bool = False,
 ) -> None:
     """Trigger credential hot-reload on SIGHUP, on a timer, or on request.
 
@@ -3323,6 +3348,11 @@ async def _reload_coordinator_loop(
       user) registered ``asyncpg.Pool`` in DI, the LOOP-scope cache is
       refreshed so actors injected with ``db: asyncpg.Pool`` resolve the
       live pool instead of the drained one.
+    * When the reload swapped the Redis client and the worker (not the
+      user) registered ``redis.asyncio.Redis`` in DI, the LOOP-scope cache
+      is refreshed so rate limiters and actors injected with
+      ``redis.asyncio.Redis`` resolve the live client instead of the
+      drained one.
     * A reload exception is logged and the worker continues, old
       resources are still live; the operator can SIGHUP again.
     """
@@ -3409,6 +3439,22 @@ async def _reload_coordinator_loop(
                 _startup_log.warning("di-worker-pool-refresh-skipped", reason="not-cached")
             else:
                 _startup_log.info("di-worker-pool-refreshed")
+
+        if (
+            refresh_redis_client_di
+            and loop_scope is not None
+            and "redis_client" in reloaded
+            and deps.redis_client is not None
+            and _redis_extra_installed()
+        ):
+            import redis.asyncio as redis_async
+
+            try:
+                loop_scope.replace_value(redis_async.Redis, deps.redis_client)
+            except KeyError:
+                _startup_log.warning("di-redis-client-refresh-skipped", reason="not-cached")
+            else:
+                _startup_log.info("di-redis-client-refreshed")
 
 
 def _sigterm_teardown_guard(teardown: Callable[[], None]) -> None:

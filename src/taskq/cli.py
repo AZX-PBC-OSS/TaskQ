@@ -2406,7 +2406,7 @@ def _ui_serve(
                     from taskq._redis_client import build_redis_client
 
                     try:
-                        client = build_redis_client(redis_url)
+                        client = build_redis_client(redis_url, protocol=settings.redis_protocol)
                     except ImportError as exc:
                         raise ImportError(
                             "redis_url is configured but the [redis] extra is not installed. "
@@ -2707,7 +2707,11 @@ def ui_serve(
             resolved_redis_provider_ref, option="--redis-credential-provider"
         )
         providers.append(redis_provider)
-        redis_factory = make_redis_client_factory(resolved_redis, redis_provider)
+        redis_factory = make_redis_client_factory(
+            resolved_redis,
+            redis_provider,
+            protocol=settings.redis_protocol,
+        )
 
     _ui_serve(
         resolved_dsn,

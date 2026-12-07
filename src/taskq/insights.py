@@ -1082,7 +1082,7 @@ async def fetch_cron_ledger(
 # ``actor_config`` a second time. ``actor`` is that table's primary key, so
 # the join yields at most one row per job and ``ac.actor IS NULL`` is exactly
 # the no-config-row case the ``NOT EXISTS`` arm tested.
-_STRANDED_JOBS_SQL = """\
+_STRANDED_JOBS_SQL_TEMPLATE = """\
 WITH live_queues AS MATERIALIZED (
     SELECT DISTINCT served.queue
     FROM "{schema}".workers w
@@ -1095,10 +1095,7 @@ rows AS MATERIALIZED (
              AS routing_queue,
            ac.actor IS NULL AS no_actor_config_raw,
            wf.flow_id IS NOT NULL AND root.id IS NULL AS workflow_root_missing,
-           j.step_key IS NOT NULL
-             AND j.step_key <> '__flow__'
-             AND j.metadata ? 'hold'
-             AND live.id IS NULL AS stamp_unresolved_raw,
+           __STAMP_UNRESOLVED_EXPR__ AS stamp_unresolved_raw,
            wf.flow_id
     FROM "{schema}".jobs j
     CROSS JOIN LATERAL (
@@ -1114,10 +1111,7 @@ rows AS MATERIALIZED (
     LEFT JOIN "{schema}".actor_config ac ON ac.actor = j.actor
     LEFT JOIN "{schema}".jobs root
            ON root.step_key = '__flow__'
-          AND root.id = wf.flow_id::uuid
-    LEFT JOIN "{schema}".wf_signals live
-           ON live.status = 'held'
-          AND live.id::text = j.metadata->>'hold'
+          AND root.id = wf.flow_id::uuid__WF_SIGNALS_JOIN__
     WHERE j.status IN ('pending', 'scheduled')
 ),
 classified AS MATERIALIZED (
@@ -1164,6 +1158,35 @@ WHERE s.no_actor_config
    OR s.workflow_root_missing
 GROUP BY s.actor"""
 
+_STRANDED_STAMP_UNRESOLVED_WITH_WF = """\
+j.step_key IS NOT NULL
+             AND j.step_key <> '__flow__'
+             AND j.metadata ? 'hold'
+             AND live.id IS NULL"""
+
+_STRANDED_WF_SIGNALS_JOIN = """
+    LEFT JOIN "{schema}".wf_signals live
+           ON live.status = 'held'
+          AND live.id::text = j.metadata->>'hold'"""
+
+# Full stranded-jobs SQL (including the ``wf_signals`` hold check when
+# workflows are enabled) and core-only variant (no ``wf_*`` table access
+# when ``workflows_enabled=False``).  Both retain ``{schema}`` and doubled
+# regex braces so a single ``.format(schema=...)`` renders valid SQL.
+_STRANDED_JOBS_SQL: str = _STRANDED_JOBS_SQL_TEMPLATE.replace(
+    "__STAMP_UNRESOLVED_EXPR__", _STRANDED_STAMP_UNRESOLVED_WITH_WF
+).replace("__WF_SIGNALS_JOIN__", _STRANDED_WF_SIGNALS_JOIN)
+
+_STRANDED_JOBS_CORE_SQL: str = _STRANDED_JOBS_SQL_TEMPLATE.replace(
+    "__STAMP_UNRESOLVED_EXPR__", "FALSE"
+).replace("__WF_SIGNALS_JOIN__", "")
+
+
+def _build_stranded_jobs_sql(schema: str, *, workflows_enabled: bool) -> str:
+    validated = _require_ident(schema)
+    template = _STRANDED_JOBS_SQL if workflows_enabled else _STRANDED_JOBS_CORE_SQL
+    return template.format(schema=validated)
+
 
 @dataclass(frozen=True, slots=True)
 class StrandedActorJobs:
@@ -1193,6 +1216,7 @@ async def fetch_stranded_jobs(
     *,
     schema: str,
     worker_liveness_seconds: int,
+    workflows_enabled: bool = True,
 ) -> list[StrandedActorJobs]:
     """Pending/scheduled jobs no live path can progress, per actor.
 
@@ -1202,8 +1226,12 @@ async def fetch_stranded_jobs(
     precedence are the module comment above the statement; the liveness
     window is the caller's (``admin_worker_liveness_seconds`` in the
     worker and doctor).
+
+    When *workflows_enabled* is ``False``, the ``wf_signals`` hold-stamp
+    join is omitted so least-privilege roles without ``wf_*`` table grants
+    can still run the stranded-jobs census.
     """
-    sql = _STRANDED_JOBS_SQL.format(schema=_require_ident(schema))
+    sql = _build_stranded_jobs_sql(schema, workflows_enabled=workflows_enabled)
     rows = await conn.fetch(sql, worker_liveness_seconds)  # type: ignore[attr-defined]  # Why: ConnLike unions asyncpg.Connection with
     # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
     # connection, so pyright cannot see fetch on the union.
