@@ -43,13 +43,14 @@ from taskq._ids import new_uuid
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 
 from . import StubPool
+from ._fixtures import UnreachablePgPool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -621,29 +622,10 @@ def test_row_view_action_carries_an_accessible_name(
 # ── U1: the Postgres-unreachable handler ─────────────────────────────────
 
 
-class _DeadPoolConnection:
-    """Connection whose every checkout dies with an asyncpg connection error."""
-
-    async def __aenter__(self) -> None:
-        import asyncpg.exceptions
-
-        raise asyncpg.exceptions.ConnectionDoesNotExistError("server closed the connection")
-
-    async def __aexit__(self, *args: object) -> None:
-        pass
-
-
-class _DeadPgAppPool:
-    """A pool whose acquire raises, the docker-stop-PG shape."""
-
-    def acquire(self, **kwargs: object) -> _DeadPoolConnection:
-        return _DeadPoolConnection()
-
-
 def _make_broken_pg_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """An admin app whose PG is unreachable, the deployment U1's proof runs."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    pool = _DeadPgAppPool()
+    pool = UnreachablePgPool()
     bundle = create_router(pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     app = FastAPI()
     setup_admin_state(app, bundle)
@@ -678,38 +660,14 @@ def test_pg_down_json_routes_get_the_503_envelope(
 
 
 # ── The server boot order: the handlers must survive a real lifespan ─────
-# TestClient drives a lifespan through the router's context before any
-# scope reaches ``app.__call__``, so the handlers registered by
-# ``setup_admin_state`` are in place when the middleware stack builds. A
-# real server (uvicorn) hands the app the lifespan scope first, and
-# Starlette builds the middleware stack on the first scope it sees --
-# the ExceptionMiddleware snapshot is taken before the host's lifespan
-# body (where the setup_admin_state contract puts these registrations)
-# has run one line. These tests boot the app in the server's order and
-# pin the handlers' visibility in it.
-
-
-def _boot_like_a_server(app: FastAPI) -> None:
-    """Deliver the lifespan scope through ``app.__call__`` the way uvicorn does."""
-    import asyncio
-
-    async def _drive() -> None:
-        sent: list[dict[str, str]] = []
-
-        async def receive() -> dict[str, str]:
-            if not any(m["type"].startswith("lifespan.startup") for m in sent):
-                return {"type": "lifespan.startup"}
-            return {"type": "lifespan.shutdown"}
-
-        async def send(message: dict[str, str]) -> None:
-            sent.append(message)
-
-        await app({"type": "lifespan"}, receive, send)
-        assert any(m["type"] == "lifespan.startup.complete" for m in sent), (
-            f"the lifespan did not complete: {sent}"
-        )
-
-    asyncio.run(_drive())
+# Both orders build the middleware stack through ``app.__call__``: uvicorn
+# hands the app the lifespan scope first, and ``TestClient``'s context
+# manager sends that same scope the same way - Starlette builds the stack
+# before the host's lifespan body (where the setup_admin_state contract
+# puts these registrations) has run one line. Entering a ``TestClient``
+# context reproduces that order while holding the lifespan open for every
+# request in the block, so these tests pin the handlers' visibility in the
+# stack the lifespan scope built, against the live startup state.
 
 
 def _make_server_ordered_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
@@ -718,12 +676,25 @@ def _make_server_ordered_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     app = FastAPI()
 
+    @app.get("/lifespan-state")
+    async def lifespan_state(request: Request) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        return {"state": request.app.state.lifespan_state}
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-        bundle = create_router(_DeadPgAppPool())
-        setup_admin_state(application, bundle)
-        application.include_router(bundle.router)
-        yield
+        application.state.lifespan_state = "open"
+        try:
+            assert application.middleware_stack is not None, (
+                "the boot-order tripwire: the lifespan scope must reach "
+                "app.__call__ before this body runs, so the stack is built "
+                "before setup_admin_state registers anything"
+            )
+            bundle = create_router(UnreachablePgPool())
+            setup_admin_state(application, bundle)
+            application.include_router(bundle.router)
+            yield
+        finally:
+            application.state.lifespan_state = "closed"
 
     app.router.lifespan_context = lifespan
     return app
@@ -739,35 +710,47 @@ def test_the_branded_400_survives_the_server_boot_order(
     JSON envelope - every handler ``setup_admin_state`` registered was
     invisible, because the stack had been built for the lifespan scope
     before they existed. The registration must end up IN the stack a
-    request is served by.
+    request is served by, while the requests themselves run against the
+    live lifespan (the server's own order), not a torn-down one.
     """
     app = _make_server_ordered_app(monkeypatch)
-    _boot_like_a_server(app)
 
-    # No `with`: the lifespan already ran in the server's order; the
-    # request must hit the stack that scope built.
-    client = TestClient(app)
-    resp = client.get("/jobs", params={"status": "pendng"}, headers={"Accept": "text/html"})
-    assert resp.headers.get("content-type", "").startswith("text/html"), (
-        f"a browser's bad filter must render the error page under the "
-        f"server's boot order, got: {resp.status_code} {resp.text[:200]}"
+    with TestClient(app) as client:
+        state = client.get("/lifespan-state")
+        assert state.json() == {"state": "open"}, "requests must execute while the lifespan is live"
+
+        resp = client.get("/jobs", params={"status": "pendng"}, headers={"Accept": "text/html"})
+        assert resp.headers.get("content-type", "").startswith("text/html"), (
+            f"a browser's bad filter must render the error page under the "
+            f"server's boot order, got: {resp.status_code} {resp.text[:200]}"
+        )
+        assert "pendng" in resp.text
+
+    assert app.state.lifespan_state == "closed", (
+        "the lifespan must run its teardown when the client context exits"
     )
-    assert "pendng" in resp.text
 
 
 def test_the_branded_503_survives_the_server_boot_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """U1 under the server's boot order: PG unreachable + a browser ask
-    renders the self-retrying branded page, never the bare 500 wall."""
+    renders the self-retrying branded page, never the bare 500 wall - with
+    the requests running against the live lifespan."""
     app = _make_server_ordered_app(monkeypatch)
-    _boot_like_a_server(app)
 
-    client = TestClient(app)
-    resp = client.get("/queues", headers={"Accept": "text/html"})
-    assert resp.status_code == 503, resp.text[:200]
-    assert resp.headers.get("content-type", "").startswith("text/html")
-    assert "unreachable" in resp.text
+    with TestClient(app) as client:
+        state = client.get("/lifespan-state")
+        assert state.json() == {"state": "open"}, "requests must execute while the lifespan is live"
+
+        resp = client.get("/queues", headers={"Accept": "text/html"})
+        assert resp.status_code == 503, resp.text[:200]
+        assert resp.headers.get("content-type", "").startswith("text/html")
+        assert "unreachable" in resp.text
+
+    assert app.state.lifespan_state == "closed", (
+        "the lifespan must run its teardown when the client context exits"
+    )
 
 
 # ── U2: HTML-wanting requests get rendered error pages ───────────────────

@@ -31,6 +31,7 @@ the route.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, cast
 from uuid import UUID
 
@@ -52,6 +53,7 @@ from taskq.web.admin._constants import (  # pyright: ignore[reportPrivateUsage]
     _PAGE_SIZE,
 )
 from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: the template filters the route's own Environment registers; the render pins below run the same environment shape.
+    _DbClockOffset,
     _iso_attr,
     _time_ago,
 )
@@ -168,7 +170,9 @@ def _render_job_table(
     route serves."""
     env = Environment(autoescape=True, loader=PackageLoader("taskq.web", "templates"))
     env.globals["base_path"] = ""
-    env.filters["time_ago"] = _time_ago
+    # The factory binds the filter to the app's measured clock offset; this
+    # env renders with no measured skew.
+    env.filters["time_ago"] = partial(_time_ago, offset=_DbClockOffset())
     env.filters["iso_attr"] = _iso_attr
     return env.get_template("_partials/job_table.html").render(
         jobs=jobs,

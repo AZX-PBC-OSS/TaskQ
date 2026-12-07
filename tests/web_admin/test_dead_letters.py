@@ -50,7 +50,7 @@ from tests._dlq_fixtures import (
 )
 
 from . import StubBackend
-from ._fixtures import admin_app, admin_client, admin_csrf_token
+from ._fixtures import admin_app, admin_client, admin_csrf_token, legacy_wired_admin_app
 from ._fixtures import admin_audit_rows as _audit_rows
 
 pytestmark = [pytest.mark.fastapi]
@@ -1753,8 +1753,6 @@ async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
 ) -> None:
     """HTML-returning bulk DLQ POST routes must refresh an expired DB clock
     offset before rendering ``time_ago`` ages so stale drift is not displayed."""
-    import taskq.web.admin._factory as factory
-
     _enable_redrive(monkeypatch)
     schema = module_pg_schema.schema_name
     backend = clean_jobs_app.backend
@@ -1766,13 +1764,12 @@ async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
     token = await admin_csrf_token(module_pg_pool, schema)
     app = admin_app(module_pg_pool, schema, backend=backend)
 
-    # Seed an expired, stale +5 min offset (simulating a tab left open past
-    # the 30 s offset TTL after clock drift). A fresh probe re-measures ~0 s.
-    monkeypatch.setattr(
-        factory,
-        "_db_clock_offset",
-        factory._DbClockOffset(seconds=300.0, expires_at=0.0),
-    )
+    # Seed this app's offset expired and stale (+5 min), simulating a tab left
+    # open past the 30 s offset TTL after clock drift. A fresh probe
+    # re-measures ~0 s.
+    offset = app.state.taskq_db_clock_offset
+    offset.seconds = 300.0
+    offset.expires_at = 0.0
 
     resp = await _post(app, path, form, token=token)
 
@@ -1782,11 +1779,11 @@ async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
     assert str(remaining[0].dead_letter_id) in resp.text, (
         "the remaining open dead letter must render in the returned HTML list"
     )
-    assert factory._db_clock_offset.expires_at > 0.0, (
+    assert offset.expires_at > 0.0, (
         "HTML-returning DLQ bulk POST must refresh an expired DB clock offset"
     )
-    assert abs(factory._db_clock_offset.seconds) < 10.0, (
-        f"expected refreshed DB clock offset near 0 s, got {factory._db_clock_offset.seconds!r}"
+    assert abs(offset.seconds) < 10.0, (
+        f"expected refreshed DB clock offset near 0 s, got {offset.seconds!r}"
     )
     assert ">5 minutes ago</td>" not in resp.text, (
         "HTML-returning DLQ bulk POST rendered a just-created row using an "
@@ -1794,4 +1791,82 @@ async def test_bulk_post_refreshes_db_clock_offset_before_rendering_ages(
     )
     assert re.search(r">(?:now|a second ago|\d+ seconds ago)</td>", resp.text) is not None, (
         "expected a just-created dead letter age (<1 min) after refreshing the DB clock offset"
+    )
+
+
+async def test_bulk_post_refreshes_the_offset_under_legacy_app_state_wiring(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that wires ``app.state`` by hand - no ``setup_admin_state`` -
+    still re-measures the offset its own filter renders with before the bulk
+    response, so the re-rendered ages are not stale."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await failed_job(backend, worker_id)
+    await failed_job(backend, worker_id)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app, bundle = legacy_wired_admin_app(module_pg_pool, schema=schema, backend=backend)
+    bundle.db_clock_offset.seconds = 300.0
+    bundle.db_clock_offset.expires_at = 0.0
+
+    resp = await _post(
+        app, "/dead-letters/redrive", {"confirm_all_open": "on", "limit": "1"}, token=token
+    )
+
+    assert resp.status_code == 200, resp.text[:200]
+    assert abs(bundle.db_clock_offset.seconds) < 10.0, (
+        "the bulk response must refresh the same offset its filter renders with"
+    )
+    assert not hasattr(app.state, "taskq_db_clock_offset"), (
+        "the manual wiring never writes the TaskQ-namespaced keys"
+    )
+    assert ">5 minutes ago</td>" not in resp.text, (
+        "the re-rendered list aged the remaining row from the stale offset"
+    )
+
+
+async def test_bulk_post_refreshes_only_its_own_apps_clock_offset(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bulk POST re-measures the posting app's offset and leaves a sibling
+    app's cached measurement exactly as it was."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    await failed_job(backend, worker_id)
+    await failed_job(backend, worker_id)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    posting = admin_app(module_pg_pool, schema, backend=backend)
+    sibling = admin_app(module_pg_pool, schema, backend=backend)
+    for app in (posting, sibling):
+        app.state.taskq_db_clock_offset.seconds = 300.0
+        app.state.taskq_db_clock_offset.expires_at = 0.0
+    sibling_offset = sibling.state.taskq_db_clock_offset
+
+    resp = await _post(
+        posting,
+        "/dead-letters/redrive",
+        {"confirm_all_open": "on", "limit": "1"},
+        token=token,
+    )
+
+    assert resp.status_code == 200, resp.text[:200]
+    assert abs(posting.state.taskq_db_clock_offset.seconds) < 10.0, (
+        "the posting app must re-measure its own offset before re-rendering"
+    )
+    assert (sibling_offset.seconds, sibling_offset.expires_at) == (300.0, 0.0), (
+        "the sibling app's cached measurement must be untouched"
     )

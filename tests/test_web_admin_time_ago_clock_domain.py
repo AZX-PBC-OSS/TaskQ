@@ -12,8 +12,9 @@ server inflates ages, so a row written a moment ago reads as minutes old.
 The assertions here are on the rendered HTML of a real admin request.
 """
 
+import re
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -27,12 +28,18 @@ import taskq.web.admin._factory as factory
 from taskq.actor import actor
 from taskq.client import JobsClient
 from taskq.web.admin import create_router, setup_admin_state
+from tests._clock_skew import app_clock_ahead
 
 pytestmark = [pytest.mark.fastapi]
 
 pytestmark = pytest.mark.integration
 
 _SKEW = timedelta(minutes=5)
+
+
+def _renders_a_fresh_age(body: str) -> bool:
+    """Whether a rendered row's age cell reads as seconds old."""
+    return re.search(r">\s*(?:now|a second ago|\d+ seconds ago)\s*</span>", body) is not None
 
 
 class _Payload(BaseModel):
@@ -44,14 +51,6 @@ async def _time_ago_actor(payload: _Payload) -> None:
     pass
 
 
-class _AheadOfServer(datetime):
-    """A process wall clock running ``_SKEW`` ahead of the database."""
-
-    @classmethod
-    def now(cls, tz: object = None) -> datetime:  # type: ignore[override]  # Why: test double narrowing datetime.now; only the tz-aware call shape is exercised.
-        return datetime.now(UTC) + _SKEW
-
-
 @pytest.fixture(autouse=True)
 def _dev_environment(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: autouse fixture consumed implicitly by the test runner.
     """Same rationale as tests/test_web_admin_integration.py: this file
@@ -60,20 +59,9 @@ def _dev_environment(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignor
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
 
 
-@pytest.fixture(autouse=True)
-def _force_clock_offset_remeasure() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: autouse fixture consumed implicitly by the test runner.
-    """Expire the process-wide offset cache before each test.
-
-    The offset is cached for 30 s in production, which is right there and
-    wrong here: without this, whichever of these tests runs first decides
-    the offset for the other and the skew would never be re-measured.
-    """
-    factory._db_clock_offset.expires_at = 0.0  # pyright: ignore[reportPrivateUsage]  # Why: expiring a cache is the documented way to force the next read to re-probe.
-
-
 @pytest.fixture
 def _app_clock_ahead_of_server(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: requested by name as a test parameter; pyright does not track fixture usage.
-    monkeypatch.setattr(factory, "datetime", _AheadOfServer)
+    monkeypatch.setattr(factory, "_app_now", app_clock_ahead(_SKEW))
 
 
 @pytest_asyncio.fixture
@@ -111,7 +99,10 @@ async def test_rendered_age_ignores_app_clock_skew(
         f"a just-created job rendered as five minutes old because the age was "
         f"measured against an app clock {_SKEW} ahead of the database"
     )
-    assert "now" in body
+    assert _renders_a_fresh_age(body), (
+        "the seeded row's age must read as seconds old, not as an ISO timestamp "
+        "or a skewed age: the filter ages it against the measured database clock"
+    )
 
 
 async def test_rendered_age_is_correct_without_skew(
@@ -121,4 +112,4 @@ async def test_rendered_age_is_correct_without_skew(
     response = await admin_client.get("/admin/jobs")
     assert response.status_code == 200
     assert "5 minutes ago" not in response.text
-    assert "now" in response.text
+    assert _renders_a_fresh_age(response.text)

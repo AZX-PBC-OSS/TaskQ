@@ -705,7 +705,7 @@ SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events chan
 
 ### `GET /admin/sse/mode`
 
-JSON probe answering `{"realtime": true|false}` from the same per-process cached Redis ping the pages render from. The job-detail page's script polls it every 30 seconds so a page that rendered in `polling-degraded` mode upgrades itself to real-time when Redis returns (and degrades itself when Redis goes away) without a manual reload. Registered before the `{topic}` route so the catch-all cannot claim the path; it is an admin-router route, so it works identically under `taskq ui serve` and when the router is mounted into a host application.
+JSON probe answering `{"realtime": true|false}` from the same per-app cached Redis ping the pages render from. The job-detail page's script polls it every 30 seconds so a page that rendered in `polling-degraded` mode upgrades itself to real-time when Redis returns (and degrades itself when Redis goes away) without a manual reload. Registered before the `{topic}` route so the catch-all cannot claim the path; it is an admin-router route, so it works identically under `taskq ui serve` and when the router is mounted into a host application.
 
 ### `GET /admin/static/{path}`
 
@@ -804,8 +804,12 @@ check that gates the **progress stream**; it says nothing about the jobs page's
 | **polling mode** | `polling` | No `TASKQ_REDIS_URL` configured: per-job progress is polled from Postgres. |
 | **polling mode (Redis unavailable)** | `polling-degraded` | `TASKQ_REDIS_URL` is set but Redis is not answering: per-job progress falls back to polling until it is. |
 
-The server re-checks Redis health every 5 seconds (cached per process). The badge reflects the
-result of the most recent check. The job-detail page also re-checks client-side every 30 seconds
+The server re-checks Redis health every 5 seconds, caching the verdict in the
+app's active admin bundle (`AdminBundle.redis_health_cache`, published on
+`app.state.taskq_redis_health_cache`): an app's own probe result is the only one
+it renders, so a second admin app in the same process never inherits another
+app's outage. The badge reflects the result of the most recent check. The
+job-detail page also re-checks client-side every 30 seconds
 through `GET /admin/sse/mode` and transitions the badge in place, so a page that rendered during
 a Redis outage upgrades itself without a manual reload. The job-detail progress driver loads in
 all three modes: in real-time mode it opens the SSE stream, in the two polling modes it polls the
@@ -991,8 +995,9 @@ Every page displays a mode badge in the top-right corner of the header (set in
 
 Pages that poll refresh their tables in every mode; see [How pages refresh](#how-pages-refresh).
 
-The server re-checks Redis health every 5 seconds (cached per-process in
-`_factory.py:_RedisHealthCache`). The badge reflects the most recent check.
+The server re-checks Redis health every 5 seconds, caching the verdict in the
+app's active admin bundle (`AdminBundle.redis_health_cache`, published on
+`app.state.taskq_redis_health_cache`). The badge reflects the most recent check.
 
 The dark mode toggle (in `_base.html:37`) persists preference to `localStorage` and
 uses Alpine's `x-data` and `x-init` for immediate class application (no flash of
@@ -1002,8 +1007,8 @@ unstyled content on page load).
 
 ## Error pages
 
-The admin surface renders its errors; it does not answer a browser with a bare wall
-(U1/U2). `setup_admin_state()` installs the handlers on the host app when it copies the
+The admin surface renders its errors; it does not answer a browser with a bare wall.
+`setup_admin_state()` installs the handlers on the host app when it copies the
 bundle's state:
 
 - **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
@@ -1017,11 +1022,45 @@ bundle's state:
   names the accepted set), an unparseable parameter's `422` — each renders the error
   page for a request that wants `text/html`.
 
-The API-ish routes (`/api/*`, `/jobs/count`, `/sse/*`) always keep JSON, and host routes
-outside the admin base path are never touched.
+The API-ish routes (`/api/*`, `/jobs/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 
-Every GET route answers `HEAD` as well (F6): a monitor's `HEAD` check against a serving
-page or endpoint reads 200, never 405.
+Those handlers answer only requests inside the admin base path. Outside it — including a
+sibling path such as `/administrator` when the admin is mounted at `/admin` — the host's
+own exception handling stays in force: its handlers for the exact exception type or a
+superclass (`OSError` for a `TimeoutError`), sync or async, still answer, as does its
+`Exception`/`500` handler, and an exception the host does not handle reaches Starlette's
+`ServerErrorMiddleware` as a 500. A host route's database failure is therefore never
+reported as the admin's 503 `postgres_unavailable`, and never logged as an admin Postgres
+outage. This holds for host handlers registered before **or after** `setup_admin_state()`:
+delegation outside the mount resolves them live with Starlette's own lookup order, and the
+admin's branded surfaces (with the headers their exceptions carry — `Allow` on a `405`,
+`Retry-After` on a `503`) stay in force on the admin router's routes either way. Starlette
+selects a handler by walking the raised exception's MRO, so a host handler registered for a
+more specific subclass (FastAPI's `HTTPException` below Starlette's, or an asyncpg connection
+subclass below `PostgresConnectionError`) cannot pre-empt the admin surface inside the
+mount: the admin's routes render their own errors from inside the route, before that
+app-level dispatch. Outside the mount the more specific host handler still answers its own
+routes. A host's integer status-code handler (registered with `add_exception_handler(404,
+...)`) keeps Starlette's own precedence for the errors no route handler sees — the router's
+`404`/`405` — because `ExceptionMiddleware` applies status codes ahead of every
+exception-type handler; the admin registers none, so its branded page covers the statuses
+the host has not claimed. If a host overwrites one of the admin's exception keys and
+rebuilds `app.middleware_stack` itself, calling `setup_admin_state()` again reclaims that
+slot for the admin mount.
+
+Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-run lifespan)
+update the active base path and templates in place, without reinstalling anything or
+touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates
+every host middleware, which would discard a stateful middleware instance's accumulated
+state. The stack is rebuilt only when a handler slot must be installed for the first time
+after the stack is already built, or reclaimed after the host overwrote one of the admin's
+exception keys. Calling `setup_admin_state()` while constructing the app, before the
+server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below
+instead performs the first-install rebuild, because Starlette has already built the
+stack for the lifespan scope.
+
+Every GET route answers `HEAD` as well: a monitor's `HEAD` check against a serving page
+or endpoint reads 200, never 405.
 
 ## `create_router()`: embedding in your own FastAPI app
 
@@ -1092,10 +1131,29 @@ app = FastAPI(lifespan=lifespan)
 attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
 `taskq_redis_client`, `taskq_templates`, `taskq_settings`, `taskq_base_path`,
 `taskq_backend`, `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
-`taskq_session_verifier`, and `taskq_workflow_app`. A host application that
+`taskq_session_verifier`, `taskq_workflow_app`, `taskq_db_clock_offset`, and
+`taskq_redis_health_cache`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
-without clobbering any host attributes.
+without clobbering any host attributes. `taskq_exception_handlers` is internal
+bookkeeping, not a supported host configuration surface: the error-handler
+installation's record (the active admin base path and renderers, the wrappers
+this module installed, and the pre-setup host handlers the admin's slots
+displaced; post-setup host registrations are resolved live from
+`app.exception_handlers` and retained if a later setup shadows their slots —
+see [Error pages](#error-pages)).
+
+`taskq_db_clock_offset` and `taskq_redis_health_cache` are the active bundle's
+live per-app caches themselves, not copies: the app-to-database clock offset its
+`time_ago` filter renders ages with (cached for 30 s) and the 5 s Redis verdict
+its mode badge renders. They are published for inspection;
+the pages read the active bundle's instances, so each admin app keeps its offset
+and its Redis verdict to itself even when another app is served from the same
+process. Calling `setup_admin_state()` with a rebuilt bundle replaces the host
+app's active pair. A manually wired app (one that never calls
+`setup_admin_state()`) still gets that per-app pair: the admin router's own
+dependency publishes the bundle's instances on `request.state` for each request,
+so its pages read and refresh the same objects.
 
 For backwards compatibility with manual wiring that does not call
 `setup_admin_state()`, the `get_*` dependencies fall back to the legacy

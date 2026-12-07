@@ -211,7 +211,7 @@ def test_refresh_matrix_realtime_cell(page: str, monkeypatch: pytest.MonkeyPatch
     (the frozen-page bug) trips the pin instead of sailing through."""
     import taskq.web.admin._factory as factory_module
 
-    async def _realtime(redis_client: object | None = None) -> tuple[str, str]:
+    async def _realtime(redis_client: object | None, health_cache: object) -> tuple[str, str]:
         return ("realtime", "real-time mode")
 
     monkeypatch.setattr(factory_module, "get_realtime_mode", _realtime)
@@ -234,7 +234,7 @@ def test_degraded_mode_refreshes_like_polling(
     meta refresh runs and no page's JS poll takes it over."""
     import taskq.web.admin._factory as factory_module
 
-    async def _degraded(redis_client: object | None = None) -> tuple[str, str]:
+    async def _degraded(redis_client: object | None, health_cache: object) -> tuple[str, str]:
         return ("polling-degraded", "polling mode (Redis unavailable)")
 
     monkeypatch.setattr(factory_module, "get_realtime_mode", _degraded)

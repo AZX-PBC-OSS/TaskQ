@@ -1,0 +1,513 @@
+"""Admin error surfaces, scoped to the admin mount inside a host application.
+
+Mounting the admin UI into a host FastAPI app must not choose that app's
+exception behaviour: outside the admin base path a host route's failure has to
+reach the handler the host registered (or Starlette's ``ServerErrorMiddleware``
+as a plain 500), while inside it the admin renders its own branded 503/4xx
+pages. :func:`install_admin_error_handlers` is the app-level half of that
+boundary; :class:`AdminErrorBoundaryRoute` is the route-level half, which runs
+ahead of Starlette's MRO dispatch so a host's more specific handler cannot
+answer an admin route's failure.
+"""
+
+import inspect
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Protocol, cast
+
+import asyncpg
+import structlog
+from fastapi import Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from jinja2 import Environment
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from taskq.web._routing import HeadForGetRoute
+
+logger = structlog.get_logger("taskq.web.admin")
+
+# Starlette's own handler shape, so a host FastAPI application's
+# ``exception_handlers`` mapping satisfies this module's protocol.
+type _ExceptionHandler = Callable[[Request, Exception], Response | Awaitable[Response]]
+type _SyncExceptionHandler = Callable[[Request, Exception], Response]
+type _AsyncExceptionHandler = Callable[[Request, Exception], Awaitable[Response]]
+
+# Every renderer the admin installs is async; it renders a page or a JSON
+# envelope, never offloading a synchronous callable of its own.
+type _Renderer = Callable[[Request, Any], Awaitable[Response]]
+
+# Where this module's per-app installation record (the active mount and
+# renderers, the installed wrappers, and the host's shadowed handlers) is
+# recorded on ``app.state``, so repeated installation updates it in place.
+_ERROR_HANDLER_STATE_ATTR: str = "taskq_exception_handlers"
+
+
+class HostApplication(Protocol):
+    """The host application surface admin error handling touches.
+
+    Structural, so any FastAPI application satisfies it without this module
+    importing the application class. FastAPI, unlike a bare ``Starlette()``
+    app, populates ``exception_handlers`` with its default ``HTTPException``
+    and ``RequestValidationError`` handlers - which is what makes this
+    module's delegation outside the mount equivalent to the host's own
+    dispatch. Bare Starlette is not an embedding target: ``create_router()``
+    returns a FastAPI ``APIRouter`` meant for ``FastAPI.include_router``.
+    """
+
+    @property
+    def state(self) -> Any: ...
+
+    @property
+    def exception_handlers(self) -> Mapping[Any, _ExceptionHandler]: ...
+
+    middleware_stack: Any
+
+    def add_exception_handler(
+        self, exc_class_or_status_code: int | type[Exception], handler: _ExceptionHandler
+    ) -> None: ...
+
+    def build_middleware_stack(self) -> Any:
+        """Why: the handlers must land in the stack a request is actually served by."""
+        ...
+
+
+@dataclass
+class _ExceptionHandlerInstallation:
+    """One host app's admin error-handler installation record.
+
+    ``base_path`` and ``renderers`` are the active admin mount and its
+    renderers: the installed wrappers read them at dispatch time, so a
+    repeated ``setup_admin_state`` moves the mount and swaps the templates in
+    place, without reinstalling anything. ``installed`` identifies the
+    wrappers this module placed into ``app.exception_handlers``, so live
+    lookup excludes them and repeated installation leaves in-force wrappers
+    in place rather than delegating through them. ``prior_host_handlers``
+    holds the pre-setup and subsequently shadowed host exception-type
+    handlers - the slots the admin's wrappers displaced - minus the
+    ``Exception``/status ``500`` entries Starlette routes to
+    ``ServerErrorMiddleware`` (a re-raise reaches those on its own) and minus
+    integer status-code handlers (``ExceptionMiddleware`` applies those
+    before any handler registered under an exception type). While post-setup
+    registrations remain live in ``app.exception_handlers`` they are composed
+    from there at dispatch time; a later setup records any it is about to
+    shadow.
+    """
+
+    base_path: str = ""
+    renderers: dict[Any, _Renderer] = field(default_factory=dict[Any, _Renderer])
+    installed: dict[Any, _ExceptionHandler] = field(default_factory=dict[Any, _ExceptionHandler])
+    prior_host_handlers: dict[Any, _ExceptionHandler] = field(
+        default_factory=dict[Any, _ExceptionHandler]
+    )
+
+
+# The Postgres-unreachable family: everything asyncpg raises when the database
+# cannot be served (connection lost mid-flight, connect refused, the server not
+# accepting connections, the connection cap), plus the socket-level shapes a
+# dead host surfaces through. SQL-level errors (PostgresError proper) are not
+# here: a bad query is a bug (500), not an outage (503).
+_PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
+    asyncpg.exceptions.PostgresConnectionError,
+    asyncpg.exceptions.CannotConnectNowError,
+    asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.InterfaceError,
+    ConnectionError,
+    OSError,
+    TimeoutError,
+)
+
+_PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
+
+# The 503's Retry-After per surface: the machine envelope's 2 s and the
+# branded page's existing 5 s retry hint.
+_RETRY_AFTER_SECS: str = "2"
+_HTML_RETRY_AFTER_SECS: str = "5"
+
+
+def install_admin_error_handlers(
+    app: HostApplication, *, base_path: str, templates: Environment
+) -> None:
+    """Install the admin's error surfaces on *app*, scoped to *base_path*.
+
+    Two seams share one dispatch rule (:func:`render_admin_error`): the
+    admin's routes render their own errors from inside the route (see
+    :class:`AdminErrorBoundaryRoute`), so a host handler registered for a
+    more specific subclass - FastAPI's ``HTTPException`` below Starlette's,
+    an asyncpg connection subclass below ``PostgresConnectionError`` - cannot
+    pre-empt the admin's surface through Starlette's MRO lookup; the wrappers
+    installed here cover what no route handler sees, such as the router's own
+    ``404``/``405`` for a request inside the mount.
+
+    Outside the admin mount every wrapper delegates to the host's own handler
+    for the exception, with Starlette's own lookup order, and re-raises when
+    the host has none so the failure reaches ``ServerErrorMiddleware``.
+
+    Repeated calls (a host that rebuilds its bundle, or re-runs its lifespan)
+    update the active base path and renderers in place: the wrappers already
+    installed read them at dispatch time, so nothing is reinstalled and a
+    middleware stack that already exists is left untouched - Starlette's
+    ``build_middleware_stack()`` re-instantiates every entry in
+    ``app.user_middleware``, which would discard a stateful host middleware
+    instance's accumulated state. The stack is rebuilt only when a wrapper
+    slot must be installed for the first time or reclaimed after the host
+    overwrote one of the admin's exception keys. Calling this while
+    constructing the app, before the server enters its lifespan, sidesteps
+    even that; calling it inside the lifespan performs the first-install
+    rebuild because Starlette has already built the stack for that scope.
+    """
+    installation = _installation_for(app)
+    installation.base_path = base_path
+    installation.renderers = _admin_error_handlers(templates=templates, base_path=base_path)
+    installed_or_reclaimed = False
+    for exc_type in installation.renderers:
+        # This module's wrapper is still in force at the key when the live
+        # mapping holds it; anything else - first installation, or a host
+        # that overwrote or removed the slot - needs it (re)installed.
+        in_force = installation.installed.get(exc_type)
+        if in_force is not None and app.exception_handlers.get(exc_type) is in_force:
+            continue
+        wrapper = _delegating_handler(app, installation)
+        app.add_exception_handler(exc_type, wrapper)
+        installation.installed[exc_type] = wrapper
+        installed_or_reclaimed = True
+    # Starlette builds the middleware stack on the first scope the app is
+    # handed, and a real server (uvicorn) hands it the lifespan scope before
+    # the host's lifespan body - where this registration runs - has executed a
+    # line. ExceptionMiddleware snapshots app.exception_handlers at build
+    # time, so a newly installed or reclaimed wrapper is invisible to a stack
+    # that already exists, and the served snapshot would keep dispatching to
+    # whatever the host left in the slot. Rebuild only then: a rebuild also
+    # re-instantiates every host middleware, so it never happens on the
+    # in-place path above.
+    if installed_or_reclaimed and app.middleware_stack is not None:
+        app.middleware_stack = app.build_middleware_stack()
+
+
+def _installation_for(app: HostApplication) -> _ExceptionHandlerInstallation:
+    """The admin installation record for *app*, created on first use.
+
+    A handler on the app that is not one of this module's wrappers is the
+    host's - including one the host registered after a previous installation,
+    which is recorded in ``prior_host_handlers`` so delegation keeps reaching
+    it after the admin reclaims the slot it occupied.
+    """
+    existing: Any = getattr(app.state, _ERROR_HANDLER_STATE_ATTR, None)
+    if not isinstance(existing, _ExceptionHandlerInstallation):
+        created = _ExceptionHandlerInstallation(
+            prior_host_handlers=_host_exception_handlers(app.exception_handlers)
+        )
+        setattr(app.state, _ERROR_HANDLER_STATE_ATTR, created)
+        return created
+    installation = existing
+    for key, handler in app.exception_handlers.items():
+        if _is_host_owned_handler(installation, key, handler):
+            installation.prior_host_handlers[key] = handler
+    return installation
+
+
+def _is_host_owned_handler(
+    installation: _ExceptionHandlerInstallation, key: Any, handler: _ExceptionHandler
+) -> bool:
+    """Whether *handler* at *key* is the host's own, dispatchable entry.
+
+    The one filter both the installation refresh and the live host-handler
+    composition apply: not one of this module's wrappers still in force, and
+    not a key Starlette dispatches itself (``Exception``/status ``500`` to
+    ``ServerErrorMiddleware``, integer status codes ahead of every
+    exception-type handler).
+    """
+    return installation.installed.get(key) is not handler and not _handled_before_admin_wrappers(
+        key
+    )
+
+
+def _handled_before_admin_wrappers(key: Any) -> bool:
+    """Whether Starlette dispatches *key* itself, before any admin wrapper.
+
+    ``Exception`` and status ``500`` are ``ServerErrorMiddleware``'s to run (a
+    re-raise reaches them), and an integer status-code handler is applied by
+    ``ExceptionMiddleware`` ahead of every exception-type handler - the admin's
+    included - so none of them ever needs to be re-dispatched from here.
+    """
+    return isinstance(key, int) or key is Exception
+
+
+def _host_exception_handlers(
+    handlers: Mapping[Any, _ExceptionHandler],
+) -> dict[Any, _ExceptionHandler]:
+    """The host app's exception-type handlers this module may delegate to."""
+    return {
+        key: handler for key, handler in handlers.items() if not _handled_before_admin_wrappers(key)
+    }
+
+
+def _admin_relative_path(path: str, base_path: str) -> str | None:
+    """The request path relative to the admin mount at *base_path*.
+
+    ``None`` when the path is outside the mount, ``""`` for the bare mount
+    itself. A path-segment prefix, not a string prefix: mounted at
+    ``/admin``, the host's sibling ``/administrator`` route is outside it.
+    An empty base path is a root mount, where every request is the admin's.
+    """
+    if not base_path:
+        return path
+    if path == base_path:
+        return ""
+    if path.startswith(f"{base_path}/"):
+        return path[len(base_path) :]
+    return None
+
+
+def _is_admin_request(request: Request, base_path: str) -> bool:
+    """True when *request* targets the admin mount at *base_path*."""
+    return _admin_relative_path(request.url.path, base_path) is not None
+
+
+def _effective_host_handlers(
+    app: HostApplication, installation: _ExceptionHandlerInstallation
+) -> Mapping[Any, _ExceptionHandler]:
+    """The handlers a failure outside the mount dispatches through.
+
+    The host's pre-setup and shadowed slots (``prior_host_handlers``)
+    overlaid with its live registrations from ``app.exception_handlers``, so
+    a handler the host registers - or replaces - after ``setup_admin_state``
+    answers its own routes, exactly as Starlette would have dispatched had
+    the admin never installed anything.
+    """
+    effective: dict[Any, _ExceptionHandler] = dict(installation.prior_host_handlers)
+    for key, handler in app.exception_handlers.items():
+        if _is_host_owned_handler(installation, key, handler):
+            effective[key] = handler
+    return effective
+
+
+def _first_handler_for[T](handlers: Mapping[Any, T], exc: BaseException) -> T | None:
+    """The first *handlers* entry walking *exc*'s MRO, like Starlette's lookup."""
+    for exc_type in type(exc).__mro__:
+        handler = handlers.get(exc_type)
+        if handler is not None:
+            return handler
+    return None
+
+
+def _renderer_for(
+    installation: _ExceptionHandlerInstallation, exc: BaseException
+) -> _Renderer | None:
+    """The admin renderer for *exc*, walking its MRO like Starlette's lookup."""
+    return _first_handler_for(installation.renderers, exc)
+
+
+async def render_admin_error(request: Request, exc: BaseException) -> Response | None:
+    """The admin's surface for *exc*, or ``None`` when it is not the admin's.
+
+    The one dispatch rule shared by the route-level boundary and the
+    app-level wrappers: the renderer is chosen by walking the raised type's
+    MRO through the admin's own renderers (so a subclass of a handled family
+    still renders, and FastAPI's ``HTTPException`` reaches the Starlette
+    renderer). ``None`` means *request* is outside the active mount, the app
+    has no admin installation, or the admin has no surface for the exception;
+    the caller then re-raises so the host's own dispatch stays in charge.
+    """
+    installation: Any = getattr(request.app.state, _ERROR_HANDLER_STATE_ATTR, None)
+    if not isinstance(installation, _ExceptionHandlerInstallation):
+        return None
+    if not _is_admin_request(request, installation.base_path):
+        return None
+    renderer = _renderer_for(installation, exc)
+    if renderer is None:
+        return None
+    return await renderer(request, exc)
+
+
+class AdminErrorBoundaryRoute(HeadForGetRoute):
+    """An admin route that renders admin errors before the app's dispatch.
+
+    Starlette's ``ExceptionMiddleware`` picks a handler by walking the raised
+    exception's MRO through ``app.exception_handlers``. A host handler for a
+    more specific subclass of an admin key - FastAPI's ``HTTPException``
+    below Starlette's, or asyncpg's ``ConnectionDoesNotExistError`` below
+    ``PostgresConnectionError`` - is therefore selected before the admin's
+    delegating wrapper ever runs, even for a request inside the admin mount.
+    Rendered from inside the route handler, the admin's surface runs first
+    regardless of what the host registered (or when), and only an exception
+    the admin has no surface for is re-raised to the host.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_handler = super().get_route_handler()
+
+        async def render_admin_errors_first(request: Request) -> Response:
+            try:
+                return await original_handler(request)
+            except Exception as exc:
+                rendered = await render_admin_error(request, exc)
+                if rendered is None:
+                    raise
+                return rendered
+
+        return render_admin_errors_first
+
+
+def _delegating_handler(
+    app: HostApplication, installation: _ExceptionHandlerInstallation
+) -> _AsyncExceptionHandler:
+    """Wrap the admin's error dispatch so it only answers admin requests.
+
+    The wrapper reads the active mount and renderers off *installation* at
+    dispatch time rather than closing over them, so a repeated
+    ``setup_admin_state`` call moves the mount and swaps the renderers
+    without reinstalling a thing. Inside the mount the admin's surface renders
+    (see :func:`render_admin_error`); outside it the request belongs to the
+    host: dispatch exactly as Starlette's ``ExceptionMiddleware`` would have
+    against the host's own handlers, and re-raise when nothing matches.
+    Re-raising carries no logging or other side effect on purpose - Starlette
+    wraps both the route and the middleware level, so this function runs
+    twice on that path, and only the admin branch may render or log.
+    """
+
+    async def handler(request: Request, exc: Exception) -> Response:
+        if _is_admin_request(request, installation.base_path):
+            rendered = await render_admin_error(request, exc)
+            if rendered is not None:
+                return rendered
+        prior = _host_handler_for(_effective_host_handlers(app, installation), exc)
+        if prior is None:
+            raise exc
+        return await _dispatch_to_host(prior, request, exc)
+
+    return handler
+
+
+def _host_handler_for(
+    host_handlers: Mapping[Any, _ExceptionHandler], exc: Exception
+) -> _ExceptionHandler | None:
+    """The host handler Starlette would have picked for *exc*, if any.
+
+    The first match walking ``type(exc).__mro__``, so a host handler for a
+    superclass (``OSError``) answers a subclass failure (``TimeoutError``) -
+    the same walk as Starlette's own ``_lookup_exception_handler``, mirrored
+    here rather than imported from Starlette's private module.
+    """
+    return _first_handler_for(host_handlers, exc)
+
+
+async def _dispatch_to_host(
+    handler: _ExceptionHandler, request: Request, exc: Exception
+) -> Response:
+    """Call a host handler the way Starlette does: await async, offload sync."""
+    if _is_async_handler(handler):
+        return await cast("_AsyncExceptionHandler", handler)(request, exc)
+    return await run_in_threadpool(cast("_SyncExceptionHandler", handler), request, exc)
+
+
+def _is_async_handler(handler: _ExceptionHandler) -> bool:
+    """Whether *handler* is a coroutine function rather than a plain callable.
+
+    The same rule as Starlette's ``is_async_callable`` (whose module is
+    private), mirrored here rather than imported: unwrap partials before the
+    ``__call__`` check so a partial of an async callable object follows the
+    same dispatch rule as the object itself.
+    """
+    unwrapped: object = handler
+    while isinstance(unwrapped, partial):
+        unwrapped = unwrapped.func
+    return inspect.iscoroutinefunction(unwrapped) or (
+        callable(unwrapped) and inspect.iscoroutinefunction(unwrapped.__call__)
+    )
+
+
+def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any, _Renderer]:
+    """The admin's own error rendering, keyed by the exception each answers."""
+
+    def _render_error(
+        status: int,
+        heading: str,
+        message: str,
+        *,
+        retry: bool,
+        headers: Mapping[str, str] | None = None,
+    ) -> HTMLResponse:
+        html = templates.get_template("error.html").render(
+            status_code=status,
+            heading=heading,
+            message=message,
+            retry=retry,
+        )
+        return HTMLResponse(content=html, status_code=status, headers=headers)
+
+    async def _pg_unavailable(request: Request, exc: BaseException) -> Response:
+        # Only reached for admin requests (see _delegating_handler): a host
+        # route's socket failure is the host's to log and answer.
+        logger.warning(
+            "admin-postgres-unavailable",
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        if not _error_wants_html(request, base_path):
+            return JSONResponse(
+                {"detail": _PG_UNAVAILABLE_DETAIL},
+                status_code=503,
+                headers={"Retry-After": _RETRY_AFTER_SECS},
+            )
+        return _render_error(
+            503,
+            "The queue database is unreachable",
+            "The admin pages read their live state from Postgres, and Postgres "
+            "could not be reached. Nothing was lost - the pages come back on "
+            "their own when the database does.",
+            retry=True,
+            headers={"Retry-After": _HTML_RETRY_AFTER_SECS},
+        )
+
+    async def _http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+        if _error_wants_html(request, base_path):
+            headings = {404: "Not found", 400: "Bad request", 422: "Invalid input"}
+            return _render_error(
+                exc.status_code,
+                headings.get(exc.status_code, "Request refused"),
+                str(exc.detail),
+                retry=False,
+                headers=exc.headers,
+            )
+        return JSONResponse(
+            {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+        )
+
+    async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
+        if _error_wants_html(request, base_path):
+            summary = "; ".join(
+                f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg', 'invalid')}"
+                for err in exc.errors()[:8]
+            )
+            return _render_error(
+                422,
+                "Invalid input",
+                f"The request could not be parsed: {summary}",
+                retry=False,
+            )
+        return JSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+
+    handlers: dict[Any, _Renderer] = dict.fromkeys(_PG_UNAVAILABLE_FAMILY, _pg_unavailable)
+    handlers[StarletteHTTPException] = _http_exception
+    handlers[RequestValidationError] = _validation_error
+    return handlers
+
+
+def _error_wants_html(request: Request, base_path: str) -> bool:
+    """True when an admin request is an operator (browser) hit on an admin page.
+
+    The API-ish routes the admin surface itself ships (the API and progress
+    bridges, the ``/jobs/count`` feed the header wires to, the SSE endpoints)
+    always answer JSON - a script's error must stay
+    machine-readable. Only admin requests reach this, so the route is
+    classified below the mount prefix: a host prefix such as ``/api/admin``
+    does not turn every page below it into a machine endpoint.
+    """
+    path = _admin_relative_path(request.url.path, base_path) or ""
+    if path.startswith(("/api/", "/jobs/api/", "/sse/")) or path == "/jobs/count":
+        return False
+    return "text/html" in request.headers.get("accept", "")

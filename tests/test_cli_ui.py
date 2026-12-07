@@ -4,7 +4,9 @@ import asyncio
 from collections.abc import Generator
 from typing import Any
 
+import asyncpg
 import pytest
+import structlog.types
 from typer.testing import CliRunner
 
 from taskq.cli import app
@@ -1270,6 +1272,104 @@ def test_ui_serve_metrics_endpoint_available(monkeypatch: pytest.MonkeyPatch) ->
         resp = client.get("/jobs/health/metrics")
         assert resp.status_code == 200
         assert "text/plain" in resp.headers.get("content-type", "")
+
+
+class _PgLostAfterProbePool:
+    """A pool that answers the open-time capability probe from healthy
+    startup metadata, then loses the server: every later checkout fails the
+    way a stopped Postgres does.
+
+    The composition test's outage - a database that was reachable at boot
+    and is gone by the first request - without a container or a socket.
+    """
+
+    class _LostConnection:
+        async def __aenter__(self) -> None:
+            raise asyncpg.exceptions.ConnectionDoesNotExistError("server closed the connection")
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    def __init__(self) -> None:
+        self._probe_answered = False
+
+    def acquire(self, **kwargs: object) -> object:
+        if not self._probe_answered:
+            self._probe_answered = True
+            return pg_capability_checkout()
+        return self._LostConnection()
+
+    def __await__(self) -> Generator[object, None, "_PgLostAfterProbePool"]:
+        async def _self() -> "_PgLostAfterProbePool":
+            return self
+
+        return _self().__await__()
+
+    async def close(self) -> None:
+        pass
+
+    def terminate(self) -> None:
+        pass
+
+
+def test_ui_serve_composes_branded_admin_outage_with_honest_health_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The real ``_ui_serve`` app as one composition: Postgres lost after
+    startup renders the branded 503 inside ``/admin`` (the retrying HTML page
+    for operators, the machine envelope with ``Retry-After`` for scripts)
+    while the health routes stay live and honest - and the admin's scoped
+    error handlers never reach a non-admin route.
+
+    This is the wiring ``taskq ui serve`` actually serves:
+    ``setup_admin_state`` inside the lifespan, health routes beside the admin
+    mount, one shared pool. A handler that escaped its mount scope shows up
+    here as the branded HTML 404 on a health route that does not exist, or
+    as an outage log the health route never emitted.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = _capture_app_for_lifespan(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; asyncpg.Pool is a protocol, this double satisfies it at runtime.
+        monkeypatch, _PgLostAfterProbePool()
+    )
+    assert isinstance(app, FastAPI)
+
+    with TestClient(app) as client:
+        page = client.get("/admin/queues", headers={"Accept": "text/html"})
+        assert page.status_code == 503, page.text[:200]
+        assert page.headers["content-type"].startswith("text/html")
+        assert "TaskQ Admin" in page.text
+        assert "unreachable" in page.text
+        assert page.headers["retry-after"] == "5", "the branded page keeps its retry hint"
+
+        envelope = client.get("/admin/jobs/count")
+        assert envelope.status_code == 503
+        assert envelope.json() == {"detail": "postgres_unavailable"}
+        assert envelope.headers["retry-after"] == "2"
+
+        live = client.get("/jobs/health/live")
+        assert live.status_code == 200
+        assert live.json() == {"status": "ok"}
+
+        ready = client.get("/jobs/health/ready", headers={"Accept": "text/html"})
+        assert ready.status_code == 503
+        assert ready.json()["ready"] is False
+        assert ready.json()["reasons"] == ["pg_connection_error"]
+
+        missing = client.get("/jobs/health/does-not-exist", headers={"Accept": "text/html"})
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "Not Found"}, (
+            "a non-admin route's 404 must reach FastAPI's default JSON handler, "
+            "not the admin mount's branded page"
+        )
+
+    admin_outages = [e for e in structlog_capture if e["event"] == "admin-postgres-unavailable"]
+    assert len(admin_outages) == 2, (
+        "only the two /admin failures may log an admin outage: the health "
+        f"route's pg_connection_error is its own answer - saw {len(admin_outages)}"
+    )
 
 
 # ── health_require_token fail-closed default (mirrors admin_ui_require_auth) ──

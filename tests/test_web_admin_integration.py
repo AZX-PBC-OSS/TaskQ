@@ -34,9 +34,6 @@ from taskq.constants import (
 )
 from taskq.migrate import apply_pending
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: the badge tests pin the internal health-cache seams; no public surface exists for them.
-    _redis_health_cache,
-)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -830,9 +827,8 @@ async def test_polling_badge_no_redis(pool: asyncpg.Pool) -> None:
 # "polling-degraded" and the "real-time mode" assertion reds. The mode
 # logic is therefore tested through its two deterministic seams - the
 # 5 s health cache and the client's own ``ping`` - never through the
-# shared broker's latency. The cache is module-level (process-wide),
-# so every test that touches it pins both fields with monkeypatch,
-# which restores them at teardown: no cross-test leakage.
+# shared broker's latency. Each app owns its cache, so a test seeds the
+# cache of the app it builds and leaves every other app in the run alone.
 
 
 class _RedisPingStub:
@@ -857,12 +853,10 @@ class _RedisPingStub:
 
 @pytest.mark.asyncio
 @pytest.mark.redis
-async def test_realtime_badge_with_redis(
-    pool: asyncpg.Pool, redis_url: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_realtime_badge_with_redis(pool: asyncpg.Pool, redis_url: str) -> None:
     """Real-time badge present and no meta-refresh when redis_client is set.
 
-    The health cache is pre-warmed with ``ok=True`` and a far-future
+    The app's health cache is pre-warmed with ``ok=True`` and a far-future
     ``expires_at``, so the route skips the live ping entirely and the
     badge renders from the cache deterministically - the shared
     broker's latency cannot reach the assertion. The real client
@@ -871,12 +865,12 @@ async def test_realtime_badge_with_redis(
     """
     import redis.asyncio as aioredis
 
-    monkeypatch.setattr(_redis_health_cache, "ok", True)
-    monkeypatch.setattr(_redis_health_cache, "expires_at", float("inf"))
-
     redis_client = aioredis.from_url(redis_url, socket_timeout=None)
+    app = _make_app(pool, redis_client=redis_client)
+    app.state.taskq_redis_health_cache.ok = True
+    app.state.taskq_redis_health_cache.expires_at = float("inf")
     try:
-        resp = await _get(_make_app(pool, redis_client=redis_client), "/admin/queues")
+        resp = await _get(app, "/admin/queues")
     finally:
         await redis_client.aclose()
 
@@ -888,19 +882,17 @@ async def test_realtime_badge_with_redis(
 
 @pytest.mark.asyncio
 async def test_realtime_badge_degrades_when_ping_raises(
-    pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+    pool: asyncpg.Pool,
 ) -> None:
     """A client whose ping RAISES renders 'polling mode (Redis unavailable)'
     with the meta-refresh fallback present - instantly, deterministically.
 
     The stub's ping fails without touching a broker, so the probe cannot
     lose the 0.5 s race against leg load: this pins the probe's
-    except-arm directly. The cache is pinned expired (its dataclass
+    except-arm directly. The app's cache starts expired (its dataclass
     default) so the live probe - and only the except-arm - runs.
     """
     stub = _RedisPingStub(fail=True)
-    monkeypatch.setattr(_redis_health_cache, "ok", False)
-    monkeypatch.setattr(_redis_health_cache, "expires_at", 0.0)
 
     resp = await _get(_make_app(pool, redis_client=stub), "/admin/queues")
 
@@ -913,19 +905,18 @@ async def test_realtime_badge_degrades_when_ping_raises(
 
 @pytest.mark.asyncio
 async def test_realtime_badge_repings_once_after_cache_expiry(
-    pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+    pool: asyncpg.Pool,
 ) -> None:
     """A cached-ok badge whose expires_at has passed re-pings on the next
     request - exactly once - then serves the second request from the
     re-warmed cache without another ping.
     """
     stub = _RedisPingStub()
+    app = _make_app(pool, redis_client=stub)
     # Cached-ok but expired: the stale ok=True must not short-circuit -
     # expiry forces the probe to run again.
-    monkeypatch.setattr(_redis_health_cache, "ok", True)
-    monkeypatch.setattr(_redis_health_cache, "expires_at", 0.0)
-
-    app = _make_app(pool, redis_client=stub)
+    app.state.taskq_redis_health_cache.ok = True
+    app.state.taskq_redis_health_cache.expires_at = 0.0
 
     first = await _get(app, "/admin/queues")
     assert first.status_code == 200

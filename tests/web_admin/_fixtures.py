@@ -23,6 +23,7 @@ served pages.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
@@ -36,6 +37,8 @@ import structlog.types
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+
+    from taskq.web.admin import AdminBundle
 
 from . import StubBackend as _StubBackend
 from . import StubPool as _StubPool
@@ -192,6 +195,101 @@ async def get_csrf_then_post(
         return await client.post(post_url, data={"csrf_token": csrf_token, **(data or {})})
 
 
+# ── Shared unreachable-Postgres pool and server-order boot ──────────────
+#
+# The admin's branded 503 is proven by making every checkout fail the way a
+# stopped Postgres does, and the branded-page registration is proven by
+# booting the app in a server's order: the lifespan scope delivered through
+# ``app.__call__`` (``TestClient``'s context manager for sync tests,
+# ``live_lifespan`` for ``httpx.ASGITransport`` ones). Both shapes are
+# needed by more than one suite, so they live here once.
+
+
+class UnreachablePgPool:
+    """A pool whose every checkout fails the way a stopped Postgres does.
+
+    asyncpg raises a connection error before any statement reaches the
+    server: the failure the admin's branded 503 (and the machine routes'
+    ``postgres_unavailable`` envelope) exists for.
+    """
+
+    class _Connection:
+        async def __aenter__(self) -> None:
+            import asyncpg.exceptions
+
+            raise asyncpg.exceptions.ConnectionDoesNotExistError("server closed the connection")
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    def acquire(self, **kwargs: object) -> _Connection:
+        return self._Connection()
+
+
+@asynccontextmanager
+async def live_lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    """Drive *app*'s ASGI lifespan scope through ``app.__call__``, held open.
+
+    A real server (uvicorn) hands the app the ``lifespan`` scope before the
+    host's lifespan body runs, so Starlette builds the middleware stack
+    before the handlers ``setup_admin_state`` registers exist; driving the
+    scope through ``app.__call__`` reproduces that boot order for
+    ``httpx.ASGITransport`` tests, which never run a lifespan on their own
+    (the way ``TestClient``'s context manager does for sync tests). The
+    lifespan stays open across ``yield``: requests inside the ``async with``
+    block execute against the live startup state, and the block's exit
+    signals shutdown and awaits its completion, so the drive task ends
+    deterministically on normal exit, a body failure, or cancellation -
+    never mid-shutdown, and never after the test.
+    """
+    sent: list[dict[str, str]] = []
+    shutdown_requested = asyncio.Event()
+    startup_settled = asyncio.Event()
+
+    async def receive() -> dict[str, str]:
+        if not any(m["type"].startswith("lifespan.startup") for m in sent):
+            return {"type": "lifespan.startup"}
+        await shutdown_requested.wait()
+        return {"type": "lifespan.shutdown"}
+
+    async def send(message: dict[str, str]) -> None:
+        sent.append(message)
+        if message["type"].startswith("lifespan.startup."):
+            startup_settled.set()
+
+    async with asyncio.TaskGroup() as tg:
+        drive = tg.create_task(
+            app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send)
+        )
+        # Startup must settle before the caller gets control. A lifespan that
+        # fails sends lifespan.startup.failed first; a drive that dies before
+        # sending anything cancels this wait through the TaskGroup, which
+        # surfaces its error instead of parking the caller forever.
+        await startup_settled.wait()
+        if not any(m["type"] == "lifespan.startup.complete" for m in sent):
+            # Starlette sends startup.failed and then re-raises the original
+            # exception. Observe that drive without re-raising in the parent:
+            # the TaskGroup owns its propagation. A drive that returns after
+            # startup.failed without raising still fails loudly here.
+            try:
+                await drive
+            except Exception as exc:
+                startup_failure: Exception | None = exc
+            else:
+                startup_failure = None
+            if startup_failure is None:
+                raise AssertionError(f"the lifespan failed to start: {[m['type'] for m in sent]}")
+        else:
+            try:
+                yield
+            finally:
+                # Signal shutdown and await the drive before anything else
+                # propagates, so the app's teardown always runs and the TaskGroup
+                # exit never has to cancel a still-running drive.
+                shutdown_requested.set()
+                await drive
+
+
 # ── Shared real-PostgreSQL app/client helpers ───────────────────────────
 #
 # The real-PG admin suites mount the router the way a host does. These
@@ -217,6 +315,34 @@ def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix=bundle.base_path)
     return app
+
+
+def legacy_wired_admin_app(
+    pool: Any, schema: str, **router_kwargs: Any
+) -> tuple[FastAPI, AdminBundle]:
+    """Mount the admin router with the pre-``setup_admin_state`` wiring.
+
+    Only the legacy un-namespaced ``app.state`` keys are populated (the shape
+    ``docs/guides/upgrading.md`` keeps working), so ``app.state`` carries no
+    TaskQ-namespaced state: whatever the admin's per-app caches do here, they
+    do without the host having handed them over. Returns the app and the
+    bundle it serves, since the bundle owns those caches.
+    """
+    from fastapi import FastAPI
+
+    from taskq.web.admin import create_router
+
+    bundle = create_router(pool, schema=schema, **router_kwargs)
+    app = FastAPI()
+    app.state.pg_pool = bundle.pg_pool
+    app.state.schema = bundle.schema
+    app.state.redis_client = bundle.redis_client
+    app.state.templates = bundle.templates
+    app.state.settings = bundle.settings
+    app.state.base_path = bundle.base_path
+    app.state.backend = bundle.backend
+    app.include_router(bundle.router, prefix=bundle.base_path)
+    return app, bundle
 
 
 @asynccontextmanager

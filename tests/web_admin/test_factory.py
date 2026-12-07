@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import structlog.testing
@@ -335,28 +335,34 @@ def test_static_route_registered_via_discovery(
 # ── _time_ago filter ────────────────────────────────────────────────────
 
 
+def _render_time_ago(ts: Any) -> str:
+    """The ``time_ago`` filter as an admin page renders it.
+
+    The filter is bound to one app's measured database clock offset; this is
+    that call for an app that has measured no skew, so the cases below cover
+    the formatting rather than the measurement.
+    """
+    from taskq.web.admin._factory import _DbClockOffset, _time_ago
+
+    return _time_ago(ts, _DbClockOffset())
+
+
 def test_time_ago_none_returns_dash() -> None:
     """_time_ago returns '—' for None."""
-    from taskq.web.admin._factory import _time_ago
-
-    assert _time_ago(None) == "—"
+    assert _render_time_ago(None) == "—"
 
 
 def test_time_ago_empty_string_returns_dash() -> None:
     """_time_ago returns '—' for empty string."""
-    from taskq.web.admin._factory import _time_ago
-
-    assert _time_ago("") == "—"
+    assert _render_time_ago("") == "—"
 
 
 def test_time_ago_iso_string_returns_humanized() -> None:
     """_time_ago returns a humanized string for an ISO datetime string."""
     from datetime import UTC, datetime
 
-    from taskq.web.admin._factory import _time_ago
-
     past = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
-    result = _time_ago(past)
+    result = _render_time_ago(past)
     assert isinstance(result, str)
     assert result != "—"
 
@@ -365,10 +371,8 @@ def test_time_ago_datetime_returns_humanized() -> None:
     """_time_ago returns a humanized string for a datetime object."""
     from datetime import UTC, datetime
 
-    from taskq.web.admin._factory import _time_ago
-
     past = datetime.now(UTC) - timedelta(hours=2)
-    result = _time_ago(past)
+    result = _render_time_ago(past)
     assert isinstance(result, str)
     assert result != "—"
 
@@ -377,10 +381,8 @@ def test_time_ago_naive_datetime_adds_utc() -> None:
     """_time_ago handles naive datetimes by adding UTC."""
     from datetime import datetime
 
-    from taskq.web.admin._factory import _time_ago
-
     past = datetime(2020, 1, 1)
-    result = _time_ago(past)
+    result = _render_time_ago(past)
     assert isinstance(result, str)
     assert result != "—"
 
@@ -389,17 +391,39 @@ def test_time_ago_renders_a_non_timestamp_verbatim() -> None:
     """The filter reads a timestamp. Anything else - a number included - is
     stringified rather than reinterpreted: no template passes a number, and
     "an int means seconds of age" is not readable from the filter's name."""
-    from taskq.web.admin._factory import _time_ago
-
-    assert _time_ago(42) == "42"
-    assert _time_ago(True) == "True"
+    assert _render_time_ago(42) == "42"
+    assert _render_time_ago(True) == "True"
 
 
 def test_time_ago_invalid_string_falls_back() -> None:
     """_time_ago returns the raw string on parse failure."""
-    from taskq.web.admin._factory import _time_ago
+    assert _render_time_ago("not-a-date") == "not-a-date"
 
-    assert _time_ago("not-a-date") == "not-a-date"
+
+def test_each_bundle_ages_rows_from_its_own_measured_clock_offset(
+    stub_pool: _StubPool,
+) -> None:
+    """Two bundles in one process render ages from their own offset.
+
+    The ``time_ago`` filter a bundle installs reads the offset that bundle
+    measured, so skewing one app's measured database clock cannot move the
+    ages another app in the same process renders.
+    """
+    from datetime import UTC, datetime
+
+    # Why the cast: jinja2 annotates Environment.filters as a union of its
+    # builtin filter signatures, while every entry is a callable the
+    # environment invokes with the piped value.
+    ahead = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    aligned = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: as above.
+    assert ahead.db_clock_offset is not aligned.db_clock_offset
+    ahead.db_clock_offset.seconds = 300.0
+
+    render_ahead = cast("Callable[[Any], str]", ahead.templates.filters["time_ago"])
+    render_aligned = cast("Callable[[Any], str]", aligned.templates.filters["time_ago"])
+    written = datetime.now(UTC) - timedelta(seconds=5)
+    assert "minute" not in render_aligned(written)
+    assert "5 minutes ago" in render_ahead(written)
 
 
 # ── _iso_attr filter ────────────────────────────────────────────────────
@@ -467,25 +491,28 @@ async def test_clock_offset_probe_failure_is_reported_and_backed_off(
         def acquire(self, *, timeout: float | None = None) -> object:
             raise ConnectionError("pool is closed")
 
-    monkeypatch.setattr(factory, "_db_clock_offset", factory._DbClockOffset())
+    offset = factory._DbClockOffset(seconds=12.0)
     with structlog.testing.capture_logs() as logs:
-        await factory.refresh_db_clock_offset(_DeadPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-        await factory.refresh_db_clock_offset(_DeadPool())  # pyright: ignore[reportArgumentType]  # Why: inside the back-off window: no second probe.
+        await factory.refresh_db_clock_offset(offset, _DeadPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        await factory.refresh_db_clock_offset(offset, _DeadPool())  # pyright: ignore[reportArgumentType]  # Why: inside the back-off window: no second probe.
 
     entries = [log for log in logs if log["event"] == "admin-clock-offset-probe-failed"]
     assert len(entries) == 1
     assert entries[0]["log_level"] == "warning"
     assert entries[0]["error_type"] == "ConnectionError"
-    assert factory._db_clock_offset.expires_at > 0
+    assert entries[0]["kept_offset_seconds"] == 12.0, (
+        "the app keeps its own last measurement while the probe backs off"
+    )
+    assert offset.expires_at > 0
 
 
-# ── _refresh_clock_offset: the router-level method gate ──────────────────
+# ── the router-level cache dependency ──────────────────────────────
 
 
-def _clock_offset_probe_app(stub_pool: _StubPool) -> Any:
-    """A minimal app whose /probe route carries the real router-level
-    ``_refresh_clock_offset`` dependency exactly as ``create_router``
-    installs it, so the method gate is tested through the request path."""
+def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
+    """A minimal app whose /probe route carries the real router-level cache
+    dependency exactly as ``create_router`` installs it, so the method gate is
+    tested through the request path."""
     from fastapi import APIRouter, Depends, FastAPI
 
     from taskq.settings import TaskQSettings
@@ -493,7 +520,11 @@ def _clock_offset_probe_app(stub_pool: _StubPool) -> Any:
     app = FastAPI()
     app.state.pg_pool = stub_pool
     app.state.settings = TaskQSettings()
-    router = APIRouter(dependencies=[Depends(_factory_mod._refresh_clock_offset)])
+    caches = _factory_mod._app_caches_dependency(  # pyright: ignore[reportPrivateUsage]  # Why: the dependency factory is the seam the router installs.
+        offset,
+        _factory_mod._RedisHealthCache(),  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+    )
+    router = APIRouter(dependencies=[Depends(caches)])
 
     @router.api_route("/probe", methods=["GET", "HEAD", "POST"])
     async def probe() -> dict[str, bool]:
@@ -510,11 +541,13 @@ def test_refresh_clock_offset_probes_on_read_methods(
     ``time_ago`` ages against it."""
     probes: list[str] = []
 
-    async def spy_probe(pool: Any) -> None:
+    async def spy_probe(_offset: Any, _pool: Any) -> None:
         probes.append("probe")
 
     monkeypatch.setattr(_factory_mod, "refresh_db_clock_offset", spy_probe)
-    client = TestClient(_clock_offset_probe_app(stub_pool))
+    client = TestClient(
+        _clock_offset_probe_app(stub_pool, _factory_mod._DbClockOffset())  # pyright: ignore[reportPrivateUsage]  # Why: the cache instance this app owns.
+    )
 
     assert client.get("/probe").status_code == 200
     assert client.head("/probe").status_code == 200
@@ -530,11 +563,13 @@ def test_refresh_clock_offset_skips_post(
     their render site instead."""
     probes: list[str] = []
 
-    async def spy_probe(pool: Any) -> None:
+    async def spy_probe(_offset: Any, _pool: Any) -> None:
         probes.append("probe")
 
     monkeypatch.setattr(_factory_mod, "refresh_db_clock_offset", spy_probe)
-    client = TestClient(_clock_offset_probe_app(stub_pool))
+    client = TestClient(
+        _clock_offset_probe_app(stub_pool, _factory_mod._DbClockOffset())  # pyright: ignore[reportPrivateUsage]  # Why: the cache instance this app owns.
+    )
 
     assert client.post("/probe").status_code == 200
     assert probes == [], "a POST must not check out a connection for the clock probe"

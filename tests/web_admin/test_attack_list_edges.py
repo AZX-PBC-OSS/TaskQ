@@ -208,16 +208,20 @@ async def test_rows_vanishing_between_page_turns_do_not_500_or_replay_the_page(
 
 def _admin_env() -> Any:
     """The admin app's Jinja2 environment, filters installed."""
+    from functools import partial
+
     from jinja2 import Environment, PackageLoader
 
     from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: the exact filters the factory installs; reusing them keeps the render honest.
-        _db_now,
+        _DbClockOffset,
         _iso_attr,
         _time_ago,
     )
 
     env = Environment(autoescape=True, loader=PackageLoader("taskq.web", "templates"))
-    env.filters["time_ago"] = _time_ago
+    # The factory binds the filter to the app's measured clock offset; this
+    # env renders with no measured skew, so ages read against the app clock.
+    env.filters["time_ago"] = partial(_time_ago, offset=_DbClockOffset())
     env.filters["iso_attr"] = _iso_attr
     env.globals["base_path"] = ""
     env.globals["sso_logout_token"] = lambda: None
@@ -232,7 +236,6 @@ def _admin_env() -> Any:
     env.globals["status_chip_classes"] = STATUS_CHIP_CLASSES
     env.globals["status_text_classes"] = STATUS_TEXT_CLASSES
     env.globals["badge_chip_base"] = BADGE_CHIP_BASE
-    _ = _db_now  # Why: imported for symmetry with the factory's env setup.
     return env
 
 
