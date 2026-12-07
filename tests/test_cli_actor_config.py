@@ -258,6 +258,31 @@ def test_diff_flags_queue_mismatch_as_assignment_drift(
     assert "move-queue" in plain_cli_output(result.output)
 
 
+def test_diff_remedy_preserves_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The move-queue remedy repeats the auth selected for the diff."""
+    _patch_db(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        [
+            "actor-config",
+            "diff",
+            "--actors",
+            _REGISTRY_PATH,
+            "--pg-credential-provider",
+            "taskq.auth:USE_STATIC_CREDENTIALS",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert (
+        "taskq actor-config move-queue ACTOR NEW_QUEUE "
+        "--pg-credential-provider taskq.auth:USE_STATIC_CREDENTIALS"
+    ) in plain_cli_output(result.output)
+
+
 def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """An actor the registry declares but no worker has synced yet.
 

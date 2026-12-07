@@ -758,6 +758,10 @@ def test_schema_guard_fires_before_the_connection(
         def load() -> Any:
             return _HostileSchemaSettings()
 
+        @staticmethod
+        def load_with_overrides(_overrides: object, **_kwargs: object) -> Any:
+            return _HostileSchemaSettings()
+
     monkeypatch.setattr("taskq.cli.TaskQSettings", _HostileSettingsClass)
 
     result = runner.invoke(app, ["insights", "wait"])

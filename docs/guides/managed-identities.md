@@ -298,7 +298,10 @@ def make_provider() -> EntraIdProvider:
 The reference may point at any of:
 
 * a **provider instance**: `myapp.auth:PROVIDER`
-* a **zero-arg factory** returning one: `myapp.auth:make_provider`
+* a **synchronous zero-arg factory** returning one: `myapp.auth:make_provider`
+  (TaskQ resolves providers during synchronous startup, before an event loop
+  may exist, so an `async def` factory is refused — return the provider from a
+  plain `def`)
 * the **provider class**, when its constructor takes no required
   arguments: `myapp.auth:MyProvider`
 
@@ -337,11 +340,14 @@ without SIGHUP, `TASKQ_RELOAD_INTERVAL` rotates both.
 
 **Failures are fatal, never silent.** A reference that does not import,
 names a missing attribute, resolves to something without an async
-`get_pg_credential()` / `get_redis_credential()`, resolves to `None` (a
-factory with a missing `return`), or names a Redis provider with no
-`TASKQ_REDIS_URL` set, exits non-zero at startup. There is no fallback to
-the DSN password: a worker that quietly authenticated with a static
-credential would look healthy until the first reconnect after deploy.
+`get_pg_credential()` / `get_redis_credential()` (a synchronous method is
+refused at resolution rather than failing later as a `TypeError` on the
+first `await`), is an `async def` factory or a factory that returns an
+awaitable, resolves to `None` (a factory with a missing `return`), or names
+a Redis provider with no `TASKQ_REDIS_URL` set, exits non-zero at startup.
+There is no fallback to the DSN password: a worker that quietly
+authenticated with a static credential would look healthy until the first
+reconnect after deploy.
 
 **Selecting static credentials deliberately.** A deployment can split its
 authentication - say Postgres on a managed identity and Redis on a static

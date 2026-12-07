@@ -42,9 +42,14 @@ from taskq._cli_common import (
     duration_flag,
     format_max_attempts,
     load_cli_settings,
+    resolve_provider_ref,
 )
 from taskq._json import dumps_str
-from taskq._text import bounded_line
+from taskq._text import (
+    PG_CREDENTIAL_PROVIDER_FLAG,
+    append_shell_option,
+    bounded_line,
+)
 from taskq.backend._protocol import JobId, JobRow
 from taskq.dlq import (
     DEAD_LETTER_OWNER_KINDS,
@@ -307,16 +312,33 @@ def _blocking(outcome: RedriveOutcome) -> bool:
     return outcome.is_refusal
 
 
-def _outcome_line(outcome: RedriveOutcome) -> str:
+def _outcome_line(outcome: RedriveOutcome, pg_provider_ref: str | None = None) -> str:
     cells = [str(outcome.dead_letter_id), outcome.status]
     if outcome.redriven_job_id is not None:
         cells.append(f"redriven_job_id {outcome.redriven_job_id}")
-    command = workflow_retry_command(outcome.flow_id, outcome.step_key)
+    command = _workflow_retry_hint(outcome.flow_id, outcome.step_key, pg_provider_ref)
     if command is not None:
         cells.append(f"next: {command}")
     elif outcome.step_key is not None:
         cells.append(f"step {outcome.step_key}")
     return "  ".join(cells)
+
+
+def _workflow_retry_hint(
+    flow_id: str | None, step_key: str | None, pg_provider_ref: str | None = None
+) -> str | None:
+    """The copy-pastable workflow-retry remedy, carrying the active provider.
+
+    The command shape stays the CLI-agnostic
+    :func:`taskq.dlq.workflow_retry_command`; this appends the command's
+    effective ``--pg-credential-provider`` so the retried workflow resolves
+    the same credential path the redrive did, instead of whatever the
+    operator's next shell happens to select.
+    """
+    command = workflow_retry_command(flow_id, step_key)
+    if command is None:
+        return None
+    return append_shell_option(command, PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref)
 
 
 def _redrive_document(outcomes: Sequence[RedriveOutcome], *, dry_run: bool) -> dict[str, object]:
@@ -328,7 +350,13 @@ def _redrive_document(outcomes: Sequence[RedriveOutcome], *, dry_run: bool) -> d
     return {"dry_run": dry_run, "outcomes": rows}
 
 
-def _blocked_line(blocked: Sequence[RedriveOutcome], *, examined: int, dry_run: bool) -> str:
+def _blocked_line(
+    blocked: Sequence[RedriveOutcome],
+    *,
+    examined: int,
+    dry_run: bool,
+    pg_provider_ref: str | None = None,
+) -> str:
     """The one stderr line a blocked run ends with, naming every remedy."""
     counts = Counter(outcome.status for outcome in blocked)
     detail = ", ".join(f"{status} {count}" for status, count in sorted(counts.items()))
@@ -338,7 +366,8 @@ def _blocked_line(blocked: Sequence[RedriveOutcome], *, examined: int, dry_run: 
         {
             command
             for command in (
-                workflow_retry_command(outcome.flow_id, outcome.step_key) for outcome in blocked
+                _workflow_retry_hint(outcome.flow_id, outcome.step_key, pg_provider_ref)
+                for outcome in blocked
             )
             if command is not None
         }
@@ -378,7 +407,7 @@ def _next_page_command(
 
     A cursor is only meaningful against the filter set that produced it, so
     the hint repeats the flags instead of leaving the operator to re-derive
-    them. An explicit provider flag must survive too: the next invocation
+    them. The selected provider ref must survive too: the next invocation
     otherwise falls back to whatever the environment happens to select. The
     cursor itself carries ``|``, which the shell would read as a pipe, hence
     the quoting.
@@ -389,7 +418,7 @@ def _next_page_command(
         if value is not None:
             parts.extend((spec.flag, shlex.quote(str(value))))
     if pg_provider_ref is not None:
-        parts.extend(("--pg-credential-provider", shlex.quote(pg_provider_ref)))
+        parts.extend((PG_CREDENTIAL_PROVIDER_FLAG, shlex.quote(pg_provider_ref)))
     parts.extend(("--limit", str(limit), "--cursor", shlex.quote(cursor)))
     return " ".join(parts)
 
@@ -463,7 +492,7 @@ async def _list(
             filters,
             limit=limit,
             cursor=page.next_cursor,
-            pg_provider_ref=pg_provider_ref,
+            pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
         )
         typer.echo(f"next page: {next_command}")
 
@@ -512,11 +541,11 @@ async def _show(
             }
         )
         return
-    _render_entry(entry)
+    _render_entry(entry, resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider))
     _render_source(row)
 
 
-def _render_entry(entry: DeadLetterEntry) -> None:
+def _render_entry(entry: DeadLetterEntry, pg_provider_ref: str | None = None) -> None:
     typer.echo(f"dead_letter_id: {entry.dead_letter_id}")
     typer.echo(f"state: {entry.state}")
     typer.echo(f"dlq_reason: {entry.dlq_reason}")
@@ -534,7 +563,7 @@ def _render_entry(entry: DeadLetterEntry) -> None:
     typer.echo(f"has_batch_id: {'yes' if entry.has_batch_id else 'no'}")
     typer.echo(f"flow_id: {entry.flow_id or '(none)'}")
     typer.echo(f"step_key: {entry.step_key or '(none)'}")
-    workflow_retry = workflow_retry_command(entry.flow_id, entry.step_key)
+    workflow_retry = _workflow_retry_hint(entry.flow_id, entry.step_key, pg_provider_ref)
     if workflow_retry is not None:
         typer.echo(f"workflow_retry: {workflow_retry}")
     typer.echo(f"request_id: {entry.request_id or '(none)'}")
@@ -690,12 +719,16 @@ async def _redrive_one(
             max_attempts=max_attempts,
             time_budget=time_budget,
         )
+    effective_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     if json_output:
         _echo_json(_redrive_document([outcome], dry_run=False))
     else:
-        typer.echo(_outcome_line(outcome))
+        typer.echo(_outcome_line(outcome, effective_ref))
     if _blocking(outcome):
-        typer.echo(_blocked_line([outcome], examined=1, dry_run=False), err=True)
+        typer.echo(
+            _blocked_line([outcome], examined=1, dry_run=False, pg_provider_ref=effective_ref),
+            err=True,
+        )
         raise typer.Exit(code=1)
 
 
@@ -721,17 +754,23 @@ async def _redrive_bulk(
             time_budget=time_budget,
             dry_run=dry_run,
         )
-    _report_bulk_redrive(result, json_output=json_output)
+    _report_bulk_redrive(
+        result,
+        json_output=json_output,
+        pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
 
 
-def _report_bulk_redrive(result: RedriveBatchResult, *, json_output: bool) -> None:
+def _report_bulk_redrive(
+    result: RedriveBatchResult, *, json_output: bool, pg_provider_ref: str | None = None
+) -> None:
     if json_output:
         _echo_json(_redrive_document(result.outcomes, dry_run=result.dry_run))
     elif not result.outcomes:
         typer.echo("no open dead letters match")
     else:
         for outcome in result.outcomes:
-            typer.echo(_outcome_line(outcome))
+            typer.echo(_outcome_line(outcome, pg_provider_ref))
         completed = sum(1 for outcome in result.outcomes if outcome.ok)
         previewed = sum(1 for outcome in result.outcomes if outcome.is_preview)
         refused = sum(1 for outcome in result.outcomes if outcome.is_refusal)
@@ -743,7 +782,13 @@ def _report_bulk_redrive(result: RedriveBatchResult, *, json_output: bool) -> No
     blocked = [outcome for outcome in result.outcomes if _blocking(outcome)]
     if blocked:
         typer.echo(
-            _blocked_line(blocked, examined=len(result.outcomes), dry_run=result.dry_run), err=True
+            _blocked_line(
+                blocked,
+                examined=len(result.outcomes),
+                dry_run=result.dry_run,
+                pg_provider_ref=pg_provider_ref,
+            ),
+            err=True,
         )
         raise typer.Exit(code=1)
 

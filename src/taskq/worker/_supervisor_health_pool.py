@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Final
@@ -47,7 +47,12 @@ import asyncpg
 import structlog
 
 from taskq._bounded_open import open_within_connect_budget
-from taskq._close import CLOSE_TIMEOUT_SECS, close_pool_bounded, close_provider_bounded
+from taskq._close import (
+    CLOSE_TIMEOUT_SECS,
+    CloseEventFamily,
+    close_pool_bounded,
+    close_provider_bounded,
+)
 from taskq._forkguard import guarded_connection_class
 from taskq._reaper import reap_cancelled_child
 from taskq._reload_loop import run_reload_schedule
@@ -119,33 +124,11 @@ A supervisor with its own health endpoint deliberately does not load
 supervisor), so this is the narrow set the pool itself needs: the TLS/pooler
 declarations, the statement cache, the connection lifecycle and keepalive,
 and the credential rotation cadence. Everything else keeps the model default.
-Field names, not env names, so the resolution derives the env spelling the
-same way the client's overlay does and a renamed alias cannot silently miss
+Field names, not env names: they are resolved through
+``TaskQSettings.load_with_overrides``, which derives each field's env
+spelling the way ``load()`` does, so a renamed alias cannot silently miss
 this pool.
 """
-
-
-def _settings_overlay(
-    settings_type: type[TaskQSettings], field_names: Iterable[str]
-) -> dict[str, str]:
-    """Resolve selected settings through the ordinary env/.env cascade."""
-    from dotenvmodel.loading import get_env_var_name
-
-    fields = settings_type.get_fields()
-    env_names = [
-        get_env_var_name(field_name, fields[field_name][1].alias, settings_type.env_prefix)
-        for field_name in field_names
-    ]
-    return settings_type.resolve_cascade_values(env_names)
-
-
-def _health_pool_overlay() -> dict[str, str]:
-    """The env/.env-resolved health-pool knobs, as a ``load_from_dict``
-    overlay (the resolution ``WorkerSettings.load()`` applies, one layer of
-    it, in one dotfile pass for the whole listing)."""
-    from taskq.settings import TaskQSettings
-
-    return _settings_overlay(TaskQSettings, _HEALTH_POOL_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,16 +170,15 @@ def _resolve_endpoint(
         # the same env/.env cascade, and the endpoint override is applied
         # before validation so the global mode it replaces need not fit this
         # endpoint.
-        overlay = _health_pool_overlay()
-        overlay["TASKQ_PG_DSN"] = dsn
+        overrides: dict[str, str] = {"pg_dsn": dsn}
         if direct_tls is not None:
-            overlay["TASKQ_PG_DIRECT_TLS"] = str(direct_tls).lower()
+            overrides["pg_direct_tls"] = str(direct_tls).lower()
         if provider_ref == USE_STATIC_CREDENTIALS_REF:
             # The literal sentinel is the one ref allowed to keep a pinned
             # pool floor. Apply it before validation so a deployment-wide
             # provider cannot reject this deliberately static split endpoint.
-            overlay["TASKQ_PG_CREDENTIAL_PROVIDER"] = USE_STATIC_CREDENTIALS_REF
-        settings = TaskQSettings.load_from_dict(overlay)
+            overrides["pg_credential_provider"] = USE_STATIC_CREDENTIALS_REF
+        settings = TaskQSettings.load_with_overrides(overrides, field_names=_HEALTH_POOL_FIELDS)
         resolved_dsn = dsn
         resolved_direct_tls = settings.pg_direct_tls
     else:
@@ -204,9 +186,9 @@ def _resolve_endpoint(
             # Same ordering as the explicit-endpoint arm, without weakening
             # WorkerSettings' unrelated validation: resolve its full cascade,
             # then replace only the auth ref the supervisor overrides.
-            overlay = _settings_overlay(WorkerSettings, WorkerSettings.get_fields())
-            overlay["TASKQ_PG_CREDENTIAL_PROVIDER"] = USE_STATIC_CREDENTIALS_REF
-            settings = WorkerSettings.load_from_dict(overlay)
+            settings = WorkerSettings.load_with_overrides(
+                {"pg_credential_provider": USE_STATIC_CREDENTIALS_REF}
+            )
         else:
             settings = WorkerSettings.load()
         resolved_dsn = str(settings.resolved_pg_dsn_direct)
@@ -332,8 +314,14 @@ async def _probe_health_pool(pool: asyncpg.Pool, *, settings: TaskQSettings) -> 
         ) from exc
 
 
-async def _discard_pool(pool: asyncpg.Pool) -> None:
+async def _discard_pool(pool: asyncpg.Pool, *, family: CloseEventFamily = "teardown") -> None:
     """Close a pool that was never published, or has just been displaced.
+
+    *family* selects the log-event family: the default ``teardown`` marks a
+    refused replacement that never served traffic, while ``drain`` marks a
+    displaced live pool - a credential-rotation drain, which an operator
+    must be able to tell apart from final shutdown in log alerts (a wedged
+    drain pages as ``pool-drain-timeout-terminating``, not as teardown).
 
     Held against cancellation: a rotation cancelled mid-drain would otherwise
     leave a pool that no reference can reach and nothing will ever close. The
@@ -341,7 +329,9 @@ async def _discard_pool(pool: asyncpg.Pool) -> None:
     bound. The caller is the one exception: :meth:`SupervisorHealthPool.aclose`
     is already running on a held task.
     """
-    await shield_until_complete(close_pool_bounded(pool, _POOL_LABEL, CLOSE_TIMEOUT_SECS))
+    await shield_until_complete(
+        close_pool_bounded(pool, _POOL_LABEL, CLOSE_TIMEOUT_SECS, family=family)
+    )
 
 
 class SupervisorHealthPool:
@@ -429,7 +419,9 @@ class SupervisorHealthPool:
         replacement = await self._build_pool()
         displaced, self._pool = self._pool, replacement
         if displaced is not None:
-            await _discard_pool(displaced)
+            # The displaced pool served traffic; its close is a rotation
+            # drain, not final teardown, and must log as one.
+            await _discard_pool(displaced, family="drain")
 
     def _start_rotation(self) -> None:
         """Arm the schedule and trigger-driven rebuild of this pool.

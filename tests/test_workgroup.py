@@ -16,6 +16,7 @@ import asyncpg
 import pytest
 import structlog.testing
 
+from taskq.testing.assertions import wait_for_condition
 from taskq.worker.workgroup import (
     SupervisorConfig,
     WorkerHealthConfig,
@@ -462,6 +463,63 @@ async def test_run_forever_except_star_cleanup() -> None:
         assert failures[0]["error"] == "simulated liveness-monitor failure"
 
 
+@pytest.mark.asyncio
+async def test_run_forever_background_failure_logs_error_type_and_exc_info() -> None:
+    """A background failure with an empty message (such as ``TimeoutError()``)
+    must still identify the exception type and attach ``exc_info`` before
+    tearing down the workgroup."""
+    import structlog
+
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(shutdown_grace=1.0),
+        workers=[_make_spec(name="w1")],
+    )
+
+    fake_proc = FakeProcess(returncode=None)
+    spawned = asyncio.Event()
+    exit_processed = asyncio.Event()
+    raised = TimeoutError()
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        spawned.set()
+        return fake_proc
+
+    async def exploding_handle_child_exit(
+        child: _ChildState,
+        actors: str,
+        wg_instance: UUID,
+        scfg: SupervisorConfig,
+        shutting_down: asyncio.Event,
+    ) -> float | None:
+        exit_processed.set()
+        raise raised
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as mock_loop,
+        patch("taskq.worker.workgroup._handle_child_exit", side_effect=exploding_handle_child_exit),
+    ):
+        mock_loop.return_value.add_signal_handler = MagicMock()
+
+        from taskq.worker.workgroup import run_forever
+
+        with structlog.testing.capture_logs() as captured:
+            task = asyncio.create_task(run_forever(Path("/tmp/fake_timeout.toml")))
+            await asyncio.wait_for(spawned.wait(), timeout=5.0)
+            fake_proc._returncode = 1
+            await asyncio.wait_for(exit_processed.wait(), timeout=5.0)
+            await asyncio.wait_for(task, timeout=5.0)
+
+    failures = [e for e in captured if e["event"] == "workgroup-background-task-failed"]
+    assert failures, "the background task failure was not logged by the except* handler"
+    record = failures[0]
+    assert record["error"] == ""
+    assert record.get("error_type") == "TimeoutError"
+    assert record.get("exc_info") is raised
+
+
 # ── Config parsing: from_toml / load_workgroup_config ───────────────
 
 
@@ -583,6 +641,95 @@ def test_from_toml_invalid_queues_type(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="queues"):
         toml = 'actors = "myapp:reg"\n[[workers]]\nname = "w"\nqueues = "not_a_list"\n'
         load_workgroup_config(_write_toml(tmp_path, toml))
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "typo_key"),
+    [
+        pytest.param(
+            'actors = "myapp:reg"\n[supervisr]\nshutdown_grace = 30.0\n[[workers]]\nname = "api"\n',
+            "supervisr",
+            id="top-level",
+        ),
+        pytest.param(
+            'actors = "myapp:reg"\n'
+            "[supervisor]\n"
+            'health_pg_credential_provder = "infra.auth:provider"\n'
+            "[[workers]]\n"
+            'name = "api"\n',
+            "health_pg_credential_provder",
+            id="supervisor",
+        ),
+        pytest.param(
+            'actors = "myapp:reg"\n'
+            "[defaults]\n"
+            'pg_credential_provder = "infra.auth:provider"\n'
+            "[[workers]]\n"
+            'name = "api"\n',
+            "pg_credential_provder",
+            id="defaults",
+        ),
+        pytest.param(
+            'actors = "myapp:reg"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'redis_credential_provder = "infra.auth:provider"\n',
+            "redis_credential_provder",
+            id="worker",
+        ),
+        pytest.param(
+            'actors = "myapp:reg"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            "[workers.health]\n"
+            "enabled = true\n"
+            "check_intervl = 5\n",
+            "check_intervl",
+            id="health",
+        ),
+    ],
+)
+def test_from_toml_warns_on_unknown_keys_across_tables(
+    tmp_path: Path, toml_body: str, typo_key: str
+) -> None:
+    """Unknown keys in supervisor, defaults, worker, and health tables must not
+    disappear silently: loading remains non-breaking but emits a warning naming
+    the unrecognized key."""
+    import structlog.testing
+
+    path = _write_toml(tmp_path, toml_body)
+    with structlog.testing.capture_logs() as captured:
+        cfg = WorkgroupConfig.from_toml(path)
+
+    assert len(cfg.workers) == 1
+    warnings = [e for e in captured if e.get("log_level") == "warning"]
+    assert any(typo_key in repr(e) for e in warnings), (
+        f"expected warning naming {typo_key!r}, got {warnings!r}"
+    )
+
+
+def test_from_toml_unknown_key_warning_names_the_offending_worker(tmp_path: Path) -> None:
+    """In a multi-worker config the warning names the worker whose table
+    carries the typo, not its clean sibling, and carries the entry on the
+    config for a readable surface to print."""
+    import structlog.testing
+
+    toml = (
+        'actors = "myapp:reg"\n'
+        "[[workers]]\n"
+        'name = "clean"\n'
+        "[[workers]]\n"
+        'name = "typo"\n'
+        'pg_credential_provder = "infra.auth:provider"\n'
+    )
+    with structlog.testing.capture_logs() as captured:
+        cfg = WorkgroupConfig.from_toml(_write_toml(tmp_path, toml))
+
+    warnings = [e for e in captured if e.get("event") == "workgroup.unknown_config_keys"]
+    assert len(warnings) == 1
+    assert warnings[0]["section"] == "worker['typo']"
+    assert warnings[0]["keys"] == ["pg_credential_provder"]
+    assert cfg.unknown_config_keys == (("worker['typo']", ("pg_credential_provder",)),)
 
 
 # ── _validate_config error paths ────────────────────────────────────
@@ -1212,6 +1359,103 @@ async def test_run_forever_sighup_rotates_its_health_pool_and_still_forwards_to_
     assert pools[-1].closed is True, "the live pool was never closed at shutdown"
     ready = next(e for e in captured if e["event"] == "workgroup.health_pool_ready")
     assert ready["provider_backed"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_forever_health_loop_reads_the_supervisor_schema_and_the_rotated_pool(
+    _health_pool_provider: HealthProviderDouble,
+) -> None:
+    """Every health check carries the supervisor's own ``health_pg_schema``
+    (distinct from the workers' default) and re-resolves the live pool, so a
+    SIGHUP rotation moves the checks onto the replacement generation without
+    a gap or a stale capture.
+
+    Driven through the real ``run_forever``: the recorded ``(pool, schema)``
+    pairs are what the production health loop actually forwarded to
+    ``_child_health_check``, before and after the rotation.
+    """
+    config = _make_health_enabled_config()
+    config.supervisor.health_pg_schema = "health_checks"
+    config.supervisor.health_pg_credential_provider = _HEALTH_POOL_PROVIDER_REF
+    fake_proc = FakeProcess(returncode=None)
+    signal_handlers: dict[int, Any] = {}
+    pools: list[HealthPoolDouble] = []
+    checks: list[tuple[HealthPoolDouble, str]] = []
+    first_check = asyncio.Event()
+    rotated_check = asyncio.Event()
+    rotated_index: int | None = None
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        return fake_proc
+
+    async def recording_create_pool(*args: Any, **kwargs: Any) -> HealthPoolDouble:
+        pool = HealthPoolDouble()
+        pools.append(pool)
+        return pool
+
+    async def recording_health_check(
+        child: Any, pool: HealthPoolDouble, schema: str, *_args: Any
+    ) -> bool:
+        nonlocal rotated_index
+        checks.append((pool, schema))
+        if pool is pools[0]:
+            first_check.set()
+        else:
+            if rotated_index is None:
+                rotated_index = len(checks) - 1
+            rotated_check.set()
+        return True
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+
+    real_loop = asyncio.get_running_loop()
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+        patch("taskq.worker._supervisor_health_pool.asyncpg.create_pool", recording_create_pool),
+        patch("taskq.worker.workgroup._child_health_check", recording_health_check),
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        # The condition-wait helper reads the running loop's monotonic clock;
+        # wire the double to the real one so its deadline is a real instant.
+        loop_mock.return_value.time = real_loop.time
+
+        from taskq.worker.workgroup import run_forever
+
+        task = asyncio.create_task(run_forever(Path("/tmp/fake_wg_health_schema.toml")))
+        try:
+            await asyncio.wait_for(first_check.wait(), timeout=5.0)
+
+            signal_handlers[signal.SIGHUP]()
+
+            await wait_for_condition(
+                lambda: len(pools) > 1 and pools[0].closed,
+                description="the rotation to drain the displaced pool",
+            )
+            await asyncio.wait_for(rotated_check.wait(), timeout=5.0)
+
+            signal_handlers[signal.SIGTERM]()
+            await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    assert rotated_index is not None, "no health check ran on the rotated pool"
+    schemas = {schema for _, schema in checks}
+    assert schemas == {"health_checks"}, (
+        f"the health loop must read the supervisor's schema, got {schemas}"
+    )
+    before_rotation = checks[:rotated_index]
+    after_rotation = checks[rotated_index:]
+    assert before_rotation and all(pool is pools[0] for pool, _ in before_rotation)
+    assert after_rotation and all(pool is pools[1] for pool, _ in after_rotation), (
+        "a post-rotation check still ran on the displaced pool"
+    )
 
 
 @pytest.mark.asyncio

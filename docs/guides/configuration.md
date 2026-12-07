@@ -4,6 +4,8 @@
 
 All TaskQ configuration is provided through `TASKQ_*` environment variables, loaded via `dotenvmodel`. TaskQ never reads raw `os.environ`; use `TaskQSettings.load()` for all commands, or `WorkerSettings.load()` for worker processes.
 
+TaskQ's own surfaces that apply an explicit value on top of the cascade (a CLI flag, the workgroup supervisor's health-endpoint override) load through `TaskQSettings.load_with_overrides()`: it resolves the ordinary env/`.env` cascade, then applies the override under the env-var spelling the model itself derives for that field, and raises `ValueError` on a field name the model does not have (an override dotenvmodel would otherwise silently drop). An embedding application with its own overlays should use it too, rather than re-deriving the env-var names by hand.
+
 There are two settings classes:
 
 - **`TaskQSettings`**: base class; applies to every command (`worker`, `migrate`, `ui serve`, `health`).

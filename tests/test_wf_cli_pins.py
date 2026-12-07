@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import enum
 import json
+import shlex
 import sys
 import types
 from asyncio import to_thread
@@ -720,6 +721,87 @@ def test_stuck_lines_name_the_remedy_and_the_source() -> None:
 
     # A live row is not a finding.
     assert stuck_lines(FlowNodeRow(step_key="ok", status="running"), "r-1") == []
+
+
+def test_status_remedies_repeat_the_commands_credential_provider() -> None:
+    """A pasted remedy re-selects the provider the status command used.
+
+    The held row's resolve, the failed row's retry, the running face's lease
+    check, and the stranded-run cancel all carry the active
+    ``--pg-credential-provider`` (shell-quoted), as does ``flows holds``; with
+    no selection they stay the bare commands, so the static-DSN path is
+    unchanged.
+    """
+    provider_ref = "myapp.auth:provider$1"
+    quoted = shlex.quote(provider_ref)
+
+    held = "\n".join(stuck_lines(_held_row(), "r-1", pg_provider_ref=provider_ref))
+    assert (
+        f"remedy: taskq flows resolve h-1 '<decision json>' --pg-credential-provider {quoted}"
+    ) in held
+
+    report = "\n".join(
+        format_flow_status(
+            run_id="r-1",
+            workflow="wf",
+            root_status="running",
+            nodes=[
+                FlowNodeRow(
+                    step_key="ship",
+                    status="failed",
+                    error_class="ValueError",
+                    error_message="boom",
+                    max_attempts=3,
+                    attempt=1,
+                )
+            ],
+            pg_provider_ref=provider_ref,
+        )
+    )
+    assert f"remedy: taskq flows retry r-1 ship --pg-credential-provider {quoted}" in report
+
+    running = "\n".join(
+        format_flow_status(
+            run_id="r-1",
+            workflow="wf",
+            root_status="running",
+            nodes=[
+                FlowNodeRow(
+                    step_key="hang",
+                    status="running",
+                    started_at=datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
+                    job_id="job-1",
+                )
+            ],
+            now=datetime(2026, 1, 1, 12, 5, 0, tzinfo=UTC),
+            pg_provider_ref=provider_ref,
+        )
+    )
+    assert f"taskq job show job-1 --pg-credential-provider {quoted}" in running
+    assert f"taskq job events job-1 --pg-credential-provider {quoted}" in running
+
+    stranded = "\n".join(
+        format_flow_status(
+            run_id="r-1",
+            workflow="wf",
+            root_status="running",
+            nodes=[FlowNodeRow(step_key="orphan", status="pending")],
+            registry_node_keys=[],
+            pg_provider_ref=provider_ref,
+        )
+    )
+    assert f"taskq flows cancel <run_id> --pg-credential-provider {quoted}" in stranded
+
+    hold = _held_row().hold
+    assert hold is not None
+    holds = "\n".join(format_holds([hold], run_id="r-1", pg_provider_ref=provider_ref))
+    assert (
+        f"remedy: taskq flows resolve h-1 '<decision json>' --pg-credential-provider {quoted}"
+    ) in holds
+
+    plain = "\n".join(stuck_lines(_held_row(), "r-1"))
+    assert "--pg-credential-provider" not in plain
+    assert "--pg-credential-provider" not in "\n".join(format_holds([hold]))
 
 
 def test_post_barrier_flow_dead_advice_matches_whether_retry_can_apply() -> None:

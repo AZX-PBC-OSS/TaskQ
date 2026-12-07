@@ -60,13 +60,14 @@ lease the provider granted (``PgCredential.lease_duration``) at
 :data:`LEASE_RELOAD_FRACTION` of the TTL, so a pair is replaced with a
 full half-life to spare. Every pool builder records the leases it is
 issued on its schedule, and every consumer that rebuilds pools (the
-worker, ``taskq ui serve``, :class:`taskq.TaskQ`) reads the interval
-from it.
+worker, ``taskq ui serve``, :class:`taskq.TaskQ`, and the workgroup
+supervisor's health pool) reads the interval from it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
@@ -296,6 +297,13 @@ USE_STATIC_CREDENTIALS_REF: Final[str] = _USE_STATIC_CREDENTIALS_REF
 
 _PROVIDER_REF_EXAMPLE: Final[str] = "myapp.auth:make_provider"
 
+_SYNCHRONOUS_FACTORY_GUIDANCE: Final[str] = (
+    "provider factories must be synchronous zero-arg callables: credentials "
+    "resolve during synchronous startup, where an async factory cannot be "
+    "awaited. Return the provider instance from a plain `def` factory, see "
+    "docs/guides/managed-identities.md."
+)
+
 
 class CredentialProviderResolutionError(ValueError):
     """A credential-provider reference that cannot be used safely.
@@ -389,8 +397,13 @@ def _resolve_credential_provider(
 ) -> object | None:
     """Shared implementation of the two public resolvers.
 
-    *method* is the protocol method the resolved object must implement, and
-    *service* is the field the static-credentials warning reports.
+    *method* is the async protocol method the resolved object must
+    implement, and *service* is the field the static-credentials warning
+    reports. Resolution is synchronous startup work, so a factory must be
+    synchronous too: an ``async def`` factory cannot be awaited here (no
+    event loop exists yet), and calling one anyway would leave its
+    coroutine to be garbage-collected with a ``RuntimeWarning`` - the real
+    misconfiguration buried under the noise.
     """
     try:
         obj: object = resolve_ref(ref, example=_PROVIDER_REF_EXAMPLE)
@@ -405,6 +418,10 @@ def _resolve_credential_provider(
         # Dynamic dispatch at the configuration boundary: the class or
         # zero-arg factory shape is proven callable above, and its result is
         # protocol-checked below.
+        if inspect.iscoroutinefunction(obj):
+            raise CredentialProviderResolutionError(
+                f"{ref} is an async factory; {_SYNCHRONOUS_FACTORY_GUIDANCE}"
+            )
         factory = cast("Callable[[], object]", obj)
         try:
             obj = factory()
@@ -415,6 +432,19 @@ def _resolve_credential_provider(
         if obj is USE_STATIC_CREDENTIALS:
             _warn_static_credentials(service, ref)
             return None
+        if inspect.isawaitable(obj):
+            # Close the coroutine instead of leaving it for the garbage
+            # collector to warn about. Callable-instance async factories
+            # (``async def __call__``) land here rather than at the
+            # iscoroutinefunction gate, which does not see through
+            # ``__call__``.
+            awaitable_kind = type(obj).__name__
+            if isinstance(obj, CoroutineType):
+                obj.close()
+            raise CredentialProviderResolutionError(
+                f"the factory at {ref} returned an awaitable "
+                f"({awaitable_kind}); {_SYNCHRONOUS_FACTORY_GUIDANCE}"
+            )
 
     if obj is None:
         raise CredentialProviderResolutionError(
@@ -423,7 +453,7 @@ def _resolve_credential_provider(
             f"Return the provider, or name {USE_STATIC_CREDENTIALS_REF} to select static "
             f"credentials deliberately."
         )
-    if not callable(getattr(obj, method, None)):
+    if not inspect.iscoroutinefunction(getattr(obj, method, None)):
         raise CredentialProviderResolutionError(
             f"{ref} resolved to {type(obj).__name__}, which does not implement async "
             f"{method}(). Provide a credential provider instance, a zero-arg factory "

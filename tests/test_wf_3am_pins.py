@@ -301,6 +301,37 @@ def test_job_show_names_the_lapsed_lease(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "reclaim" in out
 
 
+def test_job_show_lease_remedy_preserves_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The job-events command named by a lapsed lease keeps the selected auth."""
+    _patch_db(
+        monkeypatch,
+        _job_row(
+            locked_by_worker=uuid.UUID(int=1),
+            last_heartbeat_at="2026-01-01 00:00:30+00:00",
+            lock_expires_at="2026-01-01 00:01:30+00:00",
+        ),
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "job",
+            "show",
+            _JOB_ID,
+            "--pg-credential-provider",
+            "taskq.auth:USE_STATIC_CREDENTIALS",
+        ],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert (
+        f"Confirm the death: taskq job events {_JOB_ID} "
+        "--pg-credential-provider taskq.auth:USE_STATIC_CREDENTIALS"
+    ) in plain_cli_output(result.output)
+
+
 def test_job_show_names_a_fresh_lease_as_held(monkeypatch: pytest.MonkeyPatch) -> None:
     """A running row with a LIVE lease reads as held — the same face,
     the opposite verdict (the distinction is the point)."""

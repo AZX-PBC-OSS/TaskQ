@@ -61,6 +61,7 @@ import time
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
@@ -70,7 +71,7 @@ import asyncpg
 import structlog
 
 from taskq._ids import new_uuid
-from taskq._reaper import reap_cancelled_child
+from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
 from taskq._shield import shield_until_complete
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
@@ -256,29 +257,86 @@ class WorkerSpec:
         return args
 
 
+#: Accepted TOML keys per table, derived from the dataclasses that own each
+#: table so a field added to a config dataclass is accepted in TOML the same
+#: day. The top-level set stays explicit: it is the TOML surface, not the
+#: ``WorkgroupConfig`` dataclass surface (which carries internal fields like
+#: ``unknown_config_keys`` no TOML file may name).
+_SUPERVISOR_TABLE_KEYS: frozenset[str] = frozenset(
+    f.name for f in dataclass_fields(SupervisorConfig)
+)
+_WORKER_TABLE_KEYS: frozenset[str] = frozenset(f.name for f in dataclass_fields(WorkerSpec))
+_WORKER_HEALTH_TABLE_KEYS: frozenset[str] = frozenset(
+    f.name for f in dataclass_fields(WorkerHealthConfig)
+)
+#: ``[defaults]`` holds the inheritable ``WorkerSpec`` fields; the worker's
+#: own identity (``name``) and its nested table (``health``) are not
+#: inheritable.
+_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - {"name", "health"}
+_TOP_LEVEL_TABLE_KEYS: frozenset[str] = frozenset({"actors", "defaults", "supervisor", "workers"})
+
+
+def _collect_unknown_keys(
+    found: list[tuple[str, tuple[str, ...]]],
+    table: Mapping[str, Any],
+    accepted: frozenset[str],
+    section: str,
+) -> None:
+    """Record *table*'s keys outside *accepted*, under *section*.
+
+    The accepted set and the section label are named per call site so a
+    warning names exactly where a typo lives (``worker['api'].health``),
+    not just that one exists somewhere in the file.
+    """
+    unknown = tuple(sorted(key for key in table if key not in accepted))
+    if unknown:
+        found.append((section, unknown))
+
+
 @dataclass(slots=True)
 class WorkgroupConfig:
-    """Top-level workgroup configuration loaded from TOML."""
+    """Top-level workgroup configuration loaded from TOML.
+
+    ``unknown_config_keys`` carries what :meth:`from_toml` detected but did
+    not recognise: one ``(section, keys)`` pair per table with unknown keys,
+    so a consumer that owns a readable surface (``workgroup validate``)
+    can surface them without re-parsing the file. Empty for a
+    hand-constructed config, and loading stays non-breaking - unknown keys
+    warn, they never refuse.
+    """
 
     actors: str
     supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
     workers: list[WorkerSpec] = field(default_factory=list[WorkerSpec])
     defaults: dict[str, Any] = field(default_factory=dict[str, Any])
+    unknown_config_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def from_toml(cls, path: Path) -> WorkgroupConfig:
-        """Load and validate the workgroup TOML configuration."""
+        """Load and validate the workgroup TOML configuration.
+
+        Unknown keys are a warning, never a refusal: a config written for a
+        newer TaskQ must still start, and a typo'd key (``check_intervl``)
+        must not vanish silently when it reads as configured. The warning
+        names the table and its unknown key(s) so the operator can find the
+        typo, and :attr:`unknown_config_keys` carries the same entries for
+        ``workgroup validate`` to print.
+        """
         raw: dict[str, Any] = tomllib.loads(path.read_text())
+        unknown_keys: list[tuple[str, tuple[str, ...]]] = []
 
         actors: Any = raw.get("actors")
         if not actors or not isinstance(actors, str):
             raise ValueError("workgroup config must define 'actors' (str)")
         if ":" not in actors:
             raise ValueError(f"actors must be module:attr syntax, got {actors!r}")
+        _collect_unknown_keys(unknown_keys, raw, _TOP_LEVEL_TABLE_KEYS, "top-level")
 
         defaults: dict[str, Any] = dict(raw.get("defaults", {}))
+        _collect_unknown_keys(unknown_keys, defaults, _DEFAULTS_TABLE_KEYS, "defaults")
 
         sup_raw: dict[str, Any] = raw.get("supervisor", {})
+        _collect_unknown_keys(unknown_keys, sup_raw, _SUPERVISOR_TABLE_KEYS, "supervisor")
         supervisor = SupervisorConfig(
             shutdown_grace=float(sup_raw.get("shutdown_grace", DEFAULT_SHUTDOWN_GRACE_SECS)),
             backoff_initial=float(sup_raw.get("backoff_initial", 0.5)),
@@ -309,8 +367,12 @@ class WorkgroupConfig:
             if name in names:
                 raise ValueError(f"duplicate worker name: {name!r}")
             names.add(name)
+            _collect_unknown_keys(unknown_keys, w, _WORKER_TABLE_KEYS, f"worker[{name!r}]")
 
             health_raw: dict[str, Any] = w.get("health", {})
+            _collect_unknown_keys(
+                unknown_keys, health_raw, _WORKER_HEALTH_TABLE_KEYS, f"worker[{name!r}].health"
+            )
             health = WorkerHealthConfig(
                 enabled=bool(health_raw.get("enabled", False)),
                 check_interval=float(health_raw.get("check_interval", 15.0)),
@@ -349,7 +411,21 @@ class WorkgroupConfig:
                 )
             )
 
-        cfg = cls(actors=actors, supervisor=supervisor, workers=workers, defaults=defaults)
+        cfg = cls(
+            actors=actors,
+            supervisor=supervisor,
+            workers=workers,
+            defaults=defaults,
+            unknown_config_keys=tuple(unknown_keys),
+        )
+        for section, keys in unknown_keys:
+            logger.warning(
+                "workgroup.unknown_config_keys",
+                section=section,
+                keys=list(keys),
+                note="unknown config keys are ignored; a typo'd key reads as configured "
+                "but never reaches the setting it resembles",
+            )
         _validate_config(cfg)
         return cfg
 
@@ -1072,18 +1148,10 @@ async def _delay_then_respawn(
         await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
     finally:
         # Cancellation of the respawn must also reap its two waiter tasks;
-        # otherwise a delayed spawn leaves a sleeper behind on the loop.
-        pending = [task for task in waiters if not task.done()]
-        for task in pending:
-            task.cancel()
-        own: asyncio.CancelledError | None = None
-        for task in pending:
-            try:
-                await reap_cancelled_child(task)
-            except asyncio.CancelledError as exc:
-                own = exc
-        if own is not None:
-            raise own
+        # otherwise a delayed spawn leaves a sleeper behind on the loop. The
+        # shared reaper preserves this task's own cancellation, sequenced
+        # after both waiters are settled.
+        await cancel_and_reap_tasks(waiters)
     if shutting_down.is_set():
         return
     async with child.restart_lock:
@@ -1507,7 +1575,12 @@ async def _supervise(
                 await shutting_down.wait()
         except* Exception as eg:
             for exc in eg.exceptions:
-                logger.error("workgroup-background-task-failed", error=str(exc))
+                logger.error(
+                    "workgroup-background-task-failed",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    exc_info=exc,
+                )
             # Reset child state to a safe baseline before shutdown.
             for child in children.values():
                 async with child.restart_lock:

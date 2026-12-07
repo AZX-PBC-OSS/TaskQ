@@ -483,6 +483,54 @@ async def test_reload_trigger_publishes_the_replacement_and_closes_the_displaced
 
 
 @pytest.mark.asyncio
+async def test_rotation_drain_emits_drain_lifecycle_events_distinct_from_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Displacing a live pool during rotation logs the ``drain`` event family
+    (``pool-draining``, and ``pool-drain-timeout-terminating`` on timeout rather
+    than ``pool-teardown-close-timeout-terminating``)."""
+    import taskq.worker._supervisor_health_pool as health_pool_mod
+
+    monkeypatch.setattr(health_pool_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    health_pool, recorder = await _open_health_pool(monkeypatch, provider_ref=_SUPERVISOR_REF)
+    try:
+        first = recorder.pools[0]
+        with structlog.testing.capture_logs() as captured:
+            health_pool.request_reload()
+            await wait_for_condition(
+                lambda: len(recorder.pools) == 2 and first.closed,
+                description="the rotation to drain the displaced pool",
+            )
+
+        draining = [e for e in captured if e["event"] == "pool-draining"]
+        assert len(draining) == 1
+        assert draining[0]["pool"] == "workgroup-health"
+
+        # A hung drain on the next rotation must classify as a drain timeout,
+        # not a final-shutdown teardown timeout.
+        second = recorder.pools[1]
+        second.close_wait.clear()
+        with structlog.testing.capture_logs() as timeout_logs:
+            health_pool.request_reload()
+            await wait_for_condition(
+                lambda: len(recorder.pools) == 3 and second.terminated,
+                description="the hung displaced pool to be terminated after drain timeout",
+            )
+
+        assert any(
+            e["event"] == "pool-drain-timeout-terminating" and e["pool"] == "workgroup-health"
+            for e in timeout_logs
+        ), f"expected pool-drain-timeout-terminating, got {[e['event'] for e in timeout_logs]}"
+        assert not any(
+            e["event"] == "pool-teardown-close-timeout-terminating" for e in timeout_logs
+        )
+    finally:
+        for pool in recorder.pools:
+            pool.close_wait.set()
+        await health_pool.aclose()
+
+
+@pytest.mark.asyncio
 async def test_lease_schedule_rotates_the_health_pool_without_a_signal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -597,6 +645,9 @@ async def test_failed_replacement_capability_check_closes_only_the_refused_pool(
         assert replacement.closed is True
         assert health_pool.pool is first
         assert first.closed is False
+        assert not any(e["event"] == "pool-draining" for e in captured), (
+            "a refused replacement never served traffic and must not be logged as a live-pool drain"
+        )
     finally:
         await health_pool.aclose()
 

@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
@@ -1046,6 +1046,51 @@ class TaskQSettings(DotEnvConfig):
             )
         finally:
             dotenv_logger.removeFilter(no_env_files)
+
+    @classmethod
+    def load_with_overrides(
+        cls,
+        overrides: Mapping[str, str],
+        *,
+        field_names: Iterable[str] | None = None,
+    ) -> Self:
+        """Load settings with explicit field values applied before validation.
+
+        *overrides* maps settings **field names** (``pg_dsn``) to raw string
+        values. Each is applied under the env-var spelling :meth:`load`
+        itself derives for that field, so a renamed alias or env prefix
+        cannot silently drop it - dotenvmodel's ``load_from_dict`` ignores
+        unknown keys, which is exactly how a mis-derived override would
+        vanish. Unknown field names, in *overrides* or *field_names*, raise
+        :class:`ValueError` naming them for the same reason.
+
+        *field_names* narrows the env/``.env`` cascade resolution to the
+        listed fields (all of ``cls``'s fields when omitted). A caller that
+        must not fail on settings it never reads (a supervisor that must
+        not fail on a worker-only field) resolves only what it consumes; an
+        *overrides* key may still name a field outside *field_names* when
+        it is a valid field of ``cls``.
+
+        With no overrides and no *field_names*, this is plain
+        :meth:`load`: the ordinary cascade, validated in full.
+        """
+        if not overrides and field_names is None:
+            return cls.load()
+        from dotenvmodel.loading import get_env_var_name
+
+        fields = cls.get_fields()
+        selected = list(fields) if field_names is None else list(field_names)
+        unknown = sorted({name for name in (*selected, *overrides) if name not in fields})
+        if unknown:
+            raise ValueError(f"unknown settings field(s): {', '.join(unknown)}")
+        env_names = [
+            get_env_var_name(name, fields[name][1].alias, cls.env_prefix) for name in selected
+        ]
+        overlay = cls.resolve_cascade_values(env_names)
+        for field_name, value in overrides.items():
+            env_name = get_env_var_name(field_name, fields[field_name][1].alias, cls.env_prefix)
+            overlay[env_name] = value
+        return cls.load_from_dict(overlay)
 
     @classmethod
     def resolve_cascade_values(cls, env_var_names: Iterable[str]) -> dict[str, str]:

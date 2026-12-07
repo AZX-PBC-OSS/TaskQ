@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import inspect
 import logging as logging_module
 import os
 import ssl as ssl_module
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -264,6 +266,38 @@ class _SentinelEqualityProvider:
 _SENTINEL_EQUALITY_PROVIDER = _SentinelEqualityProvider()
 
 
+class _SyncMethodProvider:
+    """A misconfigured provider whose credential methods are synchronous."""
+
+    def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="tok")
+
+    def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="user", password="tok")
+
+
+_SYNC_METHOD_PROVIDER = _SyncMethodProvider()
+
+
+async def async_provider_factory() -> _FakePgProvider:
+    return _FakePgProvider()
+
+
+def sync_factory_returning_a_coroutine() -> object:
+    """A plain factory that mistakenly returns an async factory's coroutine."""
+    return async_provider_factory()
+
+
+class _AsyncCallableFactory:
+    """A callable object whose async ``__call__`` is another invalid factory shape."""
+
+    async def __call__(self) -> object:
+        return object()
+
+
+_ASYNC_CALLABLE_FACTORY = _AsyncCallableFactory()
+
+
 def test_the_static_credentials_sentinel_is_a_named_identity_token() -> None:
     assert repr(USE_STATIC_CREDENTIALS) == "USE_STATIC_CREDENTIALS"
     assert TOP_LEVEL_USE_STATIC_CREDENTIALS is USE_STATIC_CREDENTIALS
@@ -449,6 +483,78 @@ class TestCredentialProviderResolution:
     ) -> None:
         with pytest.raises(CredentialProviderResolutionError):
             resolver(ref)
+
+    def test_a_provider_with_a_synchronous_method_fails_closed(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        """A synchronous credential method must fail at resolution, not on first await."""
+        with pytest.raises(CredentialProviderResolutionError, match=f"async {method}"):
+            resolver(f"{__name__}:_SYNC_METHOD_PROVIDER")
+
+    def test_an_async_factory_fails_closed_without_leaking_a_coroutine(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        """An ``async def`` factory cannot be awaited during sync resolution and
+        must be refused cleanly without emitting an unawaited-coroutine warning."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(CredentialProviderResolutionError, match=r"synchronous|async"):
+                resolver(f"{__name__}:async_provider_factory")
+            gc.collect()
+
+        unawaited = [
+            w
+            for w in caught
+            if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+        ]
+        assert unawaited == [], (
+            f"leaked unawaited coroutine warning: {[str(w.message) for w in unawaited]}"
+        )
+
+    @pytest.mark.parametrize(
+        "awaitable_factory_ref",
+        [
+            f"{__name__}:sync_factory_returning_a_coroutine",
+            f"{__name__}:_ASYNC_CALLABLE_FACTORY",
+        ],
+        ids=["synchronous-wrapper", "async-callable-instance"],
+    )
+    def test_a_factory_returning_a_coroutine_is_refused_without_leaking_it(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+        awaitable_factory_ref: str,
+    ) -> None:
+        """The post-call factory guard closes coroutines returned through a
+        synchronous wrapper or an async callable instance, not just a directly
+        named ``async def`` factory."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(CredentialProviderResolutionError, match="synchronous zero-arg"):
+                resolver(awaitable_factory_ref)
+            gc.collect()
+
+        assert [
+            str(w.message)
+            for w in caught
+            if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+        ] == []
 
 
 def test_a_factory_returning_the_sentinel_selects_static_credentials() -> None:

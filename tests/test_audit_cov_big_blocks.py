@@ -138,6 +138,10 @@ class _OffSettings:
             {"TASKQ_TIMESCALEDB_HYPERTABLES": "false", "TASKQ_PG_DSN": "postgresql://u:p@h/d"}
         )
 
+    @classmethod
+    def load_with_overrides(cls, _overrides: object, **_kwargs: object) -> TaskQSettings:
+        return cls.load()
+
 
 class _OffWorkerSettings:
     """WorkerSettings double: same cascade, zero-statement gate off."""
@@ -147,6 +151,10 @@ class _OffWorkerSettings:
         return WorkerSettings.load_from_dict(
             {"TASKQ_TIMESCALEDB_HYPERTABLES": "false", "TASKQ_PG_DSN": "postgresql://u:p@h/d"}
         )
+
+    @classmethod
+    def load_with_overrides(cls, _overrides: object, **_kwargs: object) -> WorkerSettings:
+        return cls.load()
 
 
 def _patch_disable_cli(monkeypatch: pytest.MonkeyPatch, report: Any) -> AsyncMock:

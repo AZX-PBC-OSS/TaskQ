@@ -135,6 +135,8 @@ taskq workgroup validate workgroup.toml
 
 Prints a summary of the config and each worker without starting any processes. Exits 1 if the config is invalid, including an `actors` reference that cannot be resolved.
 
+Unknown keys in the TOML are a warning, never a failure: the supervisor logs `workgroup.unknown_config_keys` naming the table (and the worker, when the typo is in a `[[workers]]` entry) at startup, and `workgroup validate` prints the same entries on stderr while still exiting 0. A typo'd key reads as configured but never reaches the setting it resembles - `check_intervl` leaves `check_interval` at its default - so treat the warning as a prompt to fix the spelling; stderr stays empty when a config names nothing unknown.
+
 !!! warning "DI actors cannot be served by workgroup children"
     Children are plain `taskq worker` subprocesses built from the `--actors`
     registry reference, and the subprocess path registers no DI providers. An

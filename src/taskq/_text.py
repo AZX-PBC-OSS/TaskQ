@@ -1,13 +1,16 @@
-"""Display-text hygiene for the operator surfaces.
+"""Display-text and copy-pasteable-command hygiene for the operator surfaces.
 
-Two helpers, each with exactly one implementation because several surfaces
-render the same DB- or workflow-sourced text into a terminal:
+Three helpers, each with exactly one implementation because several surfaces
+render or hand the operator the same text:
 
 * :func:`truncate_with_dropped_count` — the ``... (N more characters)``
   truncation marker.
 * :func:`bounded_line` — the one-line rule for a free-text value: strip
   terminal escapes and nonprintable characters, collapse whitespace, cap
   the length.
+* :func:`append_shell_option` — append a shell-quoted ``flag value`` to a
+  copy-pasteable remedy command, so the pasted command re-selects the
+  credential path the inspecting command used.
 
 ``truncate_with_dropped_count``: computing the count and the kept prefix
 separately gets it wrong: ``dropped = len(text) - limit`` followed by
@@ -26,9 +29,18 @@ arithmetic above.
 from __future__ import annotations
 
 import re
+import shlex
 from typing import Final
 
-__all__ = ["bounded_line", "truncate_with_dropped_count"]
+__all__ = [
+    "PG_CREDENTIAL_PROVIDER_FLAG",
+    "append_shell_option",
+    "bounded_line",
+    "truncate_with_dropped_count",
+]
+
+#: The credential-provider option every Postgres-backed command shares.
+PG_CREDENTIAL_PROVIDER_FLAG: Final[str] = "--pg-credential-provider"
 
 _ANSI_ESCAPE_RE: Final = re.compile(r"\x1b(?:\[[0-9;]*[a-zA-Z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
@@ -55,6 +67,20 @@ def bounded_line(text: object, limit: int = 120) -> str:
     remaining = len(cleaned) - limit
     suffix = f"... (+{remaining} characters)"
     return cleaned[: limit - len(suffix)] + suffix
+
+
+def append_shell_option(command: str, flag: str, value: str | None) -> str:
+    """Append ``flag value`` to a copy-pasteable *command*, quoting the value.
+
+    A remedy must re-select the credential path the inspecting command used,
+    or pasting it falls back to whatever the next shell's environment happens
+    to select. ``None`` means the configured default is already the right
+    selection, so the command is returned unchanged. The value is shell-quoted:
+    a ``module:attr`` ref is arbitrary text.
+    """
+    if value is None:
+        return command
+    return f"{command} {flag} {shlex.quote(value)}"
 
 
 def truncate_with_dropped_count(text: str, limit: int, *, marker_prefix: str = "") -> str:

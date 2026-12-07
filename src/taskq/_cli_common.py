@@ -29,6 +29,7 @@ import typer
 
 from taskq._bounded_open import open_within_connect_budget
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
+from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG
 from taskq.auth import (
     CredentialProviderResolutionError,
     PgCredentialProvider,
@@ -69,7 +70,7 @@ _UNIT_SECONDS: Final[dict[str, int]] = {
 PgCredentialProviderOption = Annotated[
     str | None,
     typer.Option(
-        "--pg-credential-provider",
+        PG_CREDENTIAL_PROVIDER_FLAG,
         help="Module:attr reference to a PgCredentialProvider (e.g. "
         "myapp.auth:make_provider). The command's Postgres connections "
         "authenticate through it instead of the DSN's static password. Use "
@@ -203,28 +204,12 @@ def load_cli_settings[SettingsT: TaskQSettings](
     values replace their corresponding entries, exactly as the adapter later
     resolves the provider flag.
     """
-    if pg_provider_ref is None and pg_dsn is None:
-        return settings_type.load()
-
-    from dotenvmodel.loading import get_env_var_name
-
-    fields = settings_type.get_fields()
-    env_names = [
-        get_env_var_name(field_name, field_info.alias, settings_type.env_prefix)
-        for field_name, (_field_type, field_info) in fields.items()
-    ]
-    overlay = settings_type.resolve_cascade_values(env_names)
+    overrides: dict[str, str] = {}
     if pg_provider_ref is not None:
-        provider_env = get_env_var_name(
-            "pg_credential_provider",
-            fields["pg_credential_provider"][1].alias,
-            settings_type.env_prefix,
-        )
-        overlay[provider_env] = pg_provider_ref
+        overrides["pg_credential_provider"] = pg_provider_ref
     if pg_dsn is not None:
-        dsn_env = get_env_var_name("pg_dsn", fields["pg_dsn"][1].alias, settings_type.env_prefix)
-        overlay[dsn_env] = pg_dsn
-    return settings_type.load_from_dict(overlay)
+        overrides["pg_dsn"] = pg_dsn
+    return settings_type.load_with_overrides(overrides)
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:

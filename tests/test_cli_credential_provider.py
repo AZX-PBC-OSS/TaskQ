@@ -25,12 +25,13 @@ import asyncio
 import contextlib
 import dataclasses
 import os
+import shlex
 import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Final, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
@@ -1582,6 +1583,397 @@ def test_every_command_accepts_and_forwards_the_provider_flag(
     )
 
 
+@pytest.mark.parametrize(
+    ("via_flag", "provider_ref"),
+    [
+        pytest.param(True, "myapp.auth:provider$1", id="explicit-flag"),
+        pytest.param(False, "myapp.auth:env_provider", id="environment-setting"),
+    ],
+)
+def test_flows_status_remedies_carry_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch, via_flag: bool, provider_ref: str
+) -> None:
+    """``flows status`` repeats the provider it resolved with in its remedies.
+
+    A failed node's retry and a held node's resolve are copy-pasteable
+    commands; pasting either must authenticate the same way, whether the
+    provider came from the flag or the environment.
+    """
+    run_id = _DEAD_LETTER_ID
+    hold_id = UUID("018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e50")
+
+    node_template: dict[str, object] = {
+        "deps_pending": 0,
+        "blocking_reason": None,
+        "absorbed": False,
+        "error_class": None,
+        "error_message": None,
+        "max_attempts": 3,
+        "attempt": 0,
+        "id": str(UUID(int=1)),
+        "started_at": None,
+        "map_index": None,
+        "failed_parent": None,
+        "failed_step": None,
+        "cancelled_parent": None,
+        "cancelled_step": None,
+        "post_barrier": False,
+        "post_barrier_keys": None,
+        "barrier_source": None,
+        "barrier_step_keys": None,
+        "lock_expires_at": None,
+        "last_heartbeat_at": None,
+        "code_version": None,
+    }
+
+    class _StatusCodeConn:
+        async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+            return {
+                "status": "failed",
+                "actor": "actor",
+                "workflow": "release",
+                "cancel_requested_at": None,
+                "run_reservations": None,
+            }
+
+        async def fetch(self, sql: str, *_args: object) -> list[dict[str, object]]:
+            if "wf_signals" in sql:
+                return [
+                    {
+                        "id": str(hold_id),
+                        "node_key": "approve",
+                        "signal_name": "review",
+                        "hold_epoch": 1,
+                        "map_index": None,
+                        "payload": '{"reason": "needs a human"}',
+                        "payload_schema": None,
+                        "created_at": None,
+                        "expires_at": None,
+                    }
+                ]
+            return [
+                {
+                    **node_template,
+                    "step_key": "ship",
+                    "status": "failed",
+                    "error_class": "ValueError",
+                    "error_message": "boom",
+                    "attempt": 1,
+                },
+                {**node_template, "step_key": "approve", "status": "pending"},
+            ]
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    @contextlib.asynccontextmanager
+    async def _fake_connection(
+        *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[_StatusCodeConn]:
+        yield _StatusCodeConn()
+
+    monkeypatch.setattr("taskq.cli.cli_pg_connection", _fake_connection)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    extra_args: list[str] = []
+    if via_flag:
+        extra_args = ["--pg-credential-provider", provider_ref]
+    else:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", provider_ref)
+
+    result = runner.invoke(app, ["flows", "status", str(run_id), *extra_args])
+
+    assert result.exit_code == 0, result.stderr
+    out = plain_cli_output(result.stdout)
+    quoted = shlex.quote(provider_ref)
+    assert f"taskq flows retry {run_id} ship --pg-credential-provider {quoted}" in out
+    assert (
+        f"taskq flows resolve {hold_id} '<decision json>' --pg-credential-provider {quoted}" in out
+    )
+
+
+@pytest.mark.parametrize(
+    ("via_flag", "provider_ref"),
+    [
+        pytest.param(True, "myapp.auth:provider$1", id="explicit-flag"),
+        pytest.param(False, "myapp.auth:env_provider", id="environment-setting"),
+    ],
+)
+def test_flows_status_unknown_run_action_carries_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch, via_flag: bool, provider_ref: str
+) -> None:
+    """The unknown-run recovery action retains the authentication selection."""
+
+    class _MissingRunConn:
+        async def fetchrow(self, _sql: str, *_args: object) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _fake_connection(
+        *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[_MissingRunConn]:
+        yield _MissingRunConn()
+
+    monkeypatch.setattr("taskq.cli.cli_pg_connection", _fake_connection)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    extra_args: list[str] = []
+    if via_flag:
+        extra_args = ["--pg-credential-provider", provider_ref]
+    else:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", provider_ref)
+
+    result = runner.invoke(app, ["flows", "status", str(_DEAD_LETTER_ID), *extra_args])
+
+    assert result.exit_code == 1
+    assert (
+        f"Action: taskq flows list --pg-credential-provider {shlex.quote(provider_ref)} "
+        "shows the recent runs."
+    ) in plain_cli_output(result.stderr)
+
+
+def test_flows_signal_remedies_carry_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal recovery commands repeat the provider selected for the signal."""
+
+    holds: list[Any] = []
+
+    class _Holds:
+        def __init__(self, _pool: Any, *, schema: str) -> None:
+            assert schema
+
+        async def list(self, _run_id: str) -> list[Any]:
+            return holds
+
+    @contextlib.asynccontextmanager
+    async def _fake_pool(*_args: object, **_kwargs: object) -> AsyncGenerator[object]:
+        yield object()
+
+    monkeypatch.setattr("taskq.cli._flows_pool", _fake_pool)
+    monkeypatch.setattr("taskq.workflows.api._hitl.HitlClient", _Holds)
+    provider_ref = "myapp.auth:provider$1"
+    argv = [
+        "flows",
+        "signal",
+        str(_DEAD_LETTER_ID),
+        "review",
+        '{"verdict": "ok"}',
+        "--app",
+        _FLOW_APP_REF,
+        "--pg-credential-provider",
+        provider_ref,
+    ]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1
+    assert (
+        f"Action: taskq flows holds {_DEAD_LETTER_ID} "
+        f"--pg-credential-provider {shlex.quote(provider_ref)} shows what IS pending."
+    ) in plain_cli_output(result.stderr)
+
+    holds.extend(
+        SimpleNamespace(node_key="review", signal_name=signal_name)
+        for signal_name in ("approve", "reject")
+    )
+    ambiguous = runner.invoke(app, argv)
+
+    assert ambiguous.exit_code == 1
+    assert (
+        "taskq flows resolve <hold_id> <decision> "
+        f"--pg-credential-provider {shlex.quote(provider_ref)}"
+    ) in plain_cli_output(ambiguous.stderr)
+
+
+def test_flows_resolve_unknown_run_action_carries_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resolve that names a missing run points to a provider-aware list command."""
+    from taskq.workflows.api._hitl import HoldContext
+
+    hold = HoldContext(
+        hold_id=str(_DEAD_LETTER_ID),
+        run_id=str(UUID(int=2)),
+        node_key="review",
+        signal_name="review",
+        hold_epoch=1,
+        map_index=None,
+        call_id="",
+        payload={},
+        payload_schema=None,
+        reason=None,
+        created_at=None,
+        expires_at=None,
+        status="held",
+    )
+
+    class _HeldClient:
+        def __init__(self, _pool: Any, *, schema: str) -> None:
+            assert schema
+
+        async def get(self, _hold_id: str) -> HoldContext:
+            return hold
+
+    class _MissingRunPool:
+        async def fetchval(self, *_args: object) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _fake_pool(*_args: object, **_kwargs: object) -> AsyncGenerator[object]:
+        yield _MissingRunPool()
+
+    monkeypatch.setattr("taskq.cli._flows_pool", _fake_pool)
+    monkeypatch.setattr("taskq.workflows.api._hitl.HitlClient", _HeldClient)
+    provider_ref = "myapp.auth:provider$1"
+
+    result = runner.invoke(
+        app,
+        [
+            "flows",
+            "resolve",
+            str(_DEAD_LETTER_ID),
+            '{"verdict": "ok"}',
+            "--app",
+            _FLOW_APP_REF,
+            "--pg-credential-provider",
+            provider_ref,
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert (
+        "Action: taskq flows list "
+        f"--pg-credential-provider {shlex.quote(provider_ref)} shows the recent runs."
+    ) in plain_cli_output(result.stderr)
+
+
+def test_flows_retry_status_action_carries_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused retry names a status command with the same authentication."""
+
+    @contextlib.asynccontextmanager
+    async def _fake_pool(*_args: object, **_kwargs: object) -> AsyncGenerator[object]:
+        yield object()
+
+    monkeypatch.setattr("taskq.cli._flows_pool", _fake_pool)
+    monkeypatch.setattr("taskq.workflows.retry_workflow_node", AsyncMock(return_value=0))
+    provider_ref = "myapp.auth:provider$1"
+
+    result = runner.invoke(
+        app,
+        [
+            "flows",
+            "retry",
+            str(_DEAD_LETTER_ID),
+            "review",
+            "--pg-credential-provider",
+            provider_ref,
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert (
+        f"Action: taskq flows status {_DEAD_LETTER_ID} "
+        f"--pg-credential-provider {shlex.quote(provider_ref)} "
+        "shows the node's current state."
+    ) in plain_cli_output(result.stderr)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(("flows", "list"), id="flows-list"),
+        pytest.param(("flows", "holds", str(_DEAD_LETTER_ID)), id="flows-holds"),
+        pytest.param(("wf", "cache", "list"), id="cache-list"),
+        pytest.param(("wf", "cache", "evict", "--all"), id="cache-evict"),
+    ],
+)
+def test_workflow_migration_remedies_carry_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+) -> None:
+    """A missing-table remedy is executable with the command's authentication.
+
+    The migration leaf must receive the same provider ref; a bare command
+    would otherwise retry with static credentials from the next shell.
+    """
+
+    class _MissingWorkflowTables:
+        async def fetch(self, *_args: object, **_kwargs: object) -> list[object]:
+            raise asyncpg.exceptions.UndefinedTableError()
+
+        @contextlib.asynccontextmanager
+        async def acquire(self) -> AsyncGenerator[_MissingWorkflowTables]:
+            yield self
+
+    missing_tables = _MissingWorkflowTables()
+
+    @contextlib.asynccontextmanager
+    async def _fake_connection(
+        *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[_MissingWorkflowTables]:
+        yield missing_tables
+
+    @contextlib.asynccontextmanager
+    async def _fake_pool(
+        *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[_MissingWorkflowTables]:
+        yield missing_tables
+
+    monkeypatch.setattr("taskq.cli.cli_pg_connection", _fake_connection)
+    monkeypatch.setattr("taskq.cli._flows_pool", _fake_pool)
+    provider_ref = "myapp.auth:provider$1"
+
+    result = runner.invoke(app, [*argv, "--pg-credential-provider", provider_ref])
+
+    assert result.exit_code == 1
+    remedy = "taskq migrate up --pg-credential-provider " + shlex.quote(provider_ref)
+    assert f"run `{remedy}` against this database" in plain_cli_output(result.stderr)
+
+
+def test_the_provider_flag_inventory_covers_every_live_leaf_command() -> None:
+    """The hand-maintained command tables cannot drift from the real CLI.
+
+    Every live leaf command is classified exactly once (sweep, long-lived
+    adapter, or exempt); every swept path is exercised by an argv row in the
+    table, and every argv row resolves to a swept leaf as its deepest match;
+    and the flag is declared on exactly the commands the classification says
+    it is. A newly added command fails here until it is classified, which is
+    precisely the arrival the unguarded tables used to miss.
+    """
+    leaves = _live_leaf_commands()
+    classified = _PROVIDER_SWEEP_PATHS | _LONG_LIVED_ADAPTER_PATHS | _PROVIDER_EXEMPT_PATHS
+
+    assert _PROVIDER_SWEEP_PATHS.isdisjoint(_LONG_LIVED_ADAPTER_PATHS)
+    assert _PROVIDER_SWEEP_PATHS.isdisjoint(_PROVIDER_EXEMPT_PATHS)
+    assert _LONG_LIVED_ADAPTER_PATHS.isdisjoint(_PROVIDER_EXEMPT_PATHS)
+    assert classified == frozenset(leaves), (
+        "every live leaf command must be classified exactly once: "
+        f"unclassified={sorted(frozenset(leaves) - classified)}, "
+        f"classified-but-absent={sorted(classified - frozenset(leaves))}"
+    )
+
+    for path in _PROVIDER_SWEEP_PATHS:
+        assert any(argv[: len(path)] == path for _, argv in _ASSEMBLED_AUTH_COMMANDS), (
+            f"{path} is classified as swept but no argv row exercises it"
+        )
+
+    for label, argv in _ASSEMBLED_AUTH_COMMANDS:
+        matching = [path for path in leaves if argv[: len(path)] == path]
+        assert matching, f"{label} ({argv}) reaches no live leaf command"
+        deepest = max(matching, key=len)
+        assert deepest in _PROVIDER_SWEEP_PATHS, (
+            f"{label} ({argv}) resolves to leaf {deepest}, which the sweep does not cover"
+        )
+
+    for path in sorted(classified):
+        has_flag = _has_provider_option(leaves[path])
+        if path in _PROVIDER_EXEMPT_PATHS:
+            assert not has_flag, f"{path} is exempt but declares --pg-credential-provider"
+        else:
+            assert has_flag, f"{path} is flagged in the tables but declares no such option"
+
+
 #: The scoped-adapter commands plus `doctor`, whose report opens its own
 #: provider-backed connection under the same flag and resolver. Together they
 #: are every Postgres-backed leaf command the flag reaches directly (`worker`
@@ -1590,6 +1982,108 @@ _ASSEMBLED_AUTH_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     *_CREDENTIAL_PROVIDER_COMMANDS,
     ("doctor", ("doctor", "--actors", _REGISTRY_PATH)),
 )
+
+#: The leaf commands the per-command sweep above reaches, by argv path.
+#: Declared explicitly rather than parsed back out of the argv rows (rows
+#: interleave subcommand tokens with positional arguments, so there is no
+#: syntactic boundary to recover paths from) and held to the live command
+#: tree by the completeness guard below, so a command added to either side
+#: fails the classification until the tables agree.
+_PROVIDER_SWEEP_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {
+        ("doctor",),
+        ("migrate", "status"),
+        ("migrate", "up"),
+        ("migrate", "disable-hypertables"),
+        ("queues", "list"),
+        ("queues", "get"),
+        ("queues", "set-mode"),
+        ("queues", "set-max-concurrent"),
+        ("queues", "pause"),
+        ("queues", "resume"),
+        ("queues", "depth"),
+        ("actor-config", "list"),
+        ("actor-config", "get"),
+        ("actor-config", "set"),
+        ("actor-config", "deregister"),
+        ("actor-config", "move-queue"),
+        ("actor-config", "diff"),
+        ("queue", "migrate"),
+        ("insights",),
+        ("dlq", "list"),
+        ("dlq", "show"),
+        ("dlq", "redrive"),
+        ("dlq", "discard"),
+        ("job", "show"),
+        ("job", "events"),
+        ("job", "cancel"),
+        ("job", "retry"),
+        ("job", "cancel-where"),
+        ("flows", "list"),
+        ("flows", "status"),
+        ("flows", "holds"),
+        ("flows", "signal"),
+        ("flows", "resolve"),
+        ("flows", "abandon"),
+        ("flows", "cancel"),
+        ("flows", "retry"),
+        ("wf", "cache", "list"),
+        ("wf", "cache", "evict"),
+    }
+)
+
+#: The two long-lived adapter commands: same flag and resolver, but their own
+#: dedicated lifecycle cases rather than the per-command sweep.
+_LONG_LIVED_ADAPTER_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {("ui", "serve"), ("worker",)}
+)
+
+#: Leaf commands that take no ``--pg-credential-provider`` by design: the dev
+#: launcher, the three process-local health probes, and the two workgroup
+#: verbs that spawn workers rather than dial Postgres themselves.
+_PROVIDER_EXEMPT_PATHS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {
+        ("dev",),
+        ("health", "live"),
+        ("health", "metrics"),
+        ("health", "ready"),
+        ("workgroup", "start"),
+        ("workgroup", "validate"),
+    }
+)
+
+
+def _live_leaf_commands() -> dict[tuple[str, ...], Any]:
+    """Every leaf command of the real CLI, by its argv path.
+
+    The tree is walked through ``commands`` rather than an
+    ``isinstance``-narrowed group check: the installed Typer's groups
+    inherit from its vendored Click, not top-level ``click.Group``, and a
+    leaf can itself carry an empty ``commands`` mapping (the worker command
+    group).
+    """
+    import typer.main
+
+    leaves: dict[tuple[str, ...], Any] = {}
+
+    def _walk(cmd: Any, path: tuple[str, ...]) -> None:
+        subcommands = getattr(cmd, "commands", None)
+        if not subcommands:
+            leaves[path] = cmd
+            return
+        for name, sub in subcommands.items():
+            _walk(sub, (*path, name))
+
+    _walk(typer.main.get_command(app), ())
+    return leaves
+
+
+def _has_provider_option(cmd: Any) -> bool:
+    """Whether the command's own options declare ``--pg-credential-provider``."""
+    return any(
+        "--pg-credential-provider" in getattr(param, "opts", ())
+        for param in getattr(cmd, "params", ())
+    )
 
 
 def _record_postgres_opens(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any]]]:
@@ -1622,19 +2116,34 @@ def test_every_command_uses_and_releases_a_named_provider(
     monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
 ) -> None:
     """Every Postgres-backed command, driven through the real Typer dispatch,
-    resolves the named provider, authenticates an open through it, and
-    releases it exactly once after the resource it built.
+    resolves the named provider, authenticates an open through it, closes
+    every resource it opened at the asyncpg boundary, and releases the
+    provider exactly once after the last of those resources.
 
     What the command does with the connection afterwards is its own module's
     contract; this pins the wiring every one of them shares.
     """
-    _record_postgres_opens(monkeypatch)
+    opened = _record_postgres_opens(monkeypatch)
 
     result = runner.invoke(app, [*argv, "--pg-credential-provider", f"{_MODULE}:TEARDOWN_PROVIDER"])
 
     assert TEARDOWN_PROVIDER.pg_calls >= 1, (
         f"{label} never fetched a credential through the named provider "
         f"(exit {result.exit_code}, stderr: {result.stderr!r})"
+    )
+    assert opened["connect"] or opened["pool"], (
+        f"{label} fetched a credential but never reached a Postgres open"
+    )
+    before_provider = TEARDOWN_EVENTS[:-1]
+    assert before_provider.count("conn") == len(opened["connect"]), (
+        f"{label} did not close every connection it opened "
+        f"(opened {len(opened['connect'])}, closed {before_provider.count('conn')}): "
+        f"{TEARDOWN_EVENTS}"
+    )
+    assert before_provider.count("client") == len(opened["pool"]), (
+        f"{label} did not close every pool it opened "
+        f"(opened {len(opened['pool'])}, closed {before_provider.count('client')}): "
+        f"{TEARDOWN_EVENTS}"
     )
     assert TEARDOWN_EVENTS.count("provider") == 1, f"{label} closed the provider {TEARDOWN_EVENTS}"
     assert TEARDOWN_EVENTS[-1] == "provider", (
@@ -2220,6 +2729,45 @@ def test_hung_credential_fetch_fails_within_pg_connect_timeout(
     # exception reach the Typer boundary.
     detail = plain_cli_output(result.stderr) + str(result.exception)
     assert "TASKQ_PG_CONNECT_TIMEOUT" in detail, f"{label}: {detail!r}"
+
+
+def test_ui_migrate_hung_credential_fetch_fails_within_pg_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The UI's migrate-on-start connection gets the same provider-fetch bound
+    as the standalone migration command, and a refused startup still releases
+    the provider it resolved."""
+    monkeypatch.setenv("TASKQ_PG_CONNECT_TIMEOUT", "1")
+
+    def _open_migration_connection(*_args: Any, **kwargs: Any) -> None:
+        factory = kwargs["conn_factory"]
+        assert factory is not None
+
+        async def _open_with_test_guard() -> None:
+            # The outer guard keeps a regression finite; the assertion below
+            # distinguishes the production budget's pointed error from it.
+            await asyncio.wait_for(factory(), timeout=5.0)
+
+        asyncio.run(_open_with_test_guard())
+
+    monkeypatch.setattr("taskq.cli._ui_serve", _open_migration_connection)
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--migrate",
+            "--pg-credential-provider",
+            f"{_MODULE}:HANGING_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    detail = plain_cli_output(result.stderr) + str(result.exception)
+    assert "TASKQ_PG_CONNECT_TIMEOUT" in detail
+    assert HANGING_PROVIDER.pg_calls == 1
+    assert HANGING_PROVIDER.close_calls == 1
 
 
 def test_client_command_reads_provider_from_environment(

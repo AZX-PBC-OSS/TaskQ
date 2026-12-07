@@ -197,6 +197,115 @@ redis_credential_provider = "not-a-module-attr-ref"
     assert "redis_credential_provider" in stderr
 
 
+@pytest.mark.parametrize(
+    ("toml_body", "typo_key"),
+    [
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisr]\n"
+            "shutdown_grace = 30.0\n"
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "supervisr",
+            id="top-level",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            'health_pg_credential_provder = "infra.auth:provider"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "health_pg_credential_provder",
+            id="supervisor",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[defaults]\n"
+            'pg_credential_provder = "infra.auth:provider"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "pg_credential_provder",
+            id="defaults",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            'redis_credential_provder = "infra.auth:provider"\n',
+            "redis_credential_provder",
+            id="worker",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            "[workers.health]\n"
+            "enabled = true\n"
+            "check_intervl = 5\n",
+            "check_intervl",
+            id="health",
+        ),
+    ],
+)
+def test_workgroup_validate_warns_on_unknown_keys_across_tables(
+    tmp_path: Path, toml_body: str, typo_key: str
+) -> None:
+    """``workgroup validate`` surfaces unknown TOML keys as a non-breaking
+    warning on stderr instead of printing only ``config OK``."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(toml_body)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    stderr = plain_cli_output(result.stderr)
+    assert "warning" in stderr.lower(), f"expected a warning on stderr, got {stderr!r}"
+    assert typo_key in stderr, f"expected {typo_key!r} in stderr, got {stderr!r}"
+
+
+def test_workgroup_validate_warning_names_the_offending_worker(tmp_path: Path) -> None:
+    """With several workers, the stderr warning names the one carrying the
+    typo, so the operator fixes the right table."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[[workers]]\n"
+        'name = "clean"\n'
+        'queues = ["default"]\n'
+        "[[workers]]\n"
+        'name = "typo"\n'
+        'queues = ["email"]\n'
+        'pg_credential_provder = "infra.auth:provider"\n'
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    stderr = plain_cli_output(result.stderr)
+    assert "pg_credential_provder" in stderr
+    assert "worker['typo']" in stderr
+    assert "worker['clean']" not in stderr, f"the clean worker must not be blamed: {stderr!r}"
+
+
+def test_workgroup_validate_stays_silent_on_a_config_without_unknown_keys(
+    tmp_path: Path,
+) -> None:
+    """A config naming nothing unknown keeps stderr empty: the warning is
+    information about the file, not noise every run emits."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert plain_cli_output(result.stderr) == ""
+
+
 def test_workgroup_validate_os_error(monkeypatch: Any, tmp_path: Path) -> None:
     """workgroup validate reports 'failed to read config' and exits 1 on OSError."""
     config_path = tmp_path / "workgroup.toml"

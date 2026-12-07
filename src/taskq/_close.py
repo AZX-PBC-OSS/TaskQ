@@ -24,6 +24,7 @@ __all__ = [
     "CLOSE_TIMEOUT_SECS",
     "PUBLISH_DRAIN_TIMEOUT_SECS",
     "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
+    "CloseEventFamily",
     "close_conn_bounded",
     "close_pool_bounded",
     "close_provider_bounded",

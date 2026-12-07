@@ -12,7 +12,9 @@ tests/test_silent_failure_guards.py); the message goes to stderr via
 ``typer.echo`` and the refusal is the raised ``typer.Exit(code=1)``.
 """
 
+import gc
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -298,3 +300,57 @@ def test_a_provider_factory_returning_none_is_refused(
     err = capsys.readouterr().err
     assert "resolved to None" in err
     assert "taskq.auth:USE_STATIC_CREDENTIALS" in err
+
+
+def test_a_provider_with_a_synchronous_method_is_refused(
+    module_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A provider whose ``get_pg_credential`` is synchronous must exit 1 with
+    pointed flag guidance instead of failing later with a raw TypeError."""
+    module = _write_module(
+        module_dir,
+        "cli_ref_sync_method_provider",
+        "class SyncProvider:\n"
+        "    def get_pg_credential(self):\n"
+        "        return None\n"
+        "\n"
+        "PROVIDER = SyncProvider()\n",
+    )
+
+    with pytest.raises(typer.Exit):
+        load_pg_credential_provider(_ref(module, "PROVIDER"), option="--pg-credential-provider")
+
+    err = capsys.readouterr().err
+    assert "--pg-credential-provider" in err
+    assert "async get_pg_credential()" in err
+
+
+def test_an_async_provider_factory_is_refused_without_coroutine_warning(
+    module_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An ``async def`` factory must be refused cleanly at the CLI boundary
+    without leaking an unawaited coroutine warning."""
+    module = _write_module(
+        module_dir,
+        "cli_ref_async_factory",
+        "async def make_provider():\n    return object()\n",
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(typer.Exit):
+            load_pg_credential_provider(
+                _ref(module, "make_provider"), option="--pg-credential-provider"
+            )
+        gc.collect()
+
+    err = capsys.readouterr().err
+    assert "--pg-credential-provider" in err
+    unawaited = [
+        w
+        for w in caught
+        if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+    ]
+    assert unawaited == [], (
+        f"leaked unawaited coroutine warning: {[str(w.message) for w in unawaited]}"
+    )

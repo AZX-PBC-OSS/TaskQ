@@ -37,7 +37,13 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend._protocol import JobId
 from taskq.cli import app
 from taskq.client import TaskQ
-from taskq.dlq import DeadLetterEntry, DeadLetterFilter, DeadLetterPage
+from taskq.dlq import (
+    DeadLetterEntry,
+    DeadLetterFilter,
+    DeadLetterPage,
+    RedriveBatchResult,
+    RedriveOutcome,
+)
 from taskq.exceptions import SchemaNotMigratedError
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
@@ -385,8 +391,16 @@ def test_discard_rejects_a_malformed_id(no_io: None) -> None:
 # ── list ───────────────────────────────────────────────────────────────
 
 
-def test_next_page_hint_preserves_an_explicit_credential_provider(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("via_flag", "provider_ref"),
+    [
+        pytest.param(True, "myapp.auth:provider", id="explicit-flag"),
+        pytest.param(False, "myapp.auth:env_provider", id="environment-setting"),
+        pytest.param(True, "myapp.auth:provider$1", id="shell-quoted-flag"),
+    ],
+)
+def test_next_page_hint_preserves_the_selected_credential_provider(
+    monkeypatch: pytest.MonkeyPatch, via_flag: bool, provider_ref: str
 ) -> None:
     """The suggested follow-up keeps the auth selected for the first page."""
 
@@ -420,17 +434,183 @@ def test_next_page_hint_preserves_an_explicit_credential_provider(
         yield _Client()
 
     monkeypatch.setattr("taskq._cli_dlq.cli_client", _fake_client)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    extra_args: list[str] = []
+    if via_flag:
+        extra_args = ["--pg-credential-provider", provider_ref]
+    else:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", provider_ref)
+
+    result = runner.invoke(app, ["dlq", "list", *extra_args])
+
+    assert result.exit_code == 0, result.stderr
+    assert (
+        "next page: taskq dlq list --pg-credential-provider "
+        f"{shlex.quote(provider_ref)} --limit 50 --cursor next-cursor"
+    ) in plain_cli_output(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("via_flag", "provider_ref"),
+    [
+        pytest.param(True, "myapp.auth:provider", id="explicit-flag"),
+        pytest.param(False, "myapp.auth:env_provider", id="environment-setting"),
+        pytest.param(True, "myapp.auth:provider$1", id="shell-quoted-flag"),
+    ],
+)
+def test_redrive_single_workflow_remedy_preserves_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    via_flag: bool,
+    provider_ref: str,
+) -> None:
+    """A single-entry workflow refusal repeats the active provider in text
+    remedies (shell-quoted), while keeping JSON ``retry_command`` CLI-agnostic."""
+    dead_letter_id = new_uuid()
+    flow_id = "flow-alpha"
+    outcome = RedriveOutcome(
+        dead_letter_id=dead_letter_id,
+        status="skipped_workflow_owned",
+        flow_id=flow_id,
+        step_key="ship",
+    )
+
+    class _Client:
+        async def redrive_dead_letter(self, *_args: object, **_kwargs: object) -> RedriveOutcome:
+            return outcome
+
+    @contextlib.asynccontextmanager
+    async def _fake_client(_settings: TaskQSettings, **_kwargs: object) -> AsyncGenerator[_Client]:
+        yield _Client()
+
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", _fake_client)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    extra_args: list[str] = []
+    if via_flag:
+        extra_args = ["--pg-credential-provider", provider_ref]
+    else:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", provider_ref)
+
+    result = runner.invoke(app, ["dlq", "redrive", str(dead_letter_id), *extra_args])
+
+    assert result.exit_code == 1
+    expected = (
+        f"taskq flows retry {flow_id} ship --pg-credential-provider {shlex.quote(provider_ref)}"
+    )
+    assert expected in plain_cli_output(result.stdout)
+    assert expected in plain_cli_output(result.stderr)
+
+    as_json = runner.invoke(app, ["dlq", "redrive", str(dead_letter_id), "--json", *extra_args])
+    assert as_json.exit_code == 1
+    (row,) = _document(as_json)["outcomes"]
+    assert row["retry_command"] == f"taskq flows retry {flow_id} ship"
+
+
+@pytest.mark.parametrize(
+    ("via_flag", "provider_ref"),
+    [
+        pytest.param(True, "myapp.auth:provider", id="explicit-flag"),
+        pytest.param(False, "myapp.auth:env_provider", id="environment-setting"),
+    ],
+)
+def test_redrive_bulk_workflow_remedy_preserves_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    via_flag: bool,
+    provider_ref: str,
+) -> None:
+    """A bulk redrive refusal carries the active provider in both its per-row
+    line and its stderr remedy summary."""
+    outcome = RedriveOutcome(
+        dead_letter_id=new_uuid(),
+        status="skipped_workflow_owned",
+        flow_id="flow-beta",
+        step_key="charge card",
+    )
+
+    class _Client:
+        async def redrive_dead_letters(
+            self, *_args: object, **_kwargs: object
+        ) -> RedriveBatchResult:
+            return RedriveBatchResult(outcomes=(outcome,), dry_run=False)
+
+    @contextlib.asynccontextmanager
+    async def _fake_client(_settings: TaskQSettings, **_kwargs: object) -> AsyncGenerator[_Client]:
+        yield _Client()
+
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", _fake_client)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    extra_args: list[str] = []
+    if via_flag:
+        extra_args = ["--pg-credential-provider", provider_ref]
+    else:
+        monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", provider_ref)
+
+    result = runner.invoke(app, ["dlq", "redrive", "--all", *extra_args])
+
+    assert result.exit_code == 1
+    expected = (
+        f"taskq flows retry flow-beta 'charge card' "
+        f"--pg-credential-provider {shlex.quote(provider_ref)}"
+    )
+    assert expected in plain_cli_output(result.stdout)
+    assert expected in plain_cli_output(result.stderr)
+
+
+def test_show_workflow_retry_hint_preserves_credential_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``dlq show``'s workflow-retry hint keeps the provider this command
+    resolved with, so the copy-pasted retry authenticates the same way."""
+    dead_letter_id = new_uuid()
+    flow_id = "flow-gamma"
+    entry = DeadLetterEntry(
+        dead_letter_id=dead_letter_id,
+        source_job_id=JobId(new_uuid()),
+        source_attempt=1,
+        source_finished_at=None,
+        actor="actor",
+        queue="default",
+        error_class=None,
+        original_status="failed",
+        dlq_reason="retries_exceeded",
+        owner_kind="workflow_node",
+        flow_id=flow_id,
+        step_key="ship",
+        has_batch_id=False,
+        entered_at=datetime.now(UTC),
+        state="open",
+    )
+
+    class _Client:
+        async def get_dead_letter(self, _dead_letter_id: UUID) -> DeadLetterEntry:
+            return entry
+
+        async def get_row(self, _job_id: JobId) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _fake_client(_settings: TaskQSettings, **_kwargs: object) -> AsyncGenerator[_Client]:
+        yield _Client()
+
+    monkeypatch.setattr("taskq._cli_dlq.cli_client", _fake_client)
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
 
     result = runner.invoke(
         app,
-        ["dlq", "list", "--pg-credential-provider", "myapp.auth:provider"],
+        ["dlq", "show", str(dead_letter_id), "--pg-credential-provider", "myapp.auth:provider"],
     )
 
     assert result.exit_code == 0, result.stderr
     assert (
-        "next page: taskq dlq list --pg-credential-provider myapp.auth:provider "
-        "--limit 50 --cursor next-cursor"
+        f"workflow_retry: taskq flows retry {flow_id} ship "
+        "--pg-credential-provider myapp.auth:provider"
     ) in plain_cli_output(result.stdout)
+
+    unflagged = runner.invoke(app, ["dlq", "show", str(dead_letter_id)])
+    assert unflagged.exit_code == 0, unflagged.stderr
+    # No provider selected: the hint must not grow a flag naming none.
+    assert (f"workflow_retry: taskq flows retry {flow_id} ship request_id:") in plain_cli_output(
+        unflagged.stdout
+    )
 
 
 @pytest.mark.integration

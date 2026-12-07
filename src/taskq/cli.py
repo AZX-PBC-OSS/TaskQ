@@ -76,7 +76,7 @@ from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq._redis_client import validate_redis_protocol
 from taskq._refs import RefResolutionError, resolve_ref
-from taskq._text import bounded_line
+from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG, append_shell_option, bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -1543,7 +1543,11 @@ def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tup
 
 
 def _print_actor_diff(
-    name: str, ref: ActorRef[Any, Any] | None, row: ActorConfigRow | None
+    name: str,
+    ref: ActorRef[Any, Any] | None,
+    row: ActorConfigRow | None,
+    *,
+    pg_provider_ref: str | None = None,
 ) -> bool:
     """Print one actor's diff; return whether its state fails the gate.
 
@@ -1599,11 +1603,16 @@ def _print_actor_diff(
         )
     queue_mismatch = ref.queue != row.queue
     if queue_mismatch:
+        move_command = append_shell_option(
+            "taskq actor-config move-queue ACTOR NEW_QUEUE",
+            PG_CREDENTIAL_PROVIDER_FLAG,
+            pg_provider_ref,
+        )
         typer.echo(
             f"  {'queue':<15} literal={ref.queue}  stored={row.queue}  MISMATCH, assignment "
             "drift: boot adopts the stored queue (actor-config-queue-override) and "
             "cron fires follow it while producers enqueue by their own literal. "
-            "Reconcile with `taskq actor-config move-queue ACTOR NEW_QUEUE` or "
+            f"Reconcile with `{move_command}` or "
             "deploy the matching literal."
         )
     else:
@@ -1674,9 +1683,15 @@ async def _actor_config_diff(
     if not names:
         typer.echo("no actors in the registry and no stored actor_config rows")
         return
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     blocking = False
     for name in names:
-        if _print_actor_diff(name, registry.get(name), stored_by_actor.get(name)):
+        if _print_actor_diff(
+            name,
+            registry.get(name),
+            stored_by_actor.get(name),
+            pg_provider_ref=effective_provider_ref,
+        ):
             blocking = True
     # The whole report prints before this exit: the output is the diagnosis,
     # the exit code is the signal a CI gate checks.
@@ -2071,7 +2086,7 @@ async def _ui_credential_rotation(
 
 async def _apply_pre_phase_migrations(
     *,
-    conn_factory: object | None,
+    conn_factory: ConnFactory | None,
     pg_dsn: str,
     schema: str,
     direct_tls: bool,
@@ -2094,7 +2109,7 @@ async def _apply_pre_phase_migrations(
     try:
         if conn_factory is not None:
             await migrate_mod.apply_pending_locked(
-                conn_factory=conn_factory,  # pyright: ignore[reportArgumentType]  # Why: the typed factory protocol lives in taskq.connections; this command takes the duck-typed object its caller built.
+                conn_factory=conn_factory,
                 schema=schema,
                 phase="pre",
                 prefer_sql=prefer_sql,
@@ -2616,9 +2631,9 @@ def ui_serve(
                 # Why command_timeout: this factory builds the UI's admin pool ,
                 # the factory-path twin of the create_pool bound in the lifespan,
                 # or the credential-provider deployment would be the one unbounded
-                # admin pool left standing. (The migrate conn_factory below is
-                # deliberately not bounded: DDL may legitimately exceed a
-                # per-query budget.)
+                # admin pool left standing. (The migrate conn_factory below has
+                # no per-query command timeout: DDL may legitimately outlast one;
+                # its open still gets the connect budget.)
                 # The DSN path's cache and lifecycle treatment, so switching
                 # authentication does not switch pool behaviour.
                 _ui_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
@@ -2649,13 +2664,22 @@ def ui_serve(
                     reload_schedule=ReloadSchedule(configured=settings.reload_interval),
                 )
                 # One-shot: the migration connection is opened, used and closed at
-                # startup, so it declares no long-lived schedule.
-                conn_factory = make_dedicated_conn_factory(
+                # startup, so it declares no long-lived schedule. Its provider fetch
+                # runs before asyncpg's own timeout, so the whole open needs the same
+                # outer connect budget as the standalone migration command.
+                migration_conn_factory = make_dedicated_conn_factory(
                     resolved_dsn,
                     pg_provider,
                     connect_timeout=settings.pg_connect_timeout,
                     direct_tls=settings.pg_direct_tls,
                 )
+
+                async def _open_migration_conn() -> asyncpg.Connection:
+                    return await open_within_connect_budget(
+                        migration_conn_factory(), budget=settings.pg_connect_timeout
+                    )
+
+                conn_factory = _open_migration_conn
 
         if resolved_redis_provider_ref is not None:
             # Resolved before the URL check, so a reference that opts this
@@ -2779,6 +2803,15 @@ def workgroup_validate(
         typer.echo(f"failed to read config: {e}", err=True)
         raise typer.Exit(code=1) from None
 
+    # Unknown keys are load-time warnings, not failures: the same entries
+    # `workgroup start` logs reach the validating operator here, and stderr
+    # stays empty when the config names nothing unknown.
+    for section, keys in cfg.unknown_config_keys:
+        typer.echo(
+            f"warning: unknown config key(s) in {section}: {', '.join(keys)}"
+            " (unknown keys are ignored; check for typos)",
+            err=True,
+        )
     typer.echo(f"config OK, {len(cfg.workers)} worker(s), actors={cfg.actors!r}")
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
@@ -3637,7 +3670,10 @@ async def _job_show(
     typer.echo(f"scheduled_at: {row['scheduled_at']}")
     typer.echo(f"started_at: {row['started_at']}")
     typer.echo(f"finished_at: {row['finished_at']}")
-    _render_lease_face(row)
+    _render_lease_face(
+        row,
+        pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
     _render_cache_hit(row)
     if row["error_class"] is not None:
         # error_class is written by the ladder/reaper paths as a class name,
@@ -3683,7 +3719,7 @@ def _as_aware_dt(value: Any) -> datetime | None:
 _LEASE_LIVE_STATUSES: Final[frozenset[str]] = frozenset({"pending", "scheduled", "running"})
 
 
-def _render_lease_face(row: Any) -> None:
+def _render_lease_face(row: Any, *, pg_provider_ref: str | None = None) -> None:
     """the LEASE FACE (the lost-worker probe's fix — ``job show``'s
     liveness section): who holds the row, when the holder last breathed,
     when the lease lapses — and, past the lapse, the LAPSED verdict: the
@@ -3707,13 +3743,18 @@ def _render_lease_face(row: Any) -> None:
         typer.echo(f"lock_expires_at: {expires}")
         if expires < datetime.now(UTC):
             lapsed_s = int((datetime.now(UTC) - expires).total_seconds())
+            events_command = append_shell_option(
+                f"taskq job events {row['id']}",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                pg_provider_ref,
+            )
             typer.echo(
                 f"lease: LAPSED ({lapsed_s}s ago) — the holder is presumed DEAD: this is "
                 "'the worker died', not 'the work is slow'. The reclaim sweep repends "
                 "the row (or crashes it past the attempt budget) within "
                 "TASKQ_SWEEP_INTERVAL (default 30s) — but only while a leader is up: "
                 "a lapsed lease with no live worker stays running until one returns. "
-                "Confirm the death: taskq job events " + str(row["id"])
+                f"Confirm the death: {events_command}"
             )
         else:
             typer.echo("lease: held (the heartbeat renews it while the holder lives)")
@@ -3824,9 +3865,12 @@ async def _job_cancel(
             typer.echo(f"no job {parsed} in {settings.schema_name}.jobs", err=True)
             raise typer.Exit(code=1)
         if row.status in TERMINAL_STATUSES:
+            retry_command = _command_with_pg_provider(
+                f"taskq job retry {parsed}", settings, pg_provider_ref
+            )
             typer.echo(
                 f"job {parsed} is already in a terminal state (status: {row.status}); "
-                "use `taskq job retry` to re-pend a resting job",
+                f"use `{retry_command}` to re-pend a resting job",
                 err=True,
             )
             raise typer.Exit(code=1)
@@ -4239,6 +4283,22 @@ def _flows_guard(settings: TaskQSettings) -> None:
         raise typer.Exit(code=1)
 
 
+def _command_with_pg_provider(
+    command: str, settings: TaskQSettings, pg_provider_ref: str | None
+) -> str:
+    """Make a recovery command re-select the authentication its caller used."""
+    return append_shell_option(
+        command,
+        PG_CREDENTIAL_PROVIDER_FLAG,
+        resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
+
+
+def _workflow_migration_command(settings: TaskQSettings, *, pg_provider_ref: str | None) -> str:
+    """The executable migration remedy, carrying the command's selected auth."""
+    return _command_with_pg_provider("taskq migrate up", settings, pg_provider_ref)
+
+
 def _parse_run_id(run_id: str) -> UUID:
     """The run id's parse (the guard's other half): a non-UUID is the
     named error + exit 1."""
@@ -4468,9 +4528,10 @@ async def _cache_list(
                 limit,
             )
         except asyncpg.exceptions.UndefinedTableError:
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
             typer.echo(
                 f"the schema {schema!r} has no workflow tables yet — "
-                "the surface needs the migrations: run `taskq migrate` against this "
+                f"the surface needs the migrations: run `{remedy}` against this "
                 "database, then retry",
                 err=True,
             )
@@ -4623,9 +4684,10 @@ async def _cache_evict(
             )
             typer.echo(f"evicted: {deleted.split('=')[-1]} row(s)")
         except asyncpg.exceptions.UndefinedTableError:
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
             typer.echo(
                 f"the schema {schema!r} has no workflow tables yet — "
-                "the surface needs the migrations: run `taskq migrate` against this "
+                f"the surface needs the migrations: run `{remedy}` against this "
                 "database, then retry",
                 err=True,
             )
@@ -4709,9 +4771,10 @@ async def _flows_list(
         except asyncpg.exceptions.UndefinedTableError:
             # The schema was never migrated — the named remedy, never a
             # traceback.
+            remedy = _workflow_migration_command(settings, pg_provider_ref=pg_provider_ref)
             typer.echo(
                 f"the schema {settings.schema_name!r} has no workflow tables yet — "
-                "the surface needs the migrations: run `taskq migrate` against this "
+                f"the surface needs the migrations: run `{remedy}` against this "
                 "database, then retry",
                 err=True,
             )
@@ -4814,6 +4877,7 @@ async def _flows_status(
 
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     wsql = WorkflowSql.build(settings.schema_name)
     async with cli_pg_connection(
         settings,
@@ -4832,7 +4896,10 @@ async def _flows_status(
         )
         if root is None:
             typer.echo(f"no run {parsed} (source: jobs where step_key = '__flow__')", err=True)
-            typer.echo("Action: taskq flows list shows the recent runs.", err=True)
+            list_command = append_shell_option(
+                "taskq flows list", PG_CREDENTIAL_PROVIDER_FLAG, effective_provider_ref
+            )
+            typer.echo(f"Action: {list_command} shows the recent runs.", err=True)
             raise typer.Exit(code=1)
         node_rows = await conn.fetch(wsql.workflow_nodes, parsed)
         # The 3am columns ride the engine query — WORKFLOW_NODES_SQL
@@ -4956,6 +5023,7 @@ async def _flows_status(
             )
             for row in run_holds
         ],
+        pg_provider_ref=effective_provider_ref,
     ):
         typer.echo(line)
 
@@ -5004,6 +5072,9 @@ def flows_holds(
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
+    effective_provider_ref = resolve_provider_ref(
+        pg_credential_provider, settings.pg_credential_provider
+    )
 
     async def run() -> None:
         async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
@@ -5012,14 +5083,17 @@ def flows_holds(
             except asyncpg.exceptions.UndefinedTableError:
                 # The schema never grew the workflow tables — the named remedy,
                 # never the traceback.
+                remedy = _workflow_migration_command(
+                    settings, pg_provider_ref=pg_credential_provider
+                )
                 typer.echo(
                     f"the schema {settings.schema_name!r} has no wf_signals table yet — "
-                    "the holds surface needs the migrations: run `taskq migrate` "
+                    f"the holds surface needs the migrations: run `{remedy}` "
                     "against this database, then retry",
                     err=True,
                 )
                 raise typer.Exit(code=1) from None
-            for line in format_holds(holds, run_id=run_id):
+            for line in format_holds(holds, run_id=run_id, pg_provider_ref=effective_provider_ref):
                 typer.echo(line)
 
     asyncio.run(run())
@@ -5104,7 +5178,13 @@ def _validate_through_gate(
     return dumped
 
 
-async def _workflow_name_of(pool: asyncpg.Pool, schema: str, run_id: UUID) -> tuple[str, str, str]:
+async def _workflow_name_of(
+    pool: asyncpg.Pool,
+    schema: str,
+    run_id: UUID,
+    *,
+    pg_provider_ref: str | None = None,
+) -> tuple[str, str, str]:
     """The run's (workflow name, node_key-source, root status) — the
     minimal root read the write verbs need to address the typed door."""
     root = await pool.fetchval(
@@ -5114,7 +5194,10 @@ async def _workflow_name_of(pool: asyncpg.Pool, schema: str, run_id: UUID) -> tu
     )
     if root is None:
         typer.echo(f"no run {run_id} (source: jobs where step_key = '__flow__')", err=True)
-        typer.echo("Action: taskq flows list shows the recent runs.", err=True)
+        list_command = append_shell_option(
+            "taskq flows list", PG_CREDENTIAL_PROVIDER_FLAG, pg_provider_ref
+        )
+        typer.echo(f"Action: {list_command} shows the recent runs.", err=True)
         raise typer.Exit(code=1)
     return str(root), "", ""
 
@@ -5174,6 +5257,7 @@ async def _flows_signal(
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         held = [h for h in await client.list(str(run_id)) if h.node_key == node]
@@ -5183,18 +5267,35 @@ async def _flows_signal(
                 "(source: wf_signals rows with status = 'held')",
                 err=True,
             )
-            typer.echo("Action: taskq flows holds shows what IS pending.", err=True)
+            holds_command = append_shell_option(
+                f"taskq flows holds {run_id}",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                effective_provider_ref,
+            )
+            typer.echo(f"Action: {holds_command} shows what IS pending.", err=True)
             raise typer.Exit(code=1)
         if len(held) > 1:
+            resolve_command = append_shell_option(
+                "taskq flows resolve <hold_id> <decision>",
+                PG_CREDENTIAL_PROVIDER_FLAG,
+                effective_provider_ref,
+            )
             typer.echo(
                 f"node {node!r} holds {len(held)} signals "
                 f"({', '.join(h.signal_name for h in held)}) — address one BY ID: "
-                "taskq flows resolve <hold_id> <decision>",
+                f"{resolve_command}",
                 err=True,
             )
             raise typer.Exit(code=1)
         hold = held[0]
-        workflow = (await _workflow_name_of(pool, settings.schema_name, run_id))[0]
+        workflow = (
+            await _workflow_name_of(
+                pool,
+                settings.schema_name,
+                run_id,
+                pg_provider_ref=effective_provider_ref,
+            )
+        )[0]
         validated = _validate_through_gate(app_obj, workflow, node, hold.signal_name, decision)
         result = await client.resolve(
             hold.hold_id, validated, reason=reason, principal=_cli_principal()
@@ -5310,6 +5411,7 @@ async def _flows_resolve(
 ) -> None:
     from taskq.workflows.api._hitl import HitlClient
 
+    effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
     async with _flows_pool(settings, pg_provider_ref=pg_provider_ref) as pool:
         client = HitlClient(pool, schema=settings.schema_name)
         hold = await client.get(str(hold_id))
@@ -5320,7 +5422,14 @@ async def _flows_resolve(
                 err=True,
             )
             raise typer.Exit(code=1)
-        root_name = (await _workflow_name_of(pool, settings.schema_name, UUID(hold.run_id)))[0]
+        root_name = (
+            await _workflow_name_of(
+                pool,
+                settings.schema_name,
+                UUID(hold.run_id),
+                pg_provider_ref=effective_provider_ref,
+            )
+        )[0]
         validated = _validate_through_gate(
             app_obj, root_name, hold.node_key, hold.signal_name, decision
         )
@@ -5475,7 +5584,10 @@ def flows_retry(
                 "'__flow__' is refused; re-run the flow instead of the root node",
                 err=True,
             )
-            typer.echo("Action: taskq flows status shows the node's current state.", err=True)
+            status_command = _command_with_pg_provider(
+                f"taskq flows status {parsed}", settings, pg_credential_provider
+            )
+            typer.echo(f"Action: {status_command} shows the node's current state.", err=True)
             raise typer.Exit(code=1)
 
     asyncio.run(run())
