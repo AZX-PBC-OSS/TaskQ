@@ -109,6 +109,7 @@ this table consolidates the constructor surface in one place.
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Only used when `dsn` or `pg_provider` is provided. |
 | `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. Mutually exclusive with `redis_client`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. |
+| `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built Redis client. Requires `redis_url`, cannot be combined with caller-owned `redis_client`, and overrides `TASKQ_REDIS_PROTOCOL` when supplied. An explicit `?protocol=` query parameter on `redis_url` retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
 | `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool; the client-side `TASKQ_RELOAD_INTERVAL`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
@@ -275,7 +276,7 @@ async def enqueue(
     span_id: str | None = None,
     metadata: dict[str, object] | None = None,
     tags: list[str] | None = None,
-    connection: "asyncpg.Connection | None" = None,
+    connection: "asyncpg.Connection | PoolConnectionProxy | None" = None,
 ) -> JobHandle[R]: ...
 ```
 
@@ -303,7 +304,7 @@ Serialises the payload through `ref.payload_type`, enqueues the job, and returns
 | `span_id` | `str \| None` | extracted from OTel span | Span ID for distributed tracing. See `trace_id`. |
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata stored in the `jobs.metadata` JSONB column. Merged with the library-injected `singleton` key when applicable. The caller's dict is never mutated. **Reserved keys are stripped, not rejected**: a `batch_id` or `cron_schedule_id` in a caller-supplied metadata dict is silently removed on the way to the row (a single-job enqueue cannot self-assert batch membership or cron provenance) — every other key lands as written. |
 | `tags` | `list[str] \| None` | `[]` | Per-job tags stored in `jobs.tags text[]`. Must match `\A\w(?:[\w\-]*\w)?\Z` (1-255 chars). Used for filtering and categorization in queries and the admin UI. See [Tags](#tags). |
-| `connection` | `asyncpg.Connection \| None` | `None` | Caller-owned PostgreSQL connection to run the job INSERT on instead of checking out from the pool. Inside `async with conn.transaction():`, the job commits or rolls back atomically with surrounding domain writes. See [Transactional enqueue (`connection=`)](#transactional-enqueue-connection). |
+| `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned PostgreSQL connection (raw or pool-acquired) to run the job INSERT on instead of checking out from the pool. Inside `async with conn.transaction():`, the job commits or rolls back atomically with surrounding domain writes; a second concurrent write on the same in-flight connection is refused with `ConcurrentConnectionError`. See [Transactional enqueue (`connection=`)](#transactional-enqueue-connection). |
 
 ### Queue overrides: first placement only
 
@@ -578,10 +579,23 @@ When an active OTel span is valid, `trace_id` and `span_id` are extracted automa
 
 ### Transactional enqueue (`connection=`)
 
-Pass an `asyncpg.Connection` via `connection=` to run the job INSERT on your own database
-connection instead of checking one out from TaskQ's pool. Both `TaskQ.enqueue()` and
-`JobsClient.enqueue()` accept `connection=` as a keyword-only parameter.
+Pass an `asyncpg.Connection` — or a pool-acquired `PoolConnectionProxy`, what
+`async with pool.acquire() as conn:` yields — via `connection=` to run the job
+INSERT on your own database connection instead of checking one out from
+TaskQ's pool. Both `TaskQ.enqueue()` and `JobsClient.enqueue()` accept
+`connection=` as a keyword-only parameter, as do the batch doors
+(`enqueue_batch`, `enqueue_batch_streaming`, `enqueue_batch_fast`) and the
+in-actor `ctx.jobs` enqueuer (`SubJobEnqueuer.enqueue`, `enqueue_batch`).
 
+- **One connection, one unit of work:** a connection that carries transaction
+  state is never shared across concurrent units of work. asyncpg allows one
+  operation per connection at a time; overlapping writes surface as a raw
+  `asyncpg.InterfaceError` and can strand your open transaction. Every
+  transactional-enqueue door refuses an overlapping second write up front with
+  `ConcurrentConnectionError` (a `TaskQError`) — the write already in flight
+  is unaffected, and the refused caller's transaction stays usable. Give each
+  concurrent task its own connection (acquire one per task from the pool), and
+  await writes on a shared connection sequentially.
 - **Atomic commit and rollback:** Inside `async with conn.transaction():`, your domain writes and
   the job row commit together or roll back together.
 - **Transactional wake `NOTIFY`:** The `jobs` INSERT trigger's `pg_notify` wake signal is
@@ -600,7 +614,7 @@ connection instead of checking one out from TaskQ's pool. Both `TaskQ.enqueue()`
   transaction for `max_pending` and `unique_for` preflight checks.
 - **In-memory testing:** `InMemoryBackend` accepts `connection=` via `enqueue_with_conn` with full
   idempotency, mismatch, singleton, and `unique_for` parity, without simulating SQL transaction
-  rollback.
+  rollback. The concurrency refusal is identical on both backends.
 
 ```python
 import asyncio
@@ -665,7 +679,7 @@ async def enqueue_batch[R: BaseModel | None](
     items: Sequence[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
-    connection: "asyncpg.Connection | None" = None,
+    connection: "asyncpg.Connection | PoolConnectionProxy | None" = None,
     failure_policy: BatchFailurePolicy | None = None,
     finalizer: EnqueueItem[Any] | None = None,
 ) -> BatchHandle[R]: ...
@@ -683,7 +697,7 @@ Supply `batch_id` to set it explicitly; omit it and a UUIDv7 is generated automa
 |---|---|---|---|
 | `items` | `Sequence[EnqueueItem[R]]` | required | 1-1000 items to enqueue. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs in this batch. |
-| `connection` | `asyncpg.Connection \| None` | `None` | Specific connection to use; useful for transactional enqueues. |
+| `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Specific connection to use (raw or pool-acquired); useful for transactional enqueues. |
 | `failure_policy` | `BatchFailurePolicy \| None` | `None` | Abort the batch after observing a run of consecutive job failures. See [Batch failure policies](#batch-failure-policies). |
 | `finalizer` | `EnqueueItem[Any] \| None` | `None` | A job enqueued alongside the batch and dispatched immediately; the in-actor `wait_for_batch` snooze pattern gates on child-job completion. See [Batch finalizer](#batch-finalizer). |
 
@@ -839,7 +853,7 @@ async def enqueue_batch_fast(
     items: list[EnqueueItem[Any]],
     *,
     batch_id: UUID | None = None,
-    connection: "asyncpg.Connection | None" = None,
+    connection: "asyncpg.Connection | PoolConnectionProxy | None" = None,
 ) -> int: ...
 ```
 
@@ -1040,7 +1054,7 @@ async def enqueue_batch_streaming[R: BaseModel | None](
     items: Iterable[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
-    connection: "asyncpg.Connection | None" = None,
+    connection: "asyncpg.Connection | PoolConnectionProxy | None" = None,
     failure_policy: BatchFailurePolicy | None = None,
     finalizer: EnqueueItem[Any] | None = None,
     chunk_size: int = 1000,
@@ -1069,7 +1083,7 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
 |---|---|---|---|
 | `items` | `Iterable[EnqueueItem[R]]` | required | Lazy iterable of items. Must not be empty. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs. |
-| `connection` | `asyncpg.Connection \| None` | `None` | Caller-owned connection for transactional enqueue. |
+| `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned connection (raw or pool-acquired) for transactional enqueue. |
 | `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
 | `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
 | `chunk_size` | `int` | `1000` | Items per INSERT (1-1000). |
@@ -2017,7 +2031,7 @@ async def enqueue(
     actor_ref: ActorRef[P, R],
     payload: P,
     *,
-    connection: asyncpg.Connection | None = None,
+    connection: asyncpg.Connection | PoolConnectionProxy | None = None,
     scheduled_at: datetime | None = None,
     priority: int | None = None,
     fairness_key: str | None = None,
@@ -2040,8 +2054,10 @@ Enqueues a single sub-job. Accepts the same options as `JobsClient.enqueue()` ex
 
 - No `queue` override (sub-jobs use the actor's declared queue).
 - No explicit `trace_id` / `span_id` (extracted from the active OTel span).
-- `connection` may be passed to use a specific `asyncpg.Connection` rather than the LOOP-scope
-  connection.
+- `connection` may be passed to use a specific `asyncpg.Connection` or pool-acquired
+  `PoolConnectionProxy` rather than the LOOP-scope connection. Overlapping writes on one
+  in-flight connection are refused with `ConcurrentConnectionError` — one connection is one
+  unit of work.
 
 #### Tag inheritance
 
@@ -2091,7 +2107,7 @@ async def enqueue_batch[R: BaseModel | None](
     items: Sequence[EnqueueItem[R]],
     *,
     batch_id: UUID | None = None,
-    connection: asyncpg.Connection | None = None,
+    connection: asyncpg.Connection | PoolConnectionProxy | None = None,
 ) -> list[JobHandle[R]]: ...
 ```
 

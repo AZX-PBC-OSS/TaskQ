@@ -804,6 +804,68 @@ async def test_collect_passes_the_connect_and_statement_budgets_to_asyncpg(
     assert conn.closed
 
 
+async def test_collect_reads_forwards_workflows_enabled_to_fetch_stranded_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_collect_reads`` forwards ``WorkerSettings.workflows_enabled`` to
+    ``fetch_stranded_jobs`` so least-privilege deployments without ``wf_*``
+    grants can run ``taskq doctor`` cleanly."""
+    from taskq.backend._pg_capabilities import PgCapabilities
+    from taskq.settings import WorkerSettings
+    from taskq.timescale import StorageMode
+
+    seen_kwargs: dict[str, object] = {}
+
+    async def _fake_probe(*_args: object, **_kwargs: object) -> PgCapabilities:
+        return PgCapabilities.from_server_version_num(180006)
+
+    async def _fake_empty(*_args: object, **_kwargs: object) -> list[object]:
+        return []
+
+    async def _fake_stranded(
+        _conn: object,
+        *,
+        schema: str,
+        worker_liveness_seconds: int,
+        workflows_enabled: bool = True,
+    ) -> list[object]:
+        seen_kwargs.update(
+            schema=schema,
+            worker_liveness_seconds=worker_liveness_seconds,
+            workflows_enabled=workflows_enabled,
+        )
+        return []
+
+    async def _fake_storage_mode(_conn: object) -> StorageMode:
+        return StorageMode.VANILLA
+
+    async def _fake_pg_engine(*_args: object, **_kwargs: object) -> PgEngineSnapshot:
+        return cast("PgEngineSnapshot", object())
+
+    monkeypatch.setattr("taskq.doctor.fetchers.probe_pg_capabilities", _fake_probe)
+    monkeypatch.setattr("taskq.doctor.fetchers.list_actor_configs", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.list_queues", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_stranded_jobs", _fake_stranded)
+    monkeypatch.setattr("taskq.doctor.fetchers.list_worker_stall_tallies", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_queue_imbalance", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_wait_distribution", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_overprovisioning", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_drain_estimates", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.fetch_cron_ledger", _fake_empty)
+    monkeypatch.setattr("taskq.doctor.fetchers.detect_storage_mode", _fake_storage_mode)
+    monkeypatch.setattr("taskq.doctor.fetchers._read_pg_engine", _fake_pg_engine)
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost/taskq",
+            "TASKQ_WORKFLOWS_ENABLED": "false",
+        }
+    )
+    await _collect_reads(cast("asyncpg.Connection", object()), settings)
+
+    assert seen_kwargs["workflows_enabled"] is False
+
+
 async def test_collect_uses_the_direct_dsn_and_bounded_provider_factory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

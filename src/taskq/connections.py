@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     import asyncpg.pool
     import redis.asyncio as redis_async
 
+    from taskq.backend._protocol import ConnLike
     from taskq.settings import TaskQSettings, WorkerSettings
 
 __all__ = [
@@ -1252,6 +1253,53 @@ def unwrap_physical_conn(conn: object) -> object:
     """
     underlying: object = getattr(conn, "_con", None)
     return conn if underlying is None else underlying
+
+
+# ── Caller-owned connection write discipline ──────────────────────────
+#
+# asyncpg runs one operation per connection at a time, and a connection
+# carrying transaction state is one unit of work: two overlapping writes
+# surface as a raw ``InterfaceError`` on a healthy connection and can
+# strand the caller's open transaction. The transactional-enqueue paths
+# (taskq.client) and the workflow emit/cursor paths (taskq.workflows)
+# share this registry so overlap WITHIN and ACROSS those surfaces on one
+# connection is refused up front with the surface's own typed error
+# instead.
+
+_ACTIVE_CALLER_CONNS: set[int] = set()
+"""``id()`` of every connection currently carrying an in-flight
+caller-owned TaskQ write."""
+
+
+@asynccontextmanager
+async def _guard_caller_conn(
+    conn: ConnLike | None,
+    *,
+    refuse: Callable[[str], Exception],
+) -> AsyncGenerator[None, None]:
+    """Reject overlapping caller-owned TaskQ writes on one connection.
+
+    *refuse* builds the refusing surface's own typed error from the
+    message (``EmitTransactionError`` for the workflow surfaces,
+    ``ConcurrentConnectionError`` for the enqueue surfaces). ``conn=None``
+    (the pool-checkout paths and the in-memory buffered path, which
+    never touches a connection) is a no-op.
+    """
+    if conn is None:
+        yield
+        return
+    key = id(conn)
+    if key in _ACTIVE_CALLER_CONNS:
+        raise refuse(
+            "connection= already carries an in-flight TaskQ write (enqueue or "
+            "workflow emit); a connection that carries transaction state is "
+            "one unit of work - give each concurrent unit its own connection."
+        )
+    _ACTIVE_CALLER_CONNS.add(key)
+    try:
+        yield
+    finally:
+        _ACTIVE_CALLER_CONNS.discard(key)
 
 
 # ── Factory type aliases (PEP 695) ─────────────────────────────────────

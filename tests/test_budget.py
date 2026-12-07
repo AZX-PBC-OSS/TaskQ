@@ -90,6 +90,20 @@ def test_small_deployment_budget_values() -> None:
     assert budget.pgbouncer_recommended is False  # 17 <= 80
 
 
+def test_leader_disabled_excludes_election_connections_from_budget() -> None:
+    """A replica that cannot elect opens no leader lock, monitor, or cron
+    connection, so the fleet sizing does not charge those roles to it."""
+    settings = _settings(TASKQ_LEADER_ENABLED="false")
+
+    budget = compute_connection_budget(settings, num_worker_pods=3, num_leader_pods=1)
+
+    assert budget.direct_per_worker_non_leader == 9  # 4 dispatcher + 4 heartbeat + 1 notify
+    assert budget.direct_per_worker_leader == 9
+    assert budget.total_direct == 27
+    assert budget.total_pooled == 36
+    assert budget.total_pg == 63.0
+
+
 # ── Leader pods capped ────────────────────────────────────────────────────
 
 

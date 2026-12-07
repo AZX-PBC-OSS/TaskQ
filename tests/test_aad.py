@@ -745,3 +745,25 @@ async def test_aad_apis_reject_invalid_timeout(bad_timeout: Any) -> None:
         EntraIdRedisProvider(_FakeAsyncCredential(), timeout=bad_timeout)
     with pytest.raises(ValueError, match="acquisition timeout"):
         EntraIdProvider(_FakeAsyncCredential(), timeout=bad_timeout)
+
+
+async def test_aad_provider_originated_timeout_not_mislabeled_as_acquisition_deadline() -> None:
+    """A TimeoutError raised by the Azure SDK before TaskQ's acquisition deadline expires
+    is logged as aad-token-fetch-failed (error_type='TimeoutError'), not aad-token-fetch-timed-out."""
+
+    class _ProviderTimeoutCredential:
+        async def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+            raise TimeoutError("imds connect timed out token=secret-DO-NOT-LOG")
+
+    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
+        await fetch_pg_access_token(_ProviderTimeoutCredential(), timeout=30.0)
+
+    assert not any(log.get("event") == "aad-token-fetch-timed-out" for log in captured)
+    entry = next(
+        (log for log in captured if log.get("event") == "aad-token-fetch-failed"),
+        None,
+    )
+    assert entry is not None, f"expected aad-token-fetch-failed, got {captured!r}"
+    assert entry["scope"] == PG_TOKEN_SCOPE
+    assert entry["error_type"] == "TimeoutError"
+    assert "secret-DO-NOT-LOG" not in repr(entry)

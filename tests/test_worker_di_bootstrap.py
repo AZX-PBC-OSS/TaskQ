@@ -41,6 +41,7 @@ from taskq.exceptions import DependencyCycle, DIError, MissingProvider, ScopeVio
 from taskq.obs import ErrorReporter
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import EmptyPayload
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.health import unique_health_sock_path
 from taskq.worker.deps import WorkerDeps
@@ -146,7 +147,12 @@ def _backend_methods_stub() -> Backend:
     return raw  # type: ignore[return-value]
 
 
-def _stub_deps(settings: WorkerSettings, *, redis_client: Any = None) -> WorkerDeps:
+def _stub_deps(
+    settings: WorkerSettings,
+    *,
+    redis_client: Any = None,
+    redis_client_factory: Any = None,
+) -> WorkerDeps:
     pool = _FakePool()
     return WorkerDeps(
         settings=settings,
@@ -156,6 +162,7 @@ def _stub_deps(settings: WorkerSettings, *, redis_client: Any = None) -> WorkerD
         notify_conn=None,
         leader_conn=None,
         redis_client=redis_client,
+        redis_client_factory=redis_client_factory,
         # The bootstrap asserts the incremental stack exists after
         # open_worker_deps yields (it pushes the boot-failure deregister
         # backstop onto it); the real open_worker_deps owns that stack,
@@ -212,7 +219,9 @@ async def _run_main_with_mocked_deps(
     loops_started: list[str] | None = None,
     leader_kwargs: dict[str, Any] | None = None,
     redis_client: Any = None,
+    redis_client_factory: Any = None,
     captured_loop_scopes: list[LoopScope] | None = None,
+    captured_deps: list[WorkerDeps] | None = None,
     captured_register_kwargs: list[dict[str, object]] | None = None,
     hold_shutdown: asyncio.Event | None = None,
 ) -> int:
@@ -223,10 +232,20 @@ async def _run_main_with_mocked_deps(
     refusal happened before any of them started.  *leader_kwargs* collects
     the keyword arguments the bootstrap handed ``MaintenanceLeader``, so a
     test can assert the composition the leader actually received.
+    *captured_deps* exposes the constructed :class:`WorkerDeps` (the
+    reload-coordinator and Redis DI wiring run real against it), and
+    *redis_client_factory* threads a factory onto the stub deps so
+    ``reload_credentials`` has a Redis resource to rotate.
     """
     fake_backend = _backend_methods_stub()
     worker_id_val = new_uuid()
-    deps = _stub_deps(settings, redis_client=redis_client)
+    deps = _stub_deps(
+        settings,
+        redis_client=redis_client,
+        redis_client_factory=redis_client_factory,
+    )
+    if captured_deps is not None:
+        captured_deps.append(deps)
 
     async def _fake_register(pool: object, s: WorkerSettings, **kwargs: object) -> object:
         if captured_register_kwargs is not None:
@@ -588,40 +607,6 @@ async def test_fresh_registry_auto_registers_system_clock() -> None:
     assert clock_entry.scope == Scope.PROCESS
 
 
-# ── bootstrap registers the Redis rate-limit pool provider ────────
-
-
-async def test_bootstrap_registers_redis_pool_provider() -> None:
-    """_main registers a redis.asyncio.Redis provider at LOOP scope.
-
-    Regression: worker/dispatch.py resolves the rate-limit Redis client
-    from DI; bootstrap must register it alongside RateLimitRegistry or
-    Redis-backed rate limits fail at dispatch time. Registration is
-    conditional on redis_url being configured because LoopScope.bootstrap
-    eagerly resolves LOOP providers and get_redis_pool raises when
-    redis_url is None (the no-Redis boot path is covered by the Clock
-    bootstrap tests above, which run with redis_url unset).
-    """
-    import redis.asyncio as redis_async
-
-    from taskq.ratelimit._provider import get_redis_pool
-
-    registry = ProviderRegistry()
-    settings = _settings(redis_url="redis://localhost:6379/0")
-    registry.register_value(WorkerSettings, Scope.PROCESS, settings)
-
-    assert registry.has_provider(redis_async.Redis) is False
-
-    result = await _run_main_with_mocked_deps(settings, _registry=registry)
-    assert result == 0
-
-    assert registry.has_provider(redis_async.Redis) is True
-    redis_entry = registry.get(redis_async.Redis)
-    assert redis_entry.scope == Scope.LOOP
-    assert redis_entry.kind == "factory"
-    assert redis_entry.impl is get_redis_pool
-
-
 # ── fail fast when a Redis-backend rate limit lacks TASKQ_REDIS_URL ──
 
 
@@ -868,69 +853,6 @@ async def test_bootstrap_ignores_redis_rate_limit_of_unserved_actor() -> None:
     )
 
     result = await _run_main_with_mocked_deps(_settings())
-    assert result == 0
-
-
-async def test_bootstrap_clear_error_when_redis_extra_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TASKQ_REDIS_URL set + served redis limits + [redis] extra missing
-    raises an actionable bootstrap error naming the extra and the limits.
-
-    Regression: an unguarded configuration surfaces as a bare
-    ``MissingProvider`` at DI validate, with no hint that the fix is
-    installing the extra.
-
-    The absent-extra state is driven through the REAL
-    ``_redis_extra_installed`` - poisoning ``sys.modules["redis"]`` is
-    byte-identical to the package never having been installed (the import
-    machinery raises ``ModuleNotFoundError`` on the parent, exactly the
-    state the probe exists to detect). Mocking the probe itself is how the
-    dotted-``find_spec`` crash shipped with zero coverage of the one line
-    that was wrong.
-    """
-    import sys
-
-    from taskq.ratelimit.registry import registry as rl_registry
-    from taskq.ratelimit.token_bucket import TokenBucket
-
-    rl_registry.register(
-        TokenBucket(
-            name="redis_bucket_needs_extra",
-            capacity=10.0,
-            refill_per_second=1.0,
-            backend="redis",
-        )
-    )
-
-    @actor(rate_limits=["redis_bucket_needs_extra"])
-    async def served_actor(payload: EmptyPayload) -> None:
-        pass
-
-    monkeypatch.setitem(sys.modules, "redis", None)
-
-    with pytest.raises(RuntimeError, match=r"taskq-py\[redis\]"):
-        await _run_main_with_mocked_deps(
-            _settings(redis_url="redis://localhost:6379/0"),
-            actor_registry={served_actor.name: served_actor},
-        )
-
-
-async def test_bootstrap_redis_url_without_extra_and_no_redis_limits_boots(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TASKQ_REDIS_URL set with the extra missing but no served redis-backed
-    limits is harmless: the worker boots (register_redis_pool silently skips
-    and nothing requires the provider).
-
-    The absent-extra state is real (``sys.modules`` poisoning), not a mock
-    of the probe under test - see the sibling test above.
-    """
-    import sys
-
-    monkeypatch.setitem(sys.modules, "redis", None)
-
-    result = await _run_main_with_mocked_deps(_settings(redis_url="redis://localhost:6379/0"))
     assert result == 0
 
 
@@ -1986,10 +1908,10 @@ async def test_bootstrap_shared_redis_client_not_closed_by_loop_scope_across_exi
         )
         assert result == 0
     elif exit_mode == "bootstrap_error":
-        with socket_mod.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            probe.listen(1)
-            taken = probe.getsockname()[1]
+        with socket_mod.socket() as bound_socket:
+            bound_socket.bind(("127.0.0.1", 0))
+            bound_socket.listen(1)
+            taken = bound_socket.getsockname()[1]
             settings = _settings(
                 redis_url="redis://localhost:6379/0",
                 TASKQ_HEALTH_PORT=taken,
@@ -2157,45 +2079,86 @@ async def test_bootstrap_real_open_worker_deps_caller_owned_redis_never_closed()
     assert aclose_spy.await_count == 0
 
 
-async def test_bootstrap_deps_redis_client_without_extra_raises_only_when_redis_limits_served(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When deps.redis_client is present in a core-only environment without
-    [redis] installed, bootstrap fails with the install hint iff served actors
-    declare Redis-backed rate limits, and boots cleanly otherwise."""
-    import sys
+async def test_main_reload_replaces_redis_loop_di_binding_from_first_to_second_client() -> None:
+    """``_main``'s own reload wiring end to end: the Redis DI binding moves
+    from the first factory-built client to the second after
+    ``deps.request_reload()``.
 
-    from taskq.ratelimit.registry import registry as rl_registry
-    from taskq.ratelimit.token_bucket import TokenBucket
+    Drives the real ``_main`` bootstrap (real Redis LOOP-DI value
+    registration, real reload coordinator spawned with
+    ``refresh_redis_client_di=redis_client_registered_in_di``) against a
+    stub deps carrying a real ``redis.asyncio.Redis`` client and a factory
+    that builds a second one; only the pools, sibling loops and signal
+    seams are faked. The old client's bounded drain close and the new
+    client's cleanup are both verified, so a reload that swaps the DI
+    binding but leaks either client fails here.
+    """
+    import redis.asyncio as redis_async
 
-    rl_registry.register(
-        TokenBucket(
-            name="redis_bucket_deps_client_missing_extra",
-            capacity=10.0,
-            refill_per_second=1.0,
-            backend="redis",
-        )
-    )
+    first_client = redis_async.Redis()
+    second_client = redis_async.Redis()
+    first_close_spy = AsyncMock(wraps=first_client.aclose)
+    first_client.aclose = first_close_spy  # type: ignore[method-assign]  # Why: prove the reload's bounded drain closes the replaced client.
+    second_close_spy = AsyncMock(wraps=second_client.aclose)
+    second_client.aclose = second_close_spy  # type: ignore[method-assign]  # Why: prove the swapped-in client is closed exactly once at teardown.
 
-    @actor(rate_limits=["redis_bucket_deps_client_missing_extra"])
-    async def served_actor(payload: EmptyPayload) -> None:
+    async def _second_factory() -> Any:
+        return second_client
+
+    @actor(name="redis_reload_consumer_actor")
+    async def _redis_reload_consumer_actor(payload: EmptyPayload) -> None:
         pass
 
-    dummy_client = object()
-    monkeypatch.setitem(sys.modules, "redis", None)
+    captured_deps: list[WorkerDeps] = []
+    captured_loop_scopes: list[LoopScope] = []
+    started = asyncio.Event()
 
-    with pytest.raises(RuntimeError, match=r"taskq-py\[redis\]"):
-        await _run_main_with_mocked_deps(
-            _settings(),
-            actor_registry={served_actor.name: served_actor},
-            redis_client=dummy_client,
+    task = asyncio.create_task(
+        _run_main_with_mocked_deps(
+            _settings(redis_url="redis://localhost:6379/0", TASKQ_HEALTH_ENABLED="false"),
+            actor_registry={_redis_reload_consumer_actor.name: _redis_reload_consumer_actor},
+            redis_client=first_client,
+            redis_client_factory=_second_factory,
+            captured_deps=captured_deps,
+            captured_loop_scopes=captured_loop_scopes,
+            hold_shutdown=started,
         )
-
-    result = await _run_main_with_mocked_deps(
-        _settings(),
-        redis_client=dummy_client,
     )
-    assert result == 0
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10.0)
+        deps = captured_deps[0]
+        # ``started`` fires on the first fake loop (heartbeat); the loop
+        # that carries ``loop_scope`` is a later sibling, so wait for its
+        # capture rather than racing the TaskGroup's spawn order.
+        await wait_for_condition(
+            lambda: bool(captured_loop_scopes),
+            description="the loop-scope-carrying consumer loop must start",
+        )
+        loop_scope = captured_loop_scopes[0]
+        assert loop_scope.get(redis_async.Redis) is first_client
+
+        deps.request_reload()
+        await wait_for_condition(
+            lambda: loop_scope.get(redis_async.Redis) is second_client,
+            description="LOOP DI redis binding must move to the reloaded client",
+        )
+        # The reload's bounded drain closes the replaced client in the
+        # background; it must land, and exactly once.
+        await wait_for_condition(
+            lambda: first_close_spy.await_count == 1,
+            description="replaced redis client must be drained closed",
+        )
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    # The stub deps owns no teardown for the swapped-in client (the real
+    # open_worker_deps would close it on its exit stack); close it here and
+    # assert both clients ended closed exactly once.
+    await second_client.aclose()
+    assert first_close_spy.await_count == 1
+    assert second_close_spy.await_count == 1
 
 
 async def test_bootstrap_workflows_disabled_skips_workflow_capability_and_projection() -> None:
@@ -2226,3 +2189,58 @@ async def test_bootstrap_workflows_disabled_skips_workflow_capability_and_projec
     assert result == 0
     assert register_calls
     assert register_calls[0]["workflow_execution"] is False
+
+
+async def test_bootstrap_leaderless_replica_logs_workflows_disabled_at_boot() -> None:
+    """A leaderless replica booted with ``workflows_enabled=False`` emits a visible
+    structured boot log stating workflow execution is disabled on this worker."""
+    import structlog.testing
+
+    with structlog.testing.capture_logs() as captured:
+        result = await _run_main_with_mocked_deps(
+            _settings(
+                TASKQ_LEADER_ENABLED="false",
+                TASKQ_WORKFLOWS_ENABLED="false",
+            )
+        )
+
+    assert result == 0
+    disabled_events = [
+        log
+        for log in captured
+        if "workflow" in str(log.get("event", "")).lower()
+        and "disabled" in str(log.get("event", "")).lower()
+    ]
+    assert disabled_events, (
+        f"expected a visible boot log on leaderless replica with workflows_enabled=False, "
+        f"got {captured!r}"
+    )
+
+
+async def test_open_worker_deps_redis_url_without_extra_raises_install_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ``open_worker_deps`` with ``TASKQ_REDIS_URL`` set and the ``[redis]``
+    extra absent fails immediately with an ``ImportError`` naming the install hint."""
+    import sys
+
+    from taskq.connections import WorkerConnections
+    from taskq.worker.deps import open_worker_deps
+
+    for mod_name in list(sys.modules):
+        if mod_name == "redis" or mod_name.startswith("redis."):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+    monkeypatch.setitem(sys.modules, "redis", None)
+
+    conns = WorkerConnections(
+        dispatcher_pool=_CapabilityFakePool(),  # type: ignore[arg-type]
+        heartbeat_pool=_CapabilityFakePool(),  # type: ignore[arg-type]
+        worker_pool=_CapabilityFakePool(),  # type: ignore[arg-type]
+        notify_conn=_CapabilityFakeConn(),  # type: ignore[arg-type]
+        leader_conn=_CapabilityFakeConn(),  # type: ignore[arg-type]
+    )
+    settings = _settings(redis_url="redis://localhost:6379/0", TASKQ_HEALTH_ENABLED="false")
+
+    with pytest.raises(ImportError, match=r"taskq-py\[redis\]"):
+        async with open_worker_deps(settings, connections=conns):
+            pass

@@ -1864,9 +1864,15 @@ class WorkerSettings(TaskQSettings):
         default=True,
         description="TASKQ_WORKFLOWS_ENABLED. Enable workflow-specific "
         "maintenance sweeps, workflow progress/run-hold samplers, and the "
-        "emit-capacity drain loop on this worker. Set to False for deployments "
-        "that run plain actors only or use a least-privilege database role "
-        "without grants on the wf_* tables.",
+        "emit-capacity drain loop on this worker, and keep this worker "
+        "eligible to execute workflow bodies (workers.metadata."
+        "workflow_execution). Set to False for deployments that run plain "
+        "actors only or use a least-privilege database role without grants "
+        "on the wf_* tables: the worker then stamps "
+        "workflow_execution=False at boot, skips every workflow sweep arm, "
+        "and runs the core retention/expiry maintenance without the "
+        "workflow-liveness holds (a once-per-process catalog warning fires "
+        "when the schema still carries wf_* relations).",
     )
     max_heartbeat_failures: int = Field(
         default=3,

@@ -574,12 +574,30 @@ preserved — the guards never touch reclaim-owned rows):
   gauge, or an auto-terminalisation sweep is a separate
   observability/product decision.
 
-**The operator surface:** the preserve-workflows posture is not a flag —
-the guards are unconditional on any schema the workflow round has applied,
-because a lost parent row is a correctness hazard, not a tuning knob. On a
-schema the workflow round has NOT applied, the candidate predicate falls
-back to the unguarded shape (semantically exact there: no workflow tables,
-no liveness to protect), logged once per process
+**The operator surface:** the preserve-workflows posture is not a tuning
+knob — the guards are unconditional on any schema the workflow round has
+applied *while workflows are enabled*, because a lost parent row is a
+correctness hazard, not a latency setting. `TASKQ_WORKFLOWS_ENABLED=false`
+is the one switch that drops them, and it exists for a specific
+deployment shape: plain-actor fleets whose database role is
+least-privilege and holds no `wf_*` grants — the guards' joins would
+fail on such a role, so the switch runs the core retention/expiry
+maintenance unguarded instead of crashing the leader. It is **unsafe on
+a schema with active workflow runs**: rows held only by workflow
+liveness (a run's `__flow__` root, undelivered `wf_outbox` intents, a
+join-wait child's result) become prunable/expirable early. Because a
+fully-migrated schema carries the `wf_*` relations even when the fleet
+never runs workflows, both disabled surfaces probe the system catalogs
+(`to_regclass` — a read that needs no `wf_*` privileges) and warn when
+the relations are present: `sweep_expired_results` logs
+`expiry-workflow-hold-disabled` **once per process** (the sweep ticks
+every `TASKQ_SWEEP_INTERVAL`, an unlatched line would fire forever), and
+`prune_terminal_jobs` logs `prune-workflow-holds-disabled` **once per
+invocation** (the prune schedule, daily by default, already bounds it),
+each naming the schema, the detected relations, and the disabled holds.
+On a schema the workflow round has NOT applied, the candidate predicate
+falls back to the unguarded shape (semantically exact there: no workflow
+tables, no liveness to protect), logged once per process
 (`prune-workflow-guard-fallback`).
 
 **The rolling-deploy note:** the result-expiry arm tolerates the missing

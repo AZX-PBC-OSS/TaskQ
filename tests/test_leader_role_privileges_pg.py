@@ -428,3 +428,108 @@ async def test_prune_and_stranded_jobs_honor_workflows_enabled_under_least_privi
             )
         finally:
             await role_conn.close()
+
+
+async def test_doctor_collect_honors_workflows_enabled_under_least_privilege_role(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """``taskq.doctor.fetchers.collect`` succeeds under a least-privilege role
+    without ``wf_*`` grants when ``workflows_enabled=False``, and fails loudly
+    with ``InsufficientPrivilegeError`` when ``workflows_enabled=True``."""
+    from taskq.doctor.fetchers import collect
+
+    schema = module_pg_schema.schema_name
+    async with _least_privilege_role(pg_dsn, schema) as role_dsn:
+        enabled_settings = _leader_test_settings(
+            role_dsn, schema, workflows_enabled=True, leader_enabled=True
+        )
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await collect(enabled_settings)
+
+        disabled_settings = _leader_test_settings(
+            role_dsn, schema, workflows_enabled=False, leader_enabled=True
+        )
+        reads = await collect(disabled_settings)
+        assert isinstance(reads.stranded, list)
+
+
+async def test_prune_with_workflows_disabled_warns_when_workflow_tables_exist_in_schema(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """When ``workflows_enabled=False`` runs against a schema that still has
+    ``wf_*`` relations (probed via catalog without requiring table grants),
+    ``prune_terminal_jobs`` emits a structured warning naming the disabled
+    workflow integrity holds."""
+    from taskq.worker._leader_shared import prune_terminal_jobs
+
+    schema = module_pg_schema.schema_name
+    async with _least_privilege_role(pg_dsn, schema) as role_dsn:
+        role_conn = await asyncpg.connect(role_dsn)
+        try:
+            with structlog.testing.capture_logs() as captured:
+                await prune_terminal_jobs(
+                    role_conn,
+                    retention_per_status={"succeeded": timedelta(days=30)},
+                    archive_retention=timedelta(days=365),
+                    schema=schema,
+                    workflows_enabled=False,
+                )
+        finally:
+            await role_conn.close()
+
+    warnings = [
+        log
+        for log in captured
+        if log.get("log_level") == "warning" and "workflow" in str(log.get("event", "")).lower()
+    ]
+    assert warnings, (
+        f"expected a structured warning about disabled workflow integrity holds "
+        f"when wf_* tables exist in schema {schema!r}, got {captured!r}"
+    )
+
+
+async def test_sweep_expired_results_with_workflows_disabled_warns_once_under_least_privilege_role(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``sweep_expired_results(workflows_enabled=False)`` under the
+    least-privilege role: the unguarded core statement runs with zero
+    ``wf_*`` grants, and the disabled-hold warning is emitted once per
+    process - the catalog probe is privilege-blind (``to_regclass`` reads
+    ``pg_class``/``pg_namespace`` only), so exactly the role this switch
+    exists for still learns the schema carries workflow relations."""
+    from taskq.backend import _sweeps as sweeps_mod
+
+    schema = module_pg_schema.schema_name
+    # Reset the process-global latch so this test observes the first-call
+    # emission regardless of execution order under pytest-randomly.
+    monkeypatch.setattr(sweeps_mod, "_expiry_workflow_hold_disabled_logged", False)
+
+    async with _least_privilege_role(pg_dsn, schema) as role_dsn:
+        role_conn = await asyncpg.connect(role_dsn)
+        try:
+            with structlog.testing.capture_logs() as first_logs:
+                first = await sweeps_mod.sweep_expired_results(
+                    role_conn, schema=schema, workflows_enabled=False
+                )
+            with structlog.testing.capture_logs() as second_logs:
+                second = await sweeps_mod.sweep_expired_results(
+                    role_conn, schema=schema, workflows_enabled=False
+                )
+        finally:
+            await role_conn.close()
+
+    assert first == 0
+    assert second == 0
+    first_warnings = [
+        log for log in first_logs if log.get("event") == "expiry-workflow-hold-disabled"
+    ]
+    assert len(first_warnings) == 1
+    assert first_warnings[0]["schema"] == schema
+    assert first_warnings[0]["workflow_tables"] == ["wf_edge"]
+    assert not [
+        log for log in second_logs if log.get("event") == "expiry-workflow-hold-disabled"
+    ], "the latch must keep the once-per-process warning off the 30s sweep cadence"

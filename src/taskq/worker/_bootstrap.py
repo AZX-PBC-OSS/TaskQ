@@ -94,7 +94,7 @@ from taskq.obs import (
     setup_logging,
 )
 from taskq.progress._flush import progress_flush_loop
-from taskq.ratelimit._provider import register_rate_limit_registry, register_redis_pool
+from taskq.ratelimit._provider import register_rate_limit_registry
 from taskq.ratelimit.refs import KeyedRateLimitRef
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.registry import registry as rl_registry
@@ -2124,44 +2124,18 @@ async def _main(
         # coordinator refresh the DI cache after a credential rotation.
         # register_value registers no teardown in LoopScope: open_worker_deps
         # remains the sole teardown owner (closing iff owns_redis=True).
+        # This is the only reachable registration shape: a real
+        # redis.asyncio.Redis client cannot exist without the [redis] extra
+        # installed, and open_worker_deps always builds deps.redis_client (or
+        # fails with the [redis] install hint) whenever settings.redis_url is
+        # set, so no separate URL-set arm exists here.
         redis_client_registered_in_di = False
-        if deps.redis_client is not None:
-            if _redis_extra_installed():
-                import redis.asyncio as redis_async
+        if deps.redis_client is not None and _redis_extra_installed():
+            import redis.asyncio as redis_async
 
-                if not registry.has_provider(redis_async.Redis):
-                    registry.register_value(redis_async.Redis, Scope.LOOP, deps.redis_client)
-                    redis_client_registered_in_di = True
-            else:
-                redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
-                if redis_backed:
-                    msg = (
-                        "A Redis client is configured on the worker but the [redis] extra "
-                        "is not installed; it is required by rate limit(s): "
-                        f"{', '.join(redis_backed)}. Install it with: "
-                        "pip install 'taskq-py[redis]'"
-                    )
-                    raise RuntimeError(msg)
-        elif settings.redis_url is not None:
-            if not _redis_extra_installed():
-                # Why: without this check the missing extra surfaces later as
-                # a bare MissingProvider at di validate, no hint that the
-                # fix is installing the package. Only raise when Redis is
-                # actually required: a URL set without redis-backed limits
-                # is harmless (register_redis_pool silently skips).
-                redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
-                if redis_backed:
-                    msg = (
-                        "TASKQ_REDIS_URL is set but the [redis] extra is not "
-                        "installed; it is required by rate limit(s): "
-                        f"{', '.join(redis_backed)}. Install it with: "
-                        "pip install 'taskq-py[redis]'"
-                    )
-                    raise RuntimeError(msg)
-            # Why: LoopScope.bootstrap eagerly resolves every loop provider,
-            # and get_redis_pool raises when redis_url is None, registering
-            # unconditionally would crash workers that don't use Redis.
-            register_redis_pool(registry)
+            if not registry.has_provider(redis_async.Redis):
+                registry.register_value(redis_async.Redis, Scope.LOOP, deps.redis_client)
+                redis_client_registered_in_di = True
         registry.validate(actors=actors_list, rate_limit_registry=resolved_rl_registry)
         _validate_error_reporter_scope(registry)
 
@@ -2303,6 +2277,20 @@ async def _main(
                 _wf_execution = _wf_execution_mod
             except ImportError:  # pragma: no cover - the engine module is unimportable here
                 _wf_execution = None
+        else:
+            # Emitted before register_worker assigns worker_id, like the
+            # pre-registration startup events: this replica opts out of
+            # workflow execution (workers.metadata.workflow_execution=False)
+            # at the very stamp that follows, and the leader-enabled arm logs
+            # its own maintenance-side workflows-disabled line - this one is
+            # the per-replica execution capability, visible on leaderless
+            # job-processing replicas too.
+            _startup_log.info(
+                "worker-workflows-disabled",
+                kind="worker_workflows_disabled",
+                leader_enabled=settings.leader_enabled,
+                workflow_execution=False,
+            )
         if _wf_execution is not None:
             wf_execution_capable = _wf_execution.workflow_execution_capable()
             if wf_execution_capable:

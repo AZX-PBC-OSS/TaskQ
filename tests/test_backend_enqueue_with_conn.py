@@ -16,13 +16,15 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
-from taskq import JobsClient, TaskQ, actor
+from taskq import ConcurrentConnectionError, JobsClient, SubJobEnqueuer, TaskQ, actor
 from taskq.backend._protocol import JobRow
+from taskq.batch import EnqueueItem
 from taskq.constants import require_schema, wake_channel
 from taskq.exceptions import (
     IdempotencyKeyActorMismatchError,
     MaxPendingExceededError,
     SingletonCollisionError,
+    TaskQError,
 )
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema, _open_pg_backend_on_schema
@@ -518,5 +520,301 @@ class TestClientEnqueueWithConnectionIntegration:
             assert exc_info.value.actor == _tx_capped_actor.name
             assert exc_info.value.max_pending == 1
             assert not clean_pg_conn.is_in_transaction()
+        finally:
+            await stack.aclose()
+
+    async def test_concurrent_enqueue_on_same_connection_refuses_without_stranding_transaction(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``enqueue(..., connection=conn)`` calls on one connection
+        refuse cleanly with a typed ``TaskQError`` instead of letting asyncpg
+        raise ``InterfaceError`` and strand the caller's open transaction."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn,
+            module_pg_schema.schema_name,
+        )
+        try:
+            client = JobsClient(backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    *(
+                        client.enqueue(
+                            _tx_order_actor,
+                            _OrderPayload(order_id=f"concurrent-{i}"),
+                            connection=clean_pg_conn,
+                        )
+                        for i in range(5)
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            succeeded = [r for r in results if not isinstance(r, BaseException)]
+            errors = [r for r in results if isinstance(r, BaseException)]
+            assert len(succeeded) >= 1
+            assert len(errors) >= 1
+            assert all(isinstance(err, TaskQError) for err in errors), (
+                f"expected typed TaskQError refusals, got {errors!r}"
+            )
+            assert not any(isinstance(err, asyncpg.InterfaceError) for err in errors)
+            for handle in succeeded:
+                assert await backend.get(handle.job_id) is not None
+        finally:
+            await stack.aclose()
+
+    async def _assert_one_wins_one_refused[T](
+        self, results: list[T | BaseException]
+    ) -> tuple[T, ConcurrentConnectionError]:
+        """Exactly one overlapping write won and the other refused with
+        ``ConcurrentConnectionError``: the guard registers the connection
+        synchronously before the winner's first backend round trip
+        suspends, so a second overlap can only be refused, never missed
+        and never raced into asyncpg's ``InterfaceError``."""
+        errors = [r for r in results if isinstance(r, BaseException)]
+        successes = [r for r in results if not isinstance(r, BaseException)]
+        assert len(successes) == 1, f"expected exactly one winning write, got {results!r}"
+        assert len(errors) == 1, f"expected exactly one refusal, got {results!r}"
+        assert isinstance(errors[0], ConcurrentConnectionError), f"got {errors[0]!r}"
+        return successes[0], errors[0]
+
+    async def test_concurrent_enqueue_batch_on_same_connection_refuses(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``enqueue_batch(..., connection=conn)`` calls: one
+        batch lands, the other refuses with ``ConcurrentConnectionError``."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            client = JobsClient(backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    client.enqueue_batch(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor, payload=_OrderPayload(order_id=f"cb-{i}")
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    client.enqueue_batch(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor,
+                                payload=_OrderPayload(order_id=f"cb2-{i}"),
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            winner, _ = await self._assert_one_wins_one_refused(results)
+            for handle in winner.job_handles:
+                assert await backend.get(handle.job_id) is not None
+        finally:
+            await stack.aclose()
+
+    async def test_concurrent_enqueue_batch_streaming_on_same_connection_refuses(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``enqueue_batch_streaming(..., connection=conn)`` calls:
+        one stream drains, the other refuses with ``ConcurrentConnectionError``."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            client = JobsClient(backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    client.enqueue_batch_streaming(
+                        (
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor, payload=_OrderPayload(order_id=f"cs-{i}")
+                            )
+                            for i in range(3)
+                        ),
+                        connection=clean_pg_conn,
+                    ),
+                    client.enqueue_batch_streaming(
+                        (
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor,
+                                payload=_OrderPayload(order_id=f"cs2-{i}"),
+                            )
+                            for i in range(3)
+                        ),
+                        connection=clean_pg_conn,
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            winner, _ = await self._assert_one_wins_one_refused(results)
+            assert len(winner.job_handles) == 3
+        finally:
+            await stack.aclose()
+
+    async def test_concurrent_enqueue_batch_fast_on_same_connection_refuses(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``enqueue_batch_fast(..., connection=conn)`` calls: one
+        COPY lands, the other refuses with ``ConcurrentConnectionError``."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            client = JobsClient(backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    client.enqueue_batch_fast(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor, payload=_OrderPayload(order_id=f"cf-{i}")
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    client.enqueue_batch_fast(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor,
+                                payload=_OrderPayload(order_id=f"cf2-{i}"),
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            winner, _ = await self._assert_one_wins_one_refused(results)
+            assert winner == 2
+        finally:
+            await stack.aclose()
+
+    async def test_concurrent_sub_job_enqueuer_enqueue_on_same_connection_refuses(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``SubJobEnqueuer.enqueue(..., connection=conn)`` calls:
+        one child lands, the other refuses with ``ConcurrentConnectionError``."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            enqueuer = SubJobEnqueuer(None, None, backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    enqueuer.enqueue(
+                        _tx_order_actor,
+                        _OrderPayload(order_id="sub-concurrent-1"),
+                        connection=clean_pg_conn,
+                    ),
+                    enqueuer.enqueue(
+                        _tx_order_actor,
+                        _OrderPayload(order_id="sub-concurrent-2"),
+                        connection=clean_pg_conn,
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            winner, _ = await self._assert_one_wins_one_refused(results)
+            assert await backend.get(winner.job_id) is not None
+        finally:
+            await stack.aclose()
+
+    async def test_concurrent_sub_job_enqueuer_enqueue_batch_on_same_connection_refuses(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Overlapping ``SubJobEnqueuer.enqueue_batch(..., connection=conn)``
+        calls: one batch lands, the other refuses with
+        ``ConcurrentConnectionError``."""
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            enqueuer = SubJobEnqueuer(None, None, backend)
+            async with clean_pg_conn.transaction():
+                results = await asyncio.gather(
+                    enqueuer.enqueue_batch(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor, payload=_OrderPayload(order_id=f"sb-{i}")
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    enqueuer.enqueue_batch(
+                        [
+                            EnqueueItem(
+                                actor_ref=_tx_order_actor,
+                                payload=_OrderPayload(order_id=f"sb2-{i}"),
+                            )
+                            for i in range(2)
+                        ],
+                        connection=clean_pg_conn,
+                    ),
+                    return_exceptions=True,
+                )
+
+            assert not clean_pg_conn.is_in_transaction()
+            winner, _ = await self._assert_one_wins_one_refused(results)
+            for handle in winner:
+                assert await backend.get(handle.job_id) is not None
+        finally:
+            await stack.aclose()
+
+    async def test_client_enqueue_refuses_while_workflow_emit_holds_the_connection(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """An enqueue racing a workflow emit on one connection is refused:
+        the in-flight registry is shared across both surfaces, so an
+        ``EmitTransactionError``-holding emit and a ``ConcurrentConnectionError``
+        -raising enqueue guard the same connection, not two registries that
+        could each admit their own side of an overlap."""
+        from taskq.workflows._emit import caller_conn_guard
+
+        stack, _deps, backend = await _open_pg_backend_on_schema(
+            module_pg_schema.pg_dsn, module_pg_schema.schema_name
+        )
+        try:
+            client = JobsClient(backend)
+            async with caller_conn_guard(clean_pg_conn):
+                with pytest.raises(ConcurrentConnectionError):
+                    await client.enqueue(
+                        _tx_order_actor,
+                        _OrderPayload(order_id="cross-surface"),
+                        connection=clean_pg_conn,
+                    )
+            # The refused write left no row and no transaction state; the
+            # connection is usable again once the emit released it.
+            assert not clean_pg_conn.is_in_transaction()
+            follow_up = await client.enqueue(
+                _tx_order_actor,
+                _OrderPayload(order_id="cross-surface-after"),
+                connection=clean_pg_conn,
+            )
+            assert await backend.get(follow_up.job_id) is not None
         finally:
             await stack.aclose()

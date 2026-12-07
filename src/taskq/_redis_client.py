@@ -153,6 +153,19 @@ def validate_redis_protocol(protocol: object) -> RedisProtocol | None:
     )
 
 
+def _redis_import_error(exc: ImportError) -> ImportError:
+    """The single ``[redis]``-missing answer every TaskQ builder gives.
+
+    The raise site chains the underlying ``ModuleNotFoundError`` with
+    ``from exc``, so the traceback still names the module that failed;
+    only the message gains the install hint a bare import error lacks.
+    """
+    return ImportError(
+        "Redis support is configured but the [redis] extra is not installed. "
+        "Install it with: pip install 'taskq-py[redis]'"
+    )
+
+
 def build_redis_resilience_kwargs(
     url: str,
     *,
@@ -173,11 +186,17 @@ def build_redis_resilience_kwargs(
     """
     validated = validate_redis_protocol(protocol)
 
-    # Call-time imports: the [redis] extra is optional at module scope.
-    from redis.asyncio.retry import Retry
-    from redis.backoff import ExponentialBackoff
-    from redis.exceptions import ConnectionError as RedisConnectionError
-    from redis.exceptions import TimeoutError as RedisTimeoutError
+    # Call-time imports: the [redis] extra is optional at module scope, and
+    # a missing extra raises with the install hint rather than a bare
+    # ModuleNotFoundError (the one message every TaskQ Redis construction
+    # site answers with).
+    try:
+        from redis.asyncio.retry import Retry
+        from redis.backoff import ExponentialBackoff
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+    except ImportError as exc:
+        raise _redis_import_error(exc) from exc
 
     kwargs: dict[str, Any] = {
         "health_check_interval": HEALTH_CHECK_INTERVAL_SECS,
@@ -226,8 +245,13 @@ def build_redis_client(
     """
     kwargs = build_redis_resilience_kwargs(url, protocol=protocol)
     # Call-time import: the [redis] extra is optional at the module level,
-    # the same discipline every other construction site follows.
-    from redis.asyncio import from_url
+    # the same discipline every other construction site follows, and a
+    # missing extra raises with the install hint rather than a bare
+    # ModuleNotFoundError.
+    try:
+        from redis.asyncio import from_url
+    except ImportError as exc:
+        raise _redis_import_error(exc) from exc
 
     kwargs["decode_responses"] = decode_responses
     kwargs["connection_class"] = guarded_redis_connection_class(url)

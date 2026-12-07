@@ -66,6 +66,7 @@ from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
+from taskq._redis_client import validate_redis_protocol
 from taskq._text import bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
@@ -2710,7 +2711,9 @@ def ui_serve(
         redis_factory = make_redis_client_factory(
             resolved_redis,
             redis_provider,
-            protocol=settings.redis_protocol,
+            # settings.redis_protocol stays int | None for dotenvmodel env
+            # coercion; the public door takes the validated closed set.
+            protocol=validate_redis_protocol(settings.redis_protocol),
         )
 
     _ui_serve(

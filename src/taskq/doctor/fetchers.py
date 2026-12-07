@@ -256,12 +256,20 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
     )
     require_supported_pg(capabilities)
     schema = settings.schema_name
+    # The same WorkerSettings narrowing _doctor_dsn applies: doctor loads
+    # WorkerSettings, but the module's floor-check and policy-denied tests
+    # hand SimpleNamespace fakes, and a least-privilege role with
+    # workflows disabled must not run fetch_stranded_jobs' wf_signals
+    # join (it defaults to workflows_enabled=True and would fail on a
+    # role with no wf_* grants).
+    workflows_enabled = settings.workflows_enabled if isinstance(settings, WorkerSettings) else True
     actor_rows = await list_actor_configs(conn, schema=schema)
     queues = await list_queues(conn, schema=schema)
     stranded = await fetch_stranded_jobs(
         conn,
         schema=schema,
         worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+        workflows_enabled=workflows_enabled,
     )
     worker_stalls = await list_worker_stall_tallies(conn, schema=schema)
     # The insight families over the doctor's 24h window (the derivation sits

@@ -1,18 +1,27 @@
-"""Client enqueue-boundary contracts: deprecation-warning attribution and
-input validation.
+"""Client enqueue-boundary contracts.
 
-Two redteam findings live here:
+Four behavioural contracts live here:
 
-- The ``schedule_to_close`` DeprecationWarning must blame the USER's call
+- ``schedule_to_close``'s DeprecationWarning must blame the USER's call
   line, not taskq internals.  A static stacklevel cannot serve both public
   entries - the user's line is 3 frames above ``build_enqueue_args`` via
   ``JobsClient.enqueue`` and 4 via the ``TaskQ.enqueue`` facade - so the
   warning walks to the first frame outside the taskq package.
-- Naive datetimes must be rejected for ``scheduled_at`` /
-  ``schedule_to_close`` (docs already claim "naive datetimes are not
-  accepted at the backend boundary"), and negative ``result_ttl`` /
-  ``schedule_to_close_interval`` must be rejected - mirroring
-  ``start_to_close``'s boundary checks.
+- Temporal/duration input validation: naive datetimes must be rejected
+  for ``scheduled_at`` / ``schedule_to_close`` (docs already claim "naive
+  datetimes are not accepted at the backend boundary"), and negative
+  ``result_ttl`` / ``schedule_to_close_interval`` must be rejected -
+  mirroring ``start_to_close``'s boundary checks.
+- Transactional ``connection=`` routing: a caller-supplied connection
+  carries the job INSERT through ``enqueue_with_conn`` (the write lands on
+  that connection, not the backend pool), the no-connection call stays on
+  the backend pool, and the in-memory backend mirrors the PostgreSQL
+  routing. The one-connection-per-unit-of-work concurrency refusal
+  (``ConcurrentConnectionError``) is owned by
+  ``tests/test_backend_enqueue_with_conn.py``.
+- ``TaskQ.enqueue`` facade forwarding: the facade forwards every enqueue
+  argument to ``JobsClient.enqueue`` and preserves the returned handle's
+  typing, so the two public entries speak one contract.
 """
 
 import sys

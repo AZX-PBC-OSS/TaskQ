@@ -1,11 +1,13 @@
-"""Static type checks for ``connection=`` on ``JobsClient.enqueue`` and ``TaskQ.enqueue``.
+"""Static type checks for ``connection=`` on the public enqueue doors.
 
 Run:  uv run --isolated --locked --offline --group typeprobe python tests/typeprobe/_gate.py
 
-Both ``JobsClient.enqueue`` and ``TaskQ.enqueue`` accept a keyword-only
-``connection: asyncpg.Connection | None = None`` parameter while preserving
+``JobsClient.enqueue``, ``TaskQ.enqueue``, ``SubJobEnqueuer.enqueue`` and
+``SubJobEnqueuer.enqueue_batch`` accept a keyword-only
+``connection: ConnLike | None = None`` parameter (an ``asyncpg.Connection``
+or a pool-acquired ``asyncpg.pool.PoolConnectionProxy``) while preserving
 the actor's generic ``JobHandle[R]`` return type. Passing a valid
-``asyncpg.Connection`` or ``None`` checks cleanly; passing a non-connection
+connection, proxy, or ``None`` checks cleanly; passing a non-connection
 value or supplying ``connection`` positionally must fail on both Pyright
 and ``ty``.
 """
@@ -15,9 +17,11 @@ from __future__ import annotations
 from typing import assert_type
 
 import asyncpg
+import asyncpg.pool
 from pydantic import BaseModel
 
-from taskq import JobHandle, JobsClient, TaskQ, actor
+from taskq import BatchHandle, JobHandle, JobsClient, SubJobEnqueuer, TaskQ, actor
+from taskq.batch import EnqueueItem
 
 
 class Payload(BaseModel):
@@ -39,10 +43,14 @@ async def produce_a(payload: Payload) -> ResultA:
 async def jobs_client_enqueue_with_connection_preserves_handle_type(
     client: JobsClient,
     conn: asyncpg.Connection,
+    proxy: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
 ) -> None:
-    """``JobsClient.enqueue`` preserves ``JobHandle[ResultA]`` for ``conn`` and ``None``."""
+    """``JobsClient.enqueue`` preserves ``JobHandle[ResultA]`` for ``conn``, ``PoolConnectionProxy``, and ``None``."""
     with_conn = await client.enqueue(produce_a, Payload(), connection=conn)
     assert_type(with_conn, JobHandle[ResultA])
+
+    with_proxy = await client.enqueue(produce_a, Payload(), connection=proxy)
+    assert_type(with_proxy, JobHandle[ResultA])
 
     with_none = await client.enqueue(produce_a, Payload(), connection=None)
     assert_type(with_none, JobHandle[ResultA])
@@ -51,8 +59,9 @@ async def jobs_client_enqueue_with_connection_preserves_handle_type(
 async def taskq_enqueue_with_connection_preserves_handle_type(
     client: TaskQ,
     conn: asyncpg.Connection,
+    proxy: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
 ) -> None:
-    """``TaskQ.enqueue`` preserves ``JobHandle[ResultA]`` for ``conn``, ``None``, and ``allow_unregistered``."""
+    """``TaskQ.enqueue`` preserves ``JobHandle[ResultA]`` for ``conn``, ``PoolConnectionProxy``, ``None``, and ``allow_unregistered``."""
     with_conn = await client.enqueue(
         produce_a,
         Payload(),
@@ -61,8 +70,66 @@ async def taskq_enqueue_with_connection_preserves_handle_type(
     )
     assert_type(with_conn, JobHandle[ResultA])
 
+    with_proxy = await client.enqueue(produce_a, Payload(), connection=proxy)
+    assert_type(with_proxy, JobHandle[ResultA])
+
     with_none = await client.enqueue(produce_a, Payload(), connection=None)
     assert_type(with_none, JobHandle[ResultA])
+
+
+async def sub_job_enqueuer_doors_accept_pool_connection_proxy(
+    enqueuer: SubJobEnqueuer,
+    conn: asyncpg.Connection,
+    proxy: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+) -> None:
+    """``SubJobEnqueuer.enqueue`` / ``enqueue_batch`` preserve ``JobHandle[ResultA]``
+    for ``asyncpg.Connection``, ``PoolConnectionProxy``, and ``None``."""
+    with_conn = await enqueuer.enqueue(produce_a, Payload(), connection=conn)
+    assert_type(with_conn, JobHandle[ResultA])
+
+    with_proxy = await enqueuer.enqueue(produce_a, Payload(), connection=proxy)
+    assert_type(with_proxy, JobHandle[ResultA])
+
+    with_none = await enqueuer.enqueue(produce_a, Payload(), connection=None)
+    assert_type(with_none, JobHandle[ResultA])
+
+    # Annotated items give both checkers the ``EnqueueItem[ResultA]`` that
+    # solves ``enqueue_batch``'s result parameter; a bare literal leaves
+    # ``ty`` with an unsolved type parameter.
+    items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
+    batch_via_conn = await enqueuer.enqueue_batch(items, connection=conn)
+    assert_type(batch_via_conn, list[JobHandle[ResultA]])
+
+    batch_via_proxy = await enqueuer.enqueue_batch(items, connection=proxy)
+    assert_type(batch_via_proxy, list[JobHandle[ResultA]])
+
+
+async def batch_doors_accept_pool_connection_proxy(
+    client: JobsClient,
+    taskq: TaskQ,
+    proxy: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+) -> None:
+    """Every public batch facade accepts the proxy returned by ``pool.acquire()``.
+
+    The result annotations remain intact alongside the widened connection
+    parameter: batch handles keep their item result type and COPY keeps its
+    inserted-row count.
+    """
+    items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
+
+    batch = await client.enqueue_batch(items, connection=proxy)
+    assert_type(batch, BatchHandle[ResultA])
+    streamed = await client.enqueue_batch_streaming(items, connection=proxy)
+    assert_type(streamed, BatchHandle[ResultA])
+    copied = await client.enqueue_batch_fast(items, connection=proxy)
+    assert_type(copied, int)
+
+    taskq_batch = await taskq.enqueue_batch(items, connection=proxy)
+    assert_type(taskq_batch, BatchHandle[ResultA])
+    taskq_streamed = await taskq.enqueue_batch_streaming(items, connection=proxy)
+    assert_type(taskq_streamed, BatchHandle[ResultA])
+    taskq_copied = await taskq.enqueue_batch_fast(items, connection=proxy)
+    assert_type(taskq_copied, int)
 
 
 # ── Invalid usage ────────────────────────────────────────────────────────
@@ -77,13 +144,13 @@ async def jobs_client_enqueue_rejects_invalid_connection_arguments(
         produce_a,
         Payload(),
         connection="bad",
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not asyncpg.Connection | None
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not ConnLike | None
 
     await client.enqueue(
         produce_a,
         Payload(),
         connection=123,
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): int is not asyncpg.Connection | None
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): int is not ConnLike | None
 
     await client.enqueue(
         produce_a,
@@ -101,13 +168,13 @@ async def taskq_enqueue_rejects_invalid_connection_arguments(
         produce_a,
         Payload(),
         connection="bad",
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not asyncpg.Connection | None
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not ConnLike | None
 
     await client.enqueue(
         produce_a,
         Payload(),
         connection=123,
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): int is not asyncpg.Connection | None
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): int is not ConnLike | None
 
     await client.enqueue(
         produce_a,

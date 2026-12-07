@@ -79,7 +79,12 @@ from taskq._forkguard import (
     guarded_or_own_connection_class,
     guarded_or_own_redis_connection_class,
 )
-from taskq._redis_client import build_redis_resilience_kwargs, validate_redis_protocol
+from taskq._redis_client import (
+    RedisProtocol,
+    _redis_import_error,  # pyright: ignore[reportPrivateUsage]  # Why: the shared Redis builders use one actionable missing-extra error.
+    build_redis_resilience_kwargs,
+    validate_redis_protocol,
+)
 from taskq.connections import (
     _ASYNCPG_DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the generic factory deliberately uses the driver's safe cap; TaskQ's role-aware builders opt into the raised cap explicitly.
     _CONNECTION_INIT_HOOK_ATTR,  # pyright: ignore[reportPrivateUsage]  # Why: the attribute name is owned by taskq.connections; the declaring writers share the single constant so the worker-side reader can never drift from them.
@@ -242,13 +247,14 @@ class PgCredentialProvider(Protocol):
     call. Called by :func:`make_pg_pool_factory` /
     :func:`make_dedicated_conn_factory` once at pool / connection
     construction (to resolve ``user=`` and fail fast). A credential with
-    ``username`` unset is then re-fetched for every **physical**
-    connection asyncpg opens thereafter - not on each ``acquire()``, which
-    hands back an already-authenticated connection from the pool - so
-    token providers are expected to cache and only hit the issuing service
-    when the cached token is near expiry. A credential that carries a
-    ``username`` is an issued pair used for the pool's life and is fetched
-    again only when the pool is rebuilt.
+    ``username`` unset, or with ``static_username=True`` for a stable
+    principal, is then re-fetched for every **physical** connection asyncpg
+    opens thereafter - not on each ``acquire()``, which hands back an
+    already-authenticated connection from the pool - so token providers are
+    expected to cache and only hit the issuing service when the cached token
+    is near expiry. A credential that carries a dynamic username with
+    ``static_username=False`` is an issued pair used for the pool's life and
+    is fetched again only when the pool is rebuilt.
     """
 
     async def get_pg_credential(self) -> PgCredential:
@@ -391,10 +397,10 @@ def _make_pg_password_callable(
     * ``username is None`` or ``static_username=True`` (Entra ID, AWS IAM RDS):
       the principal is stable (either the DSN user or the static ``user=``
       supplied at pool build) and only the token rotates, so every physical
-      connection re-fetches and authenticates with the current token. When
-      ``static_username=True``, a subsequent refresh that reports a different
-      non-None username fails closed rather than sending one principal's token
-      under another principal's ``user=``.
+      connection re-fetches and authenticates with the current token. A later
+      credential that changes whether a username is present, or changes its
+      value, fails closed rather than sending one principal's token under the
+      principal pinned at pool build.
     * ``username`` set with ``static_username=False`` (Vault dynamic database
       credentials): the username and password were **issued together as one
       lease** and are only valid as a pair. asyncpg's ``user=`` is not
@@ -430,11 +436,7 @@ def _make_pg_password_callable(
                 error_type=type(exc).__name__,
             )
             raise
-        if (
-            pinned.username is not None
-            and credential.username is not None
-            and credential.username != pinned.username
-        ):
+        if credential.username != pinned.username:
             logger.error(
                 "pg-credential-username-changed",
                 role=role,
@@ -443,8 +445,9 @@ def _make_pg_password_callable(
             )
             raise RuntimeError(
                 f"PG credential provider changed username from {pinned.username!r} "
-                f"to {credential.username!r} while static_username=True; refusing to "
-                "authenticate a pinned principal with a different principal's token"
+                f"to {credential.username!r} while the pool principal is pinned; "
+                "refusing to authenticate a pinned principal with a different "
+                "principal's token"
             )
         return credential.password
 
@@ -510,9 +513,11 @@ class ReloadSchedule:
     _pins_pair: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        if self.configured is not None and self.configured <= 0:
+        if self.configured is not None and (
+            not math.isfinite(self.configured) or self.configured <= 0
+        ):
             raise ValueError(
-                f"configured reload interval must be a positive number of seconds, "
+                f"configured reload interval must be a finite positive number of seconds, "
                 f"got {self.configured!r}"
             )
 
@@ -1119,7 +1124,7 @@ def make_redis_client_factory(
     url: str | None,
     provider: RedisCredentialProvider,
     *,
-    protocol: int | None = None,
+    protocol: RedisProtocol | None = None,
     acquisition_timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     **client_kwargs: Any,
 ) -> RedisFactory:
@@ -1160,10 +1165,13 @@ def make_redis_client_factory(
     validated_protocol = validate_redis_protocol(protocol)
     resolved_timeout = _validate_acquisition_timeout(acquisition_timeout)
 
-    import redis.asyncio as redis_async  # type: ignore[import-not-found]  # Why: optional [redis] extra; required at call time.
-    from redis.credentials import (
-        CredentialProvider,  # type: ignore[import-not-found]  # Why: optional [redis] extra; required at call time.
-    )
+    try:
+        import redis.asyncio as redis_async  # type: ignore[import-not-found]  # Why: optional [redis] extra; required when the credential-backed factory is built.
+        from redis.credentials import (
+            CredentialProvider,  # type: ignore[import-not-found]  # Why: optional [redis] extra; required when the credential-backed factory is built.
+        )
+    except ImportError as exc:
+        raise _redis_import_error(exc) from exc
 
     class _CredentialProviderAdapter(CredentialProvider):
         """redis-py ``CredentialProvider`` → TaskQ ``RedisCredentialProvider``.
@@ -1182,14 +1190,27 @@ def make_redis_client_factory(
             )
 
         async def get_credentials_async(self) -> tuple[str, str]:
+            # Constructed before the ``try`` so the handler below can never
+            # see an unbound name (same pattern as
+            # vault._generate_dynamic_credentials).
+            deadline = asyncio.timeout(resolved_timeout)
             try:
-                async with asyncio.timeout(resolved_timeout):
+                async with deadline:
                     cred = await provider.get_redis_credential()
-            except TimeoutError:
-                logger.warning(
-                    "redis-credential-fetch-timed-out",
-                    timeout_s=resolved_timeout,
-                )
+            except TimeoutError as exc:
+                if deadline.expired():
+                    logger.warning(
+                        "redis-credential-fetch-timed-out",
+                        timeout_s=resolved_timeout,
+                    )
+                else:
+                    # A TimeoutError the provider raised before TaskQ's own
+                    # acquisition deadline expired is a provider failure,
+                    # not the acquisition budget.
+                    logger.warning(
+                        "redis-credential-fetch-failed",
+                        error_type=type(exc).__name__,
+                    )
                 raise
             return cred.username, cred.password
 
@@ -1460,7 +1481,9 @@ def build_worker_connections(
         conns.redis_client_factory = make_redis_client_factory(
             resolved_redis,
             redis_provider,
-            protocol=settings.redis_protocol,
+            # settings.redis_protocol stays int | None for dotenvmodel env
+            # coercion; the public door takes the validated closed set.
+            protocol=validate_redis_protocol(settings.redis_protocol),
         )
 
     return conns

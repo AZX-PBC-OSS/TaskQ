@@ -609,27 +609,13 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         async with ctx.deps.dispatcher_pool.acquire(
             timeout=ctx.deps.settings.dispatcher_command_timeout
         ) as conn:
-            if not ctx.deps.settings.workflows_enabled:
-                from taskq.backend._sweeps import (
-                    _SWEEP_RESULT_TTL_BASE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: workflows are explicitly disabled, so the unguarded core result-TTL SQL avoids probing wf_edge under least-privilege roles.
-                    _run_single_statement_sweep,  # pyright: ignore[reportPrivateUsage]  # Why: reuses the shared single-statement sweep runner rather than duplicating schema validation and rowcount parsing.
-                )
-                from taskq.backend.postgres import PostgresBackend
-
-                if isinstance(ctx.backend, PostgresBackend):
-                    return await _run_single_statement_sweep(
-                        conn,
-                        schema=ctx.deps.settings.schema_name,
-                        sql_template=_SWEEP_RESULT_TTL_BASE_SQL,
-                        name="sweep_expired_results",
-                        batch_size=ctx.deps.settings.event_writer_batch_size,
-                    )
             return cast(
                 "int",
                 await ctx.backend.sweep_expired_results(  # type: ignore[reportAttributeAccessIssue]  # Why: guarded by the spec's hasattr gate; only PostgresBackend implements these maintenance sweeps.
                     conn,
                     schema=ctx.deps.settings.schema_name,
                     batch_size=ctx.deps.settings.event_writer_batch_size,
+                    workflows_enabled=ctx.deps.settings.workflows_enabled,
                 ),
             )
 

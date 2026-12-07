@@ -120,6 +120,38 @@ def _validate_non_empty(value: str, *, name: str) -> str:
     return value
 
 
+def _validated_credentials(
+    response: object,
+) -> tuple[dict[str, Any], str, str, float | None] | str:
+    """Narrow a ``generate_credentials`` envelope to its credential fields.
+
+    Returns ``(envelope, username, password, lease_duration)`` on a
+    well-formed response (the envelope handed back so the caller's lease
+    log can read ``lease_id`` / ``lease_duration`` / ``renewable`` without
+    re-narrowing), or a safe structural *reason* code (``empty_response``
+    / ``missing_data`` / ``invalid_credentials``) naming what was wrong.
+    Direct ``isinstance`` checks at the boundary rather than a schema
+    model: a Pydantic ``ValidationError`` embeds the raw offending values
+    - potentially secret-bearing Vault payload - in its exception state
+    and rendered message.
+    """
+    if response is None:
+        return "empty_response"
+    if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+        return "missing_data"
+    data: dict[str, Any] = response["data"]
+    username: object = data.get("username")
+    password: object = data.get("password")
+    if (
+        not isinstance(username, str)
+        or not username.strip()
+        or not isinstance(password, str)
+        or not password
+    ):
+        return "invalid_credentials"
+    return response, username, password, _lease_duration_seconds(response.get("lease_duration"))
+
+
 async def _generate_dynamic_credentials(
     client: Any,
     *,
@@ -137,25 +169,65 @@ async def _generate_dynamic_credentials(
         )
         return response
 
+    # Constructed before the ``try`` so the handler below can never see an
+    # unbound name: ``asyncio.timeout()`` constructs without starting (a
+    # not-yet-entered timeout answers ``expired()`` with False), the
+    # ``async with`` entry inside starts it.
+    deadline = asyncio.timeout(timeout)
     try:
-        async with asyncio.timeout(timeout):
+        async with deadline:
             response = await asyncio.to_thread(_fetch)
-    except TimeoutError:
+    except TimeoutError as exc:
+        if deadline.expired():
+            logger.warning(
+                "vault-credential-fetch-timed-out",
+                service=service,
+                role=role,
+                mount_point=mount_point,
+                timeout_s=timeout,
+            )
+        else:
+            # A TimeoutError the provider/socket raised before TaskQ's own
+            # acquisition deadline expired is a provider failure, not the
+            # acquisition budget; log it with the failure event so the
+            # operator does not chase a timeout that was never TaskQ's.
+            logger.warning(
+                "vault-credential-fetch-failed",
+                service=service,
+                role=role,
+                mount_point=mount_point,
+                error_type=type(exc).__name__,
+            )
+        raise
+    except Exception as exc:
+        # Redacted: never the response body or raw exception text - a Vault
+        # error message can echo the request payload it rejected.
         logger.warning(
-            "vault-credential-fetch-timed-out",
+            "vault-credential-fetch-failed",
             service=service,
             role=role,
             mount_point=mount_point,
-            timeout_s=timeout,
+            error_type=type(exc).__name__,
         )
         raise
 
-    if response is None:
-        raise RuntimeError(f"Vault returned no credentials for {mount_point}/creds/{role}")
-
-    data: dict[str, Any] = response["data"]
-    username, password = data["username"], data["password"]
-    lease_duration = _lease_duration_seconds(response.get("lease_duration"))
+    # Validated outside the provider-call handler so a malformed response
+    # is never caught and double-logged as a provider fetch failure.
+    validated = _validated_credentials(response)
+    if isinstance(validated, str):
+        logger.warning(
+            "vault-credential-response-invalid",
+            service=service,
+            role=role,
+            mount_point=mount_point,
+            error_type="RuntimeError",
+            reason=validated,
+        )
+        raise RuntimeError(
+            f"Vault returned malformed credentials for {service} ({validated}) "
+            f"from {mount_point}/creds/{role}"
+        )
+    envelope, username, password, lease_duration = validated
     # The lease TTL is the bound the operator's reload schedule must beat;
     # logging it beside the identity Vault issued lets a later auth failure
     # be traced to an expired lease rather than a misconfigured role.
@@ -165,9 +237,9 @@ async def _generate_dynamic_credentials(
         role=role,
         mount_point=mount_point,
         username=username,
-        lease_id=response.get("lease_id"),
-        lease_duration=response.get("lease_duration"),
-        renewable=response.get("renewable"),
+        lease_id=envelope.get("lease_id"),
+        lease_duration=envelope.get("lease_duration"),
+        renewable=envelope.get("renewable"),
     )
     return username, password, lease_duration
 

@@ -15,7 +15,9 @@ lives in ``tests/test_redis_construction_pin.py``.
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import subprocess
+import sys
+import textwrap
 from typing import Any
 
 import pytest
@@ -30,6 +32,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from taskq._forkguard import guarded_redis_connection_class
 from taskq._redis_client import (
     HEALTH_CHECK_INTERVAL_SECS,
+    RETRY_BACKOFF_BASE_SECS,
+    RETRY_BACKOFF_CAP_SECS,
     RETRY_RETRIES,
     SOCKET_CONNECT_TIMEOUT_SECS,
     SOCKET_TIMEOUT_SECS,
@@ -37,8 +41,6 @@ from taskq._redis_client import (
     build_redis_resilience_kwargs,
     validate_redis_protocol,
 )
-
-_SRC = Path(__file__).resolve().parents[1] / "src" / "taskq"
 
 
 def test_build_redis_client_sets_resilience_kwargs() -> None:
@@ -205,9 +207,10 @@ def test_build_redis_resilience_kwargs_defaults_and_freshness() -> None:
     assert first["socket_keepalive"] is True
     assert "protocol" not in first
 
-    assert isinstance(first["retry"], Retry)
-    assert first["retry"].get_retries() == RETRY_RETRIES
-    assert isinstance(first["retry"]._backoff, ExponentialBackoff)
+    assert first["retry"] == Retry(
+        ExponentialBackoff(cap=RETRY_BACKOFF_CAP_SECS, base=RETRY_BACKOFF_BASE_SECS),
+        retries=RETRY_RETRIES,
+    )
     assert set(first["retry_on_error"]) == {RedisConnectionError, RedisTimeoutError}
 
     assert first["retry"] is not second["retry"]
@@ -340,60 +343,57 @@ async def test_build_redis_client_resp2_live_operations(clean_redis_url: str) ->
         await client.aclose()
 
 
-@pytest.mark.parametrize(
-    "module",
-    (
-        "auth.py",
-        "worker/deps.py",
-        "ratelimit/_provider.py",
-        "client/_jobs.py",
-        "cli.py",
-        "_redis_client.py",
-        "_forkguard.py",
-    ),
-)
-def test_import_discipline_redis_extras_are_optional(module: str) -> None:
-    # The [redis] extra is optional: no module may import redis at module
-    # scope. build_redis_client defers the import like every other site.
-    # Module top-level only, skipping `if TYPE_CHECKING:` guards (stubs are
-    # free) and function bodies (a def-local import is the call-time
-    # discipline this pin enforces).
-    import ast
+def test_import_discipline_redis_extra_is_optional_in_fresh_interpreter() -> None:
+    """Every Redis-touching TaskQ module imports cleanly with redis absent.
 
-    def _module_level_imports(tree: ast.Module) -> list[ast.stmt]:
-        found: list[ast.stmt] = []
+    Runs in a fresh interpreter whose ``sys.meta_path`` rejects ``redis``
+    and ``redis.*``: the ``[redis]`` extra is optional, and a module-scope
+    (or transitive) redis import would crash core-only installs at import
+    time. The proof is real runtime import behaviour - a transitive
+    module-scope import an AST scan of single files cannot see fails here
+    the same way a direct one does - and the closing ``sys.modules`` sweep
+    catches a suppressed import that still left the module loaded.
+    """
+    import_check = textwrap.dedent(
+        """\
+        import sys
 
-        def _walk(stmts: list[ast.stmt]) -> None:
-            for stmt in stmts:
-                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                    found.append(stmt)
-                elif isinstance(stmt, ast.If):
-                    is_type_checking = (
-                        isinstance(stmt.test, ast.Name) and stmt.test.id == "TYPE_CHECKING"
-                    ) or (
-                        isinstance(stmt.test, ast.Attribute) and stmt.test.attr == "TYPE_CHECKING"
+        class _RedisImportBlocker:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "redis" or fullname.startswith("redis."):
+                    raise ImportError(
+                        f"[redis] extra is deliberately absent for this import "
+                        f"discipline check: {fullname}"
                     )
-                    if not is_type_checking:
-                        _walk(stmt.body)
-                        _walk(stmt.orelse)
-                elif isinstance(stmt, ast.Try):
-                    _walk(stmt.body)
-                    _walk(stmt.handlers)
-                    _walk(stmt.orelse)
-                    _walk(stmt.finalbody)
+                return None
 
-        _walk(tree.body)
-        return found
+        sys.meta_path.insert(0, _RedisImportBlocker())
 
-    tree = ast.parse((_SRC / module).read_text())
-    for node in _module_level_imports(tree):
-        if isinstance(node, ast.Import):
-            assert all(alias.name.split(".")[0] != "redis" for alias in node.names), (
-                f"{module} imports redis at module scope; the [redis] extra "
-                "is optional and the import must stay call-time"
-            )
-        if isinstance(node, ast.ImportFrom) and node.module is not None:
-            assert node.module.split(".")[0] != "redis", (
-                f"{module} imports from redis at module scope; the [redis] "
-                "extra is optional and the import must stay call-time"
-            )
+        import taskq._forkguard
+        import taskq._redis_client
+        import taskq.auth
+        import taskq.cli
+        import taskq.client._jobs
+        import taskq.client._taskq
+        import taskq.ratelimit._provider
+        import taskq.worker._bootstrap
+        import taskq.worker.deps
+
+        loaded = sorted(
+            name
+            for name in sys.modules
+            if name == "redis" or name.startswith("redis.")
+        )
+        assert not loaded, f"redis modules loaded without the extra: {loaded}"
+        """
+    )
+    result = subprocess.run(  # noqa: S603  # Why: argv is a fixed literal list - the interpreter and an in-repo check string, never user input.
+        [sys.executable, "-c", import_check],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"fresh-interpreter import discipline check failed "
+        f"(stdout: {result.stdout!r}, stderr: {result.stderr!r})"
+    )

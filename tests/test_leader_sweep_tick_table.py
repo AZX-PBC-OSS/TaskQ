@@ -63,10 +63,20 @@ _DRAINED_SWEEPS = frozenset(
     }
 )
 
+#: The flow-history retention arms the runner gates on a non-zero period
+#: (a `timedelta(0)` default means off). Together with
+#: `_WORKFLOW_SWEEP_ARMS` they are the full workflow row set the tick
+#: table can carry.
+_FLOW_HISTORY_RETENTION_ARMS: tuple[str, ...] = (
+    "wf_edge_retention",
+    "wf_join_fire_retention",
+    "wf_step_ledger_retention",
+    "wf_signals_retention",
+    "wf_node_progress_retention",
+)
+
 #: The workflow rows admitted at the default settings, in table order. The
-#: five flow-history retention arms (`wf_edge_retention`,
-#: `wf_join_fire_retention`, `wf_step_ledger_retention`,
-#: `wf_signals_retention`, `wf_node_progress_retention`) default to a
+#: five flow-history retention arms named above default to a
 #: `timedelta(0)` period, so the runner's zero-means-off gate skips them.
 #: Keep this list in the production table's execution order.
 _WORKFLOW_SWEEP_ARMS: tuple[str, ...] = (
@@ -1127,13 +1137,15 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
 async def test_sweep_loop_skips_all_workflow_arms_when_workflows_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``workflows_enabled=False`` skips all 21 workflow arms while running core sweeps."""
+    """``workflows_enabled=False`` skips every workflow arm (the ungated
+    sweep arms plus the five flow-history retention arms) while running
+    core sweeps."""
     events = _record_sweep_stream(monkeypatch)
     table_order = _scripted_specs(monkeypatch, dict.fromkeys(_LEGACY_SWEEPS, (0,)), events)
     deps = _make_deps(is_leader=True, sweep_interval=60.0)
     deps.settings.workflows_enabled = False
     # Enable every flow-history retention arm so none are skipped by zero-period gates;
-    # the workflows_enabled switch alone must suppress all 21 workflow rows.
+    # the workflows_enabled switch alone must suppress every workflow row.
     deps.settings.workflow_edge_retention_period = timedelta(days=1)
     deps.settings.workflow_join_fire_retention_period = timedelta(days=1)
     deps.settings.workflow_step_ledger_retention_period = timedelta(days=1)
@@ -1159,7 +1171,7 @@ async def test_sweep_loop_skips_all_workflow_arms_when_workflows_disabled(
         await _stop_loop(task, shutdown, delay=0.0)
 
     wf_rows_in_table = [name for name in table_order if name.startswith("wf_")]
-    assert len(wf_rows_in_table) == 21
+    assert len(wf_rows_in_table) == len(_WORKFLOW_SWEEP_ARMS) + len(_FLOW_HISTORY_RETENTION_ARMS)
     assert _calls(events) == list(_LEGACY_SWEEPS)
     assert [e for e in events if e[0] == "metric_duration" and str(e[1]).startswith("wf_")] == []
 

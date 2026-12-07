@@ -487,7 +487,12 @@ class _PgSweepBackend:
         return 5 if len(self.leaked_calls) == 1 else 0
 
     async def sweep_expired_results(
-        self, conn: object, *, schema: str, batch_size: int = 100
+        self,
+        conn: object,
+        *,
+        schema: str,
+        batch_size: int = 100,
+        workflows_enabled: bool = True,
     ) -> int:
         self.results_calls.append({"schema": schema, "batch_size": batch_size})
         if self._results_exc is not None:

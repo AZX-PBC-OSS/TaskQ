@@ -52,7 +52,9 @@ if TYPE_CHECKING:
     import redis.asyncio as redis_async
     from starlette.responses import JSONResponse
 
+    from taskq._redis_client import RedisProtocol
     from taskq.auth import PgCredentialProvider, ReloadSchedule
+    from taskq.backend._protocol import ConnLike
     from taskq.connections import ConnFactory, PoolFactory
     from taskq.settings import TaskQSettings
 
@@ -225,7 +227,7 @@ _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
 """The ``TaskQSettings`` Redis client fields folded into the client overlay."""
 
 
-def _settings_env_overlay() -> dict[str, str]:
+def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
     """The operator's env-resolved client knobs, as a ``load_from_dict``
     overlay.
 
@@ -245,27 +247,30 @@ def _settings_env_overlay() -> dict[str, str]:
     ``command_timeout`` of the client pool), the TLS/pooler declarations,
     the statement-cache tuning, and the connection-lifecycle knobs
     (:data:`_POOL_SETTINGS_FIELDS`), the client's own enqueue behaviour
-    (:data:`_CLIENT_BEHAVIOUR_FIELDS`), and Redis client protocol settings
-    (:data:`_REDIS_SETTINGS_FIELDS`). ``pg_direct_tls`` matters because the
-    client opens its own pool and LISTEN connection, so it must see the
-    same TLS mode the worker fleet does; ``pg_is_pooled`` because the same
-    declaration decides whether the capability probe may trust the startup
-    version answer and whether the client pool may keep its
-    prepared-statement cache.
+    (:data:`_CLIENT_BEHAVIOUR_FIELDS`), and - only when *include_redis* is
+    set, because a Redis-less client never builds a Redis client and must
+    not fail open() on an unrelated malformed env var - Redis client
+    protocol settings (:data:`_REDIS_SETTINGS_FIELDS`). ``pg_direct_tls``
+    matters because the client opens its own pool and LISTEN connection,
+    so it must see the same TLS mode the worker fleet does;
+    ``pg_is_pooled`` because the same declaration decides whether the
+    capability probe may trust the startup version answer and whether the
+    client pool may keep its prepared-statement cache.
     """
     from dotenvmodel.loading import get_env_var_name
 
     from taskq.settings import TaskQSettings
 
     fields = TaskQSettings.get_fields()
+    overlay_fields = (
+        *_ENQUEUE_LOCK_BUDGET_FIELDS,
+        *_POOL_SETTINGS_FIELDS,
+        *_CLIENT_BEHAVIOUR_FIELDS,
+        *(_REDIS_SETTINGS_FIELDS if include_redis else ()),
+    )
     env_names = [
         get_env_var_name(field_name, fields[field_name][1].alias, TaskQSettings.env_prefix)
-        for field_name in (
-            *_ENQUEUE_LOCK_BUDGET_FIELDS,
-            *_POOL_SETTINGS_FIELDS,
-            *_CLIENT_BEHAVIOUR_FIELDS,
-            *_REDIS_SETTINGS_FIELDS,
-        )
+        for field_name in overlay_fields
     ]
     return TaskQSettings.resolve_cascade_values(env_names)
 
@@ -624,7 +629,7 @@ class TaskQ:
         max_pool_size: int = 5,
         redis_url: str | None = None,
         redis_client: Any | None = None,
-        redis_protocol: int | None = None,
+        redis_protocol: "RedisProtocol | None" = None,
         pg_conn_factory: "ConnFactory | None" = None,
         listen_conn: "asyncpg.Connection | None" = None,
         poll_timeout: float = 30.0,
@@ -791,6 +796,9 @@ class TaskQ:
             )
         self._reload_schedule = self._make_reload_schedule(pool_factory, reload_interval)
         self._reload_task: asyncio.Task[None] | None = None
+        # Old pools closing behind a reload stay owned until their bounded
+        # close finishes, including when the reload caller is cancelled.
+        self._pool_drain_tasks: set[asyncio.Task[None]] = set()
         # Serializes reload_credentials: the scheduled rotation and an
         # explicit call racing each other would each build a pool and one
         # would close the other's fresh one.
@@ -859,7 +867,7 @@ class TaskQ:
         # load() reads (see _settings_env_overlay), into the dict load:
         # that loader reads only the dict, and the constructor's own
         # arguments stay authoritative (they are written last).
-        load_data: dict[str, str] = _settings_env_overlay()
+        load_data: dict[str, str] = _settings_env_overlay(include_redis=self._redis_url is not None)
         load_data["TASKQ_SCHEMA_NAME"] = self._schema
         if self._settings_dsn is not None:
             # The endpoint this client dials, so the load validates the TLS
@@ -1027,7 +1035,14 @@ class TaskQ:
         if self._redis_client is not None:
             self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
         elif self._redis_url is not None:
-            await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
+            try:
+                await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
+            except BaseException:
+                # A failed __aenter__ gets no later __aexit__: unwind the
+                # owned pool and the Redis client's already-registered close
+                # callback now, and leave the client retryable.
+                await self.close()
+                raise
         self._start_credential_rotation()
 
     def _start_credential_rotation(self) -> None:
@@ -1079,6 +1094,10 @@ class TaskQ:
             # Pool.close() indefinitely against a dead PG.
             await close_pool_bounded(self._pool, "client", CLOSE_TIMEOUT_SECS)
             self._pool = None
+        if self._pool_drain_tasks:
+            # A cancelled reload leaves its old-pool close running by design.
+            # Join those bounded closes before declaring the client closed.
+            await asyncio.gather(*tuple(self._pool_drain_tasks), return_exceptions=True)
 
     async def reload_credentials(self) -> None:
         """Rebuild the pool from ``pool_factory`` and swap it in, live.
@@ -1165,8 +1184,16 @@ class TaskQ:
 
             if old_pool is not None:
                 # Why bounded: an enqueue in flight on the old pool can stall
-                # Pool.close() indefinitely against a dead PG.
-                await close_pool_bounded(old_pool, "client-reload", CLOSE_TIMEOUT_SECS)
+                # Pool.close() indefinitely against a dead PG. Shield the
+                # tracked task so cancelling the reload cannot orphan the
+                # close; close() joins any drain still outstanding.
+                drain = asyncio.create_task(
+                    close_pool_bounded(old_pool, "client-reload", CLOSE_TIMEOUT_SECS),
+                    name="taskq.client.pool_drain",
+                )
+                self._pool_drain_tasks.add(drain)
+                drain.add_done_callback(self._pool_drain_tasks.discard)
+                await asyncio.shield(drain)
 
     async def __aenter__(self) -> "TaskQ":
         await self.open()
@@ -1277,7 +1304,7 @@ class TaskQ:
         span_id: str | None = None,
         metadata: dict[str, object] | None = None,
         tags: list[str] | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
     ) -> JobHandle[R]:
         """Enqueue a job and return a typed handle.
 
@@ -1295,11 +1322,15 @@ class TaskQ:
         for a genuinely dynamic queue name on this call (the unserved-queue
         diagnostic warning still fires).
 
-        Pass ``connection=`` (an ``asyncpg.Connection``) to execute the
+        Pass ``connection=`` (an ``asyncpg.Connection`` or a pool-acquired
+        ``PoolConnectionProxy``) to execute the
         job INSERT on that caller-managed connection so the job commits or
         rolls back atomically with surrounding domain writes (and wake
-        notifications fire only on COMMIT). See :meth:`JobsClient.enqueue`
-        for advisory-lock, savepoint, and bare-connection details.
+        notifications fire only on COMMIT). One connection carries one
+        in-flight unit of work; an overlapping TaskQ write raises
+        :class:`~taskq.exceptions.ConcurrentConnectionError`. See
+        :meth:`JobsClient.enqueue` for advisory-lock, savepoint, and
+        bare-connection details.
 
         ``schedule_to_close`` (absolute datetime) is deprecated, it crosses
         clock domains (the app clock that produced it vs the database clock
@@ -1332,7 +1363,7 @@ class TaskQ:
         items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
     ) -> BatchHandle[R]:
@@ -1354,7 +1385,7 @@ class TaskQ:
         items: Iterable[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -1396,7 +1427,7 @@ class TaskQ:
         items: list[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
     ) -> int:
         """Enqueue jobs via COPY FROM protocol for maximum throughput.
 

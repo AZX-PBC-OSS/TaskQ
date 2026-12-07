@@ -64,6 +64,34 @@ async def _insert_job(
     )
 
 
+async def test_catalog_relation_lookup_preserves_schema_identifier_case(
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """The disabled-hold catalog lookup sees relations in a mixed-case schema.
+
+    Schema validation deliberately permits uppercase identifiers; an
+    unquoted ``to_regclass`` argument would fold them to lowercase and
+    silently suppress the workflow-integrity warning for that deployment.
+    """
+    from taskq.backend._sweeps import _existing_wf_relations
+
+    schema = f"WorkflowCase_{new_uuid().hex[:8]}"
+    await clean_pg_conn.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        await clean_pg_conn.execute(f'CREATE TABLE "{schema}".wf_edge (id int)')
+        await clean_pg_conn.execute(f'CREATE TABLE "{schema}".wf_outbox (id int)')
+
+        existing = await _existing_wf_relations(
+            clean_pg_conn,
+            schema=schema,
+            relations=("wf_edge", "wf_outbox"),
+        )
+
+        assert existing == ["wf_edge", "wf_outbox"]
+    finally:
+        await clean_pg_conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
 # ── Expired result is cleared ──────────────────────────────────────────
 
 
@@ -296,3 +324,82 @@ class TestSweepExpiredResults:
         )
 
         assert count == 0
+
+    async def test_join_wait_consumer_holds_expired_result_until_workflows_disabled(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A data parent whose consumer is join-wait keeps its expired
+        result while workflows are enabled (the workflow-liveness guard),
+        and the same row expires once ``workflows_enabled=False`` runs the
+        unguarded core statement - the concrete behavioural difference the
+        disabled-hold warning names."""
+        from taskq.backend import _sweeps as sweeps_mod
+
+        # The warning itself is owned by the least-privilege test module;
+        # latch it here so this test observes only the row behaviour.
+        monkeypatch.setattr(sweeps_mod, "_expiry_workflow_hold_disabled_logged", True)
+
+        schema = module_pg_schema.schema_name
+        data_id = new_uuid()
+        join_id = new_uuid()
+        flow_id = new_uuid()
+        past_time = datetime.now(UTC) - timedelta(hours=1)
+
+        await _insert_job(
+            clean_pg_conn,
+            schema,
+            job_id=data_id,
+            status="succeeded",
+            result='{"r":"v"}',
+            result_expires_at=past_time,
+        )
+        # The join-wait consumer: pending + deps_pending > 0 + the join
+        # blocking_reason stamp - exactly the representation the guard's
+        # NOT EXISTS probes through wf_edge (jobs_wf_join_wait_idx).
+        await clean_pg_conn.execute(
+            f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind,
+                status, priority, scheduled_at, step_key, deps_pending, metadata
+            ) VALUES (
+                $1, 'test_actor', 'default', $2::jsonb, 3, 'transient',
+                'pending', 0, now(), 'join', 1, $3::jsonb
+            )""",
+            join_id,
+            '{"k":"v"}',
+            '{"blocking_reason": "join"}',
+        )
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".wf_edge (child_id, parent_id, flow_id) VALUES ($1, $2, $3)',
+            join_id,
+            data_id,
+            flow_id,
+        )
+
+        held = await PostgresBackend.sweep_expired_results(clean_pg_conn, schema=schema)
+
+        assert held == 0
+        held_row = await clean_pg_conn.fetchrow(
+            f'SELECT result FROM "{schema}".jobs WHERE id = $1', data_id
+        )
+        assert held_row is not None
+        assert held_row["result"] is not None, (
+            "the guard must hold the row: its consumer is join-wait and the "
+            "reduce's batch read still needs this result"
+        )
+
+        expired = await PostgresBackend.sweep_expired_results(
+            clean_pg_conn,
+            schema=schema,
+            workflows_enabled=False,
+        )
+
+        assert expired == 1
+        expired_row = await clean_pg_conn.fetchrow(
+            f'SELECT result, result_expires_at FROM "{schema}".jobs WHERE id = $1', data_id
+        )
+        assert expired_row is not None
+        assert expired_row["result"] is None
+        assert expired_row["result_expires_at"] is not None

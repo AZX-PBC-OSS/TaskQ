@@ -224,20 +224,34 @@ async def _get_token(
     """
     resolved_timeout = _validate_acquisition_timeout(timeout)
     get_token = credential.get_token
+    # Constructed before the ``try`` so the handler below can never see an
+    # unbound name (same pattern as vault._generate_dynamic_credentials).
+    deadline = asyncio.timeout(resolved_timeout)
     try:
-        async with asyncio.timeout(resolved_timeout):
+        async with deadline:
             if inspect.iscoroutinefunction(get_token):
                 result = await get_token(scope)
             else:
                 result = await asyncio.to_thread(get_token, scope)
                 if inspect.isawaitable(result):  # sync wrapper returning an awaitable
                     result = await result
-    except TimeoutError:
-        logger.warning(
-            "aad-token-fetch-timed-out",
-            scope=scope,
-            timeout_s=resolved_timeout,
-        )
+    except TimeoutError as exc:
+        if deadline.expired():
+            logger.warning(
+                "aad-token-fetch-timed-out",
+                scope=scope,
+                timeout_s=resolved_timeout,
+            )
+        else:
+            # A TimeoutError the Azure SDK raised before TaskQ's own
+            # acquisition deadline expired is a provider failure, not the
+            # acquisition budget; log it as the failure so the operator
+            # does not chase a deadline that never fired.
+            logger.warning(
+                "aad-token-fetch-failed",
+                scope=scope,
+                error_type=type(exc).__name__,
+            )
         raise
     except Exception as exc:
         logger.warning(

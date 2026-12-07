@@ -101,34 +101,51 @@ def test_vault_provider_protocol_matching() -> None:
 
 async def test_vault_provider_propagates_hvac_error() -> None:
     """An hvac error from generate_credentials propagates unchanged through
-    asyncio.to_thread - callers must see the real Vault failure, not a wrapper."""
+    asyncio.to_thread - callers must see the real Vault failure, not a wrapper -
+    and emits a redacted ``vault-credential-fetch-failed`` event naming the
+    service, role, and mount without the exception's text."""
     client = _fake_hvac_client()
     client.secrets.database.generate_credentials.side_effect = hvac.exceptions.VaultError(
-        "permission denied"
+        "permission denied for secret-vault-token-DO-NOT-LOG"
     )
-    provider = VaultDynamicDbProvider(client, role="my-role")
-    with pytest.raises(hvac.exceptions.VaultError):
+    provider = VaultDynamicDbProvider(client, role="my-role", mount_point="custom-db")
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(hvac.exceptions.VaultError),
+    ):
         await provider.get_pg_credential()
 
+    failure_events = [
+        log
+        for log in logs
+        if log.get("event") == "vault-credential-fetch-failed"
+        and log.get("service") == "postgres"
+        and log.get("role") == "my-role"
+        and log.get("mount_point") == "custom-db"
+        and log.get("error_type") == "VaultError"
+    ]
+    assert failure_events, f"expected a redacted vault-credential-fetch-failed event, got {logs!r}"
+    assert "secret-vault-token-DO-NOT-LOG" not in repr(logs)
 
-async def test_vault_provider_missing_data_key_raises_key_error() -> None:
-    """A Vault response without a 'data' key raises KeyError (pinned current
-    behavior - the provider does not pre-validate the response shape)."""
+
+async def test_vault_provider_none_response_raises_contextual_error() -> None:
+    """A ``None`` response from generate_credentials raises a contextual
+    RuntimeError naming the service and the mount/creds/role path, with a
+    redacted ``vault-credential-response-invalid`` event (reason
+    ``empty_response``)."""
     client = _fake_hvac_client()
-    client.secrets.database.generate_credentials.return_value = {}
-    provider = VaultDynamicDbProvider(client, role="my-role")
-    with pytest.raises(KeyError):
+    client.secrets.database.generate_credentials.return_value = None
+    provider = VaultDynamicDbProvider(client, role="my-role", mount_point="custom-db")
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(RuntimeError, match=r"postgres.*custom-db/creds/my-role"),
+    ):
         await provider.get_pg_credential()
 
-
-async def test_vault_provider_missing_username_or_password_raises_key_error() -> None:
-    """A Vault response missing 'username'/'password' under 'data' raises
-    KeyError (pinned current behavior)."""
-    client = _fake_hvac_client()
-    client.secrets.database.generate_credentials.return_value = {"data": {"username": "u"}}
-    provider = VaultDynamicDbProvider(client, role="my-role")
-    with pytest.raises(KeyError):
-        await provider.get_pg_credential()
+    invalid_events = [
+        log for log in logs if log.get("event") == "vault-credential-response-invalid"
+    ]
+    assert invalid_events and invalid_events[0]["reason"] == "empty_response"
 
 
 # ── Pool factory integration (username+password are one lease) ────────
@@ -470,3 +487,65 @@ async def test_vault_non_finite_lease_duration_maps_to_none(raw: float) -> None:
     cred = await provider.get_redis_credential()
     assert cred.lease_duration is None
     assert provider.last_lease_duration is None
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        {"not_data": {"secret": "vault-secret-DO-NOT-LOG"}},
+        {"data": "vault-secret-DO-NOT-LOG"},
+        {"data": {"username": "only-user", "extra": "vault-secret-DO-NOT-LOG"}},
+        {"data": {"username": "", "password": "vault-secret-DO-NOT-LOG"}},
+    ],
+    ids=["missing_data", "non_dict_data", "missing_password", "empty_username"],
+)
+async def test_vault_malformed_response_raises_contextual_error_and_logs_redacted_event(
+    bad_response: dict[str, Any],
+) -> None:
+    """Malformed Vault responses raise a contextual RuntimeError naming service and mount/creds/role,
+    and emit a redacted failure event carrying error_type without leaking response bodies."""
+    client = MagicMock()
+    client.secrets.database.generate_credentials.return_value = bad_response
+    provider = VaultDynamicDbProvider(client, role="app-pg", mount_point="custom-db")
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(RuntimeError, match=r"postgres.*custom-db/creds/app-pg"),
+    ):
+        await provider.get_pg_credential()
+
+    failure_events = [
+        log
+        for log in logs
+        if log.get("service") == "postgres"
+        and log.get("role") == "app-pg"
+        and log.get("mount_point") == "custom-db"
+        and "error_type" in log
+    ]
+    assert failure_events, f"expected redacted failure event with error_type, got {logs!r}"
+    assert "vault-secret-DO-NOT-LOG" not in repr(logs)
+
+
+async def test_vault_provider_originated_timeout_not_mislabeled_as_acquisition_deadline() -> None:
+    """A TimeoutError raised by the underlying Vault client before TaskQ's acquisition deadline
+    expires is logged as a provider failure (error_type='TimeoutError'), not as TaskQ's deadline."""
+    client = MagicMock()
+    client.secrets.database.generate_credentials.side_effect = TimeoutError(
+        "upstream socket timed out with secret=vault-tok-DO-NOT-LOG"
+    )
+    provider = VaultDynamicDbProvider(client, role="app-pg", mount_point="custom-db", timeout=30.0)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(TimeoutError):
+        await provider.get_pg_credential()
+
+    assert not any(log.get("event") == "vault-credential-fetch-timed-out" for log in logs)
+    failure_events = [
+        log
+        for log in logs
+        if log.get("service") == "postgres"
+        and log.get("role") == "app-pg"
+        and log.get("mount_point") == "custom-db"
+        and log.get("error_type") == "TimeoutError"
+    ]
+    assert failure_events, f"expected redacted provider failure event, got {logs!r}"
+    assert "vault-tok-DO-NOT-LOG" not in repr(logs)

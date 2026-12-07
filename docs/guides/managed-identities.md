@@ -64,9 +64,11 @@ Three consequences:
   `notify-listener-disabled`) and the worker falls back to poll-based
   dispatch instead of crashing.
 * A **caller-owned `leader_conn`** with no `leader_conn_factory` **and**
-  no `pg_dsn_direct` is a **startup `ValueError`**: a dropped leader
-  connection could never be rebuilt, so TaskQ fails fast instead of
-  silently never recovering leadership.
+  no `pg_dsn_direct` is a **startup `ValueError`** when
+  `TASKQ_LEADER_ENABLED=true`: a dropped leader connection could never be
+  rebuilt, so TaskQ fails fast instead of silently never recovering
+  leadership. A leader-disabled replica opens no leader connection and does
+  not need this rebuild path.
 * **TaskQ-owned** dedicated connections (DSN- or factory-built
   `notify_conn` / `leader_conn`) get TCP keepalive applied automatically.
 
@@ -118,8 +120,11 @@ class RedisCredentialProvider(Protocol):
 ```
 
 `PgCredential` carries a `password` (always required) and an optional
-`username`: token providers (AAD, AWS IAM) set only the password; dynamic
-username providers (Vault) set both. `enrich_pg_dsn` handles either case.
+`username`: token providers may preserve the DSN user, while Entra UAMI uses
+`static_username=True` when it supplies a stable principal with a rotating
+token. Dynamic username providers (Vault) set both with
+`static_username=False`, pinning each issued pair until the pool rebuilds.
+`enrich_pg_dsn` handles either case.
 
 ### Factory builders
 

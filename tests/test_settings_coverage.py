@@ -718,10 +718,46 @@ class TestRedisProtocolWiring:
             TaskQ(dsn=dsn, redis_client=object(), redis_protocol=2)
 
         with pytest.raises(ValueError, match="redis protocol"):
-            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=4)
+            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=4)  # type: ignore[arg-type]  # Why: runtime-validation negative case; the parameter's static type rejects it by design.
 
         with pytest.raises(ValueError, match="redis protocol"):
-            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=True)
+            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=True)  # type: ignore[arg-type]  # Why: runtime-validation negative case; the parameter's static type rejects it by design.
+
+    async def test_taskq_without_redis_url_ignores_malformed_redis_protocol_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Redis-less TaskQ (dsn=, pool=, redis_client=, or pg_provider= without
+        redis_url=) must not validate TASKQ_REDIS_PROTOCOL from the environment."""
+        from taskq.auth import PgCredential
+        from taskq.client._taskq import TaskQ
+
+        async def _fake_create_pool(*_args: Any, **_kwargs: Any) -> _Pg18Pool:
+            return _Pg18Pool()
+
+        class _StubPgProvider:
+            async def get_pg_credential(self) -> PgCredential:
+                return PgCredential(password="tok")
+
+        monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+        monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "not-an-int")
+
+        async with TaskQ(dsn="postgresql://app@db.example:5432/taskq"):
+            pass
+
+        async with TaskQ(pool=_Pg18Pool()):  # type: ignore[arg-type]
+            pass
+
+        async with TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            redis_client=_StubRedis(),
+        ):
+            pass
+
+        tq_provider = TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            pg_provider=_StubPgProvider(),
+        )
+        assert tq_provider is not None
 
     async def test_ui_serve_passes_redis_protocol(self, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.importorskip("fastapi")
