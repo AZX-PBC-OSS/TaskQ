@@ -26,7 +26,6 @@ PG tier twins live in tests/test_rt_payload_pg_jsonb.py):
 
 from __future__ import annotations
 
-import importlib
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -55,10 +54,11 @@ from tests._progress_context import make_progress_context
 if TYPE_CHECKING:
     from taskq.backend._protocol import JobRow
 
-# The pre-setup logging chain's module: reloaded by the JSON-rendering pin
-# below to reinstall the chain a plain ``import taskq`` produces.
+# The pre-setup logging chain's module: invoked via ``_install_default_chain()``
+# below to reinstall the chain a plain ``import taskq`` produces without
+# reloading the module (reloading fractures ``taskq.obs`` re-export identity).
 from taskq.obs import (
-    _structlog as taskq_obs_structlog,  # pyright: ignore[reportPrivateUsage]  # Why: the pin re-executes the module's own install seam; private prefix scopes it to the package.
+    _structlog as taskq_obs_structlog,  # pyright: ignore[reportPrivateUsage]  # Why: the pin calls the module's own default-chain installer directly without poisoning module identities.
 )
 
 _SURROGATE = "\udcff"
@@ -269,7 +269,7 @@ async def test_failure_log_lines_survive_json_rendering() -> None:
     # unconfigured; the suite's logging guard resets the configuration
     # around every test, so reinstall it here to run the drain under the
     # chain a plain ``import taskq`` produces.
-    importlib.reload(taskq_obs_structlog)
+    taskq_obs_structlog._install_default_chain()  # pyright: ignore[reportPrivateUsage]  # Why: reinstalls the import-time default structlog chain without reloading the module and breaking taskq.obs re-export identities.
     # The pin is only honest if the chain really renders through the strict
     # encoder: an escaped message under a tolerant chain proves nothing.
     assert structlog.is_configured(), "the reload must leave structlog configured"
@@ -314,7 +314,7 @@ async def test_failure_error_class_survives_hostile_type_name() -> None:
     UTF-8-encodes type names at creation and at rename.) The guarded name
     is what the row stores per the mirror split: escaped on the log channel
     and PG-stored, while the message the row keeps stays verbatim."""
-    importlib.reload(taskq_obs_structlog)
+    taskq_obs_structlog._install_default_chain()  # pyright: ignore[reportPrivateUsage]  # Why: reinstalls the import-time default structlog chain without reloading the module and breaking taskq.obs re-export identities.
     assert structlog.is_configured()
     chain_processors = structlog.get_config()["processors"]
     assert isinstance(chain_processors[-1], structlog.processors.JSONRenderer), (
@@ -393,7 +393,7 @@ async def test_terminal_write_failure_log_survives_json_rendering() -> None:
     that log runs inside the terminal-write failure handler, so a surrogate
     riding the infra exception's text must not raise through the handler
     and strand the drain itself."""
-    importlib.reload(taskq_obs_structlog)
+    taskq_obs_structlog._install_default_chain()  # pyright: ignore[reportPrivateUsage]  # Why: reinstalls the import-time default structlog chain without reloading the module and breaking taskq.obs re-export identities.
     assert structlog.is_configured()
     chain_processors = structlog.get_config()["processors"]
     assert isinstance(chain_processors[-1], structlog.processors.JSONRenderer), (
@@ -520,7 +520,7 @@ async def test_render_survives_hostile_identity_access() -> None:
     the exception and strands the row it was reporting. The render degrades:
     the marker for every field the hostile access touches, the message (a
     guarded str) still rendered."""
-    importlib.reload(taskq_obs_structlog)
+    taskq_obs_structlog._install_default_chain()  # pyright: ignore[reportPrivateUsage]  # Why: reinstalls the import-time default structlog chain without reloading the module and breaking taskq.obs re-export identities.
     assert structlog.is_configured()
     chain_processors = structlog.get_config()["processors"]
     assert isinstance(chain_processors[-1], structlog.processors.JSONRenderer), (

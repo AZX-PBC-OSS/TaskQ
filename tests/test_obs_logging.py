@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import subprocess
 import sys
 import types
 from collections.abc import Generator
@@ -113,6 +114,47 @@ def test_unpin_cached_loggers_restores_capture_for_pinned_proxy(
     assert [e["event"] for e in captured] == ["unpinned-proxy-event"]
 
 
+def test_logging_configured_guard_resets_and_restores_logging_state() -> None:
+    """``logging_configured_guard`` resets logging/structlog state on entry and
+    restores ``logging.getLogger('taskq').level`` and root level on exit."""
+    from taskq.testing.otel import logging_configured_guard
+
+    taskq_logger = logging.getLogger("taskq")
+    saved_taskq_level = taskq_logger.level
+    saved_root_level = logging.root.level
+    taskq_logger.setLevel(logging.ERROR)
+    obs_mod.setup_logging(level="INFO", events_level="warning")
+    try:
+        with logging_configured_guard():
+            assert taskq_logger.level == logging.NOTSET
+            assert obs_mod.is_logging_configured() is False
+            assert obs_mod.get_events_level() == "info"
+            assert not any(
+                isinstance(h, logging.StreamHandler)
+                and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+                for h in logging.root.handlers
+            )
+
+            taskq_logger.setLevel(logging.DEBUG)
+            logging.root.setLevel(logging.DEBUG)
+            obs_mod.setup_logging(level="DEBUG", events_level="off")
+            assert obs_mod.is_logging_configured() is True
+            assert obs_mod.get_events_level() == "off"
+
+        assert taskq_logger.level == logging.ERROR
+        assert logging.root.level == logging.INFO
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "info"
+        assert not any(
+            isinstance(h, logging.StreamHandler)
+            and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+            for h in logging.root.handlers
+        )
+    finally:
+        taskq_logger.setLevel(saved_taskq_level)
+        logging.root.setLevel(saved_root_level)
+
+
 # ── mandatory fields on every log line ────────────────────────────
 
 
@@ -198,6 +240,69 @@ def test_setup_logging_console_format() -> None:
 
 def test_setup_logging_not_called_at_import() -> None:
     assert structlog_mod._logging_configured is False
+
+
+def test_importing_taskq_preserves_preconfigured_host_logging() -> None:
+    """Importing ``taskq`` and ``taskq.worker.run`` after a host configures
+    ``structlog`` and root handlers must preserve the host's setup identically.
+    """
+    script = """
+import io
+import logging
+import structlog
+
+class HostBoundLogger(structlog.stdlib.BoundLogger):
+    pass
+
+def host_redaction_processor(logger, method, event_dict):
+    event_dict["redacted"] = True
+    return event_dict
+
+def host_otel_bridge_processor(logger, method, event_dict):
+    event_dict["otel_bridged"] = True
+    return event_dict
+
+host_buf = io.StringIO()
+host_handler = logging.StreamHandler(host_buf)
+host_handler.setFormatter(logging.Formatter("%(message)s"))
+logging.root.handlers = [host_handler]
+logging.root.setLevel(logging.WARNING)
+
+host_processors = [
+    structlog.stdlib.filter_by_level,
+    host_redaction_processor,
+    host_otel_bridge_processor,
+    structlog.processors.JSONRenderer(),
+]
+host_factory = structlog.stdlib.LoggerFactory()
+
+structlog.configure(
+    processors=host_processors,
+    wrapper_class=HostBoundLogger,
+    logger_factory=host_factory,
+    cache_logger_on_first_use=True,
+)
+
+import taskq
+import taskq.obs
+import taskq.worker.run
+
+cfg = structlog.get_config()
+assert cfg["processors"] is host_processors
+assert cfg["wrapper_class"] is HostBoundLogger
+assert cfg["logger_factory"] is host_factory
+assert cfg["cache_logger_on_first_use"] is True
+assert logging.root.handlers == [host_handler]
+assert logging.root.level == logging.WARNING
+assert taskq.obs.is_logging_configured() is False
+"""
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ── get_logger returns structlog.stdlib.BoundLogger ───────────────────────
@@ -403,7 +508,7 @@ def test_configured_wrapper_class_is_stdlib_bound_logger() -> None:
     obs_mod.setup_logging()
 
     cfg = structlog.get_config()
-    # A subclass, not the class itself: `_ExcInfoSafeBoundLogger` overrides
+    # A subclass, not the class itself: `ExcInfoSafeBoundLogger` overrides
     # `.exception()` so it never reaches `logging.Logger.exception`, which
     # hard-codes `exc_info=True` onto the record for every root handler to
     # read. The stdlib-bridge contract this test guards is the base class.

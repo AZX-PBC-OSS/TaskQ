@@ -558,6 +558,12 @@ def safe_type_name(exc: BaseException) -> str:
 def safe_traceback_text(exc: BaseException) -> str:
     """``traceback.format_exception`` that cannot raise on a hostile class.
 
+    The returned traceback is deliberately **unscrubbed** for TaskQ's durable
+    error rows inside the trust boundary. For log or telemetry channels, use
+    the scrubbed ``message`` / ``stacktrace`` fields from
+    :func:`render_exception` (never its ``raw_stacktrace``), or
+    :func:`safe_exception_parts`.
+
     The formatter reads the exception's identity attributes itself (the
     header line's ``__qualname__``), and a metaclass can raise on that
     access - the render would die inside the failure handler that was
@@ -574,6 +580,11 @@ def safe_traceback_text(exc: BaseException) -> str:
 def safe_exception_parts(exc_info: _ExcInfoInput) -> dict[str, str] | None:
     """Render structlog-style ``exc_info`` into scrubbed ``exception.*`` parts.
 
+    Accepts every shape a structlog event dict can carry on ``exc_info``:
+    ``True`` (or any other truthy non-exception value, resolved against the
+    live ``sys.exc_info()``), a ``BaseException`` instance, a validated
+    ``(type, exc, tb)`` triple, or ``None``/falsy (no exception).
+
     Returns the same attribute names :func:`record_exception_safe` emits on
     spans (``exception.type`` / ``exception.message`` / ``exception.stacktrace``)
     so both telemetry channels share one scrubbed shape, or ``None`` when
@@ -583,13 +594,15 @@ def safe_exception_parts(exc_info: _ExcInfoInput) -> dict[str, str] | None:
     resolved = _resolve_exc_info(exc_info)
     if resolved is None:
         return None
-    _cls, exc, _tb = resolved
+    cls, exc, tb = resolved
+    try:
+        raw_stacktrace = "".join(traceback.format_exception(cls, exc, tb))
+    except BaseException:
+        raw_stacktrace = "<exception traceback rendering failed>"
     return {
         "exception.type": _safe_type_attr(exc, "__qualname__"),
         "exception.message": ScrubbedText(sanitize_surrogates(safe_exception_message(exc))),
-        "exception.stacktrace": ScrubbedText(
-            sanitize_surrogates(_scrub_text(safe_traceback_text(exc)))
-        ),
+        "exception.stacktrace": ScrubbedText(sanitize_surrogates(_scrub_text(raw_stacktrace))),
     }
 
 

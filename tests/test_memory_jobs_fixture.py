@@ -149,6 +149,46 @@ def test_testing_no_transitive_testcontainers() -> None:
     assert result.returncode == 0
 
 
+def test_public_retention_floor_imports_without_heavy_deps() -> None:
+    """Importing promoted backend helpers from taskq/taskq.backend does not pull heavy deps."""
+    script = (
+        "import sys\n"
+        "from taskq import JobRow, retention_policy_floor\n"
+        "from taskq.backend import clear_timescaledb_availability_cache\n"
+        "import taskq.testing\n"
+        "assert JobRow is not None and callable(retention_policy_floor)\n"
+        "assert callable(clear_timescaledb_availability_cache)\n"
+        "for mod in ('asyncpg', 'redis', 'testcontainers'):\n"
+        "    assert mod not in sys.modules, f'{mod} leaked into sys.modules'\n"
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal test script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_retention_policy_floor_get_type_hints_resolves_without_asyncpg() -> None:
+    """``typing.get_type_hints(retention_policy_floor)`` resolves cleanly without asyncpg."""
+    script = (
+        "import sys\n"
+        "import typing\n"
+        "from taskq.backend import retention_policy_floor\n"
+        "hints = typing.get_type_hints(retention_policy_floor)\n"
+        "assert {'conn', 'schema', 'table', 'partition_col', 'now', 'return'} <= set(hints)\n"
+        "assert 'asyncpg' not in sys.modules, 'asyncpg leaked during get_type_hints'\n"
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal test script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 # ── Regression: backend_pair pg param must not boot containers in unit tier ──
 
 

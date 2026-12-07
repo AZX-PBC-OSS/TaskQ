@@ -124,8 +124,11 @@ re-exported from the package — import them from `taskq.testing.otel`
 directly. The module's public surface: `ListSpanExporter` (records finished
 spans; query with its `span_named` / `spans_named` / `events_on` methods),
 `setup_tracer`, `setup_meter`, `collect_metrics`, `counter_value`,
-`counter_data_points`, `histogram_points`, `reset_otel_gauge_caches`,
-`restore_otel_enabled`, `restore_logging_configured`, and `attribute_str`.
+`counter_data_points`, `histogram_points`, `logging_configured_guard` (the
+context manager the `_logging_configured_guard` autouse fixture delegates
+to — usable directly when a test needs the structlog/logging reset outside
+the fixture sweep), `reset_otel_gauge_caches`, `restore_otel_enabled`,
+`restore_logging_configured`, and `attribute_str`.
 The module also exports three `autouse` pytest fixtures —
 `_otel_enabled_guard`, `_otel_gauge_cache_guard`, and
 `_logging_configured_guard` — that activate automatically for any test
@@ -144,6 +147,7 @@ through the contract).
         - counter_data_points
         - counter_value
         - histogram_points
+        - logging_configured_guard
         - reset_otel_gauge_caches
         - restore_logging_configured
         - restore_otel_enabled

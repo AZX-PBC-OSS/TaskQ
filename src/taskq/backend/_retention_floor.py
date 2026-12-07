@@ -13,14 +13,21 @@ no-transitive-heavy-deps contract
 
 The probe needs none of the conversion machinery: it is one catalog
 query against a connection the CALLER owns and hands in, so it lives
-here with no module-level asyncpg import — the connection parameter is
-typed through ``TYPE_CHECKING`` plus the future-annotations string
-forms, and the runtime imports are stdlib-only.  Deploy-step code that
-wants the probe imports it from here; :mod:`taskq.timescale` imports
-only this module's cache-bust (the enable path's install-confirmation
-duty), never the floor itself — the sweeps call the floor, and the
-import chain ``taskq.testing → backend/_sweeps → this module`` stays
-stdlib-only (the no-transitive-heavy-deps contract,
+here with no module-level asyncpg import — ``ConnLike`` is imported at
+runtime from :mod:`taskq.backend._protocol` (which defines
+``type ConnLike = object`` at runtime and keeps ``asyncpg`` strictly
+under ``TYPE_CHECKING``), so ``typing.get_type_hints(retention_policy_floor)``
+resolves cleanly without pulling ``asyncpg`` into ``sys.modules``. The
+one other runtime import, ``taskq.connections.unwrap_physical_conn``,
+is itself stdlib-only, so the module stays asyncpg-free end to end.
+Public callers import ``retention_policy_floor`` from :mod:`taskq`,
+:mod:`taskq.backend`, or :mod:`taskq.timescale`, and
+``clear_timescaledb_availability_cache`` from :mod:`taskq.backend` or
+:mod:`taskq.timescale`. :mod:`taskq.timescale` re-exports both symbols
+from here while keeping dependencies strictly one-way
+(``taskq.timescale → taskq.backend._retention_floor``), so the chain
+``taskq.testing → taskq.backend._sweeps → taskq.backend._retention_floor → taskq.backend._protocol``
+stays ``asyncpg``-free (the no-transitive-heavy-deps contract,
 ``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``).
 
 The floor itself: is *schema.table* a hypertable whose aged end is
@@ -37,13 +44,11 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, cast
+from typing import cast
 from weakref import WeakKeyDictionary, ref
 
+from taskq.backend._protocol import ConnLike
 from taskq.connections import unwrap_physical_conn
-
-if TYPE_CHECKING:
-    from taskq.backend._protocol import ConnLike
 
 __all__ = ["clear_timescaledb_availability_cache", "retention_policy_floor"]
 
@@ -215,17 +220,6 @@ async def retention_policy_floor(
       and connection wrappers whose fetched rows are not keyed the way
       the real driver's are (a row without the ``drop_after``/``db_now``
       keys must read as "no answer", never as a crash).
-
-    The probe's template keeps the smoke guard's one plan carve-out:
-    ``tests/test_sql_templates_smoke_pg.py`` keeps its parse teeth on
-    this probe but excuses it from the PLAN demand a server without the
-    views cannot meet (``_PLAN_ON_VANILLA_BY_DESIGN``, keyed on the
-    statement's own ``timescaledb_information.hypertables`` marker). At
-    RUNTIME the availability gate answers the absent-extension server
-    before this statement is built — the statement the guard excuses
-    never reaches a vanilla wire. The fail-open below keeps its teeth
-    for the residual shapes: the views' permission gaps, an extension
-    removed under a long-lived connection, and every parse failure.
 
     A probe or parse failure must never break a sweep: the failure is
     logged at debug and the sweep keeps today's exact behavior.  *now*

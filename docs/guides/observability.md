@@ -980,8 +980,15 @@ loss:
 
 ### Setup
 
-`worker_main` calls `setup_logging(level=settings.log_level, log_format=settings.log_format)`.
-`setup_logging` is idempotent: calling it a second time is a no-op.
+`worker_main` and `worker_main_async` call
+`setup_logging(level=settings.log_level, log_format=settings.log_format, events_level=settings.log_events_level)`
+when `configure_logging=True` (the default). `setup_logging` is idempotent:
+calling it a second time is a no-op, and `taskq.obs.is_logging_configured()`
+reports whether it has run.
+
+Services that already configure `structlog` and stdlib root handlers themselves
+can opt out via `configure_logging=False` (see
+[Embedding TaskQ in a host that owns logging](#embedding-taskq-in-a-host-that-owns-logging)).
 
 ### Configuration
 
@@ -1041,7 +1048,7 @@ below) remain the correlation key from a surviving log line back to its span.
 The structlog processor chain applied to every log call (in order):
 
 1. `filter_by_level`: the stdlib-level gate — a call below the configured level costs nothing
-2. `_events_level_filter`: the `TASKQ_LOG_EVENTS_LEVEL` knob — drops the classified happy-path events at `warning`/`off`, the per-tick internals at every level but `debug`, passes everything else (including an unclassified event, which fails open). Placed here deliberately: it is the cheapest point BEFORE the serialization cost, and the call sites stay unconditional (the two per-tick internals additionally ask `is_debug_events_enabled()` first, so those beats and rounds skip the chain entirely)
+2. `events_level_filter`: the `TASKQ_LOG_EVENTS_LEVEL` knob, scoped strictly to TaskQ's logger namespace (`"taskq"` and `"taskq.*"`) — drops the classified happy-path events at `warning`/`off`, drops the per-tick internals at every level but `debug`, and passes everything else (including unclassified TaskQ events and all host-application loggers, which fail open). Placed here deliberately: it is the cheapest point BEFORE the serialization cost, and the call sites stay unconditional (the two per-tick internals additionally ask `is_debug_events_enabled()` first, so those beats and rounds skip the chain entirely)
 3. `merge_contextvars`: pulls in `worker_id` (and any other context vars bound by the worker)
 4. `add_log_level`
 5. `add_logger_name`
@@ -1054,6 +1061,162 @@ The structlog processor chain applied to every log call (in order):
 The two filters (1 and 2) are deliberately NOT wrapped in the no-raise
 safety wrapper: `DropEvent` is a `BaseException` the wrapper would let
 through anyway, and the filters' whole job is to be the cheapest gate.
+
+### Embedding TaskQ in a host that owns logging
+
+When a service already configures `structlog` (custom redaction processors,
+OpenTelemetry log bridge, custom `wrapper_class`, renderer) and stdlib root
+handlers before starting a worker, pass `configure_logging=False` to
+`worker_main` or `worker_main_async`:
+
+- **Host configuration stays untouched:** TaskQ skips `setup_logging()`
+  completely — it never calls `structlog.configure()`, never touches
+  `logging.root.handlers` or `logging.root.level`, and leaves
+  `taskq.obs.is_logging_configured()` unchanged.
+- **`WorkerSettings` still governs TaskQ's own verbosity:** TaskQ applies
+  `taskq.obs.set_events_level(settings.log_events_level)` and
+  `logging.getLogger("taskq").setLevel(settings.log_level)`. `WorkerSettings`
+  is authoritative for both (including their defaults `INFO` and `"info"`,
+  overriding any earlier programmatic `set_events_level()` call or prior
+  `"taskq"` logger level).
+- **Wiring `TASKQ_LOG_EVENTS_LEVEL` into the host chain:** choose either:
+  - **Declarative:** include `taskq.obs.events_level_filter` directly in
+    `structlog.configure(processors=[...])` (ideally immediately after
+    `structlog.stdlib.filter_by_level`). Because the filter is namespace-scoped
+    to `"taskq"` and `"taskq.*"` (failing open for host loggers and unnamed
+    records), host events that share names such as `"dispatch"` or
+    `"state-change"` are never suppressed.
+  - **Imperative (pre-configured hosts):** call
+    `taskq.obs.install_events_level_filter()` once during worker bootstrap. It
+    mutates the active `processors` list in place (immediately after
+    `structlog.stdlib.filter_by_level` if present, else at index `0`) so
+    loggers already cached under `cache_logger_on_first_use=True` observe it
+    immediately. Returns `True` if inserted and `False` if already present
+    (idempotent). Requires `processors` to be a mutable `list`; non-list
+    iterables such as a `tuple` raise `TypeError` instead of silently replacing
+    the list behind cached loggers.
+- **Both wiring preconditions matter:** the filter must be in the chain, AND
+  TaskQ's logger names (`"taskq"` / `"taskq.*"`) must resolve before it runs.
+  `structlog.stdlib.LoggerFactory()` loggers carry `.name`; structlog's
+  `PrintLoggerFactory` and `WriteLoggerFactory` produce loggers **without** a
+  `.name`, so the filter fails open for them at every level — the knob has no
+  effect — unless an earlier host processor populates `event_dict["logger"]`
+  or `event_dict["logger_name"]`.
+- **Bootstrap diagnostics:** with `configure_logging=False` and
+  `TASKQ_LOG_EVENTS_LEVEL` at `warning` or `off`, `worker_main` /
+  `worker_main_async` warn once on `logging.getLogger("taskq")` when either
+  precondition is unmet: the token `events-level-filter-not-installed` when
+  the filter is absent from the configured processor chain, and the distinct
+  token `events-level-filter-unnamed-logger-factory` when the configured
+  `logger_factory` is one of structlog's unnamed factories. The factory check
+  cannot verify that an earlier host processor supplies
+  `event_dict["logger"]` / `["logger_name"]`, so a host that already scopes
+  this way may still see the second line — its remedy text names exactly that
+  option. Both warnings are emitted before `settings.log_level` is applied to
+  the `"taskq"` logger (so `TASKQ_LOG_LEVEL=ERROR` cannot hide them) and never
+  at `info` / `debug`, where a missing filter is inert (the two DEBUG_ONLY
+  call sites gate themselves on `is_debug_events_enabled()`).
+- **Inspecting or updating state:** use `taskq.obs.get_events_level()`,
+  `taskq.obs.set_events_level(level)`, and `taskq.obs.is_logging_configured()`
+  rather than importing private `taskq.obs._structlog` attributes.
+
+Declarative wiring — the filter is part of the host chain before the worker
+entry runs:
+
+```python no-exec — not executed: host-managed worker entrypoint, declarative filter
+import structlog
+from taskq import WorkerSettings
+from taskq.obs import events_level_filter
+from taskq.worker.run import worker_main
+
+# Keep a factory whose loggers carry .name: structlog.stdlib.LoggerFactory()
+# does; PrintLoggerFactory / WriteLoggerFactory do not (the filter fails open
+# for them).
+structlog.configure(
+    processors=[
+        structlog.stdlib.filter_by_level,
+        events_level_filter,
+        # ... host redaction, OTel log bridge, renderer ...
+        structlog.processors.JSONRenderer(),
+    ],
+    logger_factory=structlog.stdlib.LoggerFactory(),
+)
+exit_code = worker_main(WorkerSettings.load(), configure_logging=False)
+```
+
+Imperative wiring — when structlog was already configured earlier with a
+`list`, install **before** starting the worker (both entries block until the
+worker shuts down, so installing after them never takes effect):
+
+```python no-exec — not executed: host-managed worker entrypoint, imperative filter
+from taskq import WorkerSettings
+from taskq.obs import install_events_level_filter
+from taskq.worker.run import worker_main_async
+
+install_events_level_filter()
+exit_code = await worker_main_async(WorkerSettings.load(), configure_logging=False)
+```
+
+Two operational caveats when `configure_logging=False`:
+
+1. **Static filtering wrappers (`make_filtering_bound_logger`):** If the host
+   configures `structlog.make_filtering_bound_logger(min_level)` with a floor
+   higher than `TASKQ_LOG_LEVEL` (for example, host floor `INFO` with
+   `TASKQ_LOG_LEVEL=DEBUG`), `structlog` drops calls below `min_level` before
+   stdlib logger levels are consulted. Hosts wanting distinct per-namespace
+   levels should set their wrapper floor to `min(host_level, taskq_level)` or
+   use `structlog.stdlib.BoundLogger` with `structlog.stdlib.filter_by_level`.
+2. **Exception rendering and redaction ownership:** TaskQ's `setup_logging()`
+   installs exception-scrubbing processors and an `exc_info`-safe bound logger
+   so raw Postgres `DETAIL` values and credentials never reach root handlers.
+   Under `configure_logging=False` the host owns this surface, and an
+   event-dict processor alone cannot close the stdlib channel:
+   `logging.Logger.exception()` attaches the live `(type, exc, tb)` triple to
+   `LogRecord.exc_info` **after** the structlog chain runs, and vendor root
+   handlers (Azure Monitor, the OTel `LoggingHandler`) read `record.exc_info`
+   directly. Two mechanisms close it:
+
+   - **The wrapper pair (preferred):** configure
+     `wrapper_class=taskq.obs.ExcInfoSafeBoundLogger`, whose `.exception()`
+     routes to `error` and keeps `exc_info` inside the event dict, paired
+     with a processor that pops and renders it through
+     `taskq.obs.safe_exception_parts` (which accepts every structlog
+     `exc_info` shape — `True`, an exception instance, a `(type, exc, tb)`
+     triple, or `None`). Without the processor, `logger.exception(...)`
+     leaves `"exc_info": true` in the event dict with no rendered message or
+     traceback.
+
+     ```python no-exec — not executed: host processor paired with the exc_info-safe wrapper
+     from taskq.obs import ExcInfoSafeBoundLogger, safe_exception_parts
+
+
+     def render_exc_info(logger, method, event_dict):
+         parts = safe_exception_parts(event_dict.pop("exc_info", None))
+         if parts is not None:
+             event_dict.update(parts)
+         return event_dict
+
+
+     # structlog.configure(
+     #     processors=[..., render_exc_info, ...],
+     #     wrapper_class=ExcInfoSafeBoundLogger,
+     #     logger_factory=structlog.stdlib.LoggerFactory(),
+     # )
+     ```
+
+   - **The handler-side fallback:** when the `wrapper_class` cannot be
+     swapped, attach a `logging.Filter` on the exporting handler that clears
+     or scrubs both `record.exc_info` and `record.exc_text`. Clearing both
+     matters when an earlier handler has already formatted the record:
+     stdlib caches that raw traceback on `exc_text`, so clearing `exc_info`
+     alone would still let a later exporting handler emit it.
+
+   For explicit exception and payload fields the host logs itself, reuse
+   `taskq.obs.render_exception` (scrubbed `.message` / `.stacktrace`),
+   `taskq.obs.safe_exception_message`, and `taskq.obs.redact_payload`. Note
+   that `taskq.obs.safe_traceback_text` returns **unscrubbed** traceback text
+   (TaskQ uses it only for durable error rows inside its own trust boundary)
+   — never use it alone on a host log channel.
 
 ### Job-context fields
 
@@ -1322,12 +1485,16 @@ Metric query helpers:
 
 ### Autouse fixtures
 
-`taskq.testing.otel` exports two `autouse` pytest fixtures that are imported
+`taskq.testing.otel` exports three `autouse` pytest fixtures that are imported
 into `conftest.py`:
 
 - `_otel_enabled_guard`: snapshots and restores `_otel_enabled` around each test
-- `_logging_configured_guard`: resets structlog configuration and removes
-  `ProcessorFormatter` handlers around each test
+- `_otel_gauge_cache_guard`: resets the process-global OTel gauge caches around
+  each test (via `reset_otel_gauge_caches`)
+- `_logging_configured_guard`: resets structlog configuration, removes
+  `ProcessorFormatter` handlers, and resets the `"taskq"` logger level around
+  each test — a thin delegation to the public `logging_configured_guard()`
+  context manager, which a test can also drive directly
 
 These fixtures run automatically for any test that imports from
 `taskq.testing.otel`. See [../api-reference/testing.md](../api-reference/testing.md) for the full

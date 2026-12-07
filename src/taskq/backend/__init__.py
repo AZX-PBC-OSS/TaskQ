@@ -4,7 +4,10 @@ Re-exports the :class:`Backend` protocol, dataclass carriers, and
 ``BACKEND_PROTOCOL_VERSION`` from :mod:`taskq.backend._protocol`, and
 the concrete :class:`PostgresBackend` from :mod:`taskq.backend.postgres`.
 Also re-exports state machine constants and the transition guard from
-:mod:`taskq.backend.statemachine`.
+:mod:`taskq.backend.statemachine`, and the TimescaleDB retention-policy
+floor helpers from :mod:`taskq.backend._retention_floor`
+(``retention_policy_floor`` and ``clear_timescaledb_availability_cache``,
+both also re-exported from :mod:`taskq.timescale`).
 
 The protocol definitions live in a dedicated submodule so that concrete
 backend implementations can import them without creating a circular
@@ -47,6 +50,10 @@ from taskq.backend._protocol import (
     normalize_event_job_id_filter,
     normalize_event_string_filter,
     validate_event_poll_bounds,
+)
+from taskq.backend._retention_floor import (
+    clear_timescaledb_availability_cache,
+    retention_policy_floor,
 )
 from taskq.backend.statemachine import (
     ACTIVE_STATUSES,
@@ -116,11 +123,13 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "ScheduleRecord",
     "SnoozeOutcome",
     "assert_valid_transition",
+    "clear_timescaledb_availability_cache",
     "decode_batch_cursor",
     "decode_cursor",
     "encode_batch_cursor",
     "encode_cursor",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
+    "retention_policy_floor",
     "validate_event_poll_bounds",
 ]

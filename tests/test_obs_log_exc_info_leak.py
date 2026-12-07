@@ -1,12 +1,13 @@
 """Exception text must be scrubbed before the LogRecord reaches any handler.
 
 ``setup_logging`` installs its handler on the **root** logger, and
-``worker_main`` calls it unconditionally. Azure Monitor's
-``configure_azure_monitor()`` attaches its own ``LoggingHandler`` to that same
-root logger, reads ``record.exc_info`` directly, and ships ``str(exc)`` plus
-the full traceback to the App Insights ``exceptions`` table. So redaction that
-lives only in TaskQ's own ``ProcessorFormatter`` protects only TaskQ's own
-stream - every other root handler gets the record raw.
+``worker_main`` calls it by default (``configure_logging=True``). Azure
+Monitor's ``configure_azure_monitor()`` attaches its own ``LoggingHandler``
+to that same root logger, reads ``record.exc_info`` directly, and ships
+``str(exc)`` plus the full traceback to the App Insights ``exceptions``
+table. So redaction that lives only in TaskQ's own ``ProcessorFormatter``
+protects only TaskQ's own stream - every other root handler gets the
+record raw.
 
 The tests below therefore assert on a **foreign** handler's view of the record,
 the way a vendor SDK sees it, not on TaskQ's rendered line. Both channels are

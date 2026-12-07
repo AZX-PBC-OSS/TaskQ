@@ -244,16 +244,19 @@ Boundary cases, argued:
 
 ### Where the knob applies
 
-The filter is a structlog processor (``_events_level_filter``) installed
+The filter is a structlog processor (:func:`events_level_filter`) installed
 in :func:`_shared_processors` immediately after
-``func:`structlog.stdlib.filter_by_level`` and, like it, deliberately
+:func:`structlog.stdlib.filter_by_level` and, like it, deliberately
 UNWRAPPED by ``_safe_processor_wrapper``: ``DropEvent`` is a
 ``BaseException`` the wrapper would let through anyway, and the filter's
 whole job is to be the cheapest point before the serialization cost
 (before ``merge_contextvars``, the renderers, the scrubbers — the entire
-per-line cost the audit measured). It is a filter, not per-call-site
-branching: the call sites stay unconditional, the classification table
-decides, and a call site cannot drift from the setting.
+per-line cost the audit measured). It is scoped strictly to TaskQ's logger
+namespace (``"taskq"`` and ``"taskq.*"``) so embedding hosts can include it
+in a shared ``structlog`` chain without risking suppression of host events
+that share a name. It is a filter, not per-call-site branching: the call
+sites stay unconditional, the classification table decides, and a call site
+cannot drift from the setting.
 
 The one exception is the two DEBUG_ONLY per-tick sites, which ask
 :func:`is_debug_events_enabled` before emitting: at one line per landed
@@ -265,6 +268,8 @@ either (pinned by tests/test_obs_structlog.py).
 
 import hashlib
 import logging
+import threading
+from typing import cast
 from uuid import UUID
 
 import structlog
@@ -279,9 +284,14 @@ from taskq.obs._redact_exc import (
 )
 
 __all__ = [
+    "ExcInfoSafeBoundLogger",
     "bind_job_context",
+    "events_level_filter",
+    "get_events_level",
     "get_logger",
+    "install_events_level_filter",
     "is_debug_events_enabled",
+    "is_logging_configured",
     "log_cancel_phase_change",
     "log_state_change",
     "redact_payload",
@@ -294,6 +304,12 @@ _EXCEPTION_FIELD_NAMES = EXCEPTION_MESSAGE_FIELDS | EXCEPTION_TRACEBACK_FIELDS
 _log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.obs._structlog")
 
 _logging_configured: bool = False
+
+# Serializes TaskQ's own logging bootstrap calls (setup_logging and
+# install_events_level_filter) across threads. Never acquired on the
+# per-log-line hot path, and does not synchronize against concurrent
+# external structlog.configure() calls by host code.
+_logging_lock: threading.Lock = threading.Lock()
 
 # ── The event-stream verbosity knob (TASKQ_LOG_EVENTS_LEVEL) ─────────
 #
@@ -479,6 +495,19 @@ def set_events_level(level: str) -> None:
     _events_level = normalized
 
 
+def get_events_level() -> str:
+    """Return the active operational event-stream verbosity level.
+
+    Returns one of ``"debug"``, ``"info"``, ``"warning"``, or ``"off"``.
+    """
+    return _events_level
+
+
+def is_logging_configured() -> bool:
+    """Return whether :func:`setup_logging` has configured process-global logging."""
+    return _logging_configured
+
+
 def is_debug_events_enabled() -> bool:
     """Whether the DEBUG_ONLY operational events (``loop-lag``,
     ``poll-cadence``) currently reach the stream.
@@ -493,21 +522,52 @@ def is_debug_events_enabled() -> bool:
     return _events_level == "debug"
 
 
-def _events_level_filter(
+def _resolve_event_logger_name(
+    logger: object,
+    event_dict: structlog.types.EventDict,
+) -> str | None:
+    """Resolve the emitting logger's dotted name for namespace scoping.
+
+    Checks the stdlib logger's ``name`` attribute first (O(1) fast path when
+    running before ``add_logger_name``), then falls back to ``"logger"``
+    (``structlog.stdlib.add_logger_name``) and ``"logger_name"`` (common host
+    convention). Returns ``None`` when no string name is available.
+    """
+    name = getattr(logger, "name", None)
+    if isinstance(name, str):
+        return name
+    for key in ("logger", "logger_name"):
+        candidate = event_dict.get(key)
+        if isinstance(candidate, str):
+            return candidate
+    return None
+
+
+def _is_taskq_logger_name(name: str | None) -> bool:
+    return name == "taskq" or (name is not None and name.startswith("taskq."))
+
+
+def events_level_filter(
     logger: object, method: str, event_dict: structlog.types.EventDict
 ) -> structlog.types.EventDict:
-    """Drop the classified events the configured level suppresses.
+    """Drop classified TaskQ events suppressed by ``TASKQ_LOG_EVENTS_LEVEL``.
 
-    The knob's application point: a structlog processor in the shared
-    chain, immediately after ``filter_by_level`` and, like it,
-    deliberately UNWRAPPED by ``_safe_processor_wrapper`` (``DropEvent``
-    is a ``BaseException`` the wrapper would let through anyway, and the
-    filter's whole job is to be the cheapest gate before the
-    serialization cost). Every classified call site is unconditional -
-    this filter decides, so a call site cannot drift from the setting;
-    the DEBUG_ONLY per-tick pair additionally checks
-    :func:`is_debug_events_enabled` (the same arm) to skip structlog
-    entirely when the level is not ``debug``.
+    Scoped strictly to TaskQ's logger namespace (``"taskq"`` and
+    ``"taskq.*"``): records emitted by host application loggers or without a
+    resolvable logger name fail open and pass through untouched, so embedding
+    hosts can include this processor in a shared ``structlog`` chain without
+    risk of suppressing host events that share a name such as ``"dispatch"``
+    or ``"state-change"``.
+
+    The knob's application point: a structlog processor in the shared chain,
+    immediately after ``filter_by_level`` and, like it, deliberately
+    UNWRAPPED by ``_safe_processor_wrapper`` (``DropEvent`` is a
+    ``BaseException`` the wrapper would let through anyway, and the filter's
+    whole job is to be the cheapest gate before the serialization cost).
+    Every classified call site is unconditional — this filter decides, so a
+    call site cannot drift from the setting; the DEBUG_ONLY per-tick pair
+    additionally checks :func:`is_debug_events_enabled` (the same arm) to
+    skip structlog entirely when the level is not ``debug``.
 
     Level grid (the full table is the module docstring's):
 
@@ -519,6 +579,8 @@ def _events_level_filter(
       unclassified kept at every method (fail open);
     - ``debug``: everything, DEBUG_ONLY included.
     """
+    if not _is_taskq_logger_name(_resolve_event_logger_name(logger, event_dict)):
+        return event_dict
     name = event_dict.get("event")
     if _events_level == "debug":
         return event_dict
@@ -535,13 +597,67 @@ def _events_level_filter(
         return event_dict
     # off: classified anomalies at info/debug method go (the table's
     # documented "info-level anomaly lines go too"); everything classified
-    # anomaly at warning-and-above still emits. unclassified events fail
+    # anomaly at warning-and-above still emits. Unclassified events fail
     # open here too — they pass at every method — so the contract "a
     # future event can never be silently suppressed by a stale table"
     # holds at every level, not just at warning.
     if name in _ANOMALY_EVENTS and method in ("info", "debug"):
         raise structlog.DropEvent
     return event_dict
+
+
+def install_events_level_filter() -> bool:
+    """Install :func:`events_level_filter` into the active structlog
+    processor list without replacing the host application's configuration.
+
+    Use this when an embedding host configures ``structlog`` and stdlib root
+    handlers itself before wiring TaskQ and passes
+    ``configure_logging=False`` to :func:`~taskq.worker.worker_main` or
+    :func:`~taskq.worker.worker_main_async`.
+
+    Mutates the active ``processors`` list in place (immediately after
+    ``structlog.stdlib.filter_by_level`` if present, else at index ``0``) so
+    loggers already cached under ``cache_logger_on_first_use=True`` observe
+    the filter immediately. Never modifies ``wrapper_class``,
+    ``logger_factory``, ``context_class``, ``cache_logger_on_first_use``,
+    ``logging.root.handlers``, or ``logging.root.level``.
+
+    Raises
+    ------
+    TypeError
+        If the active ``processors`` configuration is not a mutable
+        ``list`` (for example, a ``tuple``). Configure ``structlog`` with a
+        mutable ``list`` of processors, or include
+        :func:`events_level_filter` declaratively in
+        ``structlog.configure(processors=...)``.
+
+    Returns
+    -------
+    bool
+        ``True`` if :func:`events_level_filter` was newly inserted; ``False``
+        if it was already present (idempotent).
+    """
+    with _logging_lock:
+        config: dict[str, object] = structlog.get_config()
+        current: object = config.get("processors")
+        if not isinstance(current, list):
+            raise TypeError(
+                "install_events_level_filter requires structlog's configured "
+                f"'processors' to be a mutable list, got {type(current).__name__}; "
+                "configure structlog with a list of processors or include "
+                "taskq.obs.events_level_filter directly in "
+                "structlog.configure(processors=...)"
+            )
+        processors = cast("list[structlog.types.Processor]", current)
+        if events_level_filter in processors:
+            return False
+        insert_at = (
+            processors.index(structlog.stdlib.filter_by_level) + 1
+            if structlog.stdlib.filter_by_level in processors
+            else 0
+        )
+        processors.insert(insert_at, events_level_filter)
+        return True
 
 
 def _otel_span_processor(
@@ -614,7 +730,7 @@ def _render_exc_info_safe(
     return event_dict
 
 
-class _ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
+class ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
     """``BoundLogger`` whose ``.exception()`` never sets ``exc_info`` on the record.
 
     Why: structlog's own ``exception()`` proxies to ``logging.Logger.exception``,
@@ -622,16 +738,25 @@ class _ExcInfoSafeBoundLogger(structlog.stdlib.BoundLogger):
     ``record.exc_info`` is populated with the live ``sys.exc_info()`` triple no
     matter what the processor chain did to the event dict. Every root handler
     then reads it: ``setup_logging`` installs on the ROOT logger and
-    ``worker_main`` calls it unconditionally, and Azure Monitor's
-    ``configure_azure_monitor()`` attaches its ``LoggingHandler`` alongside,
-    reads ``record.exc_info`` directly, and ships the raw ``str(exc)`` plus the
-    full traceback to the App Insights ``exceptions`` table, Postgres DETAIL
-    row values and all.
+    ``worker_main`` calls it by default (``configure_logging=True``), and Azure
+    Monitor's ``configure_azure_monitor()`` attaches its ``LoggingHandler``
+    alongside, reads ``record.exc_info`` directly, and ships the raw
+    ``str(exc)`` plus the full traceback to the App Insights ``exceptions``
+    table, Postgres DETAIL row values and all.
 
     No processor can close that, because the leak is added *after* the chain
     runs. Routing to ``error`` instead keeps ``exc_info`` inside the event dict,
     where :func:`_render_exc_info_safe` replaces it with scrubbed
     ``exception.*`` fields before the record exists.
+
+    Mandatory pairing on a host-owned chain: a host configuring
+    ``wrapper_class=ExcInfoSafeBoundLogger`` must also install a processor
+    that pops ``exc_info`` from the event dict and renders it through
+    :func:`~taskq.obs.safe_exception_parts` (``parts =
+    safe_exception_parts(event_dict.pop("exc_info", None)); if parts is not
+    None: event_dict.update(parts)``). Without it, ``logger.exception(...)``
+    leaves ``"exc_info": true`` in the event dict with no rendered message or
+    traceback.
     """
 
     def exception(self, event: str | None = None, *args: object, **kw: object) -> object:
@@ -680,10 +805,11 @@ def _shared_processors() -> list[structlog.types.Processor]:
         structlog.stdlib.filter_by_level,
         # Second, and equally unwrapped: the TASKQ_LOG_EVENTS_LEVEL knob
         # (see the module docstring's classification table). The cheapest
-        # point before the serialization cost - one frozenset lookup on
-        # the event name, then the suppressed line is gone before
-        # merge_contextvars, the renderers, or the scrubbers run.
-        _events_level_filter,
+        # point before the serialization cost - a logger-namespace check,
+        # then one frozenset lookup on the event name, and the suppressed
+        # line is gone before merge_contextvars, the renderers, or the
+        # scrubbers run.
+        events_level_filter,
         _safe_processor_wrapper(structlog.contextvars.merge_contextvars),
         _safe_processor_wrapper(structlog.stdlib.add_log_level),
         _safe_processor_wrapper(structlog.stdlib.add_logger_name),
@@ -790,73 +916,74 @@ def setup_logging(
 
     ``events_level``: the ``TASKQ_LOG_EVENTS_LEVEL`` value (validated by
     :func:`set_events_level`, which raises ``ValueError`` on a typo).
-    Applied by the ``_events_level_filter`` processor in the shared
+    Applied by the :func:`events_level_filter` processor in the shared
     chain; the default ``info`` is today's stream byte-identical.
     """
     global _logging_configured
-    if _logging_configured:
-        return
+    with _logging_lock:
+        if _logging_configured:
+            return
 
-    set_events_level(events_level)
+        set_events_level(events_level)
 
-    shared_processors = _shared_processors()
+        shared_processors = _shared_processors()
 
-    formatter_processors: list[structlog.types.Processor]
-    if log_format == "console":
-        renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
-        formatter_processors = [
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            renderer,
-        ]
-    else:
-        from taskq._json import structlog_serializer
+        formatter_processors: list[structlog.types.Processor]
+        if log_format == "console":
+            renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
+            formatter_processors = [
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                renderer,
+            ]
+        else:
+            from taskq._json import structlog_serializer
 
-        renderer = structlog.processors.JSONRenderer(serializer=structlog_serializer)
-        formatter_processors = [
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            # Still needed for FOREIGN records: ``ProcessorFormatter`` lifts
-            # their ``record.exc_info`` onto the event dict here, after the
-            # shared chain has run, and orjson drops the whole line on a raw
-            # tuple. Idempotent for TaskQ's own records, ``exc_info`` is
-            # already gone by then.
-            _safe_processor_wrapper(_render_exc_info_safe),
-            renderer,
-        ]
+            renderer = structlog.processors.JSONRenderer(serializer=structlog_serializer)
+            formatter_processors = [
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                # Still needed for FOREIGN records: ``ProcessorFormatter`` lifts
+                # their ``record.exc_info`` onto the event dict here, after the
+                # shared chain has run, and orjson drops the whole line on a raw
+                # tuple. Idempotent for TaskQ's own records, ``exc_info`` is
+                # already gone by then.
+                _safe_processor_wrapper(_render_exc_info_safe),
+                renderer,
+            ]
 
-    structlog.configure(
-        processors=[
-            *shared_processors,
-            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
-        ],
-        wrapper_class=_ExcInfoSafeBoundLogger,
-        logger_factory=structlog.stdlib.LoggerFactory(),
-        cache_logger_on_first_use=True,
-    )
+        structlog.configure(
+            processors=[
+                *shared_processors,
+                structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+            ],
+            wrapper_class=ExcInfoSafeBoundLogger,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=True,
+        )
 
-    formatter = structlog.stdlib.ProcessorFormatter(
-        processors=formatter_processors,
-        foreign_pre_chain=[
-            _safe_processor_wrapper(structlog.processors.TimeStamper(fmt="iso", utc=True)),
-            _safe_processor_wrapper(structlog.stdlib.add_log_level),
-            _safe_processor_wrapper(structlog.stdlib.ExtraAdder()),
-            # After ExtraAdder so foreign records' extras are scrubbed too.
-            _safe_processor_wrapper(_scrub_exception_fields),
-        ],
-    )
+        formatter = structlog.stdlib.ProcessorFormatter(
+            processors=formatter_processors,
+            foreign_pre_chain=[
+                _safe_processor_wrapper(structlog.processors.TimeStamper(fmt="iso", utc=True)),
+                _safe_processor_wrapper(structlog.stdlib.add_log_level),
+                _safe_processor_wrapper(structlog.stdlib.ExtraAdder()),
+                # After ExtraAdder so foreign records' extras are scrubbed too.
+                _safe_processor_wrapper(_scrub_exception_fields),
+            ],
+        )
 
-    handler = logging.StreamHandler()
-    handler.setFormatter(formatter)
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
 
-    if not any(
-        isinstance(h, logging.StreamHandler)
-        and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
-        for h in logging.root.handlers
-    ):
-        logging.root.addHandler(handler)
+        if not any(
+            isinstance(h, logging.StreamHandler)
+            and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+            for h in logging.root.handlers
+        ):
+            logging.root.addHandler(handler)
 
-    logging.root.setLevel(level)
+        logging.root.setLevel(level)
 
-    _logging_configured = True
+        _logging_configured = True
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

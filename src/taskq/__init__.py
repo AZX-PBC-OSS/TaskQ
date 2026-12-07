@@ -38,7 +38,7 @@ from taskq.auth import (
 # done" checks and JobStatus annotations (e.g. EnqueueArgs.unique_states)
 # without copying the five statuses into their own constants, which drift
 # silently when a status is added upstream.
-from taskq.backend import TERMINAL_STATUSES, JobStatus
+from taskq.backend import TERMINAL_STATUSES, JobRow, JobStatus, retention_policy_floor
 from taskq.backend._protocol import (
     Backend,
     BatchCounts,
@@ -52,7 +52,6 @@ from taskq.backend._protocol import (
     JobFilter,
     JobId,
     JobPage,
-    JobRow,
     JobSortField,
     QueueMode,
     QueueName,
@@ -320,6 +319,7 @@ __all__ = [
     "project_actor_fire_policy",
     "rate_limit_aware_classifier",
     "register_cron",
+    "retention_policy_floor",
     "validate_actor_payload",
     "wait_for_batch",
 ]

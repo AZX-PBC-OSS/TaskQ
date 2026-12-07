@@ -29,8 +29,10 @@ pyproject's ``tests`` executionEnvironment sets ``reportArgumentType =
 false``, which would mute exactly the violations the probes assert (the
 claim-door hole this config exists to fix).
 
-The positive ``StepContext`` probe also runs under Pyright: its documented
-calls must produce zero errors, complementing the negative corpus.
+The positive ``StepContext`` probe (``_positive_ctx_probe.py``) runs under
+Pyright and must produce zero errors; the public-API consumer probe
+(``public_api_consumer_types.py``) runs under both Pyright and ``ty`` and
+must be clean on both. Together they complement the negative corpus.
 
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
 ``type-probes`` job's single step).
@@ -124,6 +126,12 @@ _CORPUS: tuple[str, ...] = (
     # invalid ``abort_on`` shapes, and generic item/outcome mismatches red on
     # both checkers.
     "context_for_each_negative_types.py",
+    # Promoted public API exports (JobRow, retention_policy_floor,
+    # clear_timescaledb_availability_cache, ExcInfoSafeBoundLogger,
+    # events_level_filter, install_events_level_filter, safe_exception_parts,
+    # configure_logging): pure positive consumer surface checked clean on both
+    # pyright and ty.
+    "public_api_consumer_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

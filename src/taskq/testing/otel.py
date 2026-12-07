@@ -4,6 +4,7 @@ Provides a self-contained test OTel stack so individual tests don't
 need to set up providers, exporters, or patching themselves.
 """
 
+import contextlib
 import logging
 import sys
 from collections.abc import Generator, Sequence
@@ -34,6 +35,7 @@ __all__ = [
     "counter_data_points",
     "counter_value",
     "histogram_points",
+    "logging_configured_guard",
     "reset_otel_gauge_caches",
     "restore_logging_configured",
     "restore_otel_enabled",
@@ -375,39 +377,56 @@ def _unpin_cached_loggers() -> None:
             del proxy.bind
 
 
-@pytest.fixture(autouse=True)
-def _logging_configured_guard() -> Generator[None, None, None]:  # pyright: ignore[reportUnusedFunction]  # Why: pytest autouse fixture; referenced by pytest runner via reflection.
-    """Reset structlog/logging global state around every test.
-
-    The sweep runs at both ends: teardown so a test that configured logging
-    cannot leak frozen proxies forward, and setup as a backstop so a pin
-    created outside this fixture's reach (a pytest plugin, a test that
-    restores the configuration itself but cannot reach the proxies) can never
-    poison the next test either.
-    """
-    _unpin_cached_loggers()
-    structlog.reset_defaults()
-    structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: test fixture resets private module flag for isolation, following _otel_enabled_guard precedent.
-    structlog_mod._events_level = "info"  # type: ignore[reportPrivateUsage]  # Why: the events-level knob is process-global state a worker-configuring test must not leak forward; reset alongside the flag it is set with.
+def _remove_processor_formatter_handlers() -> None:
+    """Remove every root ``ProcessorFormatter`` handler ``setup_logging`` installs."""
     for handler in list(logging.root.handlers):
         if isinstance(handler, logging.StreamHandler) and isinstance(
             handler.formatter, structlog.stdlib.ProcessorFormatter
         ):
             logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler generic from isinstance check on handlers list; the handler is always a valid Handler.
+
+
+@contextlib.contextmanager
+def logging_configured_guard() -> Generator[None, None, None]:
+    """Reset structlog/logging global state around the guarded block.
+
+    The sweep runs at both ends: teardown so a test that configured logging
+    cannot leak frozen proxies forward, and setup as a backstop so a pin
+    created outside the guard's reach (a pytest plugin, a test that restores
+    the configuration itself but cannot reach the proxies) can never poison
+    the next test either. The suite's autouse ``_logging_configured_guard``
+    fixture delegates here, so every test runs inside this guard.
+    """
+    _unpin_cached_loggers()
+    structlog.reset_defaults()
+    structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: test guard resets private module flag for isolation, following _otel_enabled_guard precedent.
+    structlog_mod._events_level = "info"  # type: ignore[reportPrivateUsage]  # Why: the events-level knob is process-global state a worker-configuring test must not leak forward; reset alongside the flag it is set with.
+    _remove_processor_formatter_handlers()
     original_level = logging.root.level
+    taskq_logger = logging.getLogger("taskq")
+    original_taskq_level = taskq_logger.level
+    taskq_logger.setLevel(logging.NOTSET)
     try:
         yield
     finally:
         _unpin_cached_loggers()
         structlog.reset_defaults()
-        structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: test fixture resets private module flag for isolation, following _otel_enabled_guard precedent.
+        structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: teardown-side reset, matching the setup-side backstop above.
         structlog_mod._events_level = "info"  # type: ignore[reportPrivateUsage]  # Why: teardown-side reset of the events-level knob, matching the setup-side backstop above.
-        for handler in list(logging.root.handlers):
-            if isinstance(handler, logging.StreamHandler) and isinstance(
-                handler.formatter, structlog.stdlib.ProcessorFormatter
-            ):
-                logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler generic from isinstance check on handlers list; the handler is always a valid Handler.
+        _remove_processor_formatter_handlers()
         logging.root.setLevel(original_level)
+        taskq_logger.setLevel(original_taskq_level)
+
+
+@pytest.fixture(autouse=True)
+def _logging_configured_guard() -> Generator[None, None, None]:  # pyright: ignore[reportUnusedFunction]  # Why: pytest autouse fixture; referenced by pytest runner via reflection.
+    """Reset structlog/logging global state around every test.
+
+    Thin delegation to :func:`logging_configured_guard` so the reset/restore
+    body is a plain context manager tests can drive directly.
+    """
+    with logging_configured_guard():
+        yield
 
 
 def collect_metrics(reader: InMemoryMetricReader) -> list[Metric]:

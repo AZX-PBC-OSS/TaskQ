@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import signal
 from collections.abc import Callable, Generator
 from contextlib import AsyncExitStack, ExitStack, contextmanager
@@ -1669,3 +1670,503 @@ def test_entrypoint_keeps_its_verdict_when_sigterm_lands_in_the_close(module: st
         f"{module} exited rc={proc.returncode} on a SIGTERM delivered inside the loop "
         f"close: the guard did not preserve the drain verdict. stderr={proc.stderr!r}"
     )
+
+
+# ── Embedded host logging opt-out (configure_logging=False) ────────────
+
+
+def _settings_with_logging(
+    *,
+    log_level: str = "INFO",
+    log_events_level: str = "info",
+    log_format: str = "json",
+) -> WorkerSettings:
+    return WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_CANCELLATION_GRACE_PERIOD": "30.0",
+            "TASKQ_CLEANUP_GRACE_PERIOD": "10.0",
+            "TASKQ_TERMINATION_GRACE_PERIOD": "60.0",
+            "TASKQ_LOCK_LEASE": "45.0",
+            "TASKQ_HEARTBEAT_INTERVAL": "5.0",
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path("worker_logging"),
+            "TASKQ_LOG_LEVEL": log_level,
+            "TASKQ_LOG_EVENTS_LEVEL": log_events_level,
+            "TASKQ_LOG_FORMAT": log_format,
+        }
+    )
+
+
+@contextmanager
+def _opt_out_warning_records() -> Generator[list[logging.LogRecord], None, None]:
+    """Record every stdlib record reaching root handlers while the block runs -
+    the channel the ``configure_logging=False`` bootstrap diagnostics ride."""
+    recorded: list[logging.LogRecord] = []
+
+    class _RecordingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            recorded.append(record)
+
+    handler = _RecordingHandler()
+    saved_root_handlers = list(logging.root.handlers)
+    logging.root.handlers = [handler]
+    logging.root.setLevel(logging.INFO)
+    try:
+        yield recorded
+    finally:
+        logging.root.handlers = saved_root_handlers
+
+
+async def _run_opt_out_bootstrap(worker_settings: WorkerSettings) -> int:
+    """Drive ``worker_main_async(configure_logging=False)`` with a stubbed ``_main``."""
+
+    async def _fake_main(*args: object, **kwargs: object) -> int:
+        return 0
+
+    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+        return await worker_main_async(
+            worker_settings,
+            cron_registry=[],
+            configure_logging=False,
+        )
+
+
+async def test_worker_main_async_configure_logging_false_preserves_host_pipeline() -> None:
+    """``configure_logging=False`` preserves host structlog & root handlers while
+    applying ``settings.log_level`` to ``"taskq"`` and ``settings.log_events_level``."""
+    import io
+    import logging
+
+    import taskq.obs as obs_mod
+
+    class _HostBoundLogger(structlog.stdlib.BoundLogger):
+        pass
+
+    otel_seen: list[dict[str, object]] = []
+
+    def _host_redaction(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        if "secret" in event_dict:
+            event_dict["secret"] = "[REDACTED]"
+        return event_dict
+
+    def _host_otel_bridge(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        otel_seen.append(dict(event_dict))
+        return event_dict
+
+    host_buf = io.StringIO()
+    host_handler = logging.StreamHandler(host_buf)
+    host_handler.setFormatter(logging.Formatter("%(message)s"))
+    saved_root_handlers = list(logging.root.handlers)
+    saved_third_party_level = logging.getLogger("third_party").level
+    logging.root.handlers = [host_handler]
+    logging.root.setLevel(logging.WARNING)
+    logging.getLogger("third_party").setLevel(logging.NOTSET)
+
+    try:
+        host_processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            structlog.stdlib.add_logger_name,
+            _host_redaction,
+            _host_otel_bridge,
+            structlog.processors.JSONRenderer(),
+        ]
+        host_factory = structlog.stdlib.LoggerFactory()
+        structlog.configure(
+            processors=host_processors,
+            wrapper_class=_HostBoundLogger,
+            logger_factory=host_factory,
+            cache_logger_on_first_use=False,
+        )
+
+        # Pre-seed an earlier programmatic events level to prove WorkerSettings is authoritative.
+        obs_mod.set_events_level("debug")
+        assert obs_mod.is_debug_events_enabled() is True
+
+        worker_settings = _settings_with_logging(log_level="DEBUG", log_events_level="warning")
+
+        async def _fake_main(*args: object, **kwargs: object) -> int:
+            taskq_log = obs_mod.get_logger("taskq.worker.consumer")
+            taskq_log.debug("consumer-detail", secret="top-secret")
+            taskq_log.info("state-change", secret="hidden")  # dropped by events_level=warning
+            taskq_log.warning("job-failed", secret="db-password")
+
+            third_party_log = structlog.get_logger("third_party.http")
+            third_party_log.info("noisy-http-info")  # dropped by root WARNING floor
+            third_party_log.warning("http-timeout", secret="api-key")
+            return 0
+
+        with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+            rc = await worker_main_async(
+                worker_settings,
+                cron_registry=[],
+                configure_logging=False,
+            )
+
+        assert rc == 0
+        cfg = structlog.get_config()
+        assert cfg["processors"] is host_processors
+        assert cfg["wrapper_class"] is _HostBoundLogger
+        assert cfg["logger_factory"] is host_factory
+        assert cfg["cache_logger_on_first_use"] is False
+        assert logging.root.handlers == [host_handler]
+        assert logging.root.level == logging.WARNING
+        assert logging.getLogger("taskq").level == logging.DEBUG
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "warning"
+        assert obs_mod.is_debug_events_enabled() is False
+
+        rendered = [json.loads(line) for line in host_buf.getvalue().splitlines() if line.strip()]
+        assert [r["event"] for r in rendered] == ["consumer-detail", "job-failed", "http-timeout"]
+        assert all(r["secret"] == "[REDACTED]" for r in rendered)
+        assert [e["event"] for e in otel_seen] == ["consumer-detail", "job-failed", "http-timeout"]
+    finally:
+        logging.root.handlers = saved_root_handlers
+        logging.getLogger("third_party").setLevel(saved_third_party_level)
+
+
+def test_worker_main_forwards_configure_logging_false() -> None:
+    """Synchronous ``worker_main(..., configure_logging=False)`` forwards the opt-out
+    identically to ``worker_main_async``."""
+    import io
+    import logging
+
+    import taskq.obs as obs_mod
+
+    host_buf = io.StringIO()
+    host_handler = logging.StreamHandler(host_buf)
+    host_handler.setFormatter(logging.Formatter("%(message)s"))
+    saved_root_handlers = list(logging.root.handlers)
+    logging.root.handlers = [host_handler]
+    logging.root.setLevel(logging.ERROR)
+
+    try:
+        host_processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            structlog.processors.JSONRenderer(),
+        ]
+        structlog.configure(
+            processors=host_processors,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=False,
+        )
+        # Programmatically set warning; settings default ("info") must override it.
+        obs_mod.set_events_level("warning")
+        worker_settings = _settings_with_logging(log_level="INFO", log_events_level="info")
+
+        async def _fake_main(*args: object, **kwargs: object) -> int:
+            obs_mod.get_logger("taskq.worker.bootstrap").info("state-change")
+            return 0
+
+        with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+            rc = worker_main(worker_settings, cron_registry=[], configure_logging=False)
+
+        assert rc == 0
+        assert obs_mod.is_logging_configured() is False
+        assert obs_mod.get_events_level() == "info"
+        assert logging.root.handlers == [host_handler]
+        assert logging.root.level == logging.ERROR
+        assert logging.getLogger("taskq").level == logging.INFO
+        rendered = [json.loads(line) for line in host_buf.getvalue().splitlines() if line.strip()]
+        assert [r["event"] for r in rendered] == ["state-change"]
+    finally:
+        logging.root.handlers = saved_root_handlers
+
+
+async def test_worker_main_async_configure_logging_true_default_runs_setup_logging(
+    settings: WorkerSettings,
+) -> None:
+    """Default ``configure_logging=True`` invokes ``setup_logging`` as before."""
+    import logging
+
+    import taskq.obs as obs_mod
+
+    async def _fake_main(*args: object, **kwargs: object) -> int:
+        return 0
+
+    assert obs_mod.is_logging_configured() is False
+    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+        rc = await worker_main_async(settings, cron_registry=[])
+
+    assert rc == 0
+    assert obs_mod.is_logging_configured() is True
+    assert logging.root.level == logging.INFO
+    assert any(
+        isinstance(h, logging.StreamHandler)
+        and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+        for h in logging.root.handlers
+    )
+
+
+@pytest.mark.parametrize("events_level", ["warning", "off"])
+async def test_worker_main_async_configure_logging_false_warns_when_events_level_filter_missing(
+    events_level: str,
+) -> None:
+    """``configure_logging=False`` with ``warning`` or ``off`` emits a warning on
+    ``logging.getLogger('taskq')`` when ``events_level_filter`` is absent from the
+    host structlog processor chain, without mutating the host chain."""
+    import taskq.obs as obs_mod
+
+    host_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    worker_settings = _settings_with_logging(log_level="INFO", log_events_level=events_level)
+
+    with _opt_out_warning_records() as recorded:
+        rc = await _run_opt_out_bootstrap(worker_settings)
+
+    assert rc == 0
+    assert structlog.get_config()["processors"] is host_processors
+    assert obs_mod.events_level_filter not in host_processors
+    warnings = [
+        r
+        for r in recorded
+        if r.levelno == logging.WARNING
+        and r.name == "taskq"
+        and "events-level-filter-not-installed" in r.getMessage()
+    ]
+    assert len(warnings) == 1, (
+        f"expected missing-filter bootstrap warning, got {[r.getMessage() for r in recorded]}"
+    )
+    assert "events_level_filter" in warnings[0].getMessage()
+    # A named factory satisfies the second precondition, so its diagnostic
+    # must stay silent here.
+    assert not any("events-level-filter-unnamed-logger-factory" in r.getMessage() for r in recorded)
+
+
+@pytest.mark.parametrize("events_level", ["warning", "off"])
+async def test_worker_main_async_configure_logging_false_no_warning_when_filter_installed(
+    events_level: str,
+) -> None:
+    """No bootstrap diagnostic when ``events_level_filter`` is in the host chain
+    and the factory is named (``structlog.stdlib.LoggerFactory``)."""
+    import taskq.obs as obs_mod
+
+    host_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        obs_mod.events_level_filter,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    worker_settings = _settings_with_logging(log_level="INFO", log_events_level=events_level)
+
+    with _opt_out_warning_records() as recorded:
+        rc = await _run_opt_out_bootstrap(worker_settings)
+
+    assert rc == 0
+    tokens = ("events-level-filter-not-installed", "events-level-filter-unnamed-logger-factory")
+    diagnostics = [r for r in recorded if any(token in r.getMessage() for token in tokens)]
+    assert diagnostics == [], (
+        f"both preconditions hold, expected no bootstrap warnings, got "
+        f"{[r.getMessage() for r in recorded]}"
+    )
+
+
+@pytest.mark.parametrize("events_level", ["info", "debug"])
+async def test_worker_main_async_configure_logging_false_no_warning_at_streaming_levels(
+    events_level: str,
+) -> None:
+    """No bootstrap diagnostic when ``log_events_level`` is ``info`` or ``debug``:
+    the filter is inert there (its DEBUG_ONLY arm is mirrored by the call
+    sites' own ``is_debug_events_enabled()`` gates), so a missing filter is
+    not worth a startup warning."""
+    host_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    worker_settings = _settings_with_logging(log_level="INFO", log_events_level=events_level)
+
+    with _opt_out_warning_records() as recorded:
+        rc = await _run_opt_out_bootstrap(worker_settings)
+
+    assert rc == 0
+    tokens = ("events-level-filter-not-installed", "events-level-filter-unnamed-logger-factory")
+    diagnostics = [r for r in recorded if any(token in r.getMessage() for token in tokens)]
+    assert diagnostics == []
+
+
+@pytest.mark.parametrize("factory_kind", ["print", "write"])
+async def test_worker_main_async_configure_logging_false_warns_on_unnamed_logger_factory(
+    factory_kind: str,
+) -> None:
+    """``PrintLoggerFactory`` / ``WriteLoggerFactory`` loggers carry no ``.name``,
+    so an installed ``events_level_filter`` cannot scope them and fails open:
+    the opt-out path emits the unnamed-factory diagnostic even though the
+    filter is in the chain."""
+    import io
+
+    import taskq.obs as obs_mod
+
+    sink = io.StringIO()
+    factory: structlog.PrintLoggerFactory | structlog.WriteLoggerFactory = (
+        structlog.PrintLoggerFactory(file=sink)
+        if factory_kind == "print"
+        else structlog.WriteLoggerFactory(file=sink)
+    )
+    host_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        obs_mod.events_level_filter,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=factory,
+        cache_logger_on_first_use=False,
+    )
+    worker_settings = _settings_with_logging(log_level="INFO", log_events_level="warning")
+
+    with _opt_out_warning_records() as recorded:
+        rc = await _run_opt_out_bootstrap(worker_settings)
+
+    assert rc == 0
+    warnings = [
+        r
+        for r in recorded
+        if r.levelno == logging.WARNING
+        and r.name == "taskq"
+        and "events-level-filter-unnamed-logger-factory" in r.getMessage()
+    ]
+    assert len(warnings) == 1, (
+        f"expected unnamed-factory bootstrap warning, got {[r.getMessage() for r in recorded]}"
+    )
+    assert "events_level_filter" in warnings[0].getMessage()
+    # The filter IS installed, so the missing-filter diagnostic must stay silent.
+    assert not any("events-level-filter-not-installed" in r.getMessage() for r in recorded)
+
+
+async def test_worker_main_async_configure_logging_false_warning_survives_taskq_log_level_error() -> (
+    None
+):
+    """The bootstrap diagnostic is emitted before ``settings.log_level`` is
+    applied to ``logging.getLogger("taskq")``, so ``TASKQ_LOG_LEVEL=ERROR``
+    cannot swallow the startup warning."""
+    host_processors: list[structlog.types.Processor] = [
+        structlog.stdlib.filter_by_level,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    worker_settings = _settings_with_logging(log_level="ERROR", log_events_level="warning")
+
+    with _opt_out_warning_records() as recorded:
+        rc = await _run_opt_out_bootstrap(worker_settings)
+
+    assert rc == 0
+    assert logging.getLogger("taskq").level == logging.ERROR
+    warnings = [
+        r
+        for r in recorded
+        if r.levelno == logging.WARNING
+        and r.name == "taskq"
+        and "events-level-filter-not-installed" in r.getMessage()
+    ]
+    assert len(warnings) == 1, (
+        "the missing-filter warning must emit before the 'taskq' logger level "
+        f"is raised to ERROR; got {[r.getMessage() for r in recorded]}"
+    )
+
+
+async def test_worker_main_async_configure_logging_false_closes_record_exc_info_with_safe_wrapper() -> (
+    None
+):
+    """A ``configure_logging=False`` host using ``taskq.obs.ExcInfoSafeBoundLogger``
+    and a scrubbing processor closes both the rendered message and stdlib
+    ``LogRecord.exc_info`` so vendor root handlers never see raw exception text."""
+    import logging
+
+    import asyncpg
+
+    import taskq.obs as obs_mod
+
+    canary = "tenant-4417-secret-detail-value"
+    diagnostic = "duplicate key value violates unique constraint"
+    seen: list[tuple[object, str, str]] = []
+
+    class _ForeignHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append((record.exc_info, record.getMessage(), logging.Formatter().format(record)))
+
+    def _scrub_and_pop_exc_info(
+        logger: object, method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        parts = obs_mod.safe_exception_parts(event_dict.pop("exc_info", None))
+        if parts is not None:
+            event_dict.update(parts)
+        return event_dict
+
+    foreign = _ForeignHandler()
+    saved_root_handlers = list(logging.root.handlers)
+    logging.root.handlers = [foreign]
+    logging.root.setLevel(logging.INFO)
+    try:
+        assert "ExcInfoSafeBoundLogger" in obs_mod.__all__
+        host_processors: list[structlog.types.Processor] = [
+            structlog.stdlib.filter_by_level,
+            obs_mod.events_level_filter,
+            _scrub_and_pop_exc_info,
+            structlog.processors.JSONRenderer(),
+        ]
+        structlog.configure(
+            processors=host_processors,
+            wrapper_class=obs_mod.ExcInfoSafeBoundLogger,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=False,
+        )
+        worker_settings = _settings_with_logging(log_level="INFO", log_events_level="info")
+
+        async def _fake_main(*args: object, **kwargs: object) -> int:
+            log = obs_mod.get_logger("taskq.worker.heartbeat")
+            try:
+                exc = asyncpg.exceptions.UniqueViolationError(
+                    f'{diagnostic} "jobs_idempotency_key_key"'
+                )
+                exc.detail = f"Key (idempotency_key)=({canary}) already exists."
+                raise exc
+            except asyncpg.exceptions.UniqueViolationError:
+                log.exception("heartbeat-tick-unexpected-error")
+            return 0
+
+        with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+            rc = await worker_main_async(
+                worker_settings,
+                cron_registry=[],
+                configure_logging=False,
+            )
+
+        assert rc == 0
+        assert len(seen) == 1
+        exc_info, message, formatted = seen[0]
+        assert exc_info is None
+        assert canary not in message
+        assert canary not in formatted
+        rendered = json.loads(message)
+        assert rendered["event"] == "heartbeat-tick-unexpected-error"
+        assert diagnostic in rendered["exception.message"]
+        assert canary not in rendered["exception.message"]
+        assert canary not in rendered["exception.stacktrace"]
+    finally:
+        logging.root.handlers = saved_root_handlers

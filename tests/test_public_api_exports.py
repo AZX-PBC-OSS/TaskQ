@@ -48,6 +48,7 @@ _NEW_EXPORTS = [
     "TaskQSettings",
     "WorkerSettings",
     "project_actor_fire_policy",
+    "retention_policy_floor",
 ]
 
 
@@ -163,6 +164,68 @@ def test_terminal_statuses_is_backend_reexport() -> None:
 def test_job_status_is_backend_type_alias() -> None:
     """``taskq.JobStatus`` is the same alias object as ``taskq.backend.JobStatus``."""
     assert taskq.JobStatus is taskq.backend.JobStatus
+
+
+def test_job_row_is_backend_reexport() -> None:
+    """``taskq.JobRow`` IS ``taskq.backend.JobRow`` — the exact same class object."""
+    assert taskq.JobRow is taskq.backend.JobRow
+
+
+def test_retention_policy_floor_and_clear_availability_cache_identity_reexports() -> None:
+    """Retention floor helpers are identity-identical across all public modules."""
+    import taskq.timescale as timescale_mod
+    from taskq.backend import _retention_floor
+
+    assert taskq.retention_policy_floor is taskq.backend.retention_policy_floor
+    assert taskq.backend.retention_policy_floor is timescale_mod.retention_policy_floor
+    assert timescale_mod.retention_policy_floor is _retention_floor.retention_policy_floor
+    assert "retention_policy_floor" in taskq.__all__
+    assert "retention_policy_floor" in taskq.backend.__all__
+    assert "retention_policy_floor" in timescale_mod.__all__
+
+    assert (
+        taskq.backend.clear_timescaledb_availability_cache
+        is timescale_mod.clear_timescaledb_availability_cache
+    )
+    assert (
+        timescale_mod.clear_timescaledb_availability_cache
+        is _retention_floor.clear_timescaledb_availability_cache
+    )
+    assert "clear_timescaledb_availability_cache" in taskq.backend.__all__
+    assert "clear_timescaledb_availability_cache" in timescale_mod.__all__
+
+
+def test_obs_logging_exports_and_identities() -> None:
+    """Host-logging helpers and filter are publicly exported from ``taskq.obs``."""
+    import structlog
+
+    import taskq.obs as obs_mod
+    from taskq.obs import _redact_exc as obs_redact_exc
+    from taskq.obs import _structlog as obs_structlog
+
+    expected = (
+        "events_level_filter",
+        "get_events_level",
+        "install_events_level_filter",
+        "is_logging_configured",
+        "set_events_level",
+    )
+    for name in expected:
+        assert name in obs_mod.__all__, f"taskq.obs.{name} missing from __all__"
+        assert name in obs_structlog.__all__, f"taskq.obs._structlog.{name} missing from __all__"
+        assert getattr(obs_mod, name) is getattr(obs_structlog, name)
+
+    # The exc_info-safe wrapper: exported on both the package and its
+    # defining submodule, the same class object.
+    assert "ExcInfoSafeBoundLogger" in obs_mod.__all__
+    assert "ExcInfoSafeBoundLogger" in obs_structlog.__all__
+    assert obs_mod.ExcInfoSafeBoundLogger is obs_structlog.ExcInfoSafeBoundLogger
+    assert issubclass(obs_mod.ExcInfoSafeBoundLogger, structlog.stdlib.BoundLogger)
+
+    # The exc_info renderer a host processor pairs with that wrapper.
+    assert "safe_exception_parts" in obs_mod.__all__
+    assert "safe_exception_parts" in obs_redact_exc.__all__
+    assert obs_mod.safe_exception_parts is obs_redact_exc.safe_exception_parts
 
 
 # The DLQ subset of _NEW_EXPORTS: every exported DLQ carrier must be the

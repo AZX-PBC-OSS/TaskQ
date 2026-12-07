@@ -28,6 +28,7 @@ import pytest
 from taskq.obs import (
     record_exception_safe,
     safe_exception_message,
+    safe_exception_parts,
     set_exception_message_max_chars,
 )
 
@@ -362,6 +363,25 @@ def test_record_exception_safe_emits_a_redacted_exception_event() -> None:
     assert set(attrs) == {"exception.type", "exception.message", "exception.stacktrace"}
     for value in attrs.values():
         assert "acme-corp-tenant-99" not in value
+
+
+def test_safe_exception_parts_uses_traceback_from_explicit_exc_info_triple() -> None:
+    """An explicit stdlib ``exc_info`` triple keeps its own traceback even
+    when the exception object no longer carries one."""
+    try:
+        raise RuntimeError("saved failure")
+    except RuntimeError as exc:
+        traceback = exc.__traceback__
+        exc.__traceback__ = None
+        parts = safe_exception_parts((RuntimeError, exc, traceback))
+
+    assert parts is not None
+    assert "Traceback (most recent call last)" in parts["exception.stacktrace"]
+    assert (
+        "test_safe_exception_parts_uses_traceback_from_explicit_exc_info_triple"
+        in parts["exception.stacktrace"]
+    )
+    assert parts["exception.message"] == "saved failure"
 
 
 def test_stacktrace_is_redacted_including_chained_causes() -> None:
