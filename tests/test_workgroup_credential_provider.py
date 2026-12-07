@@ -2,14 +2,15 @@
 
 The contract these tests pin, layer by layer:
 
-* ``WorkerSpec.pg_credential_provider`` (directly or via the TOML loader)
-  is forwarded to that worker's child command line as
-  ``--pg-credential-provider module:attr`` - the flag the child CLI
-  resolves. Environment inheritance (``TASKQ_PG_CREDENTIAL_PROVIDER``)
-  covers a single fleet-wide provider only; the per-worker field is what
-  lets a workgroup mix provider-backed and provider-less workers, which
-  is what unblocks the Entra/managed-identity segment from adopting
-  workgroups.
+* ``WorkerSpec.pg_credential_provider`` / ``redis_credential_provider``
+  (directly or via the TOML loader, at ``[defaults]`` or per worker) is
+  forwarded to that worker's child command line as
+  ``--pg-credential-provider module:attr`` / ``--redis-credential-provider
+  module:attr`` - the flags the child CLI resolves. Environment inheritance
+  (``TASKQ_PG_CREDENTIAL_PROVIDER`` / ``TASKQ_REDIS_CREDENTIAL_PROVIDER``)
+  covers a single fleet-wide provider only; the per-worker fields are what let
+  a workgroup mix provider-backed and provider-less workers, which is what
+  unblocks the Entra/managed-identity segment from adopting workgroups.
 * A load-time validator refuses a provider ref the child CLI could never
   resolve (the child would die before registering a heartbeat, and the
   supervisor restart-loops it against the burst budget with the real
@@ -28,59 +29,118 @@ from pathlib import Path
 import pytest
 
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.workgroup import WorkerSpec, WorkgroupConfig
+from taskq.worker.workgroup import WorkerHealthConfig, WorkerSpec, WorkgroupConfig
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_PROVIDER_FIELDS = pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param("pg_credential_provider", id="postgres"),
+        pytest.param("redis_credential_provider", id="redis"),
+    ],
+)
+
+_FLAG_OF = {
+    "pg_credential_provider": "--pg-credential-provider",
+    "redis_credential_provider": "--redis-credential-provider",
+}
 
 
-def test_worker_spec_forwards_credential_provider_to_cli_args() -> None:
-    """``WorkerSpec(pg_credential_provider=...)`` must appear in the child
-    CLI args as ``--pg-credential-provider module:attr`` - the flag the
-    child CLI already parses."""
-    try:
-        spec = WorkerSpec(
-            name="w1",
-            queues=["default"],
-            pg_credential_provider="infra.identity:pg_credentials",
-        )
-    except TypeError as exc:
-        pytest.fail(
-            f"WorkerSpec has no credential-provider field: {exc}. "
-            "worker_main and the worker CLI both accept a Postgres "
-            "credential provider, but the workgroup supervisor has no seam "
-            "to pass one to its children - a workgroup whose workers need "
-            "per-worker providers (Entra/managed identity) cannot be "
-            "adopted."
-        )
-
-    args = spec.cli_args()
-    assert "--pg-credential-provider" in args, (
-        f"cli_args() does not emit --pg-credential-provider: {args}. The "
-        "child command is assembled from a fixed prefix plus cli_args(), "
-        "so a field cli_args() does not emit never reaches the child."
+def _provider_flag_value(args: list[str], field: str) -> str:
+    flag = _FLAG_OF[field]
+    assert flag in args, (
+        f"cli_args() does not emit {flag}: {args}. The child command is "
+        "assembled from a fixed prefix plus cli_args(), so a field "
+        "cli_args() does not emit never reaches the child."
     )
-    value = args[args.index("--pg-credential-provider") + 1]
-    assert value == "infra.identity:pg_credentials"
+    return args[args.index(flag) + 1]
 
 
+@_PROVIDER_FIELDS
+def test_worker_spec_forwards_credential_provider_to_cli_args(field: str) -> None:
+    """A ``WorkerSpec`` credential-provider field reaches the child command line."""
+    spec = WorkerSpec(name="w1", queues=["default"], **{field: "infra.identity:credentials"})
+
+    assert _provider_flag_value(spec.cli_args(), field) == "infra.identity:credentials"
+
+
+def test_worker_spec_without_provider_fields_forwards_neither_flag() -> None:
+    """An unset provider field emits no flag: the child keeps its own env default."""
+    args = WorkerSpec(name="w1", queues=["default"]).cli_args()
+
+    assert "--pg-credential-provider" not in args
+    assert "--redis-credential-provider" not in args
+
+
+def test_worker_spec_positional_stream_limit_and_health_remain_compatible() -> None:
+    """Positional stream-limit and health arguments keep their public meaning."""
+    health = WorkerHealthConfig(enabled=True)
+
+    spec = WorkerSpec(
+        "w1",
+        ["default"],
+        0.5,
+        4,
+        "batch",
+        True,
+        "infra.identity:pg_credentials",
+        2048,
+        health,
+    )
+
+    assert spec.stream_limit == 2048
+    assert spec.health is health
+    assert spec.redis_credential_provider is None
+
+
+def test_workgroup_library_import_does_not_load_the_cli() -> None:
+    """The library supervisor stays usable without importing Typer or the CLI."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (os.fspath(_REPO_ROOT / "src"), env.get("PYTHONPATH")) if part
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import taskq.worker.workgroup; "
+            "assert 'typer' not in sys.modules; assert 'taskq.cli' not in sys.modules",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@_PROVIDER_FIELDS
 def test_workgroup_toml_propagates_per_worker_credential_provider(
-    tmp_path: Path,
+    tmp_path: Path, field: str
 ) -> None:
     """Two workers with DIFFERENT providers must each get their own - the
-    case environment inheritance (a single fleet-wide
-    ``TASKQ_PG_CREDENTIAL_PROVIDER``) cannot express."""
+    case environment inheritance (a single fleet-wide variable) cannot express."""
     config = tmp_path / "workgroup.toml"
     config.write_text(
-        """
+        f"""
 actors = "tests.actors:registry"
 
 [[workers]]
 name = "ingest"
 queues = ["ingest"]
-pg_credential_provider = "infra.identity:ingest_credentials"
+{field} = "infra.identity:ingest_credentials"
 
 [[workers]]
 name = "reports"
 queues = ["reports"]
-pg_credential_provider = "infra.identity:reports_credentials"
+{field} = "infra.identity:reports_credentials"
 """
     )
 
@@ -91,45 +151,115 @@ pg_credential_provider = "infra.identity:reports_credentials"
         ("ingest", "infra.identity:ingest_credentials"),
         ("reports", "infra.identity:reports_credentials"),
     ):
-        args = by_name[name].cli_args()
-        assert "--pg-credential-provider" in args, (
-            f"worker {name!r}: pg_credential_provider from the TOML was "
-            f"silently dropped - cli_args() is {args}. The loader never "
-            "reads the key and WorkerSpec has no field for it, so nothing "
-            "reaches the child process."
+        assert _provider_flag_value(by_name[name].cli_args(), field) == expected, (
+            f"worker {name!r}: {field} from the TOML did not reach the child"
         )
-        assert args[args.index("--pg-credential-provider") + 1] == expected
 
 
-def test_workgroup_toml_rejects_an_empty_credential_provider(tmp_path: Path) -> None:
-    """``pg_credential_provider = ""`` must fail at LOAD time, naming the
-    worker and the field.
+@_PROVIDER_FIELDS
+def test_workgroup_toml_defaults_apply_until_a_worker_overrides_them(
+    tmp_path: Path, field: str
+) -> None:
+    """``[defaults]`` configures every worker; a worker key wins for that worker only."""
+    config = tmp_path / "workgroup.toml"
+    config.write_text(
+        f"""
+actors = "tests.actors:registry"
 
-    An empty string passes the loader's optional-str type check and is
-    forwarded as ``--pg-credential-provider ""``, so the child dies at
-    import-ref resolution - before it can register a heartbeat or drain a
-    queue - and the supervisor restart-loops it against the burst budget,
-    with the only diagnostic buried in the child's stderr stream.
+[defaults]
+{field} = "infra.identity:default_credentials"
+
+[[workers]]
+name = "inherits"
+queues = ["default"]
+
+[[workers]]
+name = "overrides"
+queues = ["default"]
+{field} = "infra.identity:override_credentials"
+"""
+    )
+
+    by_name = {w.name: w for w in WorkgroupConfig.from_toml(config).workers}
+
+    assert _provider_flag_value(by_name["inherits"].cli_args(), field) == (
+        "infra.identity:default_credentials"
+    )
+    assert _provider_flag_value(by_name["overrides"].cli_args(), field) == (
+        "infra.identity:override_credentials"
+    )
+
+
+@_PROVIDER_FIELDS
+@pytest.mark.parametrize(
+    "provider_ref",
+    ["", "no_colon_here", ":", "module:", ":attribute"],
+    ids=["empty", "not-module-attr", "separator-only", "missing-attribute", "missing-module"],
+)
+def test_workgroup_toml_rejects_an_unusable_credential_provider(
+    tmp_path: Path, field: str, provider_ref: str
+) -> None:
+    """A ref the child CLI could never resolve must fail at LOAD time.
+
+    Forwarded as-is, the child dies at import-ref resolution - before it can
+    register a heartbeat or drain a queue - and the supervisor restart-loops it
+    against the burst budget, with the only diagnostic buried in the child's
+    stderr stream.
     """
     config = tmp_path / "workgroup.toml"
     config.write_text(
-        """
+        f"""
 actors = "tests.actors:registry"
 
 [[workers]]
 name = "ingest"
 queues = ["ingest"]
-pg_credential_provider = ""
+{field} = "{provider_ref}"
 """
     )
 
-    with pytest.raises(ValueError, match=r"worker\['ingest'\].pg_credential_provider") as excinfo:
+    with pytest.raises(ValueError, match=rf"worker\['ingest'\]\.{field}") as excinfo:
         WorkgroupConfig.from_toml(config)
 
     assert "module:attr" in str(excinfo.value), (
         "the error must state what a provider ref IS (module:attr), not "
         f"only that this value is not one: {excinfo.value}"
     )
+
+
+@pytest.mark.parametrize(
+    "provider_ref",
+    ["", "no-colon", ":", "module:", ":attribute"],
+    ids=["empty", "not-module-attr", "separator-only", "missing-attribute", "missing-module"],
+)
+def test_workgroup_toml_rejects_an_unusable_supervisor_health_provider(
+    tmp_path: Path, provider_ref: str
+) -> None:
+    """The supervisor's own health-pool ref is validated at load time too.
+
+    It is resolved by the supervisor rather than a child, but an unusable one
+    still fails startup - so the operator must find out while the config file
+    is still open, not from a supervisor that refuses to boot.
+    """
+    config = tmp_path / "workgroup.toml"
+    config.write_text(
+        f"""
+actors = "tests.actors:registry"
+
+[supervisor]
+health_pg_credential_provider = "{provider_ref}"
+
+[[workers]]
+name = "ingest"
+queues = ["ingest"]
+
+[workers.health]
+enabled = true
+"""
+    )
+
+    with pytest.raises(ValueError, match=r"supervisor\.health_pg_credential_provider"):
+        WorkgroupConfig.from_toml(config)
 
 
 # ── End-to-end: the spawned child resolves and invokes the provider ─────
@@ -211,8 +341,12 @@ async def test_spawned_child_acquires_connections_through_the_provider(
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
     monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
     monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
-    # The child imports the probe registry and the spy from tmp_path.
-    monkeypatch.setenv("PYTHONPATH", os.fspath(tmp_path))
+    # The child imports the probe registry and the spy from tmp_path, and this
+    # checkout's taskq ahead of whatever the shared virtualenv binds (a venv
+    # installed from another checkout would run that tree's code and CLI in the
+    # child - the same reason the suite sets `pythonpath` for the parent).
+    repo_src = _REPO_ROOT / "src"
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([os.fspath(tmp_path), os.fspath(repo_src)]))
 
     child = _ChildState(
         spec=WorkerSpec(

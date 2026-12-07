@@ -91,7 +91,7 @@ Three consequences:
 | Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)` | `list_applied` / `apply_pending` take an open conn only; no factory |
 | Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider` |
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
-| CLI: `taskq workgroup start` | n/a | same env vars | Children are `taskq worker` subprocesses and inherit the environment |
+| CLI: `taskq workgroup start` | n/a | per-worker `pg_credential_provider` / `redis_credential_provider` in the workgroup TOML, else the same env vars; `[supervisor].health_pg_credential_provider` for the supervisor's own health-check pool | Children are `taskq worker` subprocesses and inherit the environment; the TOML fields are forwarded as the child's flags |
 | CLI: `taskq migrate up` / `status` / `disable-hypertables` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
 | CLI: `taskq queues` / `actor-config` / `queue migrate` / `insights` / `job show` / `events` / `cancel-where --dry-run` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider, closed before the provider at command exit |
 | CLI: `taskq dlq` / `taskq job cancel` / `retry` / `cancel-where` (live) | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | Short-lived `TaskQ` client whose pool is built through the provider |
@@ -322,8 +322,18 @@ asyncpg as keyword arguments and never appears in the DSN string.
 
 **Workgroups.** The supervisor spawns `taskq worker` subprocesses and
 does not scrub the environment, so exporting the env vars before
-`taskq workgroup start` configures every child. Send SIGHUP to the
-children (`pkill -HUP -f 'taskq worker'`), not to the supervisor.
+`taskq workgroup start` configures every child. A workgroup that mixes
+provider-backed and provider-less workers sets `pg_credential_provider` /
+`redis_credential_provider` per `[[workers]]` entry (or once in `[defaults]`)
+instead; each is forwarded to that child as its own CLI flag. The
+supervisor's own health-check pool authenticates through
+`[supervisor].health_pg_credential_provider`, which defaults to the same
+`TASKQ_PG_CREDENTIAL_PROVIDER`.
+
+Send SIGHUP to the supervisor (`pkill -HUP -f 'taskq workgroup start'`):
+its handler rotates the supervisor's health pool and forwards the signal to
+every living child, so one signal rotates the whole workgroup. On platforms
+without SIGHUP, `TASKQ_RELOAD_INTERVAL` rotates both.
 
 **Failures are fatal, never silent.** A reference that does not import,
 names a missing attribute, resolves to something without an async

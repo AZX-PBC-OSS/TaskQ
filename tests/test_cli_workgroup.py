@@ -143,6 +143,60 @@ def test_workgroup_validate_schema_violation_raises_value_error(tmp_path: Path) 
     assert "at least one" in plain_cli_output(result.stderr)
 
 
+def test_workgroup_validate_accepts_credential_provider_keys(tmp_path: Path) -> None:
+    """The credential-provider keys load, and validate still reports the config."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        """
+actors = "myapp.actors:registry"
+
+[defaults]
+pg_credential_provider = "infra.identity:pg_credentials"
+redis_credential_provider = "infra.identity:redis_credentials"
+
+[supervisor]
+health_pg_credential_provider = "infra.identity:health_credentials"
+
+[[workers]]
+name = "api"
+queues = ["default"]
+redis_credential_provider = "infra.identity:api_redis_credentials"
+
+[workers.health]
+enabled = true
+"""
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "config OK" in plain_cli_output(result.output)
+
+
+def test_workgroup_validate_rejects_an_unusable_redis_credential_provider(
+    tmp_path: Path,
+) -> None:
+    """A ref the child CLI could never resolve fails validation, not spawn."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        """
+actors = "myapp.actors:registry"
+
+[[workers]]
+name = "api"
+queues = ["default"]
+redis_credential_provider = "not-a-module-attr-ref"
+"""
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+
+    assert result.exit_code == 1, f"stdout: {result.output}"
+    stderr = plain_cli_output(result.stderr)
+    assert "invalid config" in stderr
+    assert "redis_credential_provider" in stderr
+
+
 def test_workgroup_validate_os_error(monkeypatch: Any, tmp_path: Path) -> None:
     """workgroup validate reports 'failed to read config' and exits 1 on OSError."""
     config_path = tmp_path / "workgroup.toml"

@@ -46,6 +46,7 @@ from typer.core import TyperGroup
 from taskq import doctor as doctor_mod
 from taskq import migrate as migrate_mod
 from taskq._advisory import DEADLINE_ERRORS
+from taskq._bounded_open import open_within_connect_budget
 from taskq._cli_common import (
     PgCredentialProviderOption,
     cli_client,
@@ -55,7 +56,6 @@ from taskq._cli_common import (
     format_max_attempts,
     load_pg_credential_provider,
     load_redis_credential_provider,
-    open_within_connect_budget,
     resolve_provider_ref,
 )
 from taskq._cli_common import (

@@ -723,7 +723,16 @@ def _probe_environment(
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
     monkeypatch.setenv("TASKQ_FLEET_EVENTS", os.fspath(events))
     monkeypatch.setenv("TASKQ_FLEET_GENERATION", os.fspath(generation))
-    monkeypatch.setenv("PYTHONPATH", os.fspath(tmp_path))
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        # This checkout's taskq ahead of whatever the shared virtualenv binds: a
+        # venv installed from another checkout would run that tree's code in the
+        # child, which is not the code under test (the same reason the suite
+        # sets `pythonpath` for the parent process).
+        os.pathsep.join(
+            [os.fspath(tmp_path), os.fspath(Path(__file__).resolve().parents[1] / "src")]
+        ),
+    )
     monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
     monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
     return events, generation

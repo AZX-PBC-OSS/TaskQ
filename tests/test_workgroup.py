@@ -32,7 +32,24 @@ from taskq.worker.workgroup import (
     _validate_config,
     load_workgroup_config,
 )
-from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
+from tests._health_pool_double import HealthPoolDouble, HealthProviderDouble
+from tests._pg_capability_stub import server_version_metadata
+
+# The credential provider the provider-backed health pool resolves by
+# ``module:attr`` in the run_forever rotation test below.
+HEALTH_POOL_PROVIDER = HealthProviderDouble()
+_HEALTH_POOL_PROVIDER_REF = "tests.test_workgroup:HEALTH_POOL_PROVIDER"
+
+
+@pytest.fixture
+def _health_pool_provider() -> HealthProviderDouble:  # pyright: ignore[reportUnusedFunction]  # Why: consumed by the tests that request it by name; pyright does not track fixture usage.
+    """The module-level provider, reset for one test."""
+    HEALTH_POOL_PROVIDER.fetch_calls = 0
+    HEALTH_POOL_PROVIDER.close_calls = 0
+    HEALTH_POOL_PROVIDER.hang = False
+    HEALTH_POOL_PROVIDER.fail = False
+    HEALTH_POOL_PROVIDER.events = None
+    return HEALTH_POOL_PROVIDER
 
 
 class FakeStreamReader:
@@ -1114,6 +1131,134 @@ async def test_run_forever_multiple_children_graceful_shutdown() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_forever_sighup_rotates_its_health_pool_and_still_forwards_to_children(
+    _health_pool_provider: HealthProviderDouble,
+) -> None:
+    """One SIGHUP rotates the supervisor's own health pool *and* reaches the children.
+
+    The operator story is a single signal for the whole workgroup: a
+    Vault-issued health credential is replaced at the supervisor, and each
+    child then runs its own hot-reload from the forwarded signal. A handler
+    that only forwarded (or only rotated) would leave half the fleet on stale
+    credentials.
+    """
+    config = _make_health_enabled_config()
+    config.supervisor.health_pg_credential_provider = _HEALTH_POOL_PROVIDER_REF
+    child_signalled = asyncio.Event()
+    fake_proc = FakeProcess(returncode=None, signalled=child_signalled)
+    signal_handlers: dict[int, Any] = {}
+    pools: list[HealthPoolDouble] = []
+    first_built = asyncio.Event()
+    rotated = asyncio.Event()
+    sigterm_registered = asyncio.Event()
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        return fake_proc
+
+    async def recording_create_pool(*args: Any, **kwargs: Any) -> HealthPoolDouble:
+        pool = HealthPoolDouble()
+        pools.append(pool)
+        if len(pools) > 1:
+            rotated.set()
+        else:
+            first_built.set()
+        return pool
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+        patch("taskq.worker._supervisor_health_pool.asyncpg.create_pool", recording_create_pool),
+        patch("taskq.worker.workgroup._child_health_check", new_callable=AsyncMock) as health_mock,
+        structlog.testing.capture_logs() as captured,
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        health_mock.return_value = True
+
+        from taskq.worker.workgroup import run_forever
+
+        task = asyncio.create_task(run_forever(Path("/tmp/fake_wg_sighup_rotation.toml")))
+        try:
+            await asyncio.wait_for(first_built.wait(), timeout=5.0)
+            await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
+
+            # The captured handler is the production one, so this is the real
+            # signal path rather than a direct call on the pool owner.
+            signal_handlers[signal.SIGHUP]()
+            await asyncio.wait_for(rotated.wait(), timeout=5.0)
+            await asyncio.wait_for(child_signalled.wait(), timeout=5.0)
+
+            async def _displaced_pool_closed() -> None:
+                while not pools[0].closed:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(_displaced_pool_closed(), timeout=5.0)
+
+            signal_handlers[signal.SIGTERM]()
+            await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    assert pools[0].closed is True, "the pool the rotation displaced was never drained"
+    assert _health_pool_provider.close_calls == 1, "the health provider outlived the supervisor"
+    assert pools[-1].closed is True, "the live pool was never closed at shutdown"
+    ready = next(e for e in captured if e["event"] == "workgroup.health_pool_ready")
+    assert ready["provider_backed"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_forever_releases_the_health_pool_when_signal_setup_fails(
+    _health_pool_provider: HealthProviderDouble,
+) -> None:
+    """A supervisor that cannot install signal handlers still releases its pool.
+
+    Installing the handlers is the last startup step that can fail (a Windows
+    loop has none, and a supervisor driven off the main thread cannot use
+    them). The pool and its provider are already open by then, and an
+    exception on that path is a runtime exit like any other.
+    """
+    config = _make_health_enabled_config()
+    config.supervisor.health_pg_credential_provider = _HEALTH_POOL_PROVIDER_REF
+    pools: list[HealthPoolDouble] = []
+
+    async def recording_create_pool(*args: Any, **kwargs: Any) -> HealthPoolDouble:
+        pool = HealthPoolDouble()
+        pools.append(pool)
+        return pool
+
+    def refuse_handler(sig: int, handler: Any) -> None:
+        raise RuntimeError("set_wakeup_fd only works in the main thread")
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        return FakeProcess(returncode=None)
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+        patch("taskq.worker._supervisor_health_pool.asyncpg.create_pool", recording_create_pool),
+        pytest.raises(RuntimeError, match="main thread"),
+    ):
+        loop_mock.return_value.add_signal_handler = refuse_handler
+
+        from taskq.worker.workgroup import run_forever
+
+        await asyncio.wait_for(run_forever(Path("/tmp/fake_wg_signal_setup.toml")), timeout=5.0)
+
+    assert pools, "the health pool was never opened, so this proves nothing"
+    assert pools[0].closed is True, "the health pool outlived the refused startup"
+    assert _health_pool_provider.close_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_run_forever_survives_sighup_and_forwards_to_children() -> None:
     """SIGHUP is credential rotation, not a stop signal: the supervisor must
     survive it and forward it to every living child (each child's own
@@ -1624,6 +1769,11 @@ async def test_run_forever_graceful_shutdown_via_signal() -> None:
     )
 
 
+# The health-pool lifecycle double the run_forever tests drive (its
+# blocked-close and below-floor hooks are what they vary).
+_FakeHealthPool = HealthPoolDouble
+
+
 # ── Bounded health-pool close at supervisor shutdown ────────────────────
 #
 # run_forever closed its health-check pool with a bare
@@ -1633,38 +1783,6 @@ async def test_run_forever_graceful_shutdown_via_signal() -> None:
 # terminate on timeout) applied via ``close_pool_bounded``; the shrink
 # seam is the same module-global monkeypatch convention as
 # tests/test_worker_deps_teardown.py.
-
-
-class _FakeHealthPool:
-    """Fake asyncpg.Pool for run_forever health-pool lifecycle tests.
-
-    close() blocks while close_wait is cleared (dead PG); terminate()
-    releases the gate. Mirrors the _FakePool conventions in
-    tests/test_worker_deps_teardown.py.
-    """
-
-    def __init__(self) -> None:
-        self.close_calls = 0
-        self.close_wait = asyncio.Event()
-        self.close_wait.set()  # close() completes instantly by default
-        self.closed = False
-        self.terminated = False
-
-    def acquire(self, timeout: float | None = None) -> Any:
-        # The pool's open-time capability probe checkout (see
-        # tests/_pg_capability_stub): the health query itself is not reached
-        # by these lifecycle tests.
-        return pg_capability_checkout()
-
-    async def close(self) -> None:
-        self.close_calls += 1
-        await self.close_wait.wait()
-        self.closed = True
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self.closed = True
-        self.close_wait.set()
 
 
 def _make_health_enabled_config() -> WorkgroupConfig:
@@ -1770,9 +1888,9 @@ async def test_run_forever_terminates_hung_health_pool_close(
 ) -> None:
     """A hung pg_pool.close() during supervisor shutdown (dead PG) is
     terminated after the bounded timeout so run_forever completes."""
-    import taskq.worker.workgroup as workgroup_mod
+    import taskq.worker._supervisor_health_pool as health_pool_mod
 
-    monkeypatch.setattr(workgroup_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(health_pool_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     fake_proc = FakeProcess(returncode=None)
     fake_pool = _FakeHealthPool()
     fake_pool.close_wait.clear()  # close() blocks forever from now on
@@ -1807,7 +1925,7 @@ async def test_run_forever_fast_health_pool_close_not_terminated() -> None:
     patches, sigterm_registered, health_pool_created = _install_run_forever_patches(
         _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
     )
-    with patches:
+    with patches, structlog.testing.capture_logs() as captured:
         from taskq.worker.workgroup import run_forever
 
         task = asyncio.create_task(run_forever(Path("/tmp/fake_wg_fast_pool.toml")))
@@ -1819,6 +1937,40 @@ async def test_run_forever_fast_health_pool_close_not_terminated() -> None:
     assert fake_pool.closed is True
     assert fake_pool.close_calls == 1
     assert fake_pool.terminated is False
+    ready = next(e for e in captured if e["event"] == "workgroup.health_pool_ready")
+    assert ready["provider_backed"] is False
+
+
+@pytest.mark.asyncio
+async def test_run_forever_closes_the_health_pool_when_cancelled() -> None:
+    """Cancellation is an exit like any other: the supervisor's health pool
+    must be closed before the task ends.
+
+    ``asyncio.run`` cancels the supervisor coroutine when the process is
+    interrupted; skipping the close leaves the pool and its sockets open for
+    as long as the interpreter lives.
+    """
+    fake_proc = FakeProcess(returncode=None)
+    fake_pool = _FakeHealthPool()
+    signal_handlers: dict[int, Any] = {}
+
+    patches, sigterm_registered, health_pool_created = _install_run_forever_patches(
+        _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
+    )
+    with patches:
+        from taskq.worker.workgroup import run_forever
+
+        task = asyncio.create_task(run_forever(Path("/tmp/fake_wg_cancel_pool.toml")))
+        await _wait_for_run_forever_startup(sigterm_registered, health_pool_created)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert fake_pool.closed is True, (
+        "the health pool was never closed on the cancellation exit: the pool "
+        "and its sockets outlive the cancelled supervisor"
+    )
+    assert fake_pool.close_calls == 1
 
 
 @pytest.mark.asyncio
@@ -1831,9 +1983,9 @@ async def test_run_forever_bounds_the_health_capability_probe_and_closes_the_poo
     so its own timeout and refusal-path close are the only things that can keep
     a dead server from parking startup with the pool's sockets left open.
     """
-    import taskq.worker.workgroup as workgroup_mod
+    import taskq.worker._supervisor_health_pool as health_pool_mod
 
-    monkeypatch.setattr(workgroup_mod, "_HEALTH_POOL_COMMAND_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(health_pool_mod, "_HEALTH_POOL_COMMAND_TIMEOUT_SECS", 0.05)
     fake_proc = FakeProcess(returncode=None)
     fake_pool = _FakeHealthPool()
     signal_handlers: dict[int, Any] = {}
@@ -1842,17 +1994,19 @@ async def test_run_forever_bounds_the_health_capability_probe_and_closes_the_poo
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    monkeypatch.setattr(workgroup_mod, "probe_pg_capabilities", hanging_probe)
+    monkeypatch.setattr(health_pool_mod, "probe_pg_capabilities", hanging_probe)
     patches, _sigterm_registered, _health_pool_created = _install_run_forever_patches(
         _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
     )
+    from taskq.worker.workgroup import run_forever
+
     with (
         patches,
         structlog.testing.capture_logs() as captured,
         pytest.raises(SystemExit) as refusal,
     ):
         await asyncio.wait_for(
-            workgroup_mod.run_forever(Path("/tmp/fake_wg_hung_capability_probe.toml")),
+            run_forever(Path("/tmp/fake_wg_hung_capability_probe.toml")),
             timeout=1,
         )
 
@@ -1868,13 +2022,10 @@ async def test_run_forever_bounds_the_health_capability_probe_and_closes_the_poo
 async def test_run_forever_closes_the_health_pool_on_a_below_floor_refusal() -> None:
     """The non-timeout refusal arm releases the pool before exiting too."""
     import taskq.worker.workgroup as workgroup_mod
-
-    class _BelowFloorPool(_FakeHealthPool):
-        def acquire(self, timeout: float | None = None) -> Any:
-            return pg_capability_checkout(170004)
+    from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM
 
     fake_proc = FakeProcess(returncode=None)
-    fake_pool = _BelowFloorPool()
+    fake_pool = _FakeHealthPool(server_version_num=SUITE_PG_SERVER_VERSION_NUM - 1)
     signal_handlers: dict[int, Any] = {}
     patches, _sigterm_registered, _health_pool_created = _install_run_forever_patches(
         _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers

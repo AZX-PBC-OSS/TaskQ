@@ -30,6 +30,13 @@ from typing import Any, cast
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.health import unique_health_sock_path
 
+#: This checkout's source tree, put ahead of whatever the interpreter would
+#: otherwise import: a shared virtualenv may bind ``taskq`` to a different
+#: checkout, and a fleet proof that spawns that tree's worker proves nothing
+#: about this one (the suite's own ``pythonpath`` setting does the same for the
+#: parent process; a subprocess does not inherit it).
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+
 #: A node's terminal, a root's terminal, a claim's recovery, a leader tick: a
 #: durable observable's arrival is sized well past the shipped intervals, so a
 #: loaded host fails the assertion it names rather than the wait that precedes it.
@@ -188,6 +195,11 @@ def _worker_environment(
         }
     )
     env.update(overrides or {})
+    # After the overrides: a scenario pointing PYTHONPATH at its own probe app
+    # still gets this checkout's taskq ahead of any installed copy.
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (os.fspath(_REPO_SRC), env.get("PYTHONPATH")) if part
+    )
     return env
 
 

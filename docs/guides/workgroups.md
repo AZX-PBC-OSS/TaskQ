@@ -25,6 +25,8 @@ actors = "myapp.actors:registry"
 poll_interval = 1.0
 max_concurrency = 4
 worker_group = "default"
+pg_credential_provider = "myapp.auth:pg_credentials"        # managed-identity Postgres auth
+redis_credential_provider = "myapp.auth:redis_credentials"  # managed-identity Redis auth
 
 # Optional: global supervisor behaviour.
 [supervisor]
@@ -34,6 +36,7 @@ backoff_max = 30.0          # ceiling on restart delay
 backoff_factor = 2.0        # multiplier per successive crash
 burst_limit = 10            # max restarts within burst_window
 burst_window = 60.0         # rolling window for burst counting (seconds)
+health_pg_credential_provider = "myapp.auth:pg_credentials"  # auth for the health-check pool
 
 # Required: at least one worker definition.
 [[workers]]
@@ -72,6 +75,37 @@ max_concurrency = 2
 | `health_pg_dsn` | `str` | *none* | Override the Postgres DSN used for health checks. Falls back to `TASKQ_PG_DSN_DIRECT` from the environment when unset. |
 | `health_pg_schema` | `str` | *none* | Override the Postgres schema for health checks. Falls back to `TASKQ_SCHEMA_NAME` when unset. |
 | `health_pg_direct_tls` | `bool` | inherits `TASKQ_PG_DIRECT_TLS` | Override PostgreSQL direct TLS for an explicit `health_pg_dsn` (the DSN must carry `sslmode=require`, `verify-ca` or `verify-full` when enabled). Unset, the health pool follows `TASKQ_PG_DIRECT_TLS` whether its DSN is explicit or inherited. |
+| `health_pg_credential_provider` | `str` | inherits `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference the health-check pool authenticates through, in the same shapes the worker accepts. Unset, it follows the deployment-wide variable like the children do; name `taskq.auth:USE_STATIC_CREDENTIALS` to keep a split health endpoint on its static DSN. A provider-backed pool is rebuilt on SIGHUP and on `TASKQ_RELOAD_INTERVAL` / the granted lease, keeping the live pool serving if a rebuild fails. |
+
+### Credential providers for the workers
+
+`pg_credential_provider` and `redis_credential_provider` accept a `module:attr`
+reference to a credential provider, either per worker or once under `[defaults]`
+(a worker key overrides the default for that worker). Each is forwarded to the
+child as `--pg-credential-provider` / `--redis-credential-provider`, so the
+children authenticate through the provider exactly as a hand-started
+`taskq worker` would. Environment inheritance (`TASKQ_PG_CREDENTIAL_PROVIDER` /
+`TASKQ_REDIS_CREDENTIAL_PROVIDER`) covers a fleet-wide provider; the per-worker
+keys are what let one workgroup mix provider-backed and provider-less workers,
+which a single environment variable cannot express. When `[defaults]` names a
+provider, a worker can deliberately keep static credentials by setting its
+provider field to `taskq.auth:USE_STATIC_CREDENTIALS`. A ref that is not a
+`module:attr` reference is refused at load time, so a broken reference fails
+`taskq workgroup validate` instead of restart-looping every child.
+
+```toml
+[defaults]
+pg_credential_provider = "myapp.auth:pg_credentials"
+
+[[workers]]
+name = "api"
+queues = ["default"]
+
+[[workers]]
+name = "reports"
+queues = ["reports"]
+pg_credential_provider = "myapp.auth:reports_credentials"
+```
 
 ### `[workers.health]` options
 
@@ -175,15 +209,15 @@ Each child worker supports SIGHUP credential hot-reload: the signal triggers the
 kill -HUP $(pgrep -f "taskq workgroup start")
 ```
 
-The supervisor has a SIGHUP handler of its own. Without one, the signal's default disposition would terminate the supervisor itself and orphan every child. The handler instead forwards SIGHUP to each living child (`workgroup-reload-signal` is logged with the child count), and each child then runs its own hot-reload independently.
+The supervisor has a SIGHUP handler of its own. Without one, the signal's default disposition would terminate the supervisor itself and orphan every child. The handler rotates the supervisor's own health-check pool (when it is provider-backed) and forwards SIGHUP to each living child (`workgroup-reload-signal` is logged with the child count), so one signal rotates the whole workgroup: a supervisor-level rotation for a Vault-issued health credential, and each child then runs its own hot-reload independently.
 
 Details that matter in production:
 
 - **Children mid-restart are skipped.** A child with no live process (spawn failed, or exited and awaiting its backoff respawn) receives nothing; the replacement child starts with current credentials anyway. A child that exits between the liveness check and the signal delivery is similarly ignored rather than errored on; the liveness monitor owns that child's next lifecycle step.
-- **A SIGHUP during shutdown is ignored.** Reloading pools a child is about to tear down is wasted churn, and the shutdown path may already be draining them.
-- **Reload failures never kill the child.** A failed rotation is logged by the child (`credentials-reload-failed`) and the old resources stay live; re-send SIGHUP after fixing the credential source.
-- **Windows has no SIGHUP.** The handler is only registered where the signal exists; on platforms without it, use the child-level `TASKQ_RELOAD_INTERVAL` timer rotation instead.
-- **The supervisor's own health-check pool is not rotated by SIGHUP.** Its connection is rebuilt on supervisor restart; if the health DSN's credentials rotate while a supervisor runs for a long time, plan a supervisor restart into the rotation.
+- **A SIGHUP during shutdown is ignored.** Reloading pools that are about to be torn down is wasted churn, and the shutdown path may already be draining them.
+- **Reload failures never kill anything.** A failed rotation is logged (`credentials-reload-failed`) and the resources it would have replaced stay live; re-send SIGHUP after fixing the credential source. For the supervisor's health pool that means the live pool keeps serving health checks while the next SIGHUP or interval retries.
+- **Windows has no SIGHUP.** The handler is only registered where the signal exists; on platforms without it, use the `TASKQ_RELOAD_INTERVAL` timer rotation instead (it rotates both the children's resources and the supervisor's health pool).
+- **The health-check pool rotates with the rest.** When it authenticates through a credential provider, its pool is rebuilt on SIGHUP and on `TASKQ_RELOAD_INTERVAL` (or half the lease TTL the provider grants), and a failed rebuild keeps the live pool serving. A static-DSN health pool has nothing to rotate and is left alone.
 
 ## Running in production
 
@@ -224,4 +258,4 @@ The process runs in the foreground, with no daemonisation. Use your init system 
 
 - The workgroup supervisor is a single process. If the supervisor itself crashes (e.g. OOM), all managed workers become orphaned and will eventually be reclaimed by the PG recovery sweep. Run the supervisor under a process manager (systemd, Docker, Kubernetes) for automatic restart.
 - Worker processes do not inherit the supervisor's config changes at runtime. To change a worker's configuration, update the TOML file and restart the supervisor.
-- Health checking requires a PG connection per supervisor instance. The pool is sized to `health_worker_count + 1`.
+- Health checking requires a PG pool per supervisor instance, sized to `health_worker_count + 1` per generation. A provider-backed credential rotation briefly overlaps the old and replacement pools, so the connection peak during that drain is `2 × (health_worker_count + 1)`.

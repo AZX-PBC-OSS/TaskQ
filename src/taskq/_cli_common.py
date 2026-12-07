@@ -16,11 +16,10 @@ two copies of the duration grammar would be two grammars.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import os
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Annotated, Final, NoReturn
@@ -28,6 +27,7 @@ from typing import Annotated, Final, NoReturn
 import asyncpg
 import typer
 
+from taskq._bounded_open import open_within_connect_budget
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
 from taskq.auth import (
     CredentialProviderResolutionError,
@@ -52,7 +52,6 @@ __all__ = [
     "format_max_attempts",
     "load_pg_credential_provider",
     "load_redis_credential_provider",
-    "open_within_connect_budget",
     "resolve_provider_ref",
 ]
 
@@ -185,26 +184,6 @@ async def cli_client(
         else:
             await open_within_connect_budget(tq.open(), budget=settings.pg_connect_timeout)
         yield tq
-
-
-async def open_within_connect_budget[T](opening: Awaitable[T], *, budget: float) -> T:
-    """Await a provider-backed *opening* within the operator's *budget*.
-
-    The credential fetch runs before asyncpg sees the DSN, so this is the only
-    bound covering a hung token endpoint; ``wait_for`` alone would surface a
-    bare ``TimeoutError`` naming neither the budget nor what was being waited
-    on. *opening* is whatever the adapter builds through the provider - a
-    dedicated connection, a client, a pool - because the fetch is the first
-    thing each of them does.
-    """
-    try:
-        return await asyncio.wait_for(opening, timeout=budget)
-    except TimeoutError as exc:
-        raise TimeoutError(
-            f"opening the Postgres connection did not complete within {budget}s "
-            "(TASKQ_PG_CONNECT_TIMEOUT); the host or the credential provider "
-            "behind it is black-holed."
-        ) from exc
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:
