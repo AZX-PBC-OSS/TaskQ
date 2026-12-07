@@ -12,13 +12,17 @@ schema_migrations intact.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 import asyncpg
 import pytest
 
 import taskq.testing.fixtures as fixture_helpers
 from taskq._ids import new_base62, new_uuid
+from taskq.testing._shared_containers import invocation_state_dir
 from taskq.testing.fixtures import ModulePgSchema, pg_backend_on_throwaway_schema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import (
@@ -26,6 +30,21 @@ from taskq.testing.pg import (
     drop_schema_bounded,
     seed_actors,
     truncate_schema,
+)
+from taskq.testing.template import (
+    drop_scratch_db,
+    drop_template_db,
+    ensure_migrated_template_db,
+)
+from tests.conftest import (
+    _PG_TEMPLATE_SCHEMA,  # pyright: ignore[reportPrivateUsage]  # Why: the conftest's pre-migrated schema name is the contract under test; mirrors the conftest imports above.
+    _claim_invocation_template,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra helper under test; mirrors the conftest imports above.
+    _create_module_db_from_template,  # pyright: ignore[reportPrivateUsage]  # Why: stale module-database recovery is the fixture contract under test.
+    _external_pg_container,  # pyright: ignore[reportPrivateUsage]  # Why: the external-cluster container used under test; mirrors the conftest imports above.
+    _invocation_template_db,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra naming helper under test; mirrors the conftest imports above.
+    _invocation_template_prefix,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra naming helper under test; mirrors the conftest imports above.
+    _release_invocation_template,  # pyright: ignore[reportPrivateUsage]  # Why: shared test-infra teardown helper under test; mirrors the conftest imports above.
+    _run_on_private_loop,  # pyright: ignore[reportPrivateUsage]  # Why: the synchronous fixture bridge's active-loop and timeout contract is under test.
 )
 
 _MOD_SEEN: set[str] = set()
@@ -137,6 +156,210 @@ async def test_two_pg_workers_close_both_pods_before_schema_drop_when_one_close_
     assert both_pods_closed_at_drop, (
         "schema cleanup ran before both pods closed, or pod B's failure skipped pod A"
     )
+
+
+# ── module databases clone the invocation's sealed template ─────
+
+
+def test_invocation_template_names_are_invocation_scoped(tmp_path: Path) -> None:
+    """Template names carry an invocation-qualified prefix inside PostgreSQL's limit.
+
+    Two invocations sharing one external cluster must never derive the same
+    template name: the prefix is what keeps one invocation's teardown from
+    reaching the other's template - or a persistent downstream one.
+    """
+    state_dir = tmp_path / "invocation"
+    other_state_dir = tmp_path / "other-invocation"
+
+    template = _invocation_template_db(state_dir)
+
+    assert template.startswith(_invocation_template_prefix(state_dir))
+    assert len(template.encode("utf-8")) <= 63
+    assert _invocation_template_db(other_state_dir) != template
+
+
+async def _database_mark(dsn: str, db_name: str) -> tuple[bool, bool] | None:
+    """``(datistemplate, datallowconn)`` for *db_name*, or None when it is absent."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        row = await conn.fetchrow(
+            "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1", db_name
+        )
+    finally:
+        await conn.close()
+    return None if row is None else (bool(row["datistemplate"]), bool(row["datallowconn"]))
+
+
+async def _create_sealed_template_database(dsn: str, db_name: str) -> None:
+    """Create and seal an empty template database, as a downstream suite would."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        # Separate statements: PostgreSQL refuses CREATE DATABASE inside a transaction.
+        await conn.execute(f'CREATE DATABASE "{db_name}" WITH TEMPLATE template0')
+        await conn.execute(
+            f'ALTER DATABASE "{db_name}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false'
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.integration
+async def test_module_database_clones_the_sealed_invocation_template(
+    module_pg_schema: ModulePgSchema, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """``module_pg_schema`` modules read a database cloned from a sealed template.
+
+    Sealing (``datistemplate`` with connections disallowed) is the completion
+    marker: a template in that state is complete, so a clone is complete with
+    it. A template left open would let a module clone a half-migrated schema.
+    """
+    module_dsn = module_pg_schema.pg_dsn
+    tpl_db = _invocation_template_db(invocation_state_dir(tmp_path_factory))
+
+    mark = await _database_mark(module_dsn, tpl_db)
+    assert mark == (True, False), (
+        f"{tpl_db!r} is not a sealed template database; module databases would be "
+        "cloned from a half-built or connectable source"
+    )
+
+    conn = await asyncpg.connect(module_dsn)
+    try:
+        module_db = await conn.fetchval("SELECT current_database()")
+        migrated = await conn.fetchval(
+            f'SELECT count(*) FROM "{_PG_TEMPLATE_SCHEMA}".schema_migrations'
+        )
+    finally:
+        await conn.close()
+
+    assert module_db != tpl_db
+    assert migrated, "the cloned module database must carry the template's migration ledger"
+
+
+@pytest.mark.integration
+async def test_module_database_setup_replaces_stale_scratch_database(
+    pg_dsn: str, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """An interrupted run's leftover module DB is cleared before cloning."""
+    state_dir = invocation_state_dir(tmp_path_factory)
+    scratch_name = f"tq_stale_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'CREATE DATABASE "{scratch_name}" WITH TEMPLATE template0')
+    finally:
+        await conn.close()
+
+    try:
+        module_dsn = _create_module_db_from_template(pg_dsn, scratch_name, state_dir)
+        conn = await asyncpg.connect(module_dsn)
+        try:
+            assert await conn.fetchval("SELECT current_database()") == scratch_name
+            migrated = await conn.fetchval(
+                f'SELECT count(*) FROM "{_PG_TEMPLATE_SCHEMA}".schema_migrations'
+            )
+            assert migrated > 0
+        finally:
+            await conn.close()
+    finally:
+        await drop_scratch_db(pg_dsn, scratch_name)
+
+
+@pytest.mark.integration
+async def test_external_cluster_teardown_drops_only_the_invocation_template(
+    pg_dsn: str, tmp_path: Path
+) -> None:
+    """An external cluster's teardown drops this invocation's template alone.
+
+    The cluster belongs to the caller (``TASKQ_TEST_PG_DSN``), so an invocation
+    must leave every persistent ``tq_tpl_*`` template - another suite's
+    reusable one - exactly where it was, and must keep its own template while
+    a sibling worker still holds it.
+    """
+    state_dir = tmp_path / "invocation"
+    prefix = _invocation_template_prefix(state_dir)
+    tpl_db = _invocation_template_db(state_dir)
+    # Why unique: a persistent template is cluster-global, so a fixed name would
+    # collide with a concurrent run against the same external cluster.
+    downstream_tpl = f"tq_tpl_{new_base62()}"
+
+    await _create_sealed_template_database(pg_dsn, downstream_tpl)
+    try:
+        with _external_pg_container(pg_dsn, state_dir) as container:
+            assert container.get_connection_url() == pg_dsn
+            await ensure_migrated_template_db(
+                pg_dsn, schema=_PG_TEMPLATE_SCHEMA, seed_default_actors=True, prefix=prefix
+            )
+            # A second claim stands in for a sibling xdist worker still holding
+            # the invocation's template when this worker exits.
+            _claim_invocation_template(state_dir)
+
+        assert await _database_mark(pg_dsn, tpl_db) == (True, False)
+
+        assert _release_invocation_template(pg_dsn, state_dir, tpl_db) is True
+        assert await _database_mark(pg_dsn, tpl_db) is None
+        assert await _database_mark(pg_dsn, downstream_tpl) == (True, False)
+    finally:
+        await drop_template_db(pg_dsn, tpl_db, expected_prefix=prefix)
+        await drop_template_db(pg_dsn, downstream_tpl)
+
+
+def test_external_cluster_teardown_serializes_a_concurrent_new_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new worker cannot claim its template between the last release and drop.
+
+    Session fixtures are lazy, so one xdist worker can finish while another has
+    not yet needed PostgreSQL. A late worker's claim and the first worker's drop
+    must be serialised so the new holder never has its template removed mid-use.
+    """
+    state_dir = tmp_path / "invocation"
+    state_dir.mkdir()
+    claim_entered = threading.Event()
+    finish_claimant = threading.Event()
+    claimant_threads: list[threading.Thread] = []
+    drop_overlapped_claim: list[bool] = []
+
+    def _claimant() -> None:
+        with _external_pg_container("postgresql://unused", state_dir):
+            claim_entered.set()
+            finish_claimant.wait(timeout=5)
+
+    async def _drop_with_concurrent_claim(dsn: str, tpl_db: str, *, expected_prefix: str) -> None:
+        del dsn, tpl_db, expected_prefix
+        if claimant_threads:
+            return
+        claimant = threading.Thread(target=_claimant)
+        claimant_threads.append(claimant)
+        claimant.start()
+        drop_overlapped_claim.append(await asyncio.to_thread(claim_entered.wait, 1.0))
+
+    monkeypatch.setattr("tests.conftest.drop_template_db", _drop_with_concurrent_claim)
+
+    with _external_pg_container("postgresql://unused", state_dir):
+        pass
+    finish_claimant.set()
+    for claimant in claimant_threads:
+        claimant.join(timeout=5)
+        assert not claimant.is_alive()
+    assert claim_entered.is_set(), "the concurrent worker must actually acquire its holder"
+
+    assert drop_overlapped_claim == [False], (
+        "the last-holder drop overlapped a new worker's claim; the new holder's "
+        "template can be dropped while that worker is using it"
+    )
+
+
+async def test_sync_database_bridge_times_out_with_the_caller_loop_active() -> None:
+    """The synchronous fixture bridge bounds work even inside an active loop."""
+
+    async def _never_finishes() -> None:
+        await asyncio.Event().wait()
+
+    with pytest.raises(TimeoutError, match=r"module database setup timed out after 0\.01s"):
+        _run_on_private_loop(
+            _never_finishes,
+            timeout_secs=0.01,
+            what="module database setup",
+        )
 
 
 # ── module_redis_url is module-scoped ──────────────────────────
