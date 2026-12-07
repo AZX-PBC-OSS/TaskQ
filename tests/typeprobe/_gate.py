@@ -126,6 +126,12 @@ _CORPUS: tuple[str, ...] = (
     # invalid ``abort_on`` shapes, and generic item/outcome mismatches red on
     # both checkers.
     "context_for_each_negative_types.py",
+    # Promoted public API exports (JobRow, retention_policy_floor,
+    # clear_timescaledb_availability_cache, ExcInfoSafeBoundLogger,
+    # events_level_filter, install_events_level_filter, safe_exception_parts,
+    # configure_logging): pure positive consumer surface checked clean on both
+    # pyright and ty.
+    "public_api_consumer_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -297,16 +303,6 @@ def main() -> int:
             "_positive_ctx_probe.py: the documented StepContext calls must pyright clean; "
             f"got errors on lines {sorted(positive_errors)}"
         )
-    public_api_positive = Path(__file__).parent / "public_api_consumer_types.py"
-    for checker_name, errors, version in (
-        ("pyright", _pyright_errors(public_api_positive), PYRIGHT_VERSION),
-        ("ty", _ty_errors(str(public_api_positive.relative_to(_REPO_ROOT))), TY_VERSION),
-    ):
-        if errors:
-            failures.append(
-                f"public_api_consumer_types.py: {checker_name} {version} reported errors on "
-                f"lines {sorted(errors)} (all promoted public APIs must type-check clean)"
-            )
     for corpus_name in _CORPUS:
         probe = Path(__file__).parent / corpus_name
         markers = _must_error_lines(probe.read_text())
