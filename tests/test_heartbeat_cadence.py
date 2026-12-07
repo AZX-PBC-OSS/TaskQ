@@ -57,6 +57,7 @@ import asyncio
 import contextlib
 import time
 
+import pytest
 from pydantic import BaseModel
 
 from taskq.actor import actor
@@ -64,6 +65,8 @@ from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker import heartbeat as hb_mod
 from taskq.worker._bootstrap import _main
+
+pytestmark = pytest.mark.load_sensitive
 
 #: The probe interval: fast enough for ~16 beats in the run window, slow
 #: enough that a PG round trip (a few ms quiet) stays far under the bound.

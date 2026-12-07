@@ -837,7 +837,7 @@ async def open_worker_deps(
     # silently passed to asyncpg.
     direct_dsn: str | None = None
     pooled_dsn: str | None = None
-    if _needs_pg_dsn(conns, for_direct=True):
+    if _needs_pg_dsn(conns, for_direct=True, include_leader=settings.leader_enabled):
         if settings.pg_dsn_direct is None:
             raise ValueError("pg_dsn_direct is None, was WorkerSettings.load() called?")
         direct_dsn = str(settings.pg_dsn_direct)
@@ -853,7 +853,8 @@ async def open_worker_deps(
     # best-effort with a poll fallback, and the listener disables itself
     # gracefully when a caller-owned conn drops with no rebuild path.)
     if (
-        conns.leader_conn is not None
+        settings.leader_enabled
+        and conns.leader_conn is not None
         and conns.leader_conn_factory is None
         and settings.pg_dsn_direct is None
     ):
@@ -866,7 +867,7 @@ async def open_worker_deps(
     # Track ownership of dedicated connections so the lifo teardown guards
     # only close TaskQ-owned conns (caller-owned conns are left alone).
     owns_notify = conns.notify_conn is None  # DSN or factory → TaskQ-owned
-    owns_leader = conns.leader_conn is None
+    owns_leader = settings.leader_enabled and conns.leader_conn is None
 
     # Credential providers the TaskQ-owned factories were built over:
     # collected up front, deduped by identity (one provider may serve both
@@ -1257,75 +1258,79 @@ async def open_worker_deps(
         logger.info("notify-listen-issued", channel=channel, owns_notify=owns_notify)
 
         # ── leader_conn (pg_dsn_direct, TCP keepalive) ─────────────────
-        resolved_leader_factory: ConnFactory | None
-        leader_conn: asyncpg.Connection
-        if conns.leader_conn is not None:
-            leader_conn = conns.leader_conn  # caller-owned
-            resolved_leader_factory = None
-        elif conns.leader_conn_factory is not None:
-            resolved_leader_factory = conns.leader_conn_factory
-            # Why bounded: this open runs before any watchdog is armed, so
-            # an unbounded factory call wedges worker startup with nothing
-            # to detect or recover it. reload_factory_timeout is the same
-            # bound the reload path, the bootstrap slot-pool open, and the
-            # notify reconnect loop apply to every factory call, not a
-            # second mechanism. The DSN path below needs none of this:
-            # open_dedicated_conn applies asyncpg's own connect timeout.
-            try:
-                leader_conn = await asyncio.wait_for(
-                    resolved_leader_factory(),
-                    timeout=float(settings.reload_factory_timeout),
-                )
-            except TimeoutError as exc:
-                # Bootstrap is fatal: a worker that cannot establish its
-                # leader connection must refuse to start, naming the bound
-                # and the credential source that never returned.
-                raise TimeoutError(
-                    f"leader connection factory did not return within "
-                    f"{settings.reload_factory_timeout}s during worker bootstrap "
-                    ", a worker that cannot establish its leader connection "
-                    "must not boot. Check the credential provider behind "
-                    "WorkerConnections.leader_conn_factory."
-                ) from exc
-            if settings.pg_tcp_keepalive:
-                apply_keepalive_to_conn(leader_conn, label="leader")
-        else:
-            assert direct_dsn is not None  # guarded by _needs_pg_dsn
-            _direct_leader = direct_dsn
-            _leader_command_timeout = settings.dispatcher_command_timeout
+        # Skipped when leader_enabled=False: the worker never participates in
+        # election, saving one dedicated direct PG connection and never
+        # invoking leader_conn_factory.
+        if settings.leader_enabled:
+            resolved_leader_factory: ConnFactory | None
+            leader_conn: asyncpg.Connection
+            if conns.leader_conn is not None:
+                leader_conn = conns.leader_conn  # caller-owned
+                resolved_leader_factory = None
+            elif conns.leader_conn_factory is not None:
+                resolved_leader_factory = conns.leader_conn_factory
+                # Why bounded: this open runs before any watchdog is armed, so
+                # an unbounded factory call wedges worker startup with nothing
+                # to detect or recover it. reload_factory_timeout is the same
+                # bound the reload path, the bootstrap slot-pool open, and the
+                # notify reconnect loop apply to every factory call, not a
+                # second mechanism. The DSN path below needs none of this:
+                # open_dedicated_conn applies asyncpg's own connect timeout.
+                try:
+                    leader_conn = await asyncio.wait_for(
+                        resolved_leader_factory(),
+                        timeout=float(settings.reload_factory_timeout),
+                    )
+                except TimeoutError as exc:
+                    # Bootstrap is fatal: a worker that cannot establish its
+                    # leader connection must refuse to start, naming the bound
+                    # and the credential source that never returned.
+                    raise TimeoutError(
+                        f"leader connection factory did not return within "
+                        f"{settings.reload_factory_timeout}s during worker bootstrap "
+                        ", a worker that cannot establish its leader connection "
+                        "must not boot. Check the credential provider behind "
+                        "WorkerConnections.leader_conn_factory."
+                    ) from exc
+                if settings.pg_tcp_keepalive:
+                    apply_keepalive_to_conn(leader_conn, label="leader")
+            else:
+                assert direct_dsn is not None  # guarded by _needs_pg_dsn
+                _direct_leader = direct_dsn
+                _leader_command_timeout = settings.dispatcher_command_timeout
 
-            async def _leader_dsn_factory() -> asyncpg.Connection:
-                # command_timeout is applied here, not at the leader.py call
-                # sites: every leader connection (election conn, cron,
-                # monitor) goes through this factory on a stock deployment,
-                # so this is the only place the timeout cannot be bypassed.
-                return await open_dedicated_conn(
-                    _direct_leader,
-                    label="leader",
-                    apply_keepalive=settings.pg_tcp_keepalive,
-                    command_timeout=_leader_command_timeout,
-                    connect_timeout=settings.pg_connect_timeout,
-                    direct_tls=settings.pg_direct_tls,
-                )
+                async def _leader_dsn_factory() -> asyncpg.Connection:
+                    # command_timeout is applied here, not at the leader.py call
+                    # sites: every leader connection (election conn, cron,
+                    # monitor) goes through this factory on a stock deployment,
+                    # so this is the only place the timeout cannot be bypassed.
+                    return await open_dedicated_conn(
+                        _direct_leader,
+                        label="leader",
+                        apply_keepalive=settings.pg_tcp_keepalive,
+                        command_timeout=_leader_command_timeout,
+                        connect_timeout=settings.pg_connect_timeout,
+                        direct_tls=settings.pg_direct_tls,
+                    )
 
-            resolved_leader_factory = _leader_dsn_factory
-            leader_conn = await resolved_leader_factory()
+                resolved_leader_factory = _leader_dsn_factory
+                leader_conn = await resolved_leader_factory()
 
-        deps.leader_conn = leader_conn
-        deps.leader_conn_factory = resolved_leader_factory
+            deps.leader_conn = leader_conn
+            deps.leader_conn_factory = resolved_leader_factory
 
-        # Same push-at-open guard as notify_conn: a failure in any later
-        # open step (the redis factory) unwinds the stack with this guard
-        # already registered.
-        if owns_leader:
+            # Same push-at-open guard as notify_conn: a failure in any later
+            # open step (the redis factory) unwinds the stack with this guard
+            # already registered.
+            if owns_leader:
 
-            async def _close_leader_conn() -> None:
-                conn = deps.leader_conn
-                if conn is not None:
-                    await close_conn_bounded(conn, "leader", CLOSE_TIMEOUT_SECS)
-                    deps.leader_conn = None
+                async def _close_leader_conn() -> None:
+                    conn = deps.leader_conn
+                    if conn is not None:
+                        await close_conn_bounded(conn, "leader", CLOSE_TIMEOUT_SECS)
+                        deps.leader_conn = None
 
-            incremental_stack.push_async_callback(_close_leader_conn)
+                incremental_stack.push_async_callback(_close_leader_conn)
 
         # ── redis_client ───────────────────────────────────────────────
         redis_client: redis_async.Redis | None = None  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; the type arg cannot be supplied without a stubs update.
@@ -1363,7 +1368,10 @@ async def open_worker_deps(
                 build_redis_client,  # Why: runtime import guarded by settings.redis_url; the [redis] extra is optional at module scope
             )
 
-            redis_client = build_redis_client(str(settings.redis_url))
+            redis_client = build_redis_client(
+                str(settings.redis_url),
+                protocol=settings.redis_protocol,
+            )
             owns_redis = True
         deps.redis_client = redis_client
 
@@ -1379,7 +1387,7 @@ async def open_worker_deps(
                 conns.heartbeat_pool_factory,
                 conns.worker_pool_factory,
                 conns.notify_conn_factory,
-                conns.leader_conn_factory,
+                conns.leader_conn_factory if settings.leader_enabled else None,
                 conns.redis_client_factory,
             )
         ):
@@ -1446,21 +1454,25 @@ async def open_worker_deps(
 # ── Internal helpers ───────────────────────────────────────────────────
 
 
-def _needs_pg_dsn(conns: WorkerConnections, *, for_direct: bool) -> bool:
+def _needs_pg_dsn(
+    conns: WorkerConnections, *, for_direct: bool, include_leader: bool = True
+) -> bool:
     """True if any direct/pooled role still needs the DSN fallback.
 
     When a role has a concrete resource or a factory, the DSN for that
-    role is never read.  ``for_direct=True`` checks the four direct roles
-    (dispatcher, heartbeat, notify, leader); ``for_direct=False`` checks
-    worker_pool.  The direct DSN is needed if *any* direct role falls back.
+    role is never read.  ``for_direct=True`` checks the direct roles
+    (dispatcher, heartbeat, notify, and leader when ``include_leader`` is
+    True); ``for_direct=False`` checks worker_pool.  The direct DSN is
+    needed if *any* active direct role falls back.
     """
     if for_direct:
         direct_roles = [
             (conns.dispatcher_pool, conns.dispatcher_pool_factory),
             (conns.heartbeat_pool, conns.heartbeat_pool_factory),
             (conns.notify_conn, conns.notify_conn_factory),
-            (conns.leader_conn, conns.leader_conn_factory),
         ]
+        if include_leader:
+            direct_roles.append((conns.leader_conn, conns.leader_conn_factory))
         return any(concrete is None and factory is None for concrete, factory in direct_roles)
     return conns.worker_pool is None and conns.worker_pool_factory is None
 

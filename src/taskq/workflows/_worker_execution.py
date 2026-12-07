@@ -610,7 +610,11 @@ def workflow_execution_capable() -> bool:
     workflow failed its compile, projects no cohort and cannot resolve
     a workflow row). The same predicate the boot stamps into the workers
     row's metadata — the dispatch fence's capability is THIS capability,
-    as data."""
+    as data. Note the boot conjoins
+    ``settings.workflows_enabled`` before stamping: a worker booted with
+    ``TASKQ_WORKFLOWS_ENABLED=false`` stamps ``workflow_execution=False``
+    (and skips this projection entirely) regardless of what this
+    predicate would answer."""
     return len(project_with_failures()[0]) > 0
 
 

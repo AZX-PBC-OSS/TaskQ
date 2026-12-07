@@ -3673,6 +3673,52 @@ tables in [configuration.md](configuration.md#validation-constraints) and
 
 ---
 
+## Azure UAMI Postgres: the effective `user=` is derived from the token
+
+> **Unreleased.** Awareness note for existing deployments upgrading past
+> this point — no migration and no setting change is required, but a
+> deployment whose PostgreSQL role name differs from its UAMI ARM identity
+> resource name must know which username actually authenticates.
+
+`EntraIdPgProvider` (and the PG half of `EntraIdProvider`) derives the
+PostgreSQL `user=` from the acquired token by default: the JWT's
+`xms_mirid` claim names the managed identity's ARM resource (for a
+user-assigned managed identity, the resource **name you gave it in
+Azure**), and that name — not the DSN's username component — is what
+every pool connection authenticates as. The DSN username is ignored on
+this path, and the derived user must exist as a PostgreSQL role with the
+grants the worker needs (`GRANT`-shaped deployments on Azure Database
+for PostgreSQL typically provision exactly that role when the identity
+is configured on the server).
+
+**Who is affected.** A deployment whose PostgreSQL role differs from the
+UAMI's ARM identity resource name — for example a DSN that still names
+an administrative or migration role (`taskq_admin@server`), while the
+identity's resource name is `taskq-worker` — will see the worker
+authenticate as `taskq-worker` after the upgrade, and connect-time
+failures if that role does not exist server-side.
+
+**The remedies**, in the shape the providers already accept:
+
+```python no-exec — not executed: fragment, `credential` is the deployment's own asyncpg-relevant Entra credential
+from taskq.aad import EntraIdPgProvider
+
+# 1. Pin the role explicitly (recommended: the name is then a deployment
+#    fact, not a JWT-shape assumption):
+provider = EntraIdPgProvider(credential, username="taskq-worker")
+
+# 2. Or stop deriving and fall back to the DSN's username component:
+provider = EntraIdPgProvider(credential, derive_username=False)
+```
+
+The combined `EntraIdProvider` spells the same knobs `pg_username=` /
+`derive_pg_username=` (its Redis half derives the ACL username from the
+JWT `oid` claim unless `redis_username=` pins it; see
+[managed-identities.md](managed-identities.md) for the full token-to-
+username derivation table).
+
+---
+
 ## Unreleased features
 
 The features and notes below land with the next release. The canonical

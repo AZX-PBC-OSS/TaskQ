@@ -16,9 +16,9 @@ class ConnectionBudget:
     """Counts from the connection-budget formula."""
 
     direct_per_worker_non_leader: int
-    """Per non-leader pod: dispatcher + heartbeat + notify + leader_lock,
-    plus the conditional per-slot transaction pool when
-    ``slot_pool_connections`` was passed."""
+    """Per non-leader pod: dispatcher + heartbeat + notify, plus leader_lock
+    when ``settings.leader_enabled`` is true and the conditional per-slot
+    transaction pool when ``slot_pool_connections`` was passed."""
 
     direct_per_worker_leader: int
     """Per leader pod: above + leader-monitor + cron_conn (opened by the elected leader)."""
@@ -73,18 +73,19 @@ def compute_connection_budget(
     Returns:
         A :class:`ConnectionBudget` with all integer counts.
     """
-    # Cap leader pods at worker pods
-    effective_leaders = min(num_leader_pods, num_worker_pods)
+    # A replica opted out of election opens neither the leader lock nor the
+    # elected-only monitor/cron connections; do not charge them to its budget.
+    effective_leaders = min(num_leader_pods, num_worker_pods) if settings.leader_enabled else 0
 
     direct_per_worker_non_leader = (
         settings.dispatcher_pool_size
         + settings.heartbeat_pool_size
-        + 2  # notify + leader_lock
+        + (2 if settings.leader_enabled else 1)  # notify + optional leader_lock
         + slot_pool_connections
     )
-    direct_per_worker_leader = (
-        direct_per_worker_non_leader + 2
-    )  # leader-monitor + cron_conn on elected pod
+    direct_per_worker_leader = direct_per_worker_non_leader + (
+        2 if settings.leader_enabled else 0
+    )  # leader-monitor + cron_conn on an election-enabled elected pod
     pooled_per_worker = settings.worker_pool_size
 
     non_leaders = num_worker_pods - effective_leaders

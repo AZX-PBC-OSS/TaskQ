@@ -66,6 +66,7 @@ from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
+from taskq._redis_client import validate_redis_protocol
 from taskq._text import bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
@@ -2406,7 +2407,7 @@ def _ui_serve(
                     from taskq._redis_client import build_redis_client
 
                     try:
-                        client = build_redis_client(redis_url)
+                        client = build_redis_client(redis_url, protocol=settings.redis_protocol)
                     except ImportError as exc:
                         raise ImportError(
                             "redis_url is configured but the [redis] extra is not installed. "
@@ -2707,7 +2708,13 @@ def ui_serve(
             resolved_redis_provider_ref, option="--redis-credential-provider"
         )
         providers.append(redis_provider)
-        redis_factory = make_redis_client_factory(resolved_redis, redis_provider)
+        redis_factory = make_redis_client_factory(
+            resolved_redis,
+            redis_provider,
+            # settings.redis_protocol stays int | None for dotenvmodel env
+            # coercion; the public door takes the validated closed set.
+            protocol=validate_redis_protocol(settings.redis_protocol),
+        )
 
     _ui_serve(
         resolved_dsn,

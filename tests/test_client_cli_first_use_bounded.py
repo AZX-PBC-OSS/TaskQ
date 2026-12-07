@@ -56,6 +56,7 @@ from taskq._json import loads
 from taskq.cli import app
 from taskq.client._taskq import TaskQ
 from taskq.constants import DEFAULT_CLAIM_LEASE, DEFAULT_MAX_RETRY_BACKOFF
+from taskq.testing.assertions import wait_for_condition
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 runner = CliRunner()
@@ -395,6 +396,108 @@ async def test_taskq_open_redis_initialize_is_bounded(
         assert fake.aclose_calls == 1
         return
     pytest.fail("open() returned against a broker that never completes initialize()")
+
+
+async def test_reload_cancellation_does_not_abandon_the_old_pool_close() -> None:
+    """Cancelling a rotation must not cancel and orphan the old pool's close.
+
+    The replacement is already live at that point, so the old pool still needs
+    its bounded close even when the caller abandons the reload itself.
+    """
+
+    class _SlowClosePool(_FakePool):
+        def __init__(self) -> None:
+            super().__init__("old")
+            self.close_started = asyncio.Event()
+            self.finish_close = asyncio.Event()
+            self.closed_event = asyncio.Event()
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            self.close_started.set()
+            await self.finish_close.wait()
+            self.closed = True
+            self.closed_event.set()
+
+    old_pool = _SlowClosePool()
+    new_pool = _FakePool("new")
+    pools = iter((old_pool, new_pool))
+
+    async def _factory() -> asyncpg.Pool:
+        return next(pools)  # type: ignore[return-value]
+
+    tq = TaskQ(pool_factory=_factory, schema="taskq")
+    await tq.open()
+    try:
+        reload_task = asyncio.create_task(tq.reload_credentials())
+        await asyncio.wait_for(old_pool.close_started.wait(), timeout=1.0)
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+
+        close_task = asyncio.create_task(tq.close())
+        await wait_for_condition(
+            lambda: new_pool.closed,
+            description="close() must close the replacement pool",
+        )
+        assert not close_task.done(), "close() returned while the old pool was still open"
+
+        old_pool.finish_close.set()
+        await asyncio.wait_for(close_task, timeout=1.0)
+        assert old_pool.closed
+    finally:
+        old_pool.finish_close.set()
+        await tq.close()
+
+
+async def test_taskq_open_redis_failure_releases_owned_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed Redis initialization unwinds the PG pool and Redis client
+    already created by ``TaskQ.open()``; a failed ``async with`` entry has no
+    later ``__aexit__`` that could otherwise release them."""
+    import redis.asyncio as redis_async
+
+    class _FailingRedis:
+        def __init__(self) -> None:
+            self.aclose_calls = 0
+
+        async def initialize(self) -> None:
+            raise RuntimeError("broker initialization failed")
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+
+    first_pool = _FakePool("first")
+    second_pool = _FakePool("second")
+    pools = iter((first_pool, second_pool))
+    first_redis = _FailingRedis()
+    second_redis = _FailingRedis()
+    second_redis.initialize = AsyncMock(return_value=None)  # type: ignore[method-assign]  # Why: the retry's fresh client initializes successfully.
+    redis_clients = iter((first_redis, second_redis))
+    monkeypatch.setattr(asyncpg, "create_pool", lambda *a, **kw: next(pools))
+    monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: next(redis_clients))
+    tq = TaskQ(
+        dsn="postgresql://x:x@localhost/x",
+        redis_url="redis://localhost:6379/0",
+        schema="taskq",
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="broker initialization failed"):
+            await tq.open()
+
+        assert first_pool.close_calls == 1
+        assert first_redis.aclose_calls == 1
+
+        # The public lifecycle remains usable after the failed entry: a
+        # retry builds fresh resources and closes them normally.
+        await tq.open()
+        await tq.close()
+        assert second_pool.close_calls == 1
+        assert second_redis.aclose_calls == 1
+    finally:
+        await tq.close()
 
 
 async def test_taskq_open_redis_timeout_redacts_the_broker_password(

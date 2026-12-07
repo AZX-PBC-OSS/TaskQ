@@ -1,35 +1,32 @@
-"""ATTACK tests for the heartbeat live-loop INTEGRATION surfaces.
+"""Integration tests for heartbeat live-loop fail-point recovery, isolation
+cadence, claim-crash races, and CPU contention degradation.
 
-All four surfaces landed together on the same loop; these attacks aim at
-the seams BETWEEN them, behavior-level only:
+These tests verify behavior across the seams of the heartbeat loop:
 
-1. The beat-gap bound. Every point a tick can fail (the pool acquire's
-   own timeout, an instant acquire error, a mid-tick command inside the
-   transaction, the in-tx cancel hook, the post-ledger post-tx drain)
-   and every point it can recover from, chained in one loop run: the
-   worst gap between two GOOD beats must stay under
+1. Beat-gap bounds. Across every tick failure point (pool acquire timeout,
+   instant acquire error, mid-tick SQL command failure inside the transaction,
+   in-transaction cancel hook failure, and post-transaction drain failure) and
+   subsequent recovery, the worst gap between good beats must remain within
    ``heartbeat_interval + 2 * heartbeat_command_timeout`` (the bound
    ``_lease_renewal_threshold`` sizes the renewal gate against), and the
-   recovery beat after a FAST failed tick must land inside
-   ``(1 + _FAILED_TICK_RETRY_FRACTION) * interval`` - the prompt-retry
-   promise that makes the ops guidance' ``heartbeat_timeout >= 2x
-   interval`` floor actually tolerate one blip.
+   recovery beat after a fast failed tick must land within
+   ``(1 + _FAILED_TICK_RETRY_FRACTION) * interval`` so a single transient blip
+   is tolerated under the ``heartbeat_timeout >= 2 * interval`` floor.
 
-2. The isolate cadence against the settings validator's own floor math
-   (real PG): the isolate decision fires on exactly the
-   ``(max_heartbeat_failures + 1)-th`` consecutive failure, its observed
-   wall clock fits the validator's cascade floor, and at the decision
-   instant the job's lease is still VALID - the sweep never beat the
-   cascade.
+2. Isolation cadence against the settings validator floor (real Postgres).
+   Self-isolation must fire on exactly the ``(max_heartbeat_failures + 1)``-th
+   consecutive failure, its observed wall-clock duration must fit within the
+   validator's cascade floor, and the running job's lease must still be valid
+   at the isolation instant so the worker releases its own rows before reclaim.
 
-3. The stamp window under contention (looped, forced interleavings):
-   a sibling crash racing fresh claims leaves zero phantom cancels, zero
-   lost interrupts, and every job in exactly one legal state.
+3. Claim-registration vs. crash-stamp races. Forced interleavings around the
+   interrupt-origin stamp window must leave zero phantom operator cancels,
+   zero lost interrupts, and every job in a single legal state.
 
-4. The noisy neighbor (CPU starvation while the loop runs): a contended
-   event loop must degrade gracefully - the ledger never advances on
-   ticks that eventually succeed, a live worker is never isolated, and
-   the beat-gap bound holds modulo the observed starvation.
+4. Event-loop CPU contention. Under sustained event-loop contention where
+   every tick still succeeds, the failure counter must not advance, the live
+   worker must never self-isolate, and beat gaps must hold modulo the observed
+   scheduling lag.
 """
 
 import asyncio
@@ -49,7 +46,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
-from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the crash site under test is the spawner's own guard; the pin drives it through the real spawner.
+from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the crash site under test is the spawner's own guard; this test drives it through the real spawner.
     _make_sibling_spawner,
     _stamp_interrupt_origins,
 )
@@ -127,7 +124,7 @@ class _ScriptedConn:
     async def execute(self, _sql: str, *_args: object) -> str:
         self._calls += 1
         if self._fail_on_call and self._calls == self._fail_on_call:
-            raise asyncpg.PostgresConnectionError("chaos: mid-tick command lost")
+            raise asyncpg.PostgresConnectionError("simulated: mid-tick command lost")
         if self._stall:
             # The browned-out server: accepts the connection, answers
             # nothing. The tick's single command budget cuts this.
@@ -141,7 +138,7 @@ class _ScriptedConn:
         )
         self._calls += 1
         if self._fail_on_call and self._calls == self._fail_on_call:
-            raise asyncpg.PostgresConnectionError("chaos: mid-tick command lost")
+            raise asyncpg.PostgresConnectionError("simulated: mid-tick command lost")
         if self._stall:
             await asyncio.sleep(30)
         return {
@@ -247,7 +244,7 @@ class _ScriptedPool:
         self.acquires += 1
         shape = self._script.pop(0) if self._script else OK
         if shape == _ACQUIRE_ERROR:
-            raise asyncpg.PostgresConnectionError("chaos: instant connection blip")
+            raise asyncpg.PostgresConnectionError("simulated: instant connection blip")
         if shape == _ACQUIRE_TIMEOUT:
             # Burn the caller's whole acquire allowance: the caller
             # acquires with timeout=interval, so a sleep just past that
@@ -278,7 +275,7 @@ def _settings(max_heartbeat_failures: int = 5) -> WorkerSettings:
             "TASKQ_LOCK_LEASE": "18.0",
             "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
             "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
-            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
+            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # Must satisfy check_interval < warn_budget to prevent warning storms.
             "TASKQ_MAX_HEARTBEAT_FAILURES": str(max_heartbeat_failures),
             "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
             "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
@@ -290,10 +287,10 @@ def _deps(pool: _ScriptedPool, max_heartbeat_failures: int) -> MagicMock:
     deps = MagicMock(spec=WorkerDeps)
     deps.settings = _settings(max_heartbeat_failures)
     deps.heartbeat_pool = pool  # type: ignore[assignment]
-    # The real registry, not a Mock child: the tick's claim-loss reconcile
-    # probe reads active_jobs.held_ids()/queued_ids() as the renewal's
-    # exclusion array; a Mock child's return value poisons the probe and
-    # every beat dies an AttributeError death before its commit.
+    # The real registry, not a Mock child: the tick's claim-loss reconciliation
+    # query reads active_jobs.held_ids()/queued_ids() as the renewal's
+    # exclusion array; a Mock child's return value fails that query with
+    # AttributeError before commit.
     deps.active_jobs = ActiveJobRegistry()
     deps.disowned_jobs = set()
     deps.job_dml_window = JobDmlWindow()
@@ -346,12 +343,16 @@ async def _drive(
         heartbeat_loop(deps, _WORKER_ID, shutdown, cancel_controller=controller)
     )
     try:
-        deadline = asyncio.get_running_loop().time() + 30.0
-        while pool.acquires < pool.script_length and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.005)
+        await wait_for_condition(
+            lambda: pool.acquires >= pool.script_length or shutdown.is_set(),
+            description="scripted heartbeat ticks to execute",
+            timeout=30.0,
+            poll_interval=0.005,
+        )
         # One settle beat: the final scripted tick's ledger decision and
         # its commit record land inside the same tick.
-        await asyncio.sleep(2.5 * _I)
+        if not shutdown.is_set():
+            await asyncio.sleep(2.5 * _I)
     finally:
         shutdown.set()
         with contextlib.suppress(asyncio.CancelledError):
@@ -366,7 +367,7 @@ def _gaps(commits: list[float]) -> list[float]:
     return [b - a for a, b in pairwise(commits)]
 
 
-# ── 1. The beat-gap bound under adversarial scheduling ──────────────────
+# ── 1. Beat-gap bounds across failure and recovery transitions ──────────
 
 
 def _recovery_gap(commits: list[float]) -> float:
@@ -378,6 +379,7 @@ def _recovery_gap(commits: list[float]) -> float:
     return gaps[0]
 
 
+@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap and 0.705s prompt-retry recovery bounds (80ms jitter budget).
 @pytest.mark.parametrize(
     ("shape", "fast"),
     [
@@ -403,7 +405,7 @@ async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, f
     deps = await _drive(pool, controller=controller)
 
     assert len(pool.commits) >= 3, (
-        f"attack broken: expected 3 good beats, got {len(pool.commits)} (commits={pool.commits})"
+        f"expected at least 3 good beats, got {len(pool.commits)} (commits={pool.commits})"
     )
     commits = pool.commits[:3]
     starts = pool.starts[:4]
@@ -413,7 +415,7 @@ async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, f
     cycle_bound = _I + 2 * _C + _EPS
     cycle_gaps = _gaps(starts)
     assert max(cycle_gaps) <= cycle_bound, (
-        f"RED ({shape}): a tick cycle gap of {max(cycle_gaps):.3f}s exceeded the "
+        f"[{shape}] tick cycle gap of {max(cycle_gaps):.3f}s exceeded the "
         f"lease arithmetic's worst beat gap {_I + 2 * _C}s "
         f"(cycle gaps={cycle_gaps!r}) - the renewal gate's floor no longer "
         "covers what the loop can actually gap"
@@ -423,7 +425,7 @@ async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, f
     # the next tick's start) plus one failed cycle.
     renewal_bound = 2 * (_I + _C) + _EPS
     assert max(gaps) <= renewal_bound, (
-        f"RED ({shape}): a renewal-to-renewal gap of {max(gaps):.3f}s exceeded "
+        f"[{shape}] renewal-to-renewal gap of {max(gaps):.3f}s exceeded "
         f"the enforced worst renewal span {2 * (_I + _C)}s (gaps={gaps!r}) - "
         "the lease is consumed faster between good renewals than the floor "
         "arithmetic accounts for"
@@ -431,7 +433,7 @@ async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, f
     if fast:
         recovery = _recovery_gap(pool.commits)
         assert recovery <= _RECOVERY_BOUND, (
-            f"RED ({shape}): the recovery beat landed {recovery:.3f}s after the "
+            f"[{shape}] recovery beat landed {recovery:.3f}s after the "
             f"last good beat, past the (1 + retry fraction) * interval promise "
             f"{_RECOVERY_BOUND:.3f}s (gaps={gaps!r}) - a failed tick is not a "
             "beat, it must not also consume the inter-beat wait"
@@ -441,6 +443,7 @@ async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, f
     )
 
 
+@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap bounds across an 11-tick failure chain (80ms jitter budget).
 async def test_a_failure_chain_holds_the_bound_at_every_link() -> None:
     """One run, every fail point in sequence, each followed by its
     recovery: every consecutive good-beat gap holds the bound."""
@@ -462,23 +465,26 @@ async def test_a_failure_chain_holds_the_bound_at_every_link() -> None:
     await _drive(pool, controller=controller)
 
     gaps = _gaps(pool.commits[:7])
-    assert len(gaps) == 6, f"attack broken: the chain did not all run ({gaps!r})"
+    assert len(gaps) == 6, (
+        f"expected 6 renewal gaps across the failure chain, got {len(gaps)} ({gaps!r})"
+    )
     cycle_gaps = _gaps(pool.starts[:11])
     worst_cycle = max(cycle_gaps)
     assert worst_cycle <= _I + 2 * _C + _EPS, (
-        f"RED: in the failure chain a tick cycle gap of {worst_cycle:.3f}s "
+        f"failure chain tick cycle gap of {worst_cycle:.3f}s "
         f"exceeded the worst beat gap {_I + 2 * _C}s "
-        f"(cycle gaps={cycle_gaps!r}) - the bound must hold at EVERY link, "
+        f"(cycle gaps={cycle_gaps!r}) - the bound must hold at every link, "
         "not on average"
     )
     worst_renewal = max(gaps)
     assert worst_renewal <= 2 * (_I + _C) + _EPS, (
-        f"RED: in the failure chain a renewal-to-renewal gap of "
+        f"failure chain renewal-to-renewal gap of "
         f"{worst_renewal:.3f}s exceeded the enforced worst renewal span "
         f"{2 * (_I + _C)}s (gaps={gaps!r})"
     )
 
 
+@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap bounds across consecutive fast failures (80ms jitter budget).
 async def test_consecutive_fast_failures_still_hold_the_bound() -> None:
     """Two consecutive fast failed ticks between good beats: the failed
     cycles stack, the bound must still hold across the whole outage."""
@@ -488,16 +494,18 @@ async def test_consecutive_fast_failures_still_hold_the_bound() -> None:
     await _drive(pool, controller=controller)
 
     gaps = _gaps(pool.commits[:3])
-    assert len(gaps) == 2, f"attack broken: the scenario did not all run ({gaps!r})"
+    assert len(gaps) == 2, (
+        f"expected 2 renewal gaps across consecutive fast failures, got {len(gaps)} ({gaps!r})"
+    )
     cycle_gaps = _gaps(pool.starts[:5])
     worst_cycle = max(cycle_gaps)
     assert worst_cycle <= _I + 2 * _C + _EPS, (
-        f"RED: two consecutive fast failures cycled {worst_cycle:.3f}s past "
+        f"two consecutive fast failures cycled {worst_cycle:.3f}s past "
         f"the worst beat gap {_I + 2 * _C}s (cycle gaps={cycle_gaps!r})"
     )
     worst = max(gaps)
     assert worst <= 2 * (_I + _C) + _EPS, (
-        f"RED: two consecutive fast failures gapped {worst:.3f}s past the "
+        f"two consecutive fast failures gapped {worst:.3f}s past the "
         f"enforced worst renewal span {2 * (_I + _C)}s (gaps={gaps!r})"
     )
 
@@ -514,11 +522,11 @@ async def test_the_prompt_retry_counts_a_blip_exactly_once() -> None:
     pool = _ScriptedPool(pool_script)
     deps = await _drive(pool)
 
-    assert pool.acquires >= 3, f"attack broken: the script did not run out ({pool.acquires})"
-    assert len(pool.commits) >= 2, "attack broken: the recovery beat never committed"
+    assert pool.acquires >= 3, f"expected at least 3 scripted acquires, got {pool.acquires}"
+    assert len(pool.commits) >= 2, "expected recovery beat to commit"
     assert deps.heartbeat_failures == 0, (
-        "RED: the prompt retry double-counted the blip - the failed tick "
-        "incremented AND its retry left the counter non-zero, so repeated "
+        "prompt retry double-counted the blip - the failed tick "
+        "incremented and its retry left the counter non-zero, so repeated "
         "blips would consume the isolate budget twice as fast as documented"
     )
 
@@ -534,15 +542,16 @@ async def test_post_tx_failures_count_toward_the_isolate_threshold() -> None:
     await _drive(pool, max_heartbeat_failures=2, controller=controller, isolate_sink=isolate_sink)
 
     assert isolate_sink, (
-        "RED: post-tx drain failures never reached the isolate threshold - "
+        "post-tx drain failures never reached the isolate threshold - "
         "the ledger missed the last failure point before the wait block"
     )
     assert isolate_sink[0] == 3, (
-        f"RED: post-tx failures isolated at tick {isolate_sink[0]}, the "
-        "documented tick is 3 (the (F+1)-th consecutive failure)"
+        f"post-tx failures isolated at tick {isolate_sink[0]}, "
+        "expected tick 3 (the (F+1)-th consecutive failure)"
     )
 
 
+@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock renewal span across a max-cost brownout tick (80ms jitter budget).
 async def test_a_max_cost_brownout_tick_holds_the_renewal_span() -> None:
     """The compound-brownout blip - a stalled-but-successful acquire, a
     budget-cut command sequence, a teardown close that stalls to its
@@ -554,19 +563,19 @@ async def test_a_max_cost_brownout_tick_holds_the_renewal_span() -> None:
     pool = _ScriptedPool(pool_script)
     await _drive(pool)
 
-    assert len(pool.commits) >= 2, "attack broken: the recovery beat never committed"
+    assert len(pool.commits) >= 2, "expected recovery beat to commit"
     renewal_gap = pool.commits[1] - pool.commits[0]
     assert renewal_gap <= 2 * (_I + _C) + _EPS, (
-        f"RED: one max-cost brownout tick gapped the renewals "
+        f"one max-cost brownout tick gapped renewals by "
         f"{renewal_gap:.3f}s - past the enforced worst renewal span "
         f"{2 * (_I + _C)}s (the last good beat's tail + the blip's own "
-        "acquire + budget + teardown). The teardown's bounded close is "
-        "burning a SECOND command budget after the sequence's budget "
-        "remainder: the enforced per-tick cost exceeds what the lease "
-        "arithmetic's worst-beat-gap term sizes."
+        "acquire + budget + teardown). The teardown's bounded close must "
+        "share the tick's remaining command budget instead of consuming a "
+        "second full command timeout."
     )
 
 
+@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock cascade duration against the validator floor (80ms jitter budget).
 async def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
     """F+1 max-cost failed ticks (the validator's own worst cascade, each
     term enforced) from the last good renewal: the isolate decision must
@@ -588,9 +597,9 @@ async def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
     )
     del deps
 
-    assert isolate_sink, "attack broken: the max-cost cascade never isolated"
+    assert isolate_sink, "max-cost cascade never triggered isolation"
     assert isolate_sink[0] == max_failures + 2, (
-        f"RED: the cascade isolated at tick {isolate_sink[0]}; with the seed "
+        f"cascade isolated at tick {isolate_sink[0]}; with the seed "
         f"beat first, the (F+1)-th = {max_failures + 1} consecutive failure "
         f"is tick {max_failures + 2}"
     )
@@ -601,16 +610,12 @@ async def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
     # (acquire + one budget, the sequence and its teardown sharing it).
     floor = max(_I, _C) + (max_failures + 1) * (_I + _C)
     assert cascade <= floor + _EPS, (
-        f"RED: the observed max-cost cascade took {cascade:.3f}s from the "
+        f"observed max-cost cascade took {cascade:.3f}s from the "
         f"last good renewal to the isolate decision, past the settings "
         f"validator's own floor {floor:.3f}s - the validator accepts a "
-        "lease equal to this floor, so the lease can expire BEFORE the "
-        "worker isolates and the reclaim sweep steals a live worker's "
-        "rows. The un-accounted span is the last good beat's tail (its "
-        "cadence sleep from the renewal point to the next tick's start) "
-        "and the teardown close's second command budget - the close must "
-        "share the tick budget's remainder with the rollback, and the "
-        "floor must count the tail."
+        "lease equal to this floor, so the lease could expire before the "
+        "worker isolates and the reclaim sweep could steal a live worker's "
+        "rows."
     )
 
 
@@ -651,11 +656,13 @@ async def test_a_wake_storm_never_advances_the_ledger() -> None:
             await asyncio.wait_for(storm, timeout=5.0)
         hb_mod.isolate_self = saved  # type: ignore[method-assign]
 
-    assert not isolate_sink, "RED: a wake storm isolated a healthy worker"
+    assert not isolate_sink, "wake storm isolated a healthy worker"
     assert deps.heartbeat_failures == 0, (
-        "RED: a wake storm advanced the failure ledger without any failed tick"
+        "wake storm advanced the failure ledger without any failed tick"
     )
-    assert pool.acquires >= 5, "attack broken: the storm scenario did not tick"
+    assert pool.acquires >= 5, (
+        f"expected at least 5 heartbeat ticks during wake storm, got {pool.acquires}"
+    )
 
 
 # ── 3. The isolate cadence against the validator's own floor math ────────
@@ -699,6 +706,7 @@ async def _pg_setup(pg_dsn: str, overrides: dict[str, str]) -> tuple[object, Wor
 
 
 @pytest.mark.integration
+@pytest.mark.load_sensitive  # Why: races real wall-clock isolation cascade against a 2.3s Postgres lock lease at the exact validator floor.
 async def test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease(
     pg_dsn: str,
 ) -> None:
@@ -735,7 +743,7 @@ async def test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease
             def acquire(self, *, timeout: float | None = None) -> object:
                 del timeout
                 self.acquires += 1
-                raise asyncpg.PostgresConnectionError("chaos: PG is gone")
+                raise asyncpg.PostgresConnectionError("simulated: PG is unavailable")
 
             async def close(self) -> None:
                 return None
@@ -780,27 +788,26 @@ async def test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease
             hb_mod.isolate_self = real_isolate  # type: ignore[method-assign]
 
         assert dead_pool.acquires == _PG_F + 1, (
-            f"RED: the isolate decision fired after {dead_pool.acquires} failed "
-            f"ticks, the documented cadence is exactly the (F+1)-th = "
-            f"{_PG_F + 1}"
+            f"isolate decision fired after {dead_pool.acquires} failed "
+            f"ticks, expected exactly the (F+1)-th = {_PG_F + 1}"
         )
         elapsed = float(observed["elapsed"])
         floor = max(_PG_I, _PG_C) + (_PG_F + 1) * (_PG_I + _PG_C)
         assert elapsed <= floor + 0.5, (
-            f"RED: the cascade took {elapsed:.3f}s to reach the isolate "
+            f"cascade took {elapsed:.3f}s to reach the isolate "
             f"decision, past the settings validator's own floor math "
             f"({floor}s) + scheduling slack - the observed cascade no longer "
             "fits the invariant the validator enforces"
         )
         row = observed_row
-        assert row is not None, "attack broken: the spy never read the row"
+        assert row is not None, "isolate spy never captured the job row"
         assert row["status"] == "running", (
-            f"RED: at the isolate decision the job was {row['status']!r} - a "
+            f"at the isolate decision the job was {row['status']!r} - a "
             "reclaim beat the cascade to the lease, the worker never got the "
             "chance to hand its own rows back"
         )
         assert row["lease_valid"], (
-            "RED: the lease had already expired at the isolate decision - the "
+            "lease had already expired at the isolate decision - the "
             "cascade's wall clock exceeded the lease the validator sizes at "
             "max(interval, command_timeout) + (F+1) * (interval + command_timeout)"
         )
@@ -811,7 +818,7 @@ async def test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease
                 f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608
                 job_id,
             )
-        assert final == "pending", f"RED: after isolate_self the re-pend arm left the job {final!r}"
+        assert final == "pending", f"after isolate_self the re-pend arm left the job {final!r}"
     finally:
         await stack.aclose()  # type: ignore[attr-defined]
 
@@ -867,10 +874,9 @@ async def test_a_crash_racing_fresh_claims_never_phantom_cancels(gate_at: str) -
             # Only the racing claim is parked: until the test's chosen
             # instant in the stamp window, then a scheduling breath, then
             # the real registration. The pre-registered job passes through.
-            # (The signature mirrors ActiveJobRegistry.register's
-            # (job_id, task, ctx) - a gate with the wrong arity kills the
-            # consumer at registration and the probe degenerates to
-            # asserting nothing, the vacuous-pin trap.)
+            # The signature mirrors ActiveJobRegistry.register's
+            # (job_id, task, ctx) so a mismatched arity cannot fail consumer
+            # registration and make the test pass vacuously.
             if job_id == racing.id:
                 await claim_gate.wait()
                 await asyncio.sleep(0)
@@ -934,7 +940,7 @@ async def test_a_crash_racing_fresh_claims_never_phantom_cancels(gate_at: str) -
         cancelled = list(backend.mark_cancelled_calls)  # type: ignore[union-attr]
         interrupted = list(backend.mark_interrupted_calls)  # type: ignore[union-attr]
         assert not cancelled, (
-            f"RED iter {i} ({gate_at}): a claim racing the crash terminalised "
+            f"iter {i} ({gate_at}): a claim racing the crash terminalised "
             f"as a cancel - a phantom operator cancel no operator issued "
             f"({cancelled!r})"
         )
@@ -942,21 +948,21 @@ async def test_a_crash_racing_fresh_claims_never_phantom_cancels(gate_at: str) -
             its_cancels = [c for c in cancelled if c["job_id"] == target.id]  # type: ignore[union-attr]
             its_interrupts = [c for c in interrupted if c["job_id"] == target.id]  # type: ignore[union-attr]
             assert not its_cancels, (
-                f"RED iter {i} ({gate_at}): job {target.id} terminalised as a "
+                f"iter {i} ({gate_at}): job {target.id} terminalised as a "
                 "cancel - a phantom operator cancel no operator issued"
             )
             assert len(its_interrupts) <= 1, (
-                f"RED iter {i} ({gate_at}): job {target.id} wrote more than "
+                f"iter {i} ({gate_at}): job {target.id} wrote more than "
                 "one interrupt - not exactly one legal state"
             )
             if registry.get(target.id) is not None:
                 assert its_interrupts, (
-                    f"RED iter {i} ({gate_at}): job {target.id} was registered "
+                    f"iter {i} ({gate_at}): job {target.id} was registered "
                     "when the crash tore the group down but was never released "
                     "to the fleet - a lost interrupt"
                 )
         assert interrupted, (
-            f"RED iter {i} ({gate_at}): no job was released to the fleet - "
+            f"iter {i} ({gate_at}): no job was released to the fleet - "
             "the pre-registered job's interrupt was lost"
         )
 
@@ -994,6 +1000,7 @@ async def _spin_contended(seconds: float, stop: asyncio.Event) -> None:
         await asyncio.sleep(0.005)
 
 
+@pytest.mark.load_sensitive  # Why: asserts real wall-clock beat-gap bound modulo measured event-loop lag under synthetic CPU contention.
 async def test_starvation_never_isolates_a_live_worker_and_degrades_gracefully() -> None:
     """Under CI-like CPU contention (busy-loop neighbors spinning through
     the whole run) every heartbeat tick still SUCCEEDS: the ledger never
@@ -1044,21 +1051,21 @@ async def test_starvation_never_isolates_a_live_worker_and_degrades_gracefully()
         hb_mod.isolate_self = saved  # type: ignore[method-assign]
 
     assert not isolate_sink, (
-        "RED: CPU starvation isolated a LIVE worker - every tick succeeded, "
+        "CPU starvation isolated a live worker - every tick succeeded, "
         "the ledger must never have reached the isolate threshold"
     )
     assert deps.heartbeat_failures == 0, (
-        "RED: starvation advanced the failure ledger though every tick "
+        "starvation advanced the failure ledger though every tick "
         "eventually succeeded - slow beats are not failed beats"
     )
     assert len(pool.commits) >= 4, (
-        f"attack broken: the contended loop only landed {len(pool.commits)} "
+        f"contended loop only landed {len(pool.commits)} "
         "good beats - it starved outright instead of degrading gracefully"
     )
     worst_stall = max(stalls) if stalls else 0.0
     worst_gap = max(_gaps(pool.commits))
     assert worst_gap <= _I + 2 * _C + worst_stall + _EPS, (
-        f"RED: under starvation a beat gap of {worst_gap:.3f}s exceeded the "
+        f"under starvation a beat gap of {worst_gap:.3f}s exceeded the "
         f"worst beat gap {_I + 2 * _C}s plus the observed worst event-loop "
         f"stall {worst_stall:.3f}s - the loop's own arithmetic, not the "
         "neighbor's contention, broke the bound"

@@ -63,9 +63,11 @@ from taskq.client._capacity import (
     ActorCapacityCache,
 )
 from taskq.client._handle import JobHandle
+from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 from taskq.exceptions import (
     BatchIdExistsError,
     BatchMaxPendingExceededError,
+    ConcurrentConnectionError,
     PartialBatchError,
     SchemaNotMigratedError,
     SubEnqueueError,
@@ -281,7 +283,7 @@ class SubJobEnqueuer:
         actor_ref: ActorRef[P, R],
         payload: P,
         *,
-        connection: asyncpg.Connection | None = None,
+        connection: ConnLike | None = None,
         allow_unregistered: bool = False,
         scheduled_at: datetime | None = None,
         priority: int | None = None,
@@ -438,7 +440,7 @@ class SubJobEnqueuer:
 
     def _resolve_connection(
         self,
-        connection: asyncpg.Connection | None,
+        connection: ConnLike | None,
     ) -> tuple[ConnLike | None, bool]:
         """Resolve the connection for one write.
 
@@ -469,7 +471,7 @@ class SubJobEnqueuer:
     async def _do_enqueue(
         self,
         args: EnqueueArgs,
-        connection: asyncpg.Connection | None,
+        connection: ConnLike | None,
     ) -> JobRow:
         conn, in_transaction = self._resolve_connection(connection)
 
@@ -477,7 +479,13 @@ class SubJobEnqueuer:
             if in_transaction and self._backend.supports_transactional_simulation:
                 self._pending_buffer.append(args)
                 return self._synthesize_row(args)
-            row = await self._backend.enqueue_with_conn(conn, args)
+            # One in-flight write per connection: the slot/transaction
+            # connection is shared with the consumer's own writes, and an
+            # overlap surfaces as a raw asyncpg InterfaceError that can
+            # strand the transaction. The buffered in-memory arm above
+            # never touches the connection and skips the guard.
+            async with _guard_caller_conn(conn, refuse=ConcurrentConnectionError):
+                row = await self._backend.enqueue_with_conn(conn, args)
             if in_transaction:
                 self._loop_enqueue_args.append(args)
             return row
@@ -500,7 +508,7 @@ class SubJobEnqueuer:
         items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
-        connection: asyncpg.Connection | None = None,
+        connection: ConnLike | None = None,
     ) -> list[JobHandle[R]]:
         """Enqueue a batch of sub-jobs sharing a single ``batch_id``.
 
@@ -589,37 +597,41 @@ class SubJobEnqueuer:
                     for args, item in zip(args_list, items, strict=True)
                 ]
 
-            try:
-                rows = await self._backend.enqueue_batch(args_list, connection=conn)
-            except BatchMaxPendingExceededError as exc:
-                # Why convert here: the backend's per-actor partition
-                # admission refuses the over-cap actors' items after the
-                # within-cap actors' items are inserted, and this method's
-                # no-connection fallback already surfaces per-item
-                # failures as PartialBatchError (succeeded count + failed
-                # indices + per-failure exceptions). The connection arm
-                # must speak the same error contract or actor code would
-                # need connection-mode-dependent handling for the same
-                # operation.
-                refusal_by_actor = {r.actor: r for r in exc.refusals}
-                failed_items: list[tuple[int, Exception]] = [
-                    (i, refusal_by_actor[item.actor_ref.name])
-                    for i, item in enumerate(items)
-                    if item.actor_ref.name in refusal_by_actor
-                ]
-                if in_transaction:
-                    # Track only the admitted items: the refused ones were
-                    # never inserted on this connection, so a rollback
-                    # re-enqueue (drain_for_re_enqueue) must not carry them
-                    # as if they had been.
-                    self._loop_enqueue_args.extend(
-                        a for a in args_list if a.actor not in refusal_by_actor
-                    )
-                raise PartialBatchError(
-                    succeeded_count=exc.admitted_count,
-                    failed_items=failed_items,
-                    total=len(items),
-                ) from exc
+            # One in-flight write per connection — see _do_enqueue. The
+            # buffered in-memory arm above never touches the connection
+            # and skips the guard.
+            async with _guard_caller_conn(conn, refuse=ConcurrentConnectionError):
+                try:
+                    rows = await self._backend.enqueue_batch(args_list, connection=conn)
+                except BatchMaxPendingExceededError as exc:
+                    # Why convert here: the backend's per-actor partition
+                    # admission refuses the over-cap actors' items after the
+                    # within-cap actors' items are inserted, and this method's
+                    # no-connection fallback already surfaces per-item
+                    # failures as PartialBatchError (succeeded count + failed
+                    # indices + per-failure exceptions). The connection arm
+                    # must speak the same error contract or actor code would
+                    # need connection-mode-dependent handling for the same
+                    # operation.
+                    refusal_by_actor = {r.actor: r for r in exc.refusals}
+                    failed_items: list[tuple[int, Exception]] = [
+                        (i, refusal_by_actor[item.actor_ref.name])
+                        for i, item in enumerate(items)
+                        if item.actor_ref.name in refusal_by_actor
+                    ]
+                    if in_transaction:
+                        # Track only the admitted items: the refused ones were
+                        # never inserted on this connection, so a rollback
+                        # re-enqueue (drain_for_re_enqueue) must not carry them
+                        # as if they had been.
+                        self._loop_enqueue_args.extend(
+                            a for a in args_list if a.actor not in refusal_by_actor
+                        )
+                    raise PartialBatchError(
+                        succeeded_count=exc.admitted_count,
+                        failed_items=failed_items,
+                        total=len(items),
+                    ) from exc
             if in_transaction:
                 self._loop_enqueue_args.extend(args_list)
             handles: list[JobHandle[R]] = []

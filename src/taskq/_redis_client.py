@@ -58,19 +58,29 @@ which would turn that bounded ~126s into an unbounded hang with the
 fail-closed classification never reached. Pinning the value makes the
 bound structural instead of inherited.
 
-These are defaults, not policy: caller-supplied clients (``redis_client=``,
-``redis_client_factory=``/``WorkerConnections.redis_client_factory``, the
-credential-provider factories in ``taskq.auth``) are the caller's to build
-— see the note in ``docs/guides/managed-identities.md`` for the kwargs an
-Azure deployment should set on its own factory-built clients.
+These are defaults, not policy: :func:`build_redis_resilience_kwargs` is
+shared by both :func:`build_redis_client` and
+:func:`taskq.auth.make_redis_client_factory`, so TaskQ-built static and
+credential-provider Redis clients carry the same timeouts, keepalive,
+health checks, retry policy, and optional RESP protocol version. Only
+caller-supplied ``redis_client=`` instances and custom non-TaskQ
+``redis_client_factory=`` callables bypass these defaults — see
+``docs/guides/managed-identities.md`` for the kwargs a custom factory
+should set on its own clients.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Final, Literal
 from urllib.parse import urlparse
 
 from taskq._forkguard import guarded_redis_connection_class
+
+type RedisProtocol = Literal[2, 3]
+"""Supported Redis wire protocol versions (RESP2 or RESP3)."""
+
+VALID_REDIS_PROTOCOLS: Final[frozenset[int]] = frozenset({2, 3})
+"""Closed set of accepted Redis RESP protocol versions."""
 
 HEALTH_CHECK_INTERVAL_SECS: float = 30.0
 """Idle seconds before a TaskQ-built client health-checks a connection."""
@@ -121,43 +131,74 @@ unavailability.
 """
 
 
-def build_redis_client(url: str, *, decode_responses: bool = False) -> Any:
-    """Build the one redis client shape every TaskQ-internal surface uses.
+def validate_redis_protocol(protocol: object) -> RedisProtocol | None:
+    """Validate an optional Redis RESP wire protocol version.
 
-    ``redis.asyncio.from_url`` over *url* with the scheme-appropriate
-    fork-guard connection class (``rediss://`` gets a guarded
-    ``SSLConnection``, ``unix://`` a guarded
-    ``UnixDomainSocketConnection``, ``redis://`` the guarded plaintext
-    ``Connection`` — redis-py lets a caller-supplied ``connection_class=``
-    overwrite its own scheme detection, so the guard must resolve the
-    scheme itself; a forked child's command write is refused before a byte
-    reaches the inherited socket) plus the resilience defaults: health
-    checks every 30s of idleness, TCP keepalive on TCP URLs (omitted for
-    ``unix://``, whose connection class rejects the TCP-only option), a
-    1-attempt exponential-backoff retry for connection errors and socket
-    timeouts (see ``RETRY_RETRIES`` for why one), and a 5s
-    ``socket_timeout`` pinned to redis-py 8.x's asyncio default (a
-    bound-pin — see the module docstring for why the fail-closed wall
-    depends on it).
-
-    A fresh ``Retry`` instance is built per call: ``Retry``/backoff objects
-    carry per-attempt state and must never be shared between clients.
-
-    ``decode_responses`` keeps every construction site's explicit bytes mode
-    (raw bytes are safer for binary payloads and cluster-safe across
-    shards); the admin UI passes ``False`` explicitly as before.
+    Accepts ``None`` (use the URL's ``?protocol=`` parameter or redis-py's
+    default), ``2`` (RESP2), or ``3`` (RESP3). Rejects booleans, floats,
+    strings, and integers outside ``{2, 3}`` with :class:`ValueError`.
     """
-    # Call-time import: the [redis] extra is optional at the module level,
-    # the same discipline every other construction site follows.
-    from redis.asyncio import from_url
-    from redis.asyncio.retry import Retry
-    from redis.backoff import ExponentialBackoff
-    from redis.exceptions import ConnectionError as RedisConnectionError
-    from redis.exceptions import TimeoutError as RedisTimeoutError
+    if protocol is None:
+        return None
+    if isinstance(protocol, bool) or not isinstance(protocol, int):
+        raise ValueError(
+            f"redis protocol must be 2, 3, or None, got {protocol!r} ({type(protocol).__name__})"
+        )
+    if protocol == 2:
+        return 2
+    if protocol == 3:
+        return 3
+    raise ValueError(
+        f"redis protocol must be one of {sorted(VALID_REDIS_PROTOCOLS)}, got {protocol!r}"
+    )
+
+
+def _redis_import_error(exc: ImportError) -> ImportError:
+    """The single ``[redis]``-missing answer every TaskQ builder gives.
+
+    The raise site chains the underlying ``ModuleNotFoundError`` with
+    ``from exc``, so the traceback still names the module that failed;
+    only the message gains the install hint a bare import error lacks.
+    """
+    return ImportError(
+        "Redis support is configured but the [redis] extra is not installed. "
+        "Install it with: pip install 'taskq-py[redis]'"
+    )
+
+
+def build_redis_resilience_kwargs(
+    url: str,
+    *,
+    protocol: int | None = None,
+) -> dict[str, Any]:
+    """Build fresh per-call resilience kwargs shared by TaskQ Redis builders.
+
+    Validates *protocol* eagerly before importing ``redis`` so malformed
+    configuration fails fast. Each call constructs a fresh ``Retry`` and
+    ``retry_on_error`` list because retry/backoff instances carry per-attempt
+    state and must never be shared across clients.
+
+    ``socket_keepalive=True`` is included for TCP URLs and omitted for
+    ``unix://`` URLs, whose connection class rejects TCP-only socket options.
+    ``protocol`` is included only when *protocol* is not ``None`` so URL
+    ``?protocol=`` query parameters and redis-py defaults remain intact when
+    unset.
+    """
+    validated = validate_redis_protocol(protocol)
+
+    # Call-time imports: the [redis] extra is optional at module scope, and
+    # a missing extra raises with the install hint rather than a bare
+    # ModuleNotFoundError (the one message every TaskQ Redis construction
+    # site answers with).
+    try:
+        from redis.asyncio.retry import Retry
+        from redis.backoff import ExponentialBackoff
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+    except ImportError as exc:
+        raise _redis_import_error(exc) from exc
 
     kwargs: dict[str, Any] = {
-        "decode_responses": decode_responses,
-        "connection_class": guarded_redis_connection_class(url),
         "health_check_interval": HEALTH_CHECK_INTERVAL_SECS,
         "socket_timeout": SOCKET_TIMEOUT_SECS,
         "socket_connect_timeout": SOCKET_CONNECT_TIMEOUT_SECS,
@@ -171,4 +212,47 @@ def build_redis_client(url: str, *, decode_responses: bool = False) -> Any:
     # a TCP stream and its class rejects the kwarg at instantiation.
     if urlparse(url).scheme != "unix":
         kwargs["socket_keepalive"] = True
+    if validated is not None:
+        kwargs["protocol"] = validated
+    return kwargs
+
+
+def build_redis_client(
+    url: str,
+    *,
+    decode_responses: bool = False,
+    protocol: int | None = None,
+) -> Any:
+    """Build the one redis client shape every TaskQ-internal surface uses.
+
+    ``redis.asyncio.from_url`` over *url* with the scheme-appropriate
+    fork-guard connection class (``rediss://`` gets a guarded
+    ``SSLConnection``, ``unix://`` a guarded
+    ``UnixDomainSocketConnection``, ``redis://`` the guarded plaintext
+    ``Connection`` — redis-py lets a caller-supplied ``connection_class=``
+    overwrite its own scheme detection, so the guard must resolve the
+    scheme itself; a forked child's command write is refused before a byte
+    reaches the inherited socket) plus the shared resilience defaults from
+    :func:`build_redis_resilience_kwargs`.
+
+    ``protocol`` optionally pins the Redis wire protocol (``2`` for RESP2,
+    ``3`` for RESP3). Leaving it ``None`` omits the kwarg so redis-py's
+    default or an explicit ``?protocol=`` query parameter in *url* applies.
+
+    ``decode_responses`` keeps every construction site's explicit bytes mode
+    (raw bytes are safer for binary payloads and cluster-safe across
+    shards); the admin UI passes ``False`` explicitly as before.
+    """
+    kwargs = build_redis_resilience_kwargs(url, protocol=protocol)
+    # Call-time import: the [redis] extra is optional at the module level,
+    # the same discipline every other construction site follows, and a
+    # missing extra raises with the install hint rather than a bare
+    # ModuleNotFoundError.
+    try:
+        from redis.asyncio import from_url
+    except ImportError as exc:
+        raise _redis_import_error(exc) from exc
+
+    kwargs["decode_responses"] = decode_responses
+    kwargs["connection_class"] = guarded_redis_connection_class(url)
     return from_url(url, **kwargs)

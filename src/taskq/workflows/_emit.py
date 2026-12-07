@@ -83,6 +83,7 @@ import structlog
 from taskq._ids import new_uuid
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import JobId
+from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the client enqueue surfaces so cross-surface overlap is refused too.
 from taskq.constants import wake_channel, wf_emit_capacity_channel
 from taskq.obs import get_logger, get_meter
 from taskq.workflows._fork import FORK_CHUNK
@@ -692,7 +693,6 @@ type _PoolTarget = tuple[str, int]
 POOL_TARGET_ACQUIRE_TIMEOUT_S: Final[float] = 1.0
 _POOL_TARGET_MAX_ENTRIES: Final[int] = 128
 _POOL_TARGETS: dict[int, tuple[object, _PoolTarget]] = {}
-_ACTIVE_CALLER_CONNS: set[int] = set()
 
 
 def _refuse_caller_transaction(message: str) -> Exception:
@@ -704,18 +704,16 @@ def _refuse_caller_transaction(message: str) -> Exception:
 
 @asynccontextmanager
 async def caller_conn_guard(conn: ConnLike) -> AsyncGenerator[None, None]:
-    """Reject overlapping caller-owned emit/cursor calls on the same connection."""
-    key = id(conn)
-    if key in _ACTIVE_CALLER_CONNS:
-        raise _refuse_caller_transaction(
-            "conn= is already carrying another caller-owned emit or cursor call; "
-            "give each concurrent unit of work its own connection."
-        )
-    _ACTIVE_CALLER_CONNS.add(key)
-    try:
+    """Reject overlapping caller-owned emit/cursor calls on the same connection.
+
+    The in-flight registry itself is shared with the transactional-enqueue
+    surfaces (``taskq.connections._guard_caller_conn``) so an enqueue and
+    an emit racing on one connection are refused the same way as two
+    emits; this wrapper keeps the workflow surface's
+    ``EmitTransactionError`` contract.
+    """
+    async with _guard_caller_conn(conn, refuse=_refuse_caller_transaction):
         yield
-    finally:
-        _ACTIVE_CALLER_CONNS.discard(key)
 
 
 def _prune_closed_pool_targets() -> None:

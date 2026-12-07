@@ -548,3 +548,259 @@ class TestSamlSpX509Cert:
         sp = _build_settings(config)["sp"]
 
         assert "x509cert" not in sp
+
+
+# ── Redis RESP protocol wiring across all production consumers ─────────
+
+
+class _Pg18Conn:
+    def get_server_version(self) -> Any:
+        return SimpleNamespace(major=18, minor=6, micro=0)
+
+    async def fetchval(self, _query: str) -> int:
+        return 180006
+
+    async def execute(self, _query: str) -> str:
+        return "OK"
+
+
+class _Pg18Pool:
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        conn = _Pg18Conn()
+
+        class _Ctx:
+            async def __aenter__(self) -> _Pg18Conn:
+                return conn
+
+            async def __aexit__(self, *exc_info: object) -> None:
+                return None
+
+        return _Ctx()
+
+    async def release(self, _conn: object, **_kwargs: object) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+def _stub_redis_initialize(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Keep real ``build_redis_client`` while turning ``initialize()`` into a no-op."""
+    import taskq._redis_client as redis_client_mod
+
+    real_build = redis_client_mod.build_redis_client
+    built: list[Any] = []
+
+    def _recording_build(
+        url: str,
+        *,
+        decode_responses: bool = False,
+        protocol: int | None = None,
+    ) -> Any:
+        client = real_build(url, decode_responses=decode_responses, protocol=protocol)
+
+        async def _noop_initialize() -> Any:
+            return client
+
+        client.initialize = _noop_initialize
+        built.append(client)
+        return client
+
+    monkeypatch.setattr(redis_client_mod, "build_redis_client", _recording_build)
+    return built
+
+
+class TestRedisProtocolWiring:
+    """``TASKQ_REDIS_PROTOCOL`` reaches every TaskQ-internal Redis builder."""
+
+    async def test_open_worker_deps_passes_redis_protocol(self) -> None:
+        from taskq.connections import WorkerConnections
+        from taskq.worker.deps import open_worker_deps
+
+        pool = _Pg18Pool()
+        conn = _Pg18Conn()
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": "postgresql://app@db.example:5432/taskq",
+                "TASKQ_REDIS_URL": "redis://localhost:6379/0",
+                "TASKQ_REDIS_PROTOCOL": "2",
+                "TASKQ_LEADER_ENABLED": "false",
+            }
+        )
+        conns = WorkerConnections(
+            dispatcher_pool=pool,  # type: ignore[arg-type]
+            heartbeat_pool=pool,  # type: ignore[arg-type]
+            worker_pool=pool,  # type: ignore[arg-type]
+            notify_conn=conn,  # type: ignore[arg-type]
+        )
+
+        async with open_worker_deps(settings, connections=conns) as deps:
+            assert deps.redis_client is not None
+            assert deps.redis_client.connection_pool.make_connection().protocol == 2
+
+    async def test_ratelimit_get_redis_pool_passes_redis_protocol(self) -> None:
+        from taskq.ratelimit._provider import get_redis_pool
+
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": "postgresql://app@db.example:5432/taskq",
+                "TASKQ_REDIS_URL": "redis://localhost:6379/0",
+                "TASKQ_REDIS_PROTOCOL": "2",
+            }
+        )
+        yielded: list[Any] = []
+        async for client in get_redis_pool(settings):
+            yielded.append(client)
+            assert client.connection_pool.make_connection().protocol == 2
+        assert len(yielded) == 1
+
+    async def test_jobs_client_open_redis_passes_redis_protocol(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from taskq.client._jobs import JobsClient
+
+        built = _stub_redis_initialize(monkeypatch)
+        settings = TaskQSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": "postgresql://app@db.example:5432/taskq",
+                "TASKQ_REDIS_URL": "redis://localhost:6379/0",
+                "TASKQ_REDIS_PROTOCOL": "2",
+            }
+        )
+        client = JobsClient(backend=MagicMock(), settings=settings)
+        try:
+            await client._open_redis(settings)
+            assert len(built) == 1
+            assert client._redis_client is not None
+            assert client._redis_client is built[0]
+            assert client._redis_client.connection_pool.make_connection().protocol == 2
+        finally:
+            await client.close()
+
+    async def test_taskq_client_env_cascade_and_explicit_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from taskq.client._taskq import TaskQ
+
+        async def _fake_create_pool(*_args: Any, **_kwargs: Any) -> _Pg18Pool:
+            return _Pg18Pool()
+
+        monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+        built = _stub_redis_initialize(monkeypatch)
+
+        monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "2")
+        async with TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            redis_url="redis://localhost:6379/0",
+        ):
+            assert len(built) == 1
+            assert built[-1].connection_pool.make_connection().protocol == 2
+
+        # Explicit constructor argument overrides the environment value.
+        monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "3")
+        async with TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            redis_url="redis://localhost:6379/0",
+            redis_protocol=2,
+        ):
+            assert len(built) == 2
+            assert built[-1].connection_pool.make_connection().protocol == 2
+
+    def test_taskq_client_rejects_invalid_redis_protocol_combinations(self) -> None:
+        from taskq.client._taskq import TaskQ
+
+        dsn = "postgresql://app@db.example:5432/taskq"
+
+        with pytest.raises(ValueError, match="requires 'redis_url'"):
+            TaskQ(dsn=dsn, redis_protocol=2)
+
+        with pytest.raises(ValueError, match="caller-owned 'redis_client'"):
+            TaskQ(dsn=dsn, redis_client=object(), redis_protocol=2)
+
+        with pytest.raises(ValueError, match="redis protocol"):
+            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=4)  # type: ignore[arg-type]  # Why: runtime-validation negative case; the parameter's static type rejects it by design.
+
+        with pytest.raises(ValueError, match="redis protocol"):
+            TaskQ(dsn=dsn, redis_url="redis://localhost:6379/0", redis_protocol=True)  # type: ignore[arg-type]  # Why: runtime-validation negative case; the parameter's static type rejects it by design.
+
+    async def test_taskq_without_redis_url_ignores_malformed_redis_protocol_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Redis-less TaskQ (dsn=, pool=, redis_client=, or pg_provider= without
+        redis_url=) must not validate TASKQ_REDIS_PROTOCOL from the environment."""
+        from taskq.auth import PgCredential
+        from taskq.client._taskq import TaskQ
+
+        async def _fake_create_pool(*_args: Any, **_kwargs: Any) -> _Pg18Pool:
+            return _Pg18Pool()
+
+        class _StubPgProvider:
+            async def get_pg_credential(self) -> PgCredential:
+                return PgCredential(password="tok")
+
+        monkeypatch.setattr(asyncpg, "create_pool", _fake_create_pool)
+        monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "not-an-int")
+
+        async with TaskQ(dsn="postgresql://app@db.example:5432/taskq"):
+            pass
+
+        async with TaskQ(pool=_Pg18Pool()):  # type: ignore[arg-type]
+            pass
+
+        async with TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            redis_client=_StubRedis(),
+        ):
+            pass
+
+        tq_provider = TaskQ(
+            dsn="postgresql://app@db.example:5432/taskq",
+            pg_provider=_StubPgProvider(),
+        )
+        assert tq_provider is not None
+
+    async def test_ui_serve_passes_redis_protocol(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pytest.importorskip("fastapi")
+        pytest.importorskip("uvicorn")
+
+        import uvicorn
+
+        from taskq.cli import _ui_serve  # pyright: ignore[reportPrivateUsage]
+
+        monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+        built = _stub_redis_initialize(monkeypatch)
+        captured_app: list[Any] = []
+
+        def _capture_uvicorn_run(app: Any, **_kwargs: Any) -> None:
+            captured_app.append(app)
+
+        monkeypatch.setattr(uvicorn, "run", _capture_uvicorn_run)
+
+        async def _pool_factory() -> Any:
+            return _Pg18Pool()
+
+        settings = TaskQSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": "postgresql://app@db.example:5432/taskq",
+                "TASKQ_REDIS_URL": "redis://localhost:6379/0",
+                "TASKQ_REDIS_PROTOCOL": "2",
+                "TASKQ_ENVIRONMENT": "dev",
+            }
+        )
+
+        _ui_serve(
+            pg_dsn=str(settings.pg_dsn),
+            schema=settings.schema_name,
+            redis_url=str(settings.redis_url),
+            host="127.0.0.1",
+            port=8080,
+            run_migrate=False,
+            settings=settings,
+            pool_factory=_pool_factory,
+        )
+
+        assert len(captured_app) == 1
+        app = captured_app[0]
+        async with app.router.lifespan_context(app):
+            assert len(built) == 1
+            assert built[0].connection_pool.make_connection().protocol == 2

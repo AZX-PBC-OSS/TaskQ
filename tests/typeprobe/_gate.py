@@ -132,6 +132,10 @@ _CORPUS: tuple[str, ...] = (
     # configure_logging): pure positive consumer surface checked clean on both
     # pyright and ty.
     "public_api_consumer_types.py",
+    # ``JobsClient.enqueue`` and ``TaskQ.enqueue`` transactional ``connection=``
+    # typing: valid ``asyncpg.Connection`` and ``None`` preserve ``JobHandle[R]``,
+    # while wrong connection types and positional passing fail on both checkers.
+    "enqueue_connection_negative_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

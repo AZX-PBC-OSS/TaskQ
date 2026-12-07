@@ -91,7 +91,9 @@ class _RetentionBackend:
         self.leaked_slots_calls += 1
         return 0
 
-    async def sweep_expired_results(self, conn: object, *, schema: str, batch_size: int) -> int:
+    async def sweep_expired_results(
+        self, conn: object, *, schema: str, batch_size: int, workflows_enabled: bool = True
+    ) -> int:
         return 0
 
     async def sweep_expired_events(

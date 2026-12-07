@@ -478,13 +478,15 @@ class LoopScope(ScopeContainer):
         per-dispatch transaction lifecycle requires the same connection
         across both transaction-open and transaction-close.
 
-        ``asyncpg.Pool`` values are the one sanctioned exception: they
+        ``asyncpg.Pool`` and ``redis.asyncio.Redis`` values are the
+        sanctioned exceptions: they
         may be replaced mid-loop via :meth:`replace_value` (credential
         hot-reload, see ``taskq.worker.deps.reload_credentials``).
-        Pools are stateless acquisition factories, so swapping the
+        Pools and Redis clients are stateless acquisition/connection
+        factories, so swapping the
         reference does not violate any transaction-identity invariant;
         consumers that read the mapping per dispatch (rather than
-        capturing it once) always see the current pool.
+        capturing it once) always see the current instance.
         """
         return MappingProxyType(self._cache)
 
@@ -492,10 +494,12 @@ class LoopScope(ScopeContainer):
         """Replace the cached instance for *type_*.
 
         The sanctioned mid-loop swap for VALUE providers whose resource
-        was hot-swapped externally, currently ``asyncpg.Pool`` after a
+        was hot-swapped externally, currently ``asyncpg.Pool`` and
+        ``redis.asyncio.Redis`` after a
         SIGHUP credential reload (``taskq.worker.deps.reload_credentials``
-        drains and closes the old pool; without this, DI-injected
-        ``db: asyncpg.Pool`` consumers would keep using a closed pool).
+        drains and closes the old resource; without this, DI-injected
+        ``db: asyncpg.Pool`` / ``redis.asyncio.Redis`` consumers would
+        keep using a closed instance).
 
         The old value is not torn down here, its lifecycle belongs to
         the swapper. Only the cache entry is replaced; the (sealed)

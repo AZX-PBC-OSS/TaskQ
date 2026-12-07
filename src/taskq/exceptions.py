@@ -1438,6 +1438,19 @@ class DuplicateIdempotencyKeyError(TaskQError):
         super().__init__(message)
 
 
+class ConcurrentConnectionError(TaskQError):
+    """An enqueue on a caller-supplied connection overlapped another
+    in-flight TaskQ write on the same connection.
+
+    asyncpg allows one operation per connection at a time: two overlapping
+    writes surface as a raw ``InterfaceError`` and can strand the caller's
+    open transaction. The guard refuses the second write up front instead.
+    A connection that carries transaction state is one unit of work -
+    give each concurrent unit its own connection (acquire one per task
+    from the pool), and await writes on a shared connection sequentially.
+    """
+
+
 class SubEnqueueError(TaskQError):
     """Raised by flush_buffer() when one or more buffered sub-job enqueues fail after parent commit.
 

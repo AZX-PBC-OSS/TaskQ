@@ -1549,8 +1549,11 @@ class PostgresBackend:
         *,
         schema: str,
         batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+        workflows_enabled: bool = True,
     ) -> int:
-        return await sweep_expired_results(conn, schema=schema, batch_size=batch_size)
+        return await sweep_expired_results(
+            conn, schema=schema, batch_size=batch_size, workflows_enabled=workflows_enabled
+        )
 
     @staticmethod
     async def sweep_expired_events(

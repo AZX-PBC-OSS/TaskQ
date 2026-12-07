@@ -66,15 +66,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
-from typing import Any, Protocol, Self, runtime_checkable
+from typing import Any, Final, Protocol, Self, runtime_checkable
 
 from taskq._json import loads as json_loads
 from taskq.auth import (
+    DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     PgCredential,
     PgCredentialProvider,
     RedisCredential,
     RedisCredentialProvider,
+    _validate_acquisition_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: shared internal acquisition-timeout validator owned by taskq.auth.
 )
+from taskq.obs import get_logger
+
+logger = get_logger(__name__)
 
 __all__ = [
     "PG_TOKEN_SCOPE",
@@ -88,8 +93,9 @@ __all__ = [
 ]
 
 # Azure resource scopes for aad token requests.
-PG_TOKEN_SCOPE = "https://ossrdbms-aad.database.windows.net/.default"  # noqa: S105  # Why: Azure aad resource scope URI for PostgreSQL, not a password.
-REDIS_TOKEN_SCOPE = "https://redis.azure.com/.default"  # noqa: S105  # Why: Azure aad resource scope URI for Redis, not a password.
+PG_TOKEN_SCOPE: Final[str] = "https://ossrdbms-aad.database.windows.net/.default"  # noqa: S105  # Why: Azure aad resource scope URI for PostgreSQL, not a password.
+REDIS_TOKEN_SCOPE: Final[str] = "https://redis.azure.com/.default"  # noqa: S105  # Why: Azure aad resource scope URI for Redis, not a password.
+_USER_ASSIGNED_IDENTITY_MARKER: Final[str] = "/userassignedidentities/"
 
 
 # ── Credential protocol ────────────────────────────────────────────────
@@ -196,38 +202,87 @@ class _LazyDefaultCredential:
             await _close_credential(instance)
 
 
-async def _get_token(credential: AadCredential, scope: str) -> str:
-    """Call ``credential.get_token(scope)`` and return ``.token``.
+def _validate_optional_username(value: str | None, *, name: str) -> str | None:
+    """Validate an optional Entra principal username."""
+    if value is not None and not value.strip():
+        raise ValueError(f"{name} must be a non-empty string when provided")
+    return value
+
+
+async def _get_token(
+    credential: AadCredential,
+    scope: str,
+    *,
+    timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,  # noqa: ASYNC109  # Why: explicit per-call deadline passed into asyncio.timeout() around token acquisition.
+) -> str:
+    """Call ``credential.get_token(scope)`` under a deadline and return ``.token``.
 
     Async credentials (:mod:`azure.identity.aio`) are awaited inline.
     Sync credentials (:mod:`azure.identity`) perform blocking HTTP
     (requests/MSAL), so they are offloaded to a thread, running them
     inline would stall the worker's event loop (heartbeat starvation).
     """
+    resolved_timeout = _validate_acquisition_timeout(timeout)
     get_token = credential.get_token
-    if inspect.iscoroutinefunction(get_token):
-        result = await get_token(scope)
-    else:
-        result = await asyncio.to_thread(get_token, scope)
-        if inspect.isawaitable(result):  # sync wrapper returning an awaitable
-            result = await result
+    # Constructed before the ``try`` so the handler below can never see an
+    # unbound name (same pattern as vault._generate_dynamic_credentials).
+    deadline = asyncio.timeout(resolved_timeout)
+    try:
+        async with deadline:
+            if inspect.iscoroutinefunction(get_token):
+                result = await get_token(scope)
+            else:
+                result = await asyncio.to_thread(get_token, scope)
+                if inspect.isawaitable(result):  # sync wrapper returning an awaitable
+                    result = await result
+    except TimeoutError as exc:
+        if deadline.expired():
+            logger.warning(
+                "aad-token-fetch-timed-out",
+                scope=scope,
+                timeout_s=resolved_timeout,
+            )
+        else:
+            # A TimeoutError the Azure SDK raised before TaskQ's own
+            # acquisition deadline expired is a provider failure, not the
+            # acquisition budget; log it as the failure so the operator
+            # does not chase a deadline that never fired.
+            logger.warning(
+                "aad-token-fetch-failed",
+                scope=scope,
+                error_type=type(exc).__name__,
+            )
+        raise
+    except Exception as exc:
+        logger.warning(
+            "aad-token-fetch-failed",
+            scope=scope,
+            error_type=type(exc).__name__,
+        )
+        raise
     return result.token
 
 
-async def fetch_pg_access_token(credential: AadCredential | None = None) -> str:
+async def fetch_pg_access_token(
+    credential: AadCredential | None = None,
+    *,
+    timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,  # noqa: ASYNC109  # Why: public per-call deadline forwarded to asyncio.timeout() in _get_token.
+) -> str:
     """Fetch a fresh AAD access token for Azure Database for PostgreSQL.
 
     ``credential`` defaults to a fresh async
     :class:`azure.identity.aio.DefaultAzureCredential` that is closed
     before this returns (a one-shot fetch must not leak its aiohttp
     session); pass your own (sync or async) to reuse a process-wide
-    credential and its token cache.
+    credential and its token cache. ``timeout`` bounds the acquisition in
+    seconds (default :data:`~taskq.auth.DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`).
     """
+    resolved_timeout = _validate_acquisition_timeout(timeout)
     if credential is not None:
-        return await _get_token(credential, PG_TOKEN_SCOPE)
+        return await _get_token(credential, PG_TOKEN_SCOPE, timeout=resolved_timeout)
     default = _default_credential()
     try:
-        return await _get_token(default, PG_TOKEN_SCOPE)
+        return await _get_token(default, PG_TOKEN_SCOPE, timeout=resolved_timeout)
     finally:
         await _close_credential(default)
 
@@ -236,24 +291,28 @@ async def fetch_redis_credentials(
     credential: AadCredential | None = None,
     *,
     username: str | None = None,
+    timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,  # noqa: ASYNC109  # Why: public per-call deadline forwarded to asyncio.timeout() in _get_token.
 ) -> tuple[str, str]:
     """Fetch AAD credentials ``(username, password)`` for Azure Cache for Redis.
 
     The password is the AAD token. The username is the managed identity's
     **object ID**, decoded from the JWT ``oid`` claim, unless ``username``
     is passed explicitly (recommended in production: pass the object ID to
-    avoid relying on JWT shape).
+    avoid relying on JWT shape). ``timeout`` bounds the acquisition in
+    seconds (default :data:`~taskq.auth.DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`).
     """
+    resolved_timeout = _validate_acquisition_timeout(timeout)
+    resolved_username = _validate_optional_username(username, name="username")
     if credential is not None:
-        token = await _get_token(credential, REDIS_TOKEN_SCOPE)
+        token = await _get_token(credential, REDIS_TOKEN_SCOPE, timeout=resolved_timeout)
     else:
         default = _default_credential()
         try:
-            token = await _get_token(default, REDIS_TOKEN_SCOPE)
+            token = await _get_token(default, REDIS_TOKEN_SCOPE, timeout=resolved_timeout)
         finally:
             await _close_credential(default)
-    if username is not None:
-        return username, token
+    if resolved_username is not None:
+        return resolved_username, token
     oid = _decode_jwt_oid(token)
     if oid is None:
         raise ValueError(
@@ -263,8 +322,8 @@ async def fetch_redis_credentials(
     return oid, token
 
 
-def _decode_jwt_oid(jwt: str) -> str | None:
-    """Decode a JWT's payload and return the ``oid`` claim, or ``None``."""
+def _decode_jwt_claim(jwt: str, claim: str) -> object:
+    """Decode a JWT payload and return *claim*, or ``None`` if absent or malformed."""
     parts = jwt.split(".")
     if len(parts) < 2:
         return None
@@ -277,13 +336,37 @@ def _decode_jwt_oid(jwt: str) -> str | None:
         # binascii.Error (bad base64) and orjson.JSONDecodeError are both
         # ValueError subclasses. taskq._json.loads (orjson) depth-limits
         # its parse instead of recursing, so a pathologically nested
-        # claims object raises JSONDecodeError here, not RecursionError
-        # the except below cannot see.
+        # claims object raises JSONDecodeError here, not RecursionError.
         return None
     if not isinstance(claims, dict):
         return None
-    oid = claims.get("oid")
+    return claims.get(claim)
+
+
+def _decode_jwt_oid(jwt: str) -> str | None:
+    """Decode a JWT's payload and return the ``oid`` claim, or ``None``."""
+    oid = _decode_jwt_claim(jwt, "oid")
     return oid if isinstance(oid, str) else None
+
+
+def _decode_jwt_identity_name(jwt: str) -> str | None:
+    """Return the user-assigned managed identity name from a JWT's ``xms_mirid`` claim.
+
+    User-assigned managed identity tokens carry an ARM resource ID in
+    ``xms_mirid`` ending with ``/userAssignedIdentities/<name>``. System-assigned
+    identities, sub-resources, and tokens without ``xms_mirid`` return ``None``
+    so the DSN user is preserved.
+    """
+    mirid = _decode_jwt_claim(jwt, "xms_mirid")
+    if not isinstance(mirid, str):
+        return None
+    idx = mirid.lower().find(_USER_ASSIGNED_IDENTITY_MARKER)
+    if idx == -1:
+        return None
+    name = mirid[idx + len(_USER_ASSIGNED_IDENTITY_MARKER) :].strip("/")
+    if not name.strip() or "/" in name:
+        return None
+    return name
 
 
 # ── Provider implementations ───────────────────────────────────────────
@@ -292,17 +375,23 @@ def _decode_jwt_oid(jwt: str) -> str | None:
 class _EntraIdProviderBase:
     """Shared credential resolution for the Entra ID providers.
 
-     An explicit credential is used as-is (caller-owned). Otherwise a
-     single default async ``DefaultAzureCredential`` is created lazily and
-     reused for the provider's lifetime, see :class:`_LazyDefaultCredential`
-    , and released by :meth:`aclose`, which the provider's owner calls at
-     shutdown (or uses the provider as an async context manager). A
-     caller-owned credential is never closed here.
+    An explicit credential is used as-is (caller-owned). Otherwise a
+    single default async ``DefaultAzureCredential`` is created lazily and
+    reused for the provider's lifetime, see :class:`_LazyDefaultCredential`,
+    and released by :meth:`aclose`, which the provider's owner calls at
+    shutdown (or uses the provider as an async context manager). A
+    caller-owned credential is never closed here.
     """
 
-    def __init__(self, credential: AadCredential | None = None) -> None:
+    def __init__(
+        self,
+        credential: AadCredential | None = None,
+        *,
+        timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
+    ) -> None:
         self._credential = credential
         self._default_credential = _LazyDefaultCredential()
+        self._timeout = _validate_acquisition_timeout(timeout)
 
     def _resolve_credential(self) -> AadCredential:
         return self._credential if self._credential is not None else self._default_credential.get()
@@ -321,16 +410,45 @@ class _EntraIdProviderBase:
 class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
     """:class:`~taskq.auth.PgCredentialProvider` backed by Microsoft Entra ID.
 
-    Returns the AAD token as the Postgres password; the DSN's existing
-    user (the AAD principal name) is preserved.
+    Returns the AAD token as the Postgres password. Principal resolution order:
+
+    1. Explicit ``username`` -> ``PgCredential(password=token, username=username, static_username=True)``
+    2. When ``derive_username=True`` (the default) and the token's ``xms_mirid``
+       claim identifies a user-assigned managed identity -> that identity name
+       with ``static_username=True``
+    3. Otherwise -> ``PgCredential(password=token)`` (preserves the DSN user).
 
     ``credential`` defaults to a lazily-created, provider-reused async
     ``DefaultAzureCredential``; pass a process-wide credential to own its
     lifecycle (recommended in production).
     """
 
+    def __init__(
+        self,
+        credential: AadCredential | None = None,
+        *,
+        username: str | None = None,
+        derive_username: bool = True,
+        timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
+    ) -> None:
+        super().__init__(credential, timeout=timeout)
+        self._pg_username = _validate_optional_username(username, name="username")
+        self._derive_pg_username = derive_username
+
     async def get_pg_credential(self) -> PgCredential:
-        token = await fetch_pg_access_token(self._resolve_credential())
+        token = await fetch_pg_access_token(self._resolve_credential(), timeout=self._timeout)
+        if self._pg_username is not None:
+            return PgCredential(
+                password=token,
+                username=self._pg_username,
+                static_username=True,
+            )
+        if self._derive_pg_username and (derived := _decode_jwt_identity_name(token)):
+            return PgCredential(
+                password=token,
+                username=derived,
+                static_username=True,
+            )
         return PgCredential(password=token)
 
 
@@ -346,13 +464,16 @@ class EntraIdRedisProvider(_EntraIdProviderBase, RedisCredentialProvider):
         credential: AadCredential | None = None,
         *,
         username: str | None = None,
+        timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
-        super().__init__(credential)
-        self._username = username
+        super().__init__(credential, timeout=timeout)
+        self._redis_username = _validate_optional_username(username, name="username")
 
     async def get_redis_credential(self) -> RedisCredential:
         username, token = await fetch_redis_credentials(
-            self._resolve_credential(), username=self._username
+            self._resolve_credential(),
+            username=self._redis_username,
+            timeout=self._timeout,
         )
         return RedisCredential(username=username, password=token)
 
@@ -369,7 +490,12 @@ class EntraIdProvider(EntraIdPgProvider, EntraIdRedisProvider):
         self,
         credential: AadCredential | None = None,
         *,
+        pg_username: str | None = None,
+        derive_pg_username: bool = True,
         redis_username: str | None = None,
+        timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
-        EntraIdPgProvider.__init__(self, credential)
-        EntraIdRedisProvider.__init__(self, credential, username=redis_username)
+        _EntraIdProviderBase.__init__(self, credential, timeout=timeout)
+        self._pg_username = _validate_optional_username(pg_username, name="pg_username")
+        self._derive_pg_username = derive_pg_username
+        self._redis_username = _validate_optional_username(redis_username, name="redis_username")

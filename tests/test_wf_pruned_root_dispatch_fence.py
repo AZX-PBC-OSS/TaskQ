@@ -669,6 +669,67 @@ async def test_retention_prune_holds_finished_root_with_non_terminal_child(
     ), "finished root must prune once its last non-terminal child has terminalized"
 
 
+async def test_retention_prune_with_workflows_disabled_releases_root_holds(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The disabled-workflow prune deliberately uses the core candidate
+    windows on both the fleet-wide and per-actor paths. Existing workflow
+    rows therefore lose the root-liveness hold, rather than the flag being
+    accepted while the guarded statements silently remain in force."""
+    flow_id = await seed_flow(wf_conn, wf_schema, status="succeeded")
+    override_flow_id = await seed_flow(wf_conn, wf_schema, status="failed")
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET finished_at = now() - interval '40 days', actor = 'flow_root' "
+        "WHERE id = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET finished_at = now() - interval '5 days', actor = 'override_root' "
+        "WHERE id = $1",
+        override_flow_id,
+    )
+    await _seed_wf_child(
+        wf_conn,
+        wf_schema,
+        flow_id=flow_id,
+        step_key="pending_child",
+        status="pending",
+    )
+    await _seed_wf_child(
+        wf_conn,
+        wf_schema,
+        flow_id=override_flow_id,
+        step_key="scheduled_child",
+        status="scheduled",
+    )
+
+    async with wf_pool.acquire() as prune_conn:
+        result = await prune_terminal_jobs(
+            prune_conn,
+            retention_per_status={
+                "succeeded": timedelta(days=30),
+                "failed": timedelta(days=30),
+            },
+            archive_retention=timedelta(days=365),
+            schema=wf_schema,
+            actor_overrides={"override_root": timedelta(days=1)},
+            workflows_enabled=False,
+        )
+
+    assert result.total_deleted == 2
+    for root_id in (flow_id, override_flow_id):
+        assert (
+            await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = $1', root_id
+            )
+            == 0
+        )
+
+
 @pytest.mark.parametrize(
     ("consumer_step_key", "terminal_effect"),
     [("work.__on_exhaustion", True), (WF_LOOP_ESCALATION_STEP_KEY, False)],

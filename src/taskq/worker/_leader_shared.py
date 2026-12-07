@@ -26,6 +26,7 @@ from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.backend._sweeps import (
     SweepBatchSizer,
+    _existing_wf_relations,  # pyright: ignore[reportPrivateUsage]  # Why: the shared privilege-blind catalog probe; the prune's disabled-holds warning must not require wf_* grants, which is exactly the deployment shape it warns about.
     _run_bounded_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the prune family runs its batches through the same bounded-batch machinery as the backend sweeps (the transaction, the SET LOCAL batch-timeout, the failure arms); importing the runner (rather than restating its epilogue) is what keeps the two from drifting.
 )
 from taskq.backend.clock import Clock
@@ -1167,6 +1168,7 @@ async def prune_terminal_jobs(
     drain_gate: Callable[[], bool] | None = None,
     statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     sizer: SweepBatchSizer | None = None,
+    workflows_enabled: bool = True,
 ) -> PruneResult:
     """Archive-and-delete terminal jobs past their retention, one bounded,
     self-committing batch at a time.
@@ -1196,6 +1198,33 @@ async def prune_terminal_jobs(
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     if sizer is None:
         validate_positive("batch_size", batch_size)
+    if not workflows_enabled:
+        # Once per invocation (the prune schedule bounds it, daily by
+        # default), never per batch, and no process-level latch: unlike
+        # the expiry sweep the prune is not on a 30s tick. The probe is
+        # privilege-blind, so the least-privilege role this flag exists
+        # for still gets the warning when the schema carries workflow
+        # relations - the state where the disabled holds can silently
+        # drop live workflow data.
+        existing_wf = await _existing_wf_relations(
+            conn, schema=schema, relations=("wf_edge", "wf_outbox")
+        )
+        if existing_wf:
+            log.warning(
+                "prune-workflow-holds-disabled",
+                kind="prune_workflow_holds_disabled",
+                schema=schema,
+                workflow_tables=existing_wf,
+                reason=(
+                    "workflow relations exist in this schema but workflows_enabled=False "
+                    "disabled the root/liveness retention holds - rows held only by "
+                    "workflow liveness (a run's __flow__ root, undelivered wf_outbox "
+                    "intents) may be pruned from under live runs. "
+                    "TASKQ_WORKFLOWS_ENABLED=false is for plain-actor deployments "
+                    "whose role has no wf_* grants; a schema with live workflow runs "
+                    "must keep it enabled."
+                ),
+            )
     start = time.monotonic()
     total_deleted = 0
     total_archived = 0
@@ -1216,8 +1245,14 @@ async def prune_terminal_jobs(
     for status in TERMINAL_STATUSES:
         retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
         cutoffs[status] = db_now - retention
-        candidate_sql = _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
-        write_sql = _ARCHIVE_CTE_SQL.format(schema=schema)
+        candidate_sql = (
+            _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
+            if workflows_enabled
+            else _unguarded_candidate_sql(schema)
+        )
+        write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
+            schema=schema
+        )
 
         while True:
             if drain_gate is not None and not drain_gate():
@@ -1291,8 +1326,14 @@ async def prune_terminal_jobs(
 
     if actor_overrides:
         for actor_name, actor_retention in actor_overrides.items():
-            candidate_sql = _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
-            write_sql = _ARCHIVE_CTE_SQL.format(schema=schema)
+            candidate_sql = (
+                _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
+                if workflows_enabled
+                else _unguarded_candidate_actor_sql(schema)
+            )
+            write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
+                schema=schema
+            )
             for status in TERMINAL_STATUSES:
                 if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
                     continue

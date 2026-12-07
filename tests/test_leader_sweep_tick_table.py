@@ -15,7 +15,7 @@ cron loops — stays in ``test_leader_sweeps_coverage.py``.
 import asyncio
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -63,10 +63,20 @@ _DRAINED_SWEEPS = frozenset(
     }
 )
 
+#: The flow-history retention arms the runner gates on a non-zero period
+#: (a `timedelta(0)` default means off). Together with
+#: `_WORKFLOW_SWEEP_ARMS` they are the full workflow row set the tick
+#: table can carry.
+_FLOW_HISTORY_RETENTION_ARMS: tuple[str, ...] = (
+    "wf_edge_retention",
+    "wf_join_fire_retention",
+    "wf_step_ledger_retention",
+    "wf_signals_retention",
+    "wf_node_progress_retention",
+)
+
 #: The workflow rows admitted at the default settings, in table order. The
-#: five flow-history retention arms (`wf_edge_retention`,
-#: `wf_join_fire_retention`, `wf_step_ledger_retention`,
-#: `wf_signals_retention`, `wf_node_progress_retention`) default to a
+#: five flow-history retention arms named above default to a
 #: `timedelta(0)` period, so the runner's zero-means-off gate skips them.
 #: Keep this list in the production table's execution order.
 _WORKFLOW_SWEEP_ARMS: tuple[str, ...] = (
@@ -1122,3 +1132,397 @@ async def test_wf_step_cache_retention_detects_a_new_term_without_a_follower_pas
         "the new leadership term inherited the old term's cadence stamp because "
         "no follower pass happened to be observed"
     )
+
+
+async def test_sweep_loop_skips_all_workflow_arms_when_workflows_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``workflows_enabled=False`` skips every workflow arm (the ungated
+    sweep arms plus the five flow-history retention arms) while running
+    core sweeps."""
+    events = _record_sweep_stream(monkeypatch)
+    table_order = _scripted_specs(monkeypatch, dict.fromkeys(_LEGACY_SWEEPS, (0,)), events)
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    deps.settings.workflows_enabled = False
+    # Enable every flow-history retention arm so none are skipped by zero-period gates;
+    # the workflows_enabled switch alone must suppress every workflow row.
+    deps.settings.workflow_edge_retention_period = timedelta(days=1)
+    deps.settings.workflow_join_fire_retention_period = timedelta(days=1)
+    deps.settings.workflow_step_ledger_retention_period = timedelta(days=1)
+    deps.settings.workflow_signals_retention_period = timedelta(days=1)
+    deps.settings.workflow_node_progress_retention_period = timedelta(days=1)
+    ctx = _sweep_context(deps, _WorkflowCapableGatedBackend())
+    shutdown = asyncio.Event()
+    outer_sleeps: list[float] = []
+    real_sleep_interruptible = _leader_sweeps._sleep_interruptible  # pyright: ignore[reportPrivateUsage]  # Why: deterministic signal that the sweep loop finished its full tick and entered its outer sleep.
+
+    async def _record_outer_sleep(stop: asyncio.Event, interval: float) -> None:
+        outer_sleeps.append(interval)
+        await real_sleep_interruptible(stop, interval)
+
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _record_outer_sleep)
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(outer_sleeps),
+            description="sweep loop must finish its tick and reach its outer sleep",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    wf_rows_in_table = [name for name in table_order if name.startswith("wf_")]
+    assert len(wf_rows_in_table) == len(_WORKFLOW_SWEEP_ARMS) + len(_FLOW_HISTORY_RETENTION_ARMS)
+    assert _calls(events) == list(_LEGACY_SWEEPS)
+    assert [e for e in events if e[0] == "metric_duration" and str(e[1]).startswith("wf_")] == []
+
+
+async def test_sweep_loop_propagates_insufficient_privilege_when_workflows_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``InsufficientPrivilegeError`` is never swallowed; it trips UnexpectedLoopErrorGuard."""
+    import structlog.testing
+
+    from taskq.worker import _transient as transient_mod
+
+    monkeypatch.setattr(transient_mod, "DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 1)
+    events = _record_sweep_stream(monkeypatch)
+    scripts: dict[str, Sequence[int | BaseException]] = dict.fromkeys(_LEGACY_SWEEPS, (0,))
+    scripts["wf_join_rederive"] = (
+        asyncpg.InsufficientPrivilegeError("permission denied for table wf_edge"),
+    )
+    _scripted_specs(monkeypatch, scripts, events)
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    deps.settings.workflows_enabled = True
+    ctx = _sweep_context(deps, _WorkflowCapableGatedBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            with pytest.raises(asyncpg.InsufficientPrivilegeError, match="wf_edge"):
+                await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            shutdown.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert _calls(events)[-1] == "wf_join_rederive"
+    assert not any(entry.get("event") == "sweep-wf-join-rederive-failed" for entry in captured), (
+        "privilege error must not be logged as a tolerated sweep failure"
+    )
+
+
+async def test_queue_depth_loop_skips_workflow_progress_when_workflows_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_queue_depth_loop`` skips ``WORKFLOW_PROGRESS_SQL`` when ``workflows_enabled=False``."""
+    from tests._leader_sweep_fixtures import FakeConn, FakePool
+
+    seen_sql: list[str] = []
+    depth_updates: list[dict[str, int]] = []
+    wf_progress_updates: list[object] = []
+
+    class _RecordingConn(FakeConn):
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            seen_sql.append(sql)
+            if "dead_letter" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            return []
+
+    monkeypatch.setattr(
+        _leader_sweeps,
+        "update_queue_depth_cache",
+        lambda data: depth_updates.append(dict(data)),
+    )
+    monkeypatch.setattr(
+        _leader_sweeps,
+        "update_wf_progress_cache",
+        lambda data: wf_progress_updates.append(data),
+    )
+
+    pool = FakePool(conn=_RecordingConn())
+    deps = _make_deps(dispatcher_pool=pool, is_leader=True)
+    deps.settings.workflows_enabled = False
+    deps.settings.queue_depth_interval = 60.0
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._queue_depth_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(depth_updates),
+            description="queue depth sampler must publish core queue depth",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert wf_progress_updates == []
+    assert not any("wf_" in sql or "__flow__" in sql for sql in seen_sql), (
+        f"workflow progress SQL ran with workflows disabled: {seen_sql}"
+    )
+
+
+async def test_reservation_slots_loop_skips_run_holds_when_workflows_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_reservation_slots_loop`` skips ``_read_run_hold_sample`` when ``workflows_enabled=False``."""
+    from tests._leader_sweep_fixtures import FakeConn, FakePool
+
+    slot_updates: list[dict[str, int]] = []
+    run_hold_calls: list[int] = []
+
+    async def _fail_run_hold(*_args: object, **_kwargs: object) -> tuple[int, int, float]:
+        run_hold_calls.append(1)
+        raise AssertionError("_read_run_hold_sample must not run when workflows are disabled")
+
+    monkeypatch.setattr(_leader_sweeps, "_read_run_hold_sample", _fail_run_hold)
+    monkeypatch.setattr(
+        _leader_sweeps,
+        "update_reservation_slots_cache",
+        lambda data: slot_updates.append(dict(data)),
+    )
+
+    pool = FakePool(conn=FakeConn(fetch_rows=[]))
+    deps = _make_deps(dispatcher_pool=pool, is_leader=True)
+    deps.settings.workflows_enabled = False
+    deps.settings.reservation_slots_interval = 60.0
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._reservation_slots_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(slot_updates),
+            description="reservation slots sampler must publish core slot counts",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert run_hold_calls == []
+
+
+async def test_leader_run_with_leader_disabled_runs_only_worker_local_loops() -> None:
+    """``leader_enabled=False`` never elects, never subscribes wake, and preserves keyed eviction."""
+    import contextlib
+
+    import structlog.testing
+
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.ratelimit.reservation import ConcurrencyReservation
+    from taskq.worker.leader import MaintenanceLeader
+    from tests._leader_sweep_fixtures import FakeConn, FakePool
+
+    wake_subscribed = False
+
+    class _NoWakeBackend(_WorkflowCapableBackend):
+        @contextlib.asynccontextmanager
+        async def subscribe_leader_wake(self) -> AsyncGenerator[asyncio.Event, None]:
+            nonlocal wake_subscribed
+            wake_subscribed = True
+            yield asyncio.Event()
+
+    conn = FakeConn(fetch_rows=[], fetchval_result=0)
+    pool = FakePool(conn=conn)
+    deps = _make_deps(dispatcher_pool=pool, is_leader=False, sweep_interval=0.02)
+    deps.settings.leader_enabled = False
+    deps.settings.queue_depth_interval = 0.02
+    deps.leader_conn = None
+    deps.leader_conn_factory = None
+    deps.owns_leader_conn = False
+
+    rl = RateLimitRegistry()
+    rl.register(
+        ConcurrencyReservation(name="tenant_res:tenant-a", slots=1, lease=timedelta(minutes=5))
+    )
+    # Age the keyed entry past _KEYED_IDLE_THRESHOLD so _sweep_loop evicts it.
+    rl._keyed_reservation_last_used["tenant_res:tenant-a"] = time.monotonic() - 7200.0  # pyright: ignore[reportPrivateUsage]  # Why: simulates an idle keyed entry to prove non-leader sweep eviction still runs.
+
+    worker_id = new_uuid()
+    leader = MaintenanceLeader(
+        deps,
+        worker_id,
+        _NoWakeBackend(),  # type: ignore[arg-type]  # Why: test double for MaintenanceLeader.run.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        rate_limit_registry=rl,
+    )
+    shutdown = asyncio.Event()
+    observed_leader_tasks: set[str] = set()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: (
+                    "leader.sweep" in deps.liveness._ticks  # pyright: ignore[reportPrivateUsage]  # Why: asserts the two non-leader loops ticked.
+                    and "leader.backlog_detection" in deps.liveness._ticks  # pyright: ignore[reportPrivateUsage]
+                    and not rl.has_reservation("tenant_res:tenant-a")
+                ),
+                description="leader.sweep and leader.backlog_detection must run and evict idle keyed entries",
+            )
+            observed_leader_tasks = {
+                t.get_name() for t in asyncio.all_tasks() if t.get_name().startswith("leader.")
+            }
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=5.0)
+
+    assert observed_leader_tasks == {"leader.sweep", "leader.backlog_detection"}
+    assert deps.is_leader.is_set() is False
+    assert deps.leader_term is None
+    assert wake_subscribed is False
+    all_sql = [
+        sql
+        for sql, _args in (
+            conn.fetch_calls + conn.fetchval_calls + conn.fetchrow_calls + conn.execute_calls
+        )
+    ]
+    assert not any("maintenance_leader" in sql for sql in all_sql)
+    disabled_events = [e for e in captured if e.get("event") == "leader-election-disabled"]
+    assert len(disabled_events) == 1
+    assert disabled_events[0].get("kind") == "leader_election_disabled"
+    assert disabled_events[0].get("worker_id") == str(worker_id)
+    assert disabled_events[0].get("workflows_enabled") is True
+
+
+async def test_leader_run_with_workflows_disabled_omits_emit_capacity_drain_loop() -> None:
+    """``leader_enabled=True, workflows_enabled=False`` logs ``workflows-disabled`` and skips ``wf_emit_capacity``."""
+    import contextlib
+
+    import structlog.testing
+
+    from taskq.worker.leader import MaintenanceLeader
+    from tests._leader_sweep_fixtures import FakeConn, FakePool
+
+    emit_subscribed = False
+
+    class _NoEmitBackend(_WorkflowCapableBackend):
+        @contextlib.asynccontextmanager
+        async def subscribe_wf_emit_capacity(self) -> AsyncGenerator[asyncio.Event, None]:
+            nonlocal emit_subscribed
+            emit_subscribed = True
+            yield asyncio.Event()
+
+    deps = _make_deps(dispatcher_pool=FakePool(conn=FakeConn()), is_leader=False)
+    deps.settings.leader_enabled = True
+    deps.settings.workflows_enabled = False
+    worker_id = new_uuid()
+    leader = MaintenanceLeader(
+        deps,
+        worker_id,
+        _NoEmitBackend(),  # type: ignore[arg-type]  # Why: test double for MaintenanceLeader.run.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+    )
+    shutdown = asyncio.Event()
+    observed_leader_tasks: set[str] = set()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: "leader.election" in {t.get_name() for t in asyncio.all_tasks()},
+                description="leader loops must spawn when leader_enabled=True",
+            )
+            observed_leader_tasks = {
+                t.get_name() for t in asyncio.all_tasks() if t.get_name().startswith("leader.")
+            }
+        finally:
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=5.0)
+
+    assert "leader.wf_emit_capacity" not in observed_leader_tasks
+    assert "leader.election" in observed_leader_tasks
+    assert emit_subscribed is False
+    disabled_events = [e for e in captured if e.get("event") == "workflows-disabled"]
+    assert len(disabled_events) == 1
+    assert disabled_events[0].get("kind") == "workflows_disabled"
+    assert disabled_events[0].get("worker_id") == str(worker_id)
+
+
+async def test_open_worker_deps_skips_leader_conn_when_leader_disabled() -> None:
+    """``open_worker_deps`` with ``leader_enabled=False`` never opens ``leader_conn``,
+    skips the rebuild-path check, still closes shared providers, and reload no-ops."""
+    from taskq.auth import PgCredential, _declare_provider
+    from taskq.connections import WorkerConnections
+    from taskq.worker.deps import _needs_pg_dsn, open_worker_deps, reload_credentials
+    from tests._leader_sweep_fixtures import _worker_settings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    class _StubPool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None:
+            return None
+
+    class _StubConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def execute(self, *_args: object) -> str:
+            return "OK"
+
+        async def close(self) -> None:
+            return None
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="token")
+
+        async def aclose(self) -> None:
+            self.closed += 1
+
+    provider = _Provider()
+    leader_factory_calls = 0
+
+    async def _leader_factory() -> Any:
+        nonlocal leader_factory_calls
+        leader_factory_calls += 1
+        return _StubConn()
+
+    _declare_provider(_leader_factory, provider)
+
+    # _needs_pg_dsn does not demand pg_dsn_direct solely for leader_conn when disabled.
+    conns_without_leader = WorkerConnections(
+        dispatcher_pool=_StubPool(),  # type: ignore[arg-type]
+        heartbeat_pool=_StubPool(),  # type: ignore[arg-type]
+        worker_pool=_StubPool(),  # type: ignore[arg-type]
+        notify_conn=_StubConn(),  # type: ignore[arg-type]
+    )
+    assert _needs_pg_dsn(conns_without_leader, for_direct=True) is True
+    assert _needs_pg_dsn(conns_without_leader, for_direct=True, include_leader=False) is False
+
+    # Caller-owned leader_conn with pg_dsn_direct=None must not raise when leader_enabled=False.
+    settings_no_dsn = _worker_settings(LEADER_ENABLED="false")
+    settings_no_dsn.pg_dsn_direct = None
+    caller_leader_conns = WorkerConnections(
+        dispatcher_pool=_StubPool(),  # type: ignore[arg-type]
+        heartbeat_pool=_StubPool(),  # type: ignore[arg-type]
+        worker_pool=_StubPool(),  # type: ignore[arg-type]
+        notify_conn=_StubConn(),  # type: ignore[arg-type]
+        leader_conn=_StubConn(),  # type: ignore[arg-type]
+    )
+    async with open_worker_deps(settings_no_dsn, connections=caller_leader_conns) as deps_caller:
+        assert deps_caller.leader_conn is None
+        assert deps_caller.leader_conn_factory is None
+        assert deps_caller.owns_leader_conn is False
+
+    # Factory-backed leader_conn is never invoked, yet its provider still closes on exit.
+    settings = _worker_settings(LEADER_ENABLED="false")
+    factory_conns = WorkerConnections(
+        dispatcher_pool=_StubPool(),  # type: ignore[arg-type]
+        heartbeat_pool=_StubPool(),  # type: ignore[arg-type]
+        worker_pool=_StubPool(),  # type: ignore[arg-type]
+        notify_conn=_StubConn(),  # type: ignore[arg-type]
+        leader_conn_factory=_leader_factory,
+    )
+    async with open_worker_deps(settings, connections=factory_conns) as deps:
+        assert deps.leader_conn is None
+        assert deps.leader_conn_factory is None
+        assert deps.owns_leader_conn is False
+        assert leader_factory_calls == 0
+        reloaded, failed = await reload_credentials(deps)
+        assert "leader_conn" not in reloaded
+        assert "leader_conn" not in failed
+
+    assert leader_factory_calls == 0
+    assert provider.closed == 1

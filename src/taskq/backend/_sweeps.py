@@ -186,6 +186,44 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 #: per tick.
 _expiry_guard_fallback_logged = False
 
+#: Log-once latch for the workflows-disabled expiry warning: the sweep
+#: runs every sweep_interval tick (30s at the defaults) and wf_* tables
+#: exist on every fully-migrated schema, so an unlatched warning would
+#: fire per tick forever in the plain-actor deployment shape this arm
+#: exists for. The probe itself stays per call: an unmigrated schema
+#: keeps checking, so a workflow migration landing later re-arms the
+#: warning rather than being muted by a latch set on absence.
+_expiry_workflow_hold_disabled_logged = False
+
+
+async def _existing_wf_relations(
+    conn: ConnLike,
+    *,
+    schema: str,
+    relations: tuple[str, ...],
+) -> list[str]:
+    """Which of *relations* exist in *schema*, via a privilege-blind probe.
+
+    ``to_regclass`` resolves through ``pg_class``/``pg_namespace`` only, so
+    it needs no grants on the named tables: a least-privilege role with no
+    ``wf_*`` privileges still gets the true answer. That is the
+    distinction the execution-time ``UndefinedTableError`` fallbacks
+    cannot make - they cannot tell "relation absent" from "relation
+    present, no grant" - and both disabled-holds warnings must fire only
+    when the relations genuinely exist.
+    """
+    require_schema(schema)
+    existing: list[str] = []
+    for relation in relations:
+        # Quote both identifiers: require_schema admits mixed-case names, and
+        # an unquoted regclass string would fold them to lowercase and report
+        # an existing workflow relation as absent.
+        row = await conn.fetchrow("SELECT to_regclass($1) AS reg", f'"{schema}"."{relation}"')
+        if row is not None and row["reg"] is not None:
+            existing.append(relation)
+    return existing
+
+
 # Schema identifier is interpolated at call time after validation against
 # _IDENT_RE.  Prepared-statement cache is not preserved across calls, but
 # sweep frequency is low (every 5 s on the leader).
@@ -2317,6 +2355,7 @@ async def sweep_expired_results(
     *,
     schema: str,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
+    workflows_enabled: bool = True,
 ) -> int:
     """Expire result rows whose ``result_expires_at`` has passed, one
     bounded batch per call.
@@ -2331,6 +2370,17 @@ async def sweep_expired_results(
     once after a retention change) is a single transaction whose
     duration, lock-hold, and WAL volume grow with that backlog, and the
     window caps each of them per call.
+
+    When ``workflows_enabled=False`` the unguarded base statement runs
+    directly (the ``wf_edge`` join-wait hold is skipped, which is exact
+    only on a deployment that genuinely runs no workflows): the catalog
+    probe first checks whether ``wf_edge`` actually exists in *schema* -
+    it does on every fully-migrated schema - and warns once per process
+    (:data:`_expiry_workflow_hold_disabled_logged`) naming the disabled
+    hold, so an operator cannot mistake a plain-actor deployment whose
+    schema still carries live workflow runs for a safe one. The probe
+    reads the catalogs only, so it needs no ``wf_*`` grants: the
+    least-privilege role this arm exists for still gets the warning.
 
     PG uses server-side ``statement_timestamp()`` for the comparison
     (STABLE, so ``jobs_result_expires_at_idx`` serves it as an Index
@@ -2366,6 +2416,34 @@ async def sweep_expired_results(
     # driver) reds a module-level asyncpg import. The name is needed only
     # here, at the tolerance's except.
     import asyncpg
+
+    if not workflows_enabled:
+        global _expiry_workflow_hold_disabled_logged
+        if not _expiry_workflow_hold_disabled_logged:
+            existing = await _existing_wf_relations(conn, schema=schema, relations=("wf_edge",))
+            if existing:
+                logger.warning(
+                    "expiry-workflow-hold-disabled",
+                    kind="expiry_workflow_hold_disabled",
+                    schema=schema,
+                    workflow_tables=existing,
+                    reason=(
+                        "wf_edge exists in this schema but workflows_enabled=False "
+                        "disabled the result-expiry join-wait hold - a child result a "
+                        "pending join still needs can expire early. "
+                        "TASKQ_WORKFLOWS_ENABLED=false is for plain-actor deployments "
+                        "whose role has no wf_* grants; a schema with live workflow "
+                        "runs must keep it enabled."
+                    ),
+                )
+                _expiry_workflow_hold_disabled_logged = True
+        return await _run_single_statement_sweep(
+            conn,
+            schema=schema,
+            sql_template=_SWEEP_RESULT_TTL_BASE_SQL,
+            name="sweep_expired_results",
+            batch_size=batch_size,
+        )
 
     try:
         return await _run_single_statement_sweep(

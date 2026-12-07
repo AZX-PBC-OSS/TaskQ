@@ -37,6 +37,7 @@ from taskq.backend._protocol import (
     Backend,
     BatchFilter,
     BatchRow,
+    ConnLike,
     DstStrategy,
     EnqueueArgs,
     IdempotencyKey,
@@ -72,6 +73,7 @@ from taskq.client._capacity import (
 )
 from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
+from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 from taskq.constants import DEFAULT_CHUNK_SIZE, MAX_IDEMPOTENCY_KEY_BYTES
 from taskq.dlq import (
     DeadLetterEntry,
@@ -83,6 +85,7 @@ from taskq.dlq import (
 )
 from taskq.exceptions import (
     BatchMaxPendingExceededError,
+    ConcurrentConnectionError,
     EmptyFilterError,
     PayloadValidationError,
     SchemaNotMigratedError,
@@ -440,7 +443,10 @@ class JobsClient:
             from taskq._redis_client import build_redis_client
 
             try:
-                client = build_redis_client(str(settings.redis_url))
+                client = build_redis_client(
+                    str(settings.redis_url),
+                    protocol=settings.redis_protocol,
+                )
             except ImportError as exc:
                 raise ImportError(
                     "redis_url is configured but the [redis] extra is not installed. "
@@ -519,6 +525,7 @@ class JobsClient:
         span_id: str | None = None,
         metadata: dict[str, object] | None = None,
         tags: list[str] | None = None,
+        connection: "ConnLike | None" = None,
     ) -> JobHandle[R]:
         """Enqueue a job for the given actor and return a typed handle.
 
@@ -667,6 +674,52 @@ class JobsClient:
           flag: their queues are the items' actors' own declared routes,
           the thing registration populates; use single enqueues for
           dynamic names.
+
+        **connection (transactional enqueue):**
+
+        - When ``connection`` is supplied, the job row is inserted on that
+          caller-owned ``asyncpg.Connection`` or pool-acquired
+          ``PoolConnectionProxy`` via
+          :meth:`~taskq.backend._protocol.Backend.enqueue_with_conn`
+          instead of checking out a connection from the backend pool.
+          One connection carries one in-flight unit of work: an overlapping
+          TaskQ write is refused with
+          :class:`~taskq.exceptions.ConcurrentConnectionError` before it
+          reaches the driver.
+
+        - Inside a caller-managed ``async with conn.transaction():`` block,
+          the job INSERT commits or rolls back atomically with the
+          caller's domain writes. The PostgreSQL INSERT trigger's wake
+          ``NOTIFY`` is transactional: listeners receive the notification
+          only after the outer transaction commits, and receive nothing if
+          it rolls back.
+
+        - Transaction-scoped advisory locks (``unique_for`` and
+          ``max_pending``) span the caller's open transaction until its
+          commit or rollback; keep transactional enqueues short to avoid
+          holding advisory locks across slow I/O.
+
+        - ``singleton`` collisions (``SingletonCollisionError``) and
+          bounded ``idempotency_key`` speculative-lock timeouts
+          (``IdempotencyKeyLockTimeoutError``) execute inside a PostgreSQL
+          savepoint when ``connection`` is already in a transaction, so a
+          caught refusal rolls back only the savepoint and leaves the
+          outer transaction usable. Cross-actor
+          ``IdempotencyKeyActorMismatchError`` is raised after the
+          ``ON CONFLICT`` lookup and likewise preserves the outer
+          transaction.
+
+        - When ``connection`` is passed outside an open transaction
+          (``not conn.is_in_transaction()``), plain enqueues autocommit
+          directly on ``connection`` and transaction-scoped preflight arms
+          (``max_pending``, ``unique_for``) open a short internal
+          transaction on ``connection`` for the duration of the check and
+          INSERT.
+
+        - :class:`~taskq.testing.in_memory.InMemoryBackend` accepts
+          ``connection`` through ``enqueue_with_conn`` with full dedup,
+          singleton, and mismatch parity (without simulating SQL
+          transaction rollback).
         """
         resolved_queue = queue if queue is not None else ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
@@ -730,8 +783,12 @@ class JobsClient:
                 self._unique_for_warner.maybe_warn(
                     actor=ref.name, queue=ref.queue, unique_for=args.unique_for
                 )
-            with self._translate_schema_errors():
-                row = await self._backend.enqueue(args)
+            async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
+                with self._translate_schema_errors():
+                    if connection is not None:
+                        row = await self._backend.enqueue_with_conn(connection, args)
+                    else:
+                        row = await self._backend.enqueue(args)
 
         if row.id == args.id:
             logger.debug(
@@ -756,7 +813,7 @@ class JobsClient:
         items: Sequence[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
     ) -> BatchHandle[R]:
@@ -1004,23 +1061,30 @@ class JobsClient:
             # exists otherwise). Insert the finalizer first so its returned
             # row id is known for finalizer_job_id (M4: idempotency collision
             # may return a different id than finalizer_args.id).
-            finalizer_row = None
-            if finalizer is not None:
-                assert finalizer_args is not None
-                finalizer_row = await self._backend.enqueue_with_conn(connection, finalizer_args)  # type: ignore[arg-type]  # Why: guarded by has_batch_extras; when connection is provided it is runtime-compatible
-            if batch_row is not None:
-                if finalizer_row is not None:
-                    batch_row = replace(batch_row, finalizer_job_id=finalizer_row.id)
-                await self._backend.create_batch(
-                    batch_row.id,
-                    batch_row.queue,
-                    batch_row.expected_size,
-                    batch_row.failure_threshold,
-                    batch_row.finalizer_job_id,
-                    batch_row.originating_actor,
-                    connection=connection,  # type: ignore[arg-type]  # Why: connection may be None but create_batch handles that
-                )
-            rows = await self._backend.enqueue_batch(args_list, connection=connection)  # type: ignore[call-arg]  # Why: asyncpg.Connection is compatible with the protocol's connection parameter at runtime
+            # The guard spans the finalizer + batch-row + children writes as
+            # ONE in-flight unit: they share the caller's transaction, and
+            # the internal sequential calls must not self-collide.
+            async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
+                finalizer_row = None
+                if finalizer is not None:
+                    assert finalizer_args is not None
+                    finalizer_row = await self._backend.enqueue_with_conn(
+                        connection,  # type: ignore[arg-type]  # Why: guarded by has_batch_extras; when a finalizer is provided the atomic branch took the None case, so connection is live here
+                        finalizer_args,
+                    )
+                if batch_row is not None:
+                    if finalizer_row is not None:
+                        batch_row = replace(batch_row, finalizer_job_id=finalizer_row.id)
+                    await self._backend.create_batch(
+                        batch_row.id,
+                        batch_row.queue,
+                        batch_row.expected_size,
+                        batch_row.failure_threshold,
+                        batch_row.finalizer_job_id,
+                        batch_row.originating_actor,
+                        connection=connection,  # type: ignore[arg-type]  # Why: connection may be None but create_batch handles that
+                    )
+                rows = await self._backend.enqueue_batch(args_list, connection=connection)  # type: ignore[call-arg]  # Why: ConnLike is compatible with the protocol's connection parameter at runtime
 
         # Phase 5: Wrap rows in JobHandles
         handles: list[JobHandle[R]] = []
@@ -1070,7 +1134,7 @@ class JobsClient:
         items: Iterable[EnqueueItem[R]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -1364,119 +1428,127 @@ class JobsClient:
             # failure_policy (see the docstring disclosure above). Insert
             # the finalizer first so its returned row id is known for
             # finalizer_job_id (M4).
-            stream = _chain()
-            finalizer_row = None
-            if finalizer is not None:
-                assert finalizer_args is not None
-                # The finalizer writes first here (M4), before the chunk
-                # loop's first awaited refresh — so this path's strict
-                # verdict needs the refresh spent on it explicitly (free
-                # when warm, the single-refresh-per-TTL budget; a failed
-                # refresh fails the verdict open, the same posture as
-                # every other arm). Without the awaited resolution the
-                # verdict below would read a possibly-cold snapshot and
-                # fail open on a genuinely stranded finalizer.
-                await self._capacity_cache.effective_max_pending(
-                    finalizer.actor_ref.name, finalizer.actor_ref.max_pending
-                )
-                # The finalizer's strict verdict — the chunk loop's
-                # per-item verdicts never see it, and this is the write
-                # the caller-connection shape performs.
-                self._capacity_cache.maybe_warn_unserved_queue(
-                    finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
-                )
-                finalizer_row = await self._backend.enqueue_with_conn(connection, finalizer_args)  # type: ignore[arg-type]  # Why: guarded by has_batch_extras; when connection is provided it is runtime-compatible
+            # The guard spans the finalizer + every chunk + the batch-row
+            # write as ONE in-flight unit: the chunks share the caller's
+            # transaction, and the sequential internal calls must not
+            # self-collide.
+            async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
+                stream = _chain()
+                finalizer_row = None
+                if finalizer is not None:
+                    assert finalizer_args is not None
+                    # The finalizer writes first here (M4), before the chunk
+                    # loop's first awaited refresh — so this path's strict
+                    # verdict needs the refresh spent on it explicitly (free
+                    # when warm, the single-refresh-per-TTL budget; a failed
+                    # refresh fails the verdict open, the same posture as
+                    # every other arm). Without the awaited resolution the
+                    # verdict below would read a possibly-cold snapshot and
+                    # fail open on a genuinely stranded finalizer.
+                    await self._capacity_cache.effective_max_pending(
+                        finalizer.actor_ref.name, finalizer.actor_ref.max_pending
+                    )
+                    # The finalizer's strict verdict — the chunk loop's
+                    # per-item verdicts never see it, and this is the write
+                    # the caller-connection shape performs.
+                    self._capacity_cache.maybe_warn_unserved_queue(
+                        finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
+                    )
+                    finalizer_row = await self._backend.enqueue_with_conn(
+                        connection,  # type: ignore[arg-type]  # Why: guarded by has_batch_extras; when a finalizer is provided the atomic branch took the None case, so connection is live here
+                        finalizer_args,
+                    )
 
-            # Consume chunks. The payload is validated exactly once per item
-            # (inside build_enqueue_args, via build_batch_args), the previous
-            # per-item pre-validation pass ran pydantic-core twice per item and
-            # its result was discarded. Every per-item typed error this chunk
-            # can raise, pydantic validation from the args build, the jsonb
-            # NUL guard and the per-actor cap partition from the backend call
-            # , crosses one remapping boundary below (_ITEM_ERROR_REMAPS) and
-            # leaves annotated at stream-global indices, keeping the
-            # index-annotated PayloadValidationError contract (M6) without a
-            # second validation on the happy path.
-            while True:
-                chunk_items = list(islice(stream, chunk_size))
-                if not chunk_items:
-                    break
-                # Resolve effective caps for actors new to this chunk
-                # (memoized in effective_mp across chunks, the TTL'd
-                # cache makes this a lookup after the first) before the
-                # args are built, so a stored override on a literal-less
-                # actor is enforced exactly as enqueue_batch enforces it.
-                # Memoizing by actor name assumes name -> queue is a
-                # function — enforced at the registry boundary
-                # (worker/_bootstrap refuses keys that disagree with
-                # ref.name; sync_actor_config CardinalityViolations on
-                # duplicates).
-                for ci in chunk_items:
-                    if ci.actor_ref.name not in effective_mp:
-                        effective_mp[
-                            ci.actor_ref.name
-                        ] = await self._capacity_cache.effective_max_pending(
-                            ci.actor_ref.name, ci.actor_ref.max_pending
+                # Consume chunks. The payload is validated exactly once per item
+                # (inside build_enqueue_args, via build_batch_args), the previous
+                # per-item pre-validation pass ran pydantic-core twice per item and
+                # its result was discarded. Every per-item typed error this chunk
+                # can raise, pydantic validation from the args build, the jsonb
+                # NUL guard and the per-actor cap partition from the backend call
+                # , crosses one remapping boundary below (_ITEM_ERROR_REMAPS) and
+                # leaves annotated at stream-global indices, keeping the
+                # index-annotated PayloadValidationError contract (M6) without a
+                # second validation on the happy path.
+                while True:
+                    chunk_items = list(islice(stream, chunk_size))
+                    if not chunk_items:
+                        break
+                    # Resolve effective caps for actors new to this chunk
+                    # (memoized in effective_mp across chunks, the TTL'd
+                    # cache makes this a lookup after the first) before the
+                    # args are built, so a stored override on a literal-less
+                    # actor is enforced exactly as enqueue_batch enforces it.
+                    # Memoizing by actor name assumes name -> queue is a
+                    # function — enforced at the registry boundary
+                    # (worker/_bootstrap refuses keys that disagree with
+                    # ref.name; sync_actor_config CardinalityViolations on
+                    # duplicates).
+                    for ci in chunk_items:
+                        if ci.actor_ref.name not in effective_mp:
+                            effective_mp[
+                                ci.actor_ref.name
+                            ] = await self._capacity_cache.effective_max_pending(
+                                ci.actor_ref.name, ci.actor_ref.max_pending
+                            )
+                            self._capacity_cache.maybe_warn_unserved_queue(
+                                ci.actor_ref.queue, actor=ci.actor_ref.name
+                            )
+                    # The stream-global base for every per-item error this
+                    # chunk can raise, captured before anything is built or
+                    # inserted: total_count is exactly the committed prefix
+                    # (chunks 1..N-1), so a chunk-local item index plus this
+                    # base names the item's position in the caller's stream.
+                    chunk_offset = total_count
+                    chunk_args: list[EnqueueArgs] | None = None
+                    # one boundary for every remappable per-item error: the
+                    # registry's members (and their subclasses, via the
+                    # isinstance dispatch) re-raise with stream-global item
+                    # indices; anything else, driver errors, programming
+                    # errors, crosses untouched.
+                    try:
+                        chunk_args = build_batch_args(
+                            chunk_items,
+                            resolved_batch_id,
+                            max_pending_by_actor=effective_mp,
+                            parent_id=ambient_parent_id,
                         )
-                        self._capacity_cache.maybe_warn_unserved_queue(
-                            ci.actor_ref.queue, actor=ci.actor_ref.name
+                        chunk_rows = await self._backend.enqueue_batch(
+                            chunk_args, connection=connection
+                        )  # type: ignore[call-arg]  # Why: ConnLike is compatible with the protocol's connection parameter at runtime
+                    except _REMAPPABLE_ITEM_ERROR_TYPES as exc:
+                        _remap_chunk_item_error(exc, chunk_items, chunk_args, chunk_offset)
+                    assert (
+                        chunk_args is not None
+                    )  # Why: bound inside the try before the backend call; every failure path re-raises above
+                    for i, row in enumerate(chunk_rows):
+                        all_handles.append(
+                            JobHandle(
+                                client=self,
+                                row=row,
+                                result_adapter=chunk_items[i].actor_ref.result_adapter,
+                                was_existing=(row.id != chunk_args[i].id),
+                                _redis_client=self._redis_client,
+                                _settings=self._settings,
+                            )
                         )
-                # The stream-global base for every per-item error this
-                # chunk can raise, captured before anything is built or
-                # inserted: total_count is exactly the committed prefix
-                # (chunks 1..N-1), so a chunk-local item index plus this
-                # base names the item's position in the caller's stream.
-                chunk_offset = total_count
-                chunk_args: list[EnqueueArgs] | None = None
-                # one boundary for every remappable per-item error: the
-                # registry's members (and their subclasses, via the
-                # isinstance dispatch) re-raise with stream-global item
-                # indices; anything else, driver errors, programming
-                # errors, crosses untouched.
-                try:
-                    chunk_args = build_batch_args(
-                        chunk_items,
-                        resolved_batch_id,
-                        max_pending_by_actor=effective_mp,
-                        parent_id=ambient_parent_id,
-                    )
-                    chunk_rows = await self._backend.enqueue_batch(
-                        chunk_args, connection=connection
-                    )  # type: ignore[call-arg]  # Why: asyncpg.Connection is compatible with the protocol's connection parameter at runtime
-                except _REMAPPABLE_ITEM_ERROR_TYPES as exc:
-                    _remap_chunk_item_error(exc, chunk_items, chunk_args, chunk_offset)
-                assert (
-                    chunk_args is not None
-                )  # Why: bound inside the try before the backend call; every failure path re-raises above
-                for i, row in enumerate(chunk_rows):
-                    all_handles.append(
-                        JobHandle(
-                            client=self,
-                            row=row,
-                            result_adapter=chunk_items[i].actor_ref.result_adapter,
-                            was_existing=(row.id != chunk_args[i].id),
-                            _redis_client=self._redis_client,
-                            _settings=self._settings,
-                        )
-                    )
-                total_count += len(chunk_items)
+                    total_count += len(chunk_items)
 
-            if batch_row is not None:
-                if finalizer_row is not None:
-                    batch_row = replace(
-                        batch_row, finalizer_job_id=finalizer_row.id, expected_size=total_count
+                if batch_row is not None:
+                    if finalizer_row is not None:
+                        batch_row = replace(
+                            batch_row, finalizer_job_id=finalizer_row.id, expected_size=total_count
+                        )
+                    else:
+                        batch_row = replace(batch_row, expected_size=total_count)
+                    await self._backend.create_batch(
+                        batch_row.id,
+                        batch_row.queue,
+                        batch_row.expected_size,
+                        batch_row.failure_threshold,
+                        batch_row.finalizer_job_id,
+                        batch_row.originating_actor,
+                        connection=connection,  # type: ignore[arg-type]  # Why: connection may be None but create_batch handles that
                     )
-                else:
-                    batch_row = replace(batch_row, expected_size=total_count)
-                await self._backend.create_batch(
-                    batch_row.id,
-                    batch_row.queue,
-                    batch_row.expected_size,
-                    batch_row.failure_threshold,
-                    batch_row.finalizer_job_id,
-                    batch_row.originating_actor,
-                    connection=connection,  # type: ignore[arg-type]  # Why: connection may be None but create_batch handles that
-                )
 
         # Build finalizer handle.
         finalizer_handle: JobHandle[Any] | None = None
@@ -1561,7 +1633,7 @@ class JobsClient:
         items: list[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
-        connection: "asyncpg.Connection | None" = None,
+        connection: "ConnLike | None" = None,
     ) -> int:
         """Enqueue jobs via COPY FROM protocol for maximum throughput.
 
@@ -1663,7 +1735,8 @@ class JobsClient:
         )
 
         # Phase 3: COPY FROM via backend
-        count = await self._backend.enqueue_batch_fast(args_list, connection=connection)
+        async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):
+            count = await self._backend.enqueue_batch_fast(args_list, connection=connection)
 
         logger.debug(
             "batch_fast_enqueued",

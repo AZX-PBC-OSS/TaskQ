@@ -46,7 +46,7 @@ async def get_redis_pool(
         )
     from taskq._redis_client import build_redis_client
 
-    client = build_redis_client(str(settings.redis_url))
+    client = build_redis_client(str(settings.redis_url), protocol=settings.redis_protocol)
     try:
         yield client
     finally:

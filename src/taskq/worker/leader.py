@@ -1005,30 +1005,57 @@ class MaintenanceLeader:
         with _active_leaders_lock:
             _active_leaders.add(self)
         try:
-            async with self._leader_wake_subscription(), asyncio.TaskGroup() as tg:
-                tg.create_task(self._election_loop(shutdown), name="leader.election")
-                tg.create_task(self._watchdog_loop(shutdown), name="leader.watchdog")
-                tg.create_task(self._scheduled_wake_loop(shutdown), name="leader.scheduled_wake")
-                tg.create_task(self._cron_loop(shutdown), name="leader.cron")
-                tg.create_task(self._sweep_loop(shutdown), name="leader.sweep")
-                tg.create_task(
-                    self._wf_emit_capacity_drain_loop(shutdown), name="leader.wf_emit_capacity"
+            workflows_enabled = self._deps.settings.workflows_enabled
+            if not self._deps.settings.leader_enabled:
+                log.info(
+                    "leader-election-disabled",
+                    kind="leader_election_disabled",
+                    worker_id=str(self._worker_id),
+                    workflows_enabled=workflows_enabled,
                 )
-                tg.create_task(self._prune_loop(shutdown), name="leader.prune")
-                tg.create_task(self._archive_expiry_loop(shutdown), name="leader.archive_expiry")
-                tg.create_task(self._queue_depth_loop(shutdown), name="leader.queue_depth")
-                tg.create_task(
-                    self._backlog_detection_loop(shutdown), name="leader.backlog_detection"
-                )
-                tg.create_task(
-                    self._reservation_slots_loop(shutdown), name="leader.reservation_slots"
-                )
-                tg.create_task(self._stranded_jobs_loop(shutdown), name="leader.stranded_jobs")
-                tg.create_task(self._queue_caps_loop(shutdown), name="leader.queue_caps")
-                tg.create_task(
-                    self._ratelimit_buckets_loop(shutdown), name="leader.ratelimit_buckets"
-                )
-                await shutdown.wait()
+                async with asyncio.TaskGroup() as tg:
+                    tg.create_task(self._sweep_loop(shutdown), name="leader.sweep")
+                    tg.create_task(
+                        self._backlog_detection_loop(shutdown), name="leader.backlog_detection"
+                    )
+                    await shutdown.wait()
+            else:
+                if not workflows_enabled:
+                    log.info(
+                        "workflows-disabled",
+                        kind="workflows_disabled",
+                        worker_id=str(self._worker_id),
+                    )
+                async with self._leader_wake_subscription(), asyncio.TaskGroup() as tg:
+                    tg.create_task(self._election_loop(shutdown), name="leader.election")
+                    tg.create_task(self._watchdog_loop(shutdown), name="leader.watchdog")
+                    tg.create_task(
+                        self._scheduled_wake_loop(shutdown), name="leader.scheduled_wake"
+                    )
+                    tg.create_task(self._cron_loop(shutdown), name="leader.cron")
+                    tg.create_task(self._sweep_loop(shutdown), name="leader.sweep")
+                    if workflows_enabled:
+                        tg.create_task(
+                            self._wf_emit_capacity_drain_loop(shutdown),
+                            name="leader.wf_emit_capacity",
+                        )
+                    tg.create_task(self._prune_loop(shutdown), name="leader.prune")
+                    tg.create_task(
+                        self._archive_expiry_loop(shutdown), name="leader.archive_expiry"
+                    )
+                    tg.create_task(self._queue_depth_loop(shutdown), name="leader.queue_depth")
+                    tg.create_task(
+                        self._backlog_detection_loop(shutdown), name="leader.backlog_detection"
+                    )
+                    tg.create_task(
+                        self._reservation_slots_loop(shutdown), name="leader.reservation_slots"
+                    )
+                    tg.create_task(self._stranded_jobs_loop(shutdown), name="leader.stranded_jobs")
+                    tg.create_task(self._queue_caps_loop(shutdown), name="leader.queue_caps")
+                    tg.create_task(
+                        self._ratelimit_buckets_loop(shutdown), name="leader.ratelimit_buckets"
+                    )
+                    await shutdown.wait()
         finally:
             # Hand the lease back before the conns go: a replacement pod then
             # elects on its next cycle instead of waiting out the lease this

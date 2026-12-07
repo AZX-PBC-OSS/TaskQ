@@ -224,7 +224,12 @@ class _ScriptedBackend:
         return self._outcome("leaked")
 
     async def sweep_expired_results(
-        self, conn: object, *, schema: str, batch_size: int = 100
+        self,
+        conn: object,
+        *,
+        schema: str,
+        batch_size: int = 100,
+        workflows_enabled: bool = True,
     ) -> int:
         return self._outcome("results")
 
