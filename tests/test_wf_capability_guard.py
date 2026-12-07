@@ -604,9 +604,13 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # paths (one transactional build per file: the jobs tabs' exact-match
         # error_class filters, the worker detail page's recent attempts, and
         # History's seam walks), and 51_04 drops the single-column worker key
-        # that 51_03 supersedes; 52_01 adds the redriven-episode lookup index
-        # and 52_02 installs the DLQ-redrive/retry mutual-exclusion trigger
-        # (catalog-only, no jobs scan).
+        # that 51_03 supersedes; 52_01 adds the redriven-episode lookup index,
+        # 52_02 installs the DLQ-redrive/retry mutual-exclusion trigger
+        # (catalog-only, no jobs scan), 52_03 adds the prune-readiness column
+        # (a metadata-only ADD COLUMN on the episode table), 52_04 builds the
+        # prune's two candidate indexes, 52_05 installs the prune-readiness
+        # triggers (catalog-only), and 52_05's post file retires the
+        # superseded closed-episode prune index CONCURRENTLY.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -648,6 +652,10 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.51_06:pre",
             "01.00.52_01:pre",
             "01.00.52_02:pre",
+            "01.00.52_03:pre",
+            "01.00.52_04:pre",
+            "01.00.52_05:pre",
+            "01.00.52_05:post",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

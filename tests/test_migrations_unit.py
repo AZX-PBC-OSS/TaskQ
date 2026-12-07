@@ -297,13 +297,13 @@ def test_migration_use_transaction_defaults_to_true() -> None:
 
 #: The bundled migrations allowed to run outside a transaction, by key.
 #: Each entry needs a reason the transactional form cannot serve:
-#: 01.00.44_02, 01.00.44_10 and 01.00.51_04 drop indexes CONCURRENTLY so the
-#: system's hottest tables keep no ACCESS EXCLUSIVE lock - the migrations'
-#: headers carry the measured evidence that a concurrent DROP, unlike a
-#: concurrent CREATE, does not deadlock against the migration advisory lock's
-#: waiter.
+#: 01.00.44_02, 01.00.44_10, 01.00.51_04 and 01.00.52_05's post file drop
+#: indexes CONCURRENTLY so the system's hottest tables keep no ACCESS
+#: EXCLUSIVE lock - the migrations' headers carry the measured evidence that
+#: a concurrent DROP, unlike a concurrent CREATE, does not deadlock against
+#: the migration advisory lock's waiter.
 _NO_TRANSACTION_ALLOWLIST: frozenset[str] = frozenset(
-    {"01.00.44_02:pre", "01.00.44_10:pre", "01.00.51_04:pre"}
+    {"01.00.44_02:pre", "01.00.44_10:pre", "01.00.51_04:pre", "01.00.52_05:post"}
 )
 
 

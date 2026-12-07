@@ -27,6 +27,7 @@ from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 
 from ._dlq_fixtures import (
+    age_closed_episodes,
     ensure_worker,
     fresh_worker_id,
 )
@@ -259,3 +260,187 @@ async def test_discard_and_prune_parity(
     pg_discarded = await pg_backend.get_dead_letter(pg_discard.dead_letter_ids[0])
     memory_discarded = await memory_backend.get_dead_letter(memory_discard.dead_letter_ids[0])
     assert pg_discarded is None and memory_discarded is None
+
+
+async def test_redriven_source_retry_refusal_parity(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A redriven source is unretryable on both backends; only the clone runs."""
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    pg_job = await _pg_failed_job(pg_backend, worker_id)
+    memory_job, _ = await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+
+    pg_redrive = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+    memory_redrive = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+
+    assert (pg_redrive.status, memory_redrive.status) == ("redriven", "redriven")
+    assert await pg_backend.retry_job(pg_job) is False
+    assert await memory_backend.retry_job(memory_job) is False
+    pg_source = await pg_backend.get(pg_job)
+    memory_source = await memory_backend.get(memory_job)
+    assert pg_source is not None and memory_source is not None
+    assert (pg_source.status, memory_source.status) == ("failed", "failed")
+    pg_clone = await pg_backend.get(pg_redrive.redriven_job_id)  # type: ignore[arg-type]  # Why: a redriven outcome always carries its clone id.
+    memory_clone = await memory_backend.get(memory_redrive.redriven_job_id)  # type: ignore[arg-type]  # Why: a redriven outcome always carries its clone id.
+    assert pg_clone is not None and memory_clone is not None
+    assert (pg_clone.status, memory_clone.status) == ("pending", "pending")
+
+
+async def test_discarded_episode_leaves_the_source_retryable_parity(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A discard is not a redrive: the plain operator retry still works."""
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    pg_job = await _pg_failed_job(pg_backend, worker_id)
+    memory_job, _ = await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+    await pg_backend.discard_dead_letters(
+        [pg_entry.dead_letter_id], reason="resolved", actor_by="ops"
+    )
+    await memory_backend.discard_dead_letters(
+        [memory_entry.dead_letter_id], reason="resolved", actor_by="ops"
+    )
+
+    assert await pg_backend.retry_job(pg_job) is True
+    assert await memory_backend.retry_job(memory_job) is True
+    pg_source = await pg_backend.get(pg_job)
+    memory_source = await memory_backend.get(memory_job)
+    assert pg_source is not None and memory_source is not None
+    assert (pg_source.status, memory_source.status) == ("pending", "pending")
+
+
+async def test_prune_retention_parity(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both backends retain a redriven episode while its source is hot.
+
+    The discarded episode is pruned on both; the redriven one survives, keeps
+    refusing the source retry, and is pruned only once the source has left the
+    hot store.
+    """
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    # The redrive is seeded last on each backend: it leaves a pending clone.
+    pg_discarded_job = await _pg_failed_job(pg_backend, worker_id)
+    memory_discarded_job, _ = await memory_failed_job(memory_backend)
+    pg_redriven_job = await _pg_failed_job(pg_backend, worker_id)
+    memory_redriven_job, _ = await memory_failed_job(memory_backend)
+    pg_entries = {entry.source_job_id: entry for entry in await _pg_entry(pg_backend)}
+    memory_entries = {entry.source_job_id: entry for entry in await _memory_entry(memory_backend)}
+
+    await pg_backend.discard_dead_letters(
+        [pg_entries[pg_discarded_job].dead_letter_id], reason="aged", actor_by="ops"
+    )
+    await memory_backend.discard_dead_letters(
+        [memory_entries[memory_discarded_job].dead_letter_id], reason="aged", actor_by="ops"
+    )
+    pg_redrive = await pg_backend.redrive_dead_letter(pg_entries[pg_redriven_job].dead_letter_id)
+    memory_redrive = await memory_backend.redrive_dead_letter(
+        memory_entries[memory_redriven_job].dead_letter_id
+    )
+    assert (pg_redrive.status, memory_redrive.status) == ("redriven", "redriven")
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; no caller values.
+            "SET closed_at = clock_timestamp() - interval '10 days' "
+            "WHERE state <> 'open'"
+        )
+    finally:
+        await conn.close()
+    memory_backend.advance_clock_to(datetime(2025, 1, 10, tzinfo=UTC))
+
+    pg_pruned = await pg_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)
+    memory_pruned = await memory_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)
+
+    assert (pg_pruned, memory_pruned) == (1, 1), (
+        "only the discarded episode is prune-ready while the redriven source is hot"
+    )
+    pg_retained = await pg_backend.get_dead_letter(pg_entries[pg_redriven_job].dead_letter_id)
+    memory_retained = await memory_backend.get_dead_letter(
+        memory_entries[memory_redriven_job].dead_letter_id
+    )
+    assert pg_retained is not None and memory_retained is not None
+    assert (pg_retained.state, memory_retained.state) == ("redriven", "redriven")
+    assert await pg_backend.get_dead_letter(pg_entries[pg_discarded_job].dead_letter_id) is None
+    assert (
+        await memory_backend.get_dead_letter(memory_entries[memory_discarded_job].dead_letter_id)
+        is None
+    )
+    assert await pg_backend.retry_job(pg_redriven_job) is False
+    assert await memory_backend.retry_job(memory_redriven_job) is False
+
+    # Each backend's "source left the hot store" path.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await conn.execute(
+            f'DELETE FROM "{module_pg_schema.schema_name}".jobs WHERE id = $1',  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            pg_redriven_job,
+        )
+    finally:
+        await conn.close()
+    memory_backend._jobs.pop(memory_redriven_job, None)  # pyright: ignore[reportPrivateUsage]  # Why: simulates the same departure in the twin.
+
+    pg_after = await pg_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)
+    memory_after = await memory_backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10)
+    assert (pg_after, memory_after) == (1, 1)
+    assert await pg_backend.get_dead_letter(pg_entries[pg_redriven_job].dead_letter_id) is None
+    assert (
+        await memory_backend.get_dead_letter(memory_entries[memory_redriven_job].dead_letter_id)
+        is None
+    )
+
+
+async def test_source_reopened_episode_prunes_while_source_is_hot_parity(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A completed source retry makes its old episode prune-ready immediately.
+
+    The source remains pending in hot jobs. Only a redriven episode needs
+    hot-source retention; retaining source_reopened history forever would be
+    an unnecessary storage regression on both backends.
+    """
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    memory_backend = make_memory_backend()
+
+    pg_job = await _pg_failed_job(pg_backend, worker_id)
+    memory_job, _ = await memory_failed_job(memory_backend)
+    pg_entry = (await _pg_entry(pg_backend))[0]
+    memory_entry = (await _memory_entry(memory_backend))[0]
+    assert await pg_backend.retry_job(pg_job) is True
+    assert await memory_backend.retry_job(memory_job) is True
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await age_closed_episodes(conn, module_pg_schema.schema_name, age=timedelta(days=10))
+    finally:
+        await conn.close()
+    memory_backend.advance_clock_to(datetime(2025, 1, 10, tzinfo=UTC))
+
+    assert await pg_backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await memory_backend.prune_closed_dead_letters(timedelta(days=1)) == 1
+    assert await pg_backend.get_dead_letter(pg_entry.dead_letter_id) is None
+    assert await memory_backend.get_dead_letter(memory_entry.dead_letter_id) is None
+    pg_source = await pg_backend.get(pg_job)
+    memory_source = await memory_backend.get(memory_job)
+    assert pg_source is not None and memory_source is not None
+    assert (pg_source.status, memory_source.status) == ("pending", "pending")

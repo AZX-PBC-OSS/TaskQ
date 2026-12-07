@@ -12,9 +12,9 @@ Two journeys:
 
 * every read surface agrees about the episodes the trigger captured, and
 * an admin redrive plus a CLI discard close two episodes (audited, linked,
-  attributable), the retention sweep deletes the aged closed rows while the
-  open one survives, and the sampler's depth/age follow the open set down to
-  absent.
+  attributable), the retention sweep deletes the aged discarded row but
+  retains the aged redriven one whose source is still in hot jobs, and the
+  sampler's depth/age follow the open set down to absent.
 
 Only true external boundaries are untouched: the database is real, the OTel
 reader observes the production callbacks, and the CLI runs the real
@@ -257,8 +257,9 @@ async def test_redrive_discard_prune_and_resample_converge_every_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One episode is redriven through the Admin UI, one discarded through the
-    CLI, one stays open; the closed ones age out through the leader's prune,
-    and the sampler's depth/age follow the open set to absent.
+    CLI, one stays open; the aged discard is pruned away while the redriven
+    episode is retained for its still-hot source, and the sampler's depth/age
+    follow the open set to absent.
 
     Each hand-off is read back at its observable: the clone through the
     backend/CLI, the audit trail through ``admin_audit``, the discard's reason
@@ -357,10 +358,16 @@ async def test_redrive_discard_prune_and_resample_converge_every_surface(
         until=lambda seen: has_event(seen, ("rows", "dlq_prune", 0)),
     )
 
-    assert [event[2] for event in events if event[:2] == ("rows", "dlq_prune")] == [2, 0], (
-        "both aged closed episodes must go in the first batch, then the drain's empty pass"
+    assert [event[2] for event in events if event[:2] == ("rows", "dlq_prune")] == [1, 0], (
+        "only the aged discarded episode goes in the first batch: the aged "
+        "'redriven' one is retained while its source job is still in jobs, "
+        "then the drain's empty pass"
     )
-    assert await backend.get_dead_letter(redriven_entry.dead_letter_id) is None
+    retained = await backend.get_dead_letter(redriven_entry.dead_letter_id)
+    assert retained is not None and retained.state == "redriven", (
+        "the redriven episode is the retry guard for a source that is still in hot "
+        "jobs; the prune must retain it however old it is"
+    )
     assert await backend.get_dead_letter(discarded_entry.dead_letter_id) is None
     surviving = await backend.get_dead_letter(survivor.dead_letter_id)
     assert surviving is not None and surviving.state == "open", (
@@ -371,10 +378,12 @@ async def test_redrive_discard_prune_and_resample_converge_every_surface(
         assert await backend.get(entry.source_job_id) is not None
     assert await backend.get(JobId(clone_id)) is not None
 
-    # The CLI agrees that the pruned episodes are gone.
-    pruned = await _invoke_cli("show", str(redriven_entry.dead_letter_id), "--json")
+    # The CLI agrees that the pruned episode is gone and the retained one is not.
+    pruned = await _invoke_cli("show", str(discarded_entry.dead_letter_id), "--json")
     assert pruned.exit_code == 1
     assert "no dead letter" in plain_cli_output(pruned.stderr)
+    kept = _json_document(await _invoke_cli("show", str(redriven_entry.dead_letter_id), "--json"))
+    assert kept["entry"]["state"] == "redriven"
 
     # ── the next sample reports the pruned backlog and the aged survivor ─
     await run_queue_depth_tick(clean_jobs_app, monkeypatch)
@@ -399,7 +408,8 @@ async def test_redrive_discard_prune_and_resample_converge_every_surface(
     async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as tq:
         assert (await tq.list_dead_letters()).entries == []
         assert await tq.get_dead_letter(survivor.dead_letter_id) is not None
-        assert await tq.get_dead_letter(redriven_entry.dead_letter_id) is None
+        assert await tq.get_dead_letter(discarded_entry.dead_letter_id) is None
+        assert await tq.get_dead_letter(redriven_entry.dead_letter_id) is not None
 
     assert _json_document(await _invoke_cli("list", "--json")) == {
         "entries": [],

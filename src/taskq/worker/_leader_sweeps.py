@@ -644,10 +644,12 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
     async def dlq_prune_call() -> int:
         # The closed-episode prune: an episode is a REFERENCE to its source
-        # job, so once it is closed (redriven / discarded / source_reopened)
-        # the row is dead weight and nothing else ever deletes it. Open rows
-        # are never age-deleted — the backend's own `state <> 'open'`
-        # predicate is the safety contract (src/taskq/backend/_dlq.py). The
+        # job, so once it is closed and no retry can still act on it
+        # (discarded / source_reopened, or redriven with the source gone from
+        # hot jobs) the row is dead weight and nothing else ever deletes it.
+        # Open episodes are never age-deleted, and a redriven episode whose
+        # source is still in jobs is retained however old it is - it is the
+        # record the source-retry guard reads (src/taskq/backend/_dlq.py). The
         # backend keeps each batch under SET LOCAL statement_timeout, and the
         # spec's drain re-invokes this call until it returns an empty batch,
         # so a deep backlog lands across committed batches rather than one
@@ -1249,23 +1251,28 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # The closed dead-letter episodes' prune: a closed episode is a
             # reference to a source job whose redrive/discard already happened,
             # so past the retention window it is dead weight and nothing else
-            # deletes it. OPEN episodes are never age-deleted (the backend's
-            # `state <> 'open'` predicate is the safety contract) — an episode
-            # nobody has worked must stay visible no matter how old it is,
-            # which is exactly what the oldest-age gauge measures. The period
-            # gate is the deletion-sweep family's zero-means-off sentinel
+            # deletes it. Two classes are never age-deleted: an OPEN episode
+            # (nobody has worked it, so it must stay visible no matter how old
+            # it is, which is exactly what the oldest-age gauge measures) and a
+            # 'redriven' episode whose source row is still in jobs (it is the
+            # record retry_job's redriven-source guard reads, so deleting it
+            # would let the already-redriven source run twice). The period gate
+            # is the deletion-sweep family's zero-means-off sentinel
             # (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD=0` disables the arm);
-            # UndefinedTableError rides the tolerance set (pre-migration
-            # tolerance, the rolling-deploy pattern): a deploy running this
-            # code against a schema whose 01.00.48 round has not landed yet
-            # warns per tick instead of counting toward the deliberately-fatal
-            # unexpected-error streak.
+            # UndefinedTableError/UndefinedColumnError ride the tolerance set
+            # (pre-migration tolerance, the rolling-deploy pattern): a deploy
+            # running this code against a schema that lacks the 01.00.48 round
+            # or 01.00.52's prune-readiness column warns per tick instead of
+            # counting toward the deliberately-fatal unexpected-error streak.
             name="dlq_prune",
             call=dlq_prune_call,
             warn_event="sweep-dlq-prune-failed",
             warn_kind="sweep_dlq_prune_failed",
             period_setting="dlq_closed_retention_period",
-            extra_except=(asyncpg.exceptions.UndefinedTableError,),
+            extra_except=(
+                asyncpg.exceptions.UndefinedTableError,
+                asyncpg.exceptions.UndefinedColumnError,
+            ),
             drain=True,
             dbg_tick=_dbg_tick("dlq_prune_tick"),
         ),

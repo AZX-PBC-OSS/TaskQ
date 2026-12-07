@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
+from uuid import UUID
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ErrorInfo, JobId
@@ -345,3 +346,162 @@ async def test_discard_by_ids_and_prune_only_aged_closed() -> None:
     recent_survivor = await backend.get_dead_letter(recent_entry.dead_letter_id)
     assert recent_survivor is not None and recent_survivor.state == "discarded"
     assert await backend.get_dead_letter(closed_entry.dead_letter_id) is None
+
+
+# ── Mutual exclusion with the source job's operator retry ────────────────
+#
+# The production backend arbitrates this in the database (the
+# dead_letter_source_retry_guard trigger), so the twin has to refuse the same
+# call: a redriven episode means a clone of the source is already live.
+
+
+async def test_retry_job_refuses_a_redriven_source_and_retries_the_clone() -> None:
+    backend = _make_backend()
+    source, _ = await _failed_job(backend)
+    entry = await _single_open_entry(backend)
+    redrive = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert redrive.status == "redriven"
+    clone_id = redrive.redriven_job_id
+    assert clone_id is not None
+
+    assert await backend.retry_job(source) is False
+    source_row = await backend.get(source)
+    assert source_row is not None and source_row.status == "failed"
+    closed = await backend.get_dead_letter(entry.dead_letter_id)
+    assert closed is not None and closed.state == "redriven"
+
+    # The guard protects the redriven source, not the clone's own episodes.
+    # The clone is assignment-routed, so it is claimable on the actor's
+    # current queue, exactly as the production dispatch round would see it.
+    claimed = await backend.dispatch_batch(new_uuid(), ["default"], 10, timedelta(seconds=60))
+    assert [job.id for job in claimed] == [clone_id]
+    await backend.mark_failed_or_retry(
+        clone_id,
+        claimed[0].locked_by_worker,  # type: ignore[arg-type]  # Why: the claim always stamps the worker that claimed it.
+        ErrorInfo(error_class="ValueError", error_message="boom", error_traceback=None),
+        None,
+        attempt=1,
+        claim_epoch=1,
+    )
+    assert await backend.retry_job(clone_id) is True
+    clone = await backend.get(clone_id)
+    assert clone is not None and clone.status == "pending"
+
+
+async def test_refused_and_dry_run_redrives_leave_the_source_retryable() -> None:
+    backend = _make_backend()
+    job_id, _ = await _failed_job(backend, metadata={"singleton": True}, queue="singleton")
+    live = await backend.enqueue(_args(metadata={"singleton": True}, queue="singleton"))
+    entry = await _single_open_entry(backend)
+
+    refused = await backend.redrive_dead_letter(entry.dead_letter_id)
+    assert refused.status == "skipped_singleton_active"
+    still_open = await backend.get_dead_letter(entry.dead_letter_id)
+    assert still_open is not None and still_open.state == "open"
+
+    preview = await backend.redrive_dead_letters(DeadLetterFilter(), dry_run=True)
+    assert [outcome.status for outcome in preview.outcomes] == ["would_redrive"]
+
+    # The singleton rule is independent of the redriven-episode guard, so the
+    # live singleton is released before the retry is expected to land.
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["singleton"], 10, timedelta(seconds=60))
+    assert [job.id for job in claimed] == [live.id]
+    await backend.mark_failed_or_retry(
+        live.id,
+        worker_id,
+        ErrorInfo(error_class="ValueError", error_message="boom", error_traceback=None),
+        None,
+        attempt=1,
+        claim_epoch=1,
+    )
+
+    assert await backend.retry_job(job_id) is True
+    reopened = await backend.get_dead_letter(entry.dead_letter_id)
+    assert reopened is not None and reopened.state == "source_reopened"
+
+
+async def test_prune_retains_a_redriven_episode_while_its_source_is_queued() -> None:
+    backend = _make_backend()
+    # The redrive is seeded last: it leaves a pending clone in its queue.
+    await _failed_job(backend, queue="discarded")
+    discarded_entry = await _single_open_entry(backend)
+    await backend.discard_dead_letters(
+        [discarded_entry.dead_letter_id], reason="aged", actor_by="ops"
+    )
+
+    source, _ = await _failed_job(backend, queue="redriven")
+    entry = await _single_open_entry(backend)
+    assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
+
+    backend.advance_clock_to(_START + timedelta(days=10))
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
+    retained = await backend.get_dead_letter(entry.dead_letter_id)
+    assert retained is not None and retained.state == "redriven"
+    assert await backend.get_dead_letter(discarded_entry.dead_letter_id) is None
+    assert await backend.retry_job(source) is False
+
+    # The source leaves the hot store, so nothing can re-pend it any more.
+    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: the hot store is where "left hot jobs" happens; no public seam removes a row.
+    assert await backend.prune_closed_dead_letters(timedelta(days=1), batch_size=10) == 1
+    assert await backend.get_dead_letter(entry.dead_letter_id) is None
+
+
+async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_rows() -> None:
+    backend = _make_backend()
+
+    def at(day: int) -> None:
+        backend.advance_clock_to(_START + timedelta(days=day))
+
+    eligible: list[UUID] = []
+    at(1)
+    await _failed_job(backend, queue="discarded_old")
+    entry = await _single_open_entry(backend)
+    await backend.discard_dead_letters([entry.dead_letter_id], reason="aged", actor_by="ops")
+    eligible.append(entry.dead_letter_id)
+
+    at(2)
+    source, _ = await _failed_job(backend, queue="unblocked_old")
+    entry = await _single_open_entry(backend)
+    assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
+    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: same as above.
+    eligible.append(entry.dead_letter_id)
+
+    retained: list[tuple[JobId, UUID]] = []
+    for day in range(3, 8):
+        at(day)
+        source, _ = await _failed_job(backend, queue=f"retained_{day}")
+        entry = await _single_open_entry(backend)
+        assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
+        retained.append((source, entry.dead_letter_id))
+
+    at(8)
+    await _failed_job(backend, queue="discarded_new")
+    entry = await _single_open_entry(backend)
+    await backend.discard_dead_letters([entry.dead_letter_id], reason="aged", actor_by="ops")
+    eligible.append(entry.dead_letter_id)
+
+    at(9)
+    source, _ = await _failed_job(backend, queue="unblocked_new")
+    entry = await _single_open_entry(backend)
+    assert (await backend.redrive_dead_letter(entry.dead_letter_id)).status == "redriven"
+    backend._jobs.pop(source, None)  # pyright: ignore[reportPrivateUsage]  # Why: same as above.
+    eligible.append(entry.dead_letter_id)
+
+    at(30)
+    counts: list[int] = []
+    while True:
+        deleted = await backend.prune_closed_dead_letters(timedelta(days=5), batch_size=3)
+        counts.append(deleted)
+        if deleted == 0:
+            break
+    assert counts == [3, 1, 0], (
+        "retained rows must never fill the window: every batch reaches eligible "
+        f"rows until none remain, got {counts}"
+    )
+    for dead_letter_id in eligible:
+        assert await backend.get_dead_letter(dead_letter_id) is None
+    for source, dead_letter_id in retained:
+        kept = await backend.get_dead_letter(dead_letter_id)
+        assert kept is not None and kept.state == "redriven"
+        assert await backend.retry_job(source) is False

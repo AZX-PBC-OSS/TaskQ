@@ -228,8 +228,8 @@ async def age_closed_episodes(
     The retention prune compares ``closed_at`` against the database clock; an
     episode closed by a real operator action carries "now", so a suite that
     needs it past the retention window stamps the closed timestamp. Open
-    episodes are left untouched, matching the prune's own ``state <> 'open'``
-    scope.
+    episodes are left untouched: the prune never age-deletes them, and a
+    redriven episode is retained separately while its source is still hot.
     """
     await conn.execute(
         f'UPDATE "{schema}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the age is a $1 bind.

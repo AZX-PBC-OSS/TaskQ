@@ -11,11 +11,12 @@
 -- writer, every legacy 'redriven' row, and every rolling-deploy binary
 -- without touching application code.
 --
--- GUARD SHAPE. A BEFORE UPDATE OF status trigger on the exact exit from
--- failed/crashed that dead_letter_source_reopen mirrors. It examines the
--- row's 'open'/'redriven' episodes in dead_letter_id order, locking each
--- examined row, and suppresses the UPDATE (RETURN NULL) when a 'redriven'
--- one is present.
+-- GUARD SHAPE. A BEFORE UPDATE OF status trigger on every terminal-state
+-- exit retry_job supports. Failed/crashed is the normal redriven shape; the
+-- other terminal states are reachable in a legacy estate whose pre-guard
+-- retry already re-pended a redriven source. The trigger examines the row's
+-- 'open'/'redriven' episodes in dead_letter_id order, locking each examined
+-- row, and suppresses the UPDATE (RETURN NULL) when a 'redriven' one exists.
 -- Under READ COMMITTED a waiter blocked on a redrive's 'open' row
 -- re-evaluates the predicate after the redrive commits, still matches
 -- because 'redriven' is in the predicate, and is suppressed; when the retry
@@ -76,6 +77,9 @@ WHEN (
     (
         OLD.status OPERATOR(pg_catalog.=) 'failed'
         OR OLD.status OPERATOR(pg_catalog.=) 'crashed'
+        OR OLD.status OPERATOR(pg_catalog.=) 'succeeded'
+        OR OLD.status OPERATOR(pg_catalog.=) 'cancelled'
+        OR OLD.status OPERATOR(pg_catalog.=) 'abandoned'
     )
     AND NEW.status OPERATOR(pg_catalog.<>) 'failed'
     AND NEW.status OPERATOR(pg_catalog.<>) 'crashed'

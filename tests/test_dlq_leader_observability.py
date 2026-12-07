@@ -342,18 +342,23 @@ async def test_prune_deadline_family_abort_counts_a_sweep_timeout(
     "fault",
     [
         asyncpg.exceptions.UndefinedTableError("relation does not exist"),
+        asyncpg.exceptions.UndefinedColumnError('column "source_in_hot_jobs" does not exist'),
         asyncpg.PostgresConnectionError("connection lost"),
     ],
-    ids=["undefined_table", "connection_error"],
+    ids=["undefined_table", "undefined_column", "connection_error"],
 )
 async def test_prune_tolerated_error_warns_without_counting_a_timeout(
     clean_jobs_app: JobsApp,
     monkeypatch: pytest.MonkeyPatch,
     fault: BaseException,
 ) -> None:
-    """A non-deadline tolerated error (the pre-migration ``UndefinedTableError``
-    arm, or a transient connection loss) warns, counts NO sweep timeout and
-    NO success, and leaves the sibling sweeps running."""
+    """A non-deadline tolerated error warns, counts NO sweep timeout and
+    NO success, and leaves the sibling sweeps running.
+
+    The pre-migration arms are both rolling-deploy shapes: a schema whose
+    01.00.48 round has not landed (``UndefinedTableError``) and one whose
+    01.00.52 prune-readiness column has not landed (``UndefinedColumnError``).
+    """
     events = _record_sweep_events(monkeypatch)
     backend = _PruneFaultBackend(clean_jobs_app.backend, fault)
 

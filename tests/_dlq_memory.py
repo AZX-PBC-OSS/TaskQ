@@ -31,11 +31,12 @@ def args(
     max_attempts: int = 3,
     retry_kind: str = "transient",
     schedule_to_close: datetime | None = None,
+    queue: str = "default",
 ) -> EnqueueArgs:
     return EnqueueArgs(
         id=new_job_id(),
         actor="test_actor",
-        queue="default",
+        queue=queue,
         payload={"key": "value"},
         max_attempts=max_attempts,
         retry_kind=retry_kind,  # type: ignore[arg-type]  # Why: tests use the closed RetryKind vocabulary.
@@ -53,6 +54,7 @@ async def failed_job(
     retry_kind: str = "transient",
     schedule_to_close: datetime | None = None,
     error_class: str = "ValueError",
+    queue: str = "default",
 ) -> tuple[JobId, UUID]:
     row = await backend.enqueue(
         args(
@@ -60,10 +62,11 @@ async def failed_job(
             max_attempts=max_attempts,
             retry_kind=retry_kind,
             schedule_to_close=schedule_to_close,
+            queue=queue,
         )
     )
     worker_id = new_uuid()
-    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    claimed = await backend.dispatch_batch(worker_id, [queue], 10, timedelta(seconds=60))
     assert [job.id for job in claimed] == [row.id]
     await backend.mark_failed_or_retry(
         row.id,

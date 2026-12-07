@@ -9,13 +9,18 @@ the writer is not the subject under test (a crash stamp, a workflow node), a
 raw UPDATE that impersonates its final statement.
 
 The module also pins the migration split: ``48_01`` may only create the new
-table and its indexes (no lock or scan of ``jobs``), and ``48_02`` may only
-replace functions and reinstall triggers (catalog-only). The migration runner
-wraps a whole FILE in one transaction, so that split is the lock-class
-contract.
+table and its indexes (no lock or scan of ``jobs``), ``48_02`` may only
+replace functions and reinstall triggers (catalog-only), and the ``52_03``
+to ``52_05`` prune-readiness round adds only a null-filled column, two
+partial indexes and three catalog-only triggers, retiring the superseded
+prune index in a separate post-phase file. The migration runner wraps a
+whole FILE in one transaction, so that split is the lock-class contract.
 """
 
 from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import asyncpg
 import pytest
@@ -40,6 +45,10 @@ _SCHEMA_FILE = "01.00.48_01_pre_dead_letter_entries.sql"
 _TRIGGER_FILE = "01.00.48_02_pre_dead_letter_trigger.sql"
 _REDRIVEN_INDEX_FILE = "01.00.52_01_pre_dead_letter_redriven_source_index.sql"
 _RETRY_GUARD_FILE = "01.00.52_02_pre_dead_letter_retry_guard.sql"
+_SOURCE_HOT_JOBS_FILE = "01.00.52_03_pre_dead_letter_source_hot_jobs_column.sql"
+_PRUNE_INDEX_FILE = "01.00.52_04_pre_dead_letter_prune_readiness_indexes.sql"
+_PRUNE_TRIGGER_FILE = "01.00.52_05_pre_dead_letter_prune_readiness_triggers.sql"
+_PRUNE_INDEX_DROP_FILE = "01.00.52_05_post_drop_dead_letter_closed_prune_index.sql"
 
 
 # ── Migration structure (lock-class contract) ───────────────────────────
@@ -361,7 +370,182 @@ async def test_second_episode_opens_a_new_entry_at_the_same_attempt(
     assert {row["dead_letter_id"] for row in rows} != {first_id}
 
 
+# ── Migration structure: the prune-readiness round ────────────────────
+
+
+def test_source_hot_jobs_column_file_is_a_catalog_only_alter() -> None:
+    """52_03 adds the tri-state column without touching a row."""
+    migration = {m.filename: m for m in discover()}[_SOURCE_HOT_JOBS_FILE]
+    assert migration.use_transaction
+
+    bodies = _statement_bodies(migration.render("taskq"))
+    assert bodies[0].lstrip().upper().startswith("ALTER TABLE")
+    assert "ADD COLUMN IF NOT EXISTS source_in_hot_jobs boolean" in bodies[0]
+    assert bodies[1].lstrip().upper().startswith("COMMENT ON COLUMN")
+    joined = " ".join(" ".join(bodies).split()).upper()
+    # A nullable column with no default is metadata-only: no rewrite, no scan,
+    # no index, no data statement.
+    for forbidden in ("DEFAULT", "CREATE INDEX", "UPDATE ", "DELETE "):
+        assert forbidden not in joined, forbidden
+
+
+def test_prune_readiness_index_file_builds_the_two_candidate_indexes() -> None:
+    """52_04's predicates are the populations the two prune arms select."""
+    migration = {m.filename: m for m in discover()}[_PRUNE_INDEX_FILE]
+    assert migration.use_transaction
+
+    bodies = _statement_bodies(migration.render("taskq"))
+    assert len(bodies) == 2
+    for body in bodies:
+        assert body.lstrip().upper().startswith("CREATE INDEX IF NOT EXISTS")
+    joined = " ".join(" ".join(bodies).split())
+    assert "dead_letter_entries_closed_ready_prune_idx" in joined
+    assert "(closed_at) WHERE state IN ('discarded', 'source_reopened')" in joined
+    assert "OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)" in joined
+    assert "dead_letter_entries_redriven_unverified_prune_idx" in joined
+    assert "(closed_at) WHERE state = 'redriven' AND source_in_hot_jobs IS NULL" in joined
+    assert "CONCURRENTLY" not in joined.upper()
+    assert "ALTER TABLE" not in joined.upper()
+
+
+def test_prune_readiness_trigger_file_is_catalog_only_and_qualified() -> None:
+    """52_05 installs three invoker-rights functions and their triggers."""
+    migration = {m.filename: m for m in discover()}[_PRUNE_TRIGGER_FILE]
+    assert migration.use_transaction
+
+    bodies = _statement_bodies(migration.render("taskq"))
+    kinds = [body.lstrip().upper().split(" ", 3)[:3] for body in bodies]
+    assert [kind[:2] for kind in kinds[:1]] == [["CREATE", "OR"]]
+    for body in bodies:
+        stripped = body.lstrip().upper()
+        assert stripped.startswith(
+            ("CREATE OR REPLACE FUNCTION", "DROP TRIGGER", "CREATE TRIGGER")
+        ), stripped.splitlines()[0]
+
+    joined = " ".join(" ".join(bodies).split())
+    for fragment in (
+        "OPERATOR(pg_catalog.=)",
+        "ORDER BY dle.dead_letter_id",
+        "FOR UPDATE",
+        "RETURN NULL",
+        "IS DISTINCT FROM FALSE",
+        "AFTER DELETE ON",
+        "BEFORE INSERT OR UPDATE OF state",
+        "BEFORE DELETE ON",
+        "dead_letter_source_deleted_unblock",
+        "dead_letter_redriven_hot_source_stamp",
+        "dead_letter_redriven_hot_delete_guard",
+    ):
+        assert fragment in joined, fragment
+    # Catalog-only: no data statement and no index work in this file.
+    for forbidden in ("ALTER TABLE", "CREATE INDEX", "DROP INDEX", "DROP COLUMN"):
+        assert forbidden not in joined.upper(), forbidden
+
+
+def test_prune_readiness_drop_file_retires_the_superseded_index_concurrently() -> None:
+    """52_05's post file is the one sanctioned concurrent drop."""
+    migration = {m.filename: m for m in discover()}[_PRUNE_INDEX_DROP_FILE]
+    assert migration.phase == "post"
+    assert migration.use_transaction is False
+
+    bodies = _statement_bodies(migration.render("taskq"))
+    assert len(bodies) == 1
+    statement = bodies[0]
+    assert statement.lstrip().upper().startswith("DROP INDEX CONCURRENTLY IF EXISTS")
+    assert "dead_letter_entries_closed_prune_idx" in statement
+
+
 # ── search_path safety ──────────────────────────────────────────────────
+
+
+@asynccontextmanager
+async def _decoy_search_path(
+    pg_dsn: str,
+    *,
+    shadow: tuple[str, ...],
+) -> AsyncGenerator[asyncpg.Connection]:
+    """A connection inside a transaction whose ``search_path`` is the decoy.
+
+    Every trigger in this module runs with invoker rights, so a caller's
+    ``search_path`` can shadow the text, uuid, jsonb, or smallint operators its
+    body evaluates. *shadow* names the families this test proves a trigger
+    never reaches; the control statement for each proves the shadow is real
+    before the caller drives a write with it.
+
+    Families are per test rather than all at once because the test's own
+    fixture statements are ordinary unqualified SQL: shadowing a family they
+    use would make the fixture raise instead of the trigger.
+    """
+    decoy = f"dlqdecoy_{new_uuid().hex[:8]}"
+    boom = "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
+    ddl = [f'CREATE SCHEMA "{decoy}"']
+    controls: list[str] = []
+    if "text" in shadow:
+        ddl.extend(
+            [
+                f'CREATE FUNCTION "{decoy}".boom_text(text, text) RETURNS boolean {boom}',
+                f'CREATE OPERATOR "{decoy}".= (LEFTARG = text, RIGHTARG = text, '
+                f'FUNCTION = "{decoy}".boom_text)',
+                f'CREATE OPERATOR "{decoy}".<> (LEFTARG = text, RIGHTARG = text, '
+                f'FUNCTION = "{decoy}".boom_text)',
+            ]
+        )
+        controls.append("SELECT 'a' = 'b'")
+    if "uuid" in shadow:
+        ddl.extend(
+            [
+                f'CREATE FUNCTION "{decoy}".boom_uuid(uuid, uuid) RETURNS boolean {boom}',
+                f'CREATE OPERATOR "{decoy}".= (LEFTARG = uuid, RIGHTARG = uuid, '
+                f'FUNCTION = "{decoy}".boom_uuid)',
+            ]
+        )
+        controls.append(f"SELECT '{new_uuid()}'::uuid = '{new_uuid()}'::uuid")
+    if "jsonb" in shadow:
+        ddl.extend(
+            [
+                f'CREATE FUNCTION "{decoy}".boom_jsonb(jsonb, text) RETURNS boolean {boom}',
+                f'CREATE OPERATOR "{decoy}".? (LEFTARG = jsonb, RIGHTARG = text, '
+                f'FUNCTION = "{decoy}".boom_jsonb)',
+                f'CREATE FUNCTION "{decoy}".boom_jsonb_out(jsonb, text) RETURNS text {boom}',
+                f'CREATE OPERATOR "{decoy}".->> (LEFTARG = jsonb, RIGHTARG = text, '
+                f'FUNCTION = "{decoy}".boom_jsonb_out)',
+            ]
+        )
+        controls.append("SELECT '{}'::jsonb ? 'k'")
+    if "smallint" in shadow:
+        ddl.extend(
+            [
+                f'CREATE FUNCTION "{decoy}".boom_int2(smallint, smallint) RETURNS boolean {boom}',
+                f'CREATE OPERATOR "{decoy}".>= (LEFTARG = smallint, RIGHTARG = smallint, '
+                f'FUNCTION = "{decoy}".boom_int2)',
+            ]
+        )
+        controls.append("SELECT 1::smallint >= 2::smallint")
+
+    admin = await asyncpg.connect(pg_dsn)
+    try:
+        await admin.execute("; ".join(ddl))
+        # Control: an unqualified comparison really does reach the decoy.
+        caller = await asyncpg.connect(pg_dsn)
+        try:
+            for statement in controls:
+                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
+                    async with caller.transaction():
+                        await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                        await caller.execute(statement)
+        finally:
+            await caller.close()
+
+        subject = await asyncpg.connect(pg_dsn)
+        try:
+            async with subject.transaction():
+                await subject.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
+                yield subject
+        finally:
+            await subject.close()
+    finally:
+        await admin.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
+        await admin.close()
 
 
 async def test_triggers_resolve_catalog_operators_under_a_decoy_search_path(
@@ -375,65 +559,25 @@ async def test_triggers_resolve_catalog_operators_under_a_decoy_search_path(
     await ensure_worker(backend, worker_id)
     job_id = await enqueue_and_claim(backend, worker_id)
 
-    decoy = f"dlqdecoy_{new_uuid().hex[:8]}"
-    admin = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        await admin.execute(
-            f'CREATE SCHEMA "{decoy}"; '
-            f'CREATE FUNCTION "{decoy}".boom_text(text, text) RETURNS boolean '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".= (LEFTARG = text, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_text); '
-            f'CREATE OPERATOR "{decoy}".<> (LEFTARG = text, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_text); '
-            f'CREATE FUNCTION "{decoy}".boom_jsonb_text(jsonb, text) RETURNS boolean '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".? (LEFTARG = jsonb, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_jsonb_text); '
-            f'CREATE FUNCTION "{decoy}".boom_jsonb_text_out(jsonb, text) RETURNS text '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".->> (LEFTARG = jsonb, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_jsonb_text_out); '
-            f'CREATE FUNCTION "{decoy}".boom_int2(smallint, smallint) RETURNS boolean '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".>= (LEFTARG = smallint, RIGHTARG = smallint, '
-            f'FUNCTION = "{decoy}".boom_int2)'
+    async with _decoy_search_path(
+        module_pg_schema.pg_dsn, shadow=("text", "jsonb", "smallint")
+    ) as writer:
+        await stamp_terminal_status(
+            writer,
+            module_pg_schema.schema_name,
+            job_id,
+            error_class="PayloadValidationError",
         )
-        # Control: an unqualified comparison really does reach the decoy.
-        caller = await asyncpg.connect(module_pg_schema.pg_dsn)
-        try:
-            async with caller.transaction():
-                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
-                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
-                    await caller.execute("SELECT 'a' = 'b'")
-        finally:
-            await caller.close()
-
-        writer = await asyncpg.connect(module_pg_schema.pg_dsn)
-        try:
-            async with writer.transaction():
-                await writer.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
-                await stamp_terminal_status(
-                    writer,
-                    module_pg_schema.schema_name,
-                    job_id,
-                    error_class="PayloadValidationError",
-                )
-                captured = await entries_for(writer, module_pg_schema.schema_name, job_id)
-                assert len(captured) == 1
-                assert captured[0]["dlq_reason"] == "poison"
-                dead_letter_id = captured[0]["dead_letter_id"]
-                await writer.execute(
-                    f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is bound.
-                    "SET status = 'scheduled', scheduled_at = clock_timestamp() "
-                    "WHERE id = $1",
-                    job_id,
-                )
-        finally:
-            await writer.close()
-    finally:
-        await admin.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
-        await admin.close()
+        captured = await entries_for(writer, module_pg_schema.schema_name, job_id)
+        assert len(captured) == 1
+        assert captured[0]["dlq_reason"] == "poison"
+        dead_letter_id = captured[0]["dead_letter_id"]
+        await writer.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is bound.
+            "SET status = 'scheduled', scheduled_at = clock_timestamp() "
+            "WHERE id = $1",
+            job_id,
+        )
 
     assert (await open_entries(backend)).entries == []
     closed = await backend.get_dead_letter(dead_letter_id)
@@ -458,64 +602,22 @@ async def test_retry_guard_resolves_catalog_operators_under_a_decoy_search_path(
     redriven = await backend.redrive_dead_letter(entries[blocked_job].dead_letter_id)
     assert redriven.status == "redriven"
 
-    decoy = f"retrydecoy_{new_uuid().hex[:8]}"
-    admin = await asyncpg.connect(module_pg_schema.pg_dsn)
-    try:
-        await admin.execute(
-            f'CREATE SCHEMA "{decoy}"; '
-            f'CREATE FUNCTION "{decoy}".boom_text(text, text) RETURNS boolean '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".= (LEFTARG = text, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_text); '
-            f'CREATE OPERATOR "{decoy}".<> (LEFTARG = text, RIGHTARG = text, '
-            f'FUNCTION = "{decoy}".boom_text); '
-            f'CREATE FUNCTION "{decoy}".boom_uuid(uuid, uuid) RETURNS boolean '
-            "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decoy operator resolved'; END $$; "
-            f'CREATE OPERATOR "{decoy}".= (LEFTARG = uuid, RIGHTARG = uuid, '
-            f'FUNCTION = "{decoy}".boom_uuid)'
+    async with _decoy_search_path(module_pg_schema.pg_dsn, shadow=("text", "uuid")) as writer:
+        suppressed = await writer.fetchval(
+            # The predicate is qualified because this statement's own
+            # uuid equality must not resolve through the decoy either.
+            f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            "SET status = 'pending' WHERE id OPERATOR(pg_catalog.=) $1 RETURNING id",
+            blocked_job,
         )
-        caller = await asyncpg.connect(module_pg_schema.pg_dsn)
-        try:
-            async with caller.transaction():
-                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
-                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
-                    await caller.execute("SELECT 'a' = 'b'")
-        finally:
-            await caller.close()
-        caller = await asyncpg.connect(module_pg_schema.pg_dsn)
-        try:
-            async with caller.transaction():
-                await caller.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
-                with pytest.raises(asyncpg.RaiseError, match="decoy operator resolved"):
-                    await caller.execute(f"SELECT '{new_uuid()}'::uuid = '{new_uuid()}'::uuid")
-        finally:
-            await caller.close()
+        assert suppressed is None
 
-        writer = await asyncpg.connect(module_pg_schema.pg_dsn)
-        try:
-            async with writer.transaction():
-                await writer.execute(f'SET LOCAL search_path = "{decoy}", pg_catalog')
-
-                suppressed = await writer.fetchval(
-                    # The predicate is qualified because this statement's own
-                    # uuid equality must not resolve through the decoy either.
-                    f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
-                    "SET status = 'pending' WHERE id OPERATOR(pg_catalog.=) $1 RETURNING id",
-                    blocked_job,
-                )
-                assert suppressed is None
-
-                permitted = await writer.fetchval(
-                    f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
-                    "SET status = 'pending' WHERE id OPERATOR(pg_catalog.=) $1 RETURNING id",
-                    allowed_job,
-                )
-                assert permitted == allowed_job
-        finally:
-            await writer.close()
-    finally:
-        await admin.execute(f'DROP SCHEMA IF EXISTS "{decoy}" CASCADE')
-        await admin.close()
+        permitted = await writer.fetchval(
+            f'UPDATE "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is $1-bound.
+            "SET status = 'pending' WHERE id OPERATOR(pg_catalog.=) $1 RETURNING id",
+            allowed_job,
+        )
+        assert permitted == allowed_job
 
     blocked = await backend.get(blocked_job)
     assert blocked is not None and blocked.status == "failed"
@@ -525,3 +627,63 @@ async def test_retry_guard_resolves_catalog_operators_under_a_decoy_search_path(
     assert allowed is not None and allowed.status == "pending"
     reopened = await backend.get_dead_letter(entries[allowed_job].dead_letter_id)
     assert reopened is not None and reopened.state == "source_reopened"
+
+
+async def test_prune_readiness_triggers_resolve_catalog_operators_under_a_decoy_search_path(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The stamp, unblock, and delete-guard triggers are invoker-rights too.
+
+    Each one compares a text state, a uuid job id, and a boolean verdict under
+    a caller-controlled ``search_path``, so each must resolve every operator
+    through ``pg_catalog`` in its body and in its WHEN clause.
+    """
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    source_job = await enqueue_and_claim(backend, worker_id)
+    await fail_running_job(backend, source_job, worker_id)
+
+    async with _decoy_search_path(
+        module_pg_schema.pg_dsn, shadow=("text", "uuid", "jsonb", "smallint")
+    ) as writer:
+        # The stamp trigger runs on the close itself.
+        await writer.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; values are $N binds.
+            "SET state = 'redriven', closed_at = clock_timestamp(), "
+            "close_reason = 'redriven' WHERE source_job_id OPERATOR(pg_catalog.=) $1",
+            source_job,
+        )
+        verdict = await writer.fetchval(
+            f'SELECT source_in_hot_jobs FROM "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is a bind.
+            "WHERE source_job_id OPERATOR(pg_catalog.=) $1",
+            source_job,
+        )
+        assert verdict is True, "the stamp must verify the hot source under the decoy"
+
+        # The delete guard checks jobs for a legacy (unverified) row.
+        await writer.execute(
+            f'UPDATE "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is a bind.
+            "SET source_in_hot_jobs = NULL WHERE source_job_id OPERATOR(pg_catalog.=) $1",
+            source_job,
+        )
+        deleted = await writer.fetchval(
+            f'DELETE FROM "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is a bind.
+            "WHERE source_job_id OPERATOR(pg_catalog.=) $1 RETURNING dead_letter_id",
+            source_job,
+        )
+        assert deleted is None, "the delete guard must fail closed under the decoy"
+
+        # The unblock trigger flips the verdict when the source leaves.
+        await writer.execute(
+            f'DELETE FROM "{module_pg_schema.schema_name}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; the id is bound.
+            "WHERE id OPERATOR(pg_catalog.=) $1",
+            source_job,
+        )
+        unblocked = await writer.fetchval(
+            f'SELECT source_in_hot_jobs FROM "{module_pg_schema.schema_name}".dead_letter_entries '  # noqa: S608  # Why: fixture-owned schema identifier; the id is a bind.
+            "WHERE source_job_id OPERATOR(pg_catalog.=) $1",
+            source_job,
+        )
+        assert unblocked is False, "the unblock must verify the departure under the decoy"

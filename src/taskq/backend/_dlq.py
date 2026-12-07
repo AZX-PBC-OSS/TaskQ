@@ -655,11 +655,30 @@ async def _prune_closed_dead_letters(
     batch_size: int = 1000,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
 ) -> int:
-    """Delete one bounded batch of closed episodes older than *retention*.
+    """Delete one bounded batch of prune-ready closed episodes older than *retention*.
 
-    ``state <> 'open'`` is the whole safety contract: a live episode is
-    never age-deleted, no matter how old it is. The maintenance leader's
-    ``dlq_prune`` sweep repeats the call to drain a deeper backlog.
+    A closed episode is ready when no retry can still act on it:
+    ``'discarded'`` and ``'source_reopened'`` episodes always are, and a
+    ``'redriven'`` episode is once its source row has left the hot ``jobs``
+    table (``source_in_hot_jobs`` FALSE). An ``'open'`` episode is never
+    age-deleted, and an aged ``'redriven'`` episode whose source is still hot
+    is retained: it is the record ``retry_job``'s redriven-source guard
+    reads, so deleting it would let the already-redriven source run twice.
+
+    Two arms, each bounded by ``batch_size`` and each served by its own
+    candidate index (``01.00.52_04``):
+
+    * ready rows, up to ``batch_size``, deleted with no ``jobs`` lookup - a
+      retained row is not a candidate at all, so it cannot occupy the window
+      and starve the rows behind it;
+    * only when the first arm deleted less than ``batch_size``, the remaining
+      budget resolves that many episodes whose verdict predates the column
+      (``source_in_hot_jobs`` NULL): each is checked against ``jobs`` once,
+      deleted when absent and parked TRUE when present, which takes it out of
+      both candidate indexes for good.
+
+    The maintenance leader's ``dlq_prune`` sweep repeats the call to drain a
+    deeper backlog.
     """
     require_schema(schema)
     validate_positive("batch_size", batch_size)
@@ -672,19 +691,39 @@ async def _prune_closed_dead_letters(
             statement_timeout_ms=statement_timeout_ms,
             statement_count=4,
         ):
-            deleted = await conn.fetchval(_prune_sql(schema), retention, batch_size)
-    return int(deleted)
+            deleted = int(await conn.fetchval(_prune_ready_sql(schema), retention, batch_size))
+            remaining = batch_size - deleted
+            if remaining > 0:
+                classified = await conn.fetch(
+                    _classify_unverified_redriven_sql(schema), retention, remaining
+                )
+                absent = [
+                    rec["dead_letter_id"]
+                    for rec in classified
+                    if rec["source_in_hot_jobs"] is False
+                ]
+                if absent:
+                    deleted += len(
+                        await conn.fetch(_delete_unverified_redriven_sql(schema), absent)
+                    )
+    return deleted
 
 
 @lru_cache(maxsize=64)
-def _prune_sql(schema: str) -> str:
+def _prune_ready_sql(schema: str) -> str:
     # The STABLE cutoff keeps retention in the index condition; a volatile
-    # clock makes PostgreSQL filter every closed row it walks instead.
+    # clock makes PostgreSQL filter every closed row it walks instead. The
+    # ready predicate is repeated from dead_letter_entries_closed_ready_prune_idx:
+    # the planner can only use the partial index when it proves this query's
+    # quals imply that predicate, so the two must stay the same expression.
     return f"""\
 WITH doomed AS MATERIALIZED (
     SELECT dead_letter_id
     FROM "{schema}".dead_letter_entries
-    WHERE state <> 'open'
+    WHERE (
+        state IN ('discarded', 'source_reopened')
+        OR (state = 'redriven' AND source_in_hot_jobs IS FALSE)
+    )
       AND closed_at IS NOT NULL
       AND closed_at < statement_timestamp() - $1::interval
     ORDER BY closed_at
@@ -692,8 +731,54 @@ WITH doomed AS MATERIALIZED (
 ),
 deleted AS (
     DELETE FROM "{schema}".dead_letter_entries AS d
-    USING doomed
-    WHERE d.dead_letter_id = doomed.dead_letter_id
+    WHERE d.dead_letter_id = ANY (ARRAY(SELECT dead_letter_id FROM doomed))
     RETURNING d.dead_letter_id
 )
 SELECT count(*)::int FROM deleted"""
+
+
+@lru_cache(maxsize=64)
+def _classify_unverified_redriven_sql(schema: str) -> str:
+    # The candidate window locks its rows FOR UPDATE SKIP LOCKED, so a
+    # concurrent prune (another leader mid-handover) never resolves the same
+    # legacy row twice, and the READ COMMITTED re-check of
+    # ``source_in_hot_jobs IS NULL`` on the UPDATE cannot park a row a
+    # concurrent jobs delete has already verified absent.
+    return f"""\
+WITH unverified AS MATERIALIZED (
+    SELECT dead_letter_id
+    FROM "{schema}".dead_letter_entries
+    WHERE state = 'redriven'
+      AND source_in_hot_jobs IS NULL
+      AND closed_at IS NOT NULL
+      AND closed_at < statement_timestamp() - $1::interval
+    ORDER BY closed_at
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+),
+classified AS (
+    UPDATE "{schema}".dead_letter_entries AS d
+    SET source_in_hot_jobs = EXISTS (
+        SELECT 1
+        FROM "{schema}".jobs AS j
+        WHERE j.id = d.source_job_id
+    )
+    WHERE d.dead_letter_id = ANY (ARRAY(SELECT dead_letter_id FROM unverified))
+      AND d.source_in_hot_jobs IS NULL
+    RETURNING d.dead_letter_id, d.source_in_hot_jobs
+)
+SELECT dead_letter_id, source_in_hot_jobs FROM classified"""
+
+
+@lru_cache(maxsize=64)
+def _delete_unverified_redriven_sql(schema: str) -> str:
+    # Primary-key bound: the ids were locked and stamped FALSE by
+    # _classify_unverified_redriven_sql in this same transaction, so the
+    # verdict needs no second test here - keeping one would let the planner
+    # walk the ready-prune index instead of this batch's key lookups.
+    return (
+        f'DELETE FROM "{schema}".dead_letter_entries '  # Why: only the validated schema identifier is interpolated; the ids are a $1 bind.
+        "WHERE dead_letter_id = ANY($1::uuid[]) "
+        "AND state = 'redriven' "
+        "RETURNING dead_letter_id"
+    )
