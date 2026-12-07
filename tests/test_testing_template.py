@@ -37,6 +37,7 @@ import pytest
 import pytest_asyncio
 import structlog
 
+from taskq.migrate import Phase
 from taskq.testing import pg as testing_pg
 from taskq.testing import template as template_module
 from taskq.testing._shared_containers import (
@@ -97,6 +98,8 @@ def _template_name(
     schema: str = "taskq",
     seed_default_actors: bool = False,
     extra_fingerprint: str = "",
+    phase: Phase | None = None,
+    base_template: str = "template0",
 ) -> str:
     """Run-scoped name of the template for these inputs."""
     return template_db_name(
@@ -104,6 +107,8 @@ def _template_name(
         seed_default_actors=seed_default_actors,
         prefix=_template_prefix(),
         extra_fingerprint=extra_fingerprint,
+        phase=phase,
+        base_template=base_template,
     )
 
 
@@ -220,6 +225,18 @@ async def _template_state(admin_dsn: str, db_name: str) -> asyncpg.Record | None
         await conn.close()
 
 
+async def _migration_keys(dsn: str, schema: str) -> set[str]:
+    """Ledger keys recorded in ``{schema}.schema_migrations`` of ``dsn``."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        rows = await conn.fetch(
+            f'SELECT version FROM "{schema}".schema_migrations'  # noqa: S608  # Why: schema is a fixture-owned validated identifier, no external input.
+        )
+        return {str(row["version"]) for row in rows}
+    finally:
+        await conn.close()
+
+
 async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
     conn = await asyncpg.connect(admin_dsn)
     try:
@@ -253,6 +270,77 @@ def test_migration_fingerprint_is_a_full_sha256_digest() -> None:
     fingerprint = migration_fingerprint()
     assert _HEX_64.match(fingerprint), fingerprint
     assert migration_fingerprint() == fingerprint
+
+
+_GOLDEN_DEFAULT_FINGERPRINT = "ea54b7694517e34331b03fa7336de6dcfbd0c89636471cc927196b7bafd5d2de"
+_GOLDEN_DEFAULT_TEMPLATE_NAME = "tq_tpl_ea54b7694517e34331b03fa7336de6dc"
+
+
+def test_default_fingerprint_and_name_match_the_published_golden_values() -> None:
+    """The default payload is a compatibility contract, not an implementation detail.
+
+    Every downstream suite's persistent template is named from these values,
+    and a template already built on a shared cluster is only reused while its
+    name still matches: a default call must never derive a different one. Both
+    literals are re-pinned in the change that adds a bundled migration, which
+    legitimately changes what the default fingerprint covers.
+    """
+    assert migration_fingerprint() == _GOLDEN_DEFAULT_FINGERPRINT
+    assert template_db_name() == _GOLDEN_DEFAULT_TEMPLATE_NAME
+
+
+def test_phase_and_base_template_derive_distinct_fingerprints_and_names() -> None:
+    default = migration_fingerprint()
+    pre = migration_fingerprint(phase="pre")
+    chained = migration_fingerprint(phase="post", base_template="tq_chain_base")
+    rebased = migration_fingerprint(base_template="tq_chain_base")
+
+    assert len({default, pre, chained, rebased}) == 4, (
+        "a non-default phase or base_template must never share a template with another build"
+    )
+    assert template_db_name(phase="pre") == f"{DEFAULT_TEMPLATE_PREFIX}{pre[:32]}"
+    assert (
+        template_db_name(phase="post", base_template="tq_chain_base")
+        == f"{DEFAULT_TEMPLATE_PREFIX}{chained[:32]}"
+    )
+    assert template_db_name(base_template="tq_chain_base") == (
+        f"{DEFAULT_TEMPLATE_PREFIX}{rebased[:32]}"
+    )
+
+
+def test_each_phase_fingerprint_tracks_only_its_own_migrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A phase selector narrows the migration set, it does not just label it."""
+    from taskq import migrate
+
+    pre_baseline = migration_fingerprint(phase="pre")
+    post_baseline = migration_fingerprint(phase="post", base_template="tq_chain_base")
+    bundled = migrate.discover()
+
+    def _changed_sql(migration: migrate.Migration) -> migrate.Migration:
+        return replace(migration, sql_template=migration.sql_template + "\n-- changed\n")
+
+    def _with_changed(phase: str) -> list[migrate.Migration]:
+        return [
+            _changed_sql(migration) if migration.phase == phase else migration
+            for migration in bundled
+        ]
+
+    monkeypatch.setattr(migrate, "discover", lambda: _with_changed("post"))
+    assert migration_fingerprint(phase="pre") == pre_baseline, (
+        "a pre-phase template's contents must not change with a post migration"
+    )
+    assert migration_fingerprint(phase="post", base_template="tq_chain_base") != post_baseline
+
+    monkeypatch.setattr(migrate, "discover", lambda: _with_changed("pre"))
+    assert migration_fingerprint(phase="pre") != pre_baseline
+    assert migration_fingerprint(phase="post", base_template="tq_chain_base") == post_baseline
+
+
+def test_template_db_name_rejects_a_post_phase_template_on_template0() -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        template_db_name(phase="post")
 
 
 @pytest.mark.parametrize(
@@ -382,6 +470,76 @@ async def test_extra_setup_requires_an_extra_fingerprint(
                 extra_setup=_rejecting_extra_setup,
                 extra_fingerprint=suffix,
             )
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [1, 1.5, ["pre"], object()],
+    ids=["int", "float", "list", "object"],
+)
+async def test_ensure_rejects_non_string_phases_before_connecting(
+    forbid_connections: None, phase: object
+) -> None:
+    with pytest.raises(TypeError, match="phase must be None, 'pre', or 'post'"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase=phase)
+
+
+@pytest.mark.parametrize("phase", ["", "PRE", "pre ", "all", "both"])
+async def test_ensure_rejects_unknown_phases_before_connecting(
+    forbid_connections: None, phase: str
+) -> None:
+    with pytest.raises(ValueError, match="phase must be None, 'pre', or 'post'"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase=phase)
+
+
+@pytest.mark.parametrize(
+    "base_template",
+    ["template1", "postgres"],
+    ids=["site-mutable-template1", "cluster-postgres"],
+)
+async def test_ensure_rejects_builtin_base_templates_before_connecting(
+    forbid_connections: None, base_template: str
+) -> None:
+    with pytest.raises(ValueError, match="built-in"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=base_template)
+
+
+@pytest.mark.parametrize(
+    ("base_template", "reason"),
+    [
+        ("", "a PostgreSQL identifier"),
+        ("not a name", "a PostgreSQL identifier"),
+        ('has"quote', "a PostgreSQL identifier"),
+        ("x" * 64, "at most 63 bytes"),
+    ],
+    ids=["empty", "space", "quote", "overlong"],
+)
+async def test_ensure_rejects_invalid_base_template_names_before_connecting(
+    forbid_connections: None, base_template: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=f"base_template must be {reason}"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=base_template)
+
+
+async def test_ensure_rejects_a_non_string_base_template_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="base_template must be a PostgreSQL database name"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=7)
+
+
+async def test_post_phase_template_requires_a_chained_base(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase="post")
+
+
+async def test_create_rejects_a_post_phase_template_on_template0(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        await create_migrated_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", phase="post")
 
 
 @pytest.mark.parametrize(
@@ -1021,6 +1179,223 @@ async def test_concurrent_clones_from_one_template_succeed(
     after = await _template_state(pg_dsn, tpl_db)
     assert after is not None
     assert int(after["oid"]) == int(before["oid"]), "cloning must never rebuild the template"
+
+
+# ── Phase-filtered and chained templates ──────────────────────────────
+
+
+def _bundled_keys(*, phase: Phase | None = None) -> set[str]:
+    """Ledger keys the bundled migration set contains for one phase."""
+    from taskq import migrate
+
+    return {m.key for m in migrate.discover() if phase is None or m.phase == phase}
+
+
+async def test_phase_pre_template_records_only_pre_migrations(
+    templates: _TemplateHarness,
+) -> None:
+    schema = "tq_phase_pre"
+    tpl_db = await templates.ensure(schema=schema, phase="pre")
+    assert tpl_db == _template_name(schema=schema, phase="pre")
+
+    scratch_name = _scratch_name("phase_pre")
+    scratch_dsn = await templates.clone(scratch_name, schema=schema, phase="pre")
+    recorded = await _migration_keys(scratch_dsn, schema)
+    await templates.drop_scratch(scratch_name)
+
+    assert recorded == _bundled_keys(phase="pre"), (
+        "a pre-phase template must hold exactly the pre migrations"
+    )
+    assert all(key.endswith(":pre") for key in recorded), (
+        "a pre-phase template must record no post migration at all"
+    )
+
+
+async def test_phase_post_template_chained_on_a_pre_base_completes_the_set(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_phase_chain"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+
+    assert post_db == _template_name(schema=schema, phase="post", base_template=pre_db)
+    assert post_db != pre_db
+    for name in (pre_db, post_db):
+        state = await _template_state(pg_dsn, name)
+        assert state is not None
+        assert bool(state["datistemplate"]) is True
+        assert bool(state["datallowconn"]) is False
+
+    scratch_name = _scratch_name("phase_chain")
+    scratch_dsn = await templates.clone(
+        scratch_name, schema=schema, phase="post", base_template=pre_db
+    )
+    recorded = await _migration_keys(scratch_dsn, schema)
+    await templates.drop_scratch(scratch_name)
+
+    assert recorded == _bundled_keys(), (
+        "the chained post template must complete the migration set its pre base started"
+    )
+
+
+@pytest.mark.parametrize("phase", [None, "pre"], ids=["all-phases", "pre"])
+async def test_application_setup_layers_on_a_compatible_sealed_base(
+    pg_dsn: str, templates: _TemplateHarness, phase: Phase | None
+) -> None:
+    schema = "tq_application_chain"
+    base_db = await templates.ensure(schema=schema, phase=phase)
+
+    async def _create_application_settings(conn: asyncpg.Connection, schema: str) -> None:
+        await conn.execute(f'CREATE TABLE "{schema}".application_settings (id integer)')
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "phase": phase,
+        "base_template": base_db,
+        "extra_setup": _create_application_settings,
+        "extra_fingerprint": "application-settings-v1",
+    }
+    child_db = await templates.ensure(**params)
+    assert child_db != base_db
+
+    scratch_name = _scratch_name(f"application_chain_{phase or 'all'}")
+    scratch_dsn = await templates.clone(scratch_name, **params)
+    recorded = await _migration_keys(scratch_dsn, schema)
+    application_table = await _fetchval(
+        scratch_dsn, "SELECT to_regclass($1)", f"{schema}.application_settings"
+    )
+    await templates.drop_scratch(scratch_name)
+
+    assert recorded == _bundled_keys(phase=phase)
+    assert application_table is not None, (
+        "a child template must carry both its base migrations and application setup"
+    )
+    child_state = await _template_state(pg_dsn, child_db)
+    assert child_state is not None
+    assert bool(child_state["datistemplate"]) is True
+    assert bool(child_state["datallowconn"]) is False
+
+
+async def test_pre_phase_on_a_base_that_carries_post_migrations_fails_closed(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_chain_guard"
+    # A base built without a phase restriction has already run the post phase.
+    base_db = await templates.ensure(schema=schema)
+    target = _template_name(schema=schema, phase="pre", base_template=base_db)
+    templates.templates.append(target)
+
+    with pytest.raises(ValueError) as excinfo:
+        await _ensure_template(pg_dsn, schema=schema, phase="pre", base_template=base_db)
+
+    message = str(excinfo.value)
+    assert base_db in message, "the refusal must name the base_template that caused it"
+    assert schema in message, "the refusal must name the schema whose ledger was checked"
+    assert await _template_state(pg_dsn, target) is None, (
+        "a refused pre-phase build must not leave a partial target behind"
+    )
+    base_state = await _template_state(pg_dsn, base_db)
+    assert base_state is not None
+    assert bool(base_state["datistemplate"]) is True, "the base must survive the refusal"
+
+
+@pytest.mark.parametrize(
+    "base_state",
+    ["missing", "ordinary-database", "marked-but-connectable"],
+    ids=["missing", "ordinary-database", "unsealed"],
+)
+async def test_custom_base_must_be_an_existing_sealed_template(
+    pg_dsn: str, templates: _TemplateHarness, base_state: str
+) -> None:
+    label = base_state.replace("-", "_")
+    schema = f"tq_base_guard_{label}"
+    base_name = f"tq_base_{_run_token()}_{label}"
+    target = _template_name(schema=schema, base_template=base_name)
+    templates.templates.append(target)
+    await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{base_name}" WITH (FORCE)')
+    try:
+        if base_state != "missing":
+            await _create_database(pg_dsn, base_name)
+        if base_state == "marked-but-connectable":
+            await _execute(pg_dsn, f'ALTER DATABASE "{base_name}" WITH IS_TEMPLATE = true')
+
+        # A crashed build's debris in the target's place: the base guard runs
+        # before the discard, so this must survive the refusal untouched.
+        await _drop_template(pg_dsn, target)
+        await _create_database(pg_dsn, target)
+        partial = await _template_state(pg_dsn, target)
+        assert partial is not None
+
+        with pytest.raises(ValueError) as excinfo:
+            await _ensure_template(pg_dsn, schema=schema, base_template=base_name)
+
+        assert base_name in str(excinfo.value), "the refusal must name the rejected base"
+        survived = await _template_state(pg_dsn, target)
+        assert survived is not None, (
+            "a rejected base must not cost the caller its existing incomplete target"
+        )
+        assert int(survived["oid"]) == int(partial["oid"])
+    finally:
+        if base_state != "missing":
+            with contextlib.suppress(Exception):
+                await _execute(pg_dsn, f'ALTER DATABASE "{base_name}" WITH IS_TEMPLATE = false')
+            await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{base_name}" WITH (FORCE)')
+
+
+async def test_custom_base_build_retries_object_in_use(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    schema = "tq_base_retry"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    connections = _install_failing_clone_connection(monkeypatch, failures=2)
+
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+
+    assert post_db == _template_name(schema=schema, phase="post", base_template=pre_db)
+    assert _create_database_attempts(connections) == 3, (
+        "a custom-base build must retry the transient 55006 clone failure"
+    )
+    assert [
+        event["attempt"] for event in structlog_capture if event["event"] == "template-clone-retry"
+    ] == [1, 2]
+    assert not any(
+        "pg_terminate_backend" in statement.lower()
+        for connection in connections
+        for statement in connection.statements
+    ), "a custom-base build must never terminate foreign sessions"
+    state = await _template_state(pg_dsn, post_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is True
+    assert bool(state["datallowconn"]) is False
+
+
+async def test_sealed_chained_template_survives_its_base_and_is_reused(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_chain_independent"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+    child_before = await _template_state(pg_dsn, post_db)
+    assert child_before is not None
+
+    await _drop_template(pg_dsn, pre_db)
+    templates.templates.remove(pre_db)
+    assert await _template_state(pg_dsn, pre_db) is None
+
+    child_after = await _template_state(pg_dsn, post_db)
+    assert child_after is not None, "dropping a base template must not cascade to a sealed child"
+    assert int(child_after["oid"]) == int(child_before["oid"])
+
+    reused = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+    assert reused == post_db
+    reused_state = await _template_state(pg_dsn, post_db)
+    assert reused_state is not None
+    assert int(reused_state["oid"]) == int(child_before["oid"]), (
+        "a sealed child must be reused even after its base_template was dropped"
+    )
 
 
 class _CancellingConnection:

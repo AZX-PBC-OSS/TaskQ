@@ -1,20 +1,30 @@
 """Fingerprinted PostgreSQL template databases for real-PostgreSQL test suites.
 
-A template database is built once from the pristine ``template0``, migrated
-with the bundled TaskQ migrations, optionally seeded and extended by the
-caller, and then *sealed* (``IS_TEMPLATE = true``, ``ALLOW_CONNECTIONS =
-false``). Sealing is the commit point: a template with that state is
-complete, and every clone made from it is complete with it. Per-test scratch
-databases are cloned with ``CREATE DATABASE ... TEMPLATE``, which on
-PostgreSQL 15+ uses ``STRATEGY = WAL_LOG`` and therefore avoids the
-``FILE_COPY`` double checkpoint.
+A template database is built once, migrated with the bundled TaskQ
+migrations, optionally seeded and extended by the caller, and then *sealed*
+(``IS_TEMPLATE = true``, ``ALLOW_CONNECTIONS = false``). Sealing is the
+commit point: a template with that state is complete, and every clone made
+from it is complete with it. Per-test scratch databases are cloned with
+``CREATE DATABASE ... TEMPLATE``, which on PostgreSQL 15+ uses ``STRATEGY =
+WAL_LOG`` and therefore avoids the ``FILE_COPY`` double checkpoint.
+
+A template is built from the pristine ``template0`` unless the caller names
+an existing sealed template as its ``base_template``. Chaining layers
+contents - a ``phase="pre"`` base has the rolling-deploy pre migrations, and
+a ``phase="post"`` template built on it carries the rest - and the child
+never depends on the base after its own seal, so dropping the base leaves
+the sealed child intact. ``phase`` restricts which migrations a build
+applies; ``phase="post"`` needs a base that already carries the pre
+migrations, because a post migration can run only once its same-version pre
+counterpart has.
 
 The template's name is derived from a SHA-256 fingerprint of the inputs that
 determine its contents (migration set and rendered checksums, schema name,
-seeded actor set, caller-supplied ``extra_fingerprint``). A changed input
-produces a different name, so an existing template can never serve stale
-contents. Across runs and processes the same inputs derive the same name,
-which is what makes the template reusable by every consumer of one cluster.
+seeded actor set, caller-supplied ``extra_fingerprint``, and any non-default
+``phase`` / ``base_template``). A changed input produces a different name, so
+an existing template can never serve stale contents. Across runs and
+processes the same inputs derive the same name, which is what makes the
+template reusable by every consumer of one cluster.
 
 Concurrency is coordinated by a two-key PostgreSQL *session* advisory lock
 held for the whole build, so any number of processes and tasks can call
@@ -58,7 +68,7 @@ import math
 import numbers
 import random
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
@@ -74,6 +84,8 @@ from taskq.testing import pg as testing_pg
 
 if TYPE_CHECKING:
     import asyncpg
+
+    from taskq.migrate import Phase
 
 __all__ = [
     "DEFAULT_TEMPLATE_PREFIX",
@@ -95,8 +107,15 @@ _FINGERPRINT_FORMAT_VERSION: Final[int] = 1
 template built by an older version."""
 
 _BASE_TEMPLATE: Final[str] = "template0"
-"""Templates are built from the pristine base, never from site-mutable
-``template1``."""
+"""Templates are built from the pristine base by default, never from
+site-mutable ``template1``."""
+
+_PHASES: Final[frozenset[str]] = frozenset({"pre", "post"})
+"""Migration phases ``taskq.migrate`` bundles; ``None`` means all of them."""
+
+_DEFAULT_CLONE_ATTEMPTS: Final[int] = 8
+"""Clone attempts when a caller does not choose: enough to ride out normally
+contended templates, bounded so a wedged cluster fails the caller."""
 
 _TEMPLATE_NAME_DIGEST_CHARS: Final[int] = 32
 """128 bits of the SHA-256 digest: collision-resistant for any realistic
@@ -115,6 +134,11 @@ _CLONE_RETRY_MAX_DELAY_SECS: Final[float] = 2.0
 
 _BUILTIN_DATABASES: Final[frozenset[str]] = frozenset({"postgres", "template0", "template1"})
 
+_FORBIDDEN_BASE_TEMPLATES: Final[frozenset[str]] = _BUILTIN_DATABASES - {_BASE_TEMPLATE}
+"""Every built-in database but the pristine base: ``template1`` carries
+site-mutable contents and ``postgres`` carries the cluster's own state, so a
+clone of either is not a reproducible base."""
+
 _DSN_REQUIREMENT: Final[str] = (
     "admin_dsn must be a PostgreSQL URI "
     "(postgresql://[user[:password]@]host[:port]/database) pointing at a "
@@ -132,29 +156,41 @@ def migration_fingerprint(
     schema: str = "taskq",
     seed_default_actors: bool = False,
     extra_fingerprint: str = "",
+    phase: Phase | None = None,
+    base_template: str = _BASE_TEMPLATE,
 ) -> str:
     """Return the hex SHA-256 fingerprint of a template's contents.
 
     The fingerprint covers the migration set (each migration's ledger key,
     filename and rendered checksum), the schema name, the seeded default
-    actors when requested, and the caller's ``extra_fingerprint``. It never
-    contains a DSN, a credential, or invocation-specific randomness.
+    actors when requested, the caller's ``extra_fingerprint``, and the
+    non-default ``phase`` / ``base_template``. It never contains a DSN, a
+    credential, or invocation-specific randomness.
     """
     require_schema(schema)
+    resolved_phase = _require_phase(phase)
+    resolved_base = _require_base_template(base_template, phase=resolved_phase)
     # Why: imported here rather than at module level so importing this module
     # does not pull in the migration runner (and its driver) until needed.
     from taskq.migrate import discover
 
+    migrations = discover()
+    if resolved_phase is not None:
+        migrations = [m for m in migrations if m.phase == resolved_phase]
     payload = {
         "format_version": _FINGERPRINT_FORMAT_VERSION,
-        "base_template": _BASE_TEMPLATE,
+        "base_template": resolved_base,
         "schema": schema,
-        "migrations": [[m.key, m.filename, m.checksum(schema)] for m in discover()],
+        "migrations": [[m.key, m.filename, m.checksum(schema)] for m in migrations],
         # Read through the module so a changed DEFAULT_ACTORS invalidates the
         # fingerprint on the next call (and a test can pin that contract).
         "default_actors": list(testing_pg.DEFAULT_ACTORS) if seed_default_actors else None,
         "extra_fingerprint": extra_fingerprint,
     }
+    if resolved_phase is not None:
+        # Why: the migration list alone cannot tell a phase whose migrations
+        # are all filtered out from the other phase's empty list.
+        payload["phase"] = resolved_phase
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
 
 
@@ -164,6 +200,8 @@ def template_db_name(
     seed_default_actors: bool = False,
     prefix: str = DEFAULT_TEMPLATE_PREFIX,
     extra_fingerprint: str = "",
+    phase: Phase | None = None,
+    base_template: str = _BASE_TEMPLATE,
 ) -> str:
     """Return the database name for the template of these inputs.
 
@@ -177,6 +215,8 @@ def template_db_name(
         schema=schema,
         seed_default_actors=seed_default_actors,
         extra_fingerprint=extra_fingerprint,
+        phase=phase,
+        base_template=base_template,
     )
     name = f"{prefix}{digest[:_TEMPLATE_NAME_DIGEST_CHARS]}"
     return _require_pg_identifier(name, what="template database name")
@@ -193,18 +233,26 @@ async def ensure_migrated_template_db(
     prefix: str = DEFAULT_TEMPLATE_PREFIX,
     extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     extra_fingerprint: str = "",
+    phase: Phase | None = None,
+    base_template: str = _BASE_TEMPLATE,
     lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
 ) -> str:
     """Return the name of the sealed, migrated template for these inputs.
 
-    Builds the template from ``template0`` when it is absent or was left
-    incomplete by a crashed build, then seals it. The build is serialised by
-    a two-key session advisory lock, so concurrent callers converge on one
-    template. ``extra_setup`` may extend the template (an extension, an extra
-    table); because its effect is fingerprinted by name, it requires an
-    explicit ``extra_fingerprint``. The lock wait is bounded by
-    ``lock_timeout_secs`` and every connection and statement by
+    Builds the template when it is absent or was left incomplete by a crashed
+    build, then seals it. The build is serialised by a two-key session
+    advisory lock, so concurrent callers converge on one template.
+    ``extra_setup`` may extend the template (an extension, an extra table);
+    because its effect is fingerprinted by name, it requires an explicit
+    ``extra_fingerprint``.
+
+    ``phase`` restricts the build to one migration phase, and ``base_template``
+    layers it on an existing sealed template instead of ``template0``. A
+    sealed template of these inputs is returned as-is even if its
+    ``base_template`` has since been dropped: the child holds its own files,
+    so the base only matters while the child is being built. The lock wait is
+    bounded by ``lock_timeout_secs`` and every connection and statement by
     ``operation_timeout_secs``.
     """
     if extra_setup is not None and not extra_fingerprint.strip():
@@ -213,6 +261,8 @@ async def ensure_migrated_template_db(
             "non-empty extra_fingerprint describing those changes; otherwise two "
             "different setups share one template name"
         )
+    resolved_phase = _require_phase(phase)
+    resolved_base = _require_base_template(base_template, phase=resolved_phase)
     lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
@@ -223,6 +273,8 @@ async def ensure_migrated_template_db(
         seed_default_actors=seed_default_actors,
         prefix=prefix,
         extra_fingerprint=extra_fingerprint,
+        phase=resolved_phase,
+        base_template=resolved_base,
     )
     host = dsn_host(admin_dsn)
     admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
@@ -242,6 +294,11 @@ async def ensure_migrated_template_db(
         )
         if state is not None and bool(state["datistemplate"]) and not bool(state["datallowconn"]):
             return tpl_db
+        # Why before the discard: a base that has gone missing or was never
+        # sealed fails the build, so discarding the target first would throw
+        # away state that nothing could have been built to replace.
+        if resolved_base != _BASE_TEMPLATE:
+            await _require_sealed_base_template(admin_conn, resolved_base)
         if state is not None:
             await _discard_template(admin_conn, tpl_db)
         try:
@@ -252,7 +309,10 @@ async def ensure_migrated_template_db(
                 schema=schema,
                 seed_default_actors=seed_default_actors,
                 extra_setup=extra_setup,
+                phase=resolved_phase,
+                base_template=resolved_base,
                 operation_timeout_secs=operation_timeout,
+                host=host,
             )
         except BaseException:
             # Best-effort cleanup: the build failure is what the caller must
@@ -262,7 +322,14 @@ async def ensure_migrated_template_db(
             raise
         if state is not None:
             logger.warning("template-db-incomplete-replaced", template=tpl_db, host=host)
-        logger.info("template-db-created", template=tpl_db, schema=schema, host=host)
+        logger.info(
+            "template-db-created",
+            template=tpl_db,
+            schema=schema,
+            phase=resolved_phase,
+            base_template=resolved_base,
+            host=host,
+        )
         return tpl_db
     except BaseException as exc:
         primary_error = exc
@@ -286,12 +353,17 @@ async def create_migrated_scratch_db(
     template_prefix: str = DEFAULT_TEMPLATE_PREFIX,
     extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None = None,
     extra_fingerprint: str = "",
-    clone_attempts: int = 8,
+    phase: Phase | None = None,
+    base_template: str = _BASE_TEMPLATE,
+    clone_attempts: int = _DEFAULT_CLONE_ATTEMPTS,
     lock_timeout_secs: float = 120.0,
     operation_timeout_secs: float = 120.0,
 ) -> str:
     """Clone the migrated template into ``db_name`` and return its DSN.
 
+    ``phase`` and ``base_template`` select the template to build (see
+    :func:`ensure_migrated_template_db`); they describe the template's
+    contents, never the scratch database, which is always a plain clone.
     Fails closed: an existing ``db_name`` is never dropped or reused, so a
     stale target surfaces as PostgreSQL's duplicate-database error. The
     template must be sealed before the clone is attempted (this function
@@ -318,6 +390,8 @@ async def create_migrated_scratch_db(
         prefix=template_prefix,
         extra_setup=extra_setup,
         extra_fingerprint=extra_fingerprint,
+        phase=phase,
+        base_template=base_template,
         lock_timeout_secs=lock_timeout,
         operation_timeout_secs=operation_timeout,
     )
@@ -470,15 +544,34 @@ async def _build_template(
     schema: str,
     seed_default_actors: bool,
     extra_setup: Callable[[asyncpg.Connection, str], Awaitable[None]] | None,
+    phase: Phase | None,
+    base_template: str,
     operation_timeout_secs: float,
+    host: str,
 ) -> None:
-    await admin_conn.execute(f'CREATE DATABASE "{tpl_db}" WITH TEMPLATE template0')
+    if base_template == _BASE_TEMPLATE:
+        await admin_conn.execute(f'CREATE DATABASE "{tpl_db}" WITH TEMPLATE template0')
+    else:
+        # Why the shared clone path: building on a custom base has the same
+        # contention shape as a per-test clone, so it inherits the bounded
+        # 55006 retry instead of failing on the first busy template.
+        await _create_clone(
+            admin_conn,
+            db_name=tpl_db,
+            tpl_db=base_template,
+            clone_attempts=_DEFAULT_CLONE_ATTEMPTS,
+            host=host,
+        )
     tpl_conn = await _connect(admin_dsn, database=tpl_db, bound_secs=operation_timeout_secs)
     conn_error: BaseException | None = None
     try:
+        if phase == "pre" and base_template != _BASE_TEMPLATE:
+            await _require_no_post_migrations_in_base(
+                tpl_conn, schema=schema, base_template=base_template
+            )
         from taskq.migrate import apply_pending
 
-        await apply_pending(tpl_conn, schema=schema)
+        await apply_pending(tpl_conn, schema=schema, phase=phase)
         if seed_default_actors:
             await testing_pg.seed_actors(tpl_conn, schema=schema)
         if extra_setup is not None:
@@ -491,6 +584,63 @@ async def _build_template(
     await admin_conn.execute(
         f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false'
     )
+
+
+async def _require_sealed_base_template(admin_conn: asyncpg.Connection, base_template: str) -> None:
+    """Refuse to build on a base that is not an existing sealed template."""
+    state = await admin_conn.fetchrow(
+        "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1", base_template
+    )
+    if state is None:
+        raise ValueError(
+            f"base_template {base_template!r} does not exist on this cluster: a chained "
+            "template can only be built on an existing sealed template"
+        )
+    if not bool(state["datistemplate"]) or bool(state["datallowconn"]):
+        raise ValueError(
+            f"base_template {base_template!r} is not a sealed template "
+            "(IS_TEMPLATE = true, ALLOW_CONNECTIONS = false): an unsealed or ordinary "
+            "database may be a crashed partial build and cannot be a reproducible base"
+        )
+
+
+async def _require_no_post_migrations_in_base(
+    tpl_conn: asyncpg.Connection, *, schema: str, base_template: str
+) -> None:
+    """Refuse a ``pre`` build whose custom base already carries post migrations.
+
+    A ``pre`` template advertises the rolling-deploy state: pre migrations
+    applied, post migrations not yet. Cloning a base that already recorded
+    post migrations would ship a ``pre`` template whose contents contradict
+    its name, so refuse before anything is applied to it.
+    """
+    ledger_exists = await tpl_conn.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class AS c
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = 'schema_migrations'
+        )
+        """,
+        schema,
+    )
+    if not ledger_exists:
+        return
+    post_applied = await tpl_conn.fetchval(
+        # Why the interpolation: the schema identifier cannot be a bound
+        # parameter, and require_schema has already narrowed it.
+        f'SELECT EXISTS (SELECT 1 FROM "{schema}".schema_migrations WHERE version LIKE $1)',  # noqa: S608
+        "%:post",
+    )
+    if post_applied:
+        raise ValueError(
+            f"phase='pre' cannot be built on base_template {base_template!r}: its "
+            f"{schema!r}.schema_migrations ledger already records post-phase migrations, "
+            "so the resulting template would contain migrations a pre-phase template "
+            "must not have. Build the pre template from template0, or chain a "
+            "phase='post' template onto that base instead."
+        )
 
 
 async def _create_clone(
@@ -744,6 +894,41 @@ def _require_scratch_db_name(
                 f"(one of {protected!r}): {db_name!r}"
             )
     return db_name
+
+
+def _require_phase(phase: object) -> Phase | None:
+    """Narrow a caller-supplied migration phase, or refuse it before connecting."""
+    if phase is None:
+        return None
+    if not isinstance(phase, str):
+        raise TypeError(f"phase must be None, 'pre', or 'post', got {type(phase).__name__}")
+    if phase not in _PHASES:
+        raise ValueError(f"phase must be None, 'pre', or 'post', got {phase!r}")
+    # Why cast: the membership check above is the runtime proof that ``str``
+    # cannot express, so this is a validated boundary, not a silenced checker.
+    return cast("Phase", phase)
+
+
+def _require_base_template(base_template: object, *, phase: Phase | None) -> str:
+    """Narrow a caller-supplied base database name, or refuse it before connecting."""
+    if not isinstance(base_template, str):
+        raise TypeError(
+            f"base_template must be a PostgreSQL database name, got {type(base_template).__name__}"
+        )
+    name = _require_pg_identifier(base_template, what="base_template")
+    if name in _FORBIDDEN_BASE_TEMPLATES:
+        raise ValueError(
+            f"base_template must be 'template0' or an existing sealed template, not the "
+            f"built-in {name!r}"
+        )
+    if phase == "post" and name == _BASE_TEMPLATE:
+        raise ValueError(
+            "phase='post' requires a base_template that already carries the pre-phase "
+            "migrations: a post migration may only run once its same-version pre "
+            "counterpart has, so building a post-only template from template0 would "
+            "apply migrations the base never prepared for"
+        )
+    return name
 
 
 def _require_positive_seconds(value: float, *, what: str) -> float:
