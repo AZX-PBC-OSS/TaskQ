@@ -15,6 +15,10 @@ The contract these tests pin, layer by layer:
   resolve (the child would die before registering a heartbeat, and the
   supervisor restart-loops it against the burst budget with the real
   reason buried in its stderr stream).
+* End to end: the argv the supervisor's own ``_spawn_child`` builds from a
+  validated TOML parses against the real ``taskq worker`` option surface and
+  resolves to that worker's providers (per-worker fields beat a deployment-wide
+  variable; the sentinel selects static auth for a split worker).
 * End to end: a child spawned by the supervisor's own ``_spawn_child``
   resolves the ref IN ITS own PROCESS and acquires its Postgres
   connections through the provider - the ref crosses the spawn envelope
@@ -24,14 +28,78 @@ The contract these tests pin, layer by layer:
 
 import asyncio
 import contextlib
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
+import structlog.testing
+from pydantic import BaseModel
+from typer.testing import CliRunner
 
+from taskq.actor import ActorRef, actor
+from taskq.auth import PgCredential, RedisCredential
+from taskq.cli import app
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.workgroup import WorkerHealthConfig, WorkerSpec, WorkgroupConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_MODULE = "tests.test_workgroup_credential_provider"
+
+
+class _CountingPgProvider:
+    """A PG credential provider whose every fetch issues a fresh token."""
+
+    def __init__(self) -> None:
+        self.pg_calls = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        self.pg_calls += 1
+        return PgCredential(password=f"pg-token-{self.pg_calls}")
+
+
+class _CountingRedisProvider:
+    """A Redis credential provider whose every fetch issues a fresh pair."""
+
+    def __init__(self, username: str = "svc-identity") -> None:
+        self.username = username
+        self.redis_calls = 0
+
+    async def get_redis_credential(self) -> RedisCredential:
+        self.redis_calls += 1
+        return RedisCredential(username=self.username, password=f"redis-token-{self.redis_calls}")
+
+
+#: Module-level refs a workgroup TOML can name by ``module:attr``.
+PG_PROVIDER = _CountingPgProvider()
+REDIS_PROVIDER = _CountingRedisProvider()
+
+#: The deployment-wide providers, distinct objects from the per-worker ones: a
+#: worker's own field must win over these, which is what a mixed workgroup is.
+ENV_PG_PROVIDER = _CountingPgProvider()
+ENV_REDIS_PROVIDER = _CountingRedisProvider(username="env-identity")
+
+
+def make_pg_provider() -> _CountingPgProvider:
+    """The zero-arg factory shape a TOML may name (``module:make_provider``)."""
+    return PG_PROVIDER
+
+
+class _CredentialPayload(BaseModel):
+    value: int = 0
+
+
+@actor(name="workgroup_credential_child", queue="default")
+async def _credential_actor(payload: _CredentialPayload) -> None: ...
+
+
+#: The child ``--actors`` registry: a worker with no actors is refused at boot.
+ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
+    {_credential_actor.name: _credential_actor}
+)
 
 _PROVIDER_FIELDS = pytest.mark.parametrize(
     "field",
@@ -193,8 +261,15 @@ queues = ["default"]
 @_PROVIDER_FIELDS
 @pytest.mark.parametrize(
     "provider_ref",
-    ["", "no_colon_here", ":", "module:", ":attribute"],
-    ids=["empty", "not-module-attr", "separator-only", "missing-attribute", "missing-module"],
+    ["", "no_colon_here", ":", "module:", ":attribute", "module:attr:extra"],
+    ids=[
+        "empty",
+        "not-module-attr",
+        "separator-only",
+        "missing-attribute",
+        "missing-module",
+        "extra-separator",
+    ],
 )
 def test_workgroup_toml_rejects_an_unusable_credential_provider(
     tmp_path: Path, field: str, provider_ref: str
@@ -260,6 +335,128 @@ enabled = true
 
     with pytest.raises(ValueError, match=r"supervisor\.health_pg_credential_provider"):
         WorkgroupConfig.from_toml(config)
+
+
+# ── End-to-end: the child argv against the real worker command ─────────
+
+
+def _child_argv(spec: WorkerSpec, actors: str) -> list[str]:
+    """The argv the supervisor's own ``_spawn_child`` builds for *spec*.
+
+    The spawn itself is the only thing doubled: the command line is the
+    production one, so the test parses exactly what a real child receives.
+    """
+    from taskq.worker.workgroup import _ChildState, _spawn_child
+
+    child = _ChildState(spec=spec)
+    with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawned:
+        spawned.return_value = MagicMock(stdout=None, stderr=None)
+        asyncio.run(_spawn_child(child, actors, UUID(int=1)))
+    return list(spawned.call_args.args)
+
+
+def test_workgroup_child_argv_resolves_against_the_real_worker_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A validated workgroup TOML composes end to end with ``taskq worker``.
+
+    The argv ``_spawn_child`` assembles carries each worker's provider refs
+    onto the real Typer option surface, and the real ``worker`` dispatch
+    resolves them to that worker's providers - or, for a worker overriding
+    both fields with the sentinel, to the static path with the deployment-wide
+    variables deliberately ignored. A ref the option surface could not carry
+    would surface here as a usage error (exit 2) or a failed resolution, which
+    is how a per-worker provider would silently stop reaching the child.
+    """
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://app@db.example:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://app@db.example:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://app@pgbouncer.example:6432/taskq")
+    monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://cache.example:6380/0")
+    # The deployment-wide variables say "real providers": the sentinel worker
+    # below has to override them, which is the split deployment this exercises.
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:ENV_PG_PROVIDER")
+    monkeypatch.setenv("TASKQ_REDIS_CREDENTIAL_PROVIDER", f"{_MODULE}:ENV_REDIS_PROVIDER")
+
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        f"""
+actors = "{_MODULE}:ACTORS"
+
+[[workers]]
+name = "provider-backed"
+queues = ["default"]
+pg_credential_provider = "{_MODULE}:make_pg_provider"
+redis_credential_provider = "{_MODULE}:REDIS_PROVIDER"
+
+[[workers]]
+name = "static"
+queues = ["default"]
+pg_credential_provider = "taskq.auth:USE_STATIC_CREDENTIALS"
+redis_credential_provider = "taskq.auth:USE_STATIC_CREDENTIALS"
+"""
+    )
+    config = WorkgroupConfig.from_toml(config_path)
+    by_name = {worker.name: worker for worker in config.workers}
+
+    captured: dict[str, Any] = {}
+
+    def _fake_worker_main(settings: Any, **kwargs: Any) -> int:
+        captured["kwargs"] = kwargs
+        return 0
+
+    monkeypatch.setattr("taskq.cli._worker_main", _fake_worker_main)
+    runner = CliRunner()
+
+    # ── A provider-backed child: the flags resolve to that child's providers.
+    argv = _child_argv(by_name["provider-backed"], config.actors)
+    assert argv[1:3] == ["-m", "taskq"], argv
+    result = runner.invoke(app, argv[3:])
+    assert result.exit_code == 0, f"stderr: {result.stderr!r} output: {result.output!r}"
+    assert captured["kwargs"]["pg_credential_provider"] is PG_PROVIDER, (
+        "the --pg-credential-provider the workgroup forwarded did not resolve "
+        "to that worker's provider (rather than the deployment-wide one)"
+    )
+    connections = captured["kwargs"]["connections"]
+    assert connections is not None, "a provider-backed child got no provider-backed connections"
+
+    redis_clients: list[dict[str, Any]] = []
+
+    def _from_url(url: str, **kwargs: Any) -> MagicMock:
+        redis_clients.append(kwargs)
+        return MagicMock(name="redis")
+
+    monkeypatch.setattr("redis.asyncio.Redis.from_url", _from_url)
+    await_redis_factory = connections.redis_client_factory
+    assert await_redis_factory is not None, "the forwarded Redis provider built no factory"
+    asyncio.run(await_redis_factory())
+    adapter = redis_clients[0]["credential_provider"]
+    username, password = asyncio.run(adapter.get_credentials_async())
+    assert username == "svc-identity" and password.startswith("redis-token-"), (
+        "the redis client the child would open does not authenticate through "
+        "that worker's provider (rather than the deployment-wide one)"
+    )
+
+    # ── A deliberately static child: the sentinel wins over the environment,
+    # including the provider/pool-floor validation the inherited ref would fail.
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", "1")
+    captured.clear()
+    pg_calls_before = PG_PROVIDER.pg_calls
+    with structlog.testing.capture_logs() as logs:
+        result = runner.invoke(app, _child_argv(by_name["static"], config.actors)[3:])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr!r} output: {result.output!r}"
+    assert captured["kwargs"]["pg_credential_provider"] is None
+    assert captured["kwargs"]["connections"] is None, (
+        "a both-static child built provider-backed connections"
+    )
+    assert PG_PROVIDER.pg_calls == pg_calls_before, "a static child still fetched a credential"
+    assert ENV_PG_PROVIDER.pg_calls == 0, (
+        "a static child fell back to the deployment-wide provider instead of the sentinel"
+    )
+    fallbacks = [entry for entry in logs if entry["event"] == "credential-provider-static-fallback"]
+    assert sorted(entry["service"] for entry in fallbacks) == ["postgresql", "redis"], (
+        f"the static child did not log its deliberate fallback per service: {logs}"
+    )
 
 
 # ── End-to-end: the spawned child resolves and invokes the provider ─────
@@ -341,7 +538,7 @@ async def test_spawned_child_acquires_connections_through_the_provider(
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
     monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
     monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
-    # The child imports the probe registry and the spy from tmp_path, and this
+    # The child imports the actor registry and the spy from tmp_path, and this
     # checkout's taskq ahead of whatever the shared virtualenv binds (a venv
     # installed from another checkout would run that tree's code and CLI in the
     # child - the same reason the suite sets `pythonpath` for the parent).

@@ -1218,7 +1218,7 @@ async def test_run_forever_sighup_rotates_its_health_pool_and_still_forwards_to_
 async def test_run_forever_releases_the_health_pool_when_signal_setup_fails(
     _health_pool_provider: HealthProviderDouble,
 ) -> None:
-    """A supervisor that cannot install signal handlers still releases its pool.
+    """Signal setup fails before spawning, and still releases the health pool.
 
     Installing the handlers is the last startup step that can fail (a Windows
     loop has none, and a supervisor driven off the main thread cannot use
@@ -1237,8 +1237,13 @@ async def test_run_forever_releases_the_health_pool_when_signal_setup_fails(
     def refuse_handler(sig: int, handler: Any) -> None:
         raise RuntimeError("set_wakeup_fd only works in the main thread")
 
+    fake_proc = FakeProcess(returncode=None)
+    spawn_calls = 0
+
     async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
-        return FakeProcess(returncode=None)
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return fake_proc
 
     with (
         patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
@@ -1256,6 +1261,7 @@ async def test_run_forever_releases_the_health_pool_when_signal_setup_fails(
     assert pools, "the health pool was never opened, so this proves nothing"
     assert pools[0].closed is True, "the health pool outlived the refused startup"
     assert _health_pool_provider.close_calls == 1
+    assert spawn_calls == 0, "a child was spawned before signal-handler setup succeeded"
 
 
 @pytest.mark.asyncio
@@ -1943,8 +1949,7 @@ async def test_run_forever_fast_health_pool_close_not_terminated() -> None:
 
 @pytest.mark.asyncio
 async def test_run_forever_closes_the_health_pool_when_cancelled() -> None:
-    """Cancellation is an exit like any other: the supervisor's health pool
-    must be closed before the task ends.
+    """Cancellation stops the child and closes the supervisor's health pool.
 
     ``asyncio.run`` cancels the supervisor coroutine when the process is
     interrupted; skipping the close leaves the pool and its sockets open for
@@ -1971,6 +1976,63 @@ async def test_run_forever_closes_the_health_pool_when_cancelled() -> None:
         "and its sockets outlive the cancelled supervisor"
     )
     assert fake_pool.close_calls == 1
+    assert signal.SIGTERM in fake_proc._signals, (
+        "cancellation orphaned the supervised child: "
+        f"returncode={fake_proc.returncode}, signals={fake_proc._signals}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_forever_cancellation_reaps_a_pending_respawn() -> None:
+    """Cancelling the supervisor cannot leave a delayed child spawn behind."""
+    config = _make_health_enabled_config()
+    config.supervisor.backoff_initial = 60.0
+    fake_proc = FakeProcess(returncode=1)
+    fake_pool = _FakeHealthPool()
+    signal_handlers: dict[int, Any] = {}
+    exec_calls = 0
+    respawn_started = asyncio.Event()
+    respawn_tasks: list[asyncio.Task[None] | None] = []
+
+    import taskq.worker.workgroup as workgroup_mod
+
+    real_start_respawn = workgroup_mod._start_respawn
+
+    def record_respawn(
+        child: _ChildState,
+        delay: float,
+        actors: str,
+        wg_instance: UUID,
+        shutting_down: asyncio.Event,
+    ) -> None:
+        real_start_respawn(child, delay, actors, wg_instance, shutting_down)
+        respawn_tasks.append(child.respawn_task)
+        respawn_started.set()
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        nonlocal exec_calls
+        exec_calls += 1
+        return fake_proc
+
+    patches, sigterm_registered, health_pool_created = _install_run_forever_patches(
+        config, fake_proc, fake_pool, signal_handlers
+    )
+    patches.enter_context(patch("asyncio.create_subprocess_exec", side_effect=fake_exec))
+    patches.enter_context(
+        patch("taskq.worker.workgroup._start_respawn", side_effect=record_respawn)
+    )
+    with patches:
+        task = asyncio.create_task(workgroup_mod.run_forever(Path("/tmp/fake_wg_respawn.toml")))
+        await _wait_for_run_forever_startup(sigterm_registered, health_pool_created)
+        await asyncio.wait_for(respawn_started.wait(), timeout=5.0)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert exec_calls == 1, "a respawn escaped supervisor cancellation"
+    assert len(respawn_tasks) == 1
+    assert respawn_tasks[0] is not None and respawn_tasks[0].done()
 
 
 @pytest.mark.asyncio

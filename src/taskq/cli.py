@@ -54,6 +54,7 @@ from taskq._cli_common import (
     cli_pg_provider,
     duration_flag,
     format_max_attempts,
+    load_cli_settings,
     load_pg_credential_provider,
     load_redis_credential_provider,
     resolve_provider_ref,
@@ -632,7 +633,7 @@ def worker(
     """Start a TaskQ worker consuming from the given actor registry."""
     registry = _load_actor_registry(actors)
 
-    settings = WorkerSettings.load()
+    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
     if force_update_actor_config:
         settings.force_update_actor_config = True
     if queues is not None:
@@ -792,7 +793,7 @@ def migrate_status(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show applied and pending migrations."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_status(settings, pg_provider_ref=pg_credential_provider))
 
 
@@ -824,7 +825,7 @@ def migrate_up(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Apply pending migrations."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _up(
             settings,
@@ -926,13 +927,13 @@ async def _up(
             # closes. With TASKQ_TIMESCALEDB_HYPERTABLES false (the default)
             # this is a zero-statement gate; with it true, enable_hypertables
             # refuses loudly when the server cannot honor the feature.
-            # WorkerSettings.load() re-reads the same cascade: the retention
-            # intervals the conversion derives chunk sizes and policies from
-            # are worker-scoped fields, so the deploy step reads them from
-            # the environment the workers themselves run with.
+            # The retention intervals are worker-scoped fields, so the deploy
+            # step re-reads their cascade with the same provider override.
             if settings.timescaledb_hypertables:
                 await enable_hypertables(
-                    conn, schema=settings.schema_name, settings=WorkerSettings.load()
+                    conn,
+                    schema=settings.schema_name,
+                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
                 )
         except TimescaleDBUnavailableError as exc:
             # A capability refusal, not a migration failure: _report_up_failure
@@ -992,7 +993,7 @@ def migrate_disable_hypertables(
     gate is a zero-statement no-op; the CLI does not let a mistyped invocation
     look like a completed disable). A crashed run converges on the re-run.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     if settings.timescaledb_hypertables:
         typer.echo(
             "TASKQ_TIMESCALEDB_HYPERTABLES is still true: disabling now would be a "
@@ -1030,7 +1031,7 @@ async def _disable_hypertables(
                 report = await disable_hypertables(
                     conn,
                     schema=settings.schema_name,
-                    settings=WorkerSettings.load(),
+                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
                     _pg_capabilities=capabilities,
                 )
         except TimescaleDBUnavailableError as exc:
@@ -1080,7 +1081,7 @@ def actor_config_list(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List every stored actor_config row."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_actor_config_list(settings, pg_provider_ref=pg_credential_provider))
 
 
@@ -1104,7 +1105,7 @@ def actor_config_get(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show the stored actor_config row for one actor."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_actor_config_get(settings, actor, pg_provider_ref=pg_credential_provider))
 
 
@@ -1218,7 +1219,7 @@ def actor_config_set(
         )
         raise typer.Exit(code=1)
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _actor_config_set(settings, actor, mc, mp, rt, pg_provider_ref=pg_credential_provider)
     )
@@ -1291,7 +1292,7 @@ def actor_config_deregister(
     Exit codes: 0 success, 2 refusal (active jobs/schedules or invalid
     schema), 3 not found.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _actor_config_deregister(
             settings, actor, force, purge_queue, pg_provider_ref=pg_credential_provider
@@ -1380,7 +1381,7 @@ def actor_config_move_queue(
     already on that queue, or the assignment changed concurrently),
     3 no stored row.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _actor_config_move_queue(settings, actor, new_queue, pg_provider_ref=pg_credential_provider)
     )
@@ -1468,7 +1469,7 @@ def queue_migrate(
     already on that queue, the assignment changed concurrently, or a drain
     batch timed out and the move is re-runnable), 3 no stored row.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _actor_config_move_queue(settings, actor, to, pg_provider_ref=pg_credential_provider)
     )
@@ -1653,7 +1654,7 @@ def actor_config_diff(
     gate-failing drift.
     """
     registry = _load_actor_registry(actors)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_actor_config_diff(settings, registry, pg_provider_ref=pg_credential_provider))
 
 
@@ -1747,7 +1748,7 @@ def doctor(
     drift is `taskq actor-config diff`, which exits non-zero by design.
     """
     registry = _load_actor_registry(actors)
-    settings = WorkerSettings.load()
+    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
     pg_ref = resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
         load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
@@ -2525,21 +2526,9 @@ def _ui_serve(
     uvicorn.run(app, host=host, port=port)
 
 
-def _load_ui_settings(cli_dsn: str | None) -> TaskQSettings:
-    """Load UI settings with the command-line DSN applied before validation."""
-    if cli_dsn is None:
-        return TaskQSettings.load()
-
-    from dotenvmodel.loading import get_env_var_name
-
-    fields = TaskQSettings.get_fields()
-    env_names = [
-        get_env_var_name(field_name, field_info.alias, TaskQSettings.env_prefix)
-        for field_name, (_field_type, field_info) in fields.items()
-    ]
-    overlay = TaskQSettings.resolve_cascade_values(env_names)
-    overlay["TASKQ_PG_DSN"] = cli_dsn
-    return TaskQSettings.load_from_dict(overlay)
+def _load_ui_settings(cli_dsn: str | None, cli_provider: str | None) -> TaskQSettings:
+    """Load UI settings with the command-line endpoint and auth applied together."""
+    return load_cli_settings(TaskQSettings, pg_provider_ref=cli_provider, pg_dsn=cli_dsn)
 
 
 @ui_app.command("serve")
@@ -2593,7 +2582,7 @@ def ui_serve(
     ),
 ) -> None:
     """Start the admin UI server on the given host:port."""
-    settings = _load_ui_settings(pg_dsn)
+    settings = _load_ui_settings(pg_dsn, pg_credential_provider)
 
     resolved_dsn = pg_dsn if pg_dsn is not None else str(settings.pg_dsn)
     resolved_schema = schema if schema is not None else settings.schema_name
@@ -2819,7 +2808,7 @@ def queues_list(
     defaults: strict_fifo ordering (so `fairness_key` has no effect) and no
     concurrency cap.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_list(settings, pg_provider_ref=pg_credential_provider))
 
 
@@ -2844,7 +2833,7 @@ def queues_get(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one queue's stored configuration."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_get(settings, name, pg_provider_ref=pg_credential_provider))
 
 
@@ -2880,7 +2869,7 @@ def queues_set_mode(
     `strict_fifo` the key is accepted, stored, and ignored. Takes effect on
     the next dispatch cycle -- no worker restart.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_set_mode(settings, name, mode, pg_provider_ref=pg_credential_provider))
 
 
@@ -2936,7 +2925,7 @@ def queues_set_max_concurrent(
     if not clear and max_concurrent is None:
         typer.echo("pass --max-concurrent N or --clear", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _queues_set_max_concurrent(
             settings,
@@ -2984,7 +2973,7 @@ def queues_pause(
     the reported pause age stays truthful under a controller that keeps the
     state applied.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_set_paused(settings, name, True, pg_provider_ref=pg_credential_provider))
 
 
@@ -3000,7 +2989,7 @@ def queues_resume(
     rather than at the next poll interval. A missed notification falls back to
     the 30-second queue-state cache TTL.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_set_paused(settings, name, False, pg_provider_ref=pg_credential_provider))
 
 
@@ -3057,7 +3046,7 @@ def queues_depth(
 ) -> None:
     """Per-queue depth: pending/scheduled/running/failed counts and the
     age of the oldest pending job, newest activity first."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_queues_depth(settings, pg_provider_ref=pg_credential_provider))
 
 
@@ -3259,7 +3248,7 @@ def insights(
             err=True,
         )
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _insights(
             settings,
@@ -3575,7 +3564,7 @@ def job_show(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """Show one job's stored row, from `jobs` or `jobs_archive`."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _job_show(
             settings,
@@ -3807,7 +3796,7 @@ def job_cancel(
     """Cancel one job: pending/scheduled goes straight to terminal
     `cancelled`; running gets a cooperative cancel request the worker's
     cancel controller acts on."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_job_cancel(settings, job_id, reason, pg_provider_ref=pg_credential_provider))
 
 
@@ -3880,7 +3869,7 @@ def job_retry(
     and roots require a new run. A job that already has a redriven dead-letter
     episode is refused (exit 1): its redrive clone is the re-run. The attempt
     counter is not reset."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_job_retry(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
@@ -3993,7 +3982,7 @@ def job_cancel_where(
     Refuses to run with no filter at all: a naked full-table cancel is
     the one mistake this command cannot walk back.
     """
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _job_cancel_where(
             settings,
@@ -4154,7 +4143,7 @@ def job_events(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """List one job's job_events timeline (kind, occurred_at, detail)."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_job_events(settings, job_id, pg_provider_ref=pg_credential_provider))
 
 
@@ -4435,7 +4424,7 @@ def cache_list(
     if limit < 1:
         typer.echo(f"invalid --limit {limit}: the limit counts rows and must be >= 1", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     asyncio.run(
         _cache_list(settings, address_prefix, limit, pg_provider_ref=pg_credential_provider)
@@ -4535,7 +4524,7 @@ def cache_evict(
     WOULD go and touches nothing; pass --yes to delete. The poison-pill
     door: a well-shaped lie at a known address serves every future run
     until TTL — this is the way it comes out early."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     if not (address_prefix or flow or step_key or all_rows):
         typer.echo(
@@ -4657,7 +4646,7 @@ def flows_list(
         # otherwise).
         typer.echo(f"invalid --limit {limit}: the limit counts runs and must be >= 1", err=True)
         raise typer.Exit(code=1)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(_flows_list(settings, limit, pg_provider_ref=pg_credential_provider))
 
 
@@ -4806,7 +4795,7 @@ def flows_status(
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
     """What happened / where is it blocked / what happens next."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _flows_status(settings, run_id, app_ref=app_ref, pg_provider_ref=pg_credential_provider)
     )
@@ -5012,7 +5001,7 @@ def flows_holds(
     from taskq.workflows._cli import format_holds
     from taskq.workflows.api._hitl import HitlClient
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
 
@@ -5151,7 +5140,7 @@ def flows_signal(
     """Deliver a typed signal to a held node (by run + node)."""
     from taskq.workflows._cli import parse_decision
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
     try:
@@ -5268,7 +5257,7 @@ def flows_resolve(
     """Reply to a hold BY ID (the reply handle every surface shows)."""
     from taskq.workflows._cli import parse_decision
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     try:
         parsed = UUID(hold_id)
     except ValueError:
@@ -5355,7 +5344,7 @@ def flows_abandon(
     """Abandon a hold by id (the operator door: the wait fails closed on
     its next drive — the body sees ``Expired``). Timer holds refuse: the
     clock is their only resolver."""
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     try:
         parsed = UUID(hold_id)
     except ValueError:
@@ -5393,7 +5382,7 @@ def flows_cancel(
     """Stop a workflow run (the engine's cancel cascade)."""
     from taskq.workflows import cancel_workflow_run
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
 
@@ -5448,7 +5437,7 @@ def flows_retry(
     """Re-run a failed node and re-open its blocked closure."""
     from taskq.workflows import retry_workflow_node
 
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     _flows_guard(settings)
     parsed = _parse_run_id(run_id)
 

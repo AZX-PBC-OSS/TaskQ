@@ -50,6 +50,7 @@ __all__ = [
     "cli_principal",
     "duration_flag",
     "format_max_attempts",
+    "load_cli_settings",
     "load_pg_credential_provider",
     "load_redis_credential_provider",
     "resolve_provider_ref",
@@ -76,8 +77,8 @@ PgCredentialProviderOption = Annotated[
         "deliberately. Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
     ),
 ]
-"""The ``--pg-credential-provider`` flag every Postgres-backed leaf command
-shares, declared once so the flag, its help, and its env-var precedence
+"""The ``--pg-credential-provider`` flag shared by the scoped-adapter leaf
+commands, declared once so the flag, its help, and its env-var precedence
 cannot drift between command groups."""
 
 
@@ -184,6 +185,46 @@ async def cli_client(
         else:
             await open_within_connect_budget(tq.open(), budget=settings.pg_connect_timeout)
         yield tq
+
+
+def load_cli_settings[SettingsT: TaskQSettings](
+    settings_type: type[SettingsT],
+    *,
+    pg_provider_ref: str | None = None,
+    pg_dsn: str | None = None,
+) -> SettingsT:
+    """Load settings with explicit CLI values applied before validation.
+
+    The provider flag participates in cross-field validation: a real provider
+    refuses a pinned pool floor, while the literal static sentinel permits it.
+    Validating the environment before applying the flag would reject the
+    winning static configuration (or accept a winning real provider) instead.
+    The ordinary env/.env cascade is resolved in one pass, then explicit CLI
+    values replace their corresponding entries, exactly as the adapter later
+    resolves the provider flag.
+    """
+    if pg_provider_ref is None and pg_dsn is None:
+        return settings_type.load()
+
+    from dotenvmodel.loading import get_env_var_name
+
+    fields = settings_type.get_fields()
+    env_names = [
+        get_env_var_name(field_name, field_info.alias, settings_type.env_prefix)
+        for field_name, (_field_type, field_info) in fields.items()
+    ]
+    overlay = settings_type.resolve_cascade_values(env_names)
+    if pg_provider_ref is not None:
+        provider_env = get_env_var_name(
+            "pg_credential_provider",
+            fields["pg_credential_provider"][1].alias,
+            settings_type.env_prefix,
+        )
+        overlay[provider_env] = pg_provider_ref
+    if pg_dsn is not None:
+        dsn_env = get_env_var_name("pg_dsn", fields["pg_dsn"][1].alias, settings_type.env_prefix)
+        overlay[dsn_env] = pg_dsn
+    return settings_type.load_from_dict(overlay)
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:

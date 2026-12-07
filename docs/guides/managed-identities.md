@@ -354,18 +354,26 @@ taskq worker --actors myapp.actors:registry \
 ```
 
 `taskq.auth:USE_STATIC_CREDENTIALS` may also be the value of
-`TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`, or be
-returned by a provider factory. It is compared by identity, so only that
-exact object selects the static path. The deliberate fallback is logged once
+`TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`, be
+returned by a provider factory, or be bound to a module attribute of your own
+(`from taskq.auth import USE_STATIC_CREDENTIALS` then `PROVIDER =
+USE_STATIC_CREDENTIALS`, referenced as `myapp.auth:PROVIDER`) so one settings
+file can name your modules rather than TaskQ's. Every form is compared by
+identity, so only that exact sentinel object selects the static path: a second
+instance of its type, or an object whose `==` claims equality with it, never
+selects static auth. Objects that do not implement the required provider
+protocol are rejected; a valid provider is still used as one even when it
+compares equal to the sentinel. The deliberate fallback is logged once
 as `credential-provider-static-fallback` carrying the `service`
 (`postgresql` or `redis`) and the `ref` - never a DSN, URL, or token. A
 static Redis selection works with `TASKQ_REDIS_URL` unset, preserving the
-no-Redis path; a real Redis provider without a URL is still fatal. When
-`TASKQ_PG_CREDENTIAL_PROVIDER` is the literal
-`taskq.auth:USE_STATIC_CREDENTIALS` ref, no Postgres connection rotates, so
-`TASKQ_POOL_MIN_SIZE` may pin a maintained floor. That exemption is limited to
-the unambiguous literal: settings still reject a nonzero floor with a factory
-ref, even when that factory would return the sentinel.
+no-Redis path; a real Redis provider without a URL is still fatal. When the
+selected Postgres provider ref is the literal
+`taskq.auth:USE_STATIC_CREDENTIALS` - through `TASKQ_PG_CREDENTIAL_PROVIDER`
+or an overriding `--pg-credential-provider` flag - no Postgres connection
+rotates, so `TASKQ_POOL_MIN_SIZE` may pin a maintained floor. That exemption is
+limited to the unambiguous literal: settings still reject a nonzero floor with
+a factory ref, even when that factory would return the sentinel.
 
 **Other commands.**
 

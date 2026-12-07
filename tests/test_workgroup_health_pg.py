@@ -94,6 +94,7 @@ _NOT_A_PROVIDER_REF = f"{_MODULE}:NOT_A_PROVIDER"
 def _isolated_health_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reset the module-level providers and the knobs the matrix sets."""
     for provider in (DEPLOYMENT_PROVIDER, SUPERVISOR_PROVIDER):
+        provider.credential = PgCredential(password="managed-identity-token")
         provider.fetch_calls = 0
         provider.close_calls = 0
         provider.hang = False
@@ -477,6 +478,42 @@ async def test_reload_trigger_publishes_the_replacement_and_closes_the_displaced
         assert reloaded[0]["role"] == "workgroup-health"
         assert reloaded[0]["cause"] == "trigger"
         assert reloaded[0]["next_interval"] == 90.0
+    finally:
+        await health_pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_lease_schedule_rotates_the_health_pool_without_a_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Vault-style lease drives a fresh health-pool generation at half its TTL.
+
+    This covers the scheduled path, not just the trigger: the factory must record
+    the issued lease on the same schedule the supervisor's rotation loop reads.
+    """
+    SUPERVISOR_PROVIDER.credential = PgCredential(
+        username="vault-generation-a", password="lease-a", lease_duration=0.2
+    )
+    health_pool, recorder = await _open_health_pool(monkeypatch, provider_ref=_SUPERVISOR_REF)
+    try:
+        first = recorder.pools[0]
+        SUPERVISOR_PROVIDER.credential = PgCredential(
+            username="vault-generation-b", password="lease-b", lease_duration=0.2
+        )
+        with structlog.testing.capture_logs() as captured:
+            await wait_for_condition(
+                lambda: any(e["event"] == "credentials-reloaded" for e in captured),
+                description="the lease-scheduled health-pool rotation to finish",
+            )
+
+        assert len(recorder.pools) == 2
+        assert first.closed
+        assert health_pool.pool is recorder.pools[1]
+        assert recorder.calls[1]["user"] == "vault-generation-b"
+        reloaded = [e for e in captured if e["event"] == "credentials-reloaded"]
+        assert len(reloaded) == 1
+        assert reloaded[0]["cause"] == "schedule"
+        assert reloaded[0]["next_interval"] == pytest.approx(0.1)
     finally:
         await health_pool.aclose()
 

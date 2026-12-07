@@ -659,8 +659,9 @@ class TaskQSettings(DotEnvConfig):
         gt=0,
         validator=_finite_float_or_none,
         description="TASKQ_RELOAD_INTERVAL (seconds). Cadence of the credential "
-        "hot-reload (the same path as SIGHUP) on the worker and on `taskq ui "
-        "serve`: every provider-backed pool and connection is rebuilt on a "
+        "hot-reload (the same path as SIGHUP) on the worker, the workgroup "
+        "supervisor's provider-backed health pool, and `taskq ui serve`: every "
+        "provider-backed pool and connection is rebuilt on a "
         "fresh credential with no external signal required - the rotation "
         "path for platforms without SIGHUP (e.g. Windows) and for hands-off "
         "scheduled rotation (e.g. ~720s for AWS IAM's 15-minute tokens). "

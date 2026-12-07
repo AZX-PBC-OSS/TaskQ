@@ -41,6 +41,7 @@ from taskq._cli_common import (
     cli_principal,
     duration_flag,
     format_max_attempts,
+    load_cli_settings,
 )
 from taskq._json import dumps_str
 from taskq._text import bounded_line
@@ -411,7 +412,7 @@ def dlq_list(
     filters = _dead_letter_filter(supplied)
     page_limit = _bounded_limit(limit)
     page_cursor = _cursor(cursor)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _list(
             settings,
@@ -464,7 +465,7 @@ def dlq_show(
 ) -> None:
     """Show one dead-letter episode and its source job, open or closed."""
     parsed = _dead_letter_id(dead_letter_id)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _show(
             settings,
@@ -622,7 +623,7 @@ def dlq_redrive(
                 f"{', '.join(bulk_flags)} target a bulk redrive; one dead letter is redriven "
                 "directly, so drop them (or drop the id to redrive a filtered set)"
             )
-        settings = TaskQSettings.load()
+        settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
         asyncio.run(
             _redrive_one(
                 settings,
@@ -641,7 +642,7 @@ def dlq_redrive(
             f"({_FILTER_TARGET_HINT}), or --all"
         )
     bulk_limit = _bounded_limit(limit if limit is not None else _DEFAULT_BULK_LIMIT)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _redrive_bulk(
             settings,
@@ -790,7 +791,7 @@ def dlq_discard(
     if ids:
         # Every named id is a target, so the bound is the target set itself:
         # the backend's default limit would silently close only the first 100.
-        settings = TaskQSettings.load()
+        settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
         asyncio.run(
             _discard_ids(
                 settings,
@@ -803,7 +804,7 @@ def dlq_discard(
         )
         return
     bulk_limit = _bounded_limit(limit if limit is not None else _DEFAULT_BULK_LIMIT)
-    settings = TaskQSettings.load()
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(
         _discard_bulk(
             settings,

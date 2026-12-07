@@ -195,7 +195,7 @@ def _worker_environment(
         }
     )
     env.update(overrides or {})
-    # After the overrides: a scenario pointing PYTHONPATH at its own probe app
+    # After the overrides: a scenario pointing PYTHONPATH at its own app
     # still gets this checkout's taskq ahead of any installed copy.
     env["PYTHONPATH"] = os.pathsep.join(
         part for part in (os.fspath(_REPO_SRC), env.get("PYTHONPATH")) if part

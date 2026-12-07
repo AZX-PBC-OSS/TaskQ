@@ -814,6 +814,41 @@ def test_worker_static_pg_fallback_leaves_the_dsn_path(monkeypatch: pytest.Monke
     assert _static_fallback_services(captured) == ["postgresql"]
 
 
+def test_worker_static_flag_wins_over_provider_environment_before_settings_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flag's precedence includes validation of the environment it replaces.
+
+    A mixed deployment may keep a static pool floor for a deliberately static
+    worker while other workers inherit the deployment's real provider.
+    """
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", "1")
+
+    result, _settings, connections = _invoke_worker(
+        monkeypatch, "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connections is None
+
+
+def test_worker_real_provider_flag_still_refuses_a_pinned_pool_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Applying the flag before validation must not excuse a real provider."""
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", USE_STATIC_CREDENTIALS_REF)
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", "1")
+
+    result, _settings, connections = _invoke_worker(
+        monkeypatch, "--pg-credential-provider", f"{_MODULE}:PROVIDER"
+    )
+
+    assert result.exit_code == 1
+    assert "TASKQ_POOL_MIN_SIZE" in str(result.exception)
+    assert connections is None
+
+
 def test_worker_both_static_fallbacks_build_no_connections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1037,6 +1072,8 @@ def test_ui_serve_static_pg_fallback_keeps_the_dsn_pool(
 ) -> None:
     captured: dict[str, Any] = {}
     monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", "1")
 
     result = runner.invoke(
         app, ["ui", "serve", "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF]
@@ -1046,6 +1083,23 @@ def test_ui_serve_static_pg_fallback_keeps_the_dsn_pool(
     assert captured["pool_factory"] is None
     assert captured["conn_factory"] is None
     assert captured["providers"] == []
+
+
+def test_ui_serve_fails_closed_when_a_factory_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PG factory with a missing ``return`` refuses the UI at startup rather
+    than serving its long-lived admin pool from the DSN password."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+
+    result = runner.invoke(
+        app, ["ui", "serve", "--pg-credential-provider", f"{_MODULE}:none_provider"]
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr)
+    assert captured == {}, "the UI started with no provider instead of refusing"
 
 
 @pytest.mark.parametrize(
@@ -1528,17 +1582,122 @@ def test_every_command_accepts_and_forwards_the_provider_flag(
     )
 
 
-def test_leaf_command_fails_closed_on_a_resolution_error(
-    monkeypatch: pytest.MonkeyPatch,
+#: The scoped-adapter commands plus `doctor`, whose report opens its own
+#: provider-backed connection under the same flag and resolver. Together they
+#: are every Postgres-backed leaf command the flag reaches directly (`worker`
+#: and `ui serve` are long-lived adapters with their own cases above).
+_ASSEMBLED_AUTH_COMMANDS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    *_CREDENTIAL_PROVIDER_COMMANDS,
+    ("doctor", ("doctor", "--actors", _REGISTRY_PATH)),
+)
+
+
+def _record_postgres_opens(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any]]]:
+    """Answer every Postgres open with a recorder, keyed by the seam used.
+
+    Only the driver boundary is doubled: each command runs its own adapter,
+    resolver, and teardown exactly as it does in production.
+    """
+    opened: dict[str, list[dict[str, Any]]] = {"connect": [], "pool": []}
+
+    async def _connect(*_args: Any, **kwargs: Any) -> _RecordingConn:
+        opened["connect"].append(kwargs)
+        return _RecordingConn(**kwargs)
+
+    async def _create_pool(*_args: Any, **kwargs: Any) -> _RecordingPool:
+        opened["pool"].append(kwargs)
+        return _RecordingPool()
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    monkeypatch.setattr(asyncpg, "create_pool", _create_pool)
+    return opened
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    _ASSEMBLED_AUTH_COMMANDS,
+    ids=[label for label, _argv in _ASSEMBLED_AUTH_COMMANDS],
+)
+def test_every_command_uses_and_releases_a_named_provider(
+    monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
 ) -> None:
-    """A leaf command whose ref cannot be used exits 1 with the operator
-    message instead of opening a DSN connection."""
-    monkeypatch.setattr("taskq.cli.asyncpg.connect", AsyncMock())
-    result = runner.invoke(
-        app, ["queues", "list", "--pg-credential-provider", f"{_MODULE}:none_provider"]
+    """Every Postgres-backed command, driven through the real Typer dispatch,
+    resolves the named provider, authenticates an open through it, and
+    releases it exactly once after the resource it built.
+
+    What the command does with the connection afterwards is its own module's
+    contract; this pins the wiring every one of them shares.
+    """
+    _record_postgres_opens(monkeypatch)
+
+    result = runner.invoke(app, [*argv, "--pg-credential-provider", f"{_MODULE}:TEARDOWN_PROVIDER"])
+
+    assert TEARDOWN_PROVIDER.pg_calls >= 1, (
+        f"{label} never fetched a credential through the named provider "
+        f"(exit {result.exit_code}, stderr: {result.stderr!r})"
     )
-    assert result.exit_code == 1, f"stderr: {result.stderr}"
-    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr)
+    assert TEARDOWN_EVENTS.count("provider") == 1, f"{label} closed the provider {TEARDOWN_EVENTS}"
+    assert TEARDOWN_EVENTS[-1] == "provider", (
+        f"{label} released the provider before the resource built through it: {TEARDOWN_EVENTS}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    _ASSEMBLED_AUTH_COMMANDS,
+    ids=[label for label, _argv in _ASSEMBLED_AUTH_COMMANDS],
+)
+def test_every_command_honours_the_static_sentinel(
+    monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
+) -> None:
+    """The sentinel on every command's flag keeps the static DSN path: one
+    redacted fallback warning, an open with no credential, and no refusal."""
+    opened = _record_postgres_opens(monkeypatch)
+    # Validation must see the same winning ref as the adapter. Otherwise the
+    # deployment-wide provider plus a static pool floor refuses the command
+    # before its explicit static override can take effect.
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{_MODULE}:PROVIDER")
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", "1")
+
+    with structlog.testing.capture_logs() as logs:
+        result = runner.invoke(app, [*argv, "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF])
+
+    # Exit 2 is Typer's usage error: the one failure this matrix exists for,
+    # a command that does not carry the shared option. What the command does
+    # with the connection afterwards is its own module's contract.
+    assert result.exit_code != 2, f"{label} rejected the documented flag value: {result.output}"
+    fallbacks = [entry for entry in logs if entry["event"] == "credential-provider-static-fallback"]
+    assert len(fallbacks) == 1, f"{label}: {[entry['event'] for entry in logs]}"
+    assert (fallbacks[0]["service"], fallbacks[0]["ref"]) == (
+        "postgresql",
+        USE_STATIC_CREDENTIALS_REF,
+    )
+    static_opens = opened["connect"] + opened["pool"]
+    assert static_opens, f"{label} never reached a Postgres open on the static path"
+    assert not any("password" in kwargs for kwargs in static_opens), (
+        f"{label} resolved a credential on the deliberately static path: {static_opens}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "argv"),
+    _ASSEMBLED_AUTH_COMMANDS,
+    ids=[label for label, _argv in _ASSEMBLED_AUTH_COMMANDS],
+)
+def test_every_command_fails_closed_when_a_factory_returns_none(
+    monkeypatch: pytest.MonkeyPatch, label: str, argv: tuple[str, ...]
+) -> None:
+    """A factory that forgot its ``return`` must refuse the command (exit 1,
+    naming the sentinel) instead of opening the DSN with no credential."""
+    opened = _record_postgres_opens(monkeypatch)
+
+    result = runner.invoke(app, [*argv, "--pg-credential-provider", f"{_MODULE}:none_provider"])
+
+    assert result.exit_code == 1, f"{label}: stderr={result.stderr!r}"
+    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr), (
+        f"{label} did not name the deliberate alternative: {result.stderr!r}"
+    )
+    assert opened == {"connect": [], "pool": []}, f"{label} opened Postgres anyway: {opened}"
 
 
 def test_leaf_command_static_sentinel_keeps_the_dsn_path(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1559,30 +1718,6 @@ def test_leaf_command_static_sentinel_keeps_the_dsn_path(monkeypatch: pytest.Mon
     assert connect.await_args is not None
     assert connect.await_args.args == ("postgresql://app@db.example:5432/taskq",)
     assert [entry["event"] for entry in logs] == ["credential-provider-static-fallback"]
-
-
-def test_flows_command_fails_closed_on_a_resolution_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A flows command whose ref cannot be used exits 1 with the operator
-    message instead of building a DSN pool."""
-    create_pool = AsyncMock()
-    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
-
-    result = runner.invoke(
-        app,
-        [
-            "flows",
-            "holds",
-            str(_DEAD_LETTER_ID),
-            "--pg-credential-provider",
-            f"{_MODULE}:none_provider",
-        ],
-    )
-
-    assert result.exit_code == 1, f"stderr: {result.stderr}"
-    assert "USE_STATIC_CREDENTIALS" in plain_cli_output(result.stderr)
-    create_pool.assert_not_awaited()
 
 
 def test_flows_command_static_sentinel_keeps_the_dsn_pool(

@@ -71,6 +71,7 @@ import structlog
 
 from taskq._ids import new_uuid
 from taskq._reaper import reap_cancelled_child
+from taskq._shield import shield_until_complete
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
 )
@@ -385,8 +386,9 @@ def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
     """Refuse a credential-provider ref a consumer could never resolve.
 
     Both the config loader (for the workgroup's own fields) and the child CLI
-    resolve these refs the same way, so an empty or colon-less value is
-    certainly broken. Load time is the only moment the operator still has the
+    resolve these refs the same way, so an empty value or one without exactly
+    one module/attribute separator is certainly broken. Load time is the only
+    moment the operator still has the
     file open: forwarded as-is, a supervised child fails at ref resolution
     before it registers a heartbeat, and the supervisor restart-loops it
     against the burst budget with the real reason buried in the child's
@@ -395,7 +397,7 @@ def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
     if value is None:
         return
     module_name, separator, attr_name = value.partition(":")
-    if separator and module_name and attr_name:
+    if value.count(":") == 1 and separator and module_name and attr_name:
         return
     raise ValueError(
         f"{where} must be a module:attr reference "
@@ -1062,15 +1064,26 @@ async def _delay_then_respawn(
     even begins forwarding the signal to other children, and the
     spawn re-checks the process slot under the lock.
     """
-    _sleep_task = asyncio.create_task(asyncio.sleep(delay))
-    _shutdown_wait_task = asyncio.create_task(shutting_down.wait())
-    _done, _pending = await asyncio.wait(
-        [_sleep_task, _shutdown_wait_task],
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for _t in _pending:
-        _t.cancel()
-        await reap_cancelled_child(_t)
+    waiters = [
+        asyncio.create_task(asyncio.sleep(delay)),
+        asyncio.create_task(shutting_down.wait()),
+    ]
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # Cancellation of the respawn must also reap its two waiter tasks;
+        # otherwise a delayed spawn leaves a sleeper behind on the loop.
+        pending = [task for task in waiters if not task.done()]
+        for task in pending:
+            task.cancel()
+        own: asyncio.CancelledError | None = None
+        for task in pending:
+            try:
+                await reap_cancelled_child(task)
+            except asyncio.CancelledError as exc:
+                own = exc
+        if own is not None:
+            raise own
     if shutting_down.is_set():
         return
     async with child.restart_lock:
@@ -1135,6 +1148,85 @@ async def _forward_sighup_to_children(children: Mapping[str, _ChildState]) -> No
                 proc.send_signal(signal.SIGHUP)
 
 
+async def _shutdown_children(
+    children: Mapping[str, _ChildState],
+    scfg: SupervisorConfig,
+    shutting_down: asyncio.Event,
+    sighup_tasks: set[asyncio.Task[None]],
+) -> None:
+    """Stop every child and reap every task the supervisor owns.
+
+    Setting the shutdown event first stops new respawns; cancelling the
+    detached respawn and SIGHUP tasks then closes the race where one could
+    spawn or signal a child after the supervisor's own cleanup had finished.
+    The caller holds this whole operation against cancellation.
+    """
+    shutting_down.set()
+
+    pending_sighup = list(sighup_tasks)
+    for task in pending_sighup:
+        if not task.done():
+            task.cancel()
+    for task in pending_sighup:
+        await reap_cancelled_child(task)
+    sighup_tasks.clear()
+
+    respawn_tasks = [
+        child.respawn_task for child in children.values() if child.respawn_task is not None
+    ]
+    for task in respawn_tasks:
+        if not task.done():
+            task.cancel()
+    for task in respawn_tasks:
+        await reap_cancelled_child(task)
+    for child in children.values():
+        child.respawn_task = None
+
+    logger.info("workgroup-shutdown-begin", grace_s=scfg.shutdown_grace)
+
+    # Forward SIGTERM to all living children (under lock).
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.send_signal(signal.SIGTERM)
+
+    # Wait concurrently for all children.
+    wait_tasks: list[asyncio.Task[int]] = []
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                wait_tasks.append(asyncio.create_task(proc.wait()))
+    if wait_tasks:
+        _done, pending = await asyncio.wait(wait_tasks, timeout=scfg.shutdown_grace)
+        for task in pending:
+            task.cancel()
+        for task in wait_tasks:
+            if not task.done():
+                await reap_cancelled_child(task)
+
+    # Force-kill any survivors.
+    for child in children.values():
+        async with child.restart_lock:
+            proc = child.process
+            if proc is not None and proc.returncode is None:
+                logger.warning(
+                    "workgroup.child_shutdown_force_kill",
+                    worker=child.spec.name,
+                )
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+
+    # Cancel stream tasks.
+    for child in children.values():
+        for task in (child.stdout_task, child.stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await reap_cancelled_child(task)
+
+
 async def run_forever(config_path: Path) -> None:
     """Load config, open the health pool, and supervise until a signal arrives.
 
@@ -1191,10 +1283,11 @@ async def run_forever(config_path: Path) -> None:
     # The release covers the whole supervision body, so every exit lands on
     # it: normal shutdown, a background-task failure, a runtime error during
     # startup (a loop that cannot install signal handlers, a platform without
-    # them), and cancellation of the supervisor itself. Cancellation skips
-    # the graceful tail, so ``aclose`` holds its own release against it: the
-    # rotation is stopped, the pool is bounded-closed and the credential
-    # provider released in LIFO order on this loop either way.
+    # them), and cancellation of the supervisor itself. The supervision body
+    # stops and reaps its children on each of those exits; ``aclose`` then
+    # holds this release against cancellation too: the rotation is stopped,
+    # the pool is bounded-closed and the credential provider released in LIFO
+    # order on this loop.
     try:
         await _supervise(config, wg_instance=wg_instance, health_pool=health_pool)
     finally:
@@ -1210,7 +1303,7 @@ async def _supervise(
     wg_instance: UUID,
     health_pool: SupervisorHealthPool | None,
 ) -> None:
-    """Run the children until a shutdown signal, then stop them.
+    """Run the children, then stop and reap them on every exit.
 
     Split from :func:`run_forever` so the supervisor's acquired resources (the
     health pool and its provider) are released by one ``finally`` around the
@@ -1249,19 +1342,6 @@ async def _supervise(
 
         _warn_shutdown_grace_window(scfg, WorkerSettings.load())
 
-    # ── Spawn all children initially ──────────────────────────────────
-    for child in children.values():
-        try:
-            await _spawn_child(child, config.actors, wg_instance)
-        except Exception:
-            logger.exception(
-                "workgroup.spawn_failed",
-                worker=child.spec.name,
-            )
-            # Continue, the liveness monitor retries never-spawned
-            # children under the same burst/backoff budget as exited
-            # ones.
-
     # ── Signal handler, just sets the event; real cleanup follows ────
     loop = asyncio.get_running_loop()
 
@@ -1299,6 +1379,27 @@ async def _supervise(
             task.add_done_callback(_sighup_tasks.discard)
 
         loop.add_signal_handler(signal.SIGHUP, _on_sighup)
+
+    # Install handlers before any child exists: a platform or thread that
+    # refuses registration must fail before it can orphan a spawned process.
+    try:
+        # ── Spawn all children initially ──────────────────────────────
+        for child in children.values():
+            try:
+                await _spawn_child(child, config.actors, wg_instance)
+            except Exception:
+                logger.exception(
+                    "workgroup.spawn_failed",
+                    worker=child.spec.name,
+                )
+                # Continue, the liveness monitor retries never-spawned
+                # children under the same burst/backoff budget as exited
+                # ones.
+    except BaseException:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )
+        raise
 
     # ── Liveness monitor, detects exited children and restarts them ──
     async def liveness_monitor() -> None:
@@ -1397,60 +1498,25 @@ async def _supervise(
 
     # ── Run foreground + background loops in a TaskGroup ──────────────
     try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(liveness_monitor())
-            tg.create_task(health_loop())
-            await shutting_down.wait()
-    except* Exception as eg:
-        for exc in eg.exceptions:
-            logger.error("workgroup-background-task-failed", error=str(exc))
-        # Reset child state to a safe baseline before shutdown.
-        for child in children.values():
-            async with child.restart_lock:
-                if child.process is not None and child.process.returncode is not None:
-                    child.process = None
-
-    # ── Graceful shutdown ─────────────────────────────────────────────
-    logger.info("workgroup-shutdown-begin", grace_s=scfg.shutdown_grace)
-
-    # Forward SIGTERM to all living children (under lock).
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.send_signal(signal.SIGTERM)
-
-    # Wait concurrently for all children.
-    wait_tasks: list[asyncio.Task[int]] = []
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                wait_tasks.append(asyncio.create_task(proc.wait()))
-    if wait_tasks:
-        _done, pending = await asyncio.wait(wait_tasks, timeout=scfg.shutdown_grace)
-        for task in pending:
-            task.cancel()
-        for task in wait_tasks:
-            if not task.done():
-                await reap_cancelled_child(task)
-
-    # Force-kill any survivors.
-    for child in children.values():
-        async with child.restart_lock:
-            proc = child.process
-            if proc is not None and proc.returncode is None:
-                logger.warning(
-                    "workgroup.child_shutdown_force_kill",
-                    worker=child.spec.name,
-                )
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-
-    # Cancel stream tasks.
-    for child in children.values():
-        for t in (child.stdout_task, child.stderr_task):
-            if t is not None and not t.done():
-                t.cancel()
-                await reap_cancelled_child(t)
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(liveness_monitor())
+                tg.create_task(health_loop())
+                await shutting_down.wait()
+        except* Exception as eg:
+            for exc in eg.exceptions:
+                logger.error("workgroup-background-task-failed", error=str(exc))
+            # Reset child state to a safe baseline before shutdown.
+            for child in children.values():
+                async with child.restart_lock:
+                    if child.process is not None and child.process.returncode is not None:
+                        child.process = None
+    except BaseException:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )
+        raise
+    else:
+        await shield_until_complete(
+            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
+        )
