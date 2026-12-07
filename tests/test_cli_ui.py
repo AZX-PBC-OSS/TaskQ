@@ -908,6 +908,61 @@ def test_ui_serve_lifespan_runs_migration_when_requested(
     assert pool_kwargs["min_size"] == 1
 
 
+async def test_ui_serve_lifespan_closes_providers_when_migration_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed ``--migrate`` must not leak the providers this process loaded.
+
+    The pre-phase migration runs inside the lifespan's ``AsyncExitStack`` after
+    the provider close callbacks are pushed, so the refusal unwinds the same
+    stack that will close them on a normal shutdown. Before that, the migration
+    ran ahead of the stack and a failure left the providers open.
+    """
+    from unittest.mock import AsyncMock
+
+    import uvicorn
+
+    import taskq.cli as cli_mod
+    from taskq.cli import _ui_serve
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+
+    provider = _Provider()
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "apply_pending_locked",
+        AsyncMock(side_effect=RuntimeError("migration blew up")),
+    )
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_kw: captured.setdefault("app", app))
+    settings = _dev_settings(monkeypatch)
+
+    _ui_serve(
+        pg_dsn="postgresql://u:p@h:5432/db",
+        schema="taskq",
+        redis_url=None,
+        host="127.0.0.1",
+        port=9999,
+        run_migrate=True,
+        settings=settings,
+        providers=[provider],
+    )
+
+    from fastapi import FastAPI
+
+    app = captured["app"]
+    assert isinstance(app, FastAPI)
+    with pytest.raises(RuntimeError, match="migration blew up"):
+        async with app.router.lifespan_context(app):
+            pass
+    assert provider.close_calls == 1
+
+
 def test_ui_serve_reports_an_unsupported_server_without_a_traceback(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

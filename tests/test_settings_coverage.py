@@ -43,12 +43,12 @@ import structlog.testing
 from pydantic import BaseModel as _BaseModel
 from typer.testing import CliRunner
 
+from taskq._cli_common import load_redis_credential_provider
 from taskq._ids import new_base62, new_uuid
 from taskq.actor import ActorRef
 from taskq.actor import actor as _actor
 from taskq.cli import (
     _build_sso_bundle,  # pyright: ignore[reportPrivateUsage]  # Why: the sso bundle builder is the seam the settings value rides.
-    _load_redis_credential_provider,  # pyright: ignore[reportPrivateUsage]
 )
 from taskq.cli import (
     app as cli_app,
@@ -387,7 +387,7 @@ def _worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestRedisCredentialProviderSettingsFallback:
     """``TASKQ_REDIS_CREDENTIAL_PROVIDER`` (no CLI flag) must reach
-    ``_load_redis_credential_provider`` on both resolving commands: the
+    ``load_redis_credential_provider`` on both resolving commands: the
     ``_resolved_ref`` fallback is the seam, flag-beats-settings is
     already pinned by test_cli_credential_provider for the PG ref."""
 
@@ -404,9 +404,9 @@ class TestRedisCredentialProviderSettingsFallback:
 
         def _spy(ref: str, *, option: str) -> object:
             loaded.append((ref, option))
-            return _load_redis_credential_provider(ref, option=option)
+            return load_redis_credential_provider(ref, option=option)
 
-        monkeypatch.setattr("taskq.cli._load_redis_credential_provider", _spy)
+        monkeypatch.setattr("taskq.cli.load_redis_credential_provider", _spy)
         captured: dict[str, Any] = {}
 
         def fake_worker_main(settings: Any, *, connections: Any = None, **_kw: Any) -> int:
@@ -436,9 +436,9 @@ class TestRedisCredentialProviderSettingsFallback:
 
         def _spy(ref: str, *, option: str) -> object:
             loaded.append((ref, option))
-            return _load_redis_credential_provider(ref, option=option)
+            return load_redis_credential_provider(ref, option=option)
 
-        monkeypatch.setattr("taskq.cli._load_redis_credential_provider", _spy)
+        monkeypatch.setattr("taskq.cli.load_redis_credential_provider", _spy)
         monkeypatch.setattr("taskq.cli._ui_serve", lambda *_a, **_kw: None)
 
         result = runner.invoke(cli_app, ["ui", "serve"])
@@ -456,7 +456,7 @@ class TestRedisCredentialProviderSettingsFallback:
 
         loaded: list[tuple[str, str]] = []
         monkeypatch.setattr(
-            "taskq.cli._load_redis_credential_provider",
+            "taskq.cli.load_redis_credential_provider",
             lambda ref, *, option: loaded.append((ref, option)),  # type: ignore[func-returns-value]
         )
         monkeypatch.setattr("taskq.cli._ui_serve", lambda *_a, **_kw: None)

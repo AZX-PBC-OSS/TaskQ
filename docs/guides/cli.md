@@ -252,8 +252,8 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--idle-settle-window` | `float` | `None` | `TASKQ_IDLE_SETTLE_WINDOW` | Seconds to wait after queues appear empty before declaring drained. Default 2.0. Only used with `--until-idle`. |
 | `--idle-poll-interval` | `float` | `None` | `TASKQ_IDLE_POLL_INTERVAL` | How often to check queue depth. Default 1.0. Only used with `--until-idle`. |
 | `--idle-max-runtime` | `float` | `None` | `TASKQ_IDLE_MAX_RUNTIME` | Maximum wall-clock seconds before forcing exit (code 4). Only used with `--until-idle`. |
-| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. See [Managed identities](managed-identities.md). |
-| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL`. |
+| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
+| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
 All other worker settings are read from environment variables. See [workers.md](workers.md#workersettings-reference) for the full list.
 
@@ -1559,8 +1559,8 @@ taskq ui serve [OPTIONS]
 | `--host` | `str` | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `int` | `TASKQ_ADMIN_PORT` | `8080` | Bind port |
 | `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending migrations before starting. Aborts startup if migrations fail. |
-| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. See [Managed identities](managed-identities.md). |
-| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL`. |
+| `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
+| `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
 **Relevant environment variables:**
 

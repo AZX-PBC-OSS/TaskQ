@@ -1,9 +1,10 @@
 """Plumbing shared by the ``taskq`` operator command modules.
 
-Four things more than one command module needs and none of them may own
-alone: the short-lived client a write command runs on, the duration
-grammar the time-valued flags accept, the audit principal a write records,
-and the display rule for a job's retry budget.
+Five things more than one command module needs and none of them may own
+alone: the short-lived client a write command runs on, the credential-provider
+refusal a command renders, the duration grammar the
+time-valued flags accept, the audit principal a write records, and the display
+rule for a job's retry budget.
 
 This lives outside :mod:`taskq.cli` so a second command module (the
 ``taskq dlq`` group in :mod:`taskq._cli_dlq`) can share them without
@@ -17,12 +18,19 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from datetime import timedelta
 from typing import Final, NoReturn
 
 import typer
 
+from taskq.auth import (
+    CredentialProviderResolutionError,
+    PgCredentialProvider,
+    RedisCredentialProvider,
+    resolve_pg_credential_provider,
+    resolve_redis_credential_provider,
+)
 from taskq.backend._protocol import parse_retry_kind
 from taskq.client import TaskQ
 from taskq.settings import TaskQSettings
@@ -32,6 +40,8 @@ __all__ = [
     "cli_principal",
     "duration_flag",
     "format_max_attempts",
+    "load_pg_credential_provider",
+    "load_redis_credential_provider",
 ]
 
 _DURATION_RE: Final = re.compile(r"(\d+)([smhdw]?)")
@@ -65,6 +75,36 @@ async def cli_client(settings: TaskQSettings) -> AsyncGenerator[TaskQ, None]:
         yield tq
     finally:
         await tq.close()
+
+
+def load_pg_credential_provider(ref: str, *, option: str) -> PgCredentialProvider | None:
+    """Resolve a ``--pg-credential-provider`` style ref for one CLI command.
+
+    Returns ``None`` when the ref selects static DSN authentication
+    deliberately (``taskq.auth:USE_STATIC_CREDENTIALS``). Every unsafe shape -
+    an unresolvable ref, a factory that raised, an object without the protocol
+    method, or a factory that returned ``None`` - becomes the operator-facing
+    stderr line this command's flag names and exit 1. A credential path that
+    degraded silently would authenticate with a static password and look
+    healthy until the first reconnect after the deploy.
+    """
+    return _resolve_cli_provider(ref, option=option, resolve=resolve_pg_credential_provider)
+
+
+def load_redis_credential_provider(ref: str, *, option: str) -> RedisCredentialProvider | None:
+    """Resolve a ``--redis-credential-provider`` style ref; see
+    :func:`load_pg_credential_provider`."""
+    return _resolve_cli_provider(ref, option=option, resolve=resolve_redis_credential_provider)
+
+
+def _resolve_cli_provider[ProviderT](
+    ref: str, *, option: str, resolve: Callable[[str], ProviderT | None]
+) -> ProviderT | None:
+    try:
+        return resolve(ref)
+    except CredentialProviderResolutionError as exc:
+        typer.echo(f"{option}: {exc}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def duration_flag(text: str, *, flag: str) -> timedelta:

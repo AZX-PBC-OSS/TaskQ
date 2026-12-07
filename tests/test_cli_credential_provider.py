@@ -14,6 +14,7 @@ source-text check.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import subprocess
 import sys
@@ -26,12 +27,19 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog.testing
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from taskq.actor import ActorRef, actor
-from taskq.auth import PgCredential, RedisCredential
+from taskq.auth import (
+    USE_STATIC_CREDENTIALS,
+    USE_STATIC_CREDENTIALS_REF,
+    PgCredential,
+    RedisCredential,
+)
 from taskq.cli import app
+from taskq.obs import OtelExporterConfigurationError
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import plain_cli_output, wait_for
 from taskq.worker.deps import open_worker_deps, reload_credentials
@@ -89,6 +97,61 @@ def make_provider() -> _CountingProvider:
 
 
 NOT_A_PROVIDER = 5
+
+
+class _ClosingProvider:
+    """Implements both Protocols and records each bounded close."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="pg-token")
+
+    async def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="mi-object-id", password="redis-token")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+CLOSING_PG_PROVIDER = _ClosingProvider()
+CLOSING_REDIS_PROVIDER = _ClosingProvider()
+
+
+@dataclasses.dataclass(eq=True)
+class _UnhashableClosingProvider:
+    """A provider as a plain ``@dataclass(eq=True)``: unhashable, equality not identity."""
+
+    role: str
+    close_calls: int = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="pg-token")
+
+    async def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="mi-object-id", password="redis-token")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+UNHASHABLE_DUAL_PROVIDER = _UnhashableClosingProvider(role="dual")
+UNHASHABLE_PG_PROVIDER = _UnhashableClosingProvider(role="split")
+UNHASHABLE_REDIS_PROVIDER = _UnhashableClosingProvider(role="split")
+
+
+def none_provider() -> object:
+    """The shape of a factory that forgot its ``return``."""
+    return None
+
+
+def make_static_credentials() -> object:
+    return USE_STATIC_CREDENTIALS
+
+
+def _exporter_configuration_fails(_settings: Any) -> None:
+    raise OtelExporterConfigurationError("unknown exporter")
 
 
 class _FakePool:
@@ -201,6 +264,11 @@ def _worker_env(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[rep
     monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
     PROVIDER.pg_calls = 0
     PROVIDER.redis_calls = 0
+    CLOSING_PG_PROVIDER.close_calls = 0
+    CLOSING_REDIS_PROVIDER.close_calls = 0
+    UNHASHABLE_DUAL_PROVIDER.close_calls = 0
+    UNHASHABLE_PG_PROVIDER.close_calls = 0
+    UNHASHABLE_REDIS_PROVIDER.close_calls = 0
 
 
 def _invoke_worker(monkeypatch: pytest.MonkeyPatch, *args: str) -> tuple[Any, Any, Any]:
@@ -367,6 +435,12 @@ def test_workgroup_children_inherit_environment() -> None:
 def test_worker_subprocess_fails_loudly_on_bad_provider_env() -> None:
     """A `taskq worker` subprocess (as the supervisor spawns) exits 1 on a bad provider."""
     env = dict(os.environ)
+    # The child resolves `taskq` from the installed package; point it at this
+    # checkout's source, as the suite's own `pythonpath` setting does for the
+    # parent (a shared venv may bind an unrelated checkout otherwise).
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(_REPO_ROOT / "src"), env.get("PYTHONPATH")) if part
+    )
     env["TASKQ_PG_CREDENTIAL_PROVIDER"] = "no.such.module:make_provider"
     env["TASKQ_PG_DSN"] = "postgresql://app@db.example:5432/taskq"
     proc = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell - this is the supervisor's own spawn shape.
@@ -505,7 +579,7 @@ async def test_ui_serve_uses_credential_provider(
     )
     # The provider this process loaded is handed to the lifespan to be
     # released at shutdown.
-    assert captured.get("providers") == [PROVIDER]
+    assert captured["providers"] == [PROVIDER]
 
 
 def test_ui_serve_closes_one_provider_serving_both_roles_once(
@@ -528,7 +602,7 @@ def test_ui_serve_closes_one_provider_serving_both_roles_once(
         ],
     )
     assert result.exit_code == 0, f"stderr: {result.stderr}"
-    assert captured.get("providers") == [PROVIDER]
+    assert captured["providers"] == [PROVIDER]
 
 
 def test_ui_serve_redis_provider_without_url_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -587,6 +661,512 @@ async def test_reload_interval_with_provider_does_not_warn(
 
     events = [entry.get("event") for entry in captured]
     assert "reload-interval-set-without-credential-provider" not in events
+
+
+# ── Mixed PG/Redis modes, static fallback, and pre-transfer cleanup ────
+
+
+def _static_fallback_services(captured: list[Any]) -> list[Any]:
+    return [
+        entry["service"]
+        for entry in captured
+        if entry.get("event") == "credential-provider-static-fallback"
+    ]
+
+
+def test_worker_static_pg_fallback_leaves_the_dsn_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PG ref that says USE_STATIC_CREDENTIALS keeps the DSN path and says so."""
+    with structlog.testing.capture_logs() as captured:
+        result, _settings, connections = _invoke_worker(
+            monkeypatch, "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF
+        )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connections is None
+    assert _static_fallback_services(captured) == ["postgresql"]
+
+
+def test_worker_both_static_fallbacks_build_no_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two static services must not reach build_worker_connections, which refuses
+    a call with neither provider; the result is the plain DSN/URL path."""
+    with structlog.testing.capture_logs() as captured:
+        result, _settings, connections = _invoke_worker(
+            monkeypatch,
+            "--pg-credential-provider",
+            USE_STATIC_CREDENTIALS_REF,
+            "--redis-credential-provider",
+            USE_STATIC_CREDENTIALS_REF,
+        )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connections is None
+    assert _static_fallback_services(captured) == ["postgresql", "redis"]
+
+
+def test_worker_real_pg_provider_plus_static_redis_builds_only_pg(
+    monkeypatch: pytest.MonkeyPatch, fake_pg: list[Any]
+) -> None:
+    result, _settings, connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:PROVIDER",
+        "--redis-credential-provider",
+        USE_STATIC_CREDENTIALS_REF,
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connections is not None
+    assert connections.dispatcher_pool_factory is not None
+    assert connections.redis_client_factory is None
+
+
+def test_worker_static_pg_plus_real_redis_provider_builds_only_redis(
+    monkeypatch: pytest.MonkeyPatch, fake_redis: list[Any]
+) -> None:
+    result, _settings, connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        USE_STATIC_CREDENTIALS_REF,
+        "--redis-credential-provider",
+        f"{_MODULE}:PROVIDER",
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert connections is not None
+    assert connections.dispatcher_pool_factory is None
+    assert connections.redis_client_factory is not None
+
+
+def test_worker_fails_closed_when_a_factory_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _settings, connections = _invoke_worker(
+        monkeypatch, "--pg-credential-provider", f"{_MODULE}:none_provider"
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    err = plain_cli_output(result.stderr)
+    assert "resolved to None" in err
+    assert USE_STATIC_CREDENTIALS_REF in err
+    assert connections is None
+
+
+def test_worker_closes_providers_when_exporter_configuration_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After resolution, before _worker_main owns them, a refused exporter
+    configuration must not leak the providers; one shared instance closes once."""
+    monkeypatch.setattr("taskq.cli.configure_exporters", _exporter_configuration_fails)
+
+    result, _settings, _connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+        "--redis-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "unknown exporter" in plain_cli_output(result.stderr)
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 0
+
+
+def test_worker_closes_providers_when_logging_setup_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logging configuration is the last step before _worker_main; a refusal
+    there still leaves the providers with this command."""
+
+    def _fail(**_kwargs: Any) -> None:
+        raise RuntimeError("unknown log format")
+
+    monkeypatch.setattr("taskq.cli.setup_logging", _fail)
+
+    result, _settings, _connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+        "--redis-credential-provider",
+        f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+    )
+
+    assert result.exit_code == 1
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_worker_closes_providers_when_startup_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _cancel(_settings: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("taskq.cli.configure_exporters", _cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        _invoke_worker(
+            monkeypatch,
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+        )
+
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_worker_closes_the_resolved_pg_provider_when_redis_resolution_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, _settings, connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+        "--redis-credential-provider",
+        f"{_MODULE}:NOT_A_PROVIDER",
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "get_redis_credential" in plain_cli_output(result.stderr)
+    assert connections is None
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+
+
+def test_worker_closes_distinct_providers_when_the_redis_url_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_worker_connections' refusal happens after both refs resolved;
+    each distinct provider instance must be released."""
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+
+    result, _settings, connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+        "--redis-credential-provider",
+        f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "TASKQ_REDIS_URL" in plain_cli_output(result.stderr)
+    assert connections is None
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_worker_closes_providers_when_connection_construction_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected connection-builder failure still releases both providers."""
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("connection construction failed")
+
+    monkeypatch.setattr("taskq.cli.build_worker_connections", _fail)
+
+    result, _settings, connections = _invoke_worker(
+        monkeypatch,
+        "--pg-credential-provider",
+        f"{_MODULE}:CLOSING_PG_PROVIDER",
+        "--redis-credential-provider",
+        f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+    )
+
+    assert result.exit_code == 1
+    assert "connection construction failed" in str(result.exception)
+    assert connections is None
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_static_pg_fallback_keeps_the_dsn_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+
+    result = runner.invoke(
+        app, ["ui", "serve", "--pg-credential-provider", USE_STATIC_CREDENTIALS_REF]
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["pool_factory"] is None
+    assert captured["conn_factory"] is None
+    assert captured["providers"] == []
+
+
+@pytest.mark.parametrize(
+    "redis_ref",
+    [USE_STATIC_CREDENTIALS_REF, f"{_MODULE}:make_static_credentials"],
+    ids=["literal", "factory"],
+)
+def test_ui_serve_static_redis_fallback_needs_no_redis_url(
+    monkeypatch: pytest.MonkeyPatch, redis_ref: str
+) -> None:
+    """The Redis ref is resolved before the URL is required, so a static
+    selection needs no URL; a real provider still does."""
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+
+    result = runner.invoke(app, ["ui", "serve", "--redis-credential-provider", redis_ref])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["redis_factory"] is None
+    assert captured["providers"] == []
+
+
+def test_ui_serve_real_pg_provider_and_static_redis_stay_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:PROVIDER",
+            "--redis-credential-provider",
+            USE_STATIC_CREDENTIALS_REF,
+        ],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["pool_factory"] is not None
+    assert captured["redis_factory"] is None
+    assert captured["providers"] == [PROVIDER]
+
+
+def test_ui_serve_static_pg_and_real_redis_provider_stay_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            USE_STATIC_CREDENTIALS_REF,
+            "--redis-credential-provider",
+            f"{_MODULE}:PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["pool_factory"] is None
+    assert captured["conn_factory"] is None
+    assert captured["redis_factory"] is not None
+    assert captured["providers"] == [PROVIDER]
+
+
+def test_ui_serve_closes_providers_when_redis_factory_construction_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("Redis factory construction failed")
+
+    monkeypatch.setattr("taskq.cli.make_redis_client_factory", _fail)
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Redis factory construction failed" in str(result.exception)
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_closes_resolved_providers_when_the_redis_url_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: None)
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert "TASKQ_REDIS_URL" in plain_cli_output(result.stderr)
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_closes_providers_when_the_app_fails_before_its_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing extra or a bad SSO bundle raises before the lifespan exists;
+    nothing downstream then releases the providers this command loaded."""
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the admin UI requires the [fastapi] extra")
+
+    monkeypatch.setattr("taskq.cli._ui_serve", _fail)
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "[fastapi] extra" in str(result.exception)
+    assert CLOSING_PG_PROVIDER.close_calls == 1, "one shared instance closes once"
+
+
+def test_ui_serve_closes_providers_when_startup_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _cancel(*_args: Any, **_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("taskq.cli._ui_serve", _cancel)
+
+    with pytest.raises(asyncio.CancelledError):
+        runner.invoke(
+            app,
+            [
+                "ui",
+                "serve",
+                "--pg-credential-provider",
+                f"{_MODULE}:CLOSING_PG_PROVIDER",
+                "--redis-credential-provider",
+                f"{_MODULE}:CLOSING_REDIS_PROVIDER",
+            ],
+        )
+
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+    assert CLOSING_REDIS_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_hands_providers_to_the_lifespan_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Migration failure closes through the lifespan, not again in the command."""
+    import uvicorn
+
+    import taskq.cli as cli_mod
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "apply_pending_locked",
+        AsyncMock(side_effect=RuntimeError("migration failed")),
+    )
+
+    def _run_lifespan(app: Any, **_kwargs: Any) -> None:
+        async def _run() -> None:
+            async with app.router.lifespan_context(app):
+                pass
+
+        asyncio.run(_run())
+
+    monkeypatch.setattr(uvicorn, "run", _run_lifespan)
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--migrate",
+            "--pg-credential-provider",
+            f"{_MODULE}:CLOSING_PG_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "migration failed" in str(result.exception)
+    assert CLOSING_PG_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_closes_an_unhashable_provider_serving_both_roles_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """dict.fromkeys would raise on this provider; identity dedup closes it once."""
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("startup refused")
+
+    monkeypatch.setattr("taskq.cli._ui_serve", _fail)
+    with pytest.raises(TypeError):
+        hash(UNHASHABLE_DUAL_PROVIDER)  # premise: no set/dict dedup can serve it
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:UNHASHABLE_DUAL_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:UNHASHABLE_DUAL_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert UNHASHABLE_DUAL_PROVIDER.close_calls == 1
+
+
+def test_ui_serve_closes_distinct_equal_providers_independently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two providers that compare equal still own two sessions; both close."""
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("startup refused")
+
+    monkeypatch.setattr("taskq.cli._ui_serve", _fail)
+    assert UNHASHABLE_PG_PROVIDER == UNHASHABLE_REDIS_PROVIDER, "premise: they compare equal"
+
+    result = runner.invoke(
+        app,
+        [
+            "ui",
+            "serve",
+            "--pg-credential-provider",
+            f"{_MODULE}:UNHASHABLE_PG_PROVIDER",
+            "--redis-credential-provider",
+            f"{_MODULE}:UNHASHABLE_REDIS_PROVIDER",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert UNHASHABLE_PG_PROVIDER.close_calls == 1
+    assert UNHASHABLE_REDIS_PROVIDER.close_calls == 1
 
 
 # ── Provider refs are settings, so the .env cascade reaches them ───────

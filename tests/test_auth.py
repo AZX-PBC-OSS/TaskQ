@@ -16,8 +16,11 @@ import asyncio
 import dataclasses
 import inspect
 import logging as logging_module
+import os
 import ssl as ssl_module
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -28,20 +31,28 @@ from asyncpg.connect_utils import (
     _parse_connect_dsn_and_args,  # pyright: ignore[reportAttributeAccessIssue]  # Why: private resolver - the only way to verify DSN semantics through asyncpg's real precedence rules; pinned to asyncpg 0.32.
 )
 
+from taskq import USE_STATIC_CREDENTIALS as TOP_LEVEL_USE_STATIC_CREDENTIALS
 from taskq._redis_client import RedisProtocol
+from taskq._refs import resolve_ref
 from taskq.auth import (
     DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     LEASE_RELOAD_FRACTION,
+    USE_STATIC_CREDENTIALS,
+    USE_STATIC_CREDENTIALS_REF,
+    CredentialProviderResolutionError,
     PgCredential,
     PgCredentialProvider,
     RedisCredential,
     RedisCredentialProvider,
     ReloadSchedule,
+    dedup_providers_by_identity,
     enrich_pg_dsn,
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
     reload_schedule_of,
+    resolve_pg_credential_provider,
+    resolve_redis_credential_provider,
 )
 from taskq.connections import (
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
@@ -191,6 +202,295 @@ def test_redis_provider_protocol_runtime_checkable() -> None:
     """RedisCredentialProvider is runtime-checkable and matches structural impls."""
     assert isinstance(_FakeRedisProvider(), RedisCredentialProvider)
     assert isinstance(_FakeDualProvider(), RedisCredentialProvider)
+
+
+# ---- Provider references and the static-credentials sentinel ----------------------------------
+
+_RESOLUTION_PG_PROVIDER = _FakePgProvider()
+_RESOLUTION_REDIS_PROVIDER = _FakeRedisProvider()
+
+#: A second instance of the sentinel's type: distinct identity, same shape.
+_UNRELATED_SENTINEL = type(USE_STATIC_CREDENTIALS)()
+
+#: An attribute that exists and is ``None``, the shape a factory with a
+#: missing ``return`` produces.
+_NONE_PROVIDER: object = None
+
+
+def make_pg_provider() -> _FakePgProvider:
+    """Zero-arg factory shape, resolved by ``module:attr`` in the matrix below."""
+    return _FakePgProvider()
+
+
+def make_redis_provider() -> _FakeRedisProvider:
+    return _FakeRedisProvider()
+
+
+def make_static_pg_provider() -> object:
+    return USE_STATIC_CREDENTIALS
+
+
+def no_provider() -> object:
+    return None
+
+
+def raising_provider_factory() -> object:
+    raise RuntimeError("vault is down")
+
+
+@dataclasses.dataclass(eq=True)
+class _UnhashableProvider:
+    """A provider with a session identity, unhashable like a plain ``@dataclass(eq=True)``."""
+
+    role: str
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="tok")
+
+
+class _SentinelEqualityProvider:
+    """A valid provider whose ``==`` claims equality with everything."""
+
+    def __eq__(self, _other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="tok")
+
+
+_SENTINEL_EQUALITY_PROVIDER = _SentinelEqualityProvider()
+
+
+def test_the_static_credentials_sentinel_is_a_named_identity_token() -> None:
+    assert repr(USE_STATIC_CREDENTIALS) == "USE_STATIC_CREDENTIALS"
+    assert TOP_LEVEL_USE_STATIC_CREDENTIALS is USE_STATIC_CREDENTIALS
+    # A second instance has the same shape but is not the sentinel's identity.
+    assert _UNRELATED_SENTINEL is not USE_STATIC_CREDENTIALS
+
+
+def test_auth_import_does_not_load_the_cli_framework() -> None:
+    """The library resolver stays usable without importing Typer."""
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repo_root / "src"), env.get("PYTHONPATH")) if part
+    )
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import taskq.auth; assert 'typer' not in sys.modules",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("service", "resolver", "instance_ref", "class_ref", "factory_ref", "method"),
+    [
+        (
+            "postgresql",
+            resolve_pg_credential_provider,
+            f"{__name__}:_RESOLUTION_PG_PROVIDER",
+            f"{__name__}:_FakePgProvider",
+            f"{__name__}:make_pg_provider",
+            "get_pg_credential",
+        ),
+        (
+            "redis",
+            resolve_redis_credential_provider,
+            f"{__name__}:_RESOLUTION_REDIS_PROVIDER",
+            f"{__name__}:_FakeRedisProvider",
+            f"{__name__}:make_redis_provider",
+            "get_redis_credential",
+        ),
+    ],
+    ids=["postgresql", "redis"],
+)
+class TestCredentialProviderResolution:
+    """The contract of the two Typer-free resolvers, per service."""
+
+    def test_a_provider_instance_resolves_as_is(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        instance = resolve_ref(instance_ref, example=f"{__name__}:attr")
+        with structlog.testing.capture_logs() as captured:
+            assert resolver(instance_ref) is instance
+        assert captured == [], "a real provider must not report a static fallback"
+
+    def test_a_provider_class_resolves_an_instance(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        resolved = resolver(class_ref)
+        assert resolved is not None
+        assert callable(getattr(resolved, method))
+
+    def test_a_zero_arg_factory_resolves_its_provider(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        resolved = resolver(factory_ref)
+        assert resolved is not None
+        assert callable(getattr(resolved, method))
+
+    def test_the_published_static_ref_falls_back_with_one_redacted_warning(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        """The ref operators write selects the static path and says so once.
+
+        The warning carries only the service and the reference: an operator can
+        find the setting, and no DSN, URL, password, or token can travel in it.
+        """
+        with structlog.testing.capture_logs() as captured:
+            assert resolver(USE_STATIC_CREDENTIALS_REF) is None
+
+        records = [e for e in captured if e.get("event") == "credential-provider-static-fallback"]
+        assert len(records) == 1
+        record = records[0]
+        assert record["service"] == service
+        assert record["ref"] == USE_STATIC_CREDENTIALS_REF
+        assert set(record) == {"event", "log_level", "service", "ref"}
+        assert "://" not in repr(record)
+
+    def test_a_factory_returning_none_fails_closed(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        with pytest.raises(CredentialProviderResolutionError, match=USE_STATIC_CREDENTIALS_REF):
+            resolver(f"{__name__}:no_provider")
+
+    def test_a_reference_to_none_fails_closed(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        with pytest.raises(CredentialProviderResolutionError, match="resolved to None"):
+            resolver(f"{__name__}:_NONE_PROVIDER")
+
+    def test_an_unrelated_sentinel_instance_fails_closed(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        """A second instance of the sentinel type is not the identity."""
+        with pytest.raises(CredentialProviderResolutionError, match=method):
+            resolver(f"{__name__}:_UNRELATED_SENTINEL")
+
+    def test_a_factory_that_raises_carries_its_cause(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+    ) -> None:
+        with pytest.raises(CredentialProviderResolutionError, match="vault is down") as refusal:
+            resolver(f"{__name__}:raising_provider_factory")
+        assert isinstance(refusal.value.__cause__, RuntimeError)
+
+    @pytest.mark.parametrize("ref", ["nocolon", "no.such.module:attr", f"{__name__}:MISSING"])
+    def test_an_invalid_reference_is_refused(
+        self,
+        service: str,
+        resolver: Any,
+        instance_ref: str,
+        class_ref: str,
+        factory_ref: str,
+        method: str,
+        ref: str,
+    ) -> None:
+        with pytest.raises(CredentialProviderResolutionError):
+            resolver(ref)
+
+
+def test_a_factory_returning_the_sentinel_selects_static_credentials() -> None:
+    """A factory opts the service into static auth only by returning the sentinel."""
+    with structlog.testing.capture_logs() as captured:
+        assert resolve_pg_credential_provider(f"{__name__}:make_static_pg_provider") is None
+    assert [
+        e["service"] for e in captured if e.get("event") == "credential-provider-static-fallback"
+    ] == ["postgresql"]
+
+
+def test_an_equality_spoofed_provider_is_still_a_provider() -> None:
+    """Strict identity: ``==`` never selects the static path."""
+    with structlog.testing.capture_logs() as captured:
+        resolved = resolve_pg_credential_provider(f"{__name__}:_SENTINEL_EQUALITY_PROVIDER")
+    assert resolved is _SENTINEL_EQUALITY_PROVIDER
+    assert captured == []
+
+
+def test_dedup_keeps_distinct_unhashable_providers_that_compare_equal() -> None:
+    """Two instances that compare equal own two sessions; both are released."""
+    first = _UnhashableProvider(role="pg")
+    second = _UnhashableProvider(role="pg")
+    assert first == second, "premise: the two instances compare equal"
+    with pytest.raises(TypeError):
+        hash(first)  # proves a set/dict cannot serve this dedup
+
+    unique = dedup_providers_by_identity([first, second])
+    assert len(unique) == 2
+    assert unique[0] is first
+    assert unique[1] is second
+
+
+def test_dedup_closes_one_shared_instance_once_in_first_seen_order() -> None:
+    shared = _UnhashableProvider(role="shared")
+    other = _FakePgProvider()
+
+    unique = dedup_providers_by_identity([shared, other, shared])
+
+    assert len(unique) == 2
+    assert unique[0] is shared
+    assert unique[1] is other
 
 
 # ---- enrich_pg_dsn ----------------------------------------------------------------------------------------------------------

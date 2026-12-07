@@ -2569,6 +2569,26 @@ def test_a_zero_pool_floor_is_allowed_on_a_credential_provider() -> None:
         assert settings.pool_min_size == raw
 
 
+def test_a_static_credentials_sentinel_permits_a_pinned_pool_floor() -> None:
+    """The sentinel selects the static DSN path: no connection rotates, so a
+    maintained floor pins nothing that would need a fresh credential."""
+    settings = _load(
+        TASKQ_POOL_MIN_SIZE="2",
+        TASKQ_PG_CREDENTIAL_PROVIDER="taskq.auth:USE_STATIC_CREDENTIALS",
+    )
+    assert settings.pool_min_size == "2"
+
+
+def test_a_lookalike_still_refuses_a_pinned_pool_floor() -> None:
+    """Only the exact sentinel ref is exempt; a provider ref that merely
+    mentions the name is still a real provider deployment."""
+    with pytest.raises(ValidationError, match="TASKQ_POOL_MIN_SIZE=2 pins"):
+        _load(
+            TASKQ_POOL_MIN_SIZE="2",
+            TASKQ_PG_CREDENTIAL_PROVIDER="myapp.auth:USE_STATIC_CREDENTIALS",
+        )
+
+
 def test_a_pool_floor_above_a_role_ceiling_is_refused() -> None:
     """Every ceiling the floor must fit is named, in one load."""
     with pytest.raises(MultipleValidationErrors) as refusal:

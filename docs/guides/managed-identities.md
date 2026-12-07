@@ -323,11 +323,35 @@ children (`pkill -HUP -f 'taskq worker'`), not to the supervisor.
 
 **Failures are fatal, never silent.** A reference that does not import,
 names a missing attribute, resolves to something without an async
-`get_pg_credential()` / `get_redis_credential()`, or names a Redis
-provider with no `TASKQ_REDIS_URL` set, exits non-zero at startup. There
-is no fallback to the DSN password: a worker that quietly authenticated
-with a static credential would look healthy until the first reconnect
-after deploy.
+`get_pg_credential()` / `get_redis_credential()`, resolves to `None` (a
+factory with a missing `return`), or names a Redis provider with no
+`TASKQ_REDIS_URL` set, exits non-zero at startup. There is no fallback to
+the DSN password: a worker that quietly authenticated with a static
+credential would look healthy until the first reconnect after deploy.
+
+**Selecting static credentials deliberately.** A deployment can split its
+authentication - say Postgres on a managed identity and Redis on a static
+URL - by naming the sentinel for the service that should stay static:
+
+```shell
+taskq worker --actors myapp.actors:registry \
+  --pg-credential-provider myapp.auth:make_provider \
+  --redis-credential-provider taskq.auth:USE_STATIC_CREDENTIALS
+```
+
+`taskq.auth:USE_STATIC_CREDENTIALS` may also be the value of
+`TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`, or be
+returned by a provider factory. It is compared by identity, so only that
+exact object selects the static path. The deliberate fallback is logged once
+as `credential-provider-static-fallback` carrying the `service`
+(`postgresql` or `redis`) and the `ref` - never a DSN, URL, or token. A
+static Redis selection works with `TASKQ_REDIS_URL` unset, preserving the
+no-Redis path; a real Redis provider without a URL is still fatal. When
+`TASKQ_PG_CREDENTIAL_PROVIDER` is the literal
+`taskq.auth:USE_STATIC_CREDENTIALS` ref, no Postgres connection rotates, so
+`TASKQ_POOL_MIN_SIZE` may pin a maintained floor. That exemption is limited to
+the unambiguous literal: settings still reject a nonzero floor with a factory
+ref, even when that factory would return the sentinel.
 
 **Other commands.**
 

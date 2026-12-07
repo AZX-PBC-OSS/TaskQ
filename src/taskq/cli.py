@@ -23,7 +23,7 @@ import importlib
 import os
 import signal
 import sys
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Final, cast
@@ -49,6 +49,8 @@ from taskq._cli_common import (
     cli_client,
     duration_flag,
     format_max_attempts,
+    load_pg_credential_provider,
+    load_redis_credential_provider,
 )
 from taskq._cli_common import (
     cli_principal as _cli_principal,
@@ -67,6 +69,7 @@ from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq._redis_client import validate_redis_protocol
+from taskq._refs import RefResolutionError, resolve_ref
 from taskq._text import bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
@@ -86,6 +89,7 @@ from taskq.auth import (
     RedisCredentialProvider,
     ReloadSchedule,
     build_worker_connections,
+    dedup_providers_by_identity,
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
@@ -286,38 +290,20 @@ app.add_typer(dlq_app, name="dlq")
 
 
 def _import_ref(ref: str, *, example: str) -> Any:
-    """Resolve a ``module:attr`` reference to the attribute it names.
+    """Resolve a ``module:attr`` reference and render a refusal on stderr.
 
-    The single dotted-path resolver behind every ``module:attr`` CLI
-    option (``--actors``, the credential-provider options). On any failure
-    it prints the reason to stderr and raises ``typer.Exit(code=1)``:
-    every caller wires a resource the process cannot run without, so a
-    bad reference is fatal at startup rather than a degraded fallback.
+    The single dotted-path CLI resolver (``--actors``, ``--app``). The import
+    and its failure classification live in :func:`taskq._refs.resolve_ref`,
+    shared with the Typer-free credential-provider resolver; this wrapper owns
+    only the CLI's presentation contract. On any failure it prints the reason
+    to stderr and raises ``typer.Exit(code=1)``: every caller wires a resource
+    the process cannot run without, so a bad reference is fatal at startup
+    rather than a degraded fallback.
     """
-    module_name, sep, attr_name = ref.partition(":")
-    if not sep or not module_name or not attr_name:
-        typer.echo(
-            f"expected module:attr syntax (e.g. {example}); got {ref!r}",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
     try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError:
-        typer.echo(f"module not found: {module_name}", err=True)
-        raise typer.Exit(code=1) from None
-    except Exception as exc:
-        typer.echo(f"failed to import module {module_name}: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-
-    try:
-        return getattr(module, attr_name)
-    except AttributeError:
-        typer.echo(
-            f"attribute {attr_name!r} not found in module {module_name}",
-            err=True,
-        )
+        return resolve_ref(ref, example=example)
+    except RefResolutionError as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
 
 
@@ -460,51 +446,6 @@ def _redacted_dsn(settings: WorkerSettings) -> str:
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
 
 
-def _resolve_provider(ref: str, *, option: str, method: str) -> Any:
-    """Resolve a ``module:attr`` reference to a credential provider.
-
-    Accepts the same shapes an application naturally exports: a provider
-    **instance** (``myapp.auth:PROVIDER``), a zero-arg **factory**
-    returning one (``myapp.auth:make_provider``), or the provider
-    **class** itself when its constructor takes no required arguments ,
-    the same "resolve the ref, then adapt the accepted shapes" contract
-    :func:`_load_actor_registry` uses for ``--actors``.
-
-    Anything else is fatal: a credential path that silently fell back to
-    the DSN would authenticate with a static password and look healthy
-    until the first reconnect after the deploy.
-    """
-    obj = _import_ref(ref, example=_PROVIDER_EXAMPLE)
-    if isinstance(obj, type) or (not hasattr(obj, method) and callable(obj)):
-        try:
-            obj = obj()
-        except Exception as exc:
-            typer.echo(f"{option}: calling {ref} raised {type(exc).__name__}: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-    if not callable(getattr(obj, method, None)):
-        typer.echo(
-            f"{option}: {ref} resolved to {type(obj).__name__}, which does not implement "
-            f"async {method}(). Provide a credential provider instance, a zero-arg factory "
-            "returning one, or the provider class, see docs/guides/managed-identities.md.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    return obj
-
-
-def _load_pg_credential_provider(ref: str, *, option: str) -> PgCredentialProvider:
-    return cast(
-        PgCredentialProvider, _resolve_provider(ref, option=option, method="get_pg_credential")
-    )
-
-
-def _load_redis_credential_provider(ref: str, *, option: str) -> RedisCredentialProvider:
-    return cast(
-        RedisCredentialProvider,
-        _resolve_provider(ref, option=option, method="get_redis_credential"),
-    )
-
-
 def _resolved_ref(flag: str | None, configured: str | None) -> str | None:
     """Resolve a credential-provider ref: explicit CLI flag beats settings.
 
@@ -515,42 +456,77 @@ def _resolved_ref(flag: str | None, configured: str | None) -> str | None:
     return flag if flag is not None else configured
 
 
+def _close_resolved_providers(*providers: object | None) -> None:
+    """Release providers this command resolved but never handed to a service.
+
+    Runs its own loop: every caller fails before ownership transfers, so none
+    of these providers has been used yet (an Entra ID provider creates its
+    aiohttp session lazily, on the first credential fetch) and none is bound to
+    a live loop. Bounded and never raising, exactly like the teardown close the
+    long-lived consumers (worker, ``ui serve``, doctor) apply.
+    """
+    resolved = [provider for provider in providers if provider is not None]
+    if not resolved:
+        return
+
+    async def _close_all() -> None:
+        for provider in dedup_providers_by_identity(resolved):
+            await close_provider_bounded(provider, "cli-startup", CLOSE_TIMEOUT_SECS)
+
+    asyncio.run(_close_all())
+
+
 def _credential_connections(
     settings: WorkerSettings,
     pg_ref: str | None,
     redis_ref: str | None,
-) -> tuple[WorkerConnections | None, PgCredentialProvider | None]:
+) -> tuple[WorkerConnections | None, PgCredentialProvider | None, RedisCredentialProvider | None]:
     """Build the worker's provider-backed connections, or ``None`` when unset.
 
     ``None`` keeps the DSN path exactly as it was, so the hook is purely
     additive; a misconfiguration on either side exits non-zero at startup
     instead of starting a worker whose SIGHUP rotates nothing.
 
-    Returns the resolved Postgres provider alongside (``None`` when no
-    PG ref is set), the worker-internal per-slot transaction pool does
-    not read WorkerConnections, so the provider object is handed to the
-    worker separately and must not be resolved twice.
+    A ref that resolves to :data:`taskq.auth.USE_STATIC_CREDENTIALS` leaves
+    that service on the DSN/URL path, and the two services are independent:
+    both static returns no connections at all (``build_worker_connections``
+    refuses a call with neither provider), while one real provider plus one
+    static service builds only the real provider's connections.
+
+    Every provider resolved here is returned alongside, because this command
+    owns them until :func:`_worker_main` does. The Postgres one is also handed
+    to the worker separately: the per-slot transaction pool does not read
+    WorkerConnections, so it must not be resolved twice.
     """
-    if pg_ref is None and redis_ref is None:
-        return None, None
     pg_provider = (
-        _load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
+        load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
         if pg_ref is not None
         else None
     )
-    redis_provider = (
-        _load_redis_credential_provider(redis_ref, option="--redis-credential-provider")
-        if redis_ref is not None
-        else None
-    )
+    redis_provider: RedisCredentialProvider | None = None
     try:
+        if redis_ref is not None:
+            redis_provider = load_redis_credential_provider(
+                redis_ref, option="--redis-credential-provider"
+            )
+        if pg_provider is None and redis_provider is None:
+            return None, None, None
         conns = build_worker_connections(
             settings, pg_provider=pg_provider, redis_provider=redis_provider
         )
     except ValueError as exc:
+        # build_worker_connections' own refusal (a Redis provider with no URL,
+        # ambiguous endpoints): report it the way every CLI refusal is, after
+        # releasing the providers already resolved here.
+        _close_resolved_providers(pg_provider, redis_provider)
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
-    return conns, pg_provider
+    except BaseException:
+        # Redis resolution refused, or the build raised: the worker never ran,
+        # so nothing else will release the providers resolved before it.
+        _close_resolved_providers(pg_provider, redis_provider)
+        raise
+    return conns, pg_provider, redis_provider
 
 
 def _credential_conn_factory(
@@ -567,10 +543,16 @@ def _credential_conn_factory(
     without this they are the two places a managed-identity deployment
     still needs a static password. ``direct_tls`` carries the operator's
     ``TASKQ_PG_DIRECT_TLS`` mode into the factory's ``asyncpg.connect``.
+
+    Returns ``None`` when no ref is set or the ref selects static credentials;
+    the caller then dials the DSN directly, as it did before providers existed.
     """
     if pg_ref is None:
         return None
-    provider = _load_pg_credential_provider(pg_ref, option=option)
+    provider = load_pg_credential_provider(pg_ref, option=option)
+    if provider is None:
+        # The ref selected static credentials deliberately.
+        return None
     return make_dedicated_conn_factory(
         dsn, provider, direct_tls=direct_tls, connect_timeout=connect_timeout
     )
@@ -667,15 +649,18 @@ def worker(
         f"{_PROVIDER_EXAMPLE}), an instance, a zero-arg factory returning one, "
         "or the provider class. Every Postgres pool and dedicated connection is "
         "then built through it, so SIGHUP / TASKQ_RELOAD_INTERVAL rotate real "
-        "credentials. Overrides TASKQ_PG_CREDENTIAL_PROVIDER (inherited by "
+        "credentials. Use taskq.auth:USE_STATIC_CREDENTIALS to select static "
+        "DSN authentication for this service deliberately. Overrides "
+        "TASKQ_PG_CREDENTIAL_PROVIDER (inherited by "
         "workgroup-supervised workers) via dotenvmodel.",
     ),
     redis_credential_provider: str | None = typer.Option(
         None,
         "--redis-credential-provider",
         help="Module:attr reference to a RedisCredentialProvider, in the same "
-        "shapes as --pg-credential-provider. Requires TASKQ_REDIS_URL. "
-        "Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
+        "shapes as --pg-credential-provider. Requires TASKQ_REDIS_URL unless the "
+        "ref resolves to taskq.auth:USE_STATIC_CREDENTIALS, directly or from a "
+        "factory. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
     ),
 ) -> None:
     """Start a TaskQ worker consuming from the given actor registry."""
@@ -713,7 +698,7 @@ def worker(
         # as the static shared path (that operator asked for the shared
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
-    connections, pg_provider = _credential_connections(
+    connections, pg_provider, redis_provider = _credential_connections(
         settings,
         _resolved_ref(pg_credential_provider, settings.pg_credential_provider),
         _resolved_ref(redis_credential_provider, settings.redis_credential_provider),
@@ -724,16 +709,24 @@ def worker(
     # are dropped, not replayed. Logging is configured first (the same
     # idempotent setup worker_main repeats) so the wiring's startup line
     # renders in the operator's configured format.
-    setup_logging(
-        level=settings.log_level,
-        log_format=settings.log_format,
-        events_level=settings.log_events_level,
-    )
     try:
+        setup_logging(
+            level=settings.log_level,
+            log_format=settings.log_format,
+            events_level=settings.log_events_level,
+        )
         configure_exporters(settings)
     except OtelExporterConfigurationError as exc:
+        # The worker never starts, so this command still owns the providers it
+        # resolved; nothing downstream will release them.
+        _close_resolved_providers(pg_provider, redis_provider)
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    except BaseException:
+        # Any other refusal (logging configuration, cancellation) is also
+        # before _worker_main owns them.
+        _close_resolved_providers(pg_provider, redis_provider)
+        raise
 
     try:
         code = _worker_main(
@@ -1782,8 +1775,9 @@ def doctor(
         "--pg-credential-provider",
         help="Module:attr reference to a PgCredentialProvider (e.g. "
         f"{_PROVIDER_EXAMPLE}). The report's connection authenticates through "
-        "it instead of the DSN's static password. Overrides "
-        "TASKQ_PG_CREDENTIAL_PROVIDER.",
+        "it instead of the DSN's static password. Use "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately. "
+        "Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
     ),
 ) -> None:
     """Report capacity and configuration conditions that fail silently.
@@ -1821,7 +1815,7 @@ def doctor(
     settings = WorkerSettings.load()
     pg_ref = _resolved_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
-        _load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
+        load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
         if pg_ref is not None
         else None
     )
@@ -2205,6 +2199,31 @@ async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
             )
 
 
+class _UiProviderOwnership:
+    """Who releases the credential providers a ``ui serve`` process loaded.
+
+    The command owns them until the admin app's lifespan starts; the
+    lifespan's ``AsyncExitStack`` owns them from then on, because they must
+    close in the loop that used them. An explicit hand-over keeps exactly one
+    owner on every exit: a failure before the lifespan (a missing extra, an
+    SSO misconfiguration) releases them instead of leaking, and a failure
+    inside it is released by the stack rather than closed a second time here.
+    """
+
+    def __init__(self, providers: Sequence[object] = ()) -> None:
+        self.providers: list[object] = list(providers)
+        self._handed_over = False
+
+    def hand_over(self) -> None:
+        self._handed_over = True
+
+    def release_if_not_handed_over(self) -> None:
+        if self._handed_over:
+            return
+        self._handed_over = True
+        _close_resolved_providers(*self.providers)
+
+
 def _ui_serve(
     pg_dsn: str,
     schema: str,
@@ -2217,13 +2236,18 @@ def _ui_serve(
     conn_factory: ConnFactory | None = None,
     redis_factory: RedisFactory | None = None,
     providers: Sequence[object] = (),
+    on_providers_owned: Callable[[], None] | None = None,
 ) -> None:
     """Serve the admin UI.
 
-    *providers* are the credential providers behind the factories - loaded
-    by this process, so this process releases what they hold (an Entra ID
-    provider's lazily created credential keeps an aiohttp session open)
-    at lifespan exit, bounded like every other teardown close.
+    *providers* are the credential providers behind the factories - loaded by
+    this process, so this process releases what they hold (an Entra ID
+    provider's lazily created credential keeps an aiohttp session open) at
+    lifespan exit, bounded like every other teardown close.
+
+    *on_providers_owned* is called once those providers are on the lifespan's
+    exit stack, i.e. when this server has taken ownership of them. The command
+    that resolved them uses it to stop being responsible for their release.
     """
     from contextlib import asynccontextmanager
 
@@ -2269,23 +2293,6 @@ def _ui_serve(
             _check_live,  # pyright: ignore[reportPrivateUsage]  # Why: _check_live is a shared utility consumed by both transports (Unix socket + FastAPI); the underscore signals "internal to the health subsystem" not "private to health.py".
         )
 
-        if run_migrate:
-            # Pre phase only. This path fires on process lifecycle events
-            # nobody sequences, a pod restart, a rollout, an autoscale
-            # event, not on an operator's decision. Post-phase migrations
-            # exist to be withheld until the whole fleet is confirmed
-            # upgraded, so applying them here would let an unrelated
-            # restart close a rolling-deploy overlap window mid-rollout.
-            # They stay behind an explicit `taskq migrate up --phase post`.
-            await _apply_pre_phase_migrations(
-                conn_factory=conn_factory,
-                pg_dsn=pg_dsn,
-                schema=schema,
-                direct_tls=settings.pg_direct_tls,
-                connect_timeout=settings.pg_connect_timeout,
-                prefer_sql=settings.pg_is_pooled,
-            )
-
         async with AsyncExitStack() as stack:
             # Pushed first so they unwind last: the pool and Redis client
             # built through them close before the credential they used.
@@ -2293,6 +2300,29 @@ def _ui_serve(
                 stack.push_async_callback(
                     close_provider_bounded, provider, "ui-admin", CLOSE_TIMEOUT_SECS
                 )
+            # Armed before anything below can fail: from here the stack releases
+            # the providers on every exit, including a refused migration, so
+            # the command that loaded them must not close them again.
+            if on_providers_owned is not None:
+                on_providers_owned()
+
+            if run_migrate:
+                # Pre phase only. This path fires on process lifecycle events
+                # nobody sequences, a pod restart, a rollout, an autoscale
+                # event, not on an operator's decision. Post-phase migrations
+                # exist to be withheld until the whole fleet is confirmed
+                # upgraded, so applying them here would let an unrelated
+                # restart close a rolling-deploy overlap window mid-rollout.
+                # They stay behind an explicit `taskq migrate up --phase post`.
+                await _apply_pre_phase_migrations(
+                    conn_factory=conn_factory,
+                    pg_dsn=pg_dsn,
+                    schema=schema,
+                    direct_tls=settings.pg_direct_tls,
+                    connect_timeout=settings.pg_connect_timeout,
+                    prefer_sql=settings.pg_is_pooled,
+                )
+
             # A credential-provider pool passes password= as an async
             # callable, so every physical connection this long-lived UI
             # process opens re-authenticates with a fresh token; the DSN
@@ -2614,14 +2644,17 @@ def ui_serve(
         "--pg-credential-provider",
         help="Module:attr reference to a PgCredentialProvider (e.g. "
         f"{_PROVIDER_EXAMPLE}). The admin pool (and --migrate) authenticate "
-        "through it instead of the DSN's static password. Overrides "
-        "TASKQ_PG_CREDENTIAL_PROVIDER.",
+        "through it instead of the DSN's static password. Use "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately. "
+        "Overrides TASKQ_PG_CREDENTIAL_PROVIDER.",
     ),
     redis_credential_provider: str | None = typer.Option(
         None,
         "--redis-credential-provider",
         help="Module:attr reference to a RedisCredentialProvider for the real-time "
-        "mode client. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER.",
+        "mode client. Requires a Redis URL unless the ref resolves to "
+        "taskq.auth:USE_STATIC_CREDENTIALS, directly or from a factory. "
+        "Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER.",
     ),
 ) -> None:
     """Start the admin UI server on the given host:port."""
@@ -2647,89 +2680,111 @@ def ui_serve(
 
     pool_factory: PoolFactory | None = None
     conn_factory: ConnFactory | None = None
-    providers: list[object] = []
-    if resolved_pg_provider_ref is not None:
-        pg_provider = _load_pg_credential_provider(
-            resolved_pg_provider_ref, option="--pg-credential-provider"
-        )
-        providers.append(pg_provider)
-        # Why command_timeout: this factory builds the UI's admin pool ,
-        # the factory-path twin of the create_pool bound in the lifespan,
-        # or the credential-provider deployment would be the one unbounded
-        # admin pool left standing. (The migrate conn_factory below is
-        # deliberately not bounded: DDL may legitimately exceed a
-        # per-query budget.)
-        # The DSN path's cache and lifecycle treatment, so switching
-        # authentication does not switch pool behaviour.
-        _ui_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
-        pool_factory = make_pg_pool_factory(
-            resolved_dsn,
-            pg_provider,
-            max_size=4,
-            # Provider-backed: 'auto' keeps the maintained floor at 0 so
-            # idle connections keep rotating onto fresh credentials.
-            pool_min_size=resolve_pool_min_size(settings.pool_min_size, provider_backed=True),
-            command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
-            statement_cache_size=_ui_stmt_kwargs["statement_cache_size"],
-            max_cached_statement_lifetime=_ui_stmt_kwargs["max_cached_statement_lifetime"],
-            max_cacheable_statement_size=_ui_stmt_kwargs["max_cacheable_statement_size"],
-            lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
-            init=pool_connection_init(
-                label="ui-admin",
-                keepalive=settings.pg_tcp_keepalive,
-                pooler=role_reaches_pooler(settings, direct_role=True),
-                probe_timeout=settings.pg_connect_timeout,
-            ),
-            direct_tls=settings.pg_direct_tls,
-            # The cadence the lifespan's rotation loop rebuilds this pool
-            # on: TASKQ_RELOAD_INTERVAL when set, else derived from the
-            # lease the provider grants (see ReloadSchedule).
-            reload_schedule=ReloadSchedule(configured=settings.reload_interval),
-        )
-        # One-shot: the migration connection is opened, used and closed at
-        # startup, so it declares no long-lived schedule.
-        conn_factory = make_dedicated_conn_factory(
-            resolved_dsn,
-            pg_provider,
-            connect_timeout=settings.pg_connect_timeout,
-            direct_tls=settings.pg_direct_tls,
-        )
-
     redis_factory: RedisFactory | None = None
-    if resolved_redis_provider_ref is not None:
-        if resolved_redis is None:
-            typer.echo(
-                "--redis-credential-provider was given but no Redis URL is set - "
-                "set TASKQ_REDIS_URL (or --redis-url), or drop the Redis provider.",
-                err=True,
+    providers: list[object] = []
+    try:
+        if resolved_pg_provider_ref is not None:
+            pg_provider = load_pg_credential_provider(
+                resolved_pg_provider_ref, option="--pg-credential-provider"
             )
-            raise typer.Exit(code=1)
-        redis_provider = _load_redis_credential_provider(
-            resolved_redis_provider_ref, option="--redis-credential-provider"
-        )
-        providers.append(redis_provider)
-        redis_factory = make_redis_client_factory(
-            resolved_redis,
-            redis_provider,
-            # settings.redis_protocol stays int | None for dotenvmodel env
-            # coercion; the public door takes the validated closed set.
-            protocol=validate_redis_protocol(settings.redis_protocol),
-        )
+            if pg_provider is not None:
+                providers.append(pg_provider)
+                # Why command_timeout: this factory builds the UI's admin pool ,
+                # the factory-path twin of the create_pool bound in the lifespan,
+                # or the credential-provider deployment would be the one unbounded
+                # admin pool left standing. (The migrate conn_factory below is
+                # deliberately not bounded: DDL may legitimately exceed a
+                # per-query budget.)
+                # The DSN path's cache and lifecycle treatment, so switching
+                # authentication does not switch pool behaviour.
+                _ui_stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+                pool_factory = make_pg_pool_factory(
+                    resolved_dsn,
+                    pg_provider,
+                    max_size=4,
+                    # Provider-backed: 'auto' keeps the maintained floor at 0 so
+                    # idle connections keep rotating onto fresh credentials.
+                    pool_min_size=resolve_pool_min_size(
+                        settings.pool_min_size, provider_backed=True
+                    ),
+                    command_timeout=_UI_POOL_COMMAND_TIMEOUT_SECS,
+                    statement_cache_size=_ui_stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=_ui_stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=_ui_stmt_kwargs["max_cacheable_statement_size"],
+                    lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+                    init=pool_connection_init(
+                        label="ui-admin",
+                        keepalive=settings.pg_tcp_keepalive,
+                        pooler=role_reaches_pooler(settings, direct_role=True),
+                        probe_timeout=settings.pg_connect_timeout,
+                    ),
+                    direct_tls=settings.pg_direct_tls,
+                    # The cadence the lifespan's rotation loop rebuilds this pool
+                    # on: TASKQ_RELOAD_INTERVAL when set, else derived from the
+                    # lease the provider grants (see ReloadSchedule).
+                    reload_schedule=ReloadSchedule(configured=settings.reload_interval),
+                )
+                # One-shot: the migration connection is opened, used and closed at
+                # startup, so it declares no long-lived schedule.
+                conn_factory = make_dedicated_conn_factory(
+                    resolved_dsn,
+                    pg_provider,
+                    connect_timeout=settings.pg_connect_timeout,
+                    direct_tls=settings.pg_direct_tls,
+                )
 
-    _ui_serve(
-        resolved_dsn,
-        resolved_schema,
-        resolved_redis,
-        resolved_host,
-        resolved_port,
-        resolved_migrate,
-        settings,
-        pool_factory=pool_factory,
-        conn_factory=conn_factory,
-        redis_factory=redis_factory,
-        # One instance may serve both roles (EntraIdProvider); closed once.
-        providers=list(dict.fromkeys(providers)),
-    )
+        if resolved_redis_provider_ref is not None:
+            # Resolved before the URL check, so a reference that opts this
+            # environment into static Redis credentials needs no URL at all,
+            # while a real Redis provider without one still refuses startup.
+            redis_provider = load_redis_credential_provider(
+                resolved_redis_provider_ref, option="--redis-credential-provider"
+            )
+            if redis_provider is not None:
+                providers.append(redis_provider)
+                if resolved_redis is None:
+                    typer.echo(
+                        "--redis-credential-provider was given but no Redis URL is set - "
+                        "set TASKQ_REDIS_URL (or --redis-url), or drop the Redis provider.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1)
+                redis_factory = make_redis_client_factory(
+                    resolved_redis,
+                    redis_provider,
+                    # settings.redis_protocol stays int | None for dotenvmodel env
+                    # coercion; the public door takes the validated closed set.
+                    protocol=validate_redis_protocol(settings.redis_protocol),
+                )
+    except BaseException:
+        # Startup refused before the app's lifespan owns them; nothing else
+        # will release the providers this command already resolved.
+        _close_resolved_providers(*providers)
+        raise
+
+    # One instance may serve both roles (EntraIdProvider); closed once, and
+    # identity - not equality - is what decides that.
+    ownership = _UiProviderOwnership(dedup_providers_by_identity(providers))
+    try:
+        _ui_serve(
+            resolved_dsn,
+            resolved_schema,
+            resolved_redis,
+            resolved_host,
+            resolved_port,
+            resolved_migrate,
+            settings,
+            pool_factory=pool_factory,
+            conn_factory=conn_factory,
+            redis_factory=redis_factory,
+            providers=ownership.providers,
+            on_providers_owned=ownership.hand_over,
+        )
+    except BaseException:
+        # A failure before the lifespan started (a missing extra, an SSO
+        # misconfiguration) leaves the providers with this command.
+        ownership.release_if_not_handed_over()
+        raise
 
 
 def _ensure_cwd_on_sys_path() -> None:

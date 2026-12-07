@@ -806,8 +806,11 @@ reportUnknownVariableType = false
 # importing files (reportMissingImports is off, so the degradation is
 # silent). An execution environment REPLACES the import roots of any file it
 # matches — there is no inheritance from the root="." fallback below, so this
-# must be stated here even though the fallback carries the same path.
-extraPaths = ["."]
+# must be stated here even though the fallback carries the same path. `src`
+# is the package root for the same reason the fallback names it: the venv's
+# editable install can bind `taskq` to another checkout, and the test files
+# must be checked against this tree's source.
+extraPaths = [".", "src"]
 
 [[tool.pyright.executionEnvironments]]
 root = "examples"
@@ -850,6 +853,13 @@ extraPaths = [".", "src"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+# Why: the package root belongs on the test import path. A shared `.venv` binds
+# `taskq` through whichever checkout last installed it (see the pyright
+# `tests` extraPaths note above), so without this a test run can import the
+# primary checkout's package - a different commit - and every
+# result describes code that is not under test. In a normal checkout the entry
+# is a no-op; it makes the tree that owns `src` the tree the suite exercises.
+pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "module"
 asyncio_default_test_loop_scope = "module"

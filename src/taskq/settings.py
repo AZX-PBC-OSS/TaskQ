@@ -71,6 +71,7 @@ from taskq.constants import (
     RECLAIM_EVENT_VISIBILITY_DELAY,
     RELEASE_EXIT_TAIL_SLACK_SECS,
     TERMINAL_WRITE_BUDGET_SECS,
+    USE_STATIC_CREDENTIALS_REF,
     WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS,
     check_channels_fit,
 )
@@ -636,17 +637,22 @@ class TaskQSettings(DotEnvConfig):
         "PgCredentialProvider (e.g. myapp.auth:make_provider) - an instance, a "
         "zero-arg factory returning one, or the provider class. Every Postgres "
         "pool and dedicated connection is then built through it, so SIGHUP / "
-        "TASKQ_RELOAD_INTERVAL rotate real credentials. The CLI options "
-        "--pg-credential-provider (taskq worker / migrate / ui serve) override "
-        "it. The ref is resolved, not validated, at load time: the import lives "
-        "in the CLI so a bad ref exits 1 with a pointed message instead of a "
+        "TASKQ_RELOAD_INTERVAL rotate real credentials. Name "
+        "taskq.auth:USE_STATIC_CREDENTIALS to keep the static DSN deliberately; "
+        "it is the only ref that may coexist with TASKQ_POOL_MIN_SIZE > 0, since "
+        "nothing rotates on that path. The CLI options --pg-credential-provider "
+        "(taskq worker / migrate / ui serve / doctor) override it. The ref is "
+        "resolved, not validated, at load time: the import lives in taskq.auth so "
+        "a bad ref exits 1 from the CLI with a pointed message instead of a "
         "settings traceback. See docs/guides/managed-identities.md.",
     )
     redis_credential_provider: str | None = Field(
         default=None,
         description="TASKQ_REDIS_CREDENTIAL_PROVIDER. Module:attr reference to a "
         "RedisCredentialProvider, in the same shapes as pg_credential_provider. "
-        "Requires TASKQ_REDIS_URL. Overridden by --redis-credential-provider.",
+        "Requires TASKQ_REDIS_URL unless the ref resolves to "
+        "taskq.auth:USE_STATIC_CREDENTIALS, directly or from a factory. "
+        "Overridden by --redis-credential-provider.",
     )
     reload_interval: float | None = Field(
         default=None,
@@ -1449,7 +1455,10 @@ def _validate_pg_topology(model: TaskQSettings) -> list[ValidationError]:
       (see :func:`taskq.connections.resolve_pool_min_size`). Every pool builder
       refuses the combination, but only once that pool is opened - a worker
       would boot, register, and then fail per role; naming it at load time is
-      where the operator can still fix the file.
+      where the operator can still fix the file. The one exception is
+      :data:`taskq.constants.USE_STATIC_CREDENTIALS_REF`: it selects the static
+      Postgres DSN path, so no Postgres connection on that path rotates and a
+      floor pins nothing that would need to.
     """
     errors: list[ValidationError] = []
     if model.pg_pooler_prepared_statements and not model.pg_is_pooled:
@@ -1468,7 +1477,12 @@ def _validate_pg_topology(model: TaskQSettings) -> list[ValidationError]:
             )
         )
     floor = _pool_floor_of(model.pool_min_size)
-    if floor is not None and floor > 0 and model.pg_credential_provider:
+    if (
+        floor is not None
+        and floor > 0
+        and model.pg_credential_provider
+        and model.pg_credential_provider != USE_STATIC_CREDENTIALS_REF
+    ):
         errors.append(
             ValidationError(
                 field_name="pool_min_size",
