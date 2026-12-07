@@ -204,7 +204,7 @@ def test_run_now_unknown_policy_host_still_enqueues(
     process) keeps the documented residual: no flag, no refusal. Its stored
     zero result TTL remains an immediate-expiry instruction, not NULL."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    schedule_row, actor_config_row = _run_now_rows(result_ttl=0.0)
+    schedule_row, actor_config_row = _run_now_rows(max_pending=2, result_ttl=0.0)
     conn = StubConnection()
     conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
     backend = StubBackend(job_row=_stub_job_row(new_uuid()))
@@ -215,6 +215,7 @@ def test_run_now_unknown_policy_host_still_enqueues(
     assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
     assert len(backend.enqueue_calls) == 1
     assert "singleton" not in backend.enqueue_calls[0].metadata
+    assert backend.enqueue_calls[0].max_pending == 2
     assert backend.enqueue_calls[0].result_ttl == timedelta(0)
 
 

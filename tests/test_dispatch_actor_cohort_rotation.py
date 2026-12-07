@@ -19,12 +19,20 @@ dispatch CTE: multiple sequential rounds on one connection (deterministic,
 no inter-dispatcher race), completing each round's claims so a starved
 actor's absence can only be explained by selection, never by the fleet
 falling behind.
+
+For equal-priority actors, the rotation stamp that fixes it also bounds the
+schedule: never-claimed actors sort ahead of claimed ones at every admission
+cut, so sequential rounds admit disjoint cohorts and every actor is first
+claimed within ceil(actor_count / limit) rounds -- pinned tight here for both
+admission arms (the uncapped ``sliding_locked`` arm and the capped
+``top_ids -> locked`` arm).
 """
 
 # ruff: noqa: S608  # Why: schema is fixture-derived (module_pg_schema), not user input; values are $-bound.
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
@@ -47,6 +55,12 @@ _LIMIT = 5
 _ACTOR_COUNT = 20
 _DEPTH_PER_ACTOR = 30
 _ROUNDS = 20
+# Tight-bound scenarios: many actors so several disjoint cohorts are needed;
+# shallow depth keeps seeding cheap (only the actor count and the round
+# limit shape the bound, not the backlog depth).
+_COHORT_ACTOR_COUNT = 60
+_CAPPED_ACTOR_COUNT = 30
+_COHORT_DEPTH = 10
 
 
 async def _dispatch(
@@ -98,6 +112,41 @@ async def _seed_uncapped_backlog(
     await backend.enqueue_batch(args_list, connection=conn)
 
 
+async def _claim_rounds(
+    conn: asyncpg.Connection,
+    schema: str,
+    sql_template: str,
+    queues: list[str],
+    limit_n: int,
+    rounds: int,
+) -> list[list[asyncpg.Record]]:
+    """Run up to *rounds* sequential dispatch rounds on one connection,
+    completing every claim so a fleet that keeps up never masks a selection
+    failure as a backpressure one.
+
+    Completion is a direct terminal UPDATE on the same connection (not the
+    pooled ``mark_succeeded`` helper) -- the harness's stub backend deps
+    carry no pool, and a plain status flip is all a round needs to free the
+    row for the next round's selection; the dispatch CTE itself is exercised
+    unmodified through the real SQL helper. Returns each round's claimed
+    rows in order, so callers can derive per-actor claim counts or
+    first-served rounds off the same rounds.
+    """
+    claimed: list[list[asyncpg.Record]] = []
+    for _ in range(rounds):
+        rows = await _dispatch(conn, schema, sql_template, queues, limit_n)
+        if not rows:
+            break
+        claimed.append(rows)
+        ids = [row["id"] for row in rows]
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET status = 'succeeded', finished_at = clock_timestamp() "
+            "WHERE id = ANY($1::uuid[])",
+            ids,
+        )
+    return claimed
+
+
 async def _drain_tally(
     conn: asyncpg.Connection,
     schema: str,
@@ -106,30 +155,21 @@ async def _drain_tally(
     limit_n: int,
     rounds: int,
 ) -> dict[str, int]:
-    """Run *rounds* rounds on one connection, completing every claim so a
-    fleet that keeps up never masks a selection failure as a backpressure
-    one.
-
-    Completion is a direct terminal UPDATE on the same connection (not the
-    pooled ``mark_succeeded`` helper) -- the harness's stub backend deps
-    carry no pool, and a plain status flip is all a round needs to free the
-    row for the next round's selection; the dispatch CTE itself is exercised
-    unmodified through the real SQL helper.
-    """
+    """Claims per actor across *rounds* rounds (the eventual-claim tally)."""
     tally: dict[str, int] = {}
-    for _ in range(rounds):
-        rows = await _dispatch(conn, schema, sql_template, queues, limit_n)
-        if not rows:
-            break
-        ids = [row["id"] for row in rows]
+    for rows in await _claim_rounds(conn, schema, sql_template, queues, limit_n, rounds):
         for row in rows:
             tally[row["actor"]] = tally.get(row["actor"], 0) + 1
-        await conn.execute(
-            f"UPDATE \"{schema}\".jobs SET status = 'succeeded', finished_at = clock_timestamp() "
-            "WHERE id = ANY($1::uuid[])",
-            ids,
-        )
     return tally
+
+
+def _first_served_round_by_actor(claimed_rounds: list[list[asyncpg.Record]]) -> dict[str, int]:
+    """Map actor -> the 1-indexed round it was first claimed in."""
+    first: dict[str, int] = {}
+    for round_no, rows in enumerate(claimed_rounds, start=1):
+        for row in rows:
+            first.setdefault(row["actor"], round_no)
+    return first
 
 
 class TestActorCohortRotation:
@@ -210,4 +250,122 @@ class TestActorCohortRotation:
             f"{sorted(k for k, v in tally.items() if v)}. Round-robin mode exists "
             f"specifically to prevent this; a defect upstream of fairness_rank "
             f"reproduces it here too."
+        )
+
+
+class TestRotationBoundTightness:
+    """The rotation stamp admits disjoint least-recently-served cohorts.
+
+    ``actor_claimed_at ASC NULLS FIRST`` sits in every ORDER BY that cuts a
+    round's admitted set, and each round's winners are stamped together, so
+    sequential rounds admit disjoint cohorts of at most ``limit`` actors:
+    every equal-priority actor holding pending work is first claimed within
+    ceil(actor_count / limit) rounds. That bound is structural, not merely
+    eventual -- a stamp that reshuffled claimed actors without partitioning
+    them could pass the no-starvation pin above while admitting overlapping
+    cohorts every round.
+    """
+
+    @pytest.mark.parametrize(
+        ("sql_template", "mode"),
+        [
+            (DISPATCH_STRICT_FIFO_SQL, "strict_fifo"),
+            (DISPATCH_ROUND_ROBIN_SQL, "round_robin"),
+        ],
+        ids=["strict-fifo", "round-robin"],
+    )
+    async def test_every_actor_first_claimed_within_tight_round_bound(
+        self,
+        sql_template: str,
+        mode: str,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        backend = make_backend(settings)
+        actors = [f"tight_{mode}_{i:03d}" for i in range(_COHORT_ACTOR_COUNT)]
+        due = datetime.now(UTC) - timedelta(seconds=60)
+        await _seed_uncapped_backlog(
+            backend, clean_pg_conn, schema, actors, _QUEUE, _COHORT_DEPTH, due
+        )
+        if mode == "round_robin":
+            await clean_pg_conn.execute(
+                f'INSERT INTO "{schema}".queues (name, mode) VALUES ($1, $2) '
+                "ON CONFLICT (name) DO UPDATE SET mode = EXCLUDED.mode",
+                _QUEUE,
+                "round_robin",
+            )
+
+        tight_bound = math.ceil(_COHORT_ACTOR_COUNT / _LIMIT)
+        claimed = await _claim_rounds(
+            clean_pg_conn, schema, sql_template, [_QUEUE], _LIMIT, tight_bound * 2
+        )
+        first = _first_served_round_by_actor(claimed)
+
+        never = sorted(a for a in actors if a not in first)
+        assert not never, (
+            f"{len(never)} of {len(actors)} actors were never claimed within "
+            f"{tight_bound * 2} rounds (2x the tight bound {tight_bound}), though every "
+            f"one held pending jobs the whole time: {never}"
+        )
+        max_round = max(first.values()) if first else None
+        assert max_round is not None
+        assert max_round <= tight_bound, (
+            f"rotation bound is not tight: the last actor waited {max_round} rounds, "
+            f"beyond the ceil(actor_count/limit)={tight_bound} a disjoint-cohort "
+            f"rotation needs -- rounds are admitting overlapping cohorts instead of "
+            f"partitioning the least-recently-served actors"
+        )
+
+
+class TestCappedActorRotation:
+    """A ``max_concurrent`` cap moves an actor to a different admission arm.
+
+    Capped actors are admitted through the ``top_ids -> locked`` arm, not
+    the uncapped ``sliding_locked`` arm -- a genuinely different SQL shape
+    that carries its own copy of the ``actor_claimed_at`` cut, so its
+    rotation protection gets its own pin rather than parity assumed from
+    the uncapped tests above. Capping every actor at ``max_concurrent = 1``
+    makes the capped arm the only one exercised (a round admits at most one
+    job per actor) while still admitting ``limit`` distinct actors a round.
+    """
+
+    async def test_capped_actors_first_claimed_within_tight_round_bound(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        backend = make_backend(settings)
+        actors = [f"cap_rot_{i:03d}" for i in range(_CAPPED_ACTOR_COUNT)]
+        due = datetime.now(UTC) - timedelta(seconds=60)
+        await _seed_uncapped_backlog(
+            backend, clean_pg_conn, schema, actors, _QUEUE, _COHORT_DEPTH, due
+        )
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".actor_config SET max_concurrent = 1 WHERE actor = ANY($1::text[])',
+            actors,
+        )
+
+        tight_bound = math.ceil(_CAPPED_ACTOR_COUNT / _LIMIT)
+        claimed = await _claim_rounds(
+            clean_pg_conn, schema, DISPATCH_STRICT_FIFO_SQL, [_QUEUE], _LIMIT, tight_bound * 2
+        )
+        first = _first_served_round_by_actor(claimed)
+
+        never = sorted(a for a in actors if a not in first)
+        assert not never, (
+            f"{len(never)} of {len(actors)} capped actors were never claimed within "
+            f"{tight_bound * 2} rounds (2x the tight bound {tight_bound}): {never}. "
+            f"The capped admission arm (top_ids -> locked) would not share the "
+            f"uncapped arm's rotation protection."
+        )
+        max_round = max(first.values()) if first else None
+        assert max_round is not None
+        assert max_round <= tight_bound, (
+            f"capped-actor rotation bound is not tight: the last capped actor waited "
+            f"{max_round} rounds, beyond the ceil(actor_count/limit)={tight_bound} "
+            f"a disjoint-cohort rotation needs"
         )

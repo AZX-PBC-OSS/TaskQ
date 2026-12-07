@@ -577,11 +577,15 @@ Cron fires honor the actor's `singleton` and `max_pending` flags exactly like cl
 enqueues: every fire carries the same `metadata["singleton"]` stamp (the partial
 unique index that enforces one active singleton job per actor keys on exactly that
 flag) and the same `max_pending` cap. The projection goes further — every fire, DST
-`allof` twins included, inherits the actor's full enqueue contract: the declaration's
-`priority`, `start_to_close`, and the `kind="indefinite"` budget's
-`schedule_to_close_interval`, on top of the stored `actor_config` row's queue,
-`max_attempts`, retry kind and curve, and `result_ttl` — the same values a client
-enqueue stamps. A schedule whose actor is blocked is
+`allof` twins included, inherits the actor's full enqueue contract: the declaration
+supplies `priority`, `start_to_close`, and the `kind="indefinite"` budget's
+`schedule_to_close_interval` — the same values a client enqueue stamps — while the
+stored `actor_config` row is authoritative for the queue, `max_attempts`, retry kind
+and curve, and `result_ttl`. Those stored fields are the operator's row, not the
+declaration a client enqueue stamps: a queue move (`taskq actor-config move-queue`)
+or an operator-set `result_ttl` (`taskq actor-config set --result-ttl`) makes fires
+differ from client enqueues by exactly that override for as long as it holds (the
+stored-row protocol: [workers.md](workers.md#actorconfig-sync)). A schedule whose actor is blocked is
 **suppressed**, not failed:
 
 - A singleton actor with an active job suppresses the slot. Watch for the
