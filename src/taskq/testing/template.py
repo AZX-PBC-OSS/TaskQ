@@ -243,7 +243,6 @@ async def ensure_migrated_template_db(
         if state is not None and bool(state["datistemplate"]) and not bool(state["datallowconn"]):
             return tpl_db
         if state is not None:
-            logger.warning("template-db-incomplete-replaced", template=tpl_db, host=host)
             await _discard_template(admin_conn, tpl_db)
         try:
             await _build_template(
@@ -261,6 +260,8 @@ async def ensure_migrated_template_db(
             with contextlib.suppress(BaseException):
                 await _discard_template(admin_conn, tpl_db)
             raise
+        if state is not None:
+            logger.warning("template-db-incomplete-replaced", template=tpl_db, host=host)
         logger.info("template-db-created", template=tpl_db, schema=schema, host=host)
         return tpl_db
     except BaseException as exc:

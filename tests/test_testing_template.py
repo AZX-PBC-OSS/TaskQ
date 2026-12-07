@@ -1014,7 +1014,9 @@ async def test_clone_gives_up_after_the_attempt_bound(
 
 
 async def test_ensure_replaces_an_unsealed_partial_template(
-    pg_dsn: str, templates: _TemplateHarness
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_crash_unsealed", "extra_fingerprint": "partial"}
     tpl_db = _template_name(**params)
@@ -1036,6 +1038,11 @@ async def test_ensure_replaces_an_unsealed_partial_template(
     assert int(state["oid"]) != int(partial["oid"]), (
         "an incomplete database must be replaced, not sealed as if its build had finished"
     )
+    assert [
+        event["event"]
+        for event in structlog_capture
+        if event["event"] == "template-db-incomplete-replaced"
+    ] == ["template-db-incomplete-replaced"]
 
     scratch_dsn = await templates.clone(
         _scratch_name("crash_unsealed_clone"),
@@ -1404,7 +1411,9 @@ async def test_second_createdb_role_clones_a_ready_template(
 
 
 async def test_foreign_owned_incomplete_template_surfaces_a_permission_error(
-    createdb_role_dsns: dict[str, str], role_admin_dsn: str
+    createdb_role_dsns: dict[str, str],
+    role_admin_dsn: str,
+    structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     owner_dsn = createdb_role_dsns["owner"]
     peer_dsn = createdb_role_dsns["peer"]
@@ -1422,6 +1431,9 @@ async def test_foreign_owned_incomplete_template_surfaces_a_permission_error(
         state = await _template_state(peer_dsn, tpl_db)
         assert state is not None, "a permission failure must not delete the foreign database"
         assert bool(state["datistemplate"]) is False
+        assert not any(
+            event["event"] == "template-db-incomplete-replaced" for event in structlog_capture
+        ), "a failed rebuild must not report that the incomplete template was replaced"
     finally:
         await _execute(role_admin_dsn, f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
 
