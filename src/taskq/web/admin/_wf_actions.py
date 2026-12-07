@@ -74,6 +74,9 @@ from taskq.web._sse_limit import (
     session_gate,
 )
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
+from taskq.web.admin._error_handling import (
+    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family the stream degrades across.
+)
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_base_path,
@@ -82,9 +85,11 @@ from taskq.web.admin._factory import (
     get_session_verifier,
     get_settings,
     get_workflow_app,
+    live_admin_pool_resolver,
     require_actions_enabled,
     validate_csrf,
 )
+from taskq.web.admin._state import AdminPoolUnavailableError
 from taskq.web.admin._wf_rows import (
     NOT_INSTALLED,
     RunView,
@@ -1030,12 +1035,22 @@ async def _stream_generator(
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     *,
     memo: _RevisionMemo,
+    resolve_pool: Callable[[], BoundedPool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """The feed: snapshot-on-revision, full replacement each frame (the
     replay contract's body — see the module docstring).
 
     *memo* is the router's revision memo (:class:`_RevisionMemo`); it is
     keyed on the raw pool, so a rotated pool starts from its own answer.
+
+    *resolve_pool* is re-resolved once per poll iteration: a credential
+    rotation replaces the primary pool under a running stream, and a
+    captured one would poll a closed pool for the rest of the stream's
+    life. The raw pool's identity rides beside ``last_revision`` because a
+    replacement pool may answer from another database (a failover target)
+    whose identical revision string does not describe the rows this viewer
+    holds: an identity change therefore forces the next
+    :func:`fetch_run_view` rather than trusting the old baseline.
 
     The session law (the shared ``session_gate``, ``taskq.web._sse_limit``):
     ``session_verifier`` re-runs before the first frame and
@@ -1045,13 +1060,14 @@ async def _stream_generator(
     ``SESSION_RECHECK_TIMEOUT_SECS`` (a wedged IdP introspection) is
     unknown state, not a pass.
 
-    The generator trap (P2's pin 6): state crosses as parameters — a
-    reassignment of a variable captured from the endpoint's scope is the
-    UnboundLocalError dragon; nothing here shadows it."""
+    State crosses as parameters — this generator shadows no name from the
+    endpoint's scope."""
     seq = cursor
     last_revision: str | None = None
+    last_pool: asyncpg.Pool | None = pool.pool
     since_keepalive = 0.0
     consecutive_errors = 0
+    resolve = resolve_pool if resolve_pool is not None else lambda: pool
     _session_still_valid = session_gate(
         session_verifier,
         logger,
@@ -1071,15 +1087,31 @@ async def _stream_generator(
             )
             return
         try:
+            current = resolve()
+            if current.pool is not last_pool:
+                last_pool = current.pool
+                last_revision = None
             # The revision read is shared between this run's viewers (see
             # _RevisionMemo): a page watched by several operators runs one
             # aggregate per poll interval, not one per viewer.
-            revision = await memo.revision(pool, schema, run_id)
+            revision = await memo.revision(current, schema, run_id)
             view: RunView | None = None
             if revision != last_revision:
-                async with pool.acquire() as conn:
+                async with current.acquire() as conn:
                     view = await fetch_run_view(conn, schema, run_id)
             consecutive_errors = 0
+        except AdminPoolUnavailableError as exc:
+            # No live pool: a closed client (or an unbound deferred wiring)
+            # cannot serve this stream again, and the headers are already
+            # sent. End it — the managed response's finalizer owns the permit
+            # — instead of crashing the ASGI call.
+            logger.warning(
+                "wf-run-sse-no-pool",
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
         except asyncpg.exceptions.UndefinedTableError:
             yield _frame(seq, {"status": "uninstalled", "detail": NOT_INSTALLED})
             return
@@ -1088,12 +1120,19 @@ async def _stream_generator(
                 logger.warning("wf-stream-pool-exhausted", run_id=str(run_id))
                 return
             raise
-        except asyncpg.exceptions.PostgresConnectionError:
+        except _PG_UNAVAILABLE_FAMILY as exc:
+            # The database is unreachable in any of the shapes asyncpg and the
+            # socket layer raise (a lost session, a refused connect, the cap, a
+            # timeout): degrade with keepalive/backoff, bounded — never spin
+            # silently, and never mistake a SQL error for an outage (a query
+            # error such as PostgresSyntaxError is a bug and still propagates).
             consecutive_errors += 1
             logger.warning(
                 "wf-stream-poll-degraded",
                 run_id=str(run_id),
                 consecutive_errors=consecutive_errors,
+                error_type=type(exc).__name__,
+                error=str(exc),
             )
             if consecutive_errors >= MAX_STREAM_CONSECUTIVE_FAILURES:
                 return
@@ -1397,7 +1436,13 @@ def register_actions(router: APIRouter) -> None:
             )
             return ManagedStreamingResponse(
                 _stream_generator(
-                    pool, schema, run_id, cursor, _session_verifier, memo=run_revision_memo
+                    pool,
+                    schema,
+                    run_id,
+                    cursor,
+                    _session_verifier,
+                    memo=run_revision_memo,
+                    resolve_pool=live_admin_pool_resolver(request),
                 ),
                 leases=(sse_lease,),
                 media_type="text/event-stream",

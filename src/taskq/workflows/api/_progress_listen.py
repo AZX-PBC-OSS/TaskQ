@@ -48,7 +48,7 @@ own connect/reconnect backfill.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
@@ -155,6 +155,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         acquire_timeout: float = 5.0,
         max_consecutive_failures: int | None = None,
         wsql: WorkflowSql | None = None,
+        resolve_pool: Callable[[], asyncpg.Pool] | None = None,
     ) -> None:
         super().__init__(
             pool,
@@ -164,6 +165,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
             max_consecutive_failures=max_consecutive_failures,
+            resolve_pool=resolve_pool,
         )
         self._flow_id = str(flow_id)
         if wsql is not None:
@@ -199,6 +201,11 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         # dropped (another run's, another schema's) emits no event and owes no
         # replay, so it never knocks.
         self._knock.set()
+
+    @property
+    def closed(self) -> bool:
+        """Whether the listener's current pump has stopped."""
+        return self._fanout.closing
 
     # ── the surfaces ─────────────────────────────────────────────────
 

@@ -74,7 +74,7 @@ filter IS the isolation between the estate's schemas — P8).
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Annotated, Literal, cast
 
 import asyncpg
@@ -235,6 +235,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
         max_consecutive_failures: int | None = None,
+        resolve_pool: Callable[[], asyncpg.Pool] | None = None,
     ) -> None:
         super().__init__(
             pool,
@@ -244,6 +245,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
             max_consecutive_failures=max_consecutive_failures,
+            resolve_pool=resolve_pool,
         )
         self._backfilled: set[str] = set()
 

@@ -31,6 +31,7 @@ __all__ = [
     "resolve_live_backend",
     "resolve_live_pg_pool",
     "resolve_live_redis_client",
+    "resolve_live_stream_pool",
     "resolve_state_attr",
     "resolve_state_optional",
 ]
@@ -96,6 +97,26 @@ def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
             "pg_pool=...) before serving admin requests."
         )
     return pool
+
+
+def resolve_live_stream_pool(state: Any) -> asyncpg.Pool:
+    """The live pool a LISTEN stream takes its dedicated connection from.
+
+    A host that dedicated a separate ``stream_pool`` isolates long-lived
+    admin streams from page renders; the normalized value lives under
+    ``app.state.taskq_stream_pool`` (``None`` when the streams share the
+    primary pool). Resolved live, so a host that swaps
+    ``app.state.taskq_stream_pool`` moves reconnects onto the replacement, and
+    an unset value falls through to the live primary pool — which raises
+    :class:`AdminPoolUnavailableError` when there is none, exactly as a page
+    render would.
+    """
+    stream_pool: asyncpg.Pool | None = resolve_state_optional(
+        state, "taskq_stream_pool", "stream_pool", None
+    )
+    if stream_pool is not None:
+        return stream_pool
+    return resolve_live_pg_pool(state)
 
 
 def resolve_live_backend(state: Any) -> Backend | None:

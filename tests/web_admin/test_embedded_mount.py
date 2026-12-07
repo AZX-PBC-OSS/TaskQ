@@ -48,6 +48,7 @@ from taskq.web.admin import (
     get_redis_client,
     get_schema,
     get_settings,
+    get_stream_pool,
     get_templates,
     setup_admin_state,
 )
@@ -469,10 +470,50 @@ def test_deferred_raw_wiring_binds_the_live_resources_at_readiness(
 
     assert app.state.taskq_client is None
     assert app.state.taskq_pg_pool is stub_pool
+    assert app.state.taskq_stream_pool is None
     assert app.state.taskq_backend is None
     assert app.state.taskq_redis_client is None
     response = TestClient(app).get("/admin/queues")
     assert response.status_code == 200, response.text[:200]
+
+
+def test_setup_publishes_a_dedicated_stream_pool_and_normalizes_the_primary(
+    stub_pool: _StubPool,
+) -> None:
+    """A dedicated ``stream_pool`` reaches ``app.state.taskq_stream_pool`` (the
+    LISTEN consumers' normalized input); passing the live primary pool itself
+    is shared mode and publishes ``None``."""
+    dedicated = _StubPool()
+    app = FastAPI()
+    bundle = _deferred_bundle()
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+    assert app.state.taskq_stream_pool is dedicated
+    assert bundle.stream_pool is dedicated
+
+    shared_app = FastAPI()
+    shared_bundle = _deferred_bundle()
+    setup_admin_state(shared_app, shared_bundle, pg_pool=stub_pool, stream_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # same object: shared mode
+    assert shared_app.state.taskq_stream_pool is None
+    assert shared_bundle.stream_pool is None
+
+
+def test_repeated_setup_retains_the_bound_stream_pool_and_refuses_a_different_one(
+    stub_pool: _StubPool,
+) -> None:
+    """The stream pool is a persisted binding like the primary pool: a repeated
+    no-argument setup keeps serving it, and rebinding the bundle to a different
+    one is refused (the LISTEN streams would be split between two pools)."""
+    dedicated = _StubPool()
+    app = FastAPI()
+    bundle = _deferred_bundle()
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+    assert app.state.taskq_stream_pool is dedicated
+
+    with pytest.raises(ValueError, match="already bound to a stream pool"):
+        setup_admin_state(app, bundle, stream_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
 
 
 def test_repeated_setup_retains_the_bound_resources(stub_pool: _StubPool) -> None:
@@ -669,6 +710,33 @@ async def test_client_wiring_serves_from_the_live_client_resources() -> None:
             "the client's Redis handle must reach the rendered mode badge"
         )
         assert redis_probe.ping_calls >= 1
+    finally:
+        await tq.close()
+
+
+async def test_client_wiring_publishes_a_dedicated_stream_pool_and_normalizes_the_clients_pool() -> (
+    None
+):
+    """With ``client=``, a separate ``stream_pool`` is published for the LISTEN
+    transport while the primary pool stays the client's; naming the client's own
+    pool as the stream pool is shared mode and publishes ``None``."""
+    tq = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    await tq.open()
+    try:
+        dedicated = _StubPool()
+        dedicated_app = FastAPI()
+        dedicated_bundle = _deferred_bundle(client=tq)
+        setup_admin_state(dedicated_app, dedicated_bundle, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        assert dedicated_app.state.taskq_stream_pool is dedicated
+        assert get_stream_pool(_request_for(dedicated_app)) is dedicated
+
+        shared_app = FastAPI()
+        shared_bundle = _deferred_bundle(client=tq)
+        setup_admin_state(shared_app, shared_bundle, stream_pool=tq.pg_pool)
+        assert shared_app.state.taskq_stream_pool is None, (
+            "the client's own pool is not a second pool: the streams share it"
+        )
+        assert get_stream_pool(_request_for(shared_app)) is tq.pg_pool
     finally:
         await tq.close()
 

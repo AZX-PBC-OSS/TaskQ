@@ -1,8 +1,10 @@
-"""Coverage tests for taskq.web.admin._listen (LISTEN/NOTIFY with reconnect).
+"""Coverage tests for the admin LISTEN feed's reconnect skeleton
+(taskq.web.admin._listen) and the shared pump behind it.
 
-Unit tests use a mocked pool to drive the reconnection, backoff, and cleanup
-branches deterministically. Integration tests exercise the happy path,
-keepalive loop, and connection cleanup against a real Postgres container.
+Unit tests use a mocked pool to drive the reconnection, backoff, cleanup, and
+per-reconnect pool-resolution branches deterministically. Integration tests
+exercise the happy path, keepalive loop, and connection cleanup against a real
+Postgres container.
 """
 
 import asyncio
@@ -169,6 +171,119 @@ async def test_listen_finally_releases_connection_on_close() -> None:
     pool.release.assert_awaited_with(good_conn)
     good_conn.remove_listener.assert_awaited()
     good_conn.execute.assert_awaited()  # unlisten
+
+
+# ── pool rotation across a live LISTEN stream (mocked pools) ────────────
+
+
+async def test_listen_reconnect_resolves_the_replacement_pool() -> None:
+    """Every (re)connect re-resolves the pool: a credential rotation replaces
+    the pool under a live stream, and a reconnect that retried the replaced
+    one would keep listening to a closed pool for the rest of the stream's
+    life. The old pool is never acquired again after the swap."""
+    rotated_pool = MagicMock()
+    rotated_pool.acquire = AsyncMock(
+        side_effect=asyncpg.PostgresConnectionError("the rotated pool's sessions were terminated")
+    )
+    replacement_pool = MagicMock()
+    replacement_conn = _open_conn()
+    replacement_pool.acquire = AsyncMock(return_value=replacement_conn)
+    replacement_pool.release = AsyncMock()
+    resolved = [rotated_pool]
+
+    gen = listen_with_reconnect(
+        lambda: resolved[0],
+        "chan",
+        keepalive_interval=0.05,
+        backoff_initial=0.01,
+        backoff_max=0.05,
+    )
+    try:
+        # The first acquire fails on the rotated pool, yielding its reconnect
+        # tick; the swap lands while the pump sleeps before reconnecting.
+        assert await asyncio.wait_for(gen.__anext__(), timeout=5.0) is None
+        resolved[0] = replacement_pool
+        assert await asyncio.wait_for(gen.__anext__(), timeout=5.0) is None
+    finally:
+        await gen.aclose()
+
+    assert rotated_pool.acquire.await_count == 1
+    assert replacement_pool.acquire.await_count == 1
+    replacement_pool.release.assert_awaited_with(replacement_conn)
+
+
+class _RotationConn:
+    """A LISTEN connection double: the session can be terminated underneath a
+    live listener (a credential rotation does exactly that), and the backfill
+    answers no rows so the reconcile snapshot is the observable."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def execute(self, sql: str) -> None:
+        return None
+
+    async def add_listener(self, channel: str, cb: object) -> None:
+        return None
+
+    async def remove_listener(self, channel: str, cb: object) -> None:
+        return None
+
+    async def fetch(self, query: str, *args: object) -> list[object]:
+        return []
+
+
+class _RotationPool:
+    """One pool's acquire/release counts, handing out the same connection."""
+
+    def __init__(self) -> None:
+        self.conn = _RotationConn()
+        self.acquire_calls = 0
+        self.release_calls = 0
+
+    async def acquire(self, timeout: float | None = None) -> _RotationConn:  # noqa: ASYNC109  # Why: the double mirrors asyncpg.Pool.acquire(timeout=...), the API the real pump calls.
+        self.acquire_calls += 1
+        return self.conn
+
+    async def release(self, conn: _RotationConn) -> None:
+        self.release_calls += 1
+
+
+async def test_a_task_driven_listener_reconnects_onto_the_replacement_pool() -> None:
+    """The shared listener body re-resolves its pool per (re)connect: after a
+    rotation terminates the old session, the next backfill runs on the
+    replacement pool and the old pool is never acquired again."""
+    from taskq.workflows.api._hitl_listen import Backfilled, HitlListener
+
+    pool_a = _RotationPool()
+    pool_b = _RotationPool()
+    current = [pool_a]
+    listener = HitlListener(
+        pool_a,  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; the backfill and release surface is all the listener touches.
+        "taskq",
+        keepalive_interval=0.01,
+        backoff_initial=0.001,
+        backoff_max=0.01,
+        resolve_pool=lambda: current[0],  # pyright: ignore[reportArgumentType]  # Why: as above.
+    )
+    async with listener:
+        events = listener.events()
+        first = await asyncio.wait_for(events.__anext__(), timeout=5.0)
+        assert isinstance(first, Backfilled), "the connect backfill's reconcile snapshot"
+
+        pool_a.conn.closed = True  # the rotation terminated the old session
+        current[0] = pool_b
+
+        second = await asyncio.wait_for(events.__anext__(), timeout=5.0)
+        assert isinstance(second, Backfilled), "the replacement pool's own backfill"
+        await events.aclose()
+
+    assert pool_a.acquire_calls == 1
+    assert pool_b.acquire_calls == 1, "the reconnect did not move onto the replacement pool"
+    assert (pool_a.release_calls, pool_b.release_calls) == (1, 1)
 
 
 # ── listen_with_reconnect: real Postgres (integration) ──────────────────

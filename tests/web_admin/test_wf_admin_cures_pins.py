@@ -49,6 +49,7 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI, HTTPException, Request
 
 from taskq._ids import new_uuid
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.auth._session import IdentityClaims
@@ -641,6 +642,87 @@ async def test_run_stream_generator_flip_ends_at_next_tick(
         )
     finally:
         await pool.close()
+
+
+# ── the run stream's pool lifetime ───────────────────────────────────────
+
+
+async def test_run_stream_ends_cleanly_when_its_pool_is_terminated_mid_stream(
+    module_pg_schema: ModulePgSchema,
+    cure_app_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool that disappears under a live run stream (the retired pool of a
+    credential rotation, or a dead database) degrades for its bounded retry
+    count and then ENDS: no unhandled error escapes the ASGI call after the
+    headers, and the stream's global SSE permit comes back for the next
+    viewer."""
+    import taskq.web._sse_limit as sse_limit_mod
+    from taskq.settings import TaskQSettings
+    from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY
+
+    monkeypatch.setattr("taskq.web.admin._wf_actions._STREAM_POLL_S", _TICK)
+    schema = module_pg_schema.schema_name
+    # A pool of this test's own: terminating it must not disturb the module's
+    # shared fixture pool.
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
+    run_id = await _seed_run(pool, schema, name="cure_hold_flow")
+    app = _make_admin_app(pool, schema)
+    listen_limit = TaskQSettings.load().admin_max_sse_connections
+    permits_before = sse_limit_mod._semaphore(  # pyright: ignore[reportPrivateUsage]  # Why: no public API reads a semaphore's permit count; the leak pin needs it.
+        ADMIN_SSE_BUDGET_KEY, listen_limit
+    )._value  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    received: list[bytes] = []
+    disconnected = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect", "body": b"", "more_body": False}
+
+    async def _send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            received.append(message.get("body", b""))
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/api/runs/{run_id}/stream",
+        "raw_path": f"/api/runs/{run_id}/stream".encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"test")],
+        "client": ("testclient", 123),
+        "server": ("testserver", 80),
+    }
+    task = asyncio.create_task(app(scope, _receive, _send))
+    try:
+        await wait_for_condition(
+            lambda: b"event: run_state" in b"".join(received),
+            description="the first run-state frame arrived",
+            timeout=10.0,
+        )
+
+        pool.terminate()  # the database goes away under the live stream
+        await asyncio.wait_for(task, timeout=10.0)
+    finally:
+        disconnected.set()
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        if not pool.is_closing():
+            pool.terminate()
+
+    assert (
+        sse_limit_mod._semaphore(  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+            ADMIN_SSE_BUDGET_KEY, listen_limit
+        )._value
+        == permits_before
+    ), "the ended stream must hand its SSE permit back"
 
 
 # ── Q-EXTRA: THE 400-WALL REDIRECT (the refused-op banner) ───────────────

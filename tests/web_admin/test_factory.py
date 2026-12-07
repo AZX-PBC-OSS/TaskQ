@@ -12,7 +12,7 @@ import structlog.testing
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import taskq.web.admin._factory as _factory_mod
@@ -94,6 +94,58 @@ def test_create_router_refuses_a_client_alongside_resources_it_owns(
     as well leaves two live resources competing for the same surface."""
     with pytest.raises(ValueError, match=f"client= supplies its own {resource}"):
         create_router(client=_unopened_client(), **{resource: value})
+
+
+# ── Dedicated stream pool wiring ──────────────────────────────────────
+
+
+def test_a_distinct_stream_pool_is_kept_and_the_primary_pool_normalizes_to_shared() -> None:
+    """A dedicated LISTEN pool is the bundle's own value; passing the primary
+    pool as ``stream_pool`` is shared mode under another name and normalizes
+    to ``None`` so the LISTEN budget reads one normalized value."""
+    primary = _StubPool()
+    dedicated = _StubPool()
+
+    assert create_router(primary, stream_pool=dedicated).stream_pool is dedicated  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert create_router(primary, stream_pool=primary).stream_pool is None  # pyright: ignore[reportArgumentType]  # Why: same, plus the identity normalization under test.
+    assert create_router(primary).stream_pool is None  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_a_dedicated_stream_pool_may_be_combined_with_a_client() -> None:
+    """The client owns the primary pool; the stream pool is a separate,
+    host-owned resource and is not one the client competes for."""
+    tq = _unopened_client()
+    dedicated = _StubPool()
+
+    bundle = create_router(client=tq, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.client is tq
+    assert bundle.stream_pool is dedicated
+
+
+def test_the_stream_pool_dependency_resolves_the_dedicated_pool_then_the_live_primary() -> None:
+    """``get_stream_pool`` answers the host's dedicated pool when wired and the
+    live primary pool otherwise — and follows a host swapping the dedicated
+    pool, because it is resolved per call rather than captured."""
+    from taskq.web.admin import get_stream_pool
+    from taskq.web.admin._factory import has_dedicated_stream_pool
+
+    primary = _StubPool()
+    dedicated = _StubPool()
+    replacement = _StubPool()
+    app = FastAPI()
+    setup_admin_state(app, create_router(primary, stream_pool=dedicated))  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools throughout this test.
+    request = Request(scope={"type": "http", "app": app})
+
+    assert has_dedicated_stream_pool(request) is True
+    assert get_stream_pool(request) is dedicated
+
+    app.state.taskq_stream_pool = replacement
+    assert get_stream_pool(request) is replacement
+
+    app.state.taskq_stream_pool = None
+    assert has_dedicated_stream_pool(request) is False
+    assert get_stream_pool(request) is primary
 
 
 # ── Schema validation ──────────────────────────────────────────────────
@@ -348,6 +400,16 @@ def test_public_surface_admin_bundle() -> None:
 def test_public_surface_setup_admin_state() -> None:
     """from taskq.web.admin import setup_admin_state works after package refactor."""
     assert callable(setup_admin_state)
+
+
+def test_public_surface_get_stream_pool() -> None:
+    """from taskq.web.admin import get_stream_pool works: the dependency a
+    host's own LISTEN-backed route takes to share the admin's stream pool."""
+    import taskq.web.admin as admin
+    from taskq.web.admin import get_stream_pool
+
+    assert callable(get_stream_pool)
+    assert "get_stream_pool" in admin.__all__
 
 
 def test_public_surface_actor_fire_policy() -> None:

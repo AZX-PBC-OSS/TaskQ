@@ -51,7 +51,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
-| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the pool's `max_size`. |
+| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
@@ -913,11 +913,29 @@ streams are additionally bounded to at most half of the pool's `max_size`
 (`max_size // 2`, leaving at least half of the pool available for regular
 queries) and fail fast with `503 Service Unavailable` (`Retry-After: 2`) when
 that budget is full or the pool is already saturated (`size >= max_size` with
-zero idle connections). Mid-stream, repeated database acquisition failures
+zero idle connections). A host that wires a dedicated `stream_pool` (see
+[`create_router()`](#create_router-embedding-in-your-own-fastapi-app)) moves
+those `LISTEN` connections off the primary pool entirely, and the whole
+`stream_pool`'s `max_size` becomes the budget — the pool is reserved for
+streams, so it has no page renders to protect. Mid-stream, repeated database
+acquisition failures
 terminate the stream after a small bounded retry count and release all SSE
 slots cleanly rather than spinning indefinitely on keepalives. Flow progress
 streams degrade cleanly to short-lived `BoundedPool` polling when no dedicated
 `LISTEN` slot is available.
+
+Every `LISTEN` stream re-resolves its pool on each (re)connect, and every
+long-lived workflow/progress poll re-resolves the primary pool on each
+iteration, so a credential rotation (`TaskQ.reload_credentials()`, `taskq ui
+serve`'s own rotation, or a host swapping `app.state.taskq_pg_pool` /
+`app.state.taskq_stream_pool`) moves the live streams onto the replacement
+without a restart. A progress stream whose resolved pool is a different object
+re-emits its `display` frame and restarts its sequence cursor, because a
+replacement pool may answer from another database whose sequence space the old
+baseline says nothing about. Keep the replacement pool's `max_size` and
+dedicated/shared mode unchanged while streams are live; a host resizing a pool
+or changing modes must drain the old streams first, because the old and new
+LISTEN budgets can otherwise overlap until those streams close.
 
 The per-job progress stream (`GET /admin/jobs/api/job/{job_id}/progress/stream`)
 releases its Postgres connection immediately after the initial snapshot read
@@ -1109,6 +1127,7 @@ bundle = create_router(
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin `/sse/{topic}` streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
+| `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client` (the short-lived reads stay on the client's primary pool), and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`) normalizes to shared mode. TaskQ never closes it: the pool belongs to the host. |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
@@ -1149,7 +1168,8 @@ app = FastAPI(lifespan=lifespan)
 ### Host `app.state` isolation and OpenAPI hygiene
 
 `setup_admin_state()` stores all TaskQ admin state under TaskQ-namespaced
-attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
+attributes on `app.state`: `taskq_pg_pool`, `taskq_stream_pool` (the host's
+dedicated LISTEN pool, or `None` in shared mode), `taskq_schema`,
 `taskq_redis_client`, `taskq_client` (the `TaskQ` client when the router was
 wired with `client=`, otherwise `None`), `taskq_templates`, `taskq_settings`,
 `taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,

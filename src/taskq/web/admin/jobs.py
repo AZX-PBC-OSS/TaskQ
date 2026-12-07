@@ -57,6 +57,9 @@ from taskq.web.admin._constants import (
     parse_time_filter,
     reject_unknown_query_params,
 )
+from taskq.web.admin._error_handling import (
+    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family the stream ends on.
+)
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_backend,
@@ -66,11 +69,15 @@ from taskq.web.admin._factory import (
     get_realtime_ctx,
     get_schema,
     get_settings,
+    get_stream_pool,
     get_templates,
+    has_dedicated_stream_pool,
+    live_admin_pool_resolver,
     require_actions_enabled,
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
+from taskq.web.admin._state import AdminPoolUnavailableError
 
 logger = structlog.get_logger("taskq.web.admin.jobs")
 
@@ -1145,7 +1152,7 @@ def register(router: APIRouter) -> None:
     async def flow_progress_stream(  # pyright: ignore[reportUnusedFunction, reportUntypedFunctionDecorator]  # Why: registered via FastAPI decorator; pyright cannot see the route registration, and the router's `.get` is the untyped decorator shape the file's other registrations already carry their ignores for.
         flow_id: uuid.UUID,
         request: Request,
-        pool: BoundedPool = Depends(get_admin_pool),
+        stream_pool: asyncpg.Pool = Depends(get_stream_pool),
         schema: str = Depends(get_schema),
         settings: TaskQSettings = Depends(get_settings),
         last_event_id: int | None = Query(default=None),
@@ -1160,6 +1167,14 @@ def register(router: APIRouter) -> None:
         and — when the ring pruned past the reconnecting cursor — the NAMED
         ``resync`` frame (the partial mode + the state payload) before the
         tail, never a silent empty-success.
+
+        The transport splits in two: the optional ``ProgressListener`` is a
+        LISTEN consumer and takes its connection from the stream pool (a
+        dedicated ``stream_pool`` when the host wired one), while every poll's
+        short-lived read stays on the bounded *primary* pool, re-resolved per
+        iteration so the stream follows a credential rotation. On a dedicated
+        mode rotation the LISTEN side stays on the host-owned stream pool and
+        only the reads move.
 
         The workflows imports are lazy — this module
         never imports ``taskq.workflows`` at module scope.
@@ -1217,18 +1232,22 @@ def register(router: APIRouter) -> None:
             )
             leases.append(sse_lease)
             # ProgressListener is an optional latency accelerator on top of
-            # progress_stream_generator's 1s bounded poll. Only reserve a
-            # dedicated LISTEN connection when the pool has safe headroom;
-            # otherwise the acquire degrades loudly to short-lived
-            # BoundedPool reads with zero held connections across idle ticks.
+            # progress_stream_generator's 1s bounded poll. Its LISTEN connection
+            # is the stream pool's (a dedicated stream_pool may spend its whole
+            # max_size on streams); only reserve one when the pool has safe
+            # headroom, otherwise the acquire degrades loudly to the polling
+            # reads alone, with zero held connections across idle ticks.
             listen_lease = await acquire_pool_listen_slot(
                 request.app.state,
-                pool.pool,
+                stream_pool,
                 topic="flow-progress-stream",
                 fail_fast=False,
+                dedicated=has_dedicated_stream_pool(request),
             )
             if listen_lease is not None:
                 leases.append(listen_lease)
+
+            read_pool = live_admin_pool_resolver(request)
 
             async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
                 listener: Any = None
@@ -1237,18 +1256,20 @@ def register(router: APIRouter) -> None:
                         from taskq.workflows.api._progress_listen import ProgressListener
 
                         listener = ProgressListener(
-                            pool.pool,
+                            stream_pool,
                             schema,
                             flow_id=JobId(flow_id),
                             max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
+                            resolve_pool=lambda: get_stream_pool(request),
                         )
                         await listener.start()
                     async for frame in progress_stream_generator(
-                        cast("asyncpg.Pool", pool),
+                        read_pool(),
                         wsql,
                         flow_id=JobId(flow_id),
                         last_event_id=cursor,
                         listener=listener,
+                        resolve_pool=read_pool,
                     ):
                         yield ServerSentEvent(
                             event=frame["event"], id=frame["id"], data=frame["data"]
@@ -1258,6 +1279,27 @@ def register(router: APIRouter) -> None:
                         logger.warning("flow-progress-stream-pool-exhausted", flow_id=str(flow_id))
                         return
                     raise
+                except AdminPoolUnavailableError as exc:
+                    # Post-headers: no live pool can serve this stream again
+                    # (a closed client, an unbound deferred wiring). End it
+                    # rather than crash the ASGI call.
+                    logger.warning(
+                        "flow-progress-stream-no-pool",
+                        flow_id=str(flow_id),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                except _PG_UNAVAILABLE_FAMILY as exc:
+                    # The database is unreachable mid-stream: the client's
+                    # EventSource reconnects and either resumes or gets the
+                    # route's own 503. Ending the stream cleanly here keeps
+                    # the outage out of the ASGI error log.
+                    logger.warning(
+                        "flow-progress-stream-degraded",
+                        flow_id=str(flow_id),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
                 finally:
                     if listener is not None:
                         # Bounded and shielded: the pump stop is what returns

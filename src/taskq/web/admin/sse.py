@@ -35,13 +35,15 @@ from taskq.web._sse_limit import (
 )
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
-    get_pg_pool,
     get_realtime_ctx,
     get_schema,
     get_session_verifier,
     get_settings,
+    get_stream_pool,
+    has_dedicated_stream_pool,
 )
 from taskq.web.admin._listen import listen_with_reconnect
+from taskq.web.admin._state import AdminPoolUnavailableError
 
 logger = structlog.get_logger("taskq.web.admin.sse")
 
@@ -80,17 +82,35 @@ async def _sse_generator(
         session_verifier,
         logger,
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": schema},
+        timeout_fields={"topic": topic, "schema": schema},
     )
 
     try:
         if not await _session_still_valid():
-            logger.warning("admin-sse-session-revoked", topic=schema, stream_phase="initial")
+            logger.warning(
+                "admin-sse-session-revoked",
+                topic=topic,
+                schema=schema,
+                stream_phase="initial",
+            )
             return
 
         yield 'event: status\ndata: {"status":"awaiting_progress_backend"}\n\n'
 
-        pool = resolve_pool()
+        try:
+            pool = resolve_pool()
+        except AdminPoolUnavailableError as exc:
+            # The headers are already sent: the stream can only end. The
+            # managed response's finalizer releases the permits; an unhandled
+            # exception here would crash the ASGI call instead.
+            logger.warning(
+                "admin-sse-no-pool",
+                topic=topic,
+                schema=schema,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
         use_pg = pool is not None and schema is not None
 
         if use_pg:
@@ -117,7 +137,10 @@ async def _sse_generator(
                     # keepalive interval (payload None) and gates every event.
                     if not await _session_still_valid():
                         logger.warning(
-                            "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                            "admin-sse-session-revoked",
+                            topic=topic,
+                            schema=schema,
+                            stream_phase="streaming",
                         )
                         return
                     if payload is None:
@@ -181,7 +204,8 @@ async def _sse_generator(
                     # shield_with_retrieval above.
                     logger.warning(
                         "admin-sse-listen-close-failed",
-                        topic=schema,
+                        topic=topic,
+                        schema=schema,
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
@@ -189,7 +213,10 @@ async def _sse_generator(
             while True:
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
@@ -234,13 +261,30 @@ async def _holds_generator(
         session_verifier,
         logger,
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": schema},
+        timeout_fields={"topic": topic, "schema": schema},
     )
     try:
         if not await _session_still_valid():
-            logger.warning("admin-sse-session-revoked", topic=schema, stream_phase="initial")
+            logger.warning(
+                "admin-sse-session-revoked",
+                topic=topic,
+                schema=schema,
+                stream_phase="initial",
+            )
             return
-        pool = resolve_pool()
+        try:
+            pool = resolve_pool()
+        except AdminPoolUnavailableError as exc:
+            # The headers are already sent: end the stream instead of crashing
+            # the ASGI call. The managed response's finalizer owns the permits.
+            logger.warning(
+                "admin-sse-no-pool",
+                topic=topic,
+                schema=schema,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
         if pool is None or schema is None:
             # The polling-degraded mode: keepalives only (the state feed's
             # own shape — a page that rendered degraded upgrades on
@@ -248,16 +292,28 @@ async def _holds_generator(
             while True:
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
+
+        def _live_pool() -> asyncpg.Pool:
+            # Re-resolved on every LISTEN (re)connect: a rotation replaces
+            # the stream pool under a running holds stream.
+            current = resolve_pool()
+            assert current is not None, "the stream pool was unset under a live holds stream"
+            return current
+
         listener = HitlListener(
             pool,
             schema=schema,
             keepalive_interval=_KEEPALIVE_INTERVAL,
             max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
+            resolve_pool=_live_pool,
         )
         frames = listener.frames()
         try:
@@ -265,7 +321,10 @@ async def _holds_generator(
             async for frame in frames:
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 if frame is None:
@@ -306,7 +365,8 @@ async def _holds_generator(
                 except Exception as exc:
                     logger.warning(
                         "admin-sse-holds-close-failed",
-                        topic=schema,
+                        topic=topic,
+                        schema=schema,
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
@@ -384,9 +444,10 @@ def register(router: APIRouter) -> None:
             if schema is not None:
                 listen_lease = await acquire_pool_listen_slot(
                     request.app.state,
-                    get_pg_pool(request),
+                    get_stream_pool(request),
                     topic=topic,
                     fail_fast=True,
+                    dedicated=has_dedicated_stream_pool(request),
                 )
                 if listen_lease is not None:
                     leases.append(listen_lease)
@@ -400,10 +461,13 @@ def register(router: APIRouter) -> None:
             )
             if topic == "holds":
                 # the typed listener's events — backfilled at subscribe, then the
-                # live NOTIFYs.
+                # live NOTIFYs. The pool is re-resolved on every LISTEN
+                # (re)connect: a rotation (the primary pool in shared mode, or a
+                # host-swapped dedicated stream pool) replaces it under the
+                # stream.
                 gen = _holds_generator(
                     sse_lease,
-                    lambda: get_pg_pool(request),
+                    lambda: get_stream_pool(request),
                     schema,
                     _session_verifier,
                     topic=topic,
@@ -411,7 +475,7 @@ def register(router: APIRouter) -> None:
             else:
                 gen = _sse_generator(
                     sse_lease,
-                    lambda: get_pg_pool(request),
+                    lambda: get_stream_pool(request),
                     schema,
                     _session_verifier,
                     topic=topic,

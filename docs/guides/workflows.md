@@ -3785,7 +3785,11 @@ would block on a display question).
   seq order (`id:` the seq — the browser EventSource reconnect
   contract), and — when the ring pruned past a reconnecting cursor — a
   NAMED `resync` frame (the partial mode + the state payload): the
-  display converges, never a silent empty-success.
+  display converges, never a silent empty-success. A credential
+  rotation under a live stream (the read pool resolving to a replacement
+  object) re-emits the `display` frame with the cursor back at 0, because
+  the replacement database's seq space says nothing about the old
+  cursor's position.
 - the run display: `run_display(pool, wsql, flow_id)` —
   the ledger-derived states with the progress inside (the explorer's
   data contract); `keyed_display(display)` renders it name-first. Both are

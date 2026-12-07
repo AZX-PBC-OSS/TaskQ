@@ -51,6 +51,7 @@ from taskq.web.admin._state import (
     resolve_live_backend,
     resolve_live_pg_pool,
     resolve_live_redis_client,
+    resolve_live_stream_pool,
     resolve_state_attr,
     resolve_state_optional,
 )
@@ -297,6 +298,51 @@ def get_admin_pool(
 ) -> BoundedPool:
     """Dependency: the admin pool with bounded checkouts (see :class:`BoundedPool`)."""
     return BoundedPool(pool, acquire_timeout=settings.admin_acquire_timeout, role="admin")
+
+
+def get_stream_pool(request: Request) -> asyncpg.Pool:
+    """Dependency: the pool a LISTEN stream takes its dedicated connection from.
+
+    The host's dedicated ``stream_pool`` when it wired one, otherwise the live
+    primary pool. Resolved on every call, so the LISTEN consumers (the admin
+    state feed, the holds feed, the flow progress stream) move onto a
+    replacement pool at their next reconnect — whether the host swapped
+    ``app.state.taskq_stream_pool`` or the primary pool rotated under shared
+    mode. Raises :class:`AdminPoolUnavailableError` when no pool is live.
+    """
+    return resolve_live_stream_pool(request.app.state)
+
+
+def has_dedicated_stream_pool(request: Request) -> bool:
+    """Whether the host dedicated a separate pool to LISTEN streams.
+
+    Derived from the normalized wiring (``setup_admin_state`` stores ``None``
+    when the streams share the primary pool), never from the pool's own shape.
+    """
+    return getattr(request.app.state, "taskq_stream_pool", None) is not None
+
+
+def live_admin_pool_resolver(request: Request) -> Callable[[], BoundedPool]:
+    """The per-iteration :class:`BoundedPool` resolver a long-lived stream uses.
+
+    A stream outlives the request that opened it, so it cannot capture that
+    request's pool: ``TaskQ.reload_credentials()`` (and ``taskq ui serve``'s
+    own rotation) replaces the primary pool, and a stream that kept polling the
+    captured one would poll a closed pool for the rest of its life. Each call
+    resolves the live pool and wraps it in the same bounded checkout every
+    admin handler gets.
+    """
+    settings = get_settings(request)
+    state = request.app.state
+
+    def _resolve() -> BoundedPool:
+        return BoundedPool(
+            resolve_live_pg_pool(state),
+            acquire_timeout=settings.admin_acquire_timeout,
+            role="admin",
+        )
+
+    return _resolve
 
 
 _CACHES_NOT_PUBLISHED: str = (
@@ -780,6 +826,10 @@ class AdminBundle:
     deferred shape) and is filled in by ``setup_admin_state``. When the host
     wired a :class:`TaskQ` client, ``client`` is that client and the live
     pool, backend, and Redis client are read from it on every request.
+
+    ``stream_pool`` is the host's dedicated pool for long-lived LISTEN
+    streams, or ``None`` when they share the primary pool. TaskQ never closes
+    it.
     """
 
     router: APIRouter
@@ -819,6 +869,9 @@ class AdminBundle:
     # live pool, backend, and Redis client are resolved per request, so the
     # client's credential rotation needs no re-wiring here.
     client: "TaskQ | None" = None
+    # The host's dedicated pool for LISTEN streams, or None when the streams
+    # share the primary pool. TaskQ never closes it: the host owns it.
+    stream_pool: asyncpg.Pool | None = None
     # Set once the Redis-absent startup warning was emitted for this bundle,
     # so a repeated setup_admin_state never duplicates it.
     _redis_warning_emitted: bool = False
@@ -976,6 +1029,7 @@ def setup_admin_state(
     backend: Backend | None = None,
     redis_client: Any | None = None,
     client: "TaskQ | None" = None,
+    stream_pool: asyncpg.Pool | None = None,
 ) -> None:
     """Populate TaskQ-namespaced ``app.state`` attributes from *bundle*.
 
@@ -996,6 +1050,15 @@ def setup_admin_state(
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
     bundle replaces the app's state outright.
+
+    ``stream_pool`` publishes ``app.state.taskq_stream_pool``: the host's
+    dedicated pool for the long-lived LISTEN connections behind the admin SSE
+    feeds and the flow progress stream. Omitting it — or passing the live
+    primary pool itself — publishes ``None``, which means the streams share
+    the primary pool under its half-capacity LISTEN budget; a dedicated pool
+    may use its whole ``max_size``. The same conflict rule as ``pg_pool``
+    applies: a bundle already bound to one ``stream_pool`` cannot be rebound
+    to a different one. TaskQ never closes a host-supplied ``stream_pool``.
 
     When *app.state* already carries TaskQ-typed values on the legacy
     un-namespaced keys (a host upgraded from the old manual wiring — see
@@ -1049,6 +1112,16 @@ def setup_admin_state(
             "rebinding it to a different pool would leave the router split between "
             "two pools - build a new bundle instead"
         )
+    if (
+        bundle.stream_pool is not None
+        and stream_pool is not None
+        and stream_pool is not bundle.stream_pool
+    ):
+        raise ValueError(
+            "setup_admin_state: this bundle is already bound to a stream pool; "
+            "rebinding it to a different one would leave the LISTEN streams split "
+            "between two pools - build a new bundle instead"
+        )
     if resolved_client is not None and resolved_client.schema != bundle.schema:
         # The bundle's SQL, templates, and app.state schema are fixed at
         # construction; serving them from a client on another schema would read
@@ -1069,12 +1142,13 @@ def setup_admin_state(
     bound_pool: asyncpg.Pool | None
     bound_backend: Backend | None
     bound_redis_client: Any | None
+    live_pg_pool: asyncpg.Pool | None
     if resolved_client is not None:
         # Readiness: reading the live resources is what proves the client is
         # open (an unopened client raises its own RuntimeError naming open()).
         # They are not stored on the bundle - every request resolves them from
         # the client, so its credential rotation needs no re-wiring here.
-        _ = resolved_client.pg_pool
+        live_pg_pool = resolved_client.pg_pool
         resolved_redis_client = resolved_client.redis_client
         bound_pool = None
         bound_backend = None
@@ -1088,6 +1162,7 @@ def setup_admin_state(
                 "client with create_router(client=...); the admin routes have "
                 "nothing to read without one."
             )
+        live_pg_pool = resolved_pool
         resolved_redis_client = redis_client if redis_client is not None else bundle.redis_client
         bound_pool = resolved_pool
         bound_backend = backend if backend is not None else bundle.backend
@@ -1098,11 +1173,20 @@ def setup_admin_state(
     bundle.backend = bound_backend
     bundle.redis_client = bound_redis_client
 
+    # Shared mode is the absence of a dedicated pool, however it was spelled:
+    # the same object as the live primary pool is not a second pool, and the
+    # LISTEN budget (plus every consumer's dedicated flag) reads one value.
+    resolved_stream_pool = stream_pool if stream_pool is not None else bundle.stream_pool
+    if resolved_stream_pool is live_pg_pool:
+        resolved_stream_pool = None
+    bundle.stream_pool = resolved_stream_pool
+
     # One write per key, so switching wiring modes (a rebuilt bundle from raw
     # to client, or back) never leaves a stale resource from the other mode for
     # a route to read.
     app.state.taskq_client = resolved_client
     app.state.taskq_pg_pool = bound_pool
+    app.state.taskq_stream_pool = resolved_stream_pool
     app.state.taskq_backend = bound_backend
     app.state.taskq_redis_client = bound_redis_client
 
@@ -1236,6 +1320,7 @@ def create_router(
     include_in_schema: bool = False,
     redirect_bare_prefix: bool = False,
     client: "TaskQ | None" = None,
+    stream_pool: asyncpg.Pool | None = None,
 ) -> AdminBundle:
     """Create the admin UI FastAPI router.
 
@@ -1258,6 +1343,15 @@ def create_router(
     this may be called before ``TaskQ.open()``; the client must be open by
     ``setup_admin_state``. Combining ``client`` with ``pg_pool``, ``backend``,
     or ``redis_client`` raises ``ValueError``.
+
+    ``stream_pool`` dedicates a separate pool to the long-lived LISTEN
+    connections behind the admin SSE feeds and the workflow progress stream,
+    so they cannot consume the primary pool's capacity. A dedicated pool may
+    use its whole ``max_size`` for LISTEN streams; the shared primary pool
+    keeps half of its ``max_size`` for page renders. It may be combined with
+    ``client`` (the plain long-lived reads stay on the client's primary pool),
+    and TaskQ never closes it — it belongs to the host. Passing the primary
+    pool itself (``stream_pool is pg_pool``) normalizes to shared mode.
 
     ``base_path`` must match the prefix passed to ``include_router`` (e.g.
     ``"/admin"``).  It is injected as a Jinja2 global so templates can build
@@ -1326,6 +1420,17 @@ def create_router(
         redis_client=redis_client,
         where="create_router",
     )
+
+    normalized_stream_pool = stream_pool
+    if (
+        normalized_stream_pool is not None
+        and pg_pool is not None
+        and normalized_stream_pool is pg_pool
+    ):
+        # A "dedicated" pool that is the primary pool is shared mode under
+        # another name: normalize so the LISTEN budget (and every consumer's
+        # dedicated flag) reads one normalized value.
+        normalized_stream_pool = None
 
     settings = TaskQSettings.load()
 
@@ -1514,6 +1619,7 @@ def create_router(
         session_verifier=session_verifier,
         workflow_app=workflow_app,
         client=client,
+        stream_pool=normalized_stream_pool,
     )
     # An eager backend can disclose here without touching a client's live
     # resources. Deferred and client backends disclose at readiness instead.

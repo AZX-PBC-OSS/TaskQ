@@ -471,12 +471,15 @@ async def acquire_sse_slot(
     return semaphore
 
 
-def pool_listen_limit(pool: Any) -> int | None:
+def pool_listen_limit(pool: Any, *, dedicated: bool = False) -> int | None:
     """Return max dedicated LISTEN connections safe for *pool*, or ``None`` if unknown.
 
-    Reserves at least half of the pool for page renders and host queries so
-    long-lived ``LISTEN`` streams cannot starve a modestly sized host pool.
-    A pool with ``max_size <= 1`` cannot spare a dedicated LISTEN slot (0).
+    *dedicated* marks the host-supplied ``stream_pool``: a pool reserved for
+    streaming can spend its whole ``max_size`` on LISTEN connections. The
+    shared primary pool instead keeps at least half of itself for page renders
+    and host queries, so long-lived ``LISTEN`` streams cannot starve a
+    modestly sized pool; a shared pool with ``max_size <= 1`` cannot spare a
+    LISTEN slot at all (0).
     """
     get_max_size = getattr(pool, "get_max_size", None)
     if not callable(get_max_size):
@@ -484,7 +487,7 @@ def pool_listen_limit(pool: Any) -> int | None:
     max_size = get_max_size()
     if not isinstance(max_size, int) or isinstance(max_size, bool):
         return None
-    return max(0, max_size // 2)
+    return max(0, max_size) if dedicated else max(0, max_size // 2)
 
 
 def pool_is_saturated(pool: Any) -> bool:
@@ -512,18 +515,23 @@ def pool_is_saturated(pool: Any) -> bool:
 def _app_listen_semaphore(state: Any, limit: int) -> asyncio.Semaphore:
     """Return the app-scoped LISTEN semaphore for *limit*.
 
-    Keyed by limit alone, never by pool identity: a credential rotation
-    replaces the pool object while preserving ``max_size``, and keying by
-    identity minted a fresh ``Semaphore(limit)`` for the replacement while
-    surviving streams still held permits from the old one — up to
-    ``2 * limit`` concurrent LISTEN connections on one pool, the
-    page-render starvation the budget exists to prevent. Keying by limit
+    Keyed by limit alone, never by pool identity or by the dedicated flag: a
+    credential rotation replaces the pool object while preserving
+    ``max_size``, and keying by identity minted a fresh ``Semaphore(limit)``
+    for the replacement while surviving streams still held permits from the
+    old one — up to ``2 * limit`` concurrent LISTEN connections on one pool,
+    the page-render starvation the budget exists to prevent. Keying by limit
     reuses the live semaphore, so reconnecting streams stay under the same
-    cap. (A rotation that *shrinks* ``max_size`` while live streams hold
-    permits can transiently admit ``old_limit + new_limit`` until they
-    close; TaskQ's rotation preserves ``max_size``.) Stored on
-    ``app.state.taskq_listen_budget`` (never a module-global dict) so
-    tests and apps never leak entries.
+    cap. Stored on ``app.state.taskq_listen_budget`` (never a module-global
+    dict) so tests and apps never leak entries.
+
+    Changing the limit across a live rotation is unsupported for the
+    zero-oversubscription guarantee: a replacement pool with a different
+    ``max_size`` resolves a different limit and therefore a *new* semaphore
+    while the surviving streams hold permits from the old one, transiently
+    admitting ``old_limit + new_limit`` until they close. TaskQ's own
+    rotation preserves ``max_size``; a host that swaps pools resizes them
+    only once the streams on the old one have drained.
     """
     cached: Any = getattr(state, "taskq_listen_budget", None)
     if cached is not None:
@@ -557,6 +565,7 @@ async def acquire_pool_listen_slot(
     *,
     topic: str,
     fail_fast: bool = True,
+    dedicated: bool = False,
 ) -> SlotLease | None:
     """Reserve one dedicated PG LISTEN slot from *pool*'s safe SSE budget.
 
@@ -564,10 +573,15 @@ async def acquire_pool_listen_slot(
     stubs), or when *fail_fast* is ``False`` and no LISTEN capacity is
     available (allowing callers to degrade to short-lived polling, with
     the degradation counted and warned by :func:`_degrade_to_polling`).
+    *dedicated* marks a host-supplied ``stream_pool`` (see
+    :func:`pool_listen_limit`): its whole ``max_size`` may carry LISTEN
+    connections, while the shared primary pool reserves half for page
+    renders.
+
     When *fail_fast* is ``True`` and capacity is unavailable or the pool
     is already saturated, records a rejection (reason ``pool_saturated``
-    — which a ``max_size=1`` pool that cannot spare a dedicated LISTEN
-    connection at all also maps to) and raises HTTP 503 with
+    — which a ``max_size=1`` shared pool that cannot spare a dedicated
+    LISTEN connection at all also maps to) and raises HTTP 503 with
     ``Retry-After``; a full LISTEN budget records reason ``listen_cap``.
 
     The returned lease owns both the LISTEN permit and the
@@ -575,7 +589,7 @@ async def acquire_pool_listen_slot(
     (wherever the stream's exit reaches it first) returns the permit and
     decrements the gauge exactly once.
     """
-    limit = pool_listen_limit(pool)
+    limit = pool_listen_limit(pool, dedicated=dedicated)
     if limit is None:
         return None
     if limit <= 0 or pool_is_saturated(pool):
