@@ -1273,13 +1273,17 @@ those values into the corresponding `create_router(...)` arguments and call
 `setup_admin_state`:
 
 ```python no-exec
+from taskq.web.admin import create_router, project_actor_fire_policy
+
 admin_bundle = create_router(
     pg_pool,
     schema=settings.schema_name,
     redis_client=redis_client,
     base_path="/taskq",
     rate_limit_registry=rl_registry,  # was app.state.rate_limit_registry
-    actor_fire_policies=policies,  # was app.state.actor_fire_policies
+    actor_fire_policies={
+        name: project_actor_fire_policy(ref) for name, ref in actors.items()
+    },  # was app.state.actor_fire_policies, projected from the host's actor refs
     workflow_app=wf_app,  # was app.state.workflow_app
     backend=tq.backend,
 )

@@ -22,10 +22,17 @@ import taskq.web.admin.ops as _ops_mod
 import taskq.web.admin.queues as _queues_mod
 import taskq.web.admin.sse as _sse_mod
 import taskq.web.admin.workers as _workers_mod
-from taskq.web.admin import AdminBundle, create_router, setup_admin_state
+from taskq.web.admin import (
+    ActorFirePolicy,
+    ActorFirePolicyLike,
+    AdminBundle,
+    create_router,
+    project_actor_fire_policy,
+    setup_admin_state,
+)
 from tests._import_discipline import couples_to_at_import_time, has_future_annotations
 
-from . import _StubPool
+from . import StubBackend, _StubPool
 
 #: Every module in the admin package, checked as one set so a new module is
 #: covered by adding it here rather than by remembering to write two tests.
@@ -314,6 +321,25 @@ def test_public_surface_admin_bundle() -> None:
 def test_public_surface_setup_admin_state() -> None:
     """from taskq.web.admin import setup_admin_state works after package refactor."""
     assert callable(setup_admin_state)
+
+
+def test_public_surface_actor_fire_policy() -> None:
+    """from taskq.web.admin import ActorFirePolicy works: the full fire
+    policy a host projects from its actor declarations and hands
+    ``create_router(actor_fire_policies=...)``."""
+    assert ActorFirePolicy is not None
+
+
+def test_public_surface_project_actor_fire_policy() -> None:
+    """from taskq.web.admin import project_actor_fire_policy works: the
+    canonical projection from a registered actor to its policy."""
+    assert callable(project_actor_fire_policy)
+
+
+def test_public_surface_actor_fire_policy_like() -> None:
+    """from taskq.web.admin import ActorFirePolicyLike works: the
+    structural contract legacy host policy objects satisfy."""
+    assert ActorFirePolicyLike is not None
 
 
 # ── Auto-discovery mechanism ───────────────────────────────────────────
@@ -619,3 +645,66 @@ def test_create_router_does_not_warn_for_taskq_auth_dependencies(
     warnings = [e for e in structlog_capture if e.get("event") == "admin-sse-no-session-verifier"]
     assert warnings == []
     assert bundle.session_verifier is not None
+
+
+# ── admin-ui-no-actor-fire-policies startup warning ─────────────────────
+
+
+def test_create_router_warns_when_a_backend_enables_run_now_without_fire_policies(
+    stub_pool: _StubPool,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A backend-enabled router without actor fire policies is the one
+    deployment where run-now is actually reachable yet its fires cannot see
+    the code-declared defaults: a structured startup warning names the gap
+    and the projection remedy once per router, never per request. Two
+    routers must not suppress each other's disclosure."""
+    first = create_router(stub_pool, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    second = create_router(stub_pool, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+    assert len(warnings) == 2, (
+        "each backend-enabled router must disclose its own missing mapping; "
+        f"got {len(warnings)} warnings ({[e.get('event') for e in structlog_capture]})"
+    )
+    assert all("project_actor_fire_policy" in str(e.get("remedy", "")) for e in warnings)
+    assert first.actor_fire_policies is None
+    assert second.actor_fire_policies is None
+
+
+def test_create_router_does_not_warn_without_a_backend(
+    stub_pool: _StubPool,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """No Backend means run-now is unreachable (the mutation routes answer
+    503, the schedules page hides the button), so a read-only or standalone
+    ``taskq ui serve`` mount has no gap to disclose."""
+    create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    "actor_fire_policies",
+    [
+        pytest.param({}, id="explicitly-empty-mapping"),
+        pytest.param({"cleanup": ActorFirePolicy(singleton=True)}, id="projected-mapping"),
+    ],
+)
+def test_create_router_does_not_warn_when_fire_policies_are_supplied(
+    stub_pool: _StubPool,
+    structlog_capture: list[dict[str, Any]],
+    actor_fire_policies: dict[str, ActorFirePolicy],
+) -> None:
+    """Supplying a mapping, even an explicitly empty one, is distinct from
+    omitting it: the startup warning belongs to the ``None`` case, while the
+    run-now path discloses any actor missing from an empty mapping."""
+    create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        backend=StubBackend(),
+        actor_fire_policies=actor_fire_policies,
+    )
+
+    warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
+    assert warnings == []

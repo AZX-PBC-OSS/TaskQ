@@ -22,6 +22,8 @@ import taskq.events
 # -- New exports --
 
 _NEW_EXPORTS = [
+    "ActorFirePolicy",
+    "ActorFirePolicyLike",
     "Backend",
     "Clock",
     "DeadLetterEntry",
@@ -45,6 +47,7 @@ _NEW_EXPORTS = [
     "TERMINAL_STATUSES",
     "TaskQSettings",
     "WorkerSettings",
+    "project_actor_fire_policy",
 ]
 
 

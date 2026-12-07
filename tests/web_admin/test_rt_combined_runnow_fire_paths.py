@@ -44,6 +44,7 @@ from taskq.testing.actor import EmptyPayload
 from taskq.web.admin import create_router, setup_admin_state
 
 from . import StubBackend, StubConnection, StubPool, StubRecord, _stub_job_row
+from ._fixtures import legacy_wired_admin_app
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -199,10 +200,12 @@ def test_run_now_non_singleton_actor_stamps_no_flag(
 
 def test_run_now_unknown_policy_host_still_enqueues(
     monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
 ) -> None:
-    """A host that supplies no fire-policy mapping (a standalone admin
-    process) keeps the documented residual: no flag, no refusal. Its stored
-    zero result TTL remains an immediate-expiry instruction, not NULL."""
+    """A host that supplies no fire-policy mapping (the registry-less
+    residual on a backend-enabled router) keeps the documented behaviour: no
+    flag, no refusal. Its stored zero result TTL remains an
+    immediate-expiry instruction, not NULL."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     schedule_row, actor_config_row = _run_now_rows(max_pending=2, result_ttl=0.0)
     conn = StubConnection()
@@ -217,6 +220,9 @@ def test_run_now_unknown_policy_host_still_enqueues(
     assert "singleton" not in backend.enqueue_calls[0].metadata
     assert backend.enqueue_calls[0].max_pending == 2
     assert backend.enqueue_calls[0].result_ttl == timedelta(0)
+    assert not [
+        e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"
+    ], "the normal setup path already emitted its router-level startup warning"
 
 
 def _declared_cleanup_actor() -> ActorRef[EmptyPayload, None]:
@@ -316,6 +322,213 @@ def test_run_now_accepts_the_existing_singleton_and_capacity_policy_shape(
     assert enqueued.priority == 0
     assert enqueued.start_to_close is None
     assert enqueued.schedule_to_close_interval is None
+
+
+@pytest.mark.parametrize(
+    "fire_policies",
+    [
+        pytest.param({}, id="empty-mapping"),
+        pytest.param(
+            {"some_other_actor": ActorFirePolicy(singleton=True)}, id="unrelated-actor-only"
+        ),
+    ],
+)
+def test_run_now_missing_actor_in_policy_mapping_warns_once_and_still_enqueues(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+    fire_policies: dict[str, ActorFirePolicy],
+) -> None:
+    """A supplied mapping that omits this actor is a per-actor gap the
+    stored row cannot cover: exactly one ``schedule-run-missing-fire-policy``
+    event per (router, actor) discloses it while the fire still lands on the
+    stored row alone -- a re-trigger must not re-log the same disclosure."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows()
+    conn = StubConnection()
+    # Four scripted rows: two fetchrows per run-now, two run-nows below.
+    conn.fetchrow = _scripted_fetchrow(  # type: ignore[method-assign]
+        [schedule_row, actor_config_row, schedule_row, actor_config_row]
+    )
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies=fire_policies,
+    )
+    token = _get_csrf_token(client)
+
+    first = client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
+    )
+    assert first.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
+    assert "singleton" not in backend.enqueue_calls[0].metadata, (
+        "an actor missing from the mapping gets no singleton stamp, exactly "
+        "the gap the warning discloses"
+    )
+
+    second = client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
+    )
+    assert second.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
+    assert len(events) == 1, "the same (router, actor) gap warns once, not per request"
+    assert events[0].get("actor") == "cleanup"
+    assert len(backend.enqueue_calls) == 2, "the fire proceeds either way"
+
+
+def test_run_now_legacy_manual_backend_without_policies_discloses_the_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """Legacy manual wiring can supply the Backend only as
+    ``app.state.backend``. The factory cannot see that fallback at startup,
+    so the first run-now must disclose the absent policy mapping rather than
+    silently enqueueing without the declaration's fire defaults."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows()
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    app, _bundle = legacy_wired_admin_app(_ScriptedPool(conn), schema="taskq", base_path="/legacy")
+    # The old host wired the Backend directly into state; create_router saw
+    # no backend argument and therefore could not emit its startup warning.
+    app.state.backend = backend
+    client = TestClient(app)
+    client.get("/legacy/queues")
+    token = client.cookies.get("taskq_csrf_token") or ""
+
+    resp = client.post(
+        f"/legacy/schedules/{new_uuid()}/run",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
+    assert len(events) == 1
+    assert events[0].get("actor") == "cleanup"
+
+
+def test_run_now_legacy_policy_object_warns_once_naming_the_defaulted_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A legacy two-field policy object keeps working (its singleton and
+    capacity behavior intact, the newer fields at their enqueue defaults),
+    but the silent fallback is disclosed: one
+    ``schedule-run-legacy-fire-policy`` event naming the defaulted fields."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows(max_pending=None)
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow(  # type: ignore[method-assign]
+        [schedule_row, actor_config_row, schedule_row, actor_config_row]
+    )
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies={"cleanup": _SingletonCapacityPolicy(singleton=True, max_pending=6)},
+    )
+    token = _get_csrf_token(client)
+
+    first = client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
+    )
+    assert first.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert backend.enqueue_calls[0].max_pending == 6
+    assert backend.enqueue_calls[0].metadata.get("singleton") is True
+
+    second = client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
+    )
+    assert second.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-legacy-fire-policy"]
+    assert len(events) == 1, "the same (router, actor) legacy policy warns once"
+    assert sorted(events[0].get("defaulted_fields", [])) == [
+        "priority",
+        "schedule_to_close_interval",
+        "start_to_close",
+    ]
+
+
+def test_run_now_full_policy_with_default_values_emits_no_policy_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A full ``ActorFirePolicy`` reports no missing fields whatever its
+    values: ``priority=0`` and ``None`` deadlines are declared defaults, not
+    silent fallbacks, so the run-now path emits no policy disclosure."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows()
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies={"cleanup": ActorFirePolicy(priority=0)},
+    )
+
+    resp = client.post(
+        f"/schedules/{new_uuid()}/run",
+        data={"csrf_token": _get_csrf_token(client)},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.enqueue_calls) == 1
+    policy_events = [
+        e
+        for e in structlog_capture
+        if e.get("event") in {"schedule-run-missing-fire-policy", "schedule-run-legacy-fire-policy"}
+    ]
+    assert policy_events == []
+
+
+def test_two_routers_keep_independent_run_now_warn_once_state(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """The warn-once state is per router, never module-global: two routers
+    in one process each disclose the same missing actor once -- the second
+    router's disclosure must not be silenced by the first router's, nor may
+    one router's second fire re-log its own."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows()
+    conn_a = StubConnection()
+    conn_a.fetchrow = _scripted_fetchrow(  # type: ignore[method-assign]
+        [schedule_row, actor_config_row, schedule_row, actor_config_row]
+    )
+    conn_b = StubConnection()
+    conn_b.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    client_a = _make_app(
+        _ScriptedPool(conn_a),
+        backend=StubBackend(job_row=_stub_job_row(new_uuid())),
+        actor_fire_policies={"some_other_actor": ActorFirePolicy()},
+    )
+    client_b = _make_app(
+        _ScriptedPool(conn_b),
+        backend=StubBackend(job_row=_stub_job_row(new_uuid())),
+        actor_fire_policies={"some_other_actor": ActorFirePolicy()},
+    )
+
+    for client in (client_a, client_a, client_b):
+        resp = client.post(
+            f"/schedules/{new_uuid()}/run",
+            data={"csrf_token": _get_csrf_token(client)},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
+    assert len(events) == 2, (
+        "one disclosure per router: router A's second fire is silent, router "
+        "B's first fire is not swallowed by router A's state"
+    )
 
 
 def test_run_now_request_never_imports_the_worker(

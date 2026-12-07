@@ -3,6 +3,7 @@
 Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
 
+from taskq._fire_policy import ActorFirePolicy, ActorFirePolicyLike, project_actor_fire_policy
 from taskq.web.admin._factory import (
     AdminBundle,
     create_router,
@@ -18,6 +19,8 @@ from taskq.web.admin._factory import (
 )
 
 __all__ = [
+    "ActorFirePolicy",
+    "ActorFirePolicyLike",
     "AdminBundle",
     "create_router",
     "get_base_path",
@@ -28,5 +31,6 @@ __all__ = [
     "get_settings",
     "get_templates",
     "get_workflow_app",
+    "project_actor_fire_policy",
     "setup_admin_state",
 ]

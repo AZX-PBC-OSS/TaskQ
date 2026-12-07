@@ -7,11 +7,13 @@ A cron tick and an Admin run-now enqueue on an actor's behalf long after the
 ``actor_config`` row plus the actor's declared fire defaults into the args the
 client path would have built.
 
-Precedence: the stored row is authoritative for everything an operator can
-set (queue, attempts, retry kind and curve, ``max_pending``, ``result_ttl``);
-the registry policy supplies the fields only the declaration carries
-(``singleton``, the ``max_pending`` fallback, ``priority``, ``start_to_close``
-and the indefinite ``retry.time_budget`` interval).
+Precedence: the stored row is authoritative for the fields the stored-row
+protocol owns (the operator's ``queue`` and ``max_pending`` overrides,
+the capacity-owned ``result_ttl``, the boot-re-synced ``max_attempts`` and
+retry kind, and the first-registration retry curve); the registry policy
+supplies the fields only the declaration carries (``singleton``, the ``max_pending`` fallback,
+``priority``, ``start_to_close`` and the indefinite ``retry.time_budget``
+interval).
 
 It deliberately sits outside :mod:`taskq.worker` so the Admin package can
 import it without importing the worker (the boundary
@@ -19,7 +21,7 @@ import it without importing the worker (the boundary
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
@@ -121,12 +123,14 @@ def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
 class ActorFireConfig:
     """The stored ``actor_config`` values a server-side fire inherits.
 
-    Authoritative over the registry policy for every field an operator can
-    set: the queue, the attempt ceiling and retry kind, the stored
-    ``max_pending`` cap, the declared retry curve and ``result_ttl``.  NULL
-    curve columns are rows predating migration 01.00.18 and keep the enqueue
-    defaults (see :func:`_fire_default_curve`); a NULL stored ``max_pending``
-    leaves the registry literal standing.
+    Authoritative over the registry policy for the stored-row protocol's own
+    fields: the operator-owned ``queue`` and ``max_pending`` cap,
+    ``result_ttl`` (operator-owned unless ``capacity_owner="code"``), the
+    boot-re-synced attempt ceiling and retry kind, and the first-registration
+    retry curve.  NULL curve columns are rows
+    predating migration 01.00.18 and keep the enqueue defaults (see
+    :func:`_fire_default_curve`); a NULL stored ``max_pending`` leaves the
+    registry literal standing.
     """
 
     queue: str
@@ -155,6 +159,19 @@ def resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
     return stored if stored is not None else literal
 
 
+def missing_fire_policy_fields(policy: ActorFirePolicyLike) -> tuple[str, ...]:
+    """The fire-contract attributes *policy* does not carry, by name.
+
+    Derived from :class:`ActorFirePolicy`'s own field list, so a field added
+    there cannot drift out of this report.  A full ``ActorFirePolicy``
+    reports none whatever its values; the legacy two-field host shape
+    (``singleton`` and ``max_pending`` only) reports the names
+    :func:`build_fire_enqueue_args` silently left at their enqueue defaults,
+    so a caller can disclose that fallback instead of leaving it invisible.
+    """
+    return tuple(field.name for field in fields(ActorFirePolicy) if not hasattr(policy, field.name))
+
+
 def build_fire_enqueue_args(
     *,
     actor: str,
@@ -171,9 +188,13 @@ def build_fire_enqueue_args(
 
     *scheduled_at* ``None`` means immediate (the server stamps the row and
     decides its status); the DST ``allof`` twin passes its own future
-    instant.  *metadata* is the caller's provenance (``cron_schedule_id``)
-    copied, with the policy's singleton flag added, so the caller's dict is
-    never aliased into the row.
+    instant, and a caller that pre-schedules a future fire this way must
+    extend ``schedule_to_close_interval`` by the lead wait from its own
+    server clock first — the enqueue SQL anchors the interval to the
+    INSERT clock, so an unextended budget on a far-future twin expires
+    before the twin is ever due.  *metadata* is the caller's provenance
+    (``cron_schedule_id``) copied, with the policy's singleton flag added,
+    so the caller's dict is never aliased into the row.
     """
     defaults = _fire_default_curve()
     stamped_metadata: dict[str, object] = dict(metadata)

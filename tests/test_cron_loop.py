@@ -639,10 +639,11 @@ async def test_cron_fire_distinguishes_missing_and_zero_result_ttl(
 async def test_allof_twin_inherits_complete_fire_defaults_with_unaliased_metadata() -> None:
     """The DST ``allof`` twin is derived from the primary's args, not built
     by a second hand-written constructor: both occurrences of a repeated
-    hour carry the identical fire contract (retry curve, priority,
-    timeouts, result TTL), differ only in id and instant, and own distinct
-    metadata dicts, a shared one would let either row's later mutation
-    rewrite the other before the batch binds them."""
+    hour share the inherited fire contract (retry curve, priority,
+    timeouts, result TTL), with distinct ids, instants and metadata dicts.
+    The twin's deadline interval additionally spans its lead wait. Shared
+    metadata would let either row's later mutation rewrite the other before
+    the batch binds them."""
     overlap_fire = datetime(2025, 11, 2, 5, 0, tzinfo=UTC)  # 01:00 EDT, before the repeat
     row = _make_schedule_row(
         actor="allof_actor",
@@ -705,18 +706,100 @@ async def test_allof_twin_inherits_complete_fire_defaults_with_unaliased_metadat
         "priority",
         "max_pending",
         "start_to_close",
-        "schedule_to_close_interval",
         "result_ttl",
         "identity_key",
     ):
         assert getattr(primary, field_name) == getattr(twin, field_name), (
             f"the twin dropped the primary's {field_name}"
         )
+    # The one field that legitimately differs: the twin's deadline budget is
+    # extended by its lead wait from the tick's server clock, so it stays
+    # viable until its own due instant plus the inherited budget.
+    declared_interval = primary.schedule_to_close_interval
+    assert declared_interval is not None
+    assert twin.scheduled_at is not None
+    twin_wait = max(timedelta(0), twin.scheduled_at - overlap_fire)
+    assert twin.schedule_to_close_interval == declared_interval + twin_wait
     assert primary.metadata == twin.metadata
     assert primary.metadata is not twin.metadata, (
         "the twin must own its metadata dict, not alias the primary's"
     )
     assert primary.metadata["cron_schedule_id"] == str(row["id"])
+
+
+async def test_allof_twin_deadline_anchors_to_its_due_instant_and_survives_lead_time_sweep() -> (
+    None
+):
+    """A pre-scheduled DST ``allof`` twin whose actor declares a
+    ``schedule_to_close_interval`` shorter than the lead time to its due
+    instant must remain viable until its own due instant plus that budget.
+
+    Anchoring the twin's deadline directly to the tick's enqueue clock lets
+    ``deadline_sweep`` fail the twin with ``DeadlineExceeded`` before it is
+    even due to run.
+    """
+    tick_instant = datetime(2025, 11, 1, 5, 30, tzinfo=UTC)  # 01:30 EDT, day before fall-back
+    twin_instant = datetime(2025, 11, 2, 6, 30, tzinfo=UTC)  # next day's second 01:30 (EST)
+    budget = timedelta(hours=2)
+
+    row = _make_schedule_row(
+        actor="allof_actor",
+        cron_expr="30 1 * * *",
+        timezone="America/New_York",
+        dst_strategy="allof",
+        next_fire_at=tick_instant,
+    )
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[_make_actor_config_row(actor="allof_actor", retry_kind="indefinite")],
+        server_now=tick_instant,
+    )
+    clock = FakeClock(tick_instant)
+    backend = _CapturingEnqueueBackend(clock=clock)
+
+    fired = await _tick(
+        conn,
+        _cron_settings(),
+        backend,
+        actor_policies={
+            "allof_actor": ActorFirePolicy(
+                schedule_to_close_interval=budget,
+            )
+        },
+    )
+
+    assert fired == 1
+    assert len(backend.enqueued_args) == 2, "'allof' owes both occurrences of the fall-back hour"
+    primary_args, twin_args = backend.enqueued_args
+    primary = await backend.get(primary_args.id)
+    twin = await backend.get(twin_args.id)
+    assert primary is not None
+    assert twin is not None
+    assert primary.schedule_to_close == tick_instant + budget
+    assert twin.scheduled_at.astimezone(UTC) == twin_instant
+    assert twin.status == "scheduled"
+    assert twin.schedule_to_close == twin_instant + budget
+
+    # Advancing past the primary's 2-hour budget up to just before the twin's
+    # due instant must leave the pre-scheduled twin intact under the deadline
+    # sweep (only the unclaimed primary expires).
+    clock.move_to(twin_instant - timedelta(minutes=1))
+    await backend.deadline_sweep(batch_size=10)
+
+    twin_before_due = await backend.get(twin.id)
+    assert twin_before_due is not None
+    assert twin_before_due.status == "scheduled"
+    assert twin_before_due.error_class is None
+
+    # Once the twin's own budget after its due instant lapses, the sweep must
+    # enforce the inherited deadline rather than leaving the twin unbounded.
+    clock.move_to(twin_instant + budget + timedelta(seconds=1))
+    await backend.deadline_sweep(batch_size=10)
+
+    twin_after_budget = await backend.get(twin.id)
+    assert twin_after_budget is not None
+    assert twin_after_budget.status == "failed"
+    assert twin_after_budget.error_class == "DeadlineExceeded"
 
 
 # ── cron fire events carry the firing worker's id ──────────────────────

@@ -309,9 +309,12 @@ async def reindex_bucket(payload: Payload) -> None: ...
   Server-side fires inherit the declared value: cron fires (DST `allof` twins included) and a
   registry-wired admin "run now" carry the per-actor `start_to_close` and the `kind="indefinite"`
   budget's `schedule_to_close_interval` exactly like a client enqueue. The one residual: a
-  standalone admin process (no registry passed to `create_router(actor_fire_policies=...)`, see
+  backend-enabled embedded admin router mounted without `actor_fire_policies` (see
   [admin-ui.md](admin-ui.md)) cannot know the code declaration, so its run-now fires are the one
-  path that falls through to the fleet-wide default.
+  path that falls through to the fleet-wide default — the standalone `taskq ui serve` never
+  reaches it (no Backend, run-now answers 503), and the registry-less router announces the gap
+  at startup (`admin-ui-no-actor-fire-policies`), or on the actor's first run-now when legacy
+  manual wiring supplies only `app.state.backend`.
 - **A timed-out attempt consumes budget.** `attempt` is incremented at dispatch, so a
   `start_to_close` timeout counts against `max_attempts` exactly like a raised exception.
 - **Sync actors are not stopped by `start_to_close`.** `def` actors run via `asyncio.to_thread`;
@@ -1121,8 +1124,9 @@ every trigger, not just one.
   `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` flag — the same
   values a client enqueue stamps, DST `allof` twins included. Admin "run now" builds its fire
   from the same projection when the admin process is wired with the actor registry
-  (`create_router(actor_fire_policies=...)`); standalone (no registry) it inherits the stored
-  row only. See [cron.md](cron.md#singleton-and-max_pending-interaction) and
+  (`create_router(actor_fire_policies=...)`); a backend-enabled router without the registry
+  inherits the stored row only (the standalone `taskq ui serve` never serves run-now — no
+  Backend, the endpoint answers 503). See [cron.md](cron.md#singleton-and-max_pending-interaction) and
   [admin-ui.md](admin-ui.md).
 - **Cron fires on schedule regardless of the previous fire.** A cron actor slower than its
   cadence piles up overlapping runs. Overlap suppression options:
@@ -1766,8 +1770,9 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
       assigned to latency-sensitive actors
 - [ ] **Cron**: every schedule registered by this deploy still intended; actors have
       `start_to_close` (cron fires and registry-wired run-now carry the declared value; a
-      standalone admin process without the registry falls back to the fleet-wide
-      `TASKQ_DEFAULT_START_TO_CLOSE`); overlap strategy chosen with its
+      backend-enabled admin router mounted without the registry falls back to the fleet-wide
+      `TASKQ_DEFAULT_START_TO_CLOSE` and logs `admin-ui-no-actor-fire-policies` at startup);
+      overlap strategy chosen with its
       trap understood
       ([§5: Cron](#cron-and-scheduled-workloads))
 - [ ] **Connection budget**: computed for the target fleet size against `max_connections`

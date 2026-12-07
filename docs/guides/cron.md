@@ -581,11 +581,19 @@ flag) and the same `max_pending` cap. The projection goes further — every fire
 supplies `priority`, `start_to_close`, and the `kind="indefinite"` budget's
 `schedule_to_close_interval` — the same values a client enqueue stamps — while the
 stored `actor_config` row is authoritative for the queue, `max_attempts`, retry kind
-and curve, and `result_ttl`. Those stored fields are the operator's row, not the
-declaration a client enqueue stamps: a queue move (`taskq actor-config move-queue`)
-or an operator-set `result_ttl` (`taskq actor-config set --result-ttl`) makes fires
-differ from client enqueues by exactly that override for as long as it holds (the
-stored-row protocol: [workers.md](workers.md#actorconfig-sync)). A schedule whose actor is blocked is
+and curve, and `result_ttl`. Those stored fields are not one undifferentiated
+operator's row: they follow the stored-row protocol's three ownership families
+([workers.md](workers.md#actorconfig-sync)). The queue, `max_pending`, `max_concurrent`, and
+`result_ttl` are operator-owned once seeded — a queue move
+(`taskq actor-config move-queue`) or an operator-set `result_ttl`
+(`taskq actor-config set --result-ttl`) makes fires differ from client enqueues by
+exactly that override for as long as it holds, and `max_concurrent` and `result_ttl`
+switch to code-owned on every boot only for an actor that declares
+`capacity_owner="code"`. `max_attempts` and the retry kind are code-owned and re-synced
+from the declaration on every worker boot — a changed literal deploys by code, visible
+as `actor-config-retry-contract-change`. The four retry-curve columns (`retry_base`,
+`retry_cap`, `retry_backoff`, `retry_jitter`) are seeded at first registration only,
+with neither a boot re-sync nor a CLI tuning surface. A schedule whose actor is blocked is
 **suppressed**, not failed:
 
 - A singleton actor with an active job suppresses the slot. Watch for the
@@ -645,13 +653,18 @@ run-now bypass. When the admin process is wired with the actor registry
 (`create_router(..., actor_fire_policies=...)`, the same mapping the tick gets), the fire
 carries the declaration's `priority`, `start_to_close`, and
 `schedule_to_close_interval`, stamps `metadata["singleton"]` like every other fire, and a
-collision with a live singleton job redirects naming it. The standalone residual: an admin
-process with no registry cannot know the code declaration, so its run-now fires use the
-stored row alone — no priority, no declared timeouts, and no singleton stamp (such a fire
-can run alongside an active singleton blocker; see
-[admin-ui.md](admin-ui.md#post-adminschedulesschedule_idrun)). An actor capped only by its
+collision with a live singleton job redirects naming it. The registry-less residual: a
+backend-enabled embedded host that passes no mapping — the one deployment where run-now is
+actually reachable without the registry, since the standalone `taskq ui serve` configures no
+Backend and its run-now always answers 503 — cannot know the code declaration, so its
+run-now fires use the stored row alone: no priority, no declared timeouts, and no singleton
+stamp (such a fire can run alongside an active singleton blocker; see
+[admin-ui.md](admin-ui.md#post-adminschedulesschedule_idrun)). A router whose Backend was
+passed to `create_router` announces the gap at startup
+(`admin-ui-no-actor-fire-policies`); legacy manual `app.state.backend` wiring discloses it
+on the actor's first run-now instead. An actor capped only by its
 registry literal (no stored `actor_config.max_pending`) is likewise invisible to a
-standalone admin process; the tick and client paths enforce that literal. Run-now never
+registry-less admin process; the tick and client paths enforce that literal. Run-now never
 advances `next_fire_at` — the schedule's next regular fire still happens as scheduled. The job does
 carry the schedule's `cron_schedule_id` provenance stamp, the same key the tick stamps: the
 allof twin-coverage walk (see "When a fire lands inside a repeated hour") reads it to scope

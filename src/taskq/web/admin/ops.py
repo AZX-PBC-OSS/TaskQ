@@ -11,11 +11,16 @@ from uuid import UUID
 import asyncpg
 import structlog
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
-from taskq._fire_policy import ActorFireConfig, ActorFirePolicyLike, build_fire_enqueue_args
+from taskq._fire_policy import (
+    ActorFireConfig,
+    ActorFirePolicyLike,
+    build_fire_enqueue_args,
+    missing_fire_policy_fields,
+)
 from taskq.backend._protocol import (
     Backend,
     JobId,
@@ -273,6 +278,15 @@ async def _fetch_redis_rl_state(
 def register(router: APIRouter) -> None:
     """Attach schedules, rate-limits, and reservations routes to *router*."""
 
+    # Per-router run-now fire-policy disclosures: each (kind, actor) pair
+    # warns once for this router, never per request, so an operator
+    # re-triggering a schedule never re-logs the same gap. Router-scoped
+    # closure state, never module state: two routers in one process keep
+    # independent disclosures. Bounded by construction -- both entries for
+    # a given actor require an actor_config row the handler already
+    # fetched.
+    fire_policy_gaps_warned: set[tuple[str, str]] = set()
+
     @router.get("/schedules", response_class=HTMLResponse)
     async def schedules_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         error: str | None = None,
@@ -471,6 +485,7 @@ def register(router: APIRouter) -> None:
     @router.post("/schedules/{schedule_id}/run")
     async def schedule_run_now(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         schedule_id: UUID,
+        request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
         pool: BoundedPool = Depends(get_admin_pool),
@@ -558,8 +573,56 @@ def register(router: APIRouter) -> None:
             # The neutral builder the cron tick uses: same stored-row
             # precedence, same declared fire defaults, so the two
             # server-side fire paths cannot drift. Without the policy
-            # mapping (a standalone admin process) the fire uses the stored
-            # row alone -- the residual is real and disclosed, never guessed.
+            # mapping the fire uses the stored row alone. A normal
+            # setup_admin_state call publishes the namespaced None and the
+            # factory's startup warning owns that disclosure. Legacy manual
+            # wiring has no namespaced key and can supply its Backend only
+            # through app.state.backend, which the factory cannot see; its
+            # first fire for the actor must disclose the gap here instead.
+            policy = fire_policies.get(actor) if fire_policies is not None else None
+            if policy is None:
+                mapping_otherwise_unannounced = fire_policies is not None or not hasattr(
+                    request.app.state, "taskq_actor_fire_policies"
+                )
+                if (
+                    mapping_otherwise_unannounced
+                    and ("missing-policy", actor) not in fire_policy_gaps_warned
+                ):
+                    fire_policy_gaps_warned.add(("missing-policy", actor))
+                    logger.warning(
+                        "schedule-run-missing-fire-policy",
+                        actor=_log_safe_text(actor),
+                        detail=(
+                            "no fire policy is available for this actor (the "
+                            "router's actor_fire_policies mapping is absent "
+                            "or omits it), so the run-now fire uses the "
+                            "stored actor_config row alone: no declared "
+                            "singleton stamp, priority, or timeouts"
+                        ),
+                        remedy=(
+                            "project the actor's declaration into the "
+                            "mapping: create_router(actor_fire_policies=...)"
+                        ),
+                    )
+            else:
+                defaulted_fields = missing_fire_policy_fields(policy)
+                if defaulted_fields and ("legacy-policy", actor) not in fire_policy_gaps_warned:
+                    fire_policy_gaps_warned.add(("legacy-policy", actor))
+                    logger.warning(
+                        "schedule-run-legacy-fire-policy",
+                        actor=_log_safe_text(actor),
+                        defaulted_fields=list(defaulted_fields),
+                        detail=(
+                            "the supplied policy object omits these "
+                            "fields; the fire keeps the enqueue "
+                            "defaults for them"
+                        ),
+                        remedy=(
+                            "project a full policy for the actor "
+                            "(project_actor_fire_policy) so every "
+                            "declared field reaches the fire"
+                        ),
+                    )
             args = build_fire_enqueue_args(
                 actor=actor,
                 payload=payload,
@@ -574,7 +637,7 @@ def register(router: APIRouter) -> None:
                     retry_jitter=ac_row["retry_jitter"],
                     result_ttl_seconds=ac_row["result_ttl"],
                 ),
-                policy=fire_policies.get(actor) if fire_policies else None,
+                policy=policy,
                 # Why: "run now" is immediate, the server stamps and
                 # decides, immune to app<->DB clock skew.
                 scheduled_at=None,

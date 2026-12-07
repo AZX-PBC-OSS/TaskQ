@@ -73,10 +73,10 @@ from taskq.worker._transient import TRANSIENT_PG_ERRORS
 log: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
-# ``ActorFirePolicy`` (re-exported for the worker modules and callers that
-# name it here) and the fire-default resolution now live in the neutral
-# ``taskq._fire_policy`` module, which the Admin run-now path can import
-# without importing the worker.
+# ``ActorFirePolicy`` is re-exported for worker modules and callers that name
+# it here. The shared fire-default resolution lives in neutral
+# ``taskq._fire_policy``, which the Admin run-now path imports without
+# importing the worker.
 
 
 @dataclass(frozen=True, slots=True)
@@ -2138,17 +2138,30 @@ async def _plan_fire(
                 deferred_at=next_fires[1].isoformat(),
             )
         else:
+            # The twin's budget must span its lead wait: the enqueue SQL
+            # anchors schedule_to_close_interval to the INSERT clock, so a
+            # twin due 25h out with a 2h budget would be born already
+            # expired and swept to DeadlineExceeded before its own due
+            # instant. Extending the interval by the wait from the tick's
+            # own server clock re-anchors the budget to the twin's due
+            # instant (clock_timestamp() >= server_now inside this
+            # transaction); the clamp keeps an overdue catch-up twin's full
+            # budget anchored to the INSERT clock instead.
+            twin_interval = enqueue_args[0].schedule_to_close_interval
+            if twin_interval is not None:
+                twin_interval += max(timedelta(0), next_fires[1] - server_now)
             enqueue_args.append(
                 # The twin inherits the primary's complete fire contract
                 # (retry curve, priority, timeouts, result TTL, singleton
                 # flag) from one builder instead of a second hand-written
-                # constructor; only its identity, instant and metadata
-                # differ. The dict copy keeps the two rows' metadata
-                # unaliased.
+                # constructor; only its identity, instant, metadata and
+                # deadline wait differ. The dict copy keeps the two rows'
+                # metadata unaliased.
                 replace(
                     enqueue_args[0],
                     id=new_job_id(),
                     scheduled_at=next_fires[1],
+                    schedule_to_close_interval=twin_interval,
                     metadata=dict(enqueue_args[0].metadata),
                 )
             )

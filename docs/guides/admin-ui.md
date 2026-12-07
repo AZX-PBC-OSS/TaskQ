@@ -501,11 +501,11 @@ The Job State section's **Locked By Worker** value and each attempt row's **Work
 
 ### `POST /admin/jobs/{job_id}/cancel`
 
-Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured on `app.state.taskq_backend` — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
+Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
 
 ### `POST /admin/jobs/{job_id}/retry`
 
-Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **already has a `redriven` dead-letter episode** (a redrive from this page, the CLI or `JobsClient` cloned the source and that clone is the re-run; re-pending the source as well would execute the same work twice — the source stays terminal and no `job.retry` audit row is written), **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
+Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **already has a `redriven` dead-letter episode** (a redrive from this page, the CLI or `JobsClient` cloned the source and that clone is the re-run; re-pending the source as well would execute the same work twice — the source stays terminal and no `job.retry` audit row is written), **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
 
 ### `GET /admin/jobs/count`
 
@@ -597,24 +597,35 @@ Advances `next_fire_at` to the next computed fire time after the current one. Re
 
 ### `POST /admin/schedules/{schedule_id}/run`
 
-Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, `retry_kind`, the retry curve, the stored `max_pending` cap, and `result_ttl`. When the router is wired with the actor registry (`actor_fire_policies`, the table row under [`create_router()`](#create_router-embedding-in-your-own-fastapi-app)), the fire also carries the declaration's `priority`, `start_to_close`, the `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` stamp — the same projection a cron fire builds (see the warning below). Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured on `app.state.taskq_backend` — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
+Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, `retry_kind`, the retry curve, the stored `max_pending` cap, and `result_ttl`. When the router is wired with the actor registry (`actor_fire_policies`, the table row under [`create_router()`](#create_router-embedding-in-your-own-fastapi-app)), the fire also carries the declaration's `priority`, `start_to_close`, the `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` stamp — the same projection a cron fire builds (see the warning below). Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
 
 `unique_for` and `unique_states` stay outside this fire projection, so run-now does not perform identity-key deduplication. The [`unique_for` single-enqueue boundary](cron.md#identity_key-on-demand-dedup-against-cron-fires) is unchanged: an on-demand single enqueue can dedup against a recent cron fire, but the cron tick's bulk dispatch does not dedup in the reverse direction.
 
 !!! warning "Fire defaults need the actor registry in the admin process"
     The stored `actor_config` row cannot carry code-declared actor fields, so the run-now fire
-    path cannot know them from the database alone. Pass the worker's fire-policy mapping to
-    `create_router(..., actor_fire_policies=...)` (the same mapping the cron tick uses)
-    whenever the admin app is mounted in a process that has the actor registry: with it,
-    run-now fires carry the declaration's `priority`, `start_to_close`, and
-    `schedule_to_close_interval`, stamp `metadata["singleton"]` exactly like client and cron
-    fires, and resolve the stored-vs-registry `max_pending` cap by the same rule; a fire that
-    collides with a live singleton job redirects naming the collision. Without it (a standalone
-    admin process with no registry), a run-now fire uses the stored row alone: no priority, no
-    declared timeouts, and no singleton stamp — the row is invisible to the
-    `jobs_singleton_uniq` index and to later singleton preflights for the actor's lifetime, so
-    the "at most one active job" contract is not enforced on that fire. Prefer disabling run-now
-    in a standalone admin process when any scheduled actor is singleton.
+    path cannot know them from the database alone. Pass the host's fire-policy mapping to
+    `create_router(..., actor_fire_policies=...)` (the same mapping the cron tick uses; build
+    it with `project_actor_fire_policy`) whenever the admin app is mounted in a process that
+    has the actor registry: with it, run-now fires carry the declaration's `priority`,
+    `start_to_close`, and `schedule_to_close_interval`, stamp `metadata["singleton"]`
+    exactly like client and cron fires, and resolve the stored-vs-registry `max_pending` cap
+    by the same rule; a fire that collides with a live singleton job redirects naming the
+    collision. Without it — the deployment actually exposed here is a backend-enabled
+    embedded host, since the standalone `taskq ui serve` configures no Backend and its
+    run-now always answers `503` — a run-now fire uses the stored row alone: no priority, no
+    declared timeouts, and no singleton stamp, so the row is invisible to the
+    `jobs_singleton_uniq` index and to later singleton preflights for the actor's lifetime,
+    and the "at most one active job" contract is not enforced on that fire. When the Backend
+    is passed to `create_router`, a router mounted without the mapping announces the gap once
+    at startup (`admin-ui-no-actor-fire-policies`); legacy manual wiring that supplies only
+    `app.state.backend` instead discloses it on the first run-now for the actor. A mapping
+    that omits one actor, or carries a
+    legacy two-field policy object for it, discloses that per actor on run-now
+    (`schedule-run-missing-fire-policy` / `schedule-run-legacy-fire-policy`) naming the
+    defaulted fields. If you cannot wire the registry on a host whose scheduled actors
+    include a singleton, disable that deployment's Admin mutations
+    (`TASKQ_ADMIN_ACTIONS_ENABLED=false` — which disables every Admin mutation, run-now
+    among them, not run-now alone).
 
 !!! warning "Per-process cooldown, not distributed"
     The run-now cooldown is tracked in-process (`asyncio` loop time), not in
@@ -1069,7 +1080,7 @@ or endpoint reads 200, never 405.
 If you have an existing FastAPI application, you can mount the admin router directly instead of running `taskq ui serve`.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq.web.admin import create_router
+from taskq.web.admin import create_router, project_actor_fire_policy
 
 bundle = create_router(
     pg_pool,
@@ -1078,7 +1089,9 @@ bundle = create_router(
     auth_dependency=None,  # pass a FastAPI dependency callable to protect all routes
     base_path="/admin",
     backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
-    actor_fire_policies=None,  # pass {actor name: its declared fire defaults} so run-now inherits them (see the table below)
+    actor_fire_policies={
+        name: project_actor_fire_policy(ref) for name, ref in actors.items()
+    },  # run-now inherits each declared actor's fire defaults
     include_in_schema=False,  # default: keep admin HTML/SSE/progress routes out of host /openapi.json
     redirect_bare_prefix=False,  # set True when mounting ahead of an SPA catch-all (/{full_path:path})
 )
@@ -1093,7 +1106,7 @@ bundle = create_router(
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). The read pages, including `/dead-letters`, still render: they read through the shared read-only PostgreSQL adapter over `pg_pool`, which implements only the three reads those pages use. Pass an explicit Backend to enable the mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
-| `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to any object carrying that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the standalone-admin residual described on the run-now endpoint above. |
+| `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin `/sse/{topic}` streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |

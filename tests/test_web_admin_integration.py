@@ -1735,15 +1735,17 @@ async def test_run_now_preserves_actor_fire_defaults_when_policy_wired(
 async def test_run_now_without_registry_uses_only_stored_defaults(
     pool: asyncpg.Pool, conn: asyncpg.Connection
 ) -> None:
-    """A standalone admin process (``actor_fire_policies=None``) has only the
-    stored ``actor_config`` row to go on: the fire uses it faithfully and
-    invents none of the code-only defaults -- no priority, no deadlines, no
-    singleton stamp -- rather than guessing values only the declaration knows.
+    """A registry-less host (``actor_fire_policies=None`` on a
+    backend-enabled router -- the deployment the run-now residual actually
+    describes) has only the stored ``actor_config`` row to go on: the fire
+    uses it faithfully and invents none of the code-only defaults -- no
+    priority, no deadlines, no singleton stamp -- rather than guessing
+    values only the declaration knows.
     """
     result_ttl = timedelta(seconds=900)
     await _seed_actor_config(
         conn,
-        queue="standalone_queue",
+        queue="registry_less_queue",
         max_attempts=5,
         retry_kind="indefinite",
         retry_base=timedelta(seconds=600),
@@ -1760,7 +1762,7 @@ async def test_run_now_without_registry_uses_only_stored_defaults(
 
     job = await _enqueued_fire_row(conn, "schedule_actor")
     assert job["status"] == "pending"
-    assert job["queue"] == "standalone_queue"
+    assert job["queue"] == "registry_less_queue"
     assert job["max_attempts"] == 5
     assert job["retry_kind"] == "indefinite"
     assert job["retry_base_seconds"] == 600.0

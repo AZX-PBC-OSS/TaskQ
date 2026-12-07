@@ -67,7 +67,7 @@ def _enqueue_defaults() -> dict[str, Any]:
     return {f.name: f.default for f in dc_fields(EnqueueArgs)}
 
 
-def test_the_stored_row_carries_the_declared_curve() -> None:
+def test_fire_args_carry_the_stored_curve() -> None:
     """The fire's EnqueueArgs read the curve stored for the actor."""
     args = _fire(_stored_config(_DECLARED))
 
