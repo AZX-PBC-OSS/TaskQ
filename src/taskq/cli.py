@@ -922,19 +922,19 @@ async def _up(
                     allow_checksum_drift=allow_checksum_drift,
                     _pg_capabilities=capabilities,
                 )
-            # The optional hypertable conversion rides the same deploy step
-            # and the same lock: after migrations, before the connection
-            # closes. With TASKQ_TIMESCALEDB_HYPERTABLES false (the default)
-            # this is a zero-statement gate; with it true, enable_hypertables
-            # refuses loudly when the server cannot honor the feature.
-            # The retention intervals are worker-scoped fields, so the deploy
-            # step re-reads their cascade with the same provider override.
-            if settings.timescaledb_hypertables:
-                await enable_hypertables(
-                    conn,
-                    schema=settings.schema_name,
-                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
-                )
+                # The optional hypertable conversion rides the same deploy step
+                # and the same lock: after migrations, before the connection
+                # closes. With TASKQ_TIMESCALEDB_HYPERTABLES false (the default)
+                # this is a zero-statement gate; with it true, enable_hypertables
+                # refuses loudly when the server cannot honor the feature.
+                # The retention intervals are worker-scoped fields, so the deploy
+                # step re-reads their cascade with the same provider override.
+                if settings.timescaledb_hypertables:
+                    await enable_hypertables(
+                        conn,
+                        schema=settings.schema_name,
+                        settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                    )
         except TimescaleDBUnavailableError as exc:
             # A capability refusal, not a migration failure: _report_up_failure
             # would misfile it as broken schema state. The error already names

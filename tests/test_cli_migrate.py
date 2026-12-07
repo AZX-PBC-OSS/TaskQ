@@ -832,6 +832,61 @@ def test_migrate_reports_a_provider_refusal_without_a_migration_report(
     assert "Action: fix the error" not in stderr, "a provider refusal was reported as a failure"
 
 
+def test_migrate_up_runs_enable_hypertables_under_migration_advisory_lock(
+    monkeypatch: Any,
+) -> None:
+    """enable_hypertables must execute while the migration advisory lock is
+    held so concurrent `migrate up` and `migrate disable-hypertables`
+    invocations serialize on the same lock rather than racing policy DDL."""
+    fake_conn = _patch_connect(monkeypatch)
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "true")
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(return_value=[]))
+
+    async def _record_enable(conn: Any, **_kwargs: object) -> None:
+        conn.executed.append("ENABLE_HYPERTABLES")
+
+    monkeypatch.setattr(cli_mod, "enable_hypertables", _record_enable)
+
+    result = runner.invoke(app, ["migrate", "up"])
+    assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+
+    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_lock" in sql)
+    enable_idx = fake_conn.executed.index("ENABLE_HYPERTABLES")
+    unlock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql)
+    assert lock_idx < enable_idx < unlock_idx, (
+        f"enable_hypertables must run inside the migration advisory lock; "
+        f"observed order: {fake_conn.executed!r}"
+    )
+
+
+def test_migrate_disable_hypertables_runs_under_migration_advisory_lock(
+    monkeypatch: Any,
+) -> None:
+    """disable_hypertables must execute while the migration advisory lock is
+    held so concurrent `migrate up` and `migrate disable-hypertables` serialize."""
+    from taskq.timescale import HypertableReport
+
+    fake_conn = _patch_connect(monkeypatch)
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "false")
+
+    async def _record_disable(conn: Any, **_kwargs: object) -> HypertableReport:
+        conn.executed.append("DISABLE_HYPERTABLES")
+        return HypertableReport()
+
+    monkeypatch.setattr(cli_mod, "disable_hypertables", _record_disable)
+
+    result = runner.invoke(app, ["migrate", "disable-hypertables"])
+    assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+
+    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_lock" in sql)
+    disable_idx = fake_conn.executed.index("DISABLE_HYPERTABLES")
+    unlock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql)
+    assert lock_idx < disable_idx < unlock_idx, (
+        f"disable_hypertables must run inside the migration advisory lock; "
+        f"observed order: {fake_conn.executed!r}"
+    )
+
+
 @pytest.mark.integration
 def test_migrate_up_checksum_drift_flag_end_to_end(pg_dsn: str, monkeypatch: Any) -> None:
     """The tampered-ledger scenario against a real PG, the full operator path
