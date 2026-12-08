@@ -60,7 +60,7 @@ import contextlib
 import functools
 import inspect
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, Literal, assert_never, cast
@@ -71,6 +71,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
@@ -94,7 +95,7 @@ from taskq.web._sse_limit import (
     session_gate,
 )
 
-type JobAuthorizer = Callable[[Request, UUID], Awaitable[bool]]
+type JobAuthorizer = Callable[[Request, UUID], Coroutine[Any, Any, bool]]
 
 __all__ = ["JobAuthorizer", "create_router"]
 
@@ -317,7 +318,7 @@ class _AuthDenied:
 
 @dataclass(frozen=True, slots=True)
 class _AuthHttpError:
-    exc: HTTPException
+    exc: StarletteHTTPException
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,7 +353,7 @@ async def _evaluate_job_authorization(
     try:
         async with timeout_cm:
             result: object = await check()
-    except HTTPException as exc:
+    except StarletteHTTPException as exc:
         return _AuthHttpError(exc=exc)
     except TimeoutError as exc:
         if timeout_cm.expired():
@@ -826,17 +827,18 @@ def create_router(
         without auth always logs a warning.
     authorize_job:
         Optional async per-job authorization hook
-        (``Callable[[Request, UUID], Awaitable[bool]]``). Must be an
-        ``async def`` callable (coroutine function, ``functools.partial``
-        wrapping one, or callable object whose ``__call__`` is ``async def``);
-        passing a non-callable or plain synchronous callable raises
-        ``TypeError`` at router creation. When provided, both the SSE stream
-        and poll-state handlers invoke it at handler entry before checking
-        Redis availability, resolving ``Last-Event-ID``, acquiring an SSE
-        slot, subscribing to Redis, checking out a PostgreSQL connection, or
-        evaluating ``If-None-Match``. Fails closed: only an exact ``True``
-        result permits access; any other return value raises HTTP 403, a host
-        ``HTTPException`` propagates unchanged (allowing HTTP 404 to hide job
+        (``Callable[[Request, UUID], Coroutine[Any, Any, bool]]``). Must be an
+        ``async def`` callable (coroutine function, bound async method,
+        ``functools.partial`` wrapping one, or callable object whose
+        ``__call__`` is ``async def``); passing a non-callable or plain
+        synchronous callable raises ``TypeError`` at router creation. When
+        provided, both the SSE stream and poll-state handlers invoke it at
+        handler entry before checking Redis availability, resolving
+        ``Last-Event-ID``, acquiring an SSE slot, subscribing to Redis,
+        checking out a PostgreSQL connection, or evaluating ``If-None-Match``.
+        Fails closed: only an exact ``True`` result permits access; any other
+        return value raises HTTP 403, a host ``HTTPException`` (FastAPI or
+        Starlette) propagates unchanged (allowing HTTP 404 to hide job
         existence), exceeding TaskQ's 5 s timeout returns HTTP 503 with
         ``Retry-After: 2``, and any other exception (including a host-raised
         ``TimeoutError``) returns HTTP 500. Live SSE streams also re-invoke
@@ -910,8 +912,8 @@ def create_router(
     if authorize_job is not None and not _is_async_callable(authorize_job):
         raise TypeError(
             "authorize_job must be an async def callable (coroutine function, "
-            "functools.partial wrapping one, or callable object with async def __call__), "
-            f"got {type(authorize_job).__name__}"
+            "bound async method, functools.partial wrapping one, or callable "
+            f"object with async def __call__), got {type(authorize_job).__name__}"
         )
 
     settings = TaskQSettings.load()

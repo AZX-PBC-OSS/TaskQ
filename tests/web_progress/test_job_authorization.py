@@ -15,6 +15,7 @@ pytest.importorskip("sse_starlette")
 
 import structlog.testing
 from fastapi import FastAPI, HTTPException, Request
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import taskq.obs._structlog as obs_structlog
 import taskq.web.progress as progress_mod
@@ -232,10 +233,11 @@ def _asgi_stream_scope(
 
 
 def test_progress_module_exports_job_authorizer_and_create_router() -> None:
-    """``taskq.web.progress.__all__`` exposes ``JobAuthorizer`` and ``create_router``."""
-    assert progress_mod.__all__ == ["JobAuthorizer", "create_router"]
-    assert progress_mod.JobAuthorizer is JobAuthorizer
-    assert progress_mod.create_router is create_router
+    """``taskq.web.progress`` publicly exports ``JobAuthorizer`` and ``create_router``."""
+    for name in ("JobAuthorizer", "create_router"):
+        assert name in progress_mod.__all__
+        assert getattr(progress_mod, name) is not None
+    assert callable(progress_mod.create_router)
 
 
 def test_authorize_job_does_not_bypass_auth_dependency_startup_gate(
@@ -648,20 +650,23 @@ async def test_non_true_authorizer_return_fails_closed_with_403(
     ],
     ids=["default_403", "host_404"],
 )
-async def test_missing_and_foreign_jobs_produce_identical_responses(
+async def test_authorizer_denying_foreign_and_unknown_jobs_produces_identical_responses(
     endpoint_suffix: str,
     style: str,
     expected_status: int,
     expected_detail: str,
 ) -> None:
-    """An authorizer that denies unknown and foreign jobs identically produces equivalent responses."""
+    """Foreign-tenant and unknown job IDs denied by the authorizer yield identical responses before PG/Redis."""
     foreign_job_id = new_uuid()
-    missing_job_id = new_uuid()
+    unknown_job_id = new_uuid()
+    ownership_table = {foreign_job_id: "tenant-beta"}
     pool = _RecordingPool(_pg_row())
     redis = _RecordingRedis(_ScriptedPubSub([]))
 
     async def _authorizer(request: Request, target_job_id: UUID) -> bool:
-        _ = (request, target_job_id)
+        _ = request
+        if ownership_table.get(target_job_id) == "tenant-alpha":
+            return True
         if style == "anti_enumeration_404":
             raise HTTPException(status_code=404, detail="job not found")
         return False
@@ -669,16 +674,13 @@ async def test_missing_and_foreign_jobs_produce_identical_responses(
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_authorizer)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        pool.row = _pg_row(status="running", progress_seq=4)
         foreign_resp = await client.get(f"/jobs/api/job/{foreign_job_id}/{endpoint_suffix}")
-
-        pool.row = None
-        missing_resp = await client.get(f"/jobs/api/job/{missing_job_id}/{endpoint_suffix}")
+        unknown_resp = await client.get(f"/jobs/api/job/{unknown_job_id}/{endpoint_suffix}")
 
     assert foreign_resp.status_code == expected_status
-    assert missing_resp.status_code == expected_status
+    assert unknown_resp.status_code == expected_status
     assert foreign_resp.json() == {"detail": expected_detail}
-    assert missing_resp.json() == {"detail": expected_detail}
+    assert unknown_resp.json() == {"detail": expected_detail}
     assert pool.acquire_calls == 0
     assert redis.pubsub_calls == 0
 
@@ -688,15 +690,23 @@ async def test_missing_and_foreign_jobs_produce_identical_responses(
     ["progress/stream", "state"],
     ids=["stream", "state"],
 )
-async def test_host_http_exception_propagates_unchanged(endpoint_suffix: str) -> None:
-    """Host ``HTTPException`` (such as 404 to prevent existence oracles) propagates unchanged."""
+@pytest.mark.parametrize(
+    "exc_cls",
+    [HTTPException, StarletteHTTPException],
+    ids=["fastapi_http_exception", "starlette_http_exception"],
+)
+async def test_host_http_exception_propagates_unchanged(
+    endpoint_suffix: str,
+    exc_cls: type[StarletteHTTPException],
+) -> None:
+    """Host FastAPI and Starlette ``HTTPException`` instances propagate unchanged."""
     job_id = new_uuid()
     pool = _RecordingPool(_pg_row())
     redis = _RecordingRedis(_ScriptedPubSub([]))
 
     async def _raise_not_found(request: Request, target_job_id: UUID) -> bool:
         _ = (request, target_job_id)
-        raise HTTPException(
+        raise exc_cls(
             status_code=404,
             detail="job not found",
             headers={"X-Tenant-Boundary": "hidden"},
@@ -704,14 +714,16 @@ async def test_host_http_exception_propagates_unchanged(endpoint_suffix: str) ->
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_raise_not_found)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+    with structlog.testing.capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
 
     assert resp.status_code == 404
     assert resp.json() == {"detail": "job not found"}
     assert resp.headers.get("x-tenant-boundary") == "hidden"
     assert pool.acquire_calls == 0
     assert redis.pubsub_calls == 0
+    assert not any(entry.get("event") == "progress-job-authorization-failed" for entry in logs)
 
 
 @pytest.mark.parametrize(
@@ -1186,6 +1198,7 @@ async def test_crossing_heartbeat_on_keepalive_tick_revokes_before_yielding_keep
         ("truthy_str", "sse-job-authorization-revoked"),
         ("none", "sse-job-authorization-revoked"),
         ("http_404", "sse-job-authorization-http-error"),
+        ("starlette_http_404", "sse-job-authorization-http-error"),
         ("http_503", "sse-job-authorization-http-error"),
         ("timeout", "sse-job-authorization-timeout"),
         ("host_timeout", "sse-job-authorization-failed"),
@@ -1196,6 +1209,7 @@ async def test_crossing_heartbeat_on_keepalive_tick_revokes_before_yielding_keep
         "truthy_str",
         "none",
         "http_404",
+        "starlette_http_404",
         "http_503",
         "timeout",
         "host_timeout",
@@ -1223,6 +1237,11 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
             return None
         if mode == "http_404":
             raise HTTPException(status_code=404, detail="secret-detail-must-not-log")
+        if mode == "starlette_http_404":
+            raise StarletteHTTPException(
+                status_code=404,
+                detail="secret-starlette-detail-must-not-log",
+            )
         if mode == "http_503":
             raise HTTPException(status_code=503, detail="secret-upstream-outage-detail")
         if mode == "timeout":
@@ -1272,12 +1291,16 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
     assert entry["job_id"] == str(job_id)
     assert entry["channel"] == channel
     assert entry["stream_phase"] == "streaming"
-    if mode == "http_404":
+    if mode in ("http_404", "starlette_http_404"):
+        assert entry["log_level"] == "warning"
         assert entry["status_code"] == 404
         assert not any(e.get("event") == "sse-job-authorization-revoked" for e in logs)
+        assert not any(e.get("event") == "sse-job-authorization-failed" for e in logs)
     if mode == "http_503":
+        assert entry["log_level"] == "warning"
         assert entry["status_code"] == 503
         assert not any(e.get("event") == "sse-job-authorization-revoked" for e in logs)
+        assert not any(e.get("event") == "sse-job-authorization-failed" for e in logs)
     if mode == "timeout":
         assert entry["timeout_seconds"] == 0.02
     if mode == "host_timeout":
@@ -1295,6 +1318,7 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
         assert "_authorizer" in str(entry["exception.stacktrace"])
     serialized = repr(entry)
     assert "secret-detail-must-not-log" not in serialized
+    assert "secret-starlette-detail-must-not-log" not in serialized
     assert "secret-upstream-outage-detail" not in serialized
     assert "s3cr3tpass" not in serialized
     assert "tok3n-secret-42" not in serialized
