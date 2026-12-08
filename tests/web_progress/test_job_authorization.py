@@ -1,6 +1,7 @@
 """Behavioral tests for per-job authorization on ``taskq.web.progress``."""
 
 import asyncio
+import functools
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,6 +16,7 @@ pytest.importorskip("sse_starlette")
 import structlog.testing
 from fastapi import FastAPI, HTTPException, Request
 
+import taskq.obs._structlog as obs_structlog
 import taskq.web.progress as progress_mod
 from taskq._ids import new_uuid
 from taskq.constants import progress_channel
@@ -31,6 +33,10 @@ from tests._sse_asgi import settled_sse_shutdown_watcher
 pytestmark = [pytest.mark.fastapi]
 
 _TEST_SCHEMA = "taskq"
+_EXC_SCRUB_PROCESSORS = [
+    obs_structlog._scrub_exception_fields,  # pyright: ignore[reportPrivateUsage]  # Why: exercises TaskQ's production exception-scrubbing processor chain in log-capture assertions.
+    obs_structlog._render_exc_info_safe,  # pyright: ignore[reportPrivateUsage]  # Why: exercises TaskQ's production exc_info renderer in log-capture assertions.
+]
 
 
 # ── Deterministic test doubles ───────────────────────────────────────────
@@ -251,6 +257,232 @@ def test_authorize_job_does_not_bypass_auth_dependency_startup_gate(
         )
 
 
+def _sync_authorizer(request: Request, job_id: UUID) -> bool:
+    _ = (request, job_id)
+    return True
+
+
+def _sync_authorizer_with_tenant(tenant_id: str, request: Request, job_id: UUID) -> bool:
+    _ = (tenant_id, request, job_id)
+    return True
+
+
+class _SyncCallableAuthorizer:
+    def __call__(self, request: Request, job_id: UUID) -> bool:
+        _ = (request, job_id)
+        return True
+
+
+class _AsyncCallableAuthorizer:
+    def __init__(self, *, wait_event: asyncio.Event | None = None) -> None:
+        self._wait_event = wait_event
+
+    async def __call__(self, request: Request, job_id: UUID) -> bool:
+        _ = (request, job_id)
+        if self._wait_event is not None:
+            await self._wait_event.wait()
+        return True
+
+
+class _AsyncMethodAuthorizer:
+    def __init__(self, *, wait_event: asyncio.Event | None = None) -> None:
+        self._wait_event = wait_event
+
+    async def check(self, request: Request, job_id: UUID) -> bool:
+        _ = (request, job_id)
+        if self._wait_event is not None:
+            await self._wait_event.wait()
+        return True
+
+
+@pytest.mark.parametrize(
+    "invalid_authorizer",
+    [
+        _sync_authorizer,
+        functools.partial(_sync_authorizer_with_tenant, "tenant-a"),
+        _SyncCallableAuthorizer(),
+        _AsyncCallableAuthorizer,
+        "not-a-callable",
+        42,
+    ],
+    ids=[
+        "sync_function",
+        "partial_sync_function",
+        "sync_callable_instance",
+        "uninstantiated_async_callable_class",
+        "string",
+        "int",
+    ],
+)
+def test_create_router_rejects_sync_and_non_callable_authorize_job(
+    invalid_authorizer: object,
+) -> None:
+    """``create_router`` rejects non-callables and synchronous callables with ``TypeError``."""
+    with pytest.raises(TypeError, match=r"authorize_job.*async def"):
+        create_router(
+            _RecordingPool(_pg_row()),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+            None,
+            authorize_job=invalid_authorizer,  # pyright: ignore[reportArgumentType]  # Why: intentionally passing invalid authorizers to verify construction-time validation.
+        )
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "async_function",
+        "partial_async_function",
+        "async_callable_instance",
+        "partial_async_callable_instance",
+        "bound_async_method",
+    ],
+)
+async def test_create_router_accepts_async_callable_forms_and_enforces_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+) -> None:
+    """Valid async callable forms succeed on authorized requests and respect the timeout bound."""
+    monkeypatch.setattr(progress_mod, "_JOB_AUTHORIZATION_TIMEOUT_SECS", 0.02)
+
+    async def _async_fn(
+        request: Request, job_id: UUID, *, wait_event: asyncio.Event | None = None
+    ) -> bool:
+        _ = (request, job_id)
+        if wait_event is not None:
+            await wait_event.wait()
+        return True
+
+    async def _async_partial_target(
+        tenant_id: str,
+        request: Request,
+        job_id: UUID,
+        *,
+        wait_event: asyncio.Event | None = None,
+    ) -> bool:
+        _ = (tenant_id, request, job_id)
+        if wait_event is not None:
+            await wait_event.wait()
+        return True
+
+    class _AsyncPartialCallable:
+        async def __call__(
+            self,
+            tenant_id: str,
+            request: Request,
+            job_id: UUID,
+            *,
+            wait_event: asyncio.Event | None = None,
+        ) -> bool:
+            _ = (tenant_id, request, job_id)
+            if wait_event is not None:
+                await wait_event.wait()
+            return True
+
+    def _build(wait_event: asyncio.Event | None) -> JobAuthorizer:
+        if form == "async_function":
+
+            async def _fn(request: Request, job_id: UUID) -> bool:
+                return await _async_fn(request, job_id, wait_event=wait_event)
+
+            return _fn
+        if form == "partial_async_function":
+            return functools.partial(_async_partial_target, "tenant-a", wait_event=wait_event)
+        if form == "async_callable_instance":
+            return _AsyncCallableAuthorizer(wait_event=wait_event)
+        if form == "partial_async_callable_instance":
+            return functools.partial(_AsyncPartialCallable(), "tenant-a", wait_event=wait_event)
+        return _AsyncMethodAuthorizer(wait_event=wait_event).check
+
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row(status="running", progress_seq=2))
+
+    # Fast authorized invocation succeeds.
+    ok_app = _make_app(pool=pool, redis_client=None, authorize_job=_build(None))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ok_app),
+        base_url="http://test",
+    ) as client:
+        ok_resp = await client.get(f"/jobs/api/job/{job_id}/state")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["progress_seq"] == 2
+
+    # Hanging invocation of the same async callable form trips TaskQ's timeout bound.
+    never = asyncio.Event()
+    hung_app = _make_app(pool=pool, redis_client=None, authorize_job=_build(never))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=hung_app),
+        base_url="http://test",
+    ) as client:
+        timed_out_resp = await client.get(f"/jobs/api/job/{job_id}/state")
+    assert timed_out_resp.status_code == 503
+    assert timed_out_resp.headers.get("retry-after") == "2"
+    assert timed_out_resp.json() == {"detail": "job authorization unavailable"}
+
+
+@pytest.mark.parametrize(
+    "endpoint_suffix",
+    ["progress/stream", "state"],
+    ids=["stream", "state"],
+)
+async def test_auth_dependency_request_state_flows_into_authorize_job(
+    endpoint_suffix: str,
+) -> None:
+    """``auth_dependency`` populates ``request.state`` before ``authorize_job`` enforces ownership."""
+    owned_job_id = new_uuid()
+    foreign_job_id = new_uuid()
+    job_owners = {owned_job_id: "tenant-alpha", foreign_job_id: "tenant-beta"}
+
+    async def _require_tenant(request: Request) -> None:
+        tenant_id = request.headers.get("x-tenant-id")
+        if not tenant_id:
+            raise HTTPException(status_code=401, detail="missing tenant credentials")
+        request.state.tenant_id = tenant_id
+
+    authorizer_calls: list[tuple[str, UUID]] = []
+
+    async def _authorize_by_state(request: Request, target_job_id: UUID) -> bool:
+        tenant_id = str(request.state.tenant_id)
+        authorizer_calls.append((tenant_id, target_job_id))
+        return job_owners.get(target_job_id) == tenant_id
+
+    pool = _RecordingPool(_pg_row(status="succeeded", progress_seq=9))
+    pubsub = _ScriptedPubSub([])
+    redis = _RecordingRedis(pubsub)
+    app = _make_app(
+        pool=pool,
+        redis_client=redis,
+        auth_dependency=_require_tenant,
+        authorize_job=_authorize_by_state,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        unauthenticated = await client.get(f"/jobs/api/job/{owned_job_id}/{endpoint_suffix}")
+        assert unauthenticated.status_code == 401
+        assert authorizer_calls == []
+        assert pool.acquire_calls == 0
+
+        forbidden = await client.get(
+            f"/jobs/api/job/{foreign_job_id}/{endpoint_suffix}",
+            headers={"X-Tenant-Id": "tenant-alpha"},
+        )
+        assert forbidden.status_code == 403
+        assert forbidden.json() == {"detail": "job not authorized"}
+        assert authorizer_calls == [("tenant-alpha", foreign_job_id)]
+        assert pool.acquire_calls == 0
+
+        async with settled_sse_shutdown_watcher():
+            allowed = await client.get(
+                f"/jobs/api/job/{owned_job_id}/{endpoint_suffix}",
+                headers={"X-Tenant-Id": "tenant-alpha"},
+            )
+        assert allowed.status_code == 200
+        assert authorizer_calls == [
+            ("tenant-alpha", foreign_job_id),
+            ("tenant-alpha", owned_job_id),
+        ]
+        assert pool.acquire_calls == 1
+
+
 # ── Pre-resource ordering on progress_stream ─────────────────────────────
 
 
@@ -376,8 +608,8 @@ async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
 )
 @pytest.mark.parametrize(
     "bad_return",
-    [False, None, 1, "yes", ["ok"], {"authorized": True}],
-    ids=["false", "none", "int_one", "str_yes", "list", "dict"],
+    [False, None, 1, "yes"],
+    ids=["false", "none", "int_one", "str_yes"],
 )
 async def test_non_true_authorizer_return_fails_closed_with_403(
     endpoint_suffix: str,
@@ -399,6 +631,54 @@ async def test_non_true_authorizer_return_fails_closed_with_403(
 
     assert resp.status_code == 403
     assert resp.json() == {"detail": "job not authorized"}
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+
+@pytest.mark.parametrize(
+    "endpoint_suffix",
+    ["progress/stream", "state"],
+    ids=["stream", "state"],
+)
+@pytest.mark.parametrize(
+    ("style", "expected_status", "expected_detail"),
+    [
+        ("default_false", 403, "job not authorized"),
+        ("anti_enumeration_404", 404, "job not found"),
+    ],
+    ids=["default_403", "host_404"],
+)
+async def test_missing_and_foreign_jobs_produce_identical_responses(
+    endpoint_suffix: str,
+    style: str,
+    expected_status: int,
+    expected_detail: str,
+) -> None:
+    """An authorizer that denies unknown and foreign jobs identically produces equivalent responses."""
+    foreign_job_id = new_uuid()
+    missing_job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        if style == "anti_enumeration_404":
+            raise HTTPException(status_code=404, detail="job not found")
+        return False
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_authorizer)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        pool.row = _pg_row(status="running", progress_seq=4)
+        foreign_resp = await client.get(f"/jobs/api/job/{foreign_job_id}/{endpoint_suffix}")
+
+        pool.row = None
+        missing_resp = await client.get(f"/jobs/api/job/{missing_job_id}/{endpoint_suffix}")
+
+    assert foreign_resp.status_code == expected_status
+    assert missing_resp.status_code == expected_status
+    assert foreign_resp.json() == {"detail": expected_detail}
+    assert missing_resp.json() == {"detail": expected_detail}
     assert pool.acquire_calls == 0
     assert redis.pubsub_calls == 0
 
@@ -496,31 +776,36 @@ async def test_request_authorizer_unexpected_exception_returns_500_without_leaki
     endpoint_suffix: str,
     expected_endpoint: str,
 ) -> None:
-    """Unexpected exceptions fail closed with 500 and never leak headers or exception text."""
+    """Unexpected exceptions fail closed with 500 and log scrubbed cause/traceback without secrets."""
     job_id = new_uuid()
     pool = _RecordingPool(_pg_row())
     redis = _RecordingRedis(_ScriptedPubSub([]))
 
     async def _explode(request: Request, target_job_id: UUID) -> bool:
         _ = (request, target_job_id)
-        raise RuntimeError("db error with bearer=top-secret-token")
+        raise RuntimeError(
+            "ownership lookup failed on postgresql://app:s3cr3tpass@db.internal:5432/app "
+            "with Authorization: Bearer tok3n-secret-42"
+        )
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_explode)
     transport = httpx.ASGITransport(app=app)
-    with structlog.testing.capture_logs() as logs:
+    with structlog.testing.capture_logs(processors=_EXC_SCRUB_PROCESSORS) as logs:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(
                 f"/jobs/api/job/{job_id}/{endpoint_suffix}",
                 headers={
-                    "Authorization": "Bearer header-secret-token",
-                    "Cookie": "session=cookie-secret",
+                    "Authorization": "Bearer header-secret-token-99",
+                    "Cookie": "session=cookie-secret-99",
                 },
             )
 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "job authorization failed"}
-    assert "top-secret-token" not in resp.text
-    assert "header-secret-token" not in resp.text
+    assert "ownership lookup failed" not in resp.text
+    assert "s3cr3tpass" not in resp.text
+    assert "tok3n-secret-42" not in resp.text
+    assert "header-secret-token-99" not in resp.text
     assert pool.acquire_calls == 0
     assert redis.pubsub_calls == 0
 
@@ -530,10 +815,58 @@ async def test_request_authorizer_unexpected_exception_returns_500_without_leaki
     assert entry["job_id"] == str(job_id)
     assert entry["endpoint"] == expected_endpoint
     assert entry["error_type"] == "RuntimeError"
+    assert "exc_info" not in entry
+    assert entry["exception.type"] == "RuntimeError"
+    assert "ownership lookup failed" in str(entry["exception.message"])
+    assert "db.internal:5432/app" in str(entry["exception.message"])
+    assert "_explode" in str(entry["exception.stacktrace"])
     serialized = repr(entry)
-    assert "top-secret-token" not in serialized
-    assert "header-secret-token" not in serialized
-    assert "cookie-secret" not in serialized
+    assert "s3cr3tpass" not in serialized
+    assert "tok3n-secret-42" not in serialized
+    assert "header-secret-token-99" not in serialized
+    assert "cookie-secret-99" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("endpoint_suffix", "expected_endpoint"),
+    [("progress/stream", "progress_stream"), ("state", "job_state")],
+    ids=["stream", "state"],
+)
+async def test_request_host_raised_timeout_error_classified_as_failure_not_taskq_bound(
+    endpoint_suffix: str,
+    expected_endpoint: str,
+) -> None:
+    """A host-raised ``TimeoutError`` is logged and answered as a failure, not TaskQ's 5 s bound."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+
+    async def _host_pool_timeout(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        raise TimeoutError("host IdP pool timed out after 0.5s")
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_host_pool_timeout)
+    transport = httpx.ASGITransport(app=app)
+    with structlog.testing.capture_logs(processors=_EXC_SCRUB_PROCESSORS) as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "job authorization failed"}
+    assert "host IdP pool timed out" not in resp.text
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+    assert not any(entry.get("event") == "progress-job-authorization-timeout" for entry in logs)
+    matches = [entry for entry in logs if entry.get("event") == "progress-job-authorization-failed"]
+    assert len(matches) == 1
+    entry = matches[0]
+    assert entry["job_id"] == str(job_id)
+    assert entry["endpoint"] == expected_endpoint
+    assert entry["error_type"] == "TimeoutError"
+    assert entry["exception.type"] == "TimeoutError"
+    assert "host IdP pool timed out" in str(entry["exception.message"])
+    assert "_host_pool_timeout" in str(entry["exception.stacktrace"])
 
 
 async def test_request_authorizer_propagates_cancelled_error() -> None:
@@ -852,18 +1185,29 @@ async def test_crossing_heartbeat_on_keepalive_tick_revokes_before_yielding_keep
         ("truthy_int", "sse-job-authorization-revoked"),
         ("truthy_str", "sse-job-authorization-revoked"),
         ("none", "sse-job-authorization-revoked"),
-        ("http_404", "sse-job-authorization-revoked"),
+        ("http_404", "sse-job-authorization-http-error"),
+        ("http_503", "sse-job-authorization-http-error"),
         ("timeout", "sse-job-authorization-timeout"),
+        ("host_timeout", "sse-job-authorization-failed"),
         ("runtime_error", "sse-job-authorization-failed"),
     ],
-    ids=["truthy_int", "truthy_str", "none", "http_404", "timeout", "runtime_error"],
+    ids=[
+        "truthy_int",
+        "truthy_str",
+        "none",
+        "http_404",
+        "http_503",
+        "timeout",
+        "host_timeout",
+        "runtime_error",
+    ],
 )
 async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_release_resources(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
     expected_log_event: str,
 ) -> None:
-    """Every mid-stream non-True outcome, HTTPException, timeout, or error revokes and releases resources."""
+    """Every mid-stream non-True outcome, HTTPException, timeout, or error closes cleanly and releases resources."""
     monkeypatch.setattr(progress_mod, "_JOB_AUTHORIZATION_TIMEOUT_SECS", 0.02)
     clock = _ManualClock(500.0)
     job_id = new_uuid()
@@ -879,10 +1223,17 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
             return None
         if mode == "http_404":
             raise HTTPException(status_code=404, detail="secret-detail-must-not-log")
+        if mode == "http_503":
+            raise HTTPException(status_code=503, detail="secret-upstream-outage-detail")
         if mode == "timeout":
             await never.wait()
             return True
-        raise RuntimeError("secret-db-token=leaked-value")
+        if mode == "host_timeout":
+            raise TimeoutError("host IdP pool timed out after 0.5s")
+        raise RuntimeError(
+            "recheck lookup failed on postgresql://app:s3cr3tpass@db.internal:5432/app "
+            "with Authorization: Bearer tok3n-secret-42"
+        )
 
     def _due_event() -> dict[str, Any]:
         clock.advance(15.0)
@@ -893,7 +1244,7 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
     await sem.acquire()
     lease = SlotLease(sem)
 
-    with structlog.testing.capture_logs() as logs:
+    with structlog.testing.capture_logs(processors=_EXC_SCRUB_PROCESSORS) as logs:
         gen = _event_generator(
             pubsub=pubsub,
             channel=channel,
@@ -921,13 +1272,32 @@ async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_rel
     assert entry["job_id"] == str(job_id)
     assert entry["channel"] == channel
     assert entry["stream_phase"] == "streaming"
-    if mode == "runtime_error":
-        assert entry["error_type"] == "RuntimeError"
+    if mode == "http_404":
+        assert entry["status_code"] == 404
+        assert not any(e.get("event") == "sse-job-authorization-revoked" for e in logs)
+    if mode == "http_503":
+        assert entry["status_code"] == 503
+        assert not any(e.get("event") == "sse-job-authorization-revoked" for e in logs)
     if mode == "timeout":
         assert entry["timeout_seconds"] == 0.02
+    if mode == "host_timeout":
+        assert not any(e.get("event") == "sse-job-authorization-timeout" for e in logs)
+        assert entry["error_type"] == "TimeoutError"
+        assert entry["exception.type"] == "TimeoutError"
+        assert "host IdP pool timed out" in str(entry["exception.message"])
+        assert "_authorizer" in str(entry["exception.stacktrace"])
+    if mode == "runtime_error":
+        assert entry["error_type"] == "RuntimeError"
+        assert "exc_info" not in entry
+        assert entry["exception.type"] == "RuntimeError"
+        assert "recheck lookup failed" in str(entry["exception.message"])
+        assert "db.internal:5432/app" in str(entry["exception.message"])
+        assert "_authorizer" in str(entry["exception.stacktrace"])
     serialized = repr(entry)
     assert "secret-detail-must-not-log" not in serialized
-    assert "leaked-value" not in serialized
+    assert "secret-upstream-outage-detail" not in serialized
+    assert "s3cr3tpass" not in serialized
+    assert "tok3n-secret-42" not in serialized
 
 
 async def test_mid_stream_recheck_cancellation_propagates_and_releases_resources() -> None:

@@ -57,14 +57,16 @@ Design notes
 
 import asyncio
 import contextlib
+import functools
+import inspect
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
 import asyncpg
-import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sse_starlette.event import ServerSentEvent
@@ -79,7 +81,7 @@ from taskq.constants import (
     progress_channel,
     require_schema,
 )
-from taskq.obs import get_meter, record_sse_connection_closed
+from taskq.obs import get_logger, get_meter, record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
@@ -96,7 +98,7 @@ type JobAuthorizer = Callable[[Request, UUID], Awaitable[bool]]
 
 __all__ = ["JobAuthorizer", "create_router"]
 
-logger = structlog.get_logger("taskq.web.progress")
+logger = get_logger("taskq.web.progress")
 
 _meter = get_meter()
 
@@ -289,56 +291,130 @@ def _resolve_last_event_id(
     return query_param
 
 
+def _is_async_callable(obj: object) -> bool:
+    """Return ``True`` when *obj* is a coroutine function or async callable object."""
+    if not callable(obj):
+        return False
+    target: object = obj
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    if inspect.isfunction(target) or inspect.ismethod(target) or inspect.isclass(target):
+        return False
+    return inspect.iscoroutinefunction(type(target).__call__)
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthAllowed:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthDenied:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthHttpError:
+    exc: HTTPException
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthTimedOut:
+    timeout_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthFailed:
+    exc: Exception
+
+
+type _JobAuthOutcome = _AuthAllowed | _AuthDenied | _AuthHttpError | _AuthTimedOut | _AuthFailed
+
+
+async def _evaluate_job_authorization(
+    check: Callable[[], Awaitable[bool]],
+) -> _JobAuthOutcome:
+    """Invoke *check* under ``_JOB_AUTHORIZATION_TIMEOUT_SECS`` and classify the outcome.
+
+    Single source of truth shared by request entry and mid-stream SSE rechecks:
+    only an exact ``True`` result permits access; host ``HTTPException``
+    instances are captured intact; expiry of TaskQ's timeout bound is
+    distinguished from a host-raised ``TimeoutError`` via
+    ``timeout_cm.expired()``; any other ``Exception`` (including a host-raised
+    ``TimeoutError``) is classified as an unexpected failure; and
+    ``BaseException`` (including ``asyncio.CancelledError``) propagates
+    unchanged.
+    """
+    timeout_secs = _JOB_AUTHORIZATION_TIMEOUT_SECS
+    timeout_cm = asyncio.timeout(timeout_secs)
+    try:
+        async with timeout_cm:
+            result: object = await check()
+    except HTTPException as exc:
+        return _AuthHttpError(exc=exc)
+    except TimeoutError as exc:
+        if timeout_cm.expired():
+            return _AuthTimedOut(timeout_seconds=timeout_secs)
+        return _AuthFailed(exc=exc)
+    except Exception as exc:
+        return _AuthFailed(exc=exc)
+
+    return _AuthAllowed() if result is True else _AuthDenied()
+
+
 async def _authorize_job_request(
     authorize_job: JobAuthorizer,
     request: Request,
     job_id: UUID,
     *,
     endpoint: Literal["progress_stream", "job_state"],
-    clock: Callable[[], float] = time.monotonic,
-) -> float:
+) -> None:
     """Enforce per-job authorization at request entry, failing closed.
 
-    Returns the monotonic timestamp recorded after ``result is True``.
-    Any non-``True`` value raises HTTP 403, host ``HTTPException`` instances
-    propagate unchanged, timeouts log low-cardinality context and raise HTTP
-    503 with ``Retry-After: 2``, unexpected exceptions log low-cardinality
-    context and raise HTTP 500, and ``BaseException`` (including
+    Only an exact ``True`` result permits the request to proceed. Any other
+    return value raises HTTP 403, host ``HTTPException`` instances propagate
+    unchanged, expiry of TaskQ's timeout bound logs low-cardinality context
+    and raises HTTP 503 with ``Retry-After: 2``, unexpected exceptions
+    (including host-raised ``TimeoutError``) log structured context with
+    ``exc_info`` and raise HTTP 500, and ``BaseException`` (including
     ``CancelledError``) propagates unchanged.
     """
-    try:
-        async with asyncio.timeout(_JOB_AUTHORIZATION_TIMEOUT_SECS):
-            result: object = await authorize_job(request, job_id)
-    except HTTPException:
-        raise
-    except TimeoutError:
-        logger.warning(
-            "progress-job-authorization-timeout",
-            job_id=str(job_id),
-            endpoint=endpoint,
-            timeout_seconds=_JOB_AUTHORIZATION_TIMEOUT_SECS,
-        )
-        raise HTTPException(
-            status_code=503,
-            detail="job authorization unavailable",
-            headers={"Retry-After": "2"},
-        ) from None
-    except Exception as exc:
-        logger.error(
-            "progress-job-authorization-failed",
-            job_id=str(job_id),
-            endpoint=endpoint,
-            error_type=type(exc).__name__,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail="job authorization failed",
-        ) from exc
-
-    if result is not True:
-        raise HTTPException(status_code=403, detail="job not authorized")
-
-    return clock()
+    outcome = await _evaluate_job_authorization(lambda: authorize_job(request, job_id))
+    match outcome:
+        case _AuthAllowed():
+            return
+        case _AuthDenied():
+            raise HTTPException(status_code=403, detail="job not authorized")
+        case _AuthHttpError(exc=exc):
+            raise exc
+        case _AuthTimedOut(timeout_seconds=timeout_seconds):
+            logger.warning(
+                "progress-job-authorization-timeout",
+                job_id=str(job_id),
+                endpoint=endpoint,
+                timeout_seconds=timeout_seconds,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="job authorization unavailable",
+                headers={"Retry-After": "2"},
+            )
+        case _AuthFailed(exc=exc):
+            logger.error(
+                "progress-job-authorization-failed",
+                job_id=str(job_id),
+                endpoint=endpoint,
+                error_type=type(exc).__name__,
+                exc_info=exc,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="job authorization failed",
+            ) from exc
+        case _:
+            assert_never(outcome)
 
 
 def _job_authorization_gate(
@@ -371,47 +447,49 @@ def _job_authorization_gate(
         if clock() - authorized_at < recheck_interval_secs:
             return True
 
-        try:
-            async with asyncio.timeout(_JOB_AUTHORIZATION_TIMEOUT_SECS):
-                result: object = await job_authorizer()
-        except HTTPException:
-            logger.warning(
-                "sse-job-authorization-revoked",
-                job_id=str(job_id),
-                channel=channel,
-                stream_phase=stream_phase,
-            )
-            return False
-        except TimeoutError:
-            logger.warning(
-                "sse-job-authorization-timeout",
-                job_id=str(job_id),
-                channel=channel,
-                stream_phase=stream_phase,
-                timeout_seconds=_JOB_AUTHORIZATION_TIMEOUT_SECS,
-            )
-            return False
-        except Exception as exc:
-            logger.error(
-                "sse-job-authorization-failed",
-                job_id=str(job_id),
-                channel=channel,
-                stream_phase=stream_phase,
-                error_type=type(exc).__name__,
-            )
-            return False
-
-        if result is not True:
-            logger.warning(
-                "sse-job-authorization-revoked",
-                job_id=str(job_id),
-                channel=channel,
-                stream_phase=stream_phase,
-            )
-            return False
-
-        authorized_at = clock()
-        return True
+        outcome = await _evaluate_job_authorization(job_authorizer)
+        match outcome:
+            case _AuthAllowed():
+                authorized_at = clock()
+                return True
+            case _AuthDenied():
+                logger.warning(
+                    "sse-job-authorization-revoked",
+                    job_id=str(job_id),
+                    channel=channel,
+                    stream_phase=stream_phase,
+                )
+                return False
+            case _AuthHttpError(exc=exc):
+                logger.warning(
+                    "sse-job-authorization-http-error",
+                    job_id=str(job_id),
+                    channel=channel,
+                    stream_phase=stream_phase,
+                    status_code=exc.status_code,
+                )
+                return False
+            case _AuthTimedOut(timeout_seconds=timeout_seconds):
+                logger.warning(
+                    "sse-job-authorization-timeout",
+                    job_id=str(job_id),
+                    channel=channel,
+                    stream_phase=stream_phase,
+                    timeout_seconds=timeout_seconds,
+                )
+                return False
+            case _AuthFailed(exc=exc):
+                logger.error(
+                    "sse-job-authorization-failed",
+                    job_id=str(job_id),
+                    channel=channel,
+                    stream_phase=stream_phase,
+                    error_type=type(exc).__name__,
+                    exc_info=exc,
+                )
+                return False
+            case _:
+                assert_never(outcome)
 
     return _job_still_authorized
 
@@ -748,18 +826,23 @@ def create_router(
         without auth always logs a warning.
     authorize_job:
         Optional async per-job authorization hook
-        (``Callable[[Request, UUID], Awaitable[bool]]``). When provided, both
-        the SSE stream and poll-state handlers invoke it at handler entry
-        before checking Redis availability, resolving ``Last-Event-ID``,
-        acquiring an SSE slot, subscribing to Redis, checking out a PostgreSQL
-        connection, or evaluating ``If-None-Match``. Fails closed: only an
-        exact ``True`` result permits access; any other return value raises
-        HTTP 403, a host ``HTTPException`` propagates unchanged (allowing HTTP
-        404 to hide job existence), a timeout beyond 5 s returns HTTP 503 with
-        ``Retry-After: 2``, and any other exception returns HTTP 500. Live SSE
-        streams also re-invoke ``authorize_job`` on a heartbeat-bounded cadence
-        (at most once per effective heartbeat interval, capped at 60 s) and end
-        the stream without ``event: done`` on revocation or failure. Passing
+        (``Callable[[Request, UUID], Awaitable[bool]]``). Must be an
+        ``async def`` callable (coroutine function, ``functools.partial``
+        wrapping one, or callable object whose ``__call__`` is ``async def``);
+        passing a non-callable or plain synchronous callable raises
+        ``TypeError`` at router creation. When provided, both the SSE stream
+        and poll-state handlers invoke it at handler entry before checking
+        Redis availability, resolving ``Last-Event-ID``, acquiring an SSE
+        slot, subscribing to Redis, checking out a PostgreSQL connection, or
+        evaluating ``If-None-Match``. Fails closed: only an exact ``True``
+        result permits access; any other return value raises HTTP 403, a host
+        ``HTTPException`` propagates unchanged (allowing HTTP 404 to hide job
+        existence), exceeding TaskQ's 5 s timeout returns HTTP 503 with
+        ``Retry-After: 2``, and any other exception (including a host-raised
+        ``TimeoutError``) returns HTTP 500. Live SSE streams also re-invoke
+        ``authorize_job`` on a heartbeat-bounded cadence (at most once per
+        effective heartbeat interval, capped at 60 s) and end the stream
+        without ``event: done`` on revocation or failure. Passing
         ``authorize_job`` does not satisfy or bypass the ``auth_dependency``
         startup gate.
     sse_heartbeat_interval:
@@ -823,6 +906,13 @@ def create_router(
         cannot answer an admin request before the admin's boundary.
     """
     require_schema(schema)
+
+    if authorize_job is not None and not _is_async_callable(authorize_job):
+        raise TypeError(
+            "authorize_job must be an async def callable (coroutine function, "
+            "functools.partial wrapping one, or callable object with async def __call__), "
+            f"got {type(authorize_job).__name__}"
+        )
 
     settings = TaskQSettings.load()
 
@@ -1018,21 +1108,23 @@ def create_router(
         emits one catch-up event from PG if ``progress_seq > last_event_id``,
         then resumes streaming.
 
+        HTTP 400, invalid ``Last-Event-ID`` header or ``last_event_id`` query parameter.
         HTTP 403, job not authorized.
         HTTP 404, job not found (or host authorizer chose 404).
+        HTTP 429, concurrent SSE connection limit reached.
         HTTP 500, job authorization failed unexpectedly.
         HTTP 503, job authorization timed out or Redis not configured/unavailable.
         """
         nonlocal _degraded_mode_logged
         last_authorized_at: float | None = None
         if authorize_job is not None:
-            last_authorized_at = await _authorize_job_request(
+            await _authorize_job_request(
                 authorize_job,
                 request,
                 job_id,
                 endpoint="progress_stream",
-                clock=_monotonic_clock,
             )
+            last_authorized_at = _monotonic_clock()
 
         if redis_client is None:
             # One-time degraded-mode log (the operator-side companion of
@@ -1282,7 +1374,6 @@ def create_router(
                 request,
                 job_id,
                 endpoint="job_state",
-                clock=_monotonic_clock,
             )
 
         progress_sql = _PROGRESS_SQL.format(schema=schema)

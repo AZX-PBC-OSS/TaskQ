@@ -231,7 +231,8 @@ GET /api/job/{job_id}/progress/stream
 | `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. |
 | `403` | Per-job authorization denied (`authorize_job` returned a non-`True` value). |
 | `404` | Job not found (or `authorize_job` raised `HTTPException(status_code=404)` to hide job existence). |
-| `500` | Per-job authorization failed with an unexpected exception. |
+| `429` | Concurrent SSE connection limit (`max_sse_connections`) reached. |
+| `500` | Per-job authorization failed with an unexpected exception (including a host-raised `TimeoutError`). |
 | `503` | Per-job authorization timed out (after 5 s) or Redis is not configured/unavailable. `Retry-After: 2` header is set. |
 
 **Reconnect semantics.** The browser's native `EventSource` sends `Last-Event-ID` on
@@ -305,7 +306,7 @@ yourself at a different prefix. Without Redis configured, the stream endpoint re
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Redis client. Pass `None` to disable streaming (SSE returns 503). |
 | `schema` | `str` | `"taskq"` | PostgreSQL schema; must match the backend. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI `Depends`-compatible callable applied to all routes. Outside dev (`TASKQ_ENVIRONMENT` not `dev`/`development`) the factory raises `RuntimeError` when omitted: the default is not usable in non-dev unless `TASKQ_PROGRESS_REQUIRE_AUTH=false` suppresses the check (only for mounts behind an authenticating ingress). Serving without auth always logs a `progress-router-no-auth` warning. |
-| `authorize_job` | `JobAuthorizer \| None` | `None` | Optional async per-job authorization hook (`Callable[[Request, UUID], Awaitable[bool]]`) for multi-tenant deployments. Runs at request entry on both endpoints before touching Redis, SSE slots, or Postgres, and re-runs on live SSE streams on a heartbeat-bounded cadence. Does not replace or bypass `auth_dependency`. See [Per-job authorization (multi-tenant)](#per-job-authorization-multi-tenant). |
+| `authorize_job` | `JobAuthorizer \| None` | `None` | Optional async per-job authorization hook (`Callable[[Request, UUID], Awaitable[bool]]`) for multi-tenant deployments. Validated at `create_router()` time: must be an `async def` callable (`async def` function, `functools.partial` wrapping one, or callable object with `async def __call__`); non-callables and synchronous callables raise `TypeError`. Runs at request entry on both endpoints before touching Redis, SSE slots, or Postgres, and re-runs on live SSE streams on a heartbeat-bounded cadence. Does not replace or bypass `auth_dependency`. See [Per-job authorization (multi-tenant)](#per-job-authorization-multi-tenant). |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams: invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Interval for keepalive SSE comments. The keepalive tick is also the session and per-job authorization re-check cadence, so the effective interval is capped at 60 s: a revoked session or tenant grant ends a quiet stream within at most 60 s, whatever this is set to. |
 | `max_sse_connections` | `int \| None` | `None` (`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS`, default 50) | Maximum concurrent progress streams this process will serve; further connections get HTTP 429. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
@@ -326,10 +327,15 @@ should pass both: `auth_dependency` to authenticate requests (still required out
 `authorize_job` to enforce tenant/resource ownership against your application's own ownership
 tables.
 
+`create_router()` validates `authorize_job` eagerly at startup: it must be an `async def` callable
+(a coroutine function, a `functools.partial` wrapping one, or a callable object whose `__call__` is
+`async def`). Passing a non-callable or a plain synchronous callable raises `TypeError` immediately
+instead of blocking the event loop or failing at request time.
+
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from uuid import UUID
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 
 from taskq.web.progress import JobAuthorizer, create_router
 
@@ -342,11 +348,9 @@ async def authorize_tenant_job(request: Request, job_id: UUID) -> bool:
             job_id,
             tenant_id,
         )
-    if not allowed:
-        # Raise 404 instead of returning False when you want to avoid
-        # revealing whether a foreign job_id exists.
-        raise HTTPException(status_code=404, detail="job not found")
-    return True
+    # Default contract: returning False produces HTTP 403 ("job not authorized")
+    # for both unknown and foreign job IDs before TaskQ queries Postgres.
+    return bool(allowed)
 
 
 authorizer: JobAuthorizer = authorize_tenant_job
@@ -358,6 +362,20 @@ progress_router = create_router(
     authorize_job=authorizer,
 )
 ```
+
+**Choosing between `403` (default) and `404` (anti-enumeration):**
+
+- **Default (`return False` → `403 Forbidden`):** returning `False` produces
+  `HTTP 403` (`{"detail": "job not authorized"}`). Because `authorize_job` runs before TaskQ queries
+  PostgreSQL, an ownership query like the one above returns `False` identically for both unknown
+  job IDs and foreign-tenant job IDs — so returning `403` for both does not leak job existence on
+  its own.
+- **Hide existence behind `404 Not Found` (`raise HTTPException(404)`):** if your API contract
+  prefers `404` for unauthorized resources so missing and unauthorized jobs share one status code,
+  raise `HTTPException(status_code=404, detail="job not found")` inside `authorize_job` whenever
+  `not allowed`. TaskQ propagates host-raised `HTTPException` instances unchanged (status code,
+  detail, and headers). Avoid mixing the two (for example, returning `404` for unknown IDs and
+  `False` / `403` for foreign IDs), which would reintroduce an existence oracle.
 
 ### Request-time ordering
 
@@ -380,9 +398,9 @@ Each invocation is bounded by a 5-second timeout and fails closed:
 |---|---|
 | `result is True` | Authorized; request proceeds and records the monotonic authorization timestamp. |
 | Any other return value (`False`, `None`, `1`, `"yes"`, etc.) | `403 Forbidden` with `{"detail": "job not authorized"}`. |
-| Raises `HTTPException` | Propagated unchanged (use `HTTPException(status_code=404)` to prevent job-existence oracles). |
-| Exceeds 5 s (`TimeoutError`) | Logs low-cardinality `progress-job-authorization-timeout`; returns `503 Service Unavailable` with `{"detail": "job authorization unavailable"}` and `Retry-After: 2`. |
-| Raises any other `Exception` | Logs low-cardinality `progress-job-authorization-failed` (`job_id`, `endpoint`, `error_type` — never headers, tokens, or secrets); returns `500 Internal Server Error` with `{"detail": "job authorization failed"}`. |
+| Raises `HTTPException` | Propagated unchanged (for example, raise `HTTPException(status_code=404, detail="job not found")` to match missing-job responses). |
+| Exceeds TaskQ's 5 s timeout bound | Logs low-cardinality `progress-job-authorization-timeout` (`job_id`, `endpoint`, `timeout_seconds`); returns `503 Service Unavailable` with `{"detail": "job authorization unavailable"}` and `Retry-After: 2`. |
+| Raises any other `Exception` (including a host-raised `TimeoutError`) | Logs `progress-job-authorization-failed` (`job_id`, `endpoint`, `error_type`, plus scrubbed `exception.*` fields via `exc_info` — never request headers, cookies, tokens, or unredacted credentials); returns `500 Internal Server Error` with `{"detail": "job authorization failed"}` without exposing exception text. |
 | `asyncio.CancelledError` / other `BaseException` | Propagated unchanged. |
 
 ### Heartbeat-bounded mid-stream rechecks
@@ -405,6 +423,16 @@ re-invoke it on a heartbeat-bounded cadence:
   unexpected exception, the generator returns immediately **without** emitting `event: done` and
   its `finally` block deterministically unsubscribes/closes Redis pub/sub and releases the SSE
   connection slot. A browser `EventSource` that reconnects is then refused at request entry.
+
+Mid-stream recheck failures emit low-cardinality structured log events (never exposing exception
+text or secrets on the SSE wire):
+
+| Event | Level | Key fields | Meaning |
+|---|---|---|---|
+| `sse-job-authorization-revoked` | `WARNING` | `job_id`, `channel`, `stream_phase` | `authorize_job` returned `False` or any non-`True` value. |
+| `sse-job-authorization-http-error` | `WARNING` | `job_id`, `channel`, `stream_phase`, `status_code` | `authorize_job` raised `HTTPException` (preserves `status_code` so `403`/`404` denials stay distinguishable from `503` outages; `detail` is not logged). |
+| `sse-job-authorization-timeout` | `WARNING` | `job_id`, `channel`, `stream_phase`, `timeout_seconds` | `authorize_job` exceeded TaskQ's 5 s bound. |
+| `sse-job-authorization-failed` | `ERROR` | `job_id`, `channel`, `stream_phase`, `error_type`, scrubbed `exception.*` | `authorize_job` raised an unexpected `Exception`, including a host-raised `TimeoutError`. |
 
 ---
 

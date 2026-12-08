@@ -538,10 +538,12 @@ async def test_heartbeat_interval_above_the_cap_is_clamped_and_warned(
         progress_data: str,
         resolved_last_event_id: int | None,
         heartbeat_secs: float,
-        sse_slot_semaphore: asyncio.Semaphore | None = None,
+        sse_slot_semaphore: asyncio.Semaphore | sse_limit.SlotLease | None = None,
         session_verifier: Callable[[], Awaitable[bool]] | None = None,
         pool_readiness: Callable[[], bool] | None = None,
-        **kwargs: Any,
+        job_authorizer: Callable[[], Awaitable[bool]] | None = None,
+        last_authorized_at: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> AsyncIterator[Any]:
         # Runs when the route builds the generator, before streaming starts.
         captured["heartbeat_secs"] = heartbeat_secs
@@ -557,7 +559,9 @@ async def test_heartbeat_interval_above_the_cap_is_clamped_and_warned(
             sse_slot_semaphore,
             session_verifier,
             pool_readiness,
-            **kwargs,
+            job_authorizer,
+            last_authorized_at,
+            clock,
         ):
             yield event
 
