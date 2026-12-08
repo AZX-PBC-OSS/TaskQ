@@ -446,36 +446,45 @@ worker beside `taskq_jobs_by_status`.
 
 ### Capacity ownership: the seed-only trap
 
-The `@actor(max_concurrent=...)` literal only *seeds* the `actor_config` row on first
-registration. Two production-shaped consequences:
+Under the default **`capacity_owner="operator"`**, the `@actor(max_concurrent=...)`, `max_pending`,
+and `result_ttl` literals only *seed* the `actor_config` row on first registration. Two
+production-shaped consequences on operator-owned actors:
 
-- **Stored rows win.** Once a row exists, code changes to `max_concurrent` are ignored (logged as
+- **Stored rows win.** Once a row exists, code changes to `max_concurrent` (and `result_ttl`, or
+  explicit `max_pending` once a non-NULL stored cap exists) are ignored (logged as
   `actor-config-capacity-override`). Tune live without restarts:
 - **A stored `NULL` means *uncapped*, and pre-existing rows can null your literals.** A schema
-  first populated before an actor grew a capacity literal keeps `max_concurrent` NULL forever:
-  every decorator literal in the repo is dead config, nothing fails, and the fleet runs uncapped.
-  This has happened across whole fleets (rows seeded by an early deploy, literals added later,
-  zero signal). Audit with:
+  first populated before an actor grew a capacity literal keeps `max_concurrent` NULL forever under
+  `capacity_owner="operator"`: every decorator literal in the repo is dead config, nothing fails,
+  and the fleet runs uncapped. This has happened across whole fleets (rows seeded by an early
+  deploy, literals added later, zero signal). Audit with:
 
 ```bash
-taskq actor-config list    # treat any NULL capacity as a decision you never made
+taskq actor-config diff --actors myapp.actors:registry   # owner + literal vs stored row
+taskq actor-config list                                  # treat any NULL capacity as a decision you never made
 taskq actor-config set my_actor --max-concurrent 10
 ```
 
-The exception is **`max_pending`**: a NULL stored value falls back to the code literal, so its
-declarations work on deploy. (`max_pending` rejects enqueues past the queued depth with
-`MaxPendingExceededError`, surfaced as `taskq.backpressure.errors` with `kind="max_pending"`;
-filter on the `kind` label, because the same counter also carries identity-serialization
-refusals (`unique_for_lock_timeout`, `idempotency_lock_timeout`) that are lock contention, not
-capacity pressure.)
+Under `capacity_owner="operator"`, the exception is **`max_pending`**: a NULL stored value falls
+back to the code literal at enqueue time, so its declarations work on deploy. (`max_pending` rejects
+enqueues past the queued depth with `MaxPendingExceededError`, surfaced as
+`taskq.backpressure.errors` with `kind="max_pending"`; filter on the `kind` label, because the same
+counter also carries identity-serialization refusals (`unique_for_lock_timeout`,
+`idempotency_lock_timeout`) that are lock contention, not capacity pressure.)
 
-Two viable ownership postures; pick one deliberately:
+Two shipped ownership postures; pick one deliberately per actor via `capacity_owner`:
 
-1. **Operator-owned** (TaskQ's default): literals are seeds; operators tune with the CLI; drift
-   is logged. Requires someone to watch the log line.
-2. **Boot-time convergence**: your startup code writes the literals into `actor_config` on every
-   boot, making code the source of truth. An operator's live tune then reverts on the next deploy;
-   document that.
+1. **Operator-owned (`capacity_owner="operator"`, TaskQ's default):** literals are seeds; operators
+   tune live with `taskq actor-config set`; differing explicit literals log
+   `actor-config-capacity-override` at info level and are auditable via `taskq actor-config diff`.
+2. **Code-owned (`capacity_owner="code"`):** declare `capacity_owner="code"` on `@actor(...)` so
+   worker startup converges stored capacity on every boot (logging each change at WARNING as
+   `actor-config-capacity-code-change`). `max_concurrent` and `result_ttl` always converge to the
+   code literal; an explicit `max_pending=N` converges to `N`, an explicit `max_pending=None` clears
+   the stored column to SQL `NULL`, and omitting `max_pending` preserves whatever cap is currently
+   stored without drift logs. An operator's live tune reverts on the next boot for converged fields;
+   reserve `capacity_owner="code"` for actors whose capacity belongs in version control rather than
+   live overrides.
 
 The queue assignment is operator-owned once a row exists: move an actor between queues
 with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the target inherits the old queue's
@@ -1690,7 +1699,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | `round_robin` expected but never set (or no `fairness_key`) | fairness silently off; `__null__` cohort = plain FIFO | set the queue mode; key every enqueue; see [§3](#starvation-priority-and-fairness) |
 | `TASKQ_MIGRATE_ON_START=true` expected to run in the worker | warning `migrate-on-start-ignored-by-worker` | run migrations in a pre-deploy job / admin UI ([deployment.md](deployment.md#migration-strategy)) |
 | `taskq queues set-max-concurrent` changed, jobs still run above the new cap | the stored cap is right; the holders were already running | a shrink or clear marks the surplus slots `draining`: they are jobs that started before the change and are never replaced as they finish (`/admin/queues` shows the draining count per queue). Only a raw `UPDATE queues SET max_concurrent = ...` bypasses the setter's bucket reconcile, and the leader's `leader.queue_caps` backstop converges it on a later pass |
-| `@actor(max_concurrent=...)` added in code, no effect | `actor-config-capacity-override` log | stored `actor_config` wins; NULL = uncapped; audit with `taskq actor-config list` ([§3](#capacity-ownership-the-seed-only-trap)) |
+| `@actor(max_concurrent=...)` added in code, no effect | `actor-config-capacity-override` log | under default `capacity_owner="operator"`, stored `actor_config` wins (`NULL` = uncapped); audit with `taskq actor-config diff` / `list`, tune with `taskq actor-config set`, or opt into `capacity_owner="code"` ([§3](#capacity-ownership-the-seed-only-trap)) |
 | Actor's `metadata` changed after first registration | worker refuses to boot (`ActorConfigDriftList`) | one-boot `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` ([§3](#capacity-ownership-the-seed-only-trap)); a `queue` change is a move, not drift; `taskq actor-config move-queue` |
 | `.env` files expected to lose to (or beat) process env | config resolves "backwards" | dotenvmodel 1.x: **process env beats `.env`** unless `DOTENV_OVERRIDE=true` ([configuration.md](configuration.md); and mind the loading CWD |
 | Actor registry passed as a generator (or generated actors missing from it) | zero/n actors registered | pass a mapping; test that every actor name is in the registry; see [workers.md: Actor registry](workers.md#actor-registry) |
@@ -1831,7 +1840,7 @@ about which knob to reach for once the fire is out. Admin routes referenced belo
 
 | You see | First knob(s) | Confirm it worked | Failure mode of over-tuning |
 |---|---|---|---|
-| **Actor saturated**: `taskq_worker_active_jobs / taskq_worker_max_concurrency > 0.9` sustained while `taskq.jobs.oldest_pending_age_seconds` climbs; `/admin/actors` shows the actor pinned at its cap. No shipped alert: this one is a dashboard check. | `taskq actor-config set ACTOR --max-concurrent N` (live; the stored row wins over the code literal; see [§3 seed-only trap](#capacity-ownership-the-seed-only-trap)); `TASKQ_MAX_CONCURRENCY` or more replicas when no per-actor cap binds (the math: [§3 when to add workers](#when-to-add-workers-saturation-not-depth), [§4 throughput](#4-sizing-workers-and-postgres-connections)) | Utilisation drops below 0.9 and `oldest_pending_age` flattens on the *other* actors first | Pushing `max_concurrent` high "to use the fleet" removes the damper that was protecting a downstream dependency; adding replicas when a strict queue cap or `ConcurrencyReservation` is the real bound buys idle pods |
+| **Actor saturated**: `taskq_worker_active_jobs / taskq_worker_max_concurrency > 0.9` sustained while `taskq.jobs.oldest_pending_age_seconds` climbs; `/admin/actors` shows the actor pinned at its cap. No shipped alert: this one is a dashboard check. | `taskq actor-config set ACTOR --max-concurrent N` (live; under default `capacity_owner="operator"` the stored row wins over the code literal — on `capacity_owner="code"` actors the next boot converges back to the code literal; see [§3 seed-only trap](#capacity-ownership-the-seed-only-trap)); `TASKQ_MAX_CONCURRENCY` or more replicas when no per-actor cap binds (the math: [§3 when to add workers](#when-to-add-workers-saturation-not-depth), [§4 throughput](#4-sizing-workers-and-postgres-connections)) | Utilisation drops below 0.9 and `oldest_pending_age` flattens on the *other* actors first | Pushing `max_concurrent` high "to use the fleet" removes the damper that was protecting a downstream dependency; adding replicas when a strict queue cap or `ConcurrencyReservation` is the real bound buys idle pods |
 | **Worker CPU / event-loop lag**: watchdog tier-1 `loop-lag` warnings with faulthandler dumps; `/admin/workers` shows beats arriving late. No shipped alert. The stall ATTRIBUTION names the actor: `taskq_worker_loop_stall_attributions_total` (and the worker's Stall hotspots column) tells you which actor's synchronous code is blocking the loop, and as `blocking_call` (released the GIL: move it to a thread) or `gil_held` (held the GIL: chunk it or move it off the loop) | More worker processes (asyncio is one thread per process; CPU-bound actors block the loop, [§3](#3-concurrency-process-actor-queue-fleet)); lower `TASKQ_MAX_CONCURRENCY` per process. `TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET` / `TASKQ_WATCHDOG_LOOP_LAG_BUDGET` only after the host is provably not loaded | Lag warnings stop *without* having touched the budgets | Raising the lag budgets converts a designed trip-and-restart into a wedged worker that keeps serving slowly; the terminal detector exists so the supervisor restarts you |
 | **Queue depth growing, live workers idle**: `TaskQQueueDepthHigh` fires while utilisation stays low; `taskq.jobs.queue_wait_seconds` p99 rises with flat depth; `/admin/queues/{queue}` shows depth sitting on one queue | Queue mode + fairness: `taskq queues set-mode <queue> round_robin` and `fairness_key` on the hot producers ([§3 starvation](#starvation-priority-and-fairness)); the actor's `max_concurrent` damper or a reservation holding slots; `TASKQ_DISPATCH_OVERSAMPLE` when identity collisions or many dispatchers poll the same actor+queue | `queue_wait_seconds` flattens while depth stays flat, then drains | `oversample` above the number of dispatchers that routinely poll the same actor+queue enlarges every candidate window for nothing; `round_robin` set without `fairness_key` collapses to FIFO with zero signal |
 | **Pending backlog with `stranded > 0`**: `TaskQStrandedJobs`; `taskq.jobs.stranded` carries the `reason` (`no_actor_config` / `unserved_queue` / `stamp_unresolved` / `workflow_root_missing`); `/admin/actors` misses the actor | The first reason is routing: register the actor on a worker consuming that queue (`TASKQ_QUEUES` / `--queues`), or `taskq actor-config move-queue` ([§3 capacity ownership](#capacity-ownership-the-seed-only-trap)). The second is routing/infrastructure: no live worker serves the routing queue — subscribe one or fix the fleet. The third is a dead hold stamp: no knob — the leader's `wf_hold_stamp_reconcile` arm clears it on its next tick (see the [TaskQStrandedJobs runbook](runbooks.md#taskqstrandedjobs) for the incident read). The fourth is CONTROL-PLANE DATA CORRUPTION, not a routing or infrastructure condition: the run's own `__flow__` root row is gone — no worker knob and no registration repairs it; follow the stranded-jobs runbook's restore-or-quarantine recovery (per-run cancel no-ops without a root). `TASKQ_STRANDED_JOBS_INTERVAL` is detection cadence only for all four | The stranded gauge returns to 0 per actor (for a dead stamp, when the reconcile tick clears it; for a restored root, the reason disappears from the next tick) | Shortening the interval polls Postgres more often and recovers nothing; it is a detector period, not a repair loop |

@@ -13,12 +13,11 @@ from uuid import UUID
 
 from taskq.backend._protocol import JobId, JobRow, QueueMode
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, SMALLINT_MAX
-from taskq.obs import record_worker_queue_claims
 from taskq.queue_capacity import (
     BudgetedDispatchState,
+    BudgetedPassStage,
     QueueCapacityBudgets,
-    allocate_drr,
-    plan_pass1,
+    execute_budgeted_round,
 )
 from taskq.testing._reads import _read_copy
 
@@ -582,9 +581,10 @@ async def _dispatch_budgeted(
 ) -> list[JobRow]:
     """In-memory parity mirror of :func:`taskq.backend._dispatch._dispatch_budgeted`.
 
-    Shares the exact pure-Python ``plan_pass1`` / ``allocate_drr`` scheduler
-    and delegates each per-queue claim to :func:`_dispatch_batch` (which returns
-    fresh ``_read_copy`` rows with ``claimed_routing_queue`` projected).
+    Delegates Pass-1 accounting, Pass-2 shortfall redistribution, and follow-up
+    tracking to :func:`taskq.queue_capacity.execute_budgeted_round`, supplying
+    :func:`_dispatch_batch` as the per-queue claim callback (which returns fresh
+    ``_read_copy`` rows with ``claimed_routing_queue`` projected).
 
     Known divergences from PostgreSQL: this in-memory backend has no pooled
     checkout, no warm :class:`QueueStateCache` path, and no mid-round
@@ -592,16 +592,7 @@ async def _dispatch_budgeted(
     preservation and warm-cache pause parity are exercised against PostgreSQL.
     """
     policy = budgets.policy
-    is_followup = state.needs_followup
-    state.needs_followup = False
-    if not is_followup:
-        state.idle_probed_queues.clear()
-
-    if candidate_queues is not None:
-        cand_set = set(candidate_queues)
-        requested_queues = [q for q in policy.queues if q in cand_set]
-    else:
-        requested_queues = list(policy.queues)
+    requested_queues = state.begin_round(policy, candidate_queues)
 
     if (
         capacity <= 0
@@ -618,79 +609,20 @@ async def _dispatch_budgeted(
         else:
             claimable_queues.append(q)
 
-    if not claimable_queues or budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
-        state.idle_probed_queues.clear()
-        return []
+    async def _claim_queue(
+        queue: str,
+        limit: int,
+        _pass_stage: BudgetedPassStage,
+    ) -> list[JobRow]:
+        return await _dispatch_batch(self, worker_id, [queue], limit, lock_lease)
 
-    plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
-    if not plan.ordered_queues:
-        state.idle_probed_queues.clear()
-        return []
-
-    claimed_rows: list[JobRow] = []
-    unused_elastic = 0
-    short_queues: set[str] = set()
-    for q in plan.ordered_queues:
-        target_q = plan.target[q]
-        rows = await _dispatch_batch(self, worker_id, [q], target_q, lock_lease)
-        claimed_rows.extend(rows)
-        n = len(rows)
-        claimed_reserved = min(n, plan.phase_a[q])
-        claimed_elastic = n - claimed_reserved
-        unused_elastic += plan.phase_b[q] - claimed_elastic
-        if claimed_reserved > 0:
-            record_worker_queue_claims(q, tranche="reserved", count=claimed_reserved)
-        if claimed_elastic > 0:
-            record_worker_queue_claims(q, tranche="elastic", count=claimed_elastic)
-        if n < target_q:
-            state.reset_queue(q, policy.queues)
-            short_queues.add(q)
-
-    eligible_pass2 = [q for q in claimable_queues if q not in short_queues]
-    remaining_capacity = capacity - len(claimed_rows)
-    pass2_elastic = min(unused_elastic, remaining_capacity)
-    if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
-        extra_targets = allocate_drr(policy, state, eligible_pass2, pass2_elastic)
-        pass2_short: set[str] = set()
-        pass2_unused = 0
-        for q in eligible_pass2:
-            extra_q = extra_targets.get(q, 0)
-            if extra_q <= 0:
-                continue
-            rows = await _dispatch_batch(self, worker_id, [q], extra_q, lock_lease)
-            claimed_rows.extend(rows)
-            n = len(rows)
-            if n > 0:
-                record_worker_queue_claims(q, tranche="elastic", count=n)
-            if n < extra_q:
-                state.reset_queue(q, policy.queues)
-                pass2_short.add(q)
-                pass2_unused += extra_q - n
-        if claimed_rows:
-            state.idle_probed_queues.clear()
-            if (
-                pass2_unused > 0
-                and (capacity - len(claimed_rows)) > 0
-                and any(q not in pass2_short for q in eligible_pass2)
-            ):
-                state.needs_followup = True
-        else:
-            before_probed = len(state.idle_probed_queues)
-            state.idle_probed_queues.update(short_queues)
-            state.idle_probed_queues.update(pass2_short)
-            if (
-                len(state.idle_probed_queues) > before_probed
-                and pass2_unused > 0
-                and capacity > 0
-                and any(q not in state.idle_probed_queues for q in eligible_pass2)
-            ):
-                state.needs_followup = True
-            else:
-                state.idle_probed_queues.clear()
-    else:
-        state.idle_probed_queues.clear()
-
-    return claimed_rows
+    return await execute_budgeted_round(
+        budgets=budgets,
+        state=state,
+        claimable_queues=claimable_queues,
+        capacity=capacity,
+        claim_queue=_claim_queue,
+    )
 
 
 def _set_queue_mode(self: "InMemoryBackend", queue_name: str, mode: QueueMode) -> None:

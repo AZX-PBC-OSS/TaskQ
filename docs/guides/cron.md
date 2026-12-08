@@ -583,13 +583,15 @@ supplies `priority`, `start_to_close`, and the `kind="indefinite"` budget's
 stored `actor_config` row is authoritative for the queue, `max_attempts`, retry kind
 and curve, and `result_ttl`. Those stored fields are not one undifferentiated
 operator's row: they follow the stored-row protocol's three ownership families
-([workers.md](workers.md#actorconfig-sync)). The queue, `max_pending`, `max_concurrent`, and
-`result_ttl` are operator-owned once seeded — a queue move
+([workers.md](workers.md#actorconfig-sync)). The queue assignment is always operator-owned once
+seeded; under the default `capacity_owner="operator"`, `max_pending`, `max_concurrent`, and
+`result_ttl` are operator-owned once seeded too — a queue move
 (`taskq actor-config move-queue`) or an operator-set `result_ttl`
 (`taskq actor-config set --result-ttl`) makes fires differ from client enqueues by
-exactly that override for as long as it holds, and `max_concurrent` and `result_ttl`
-switch to code-owned on every boot only for an actor that declares
-`capacity_owner="code"`. `max_attempts` and the retry kind are code-owned and re-synced
+exactly that override for as long as it holds. On an actor that declares
+`capacity_owner="code"`, `max_concurrent`, `result_ttl`, and an explicitly declared
+`max_pending=N` or `max_pending=None` converge from the declaration on every boot
+(omitting `max_pending` preserves whatever cap is currently stored). `max_attempts` and the retry kind are code-owned and re-synced
 from the declaration on every worker boot — a changed literal deploys by code, visible
 as `actor-config-retry-contract-change`. The four retry-curve columns (`retry_base`,
 `retry_cap`, `retry_backoff`, `retry_jitter`) are seeded at first registration only,

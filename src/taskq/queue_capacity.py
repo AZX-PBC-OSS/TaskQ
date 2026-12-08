@@ -22,24 +22,29 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Literal, cast
 
 from taskq._json import loads_strict_json_object
+from taskq.obs import record_worker_queue_claims
 
 __all__ = [
     "BudgetedDispatchState",
+    "BudgetedPassStage",
     "Pass1Plan",
     "QueueCapacityBudgets",
     "QueueCapacityPolicy",
     "QueueCapacityValidationError",
     "QueueWakeSignal",
     "allocate_drr",
+    "execute_budgeted_round",
     "parse_queue_int_mapping",
     "plan_pass1",
     "validate_queue_int_mapping",
 ]
+
+type BudgetedPassStage = Literal["pass1", "pass2"]
 
 
 class QueueCapacityValidationError(ValueError):
@@ -345,6 +350,21 @@ class BudgetedDispatchState:
     needs_followup: bool = False
     idle_probed_queues: set[str] = field(default_factory=set[str])
 
+    def begin_round(
+        self,
+        policy: QueueCapacityPolicy,
+        candidate_queues: Sequence[str] | None,
+    ) -> list[str]:
+        """Consume any pending follow-up flag and filter *candidate_queues* in policy order."""
+        is_followup = self.needs_followup
+        self.needs_followup = False
+        if not is_followup:
+            self.idle_probed_queues.clear()
+        if candidate_queues is not None:
+            cand_set = set(candidate_queues)
+            return [q for q in policy.queues if q in cand_set]
+        return list(policy.queues)
+
     def reset_queue(self, queue: str, policy_queues: tuple[str, ...]) -> None:
         """Zero *queue*'s deficit and advance the rotation cursor if it points at *queue*."""
         self.deficit[queue] = 0
@@ -484,6 +504,103 @@ def plan_pass1(
         phase_b={q: phase_b.get(q, 0) for q in ordered},
         target=target,
     )
+
+
+async def execute_budgeted_round[RowT](
+    *,
+    budgets: QueueCapacityBudgets,
+    state: BudgetedDispatchState,
+    claimable_queues: Sequence[str],
+    capacity: int,
+    claim_queue: Callable[[str, int, BudgetedPassStage], Awaitable[list[RowT]]],
+) -> list[RowT]:
+    """Run Pass-1 accounting, Pass-2 shortfall redistribution, and follow-up tracking.
+
+    Driver-free round state machine shared by both the PostgreSQL and in-memory
+    budgeted dispatch backends. Callers handle paused-queue resolution and
+    connection/error staging, then supply ``claim_queue(queue, limit, pass_stage)``
+    to execute each per-queue claim.
+    """
+    policy = budgets.policy
+    if (
+        capacity <= 0
+        or not claimable_queues
+        or budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0
+    ):
+        state.idle_probed_queues.clear()
+        return []
+
+    plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
+    if not plan.ordered_queues:
+        state.idle_probed_queues.clear()
+        return []
+
+    claimed_rows: list[RowT] = []
+    unused_elastic = 0
+    short_queues: set[str] = set()
+    for q in plan.ordered_queues:
+        target_q = plan.target[q]
+        rows = await claim_queue(q, target_q, "pass1")
+        claimed_rows.extend(rows)
+        n = len(rows)
+        claimed_reserved = min(n, plan.phase_a[q])
+        claimed_elastic = n - claimed_reserved
+        # Reserved shortfall (phase_a[q] - claimed_reserved) is never added to
+        # unused_elastic (non-borrowable guarantee).
+        unused_elastic += plan.phase_b[q] - claimed_elastic
+        if claimed_reserved > 0:
+            record_worker_queue_claims(q, tranche="reserved", count=claimed_reserved)
+        if claimed_elastic > 0:
+            record_worker_queue_claims(q, tranche="elastic", count=claimed_elastic)
+        if n < target_q:
+            state.reset_queue(q, policy.queues)
+            short_queues.add(q)
+
+    eligible_pass2 = [q for q in claimable_queues if q not in short_queues]
+    remaining_capacity = capacity - len(claimed_rows)
+    pass2_elastic = min(unused_elastic, remaining_capacity)
+    if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
+        extra_targets = allocate_drr(policy, state, eligible_pass2, pass2_elastic)
+        pass2_short: set[str] = set()
+        pass2_unused = 0
+        for q in eligible_pass2:
+            extra_q = extra_targets.get(q, 0)
+            if extra_q <= 0:
+                continue
+            rows = await claim_queue(q, extra_q, "pass2")
+            claimed_rows.extend(rows)
+            n = len(rows)
+            if n > 0:
+                record_worker_queue_claims(q, tranche="elastic", count=n)
+            if n < extra_q:
+                state.reset_queue(q, policy.queues)
+                pass2_short.add(q)
+                pass2_unused += extra_q - n
+        if claimed_rows:
+            state.idle_probed_queues.clear()
+            if (
+                pass2_unused > 0
+                and (capacity - len(claimed_rows)) > 0
+                and any(q not in pass2_short for q in eligible_pass2)
+            ):
+                state.needs_followup = True
+        else:
+            before_probed = len(state.idle_probed_queues)
+            state.idle_probed_queues.update(short_queues)
+            state.idle_probed_queues.update(pass2_short)
+            if (
+                len(state.idle_probed_queues) > before_probed
+                and pass2_unused > 0
+                and capacity > 0
+                and any(q not in state.idle_probed_queues for q in eligible_pass2)
+            ):
+                state.needs_followup = True
+            else:
+                state.idle_probed_queues.clear()
+    else:
+        state.idle_probed_queues.clear()
+
+    return claimed_rows
 
 
 class QueueWakeSignal(asyncio.Event):

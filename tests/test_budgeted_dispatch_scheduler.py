@@ -221,7 +221,7 @@ async def test_zero_elastic_slots_static_partitioning() -> None:
 
 
 @pytest.mark.asyncio
-async def test_single_slot_worker_c1_weighted_rotation_and_pass2_shortfall() -> None:
+async def test_single_slot_worker_weighted_rotation_and_pass2_shortfall() -> None:
     backend = _make_backend()
     await _seed_jobs(backend, actor="a_actor", queue="a", count=1)
     await _seed_jobs(backend, actor="b_actor", queue="b", count=3)
@@ -516,8 +516,10 @@ async def test_producer_loop_preserves_partial_claims_on_budgeted_dispatch_error
 async def test_producer_loop_budgeted_first_round_stop_runs_exit_handback(
     monkeypatch: Any,
 ) -> None:
-    """Setting made_a_claim=True before awaiting dispatch_budgeted ensures a
-    stop arriving during the very first round still drains local hand-back."""
+    """Setting made_a_claim before awaiting dispatch_budgeted ensures a
+    stop-in-progress exit during the first round still runs post-loop hand-back
+    (while task cancellation unwinds and relies on lease-aged heartbeat
+    reconciliation gated by job_dml_window)."""
     settings = WorkerSettings.load_from_dict(
         {
             "TASKQ_QUEUES": "a,b",
@@ -945,3 +947,81 @@ async def test_budgeted_followup_discovers_work_on_unprobed_queue_before_parking
         assert idle_rounds <= len(policy.queues)
     assert idle_rounds <= len(policy.queues)
     assert state.idle_probed_queues == set()
+
+
+@pytest.mark.asyncio
+async def test_producer_loop_honors_needs_followup_immediately_without_cooldown_or_poll_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When dispatch_budgeted arms state.needs_followup=True, producer_loop must
+    immediately run the follow-up round without waiting on either the short-round
+    cooldown or poll_interval."""
+    monkeypatch.setattr("taskq.worker.run._CLAIM_COOLDOWN_SECONDS", 60.0)
+
+    backend = _make_backend()
+    for q in ("a", "b", "c", "d"):
+        backend.register_actor_config(actor=f"act_{q}", queue=q)
+    seeded = await _seed_jobs(backend, actor="act_c", queue="c", count=1)
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "a,b,c,d",
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"a": 1}',
+            "TASKQ_NOTIFY_ENABLED": "false",
+            "TASKQ_POLL_INTERVAL": "60.0",
+        }
+    )
+    deps = _make_producer_deps(settings)
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
+    shutdown = asyncio.Event()
+    stop = asyncio.Event()
+
+    post_round_followup: list[bool] = []
+    seen_candidates: list[list[str] | None] = []
+    real_dispatch_budgeted = backend.dispatch_budgeted
+
+    async def _observing_dispatch_budgeted(
+        worker_id: UUID,
+        *,
+        capacity: int,
+        budgets: QueueCapacityBudgets,
+        state: BudgetedDispatchState,
+        candidate_queues: Sequence[str] | None,
+        lock_lease: timedelta,
+    ) -> list[JobRow]:
+        seen_candidates.append(list(candidate_queues) if candidate_queues is not None else None)
+        rows = await real_dispatch_budgeted(
+            worker_id,
+            capacity=capacity,
+            budgets=budgets,
+            state=state,
+            candidate_queues=candidate_queues,
+            lock_lease=lock_lease,
+        )
+        post_round_followup.append(state.needs_followup)
+        if rows:
+            shutdown.set()
+        return rows
+
+    monkeypatch.setattr(backend, "dispatch_budgeted", _observing_dispatch_budgeted)
+
+    # Both poll_interval and _CLAIM_COOLDOWN_SECONDS are 60s, so this 2s bound
+    # fails immediately if producer_loop sleeps on either instead of running the
+    # follow-up round right away.
+    await asyncio.wait_for(
+        producer_loop(
+            deps,
+            local_queue,
+            shutdown,
+            stop,
+            backend=backend,
+            worker_id=new_uuid(),
+        ),
+        timeout=2.0,
+    )
+
+    assert post_round_followup == [True, False]
+    assert seen_candidates == [None, None]
+    assert local_queue.qsize() == 1
+    assert local_queue.get_nowait().id == seeded[0].id

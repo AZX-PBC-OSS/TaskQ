@@ -632,6 +632,7 @@ def test_boot_diagnostics_warn_only_when_configured_reserved_exceeds_fleet_cap(
         stored_rows=stored_rows,
         queue_rows=queue_rows_capped,
         log=structlog.get_logger("test.startup"),
+        capacity_policy=QueueCapacityPolicy.from_settings(settings_exceeds),
     )
 
     exceeds = [
@@ -663,6 +664,7 @@ def test_boot_diagnostics_warn_only_when_configured_reserved_exceeds_fleet_cap(
         stored_rows=stored_rows,
         queue_rows=queue_rows_uncapped,
         log=structlog.get_logger("test.startup"),
+        capacity_policy=None,
     )
     assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
 
@@ -682,6 +684,26 @@ def test_boot_diagnostics_warn_only_when_configured_reserved_exceeds_fleet_cap(
         stored_rows=stored_rows,
         queue_rows=queue_rows_uncapped,
         log=structlog.get_logger("test.startup"),
+        capacity_policy=QueueCapacityPolicy.from_settings(settings_drr),
+    )
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
+
+    # 4. Never re-validates mutated settings when capacity_policy=None (never raises).
+    structlog_capture.clear()
+    settings_mutated = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical",
+            "TASKQ_MAX_CONCURRENCY": "4",
+        }
+    )
+    settings_mutated.queue_concurrency_reserved = {"not_subscribed": 1}
+    _emit_resolved_capacity_startup_lines(
+        settings_mutated,
+        {"crit_actor": _crit},
+        stored_rows=stored_rows,
+        queue_rows=queue_rows_uncapped,
+        log=structlog.get_logger("test.startup"),
+        capacity_policy=None,
     )
     assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
 
@@ -884,6 +906,7 @@ def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
         reg.mark_enqueued(job_id, claim_epoch=1, routing_queue="critical")
 
     stop = threading.Event()
+    writer_errors: list[BaseException] = []
     registry_errors: list[BaseException] = []
     callback_errors: list[BaseException] = []
     scrape_count = 0
@@ -909,30 +932,39 @@ def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
 
     def _mutate() -> None:
         # Single writer matching the worker's event loop across 1,500 full cycles.
-        for _ in range(1500):
-            for job_id in ids:
-                reg.mark_enqueued(job_id, claim_epoch=1, routing_queue="critical")
-                token = reg.mark_claimed(job_id, claim_epoch=1, routing_queue="critical")
-                reg.resolve_claim(job_id, token)
+        try:
+            for _ in range(1500):
+                for job_id in ids:
+                    reg.mark_enqueued(job_id, claim_epoch=1, routing_queue="critical")
+                    token = reg.mark_claimed(job_id, claim_epoch=1, routing_queue="critical")
+                    reg.resolve_claim(job_id, token)
+        except BaseException as exc:
+            writer_errors.append(exc)
 
+    reader_threads = [
+        threading.Thread(target=_scrape_registry),
+        threading.Thread(target=_scrape_gauges),
+    ]
+    writer = threading.Thread(target=_mutate)
     set_worker_queue_capacity_source(reg, policy)
     try:
-        reader_threads = [
-            threading.Thread(target=_scrape_registry),
-            threading.Thread(target=_scrape_gauges),
-        ]
-        writer = threading.Thread(target=_mutate)
         for thread in reader_threads:
             thread.start()
         writer.start()
         writer.join(timeout=15)
-        assert not writer.is_alive(), "writer thread did not finish in time"
+        writer_alive = writer.is_alive()
+    finally:
         stop.set()
         for thread in reader_threads:
-            thread.join(timeout=10)
-    finally:
+            if thread.is_alive():
+                thread.join(timeout=10)
         set_worker_queue_capacity_source(None, None)
 
+    assert not writer_alive, "writer thread did not finish in time"
+    assert all(not thread.is_alive() for thread in reader_threads), (
+        "reader thread did not finish in time"
+    )
+    assert not writer_errors, f"writer thread raised: {writer_errors[:3]}"
     assert not callback_errors, f"gauge callback raised: {callback_errors[:3]}"
     assert not registry_errors, f"occupancy_by_queue raised: {registry_errors[:3]}"
     assert scrape_count > 0

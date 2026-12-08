@@ -510,9 +510,13 @@ async def producer_loop(
                 )
                 if round_target_cap > 0:
                     deps.job_dml_window.dispatch_started()
-                    # Set before awaiting dispatch_budgeted so first-round
-                    # cancellation after an earlier queue committed still runs
-                    # the exit hand-back safely.
+                    # Set before awaiting dispatch_budgeted so a stop arriving
+                    # during the first round (including a partial-commit
+                    # BudgetedDispatchError that breaks out of the loop) still
+                    # runs the post-loop exit hand-back. Task cancellation
+                    # unwinds without reaching the exit hand-back; lease-aged
+                    # heartbeat reconciliation recovers any committed rows once
+                    # job_dml_window clears.
                     made_a_claim = True
                     try:
                         jobs = await backend.dispatch_budgeted(
@@ -3169,7 +3173,7 @@ def _emit_resolved_capacity_startup_lines(
     stored_rows: Mapping[str, ActorConfigRow],
     queue_rows: Mapping[str, QueueRow],
     log: structlog.stdlib.BoundLogger,
-    capacity_policy: QueueCapacityPolicy | None = None,
+    capacity_policy: QueueCapacityPolicy | None,
 ) -> None:
     """Publish the concurrency each registered actor actually resolves to.
 
@@ -3304,14 +3308,10 @@ def _emit_resolved_capacity_startup_lines(
             )
 
     # Zero-extra-query per-queue boot-time capacity diagnostics using the
-    # already-fetched queue_rows snapshot and validated capacity policy.
-    resolved_policy = (
-        capacity_policy
-        if capacity_policy is not None
-        else QueueCapacityPolicy.from_settings(settings)
-    )
+    # already-fetched queue_rows snapshot and pre-validated capacity policy
+    # (never re-validates settings here, preserving the never-raises contract).
     _emit_queue_capacity_boot_diagnostics(
-        resolved_policy,
+        capacity_policy,
         queue_rows=queue_rows,
         log=log,
     )

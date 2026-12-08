@@ -82,6 +82,7 @@ def _emit(
         stored_rows=dict(stored_rows or {}),
         queue_rows=dict(queue_rows or {}),
         log=_startup_log,
+        capacity_policy=None,
     )
 
 

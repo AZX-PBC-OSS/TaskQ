@@ -814,6 +814,7 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
         stored_rows=stored_rows,
         queue_rows=queue_rows,
         log=structlog.get_logger("test.boot.pg"),
+        capacity_policy=QueueCapacityPolicy.from_settings(settings),
     )
 
     exceeded = [
@@ -841,6 +842,7 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
         stored_rows=stored_rows,
         queue_rows=queue_rows,
         log=structlog.get_logger("test.boot.pg"),
+        capacity_policy=None,
     )
     assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
 
@@ -860,5 +862,186 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
         stored_rows=stored_rows,
         queue_rows=queue_rows,
         log=structlog.get_logger("test.boot.pg"),
+        capacity_policy=QueueCapacityPolicy.from_settings(healthy_budgeted_settings),
     )
     assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
+
+
+# ── Idle follow-up termination, unprobed discovery & candidate filtering ──
+
+
+@pytest.mark.asyncio
+async def test_pg_idle_followup_terminates_and_discovers_unprobed_queue_before_parking(
+    pg_dsn: str,
+) -> None:
+    """On real PostgreSQL with queues=[a,b,c,d], max_concurrency=2, reserved={a: 1}:
+    1. A fully drained chain terminates needs_followup within <= len(policy.queues) rounds
+       and clears idle_probed_queues so the producer can park on poll_interval.
+    2. When a job sits on an unprobed queue ('c') while 'a' and 'b' are empty, round 1
+       probes 'a' and 'b' and arms needs_followup=True; the follow-up round claims 'c'
+       and clears idle_probed_queues."""
+    schema = f"tbd_{new_base62()}".lower()
+    stack, deps, backend = await _open_pg_backend(pg_dsn, schema)
+    try:
+        pool = deps.dispatcher_pool
+        worker_id = new_uuid()
+        queues = ["a", "b", "c", "d"]
+
+        async with pool.acquire() as conn:
+            await create_worker(conn, schema, worker_id)
+            await sync_actor_config(
+                conn,
+                [ActorConfig(actor=f"act_{q}", max_concurrent=None, queue=q) for q in queues],
+                schema=schema,
+            )
+
+        policy = QueueCapacityPolicy.from_values(
+            queues=queues,
+            max_concurrency=2,
+            reserved={"a": 1},
+            weights={"a": 1, "b": 1, "c": 1, "d": 1},
+        )
+        assert policy is not None
+
+        # Part 1: all queues drained -> needs_followup clears within <= len(policy.queues) rounds.
+        drained_state = BudgetedDispatchState()
+        drained_rounds = 0
+        saw_followup = False
+        while True:
+            drained_rounds += 1
+            rows = await backend.dispatch_budgeted(
+                worker_id,
+                capacity=2,
+                budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+                state=drained_state,
+                candidate_queues=None,
+                lock_lease=_LEASE,
+            )
+            assert rows == []
+            if drained_state.needs_followup:
+                saw_followup = True
+            else:
+                break
+            assert drained_rounds <= len(policy.queues), (
+                f"idle follow-up failed to terminate within {len(policy.queues)} rounds; "
+                f"probed={drained_state.idle_probed_queues}"
+            )
+        assert saw_followup is True
+        assert drained_rounds <= len(policy.queues)
+        assert drained_state.needs_followup is False
+        assert drained_state.idle_probed_queues == set()
+
+        # Part 2: job on unprobed queue 'c' is discovered on the follow-up round before parking.
+        job_c_id = new_job_id()
+        await backend.enqueue(
+            EnqueueArgs(
+                id=job_c_id,
+                actor="act_c",
+                queue="c",
+                payload={"from": "c"},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=_PAST,
+            )
+        )
+        discovery_state = BudgetedDispatchState()
+
+        # Round 1: probes 'a' (Pass 1) and 'b' (Pass 2); arms immediate follow-up.
+        round1 = await backend.dispatch_budgeted(
+            worker_id,
+            capacity=2,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=discovery_state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+        assert round1 == []
+        assert discovery_state.needs_followup is True
+        assert discovery_state.idle_probed_queues == {"a", "b"}
+
+        # Round 2 (follow-up): probes 'c', claims its job, and clears idle_probed_queues.
+        round2 = await backend.dispatch_budgeted(
+            worker_id,
+            capacity=2,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=discovery_state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+        assert [r.id for r in round2] == [job_c_id]
+        assert round2[0].claimed_routing_queue == "c"
+        assert discovery_state.idle_probed_queues == set()
+        assert discovery_state.needs_followup is False
+    finally:
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pg_candidate_queues_filters_claims_to_target_queue(
+    pg_dsn: str,
+) -> None:
+    """With two backlogged queues, passing a single-element candidate_queues to
+    PostgresBackend.dispatch_budgeted claims only from that queue and projects
+    its claimed_routing_queue on every returned row."""
+    schema = f"tbd_{new_base62()}".lower()
+    stack, deps, backend = await _open_pg_backend(pg_dsn, schema)
+    try:
+        pool = deps.dispatcher_pool
+        worker_id = new_uuid()
+        queues = ["q_alpha", "q_beta"]
+
+        async with pool.acquire() as conn:
+            await create_worker(conn, schema, worker_id)
+            await sync_actor_config(
+                conn,
+                [ActorConfig(actor=f"act_{q}", max_concurrent=None, queue=q) for q in queues],
+                schema=schema,
+            )
+
+        for i in range(4):
+            await backend.enqueue(
+                make_enqueue_args(
+                    actor="act_q_alpha", queue="q_alpha", payload={"i": i}, scheduled_at=_PAST
+                )
+            )
+            await backend.enqueue(
+                make_enqueue_args(
+                    actor="act_q_beta", queue="q_beta", payload={"i": i}, scheduled_at=_PAST
+                )
+            )
+
+        policy = QueueCapacityPolicy.from_values(
+            queues=queues,
+            max_concurrency=4,
+            reserved={"q_alpha": 1},
+            weights={"q_alpha": 1, "q_beta": 1},
+        )
+        assert policy is not None
+        state = BudgetedDispatchState()
+
+        # Narrow to 'q_beta' only: must claim only 'q_beta' (3 elastic slots; q_alpha's
+        # reserved slot stays non-borrowable and q_alpha is never polled).
+        claimed_beta = await backend.dispatch_budgeted(
+            worker_id,
+            capacity=4,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=state,
+            candidate_queues=["q_beta"],
+            lock_lease=_LEASE,
+        )
+        assert len(claimed_beta) == 3
+        assert all(r.claimed_routing_queue == "q_beta" for r in claimed_beta)
+
+        # Narrow to 'q_alpha' only on a fresh budget: must claim only 'q_alpha' (1 reserved + 3 elastic).
+        claimed_alpha = await backend.dispatch_budgeted(
+            worker_id,
+            capacity=4,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=state,
+            candidate_queues=["q_alpha"],
+            lock_lease=_LEASE,
+        )
+        assert len(claimed_alpha) == 4
+        assert all(r.claimed_routing_queue == "q_alpha" for r in claimed_alpha)
+    finally:
+        await stack.aclose()

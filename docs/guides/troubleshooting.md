@@ -729,7 +729,7 @@ Re-run query 2 a minute apart: **unchanged counts mean no progress**, whatever t
 - **Stale or missing worker rows:** the process is not heartbeating; treat it as down and restart it, then see [Heartbeat failures](#7-heartbeat-failures).
 - **Workers fresh but nothing progressing:** work through [Jobs stuck in `pending`](#1-jobs-stuck-in-pending) and [Jobs stuck in `scheduled`](#2-jobs-stuck-in-scheduled), including the promotion stall, whose whole signature is healthy workers plus zero promotion.
 - **`max_concurrent = 0`:** drain mode. `taskq actor-config set <actor> --max-concurrent N` to restore; effective next dispatch cycle.
-- **`max_concurrent` unexpectedly `NULL`:** the decorator literal never reached this deployment: capacity fields are seed-only. See [ActorConfig sync](workers.md#actorconfig-sync).
+- **`max_concurrent` unexpectedly `NULL`:** under the default `capacity_owner="operator"`, capacity fields are seed-only so a decorator literal added after first registration never updates the stored row. Audit with `taskq actor-config diff --actors ...`, tune it live with `taskq actor-config set`, or opt the actor into `capacity_owner="code"` so boot sync converges declared capacity (`max_concurrent`, `result_ttl`, and explicit `max_pending=N`/`None`; omitted `max_pending` is preserved). See [ActorConfig sync](workers.md#actorconfig-sync).
 - **Queue mismatch:** align `TASKQ_QUEUES` with the queues actually used, and confirm via `workers.queues`.
 - **Alert on the DB, not on logs:** page on `max(clock_timestamp() - last_seen_at)` across `{schema}.workers` and on job-completion throughput. A log-based liveness alert cannot detect this failure mode, which is what let it run unnoticed.
 

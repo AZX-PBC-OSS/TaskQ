@@ -402,7 +402,7 @@ Two optional mapping settings divide `max_concurrency` ($C$) into a **reserved t
 
 Both maps default to `{}`. When both are empty, budgeted dispatch is disabled and the worker runs the standard multi-queue dispatch path with zero overhead.
 
-**Validation rules** (enforced at worker `WorkerSettings` load, `taskq worker` CLI startup, and `taskq workgroup validate`; non-worker commands — `taskq doctor`, `taskq migrate up`/`disable-hypertables`, `taskq health`, and the workgroup supervisor's own health-pool and shutdown-grace settings loads — exclude both worker-only capacity maps via `SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS` so shared deployment environments do not block commands that never run a worker):
+**Validation rules** (enforced at worker `WorkerSettings` load, `taskq worker` CLI startup, and `taskq workgroup validate`; non-worker commands — `taskq doctor`, `taskq migrate up`/`disable-hypertables`, `taskq health`, and the workgroup supervisor's own health-pool and shutdown-grace settings loads — exclude both worker-only capacity maps from their settings load so shared deployment environments do not block commands that never run a worker):
 
 - Every map key must be a valid, subscribed queue name, and budgeted mode requires unique `queues` entries.
 - Duplicate JSON object keys in environment or CLI values are rejected.

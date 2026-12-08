@@ -58,14 +58,13 @@ from taskq.obs import (
     record_dispatch_duration,
     record_dispatch_failure,
     record_pool_acquire_duration,
-    record_worker_queue_claims,
 )
 from taskq.obs._redact_exc import safe_exception_message
 from taskq.queue_capacity import (
     BudgetedDispatchState,
+    BudgetedPassStage,
     QueueCapacityBudgets,
-    allocate_drr,
-    plan_pass1,
+    execute_budgeted_round,
 )
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import SlotSyncTarget, sync_slots_with_conn
@@ -607,6 +606,14 @@ async def _dispatch_batch(
     return rows
 
 
+@dataclass(slots=True)
+class _BudgetedRoundTrace:
+    """Mutable stage/queue tracker shared with the per-queue claim callback."""
+
+    stage: BudgetedDispatchStage = "acquire"
+    failing_queue: str | None = None
+
+
 async def _dispatch_budgeted(
     dispatcher_pool: "asyncpg.Pool",
     sql: SqlTemplates,
@@ -644,16 +651,7 @@ async def _dispatch_budgeted(
       them before error handling.
     """
     policy = budgets.policy
-    is_followup = state.needs_followup
-    state.needs_followup = False
-    if not is_followup:
-        state.idle_probed_queues.clear()
-
-    if candidate_queues is not None:
-        cand_set = set(candidate_queues)
-        requested_queues = [q for q in policy.queues if q in cand_set]
-    else:
-        requested_queues = list(policy.queues)
+    requested_queues = state.begin_round(policy, candidate_queues)
 
     if (
         capacity <= 0
@@ -693,7 +691,7 @@ async def _dispatch_budgeted(
 
     queue_attr = requested_queues[0]
     round_started = time.monotonic()
-    stage: BudgetedDispatchStage = "acquire"
+    trace = _BudgetedRoundTrace()
 
     acquire_started = time.monotonic()
     pool_ctx = dispatcher_pool.acquire(timeout=acquire_timeout)
@@ -721,11 +719,10 @@ async def _dispatch_budgeted(
     record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
 
     claimed_rows: list[JobRow] = []
-    failing_queue: str | None = None
     try:
         try:
             if states_by_queue is None:
-                stage = "resolve_state"
+                trace.stage = "resolve_state"
                 resolve_generation = (
                     queue_state_cache.generation if queue_state_cache is not None else None
                 )
@@ -744,9 +741,10 @@ async def _dispatch_budgeted(
                         expected_generation=resolve_generation,
                     )
 
+            resolved_states = states_by_queue
             claimable_queues: list[str] = []
             for q in requested_queues:
-                if states_by_queue[q].paused:
+                if resolved_states[q].paused:
                     state.reset_queue(q, policy.queues)
                 else:
                     claimable_queues.append(q)
@@ -760,115 +758,45 @@ async def _dispatch_budgeted(
                 )
                 return []
 
-            if budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
-                state.idle_probed_queues.clear()
-                return []
-
-            # Upfront pure-Python Pass-1 allocation (zero SQL).
-            plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
-            if not plan.ordered_queues:
-                state.idle_probed_queues.clear()
-                return []
-
-            # Pass 1 SQL: bounded per-queue autocommit claims via _claim_on_conn.
-            stage = "pass1"
-            unused_elastic = 0
-            short_queues: set[str] = set()
-            for q in plan.ordered_queues:
-                target_q = plan.target[q]
-                failing_queue = q
+            async def _claim_queue(
+                queue: str,
+                limit: int,
+                pass_stage: BudgetedPassStage,
+            ) -> list[JobRow]:
+                trace.stage = pass_stage
+                trace.failing_queue = queue
                 rows = await _claim_on_conn(
                     conn,
                     sql,
                     dispatch_oversample,
                     worker_id,
-                    [q],
-                    {states_by_queue[q].mode},
-                    target_q,
+                    [queue],
+                    {resolved_states[queue].mode},
+                    limit,
                     lock_lease,
                     claim_cursor=claim_cursor,
-                    queue_attr=q,
+                    queue_attr=queue,
                 )
                 claimed_rows.extend(rows)
-                n = len(rows)
-                claimed_reserved = min(n, plan.phase_a[q])
-                claimed_elastic = n - claimed_reserved
-                # Reserved shortfall (phase_a[q] - claimed_reserved) is NEVER
-                # added to unused_elastic (non-borrowable guarantee).
-                unused_elastic += plan.phase_b[q] - claimed_elastic
-                if claimed_reserved > 0:
-                    record_worker_queue_claims(q, tranche="reserved", count=claimed_reserved)
-                if claimed_elastic > 0:
-                    record_worker_queue_claims(q, tranche="elastic", count=claimed_elastic)
-                if n < target_q:
-                    state.reset_queue(q, policy.queues)
-                    short_queues.add(q)
+                return rows
 
-            # Pass 2 SQL: at most ONE bounded shortfall redistribution pass on
-            # the same checkout for queues that did not come back short.
-            eligible_pass2 = [q for q in claimable_queues if q not in short_queues]
-            remaining_capacity = capacity - len(claimed_rows)
-            pass2_elastic = min(unused_elastic, remaining_capacity)
-            if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
-                stage = "pass2"
-                extra_targets = allocate_drr(policy, state, eligible_pass2, pass2_elastic)
-                pass2_short: set[str] = set()
-                pass2_unused = 0
-                for q in eligible_pass2:
-                    extra_q = extra_targets.get(q, 0)
-                    if extra_q <= 0:
-                        continue
-                    failing_queue = q
-                    rows = await _claim_on_conn(
-                        conn,
-                        sql,
-                        dispatch_oversample,
-                        worker_id,
-                        [q],
-                        {states_by_queue[q].mode},
-                        extra_q,
-                        lock_lease,
-                        claim_cursor=claim_cursor,
-                        queue_attr=q,
-                    )
-                    claimed_rows.extend(rows)
-                    n = len(rows)
-                    if n > 0:
-                        record_worker_queue_claims(q, tranche="elastic", count=n)
-                    if n < extra_q:
-                        state.reset_queue(q, policy.queues)
-                        pass2_short.add(q)
-                        pass2_unused += extra_q - n
-                if claimed_rows:
-                    state.idle_probed_queues.clear()
-                    if (
-                        pass2_unused > 0
-                        and (capacity - len(claimed_rows)) > 0
-                        and any(q not in pass2_short for q in eligible_pass2)
-                    ):
-                        state.needs_followup = True
-                else:
-                    before_probed = len(state.idle_probed_queues)
-                    state.idle_probed_queues.update(short_queues)
-                    state.idle_probed_queues.update(pass2_short)
-                    if (
-                        len(state.idle_probed_queues) > before_probed
-                        and pass2_unused > 0
-                        and capacity > 0
-                        and any(q not in state.idle_probed_queues for q in eligible_pass2)
-                    ):
-                        state.needs_followup = True
-                    else:
-                        state.idle_probed_queues.clear()
-            else:
-                state.idle_probed_queues.clear()
-            return claimed_rows
+            return await execute_budgeted_round(
+                budgets=budgets,
+                state=state,
+                claimable_queues=claimable_queues,
+                capacity=capacity,
+                claim_queue=_claim_queue,
+            )
         except Exception as exc:
             if isinstance(exc, asyncpg.exceptions.InternalClientError):
                 conn.terminate()
-            record_budgeted_dispatch_failure(stage=stage)
-            if stage in ("pass1", "pass2") and claimed_rows and failing_queue is not None:
-                raise BudgetedDispatchError(claimed_rows, failing_queue, exc) from exc
+            record_budgeted_dispatch_failure(stage=trace.stage)
+            if (
+                trace.stage in ("pass1", "pass2")
+                and claimed_rows
+                and trace.failing_queue is not None
+            ):
+                raise BudgetedDispatchError(claimed_rows, trace.failing_queue, exc) from exc
             raise
     finally:
         record_budgeted_dispatch_duration(time.monotonic() - round_started)
