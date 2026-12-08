@@ -693,8 +693,8 @@ async def producer_loop(
                 )
 
             if budget_state is not None and budget_state.needs_followup:
-                # Two-pass work-conserving follow-up: Pass 2 also returned
-                # short while untried backlog hints and free capacity remain;
+                # Two-pass work-conserving follow-up: Pass 2 returned short
+                # while unprobed eligible queues and free capacity remain;
                 # schedule an immediate follow-up round without cooldown.
                 claim_not_before = 0.0
                 next_candidate_queues = None

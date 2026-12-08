@@ -338,11 +338,12 @@ class QueueCapacityBudgets:
 
 @dataclass(slots=True)
 class BudgetedDispatchState:
-    """Persistent per-producer DRR deficit and rotation cursor state."""
+    """Persistent per-producer DRR deficit, rotation cursor, and follow-up state."""
 
     deficit: dict[str, int] = field(default_factory=dict[str, int])
     cursor_idx: int = 0
     needs_followup: bool = False
+    idle_probed_queues: set[str] = field(default_factory=set[str])
 
     def reset_queue(self, queue: str, policy_queues: tuple[str, ...]) -> None:
         """Zero *queue*'s deficit and advance the rotation cursor if it points at *queue*."""

@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
-from typing import Self, Union, get_args, get_origin
+from typing import Final, Self, Union, get_args, get_origin
 from uuid import UUID
 
 from dotenvmodel import (
@@ -82,7 +82,13 @@ from taskq.queue_capacity import (
     parse_queue_int_mapping,
 )
 
-__all__ = ["OIDCSettings", "SAMLSettings", "TaskQSettings", "WorkerSettings"]
+__all__ = [
+    "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
+    "OIDCSettings",
+    "SAMLSettings",
+    "TaskQSettings",
+    "WorkerSettings",
+]
 
 
 class OIDCSettings(DotEnvConfig):
@@ -3690,3 +3696,18 @@ class WorkerSettings(TaskQSettings):
     def shutdown_budget_is_sufficient(self) -> bool:
         """Whether ``termination_grace_period`` covers the modelled worst case."""
         return self.worst_case_shutdown_seconds <= self.termination_grace_period
+
+
+#: ``WorkerSettings`` field names excluding the worker-dispatch-only per-queue
+#: capacity maps (``queue_concurrency_reserved`` and
+#: ``queue_concurrency_weights``). Non-worker callers (``taskq doctor``,
+#: ``taskq migrate up``/``disable-hypertables``, ``taskq health``, and the
+#: workgroup supervisor's health-pool/grace-window loads) pass this tuple to
+#: ``WorkerSettings.load_with_overrides(..., field_names=...)`` so shared
+#: deployment environments carrying worker-only capacity maps for queues passed
+#: via ``taskq worker --queues`` never block commands that do not run a worker.
+SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS: Final[tuple[str, ...]] = tuple(
+    name
+    for name in WorkerSettings.get_fields()
+    if name not in {"queue_concurrency_reserved", "queue_concurrency_weights"}
+)

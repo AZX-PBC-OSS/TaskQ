@@ -784,3 +784,164 @@ async def test_producer_loop_budgeted_partial_failure_after_stop_skips_enqueue_a
     skipped = [e for e in structlog_capture if e["event"] == "producer-post-stop-round-skipped"]
     assert len(skipped) == 1
     assert skipped[0]["rows_skipped"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queues", "reserved"),
+    [
+        pytest.param("a,b", '{"a": 1}', id="two-queues-control"),
+        pytest.param("a,b,c,d", '{"a": 1}', id="four-queues-one-elastic-slot"),
+    ],
+)
+async def test_idle_budgeted_producer_terminates_followups_and_parks_on_poll_cadence(
+    queues: str,
+    reserved: str,
+) -> None:
+    """On drained queues with fewer elastic slots than eligible queues,
+    consecutive zero-claim follow-up rounds probe each eligible queue at most
+    once and then clear needs_followup so producer_loop parks on its normal
+    poll cadence instead of spinning."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": queues,
+            "TASKQ_MAX_CONCURRENCY": "2",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": reserved,
+            "TASKQ_NOTIFY_ENABLED": "false",
+            "TASKQ_POLL_INTERVAL": "0.05",
+        }
+    )
+    backend = _make_backend()
+    deps = _make_producer_deps(settings)
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
+    shutdown = asyncio.Event()
+    stop = asyncio.Event()
+    followup_history: list[bool] = []
+
+    class _CountingBackend:
+        async def dispatch_budgeted(
+            self,
+            worker_id: UUID,
+            *,
+            capacity: int,
+            budgets: QueueCapacityBudgets,
+            state: BudgetedDispatchState,
+            candidate_queues: Sequence[str] | None,
+            lock_lease: timedelta,
+        ) -> list[JobRow]:
+            followup_history.append(state.needs_followup)
+            await asyncio.sleep(0)
+            if len(followup_history) >= 500:
+                shutdown.set()
+                return []
+            return await backend.dispatch_budgeted(
+                worker_id,
+                capacity=capacity,
+                budgets=budgets,
+                state=state,
+                candidate_queues=candidate_queues,
+                lock_lease=lock_lease,
+            )
+
+        async def dispatch_batch(self, *_args: Any, **_kwargs: Any) -> list[JobRow]:
+            raise AssertionError("a budgeted worker must never call dispatch_batch")
+
+    task = asyncio.create_task(
+        producer_loop(
+            deps,
+            local_queue,
+            shutdown,
+            stop,
+            backend=_CountingBackend(),  # type: ignore[arg-type]
+            worker_id=new_uuid(),
+        )
+    )
+    await asyncio.sleep(0.25)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=10.0)
+
+    # Healthy 50ms poll cadence over 0.25s runs at most a handful of cycles
+    # (each cycle at most 2 bounded rounds for 4 queues); a busy loop hits the
+    # 500-round safety cap in milliseconds.
+    assert len(followup_history) < 25, (
+        f"{len(followup_history)} budgeted rounds in 0.25s on drained {queues!r}; "
+        f"needs_followup history {followup_history[:12]}"
+    )
+    # Consecutive True follow-up runs must stay strictly bounded by queue count.
+    max_followup_streak = 0
+    current_streak = 0
+    for was_followup in followup_history:
+        if was_followup:
+            current_streak += 1
+            max_followup_streak = max(max_followup_streak, current_streak)
+        else:
+            current_streak = 0
+    assert max_followup_streak < len(queues.split(","))
+
+
+@pytest.mark.asyncio
+async def test_budgeted_followup_discovers_work_on_unprobed_queue_before_parking() -> None:
+    """When a and b are empty and c holds a job under queues=[a,b,c,d] with
+    max_concurrency=2 and reserved={a: 1}, round 1 probes a and b and arms
+    needs_followup=True; round 2 immediately discovers and claims c's job
+    without waiting for poll_interval, clears idle_probed_queues, and later
+    empty rounds terminate cleanly."""
+    backend = _make_backend()
+    for q in ("a", "b", "c", "d"):
+        backend.register_actor_config(actor=f"act_{q}", queue=q)
+    seeded = await _seed_jobs(backend, actor="act_c", queue="c", count=1)
+
+    policy = QueueCapacityPolicy.from_values(
+        queues=["a", "b", "c", "d"],
+        max_concurrency=2,
+        reserved={"a": 1},
+        weights={"a": 1, "b": 1, "c": 1, "d": 1},
+    )
+    assert policy is not None
+    state = BudgetedDispatchState()
+    worker_id = new_uuid()
+
+    # Round 1: probes a (Pass 1) and b (Pass 2); arms immediate follow-up.
+    round1 = await backend.dispatch_budgeted(
+        worker_id,
+        capacity=2,
+        budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+        state=state,
+        candidate_queues=None,
+        lock_lease=_LEASE,
+    )
+    assert round1 == []
+    assert state.needs_followup is True
+    assert state.idle_probed_queues == {"a", "b"}
+
+    # Round 2 (immediate follow-up): probes c in Pass 1 and claims its job.
+    round2 = await backend.dispatch_budgeted(
+        worker_id,
+        capacity=2,
+        budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+        state=state,
+        candidate_queues=None,
+        lock_lease=_LEASE,
+    )
+    assert [r.id for r in round2] == [seeded[0].id]
+    assert state.idle_probed_queues == set()
+    assert state.needs_followup is False
+
+    # Subsequent idle cycle on all-empty queues terminates in <= len(policy.queues) rounds.
+    idle_rounds = 0
+    while True:
+        idle_rounds += 1
+        rows = await backend.dispatch_budgeted(
+            worker_id,
+            capacity=2,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+        assert rows == []
+        if not state.needs_followup:
+            break
+        assert idle_rounds <= len(policy.queues)
+    assert idle_rounds <= len(policy.queues)
+    assert state.idle_probed_queues == set()

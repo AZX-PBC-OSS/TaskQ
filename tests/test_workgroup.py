@@ -3181,3 +3181,71 @@ def test_shutdown_grace_at_or_above_the_release_floor_stays_quiet() -> None:
     with structlog.testing.capture_logs() as logs:
         _warn_shutdown_grace_window(scfg, settings)
     assert [e for e in logs if e["event"] == "workgroup.shutdown_grace_below_release_floor"] == []
+
+
+def test_supervisor_health_endpoint_ignores_ambient_worker_queue_capacity_maps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When health checks inherit the deployment DSN (no explicit health_pg_dsn),
+    ambient worker-only queue capacity maps for queues only workers subscribe to
+    must not fail endpoint resolution on either inherited-DSN branch."""
+    from taskq.auth import USE_STATIC_CREDENTIALS_REF
+    from taskq.worker._supervisor_health_pool import _resolve_endpoint
+
+    monkeypatch.delenv("TASKQ_QUEUES", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://user:pass@localhost:5432/taskq")
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_RESERVED", '{"critical": 2}')
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_WEIGHTS", '{"critical": 3}')
+
+    inherited = _resolve_endpoint(dsn=None, schema=None, direct_tls=None, provider_ref=None)
+    assert inherited.dsn == "postgresql://user:pass@localhost:5432/taskq"
+    assert inherited.provider_ref is None
+
+    static_override = _resolve_endpoint(
+        dsn=None,
+        schema=None,
+        direct_tls=None,
+        provider_ref=USE_STATIC_CREDENTIALS_REF,
+    )
+    assert static_override.dsn == "postgresql://user:pass@localhost:5432/taskq"
+    assert static_override.provider_ref == USE_STATIC_CREDENTIALS_REF
+
+
+@pytest.mark.asyncio
+async def test_supervise_emits_shutdown_grace_warning_despite_ambient_worker_capacity_maps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambient TASKQ_QUEUE_CONCURRENCY_RESERVED/WEIGHTS for worker-only queues
+    must not silently suppress the supervisor's shutdown-grace window warning."""
+    from taskq._ids import new_uuid
+    from taskq.worker.workgroup import _supervise
+
+    monkeypatch.delenv("TASKQ_QUEUES", raising=False)
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_RESERVED", '{"critical": 2}')
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_WEIGHTS", '{"critical": 3}')
+
+    cfg = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(shutdown_grace=10.0),
+        workers=[],
+    )
+    loop = asyncio.get_running_loop()
+    installed_handlers: dict[int, Any] = {}
+
+    def _capture_signal_handler(sig: Any, callback: Any, *args: Any) -> None:
+        installed_handlers[int(sig)] = lambda: callback(*args)
+
+    monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
+
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+        await asyncio.sleep(0.02)
+        installed_handlers[int(signal.SIGTERM)]()
+        await asyncio.wait_for(task, timeout=5.0)
+
+    grace_warnings = [
+        e for e in logs if e["event"] == "workgroup.shutdown_grace_below_release_floor"
+    ]
+    assert len(grace_warnings) == 1
+    assert grace_warnings[0]["shutdown_grace"] == 10.0

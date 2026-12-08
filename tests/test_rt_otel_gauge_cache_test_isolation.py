@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
+from taskq.queue_capacity import QueueCapacityPolicy
 from taskq.testing.otel import reset_otel_gauge_caches
 
 
@@ -95,6 +96,7 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._dead_letter_oldest_prune_eligible_age_seconds is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._wf_progress_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._worker_queue_capacity_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
@@ -137,6 +139,14 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     otel_mod.set_slot_pool_occupancy_source(
         _NeverPool()  # pyright: ignore[reportArgumentType]  # Why: the gauge reads the source structurally; any object with the two read methods satisfies it.
     )
+    capacity_policy = QueueCapacityPolicy.from_values(
+        queues=["critical", "default"],
+        max_concurrency=4,
+        reserved={"critical": 1},
+        weights={"critical": 1, "default": 1},
+    )
+    assert capacity_policy is not None
+    obs_mod.set_worker_queue_capacity_source(_NeverOccupancySource(), capacity_policy)
     # The emitter-side process globals the cardinality tests pin per test
     # today - the same order-dependent class (a prior test's admissions
     # widen a later test's boundary), so they reset too.
@@ -176,6 +186,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     assert otel_mod._dead_letter_oldest_prune_eligible_age_seconds is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._wf_progress_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._slot_pool_occupancy_source is None  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._worker_queue_capacity_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
@@ -189,3 +200,10 @@ class _NeverPool:
 
     def get_idle_size(self) -> int:
         return 0
+
+
+class _NeverOccupancySource:
+    """Structural stand-in for the queue-capacity gauge's registry source."""
+
+    def occupancy_by_queue(self) -> dict[str, int]:
+        return {"critical": 1}

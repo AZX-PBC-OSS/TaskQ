@@ -581,6 +581,117 @@ async def test_dispatch_budgeted_pg_and_in_memory_parity(
         await stack.aclose()
 
 
+@pytest.mark.asyncio
+async def test_dispatch_budgeted_warm_cache_matches_cold_and_in_memory_with_multiple_paused_queues(
+    pg_dsn: str,
+) -> None:
+    """When two or more queues are paused and the DRR cursor starts on a paused
+    queue, warm-cache PG dispatch must reset each paused queue only once so DRR
+    rotation and claims match both cold-cache PG and InMemoryBackend identically."""
+    schema_warm = f"tbd_{new_base62()}".lower()
+    schema_cold = f"tbd_{new_base62()}".lower()
+    stack_warm, deps_warm, pg_warm = await _open_pg_backend(pg_dsn, schema_warm)
+    stack_cold, deps_cold, pg_cold = await _open_pg_backend(pg_dsn, schema_cold)
+    try:
+        mem_backend = InMemoryBackend(FakeClock(_PAST + timedelta(seconds=10)))
+        worker_id = new_uuid()
+        queues = ["a", "b", "c", "d"]
+
+        for deps_item, schema_item in ((deps_warm, schema_warm), (deps_cold, schema_cold)):
+            async with deps_item.dispatcher_pool.acquire() as conn:
+                await create_worker(conn, schema_item, worker_id)
+                await sync_actor_config(
+                    conn,
+                    [ActorConfig(actor=f"act_{q}", max_concurrent=None, queue=q) for q in queues],
+                    schema=schema_item,
+                )
+        for q in queues:
+            mem_backend.register_actor_config(actor=f"act_{q}", queue=q)
+
+        # Pause {"a", "d"} — starting at cursor_idx=3 ("d"), a duplicate reset
+        # advances cursor_idx from 3 -> 0 ("a") -> 1 ("b"), whereas a single
+        # reset advances cursor_idx from 3 -> 0 ("a") and stops.
+        for backend in (pg_warm, pg_cold, mem_backend):
+            await backend.set_queue_paused("a", True)
+            await backend.set_queue_paused("d", True)
+
+        # Seed identical jobs on the two unpaused queues "b" and "c".
+        seed_items = [
+            EnqueueArgs(
+                id=new_job_id(),
+                actor=f"act_{q}",
+                queue=q,
+                payload={"idx": idx},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=_PAST + timedelta(milliseconds=idx),
+            )
+            for q in ("b", "c")
+            for idx in range(3)
+        ]
+        for args in seed_items:
+            await pg_warm.enqueue(args)
+            await pg_cold.enqueue(args)
+            await mem_backend.enqueue(args)
+
+        policy = QueueCapacityPolicy.from_values(
+            queues=queues,
+            max_concurrency=2,
+            reserved={},
+            weights={"a": 1, "b": 1, "c": 1, "d": 1},
+        )
+        assert policy is not None
+        budgets = QueueCapacityBudgets.from_occupancy(policy, {})
+
+        # Populate pg_warm's QueueStateCache from PostgreSQL while keeping
+        # pg_cold's cache empty so the two paths exercise warm vs cold resolve.
+        pg_warm._queue_state_cache.clear()  # pyright: ignore[reportPrivateUsage]
+        async with deps_warm.dispatcher_pool.acquire() as conn:
+            from taskq.backend._dispatch import _resolve_queue_states_by_queue
+
+            warm_states = await _resolve_queue_states_by_queue(conn, queues, schema_warm)
+        pg_warm._queue_state_cache.store(warm_states)  # pyright: ignore[reportPrivateUsage]
+        pg_cold._queue_state_cache.clear()  # pyright: ignore[reportPrivateUsage]
+
+        warm_state = BudgetedDispatchState(cursor_idx=3)
+        cold_state = BudgetedDispatchState(cursor_idx=3)
+        mem_state = BudgetedDispatchState(cursor_idx=3)
+
+        warm_claimed = await pg_warm.dispatch_budgeted(
+            worker_id,
+            capacity=1,
+            budgets=budgets,
+            state=warm_state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+        cold_claimed = await pg_cold.dispatch_budgeted(
+            worker_id,
+            capacity=1,
+            budgets=budgets,
+            state=cold_state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+        mem_claimed = await mem_backend.dispatch_budgeted(
+            worker_id,
+            capacity=1,
+            budgets=budgets,
+            state=mem_state,
+            candidate_queues=None,
+            lock_lease=_LEASE,
+        )
+
+        assert [r.id for r in warm_claimed] == [r.id for r in cold_claimed]
+        assert [r.id for r in warm_claimed] == [r.id for r in mem_claimed]
+        assert warm_state.cursor_idx == cold_state.cursor_idx == mem_state.cursor_idx
+        assert warm_state.deficit == cold_state.deficit == mem_state.deficit
+        assert warm_state.needs_followup == cold_state.needs_followup == mem_state.needs_followup
+    finally:
+        await stack_warm.aclose()
+        await stack_cold.aclose()
+
+
 # ── Race-free create-only set_queue_max_concurrent(..., if_unset=True) ────
 
 

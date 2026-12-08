@@ -237,6 +237,19 @@ __all__ = [
 #     (EventKind = str) in the same change: a reader written against the old
 #     annotation is not misled, it simply knows less about the column than
 #     the column allows.
+#     dispatch_budgeted added (required), the per-queue reserved-slot and
+#     elastic-weight dispatch seam. It carries two obligations alongside the
+#     shared scheduler contract: every claimed row must project
+#     ``JobRow.claimed_routing_queue`` (the actor's stored assignment for a
+#     re-pended ``assignment_routed`` row, the row's own ``queue`` label
+#     otherwise) so worker occupancy accounting charges the dispatching
+#     queue; and a mid-round failure after earlier per-queue claims already
+#     committed must raise ``BudgetedDispatchError`` carrying those committed
+#     rows so the producer can register or hand them back instead of
+#     orphaning claimed jobs. A pre-v3 implementation lacks the method and
+#     raises AttributeError when budgets are enabled, while an implementation
+#     that omits either obligation silently misaccounts occupancy or strands
+#     committed claims, so it folds into the unreleased v3 contract.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────

@@ -402,7 +402,7 @@ Two optional mapping settings divide `max_concurrency` ($C$) into a **reserved t
 
 Both maps default to `{}`. When both are empty, budgeted dispatch is disabled and the worker runs the standard multi-queue dispatch path with zero overhead.
 
-**Validation rules** (enforced at settings load, CLI startup, and `taskq workgroup validate`):
+**Validation rules** (enforced at worker `WorkerSettings` load, `taskq worker` CLI startup, and `taskq workgroup validate`; non-worker commands — `taskq doctor`, `taskq migrate up`/`disable-hypertables`, `taskq health`, and the workgroup supervisor's own health-pool and shutdown-grace settings loads — exclude both worker-only capacity maps via `SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS` so shared deployment environments do not block commands that never run a worker):
 
 - Every map key must be a valid, subscribed queue name, and budgeted mode requires unique `queues` entries.
 - Duplicate JSON object keys in environment or CLI values are rejected.
@@ -413,7 +413,7 @@ Both maps default to `{}`. When both are empty, budgeted dispatch is disabled an
 **Dispatch and fairness semantics:**
 
 - **Single-checkout `O(|Q|)` budgeted dispatch:** Each producer round acquires at most one dispatcher-pool connection and executes bounded independent autocommit per-queue claims on that connection.
-- **Two-pass work-conserving elastic redistribution:** Pass 1 grants each queue its remaining reserved slots plus its pure-Python DRR share of `elastic_free`. Any elastic slots left unused by queues that returned short (never idle reserved slots) are redistributed across queues that filled their Pass-1 elastic grant in at most one bounded Pass-2 claim on the same connection. If Pass 2 also returns short while untried work and free capacity remain, the producer schedules an immediate follow-up round.
+- **Two-pass work-conserving elastic redistribution:** Pass 1 grants each queue its remaining reserved slots plus its pure-Python DRR share of `elastic_free`. Any elastic slots left unused by queues that returned short (never idle reserved slots) are redistributed across queues that did not return short in Pass 1 in at most one bounded Pass-2 claim on the same connection. If Pass 2 also returns short while unprobed eligible queues and free capacity remain, the producer schedules immediate follow-up rounds; consecutive zero-claim follow-up rounds track which queues have already been probed empty and stop as soon as every eligible queue has been checked (at most `len(queues)` rounds), then park on the normal wake/poll wait.
 - **Claim-time routing occupancy:** Local slot occupancy is tracked by each job's claim-time routing queue (`claimed_routing_queue or queue`), so re-pended jobs whose actor moved via `taskq actor-config move-queue` are charged to the queue that actually dispatched them.
 - **Coexistence with strict fleet caps:** Worker-local budgets compose with fleet-wide `queues.max_concurrent` leased slots. When a capacity policy is configured, the worker logs `worker-queue-capacity-configured` at boot with the resolved policy (`C`, `R`, `E`) and emits a zero-extra-query warning if a queue reserves more local slots than its stored fleet cap:
   - `worker-queue-reserved-exceeds-fleet-cap`: a queue reserves more local slots than its stored fleet-wide `queues.max_concurrent` cap (surplus reserved slots cannot be used or borrowed).
@@ -758,33 +758,42 @@ At startup, after `register_worker`, the worker calls `sync_actor_config` for ev
 
 The sync uses a transactional SELECT-then-UPSERT to prevent races between concurrent worker startups.
 
-!!! danger "Consequence: on an existing deployment, `@actor(max_concurrent=...)` is dead config"
-    Operator-owned means the decorator literal is read **only** when the row is
-    first created. Editing `max_concurrent`, `max_pending` or `result_ttl` in
-    code and deploying it changes nothing on any deployment where the actor has
-    already booted once: the rollout succeeds, the code review passes, and
-    dispatch keeps using the stored value. A row seeded before the argument
-    existed holds `NULL`, which for `max_concurrent` means **uncapped**, so a
-    "we capped it" change can leave every actor running unbounded.
+!!! danger "Consequence: under default `capacity_owner=\"operator\"`, `@actor(max_concurrent=...)` is seed-only on existing deployments"
+    With the default `capacity_owner="operator"`, operator-owned means the
+    decorator literal is read **only** when the row is first created. Editing
+    `max_concurrent`, `max_pending` or `result_ttl` in code and deploying it
+    changes nothing on any deployment where the actor has already booted once:
+    the rollout succeeds, the code review passes, and dispatch keeps using the
+    stored value. A row seeded before the argument existed holds `NULL`, which
+    for `max_concurrent` means **uncapped**, so a "we capped it" change can
+    leave every operator-owned actor running unbounded.
 
-    Nothing fails. The only signal is an info-level
-    `actor-config-capacity-override` line per diverging actor at startup.
+    Nothing fails. Under `capacity_owner="operator"`, the only signal is an
+    info-level `actor-config-capacity-override` line per diverging actor at
+    startup.
 
-    Reconcile deliberately:
+    Reconcile deliberately (or opt the actor into `capacity_owner="code"`):
 
     ```bash
-    taskq actor-config diff                                # what code says vs what is stored
+    taskq actor-config diff                                # owner + code literal vs what is stored
     taskq actor-config set my_actor --max-concurrent 4     # effective next dispatch cycle
     ```
 
+    If you want the decorator declaration to converge stored capacity on every
+    worker boot, set `capacity_owner="code"` on `@actor(...)`: `max_concurrent`
+    and `result_ttl` always converge, explicit `max_pending=N` writes `N`,
+    explicit `max_pending=None` clears stored `max_pending` to SQL `NULL`, and
+    omitted `max_pending` (`UNSET`) preserves whatever cap is currently stored
+    without logging drift (converging mismatches log
+    `actor-config-capacity-code-change` at WARNING). For operator-owned actors,
     `taskq actor-config set` is idempotent, so a deploy step or boot-time hook
-    that applies your intended capacities is a safe way to make the code the
-    source of truth. Verify with `taskq actor-config list`; an unexpected
-    `max_concurrent = NULL` is the fingerprint of this trap.
+    that applies your intended capacities is a safe way to reconcile them.
+    Verify with `taskq actor-config list`; an unexpected `max_concurrent = NULL`
+    is the fingerprint of this trap.
 
 **`ActorConfigDriftList` wraps one `ActorConfigDriftError` per drifted *structural* field per actor.** A single startup check can produce multiple `ActorConfigDriftError` instances, one for each combination of actor × structural field that differs.
 
-**Tuning capacity on a live deployment.** Since a worker restart never changes a stored capacity value, use `taskq actor-config set` instead:
+**Tuning capacity on a live deployment.** For operator-owned actors (where a worker restart leaves stored capacity untouched), or to apply an immediate live change before the next deploy, use `taskq actor-config set`:
 
 ```shell
 taskq actor-config set checkout_charge --max-concurrent 20

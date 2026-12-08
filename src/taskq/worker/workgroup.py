@@ -1478,12 +1478,18 @@ async def _supervise(
 
     # The children inherit this process's environment, so their timing
     # settings are loadable here: the shutdown-grace window warning needs
-    # the graces the children will actually run with. Best-effort: a
-    # warning must never keep a workgroup from starting.
+    # the graces the children will actually run with. Exclude worker-only
+    # per-queue capacity maps so ambient worker env does not silence the
+    # warning. Best-effort: a warning must never keep a workgroup from starting.
     with contextlib.suppress(Exception):
-        from taskq.settings import WorkerSettings
+        from taskq.settings import SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS, WorkerSettings
 
-        _warn_shutdown_grace_window(scfg, WorkerSettings.load())
+        _warn_shutdown_grace_window(
+            scfg,
+            WorkerSettings.load_with_overrides(
+                {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+            ),
+        )
 
     # ── Signal handler, just sets the event; real cleanup follows ────
     loop = asyncio.get_running_loop()

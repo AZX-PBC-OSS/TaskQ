@@ -90,35 +90,44 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
     `'CancelledBeforeStart'`, and an actor that had to be taken away after the
     cancellation graces stamps `'CancelAbandoned'`.
 
-!!! danger "`max_concurrent`, `max_pending` and `result_ttl` are seed-only: changing the literal does nothing on an existing deployment"
-    These three are **operator-owned once a row exists**. The startup UPSERT omits
-    them from its `DO UPDATE SET` clause, so Postgres leaves the stored value
-    untouched and the decorator literal is read **only** when the
+!!! danger "Under the default `capacity_owner=\"operator\"`, `max_concurrent`, `max_pending` and `result_ttl` are seed-only"
+    With the default `capacity_owner="operator"`, these three fields are
+    **operator-owned once a row exists**. The operator-owned startup UPSERT
+    omits them from its `DO UPDATE SET` clause, so Postgres leaves the stored
+    value untouched and the decorator literal is read **only** when the
     `actor_config` row is first created. On any deployment where the actor has
-    booted even once, editing `@actor(max_concurrent=...)` and shipping it is a
-    **no-op**: the code says one thing and dispatch does another, with nothing
-    failing to draw your attention to it.
+    booted even once under `capacity_owner="operator"`, editing
+    `@actor(max_concurrent=...)` and shipping it is a **no-op**: the code says
+    one thing and dispatch does another, with nothing failing to draw your
+    attention to it.
 
-    The tell is an info-level `actor-config-capacity-override` log line at
-    startup, one per actor whose literal differs from the stored row.
+    The tell under `capacity_owner="operator"` is an info-level
+    `actor-config-capacity-override` log line at startup, one per actor whose
+    explicit literal differs from the stored row.
 
-    Check what is actually stored, then set it:
+    Check what is actually stored, then set it (or switch the actor to
+    `capacity_owner="code"`):
 
     ```bash
-    taskq actor-config diff          # registered literal vs stored row, per actor
+    taskq actor-config diff          # registered owner + literal vs stored row, per actor
     taskq actor-config get send_email
     taskq actor-config set send_email --max-concurrent 4   # takes effect next dispatch cycle
     ```
 
     A first deploy seeds whatever the literal says, so this trap only bites on
     the *second* change, and it bites silently. If you want decorator literals
-    to be authoritative, reconcile them explicitly on boot with
-    `taskq actor-config set` (it is idempotent) rather than assuming the
-    decorator did it. See [ActorConfig sync](workers.md#actorconfig-sync).
+    to be authoritative on boot, declare `capacity_owner="code"` on the actor:
+    startup then converges `max_concurrent` and `result_ttl` unconditionally,
+    converges an explicit `max_pending=N` to `N` or explicit `max_pending=None`
+    to SQL `NULL`, and preserves the stored `max_pending` when omitted
+    (`UNSET`), logging each converging mismatch at WARNING as
+    `actor-config-capacity-code-change`. Otherwise reconcile operator-owned
+    rows explicitly with `taskq actor-config set` (it is idempotent). See
+    [ActorConfig sync](workers.md#actorconfig-sync).
 
     A `NULL` stored `max_concurrent` means **uncapped**, not "fall back to the
-    literal", so an actor seeded before you added the argument stays uncapped
-    until an operator sets it.
+    literal", so an operator-owned actor seeded before you added the argument
+    stays uncapped until an operator sets it.
 
 ### Choosing a concurrency control
 
@@ -462,7 +471,9 @@ for tests and simulators.
 | `result_ttl` | `timedelta \| None` | Result retention window. |
 | `singleton` | `bool` | Whether singleton enforcement is active. |
 | `max_concurrent` | `int \| None` | Fleet-wide concurrency cap. |
-| `max_pending` | `int \| None` | Queue-depth backpressure cap. |
+| `max_pending` | `int \| None` | Normalized queue-depth backpressure cap (`None` when omitted or explicitly `None`). |
+| `declared_max_pending` | `int \| Unset \| None` | As-declared `max_pending` argument: `UNSET` when omitted, `None` when explicitly `max_pending=None`, or `int`. Used by `capacity_owner="code"` startup sync and `taskq actor-config diff` to distinguish preservation from clearing. |
+| `capacity_owner` | `Literal["operator", "code"]` | Ownership policy for stored capacity columns on worker startup (default `"operator"`). |
 | `metadata` | `dict[str, object]` | Actor-level metadata. |
 | `unique_for` | `timedelta \| None` | Deduplication window. |
 | `unique_states` | `tuple[JobStatus, ...]` | Active statuses for dedup. |

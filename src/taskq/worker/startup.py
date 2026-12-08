@@ -63,18 +63,25 @@ ON CONFLICT (actor) DO UPDATE SET
 RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
 """
 
+# For the default ``capacity_owner="operator"`` face
+# (``_OPERATOR_CAPACITY_SET`` / ``_UPSERT_ACTOR_CONFIG_SQL``),
 # ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue`` are
-# deliberately absent from the ``do UPDATE set`` clause: Postgres leaves an
+# deliberately absent from the ``DO UPDATE SET`` clause: Postgres leaves an
 # unlisted column at its current value on conflict, so an existing row's
 # capacity fields and queue assignment survive every subsequent startup
-# untouched no matter what the ``@actor(...)`` literal says. The capacity
-# columns are only ever populated via the ``INSERT`` list, i.e. the first
-# time a row is created (seeding), or via `taskq actor-config set`
-# (operator override); the queue assignment via the ``INSERT`` list or
-# `taskq actor-config move-queue` (the one-step operator move). Keeping the
-# assignment out of the conflict clause is what makes a move durable across
-# a rolling deploy: a worker still carrying the old literal boots, logs
-# ``actor-config-queue-override``, and cannot flip the row back.
+# untouched no matter what the ``@actor(...)`` literal says. Under
+# ``capacity_owner="operator"``, capacity columns are only populated via the
+# ``INSERT`` list (initial seeding) or ``taskq actor-config set`` (operator
+# override). Under ``capacity_owner="code"``, the two code-owned faces below
+# converge capacity on boot (``_CODE_OWNED_CAPACITY_SET`` updates
+# ``max_concurrent`` and ``result_ttl`` while preserving stored ``max_pending``
+# when omitted/``UNSET``; ``_CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SET`` updates
+# all three including clearing ``max_pending`` to SQL ``NULL`` on explicit
+# ``None``). The queue assignment stays operator-owned for both owners — written
+# only via the ``INSERT`` list or ``taskq actor-config move-queue`` — so a move
+# stays durable across a rolling deploy: a worker still carrying the old
+# literal boots, logs ``actor-config-queue-override``, and cannot flip the row
+# back.
 # ``metadata`` remains structural: it is always re-written from the
 # registered value, which is safe because `sync_actor_config` has already
 # raised (or the caller passed ``force=True``) for metadata drift before

@@ -585,9 +585,17 @@ async def _dispatch_budgeted(
     Shares the exact pure-Python ``plan_pass1`` / ``allocate_drr`` scheduler
     and delegates each per-queue claim to :func:`_dispatch_batch` (which returns
     fresh ``_read_copy`` rows with ``claimed_routing_queue`` projected).
+
+    Known divergences from PostgreSQL: this in-memory backend has no pooled
+    checkout, no warm :class:`QueueStateCache` path, and no mid-round
+    :class:`BudgetedDispatchError` partial-commit fault path; partial-commit
+    preservation and warm-cache pause parity are exercised against PostgreSQL.
     """
     policy = budgets.policy
+    is_followup = state.needs_followup
     state.needs_followup = False
+    if not is_followup:
+        state.idle_probed_queues.clear()
 
     if candidate_queues is not None:
         cand_set = set(candidate_queues)
@@ -600,6 +608,7 @@ async def _dispatch_budgeted(
         or not requested_queues
         or budgets.max_claimable_for(requested_queues, capacity=capacity) <= 0
     ):
+        state.idle_probed_queues.clear()
         return []
 
     claimable_queues: list[str] = []
@@ -610,10 +619,12 @@ async def _dispatch_budgeted(
             claimable_queues.append(q)
 
     if not claimable_queues or budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
+        state.idle_probed_queues.clear()
         return []
 
     plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
     if not plan.ordered_queues:
+        state.idle_probed_queues.clear()
         return []
 
     claimed_rows: list[JobRow] = []
@@ -655,12 +666,29 @@ async def _dispatch_budgeted(
                 state.reset_queue(q, policy.queues)
                 pass2_short.add(q)
                 pass2_unused += extra_q - n
-        if (
-            pass2_unused > 0
-            and (capacity - len(claimed_rows)) > 0
-            and any(q not in pass2_short for q in eligible_pass2)
-        ):
-            state.needs_followup = True
+        if claimed_rows:
+            state.idle_probed_queues.clear()
+            if (
+                pass2_unused > 0
+                and (capacity - len(claimed_rows)) > 0
+                and any(q not in pass2_short for q in eligible_pass2)
+            ):
+                state.needs_followup = True
+        else:
+            before_probed = len(state.idle_probed_queues)
+            state.idle_probed_queues.update(short_queues)
+            state.idle_probed_queues.update(pass2_short)
+            if (
+                len(state.idle_probed_queues) > before_probed
+                and pass2_unused > 0
+                and capacity > 0
+                and any(q not in state.idle_probed_queues for q in eligible_pass2)
+            ):
+                state.needs_followup = True
+            else:
+                state.idle_probed_queues.clear()
+    else:
+        state.idle_probed_queues.clear()
 
     return claimed_rows
 

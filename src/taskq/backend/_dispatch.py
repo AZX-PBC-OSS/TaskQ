@@ -644,7 +644,10 @@ async def _dispatch_budgeted(
       them before error handling.
     """
     policy = budgets.policy
+    is_followup = state.needs_followup
     state.needs_followup = False
+    if not is_followup:
+        state.idle_probed_queues.clear()
 
     if candidate_queues is not None:
         cand_set = set(candidate_queues)
@@ -657,22 +660,24 @@ async def _dispatch_budgeted(
         or not requested_queues
         or budgets.max_claimable_for(requested_queues, capacity=capacity) <= 0
     ):
+        state.idle_probed_queues.clear()
         return []
 
     # Check warm queue-state cache before paying for a pool checkout.
+    # Paused queues are reset here ONLY on early returns before checkout;
+    # rounds that proceed to checkout reset paused queues once in the main loop
+    # below so DRR cursor advancement is identical for warm and cold caches.
     states_by_queue = (
         queue_state_cache.resolved_states(requested_queues)
         if queue_state_cache is not None
         else None
     )
     if states_by_queue is not None:
-        unpaused_cached: list[str] = []
-        for q in requested_queues:
-            if states_by_queue[q].paused:
-                state.reset_queue(q, policy.queues)
-            else:
-                unpaused_cached.append(q)
+        unpaused_cached = [q for q in requested_queues if not states_by_queue[q].paused]
         if not unpaused_cached:
+            for q in requested_queues:
+                state.reset_queue(q, policy.queues)
+            state.idle_probed_queues.clear()
             logger.debug(
                 "dispatch-skipped-all-paused",
                 queues=requested_queues,
@@ -680,6 +685,10 @@ async def _dispatch_budgeted(
             )
             return []
         if budgets.max_claimable_for(unpaused_cached, capacity=capacity) <= 0:
+            for q in requested_queues:
+                if states_by_queue[q].paused:
+                    state.reset_queue(q, policy.queues)
+            state.idle_probed_queues.clear()
             return []
 
     queue_attr = requested_queues[0]
@@ -743,6 +752,7 @@ async def _dispatch_budgeted(
                     claimable_queues.append(q)
 
             if not claimable_queues:
+                state.idle_probed_queues.clear()
                 logger.debug(
                     "dispatch-skipped-all-paused",
                     queues=requested_queues,
@@ -751,11 +761,13 @@ async def _dispatch_budgeted(
                 return []
 
             if budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
+                state.idle_probed_queues.clear()
                 return []
 
             # Upfront pure-Python Pass-1 allocation (zero SQL).
             plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
             if not plan.ordered_queues:
+                state.idle_probed_queues.clear()
                 return []
 
             # Pass 1 SQL: bounded per-queue autocommit claims via _claim_on_conn.
@@ -827,12 +839,29 @@ async def _dispatch_budgeted(
                         state.reset_queue(q, policy.queues)
                         pass2_short.add(q)
                         pass2_unused += extra_q - n
-                if (
-                    pass2_unused > 0
-                    and (capacity - len(claimed_rows)) > 0
-                    and any(q not in pass2_short for q in eligible_pass2)
-                ):
-                    state.needs_followup = True
+                if claimed_rows:
+                    state.idle_probed_queues.clear()
+                    if (
+                        pass2_unused > 0
+                        and (capacity - len(claimed_rows)) > 0
+                        and any(q not in pass2_short for q in eligible_pass2)
+                    ):
+                        state.needs_followup = True
+                else:
+                    before_probed = len(state.idle_probed_queues)
+                    state.idle_probed_queues.update(short_queues)
+                    state.idle_probed_queues.update(pass2_short)
+                    if (
+                        len(state.idle_probed_queues) > before_probed
+                        and pass2_unused > 0
+                        and capacity > 0
+                        and any(q not in state.idle_probed_queues for q in eligible_pass2)
+                    ):
+                        state.needs_followup = True
+                    else:
+                        state.idle_probed_queues.clear()
+            else:
+                state.idle_probed_queues.clear()
             return claimed_rows
         except Exception as exc:
             if isinstance(exc, asyncpg.exceptions.InternalClientError):

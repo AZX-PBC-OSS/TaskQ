@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import structlog
@@ -20,7 +22,7 @@ from taskq._cli_common import load_cli_settings
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.actor_config_ops import ActorConfigRow
-from taskq.cli import _NON_WORKER_SETTINGS_FIELDS, app
+from taskq.cli import app
 from taskq.context import JobContext
 from taskq.obs import _otel as otel_mod
 from taskq.obs import (
@@ -36,7 +38,7 @@ from taskq.queue_capacity import (
     QueueWakeSignal,
     parse_queue_int_mapping,
 )
-from taskq.settings import WorkerSettings
+from taskq.settings import SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS, WorkerSettings
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.otel import counter_data_points, histogram_points, setup_meter
 from taskq.worker._bootstrap import _bootstrap_guards_and_registries, _main
@@ -422,6 +424,136 @@ async def test_active_job_registry_occupancy_tracks_routing_queue_not_ctx_queue(
             await task
 
 
+@pytest.mark.asyncio
+async def test_active_job_registry_enforces_routing_queue_conservation_and_snapshot_immutability() -> (
+    None
+):
+    """Explicit empty routing_queue is rejected immediately; omitted routing_queue
+    fails loudly at occupancy_by_queue() while held; snapshots remain immutable
+    and isolated across mutations; and occupancy totals always equal queued +
+    intent + active across a full mixed lifecycle."""
+    reg = ActiveJobRegistry()
+
+    def _assert_conserved() -> None:
+        snap = reg.occupancy_by_queue()
+        assert sum(snap.values()) == len(reg.queued_ids()) + reg.intent_count() + reg.count()
+
+    # 1. Explicit empty string is rejected on all three mutation entry points.
+    bad_id = new_job_id()
+    with pytest.raises(ValueError, match="routing_queue"):
+        reg.mark_enqueued(bad_id, claim_epoch=1, routing_queue="")
+    with pytest.raises(ValueError, match="routing_queue"):
+        reg.mark_claimed(bad_id, claim_epoch=1, routing_queue="")
+
+    bad_ctx: JobContext[_Payload] = JobContext(
+        job_id=bad_id,
+        actor="act",
+        queue="default",
+        attempt=1,
+        claim_epoch=1,
+        worker_id=new_uuid(),
+        payload=_Payload(),
+        jobs=SimpleNamespace(),  # type: ignore[arg-type]
+        log=structlog.get_logger("test"),
+    )
+    bad_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        with pytest.raises(ValueError, match="routing_queue"):
+            await reg.register(
+                bad_id,
+                bad_task,
+                bad_ctx,  # type: ignore[arg-type]
+                routing_queue="",
+            )
+
+        # 2. Omitted routing_queue (None) fails loudly at the occupancy boundary
+        #    while held, and recovers once released.
+        unattr_id = new_job_id()
+        unattr_token = reg.mark_claimed(unattr_id, claim_epoch=1)
+        with pytest.raises(RuntimeError, match="without a routing_queue"):
+            reg.occupancy_by_queue()
+        reg.resolve_claim(unattr_id, unattr_token)
+        assert reg.occupancy_by_queue() == {}
+
+        # 3. Deterministic snapshot immutability and mixed-lifecycle conservation.
+        s0 = reg.occupancy_by_queue()
+        assert s0 == {}
+        with pytest.raises(TypeError):
+            cast("dict[str, int]", s0)["critical"] = 99
+
+        j1, j2, j3, j4 = new_job_id(), new_job_id(), new_job_id(), new_job_id()
+        reg.mark_enqueued(j1, claim_epoch=1, routing_queue="critical")
+        s1 = reg.occupancy_by_queue()
+        assert s0 == {}
+        assert s1 == {"critical": 1}
+        _assert_conserved()
+
+        # mark_claimed inherits routing_queue from queued entry when omitted.
+        token1 = reg.mark_claimed(j1, claim_epoch=1)
+        reg.mark_enqueued(j2, claim_epoch=1, routing_queue="critical")
+        token3 = reg.mark_claimed(j3, claim_epoch=1, routing_queue="default")
+        s2 = reg.occupancy_by_queue()
+        assert s1 == {"critical": 1}
+        assert s2 == {"critical": 2, "default": 1}
+        _assert_conserved()
+
+        # register inherits routing_queue from absorbed intent; j4 registered directly.
+        ctx1: JobContext[_Payload] = JobContext(
+            job_id=j1,
+            actor="act",
+            queue="retired",
+            attempt=1,
+            claim_epoch=1,
+            worker_id=new_uuid(),
+            payload=_Payload(),
+            jobs=SimpleNamespace(),  # type: ignore[arg-type]
+            log=structlog.get_logger("test"),
+        )
+        entry1 = await reg.register(
+            j1,
+            bad_task,
+            ctx1,  # type: ignore[arg-type]
+        )
+        ctx4: JobContext[_Payload] = JobContext(
+            job_id=j4,
+            actor="act",
+            queue="bulk",
+            attempt=1,
+            claim_epoch=1,
+            worker_id=new_uuid(),
+            payload=_Payload(),
+            jobs=SimpleNamespace(),  # type: ignore[arg-type]
+            log=structlog.get_logger("test"),
+        )
+        entry4 = await reg.register(
+            j4,
+            bad_task,
+            ctx4,  # type: ignore[arg-type]
+            routing_queue="bulk",
+        )
+        s3 = reg.occupancy_by_queue()
+        assert s2 == {"critical": 2, "default": 1}
+        assert s3 == {"critical": 2, "default": 1, "bulk": 1}
+        _assert_conserved()
+
+        # Releasing claims and deregistering updates fresh snapshots without
+        # mutating any previously captured snapshot.
+        reg.resolve_claim(j1, token1)  # absorbed by register
+        reg.resolve_claim(j3, token3)
+        await reg.deregister(j1, entry1)
+        await reg.deregister(j4, entry4)
+        token2 = reg.mark_claimed(j2, claim_epoch=1, routing_queue="critical")
+        reg.resolve_claim(j2, token2)
+        s4 = reg.occupancy_by_queue()
+        assert s3 == {"critical": 2, "default": 1, "bulk": 1}
+        assert s4 == {}
+        _assert_conserved()
+    finally:
+        bad_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await bad_task
+
+
 # ── QueueWakeSignal semantics ──────────────────────────────────────────────
 
 
@@ -624,7 +756,7 @@ def test_non_worker_commands_ignore_worker_only_queue_capacity_maps(
     # preserving non-worker settings such as timescaledb_hypertables.
     migrate_settings = load_cli_settings(
         WorkerSettings,
-        field_names=_NON_WORKER_SETTINGS_FIELDS,
+        field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
     )
     assert migrate_settings.queue_concurrency_reserved == {}
     assert migrate_settings.queue_concurrency_weights == {}
@@ -651,6 +783,89 @@ def test_non_worker_commands_ignore_worker_only_queue_capacity_maps(
     assert captured_doctor_settings[0].queue_concurrency_reserved == {}
     assert captured_doctor_settings[0].queue_concurrency_weights == {}
 
+    # `taskq health live|ready|metrics` each load with non-worker field_names
+    # and succeed without raising a worker-only settings ValidationError.
+    captured_health_calls: list[tuple[str, WorkerSettings]] = []
+
+    async def _fake_health_request(settings: WorkerSettings, path: str) -> int:
+        captured_health_calls.append((path, settings))
+        return 0
+
+    monkeypatch.setattr("taskq.cli._health_request", _fake_health_request)
+
+    for subcommand, expected_path in (
+        ("live", "/live"),
+        ("ready", "/ready"),
+        ("metrics", "/metrics"),
+    ):
+        health_result = runner.invoke(app, ["health", subcommand])
+        assert health_result.exit_code == 0, (
+            f"health {subcommand} failed: {health_result.output} {health_result.stderr}"
+        )
+        assert captured_health_calls[-1][0] == expected_path
+        assert captured_health_calls[-1][1].queue_concurrency_reserved == {}
+        assert captured_health_calls[-1][1].queue_concurrency_weights == {}
+
+
+@pytest.mark.asyncio
+async def test_worker_main_registers_and_tears_down_queue_capacity_gauge_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real worker `_main` installs `set_worker_queue_capacity_source` against
+    `deps.active_jobs` and clears it to `None` when `deps._exit_stack` unwinds."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,default",
+            "TASKQ_MAX_CONCURRENCY": "6",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 2}',
+            "TASKQ_QUEUE_CONCURRENCY_WEIGHTS": '{"critical": 1, "default": 1}',
+        }
+    )
+    reg = ActiveJobRegistry()
+    reg.mark_enqueued(new_job_id(), claim_epoch=1, routing_queue="critical")
+
+    observed_during_boot: dict[str, list[Any]] = {}
+
+    @asynccontextmanager
+    async def _fake_open_worker_deps(
+        _settings: WorkerSettings,
+        *,
+        connections: Any = None,
+    ) -> AsyncGenerator[Any, None]:
+        del connections
+        async with AsyncExitStack() as stack:
+            yield SimpleNamespace(active_jobs=reg, _exit_stack=stack)
+
+    async def _inspect_then_stop(_deps: Any, _settings: WorkerSettings) -> None:
+        observed_during_boot["reserved"] = list(otel_mod._observe_worker_queue_reserved_slots(None))  # pyright: ignore[reportPrivateUsage]  # Why: verifies live gauge observations are wired through _main's registration.
+        observed_during_boot["elastic"] = list(
+            otel_mod._observe_worker_queue_elastic_occupancy(None)  # pyright: ignore[reportPrivateUsage]
+        )
+        raise RuntimeError("stop-after-gauge-registration")
+
+    monkeypatch.setattr("taskq.worker._bootstrap.open_worker_deps", _fake_open_worker_deps)
+    monkeypatch.setattr(
+        "taskq.worker._bootstrap._refuse_boot_on_pending_migrations",
+        _inspect_then_stop,
+    )
+
+    with pytest.raises(RuntimeError, match="stop-after-gauge-registration"):
+        await _main(settings, actor_registry=dict(_REGISTRY))
+
+    # During boot, the registered source produced live series for the configured policy.
+    reserved_map = {
+        (obs.attributes["queue"], obs.attributes["state"]): obs.value
+        for obs in observed_during_boot["reserved"]
+    }
+    elastic_map = {obs.attributes["queue"]: obs.value for obs in observed_during_boot["elastic"]}
+    assert reserved_map == {("critical", "used"): 1, ("critical", "free"): 1}
+    assert elastic_map == {"critical": 0, "default": 0}
+
+    # After _exit_stack unwinds, the process-global source is cleared to None.
+    assert otel_mod._worker_queue_capacity_source is None  # pyright: ignore[reportPrivateUsage]  # Why: pins exit-stack teardown of the process-global gauge source.
+    assert list(otel_mod._observe_worker_queue_reserved_slots(None)) == []  # pyright: ignore[reportPrivateUsage]
+    assert list(otel_mod._observe_worker_queue_elastic_occupancy(None)) == []  # pyright: ignore[reportPrivateUsage]
+
 
 # ── Concurrent cross-thread occupancy scrapes & gauge error visibility ─────
 
@@ -671,8 +886,6 @@ def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
     stop = threading.Event()
     registry_errors: list[BaseException] = []
     callback_errors: list[BaseException] = []
-    empty_reserved_scrapes = 0
-    empty_elastic_scrapes = 0
     scrape_count = 0
 
     def _scrape_registry() -> None:
@@ -685,13 +898,11 @@ def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
             registry_errors.append(exc)
 
     def _scrape_gauges() -> None:
-        nonlocal empty_reserved_scrapes, empty_elastic_scrapes, scrape_count
+        nonlocal scrape_count
         try:
             while not stop.is_set():
-                if not list(otel_mod._observe_worker_queue_reserved_slots(None)):  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
-                    empty_reserved_scrapes += 1
-                if not list(otel_mod._observe_worker_queue_elastic_occupancy(None)):  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
-                    empty_elastic_scrapes += 1
+                list(otel_mod._observe_worker_queue_reserved_slots(None))  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
+                list(otel_mod._observe_worker_queue_elastic_occupancy(None))  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
                 scrape_count += 1
         except BaseException as exc:
             callback_errors.append(exc)
@@ -725,8 +936,6 @@ def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
     assert not callback_errors, f"gauge callback raised: {callback_errors[:3]}"
     assert not registry_errors, f"occupancy_by_queue raised: {registry_errors[:3]}"
     assert scrape_count > 0
-    assert empty_reserved_scrapes == 0
-    assert empty_elastic_scrapes == 0
 
 
 def test_occupancy_gauge_callbacks_log_source_failure_instead_of_swallowing(

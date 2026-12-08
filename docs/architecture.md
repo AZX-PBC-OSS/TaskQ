@@ -395,6 +395,12 @@ contract. Because `JobsClient` passes `connection=connection` unconditionally
 (even when `None`), an older third-party backend passes the version-3 assertion
 and fails loudly with `TypeError` on its first managed client batch of any kind;
 `TypeError` is the only runtime signal.
+`dispatch_budgeted` was added as a required member for per-queue reserved-slot
+and elastic-weight dispatch, with two obligations: every claimed row must
+project `JobRow.claimed_routing_queue` so worker occupancy accounting charges
+the dispatching queue, and a mid-round failure after earlier per-queue claims
+already committed must raise `BudgetedDispatchError` carrying those committed
+rows so the producer can register or hand them back instead of orphaning them.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
