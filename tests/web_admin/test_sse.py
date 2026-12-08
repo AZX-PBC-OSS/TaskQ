@@ -1139,6 +1139,64 @@ async def test_a_dedicated_stream_pool_carries_the_admin_listen_budget(
     assert primary.close_calls == 0
 
 
+async def test_manual_taskq_stream_pool_wiring_gets_full_listen_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual ``app.state.taskq_stream_pool`` wiring (without
+    ``setup_admin_state``) resolves the dedicated pool with its full
+    ``max_size`` LISTEN budget, while an un-namespaced ``app.state.stream_pool``
+    is ignored rather than half-budgeted."""
+    import httpx
+    from fastapi import FastAPI
+
+    from taskq.settings import TaskQSettings
+    from taskq.web.admin import create_router
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "50")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    two_open, release = _hold_open_generators(monkeypatch)
+
+    saturated_primary = _GatedStreamPool(max_size=4, size=4, idle=0)
+    dedicated = _GatedStreamPool(max_size=2, size=1, idle=1)
+
+    bundle = create_router(saturated_primary, schema="taskq")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    app.state.pg_pool = saturated_primary
+    app.state.schema = "taskq"
+    app.state.settings = TaskQSettings.load()
+    app.state.templates = bundle.templates
+    app.state.base_path = ""
+    # Un-namespaced stream_pool must be ignored (falls back to saturated primary -> 503).
+    app.state.stream_pool = dedicated
+    app.include_router(bundle.router)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        unnamespaced = await client.get("/sse/queues")
+        assert unnamespaced.status_code == 503, (
+            "an un-namespaced app.state.stream_pool must not be captured by the admin SSE route"
+        )
+
+        # Switching to the canonical namespaced attribute grants the full max_size (2) budget.
+        app.state.taskq_stream_pool = dedicated
+        try:
+            t1 = asyncio.create_task(client.get("/sse/queues"))
+            t2 = asyncio.create_task(client.get("/sse/jobs"))
+            await asyncio.wait_for(two_open.wait(), timeout=2.0)
+
+            third = await client.get("/sse/workers")
+            assert third.status_code == 503
+            assert third.headers.get("retry-after") == "2"
+
+            release.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert (r1.status_code, r2.status_code) == (200, 200)
+        finally:
+            release.set()
+
+
 class _StubWorkflowReadDatabase:
     """One stub database: the object whose identity names it, the checkout a
     ``bounded()`` wrapper drives, and the reads it answers (matched by

@@ -119,3 +119,42 @@ def test_a_cursor_is_only_meaningful_under_its_own_ordering() -> None:
 
     with pytest.raises(ValueError, match=r"[Cc]ursor"):
         decode_job_cursor(cursor, None)
+
+
+@pytest.mark.parametrize(
+    "overflow_ts",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+def test_cursor_codecs_reject_utc_overflow_as_value_error(overflow_ts: str) -> None:
+    """Offset-bearing timestamps that overflow UTC bounds translate to
+    ``ValueError`` in both job and dead-letter codecs rather than surfacing an
+    unhandled ``OverflowError`` during asyncpg parameter encoding."""
+    from taskq.dlq import decode_dead_letter_cursor
+
+    job_id = new_job_id()
+    with pytest.raises(ValueError, match="UTC range"):
+        decode_job_cursor(f"{overflow_ts}|{job_id}", JobSortField.CREATED_AT_DESC)
+    with pytest.raises(ValueError, match="UTC range"):
+        decode_dead_letter_cursor(f"{overflow_ts}|{job_id}")
+
+
+def test_cursor_codecs_normalize_offset_timestamps_to_aware_utc() -> None:
+    """Offset-bearing cursor timestamps normalize to aware UTC in both codecs."""
+    from datetime import UTC, datetime
+
+    from taskq.dlq import decode_dead_letter_cursor
+
+    job_id = new_job_id()
+    cursor = f"2026-06-01T17:30:00+05:30|{job_id}"
+    expected = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+    ts, parsed_id = decode_job_cursor(cursor, JobSortField.CREATED_AT_DESC)
+    assert ts == expected
+    assert isinstance(ts, datetime) and ts.tzinfo is UTC
+    assert parsed_id == job_id
+
+    dlq_ts, dlq_id = decode_dead_letter_cursor(cursor)
+    assert dlq_ts == expected
+    assert dlq_ts.tzinfo is UTC
+    assert dlq_id == job_id

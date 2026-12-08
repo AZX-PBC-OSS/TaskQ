@@ -17,10 +17,11 @@ made every non-default ``order_by`` reject cursors outright.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Final, Literal
 from uuid import UUID
 
+from taskq._timestamps import parse_iso_utc
 from taskq.backend._protocol import JobRow, JobSortField
 
 __all__ = [
@@ -43,9 +44,8 @@ _INT4_MAX: Final[int] = 2**31 - 1
 
 
 def _parse_timestamp(text: str) -> datetime:
-    """Read an ISO timestamp, using UTC when the cursor omitted its offset."""
-    parsed = datetime.fromisoformat(text)
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+    """Read an ISO timestamp as aware UTC, using UTC when no offset is present."""
+    return parse_iso_utc(text)
 
 
 def _parse_int4(text: str) -> int:

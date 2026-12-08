@@ -60,9 +60,7 @@ from tests._sse_asgi import (
 )
 from tests.web_admin._fixtures import live_lifespan
 
-pytestmark = [pytest.mark.fastapi]
-
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
 
 _SCHEMA_LABEL = f"twa_{new_base62()}".lower()
 # Bind-and-release port selection loses a toctou race now and then under

@@ -126,7 +126,7 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
-from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the shared exception leaf owns the class; the client raises it and the admin state resolver (taskq.web.admin._state) catches it without a runtime import of TaskQ.
+from taskq.exceptions import ClientNotOpenError
 from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
@@ -442,9 +442,9 @@ class _ClientDeps:
     pg_capabilities: PgCapabilities | None = None
 
 
-def _not_open_error() -> _ClientNotOpenError:
+def _not_open_error() -> ClientNotOpenError:
     """The not-open error every pre-open/post-close accessor raises."""
-    return _ClientNotOpenError(
+    return ClientNotOpenError(
         "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
     )
 
@@ -1019,27 +1019,35 @@ class TaskQ:
         """Close the client and release the pool if owned.
 
         Called automatically by ``__aexit__``. Safe to call explicitly.
-        No-op if already closed.
+        No-op if already closed. Detaches live handles before awaiting
+        teardown so cancellation mid-close leaves a coherent closed state
+        and a subsequent :meth:`open` cleanly rebuilds owned resources.
         """
-        if self._reload_task is not None:
-            self._reload_task.cancel()
+        reload_task = self._reload_task
+        self._reload_task = None
+        if reload_task is not None:
+            reload_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._reload_task
-            self._reload_task = None
+                await reload_task
         # An explicit reload is not the scheduled task cancelled above. Share
         # its lock so close cannot clear the client while a rebuild is halfway
         # through publishing its replacement pool.
         async with self._reload_lock:
-            if self._client is not None:
-                await self._client.close()
-                self._client = None
-                self._actors_client = None
-                self._deps = None
-            if self._owns_pool and self._pool is not None:
-                # Why bounded: an enqueue in flight at close time can stall
-                # Pool.close() indefinitely against a dead PG.
-                await close_pool_bounded(self._pool, "client", CLOSE_TIMEOUT_SECS)
+            client = self._client
+            self._client = None
+            self._actors_client = None
+            self._deps = None
+            pool = self._pool if self._owns_pool else None
+            if self._owns_pool:
                 self._pool = None
+            try:
+                if client is not None:
+                    await client.close()
+            finally:
+                if pool is not None:
+                    # Why bounded: an enqueue in flight at close time can stall
+                    # Pool.close() indefinitely against a dead PG.
+                    await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
         if self._pool_drain_tasks:
             # A cancelled reload leaves its old-pool close running by design.
             # Join those bounded closes before declaring the client closed.
@@ -1066,10 +1074,11 @@ class TaskQ:
         already does per physical connection. Concurrent calls (the
         scheduled rotation and an explicit one) are serialized.
 
-        Raises :class:`RuntimeError` if the client is not open, or if the pool
-        is caller-owned (``pool=``) - TaskQ must never close a pool it does not
-        own, so the caller rotates that one itself. The not-open refusal is the
-        typed ``_ClientNotOpenError`` the other lifecycle accessors raise.
+        Raises :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if the client is not open, or
+        :class:`RuntimeError` if the pool is caller-owned (``pool=``) - TaskQ
+        must never close a pool it does not own, so the caller rotates that
+        one itself.
 
         If the factory fails, or the pool it returns stands in front of a
         server below TaskQ's PostgreSQL floor, the exception propagates and
@@ -1081,7 +1090,7 @@ class TaskQ:
             # close() may have won the lock while this call waited. Do not build
             # a replacement for a client that is no longer open.
             if self._client is None or self._deps is None:
-                raise _ClientNotOpenError(
+                raise ClientNotOpenError(
                     "TaskQ is not open, call open() before reload_credentials()"
                 )
             if self._pool_factory is None:
@@ -1206,8 +1215,9 @@ class TaskQ:
     def actors(self) -> ActorsClient:
         """Actor configuration client, list, get, set capacity, deregister.
 
-        Raises RuntimeError if called before ``open()`` or outside an
-        ``async with`` block.
+        Raises :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if called before ``open()`` or outside
+        an ``async with`` block.
         """
         if self._actors_client is None:
             raise _not_open_error()
@@ -1222,9 +1232,10 @@ class TaskQ:
         portal's backend-mediated mutations (job cancel, job retry,
         schedule run-now) serve from the same backend the trigger app
         enqueues through, instead of the 503 "not configured" the router
-        answers when it has none. Raises RuntimeError if called before
-        ``open()`` or outside an ``async with`` block, like the other
-        accessors.
+        answers when it has none. Raises
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or outside an ``async with``
+        block, like the other accessors.
         """
         return self._require_open().backend
 
@@ -1245,8 +1256,9 @@ class TaskQ:
         Returns the pool currently serving: :meth:`reload_credentials`
         swaps ``self._pool`` for the rebuilt one before closing the old
         pool, so a read immediately after rotation observes the
-        replacement, never the closed pool. Raises RuntimeError if
-        called before ``open()`` or after ``close()``.
+        replacement, never the closed pool. Raises
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or after ``close()``.
         """
         self._require_open()
         pool = self._pool
@@ -1269,7 +1281,8 @@ class TaskQ:
         Delegates to the open :class:`JobsClient` (no second copy of the
         handle), so it observes both a caller-supplied ``redis_client``
         and the one ``open()`` builds from ``redis_url``. Raises
-        RuntimeError if called before ``open()`` or after ``close()``.
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or after ``close()``.
         """
         return self._require_open().redis_client
 

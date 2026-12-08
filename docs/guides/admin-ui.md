@@ -1094,7 +1094,11 @@ Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-ru
 update the active base path and templates in place, without reinstalling anything or
 touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates
 every host middleware, which would discard a stateful middleware instance's accumulated
-state. The stack is rebuilt only when a handler slot must be installed for the first time
+state. When re-running `setup_admin_state(app, bundle)` for the already-active bundle with
+no replacement resource arguments after a live swap on `app.state` (`taskq_pg_pool`,
+`taskq_stream_pool`, `taskq_redis_client`, or `taskq_backend`), the live handles already
+published on `app.state` are preserved and adopted onto the bundle rather than overwritten
+with retired handles. The stack is rebuilt only when a handler slot must be installed for the first time
 after the stack is already built, or reclaimed after the host overwrote one of the admin's
 exception keys. Calling `setup_admin_state()` while constructing the app, before the
 server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below

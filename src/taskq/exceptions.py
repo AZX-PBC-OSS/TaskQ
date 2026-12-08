@@ -16,21 +16,88 @@ if TYPE_CHECKING:
     from taskq._validation import validate_actor_payload as validate_actor_payload
     from taskq.backend._protocol import EnqueueArgs, JobId, JobRow, JobStatus
 
+__all__ = [
+    "ActorConfigDriftError",
+    "ActorConfigDriftList",
+    "ActorDeregistrationError",
+    "ActorHasActiveJobsError",
+    "ActorHasEnabledSchedulesError",
+    "ActorNotFoundError",
+    "BackpressureError",
+    "BatchAbortedError",
+    "BatchIdExistsError",
+    "BatchMaxPendingExceededError",
+    "ClientNotOpenError",
+    "ConcurrentConnectionError",
+    "CorruptJobDataError",
+    "DIError",
+    "DependencyCycle",
+    "DuplicateIdempotencyKeyError",
+    "EmptyBatchError",
+    "EmptyFilterError",
+    "EventRetentionGapError",
+    "IdempotencyKeyActorMismatchError",
+    "IdempotencyKeyLockTimeoutError",
+    "IllegalStateTransition",
+    "JobFailed",
+    "MaxActiveRunsExceededError",
+    "MaxActiveRunsLockTimeoutError",
+    "MaxPendingExceededError",
+    "MaxPendingLockTimeoutError",
+    "MissingProvider",
+    "PartialBatchError",
+    "PayloadValidationError",
+    "PgCapabilityProbeError",
+    "ProgressTooLarge",
+    "RateLimitCostError",
+    "RateLimitCostExceededError",
+    "RateLimitDependencyUnavailable",
+    "RateLimitStoreCorrupt",
+    "ReservationUnavailable",
+    "ReservedTimerNamespaceError",
+    "ResultTooLarge",
+    "ResultUnavailable",
+    "RetryAfter",
+    "SchemaNotMigratedError",
+    "ScopeViolation",
+    "ScopedIdempotencyMigrationPendingError",
+    "SignalAbandonedError",
+    "SignalPayloadAmbiguousError",
+    "SignalPayloadError",
+    "SignalTimeoutError",
+    "SingletonCollisionError",
+    "Snooze",
+    "StreamUnavailable",
+    "SubEnqueueError",
+    "SystemExitCarrierError",
+    "TaskQError",
+    "UnencodableValue",
+    "UniqueForLockTimeoutError",
+    "UnknownQueueError",
+    "UnsupportedPostgresVersionError",
+    "WorkerOwnershipMismatch",
+    "WorkflowCancellationRequiredError",
+    "WorkflowRetryRequiredError",
+    "settlement_stage_of",
+    "tag_settlement_stage",
+    "unwrap_system_exit",
+]
+
 
 class TaskQError(Exception):
     """Base for all library-raised exceptions."""
 
 
-class _ClientNotOpenError(RuntimeError):  # pyright: ignore[reportUnusedClass]  # Why: consumed across modules - the client raises it and the embedded admin state resolver (taskq.web.admin._state) catches it - pyright's unused check only sees same-file accesses.
+class ClientNotOpenError(RuntimeError):
     """A client operation ran before ``open()`` or after ``close()``.
 
-    Deliberately a :class:`RuntimeError` subclass - the type every
+    Deliberately a :class:`RuntimeError` subclass — the type every
     existing caller and test already catches on an unopened or closed
-    client - so hosts can additionally catch *only* the client's
+    client — so hosts can additionally catch *only* the client's
     not-open lifecycle state (the embedded admin state resolver does)
-    without swallowing unrelated RuntimeErrors raised around it.
-    Lives on this shared leaf so consumers can import it without a
-    runtime import of the client module.
+    without swallowing unrelated ``RuntimeError``s raised around it.
+    Lives on this shared leaf so consumers can import it from
+    :mod:`taskq.exceptions` without a runtime import of the client module.
     """
 
 

@@ -150,6 +150,31 @@ def test_the_stream_pool_dependency_resolves_the_dedicated_pool_then_the_live_pr
     assert get_stream_pool(request) is primary
 
 
+def test_manual_stream_pool_wiring_uses_only_the_namespaced_key() -> None:
+    """Manual wiring must use ``app.state.taskq_stream_pool``: both
+    ``get_stream_pool`` and ``has_dedicated_stream_pool`` agree on it, and an
+    un-namespaced ``app.state.stream_pool`` attribute belonging to a host app
+    is never captured."""
+    from taskq.web.admin import get_stream_pool
+    from taskq.web.admin._factory import has_dedicated_stream_pool
+
+    primary = _StubPool()
+    host_unrelated = _StubPool()
+    dedicated = _StubPool()
+
+    app = FastAPI()
+    app.state.pg_pool = primary
+    app.state.stream_pool = host_unrelated
+    request = Request(scope={"type": "http", "app": app})
+
+    assert has_dedicated_stream_pool(request) is False
+    assert get_stream_pool(request) is primary
+
+    app.state.taskq_stream_pool = dedicated
+    assert has_dedicated_stream_pool(request) is True
+    assert get_stream_pool(request) is dedicated
+
+
 # ── Schema validation ──────────────────────────────────────────────────
 
 
@@ -361,24 +386,34 @@ def test_startup_behaviour_unchanged_by_the_warning_move(
 
 
 def test_importing_the_admin_package_pulls_in_no_worker_or_workflows_modules() -> None:
-    """In a fresh interpreter, importing ``taskq.web.admin`` must newly load
-    neither ``taskq.worker``, ``taskq.workflows``, nor the TaskQ client module.
+    """In a fresh interpreter, importing ``taskq.web.admin`` and its route
+    modules must load none of ``taskq.worker``, ``taskq.workflows``, or
+    ``taskq.client._taskq``.
 
-    Measured at runtime, not by reading source: the admin pages share
-    helpers with the client and the workflow engine, and a module-level import
-    of either drags a whole subsystem into every process that mounts the
-    admin UI. The package root eagerly exports ``TaskQ``, so ``import taskq``
-    precedes the measurement (no submodule import can avoid initialising it);
-    what is measured is what the admin package itself adds.
+    Measured at runtime without executing ``taskq/__init__.py`` (which eagerly
+    re-exports ``TaskQ``): pre-seeding a bare ``taskq`` package shell pointing
+    at the real package path keeps ``taskq.client._taskq`` genuinely absent
+    before ``import taskq.web.admin``, so reintroducing any admin-to-client,
+    admin-to-worker, or admin-to-workflows import immediately fails this guard.
     """
     script = (
-        "import sys\n"
-        "import taskq\n"
-        "before = set(sys.modules)\n"
-        "import taskq.web.admin\n"
+        "import importlib, importlib.util, pkgutil, sys, types\n"
+        "spec = importlib.util.find_spec('taskq')\n"
+        "assert spec is not None and spec.submodule_search_locations is not None\n"
+        "pkg = types.ModuleType('taskq')\n"
+        "pkg.__path__ = list(spec.submodule_search_locations)\n"
+        "pkg.__package__ = 'taskq'\n"
+        "pkg.__spec__ = spec\n"
+        "sys.modules['taskq'] = pkg\n"
         "forbidden = ('taskq.worker', 'taskq.workflows', 'taskq.client._taskq')\n"
-        "added = [m for m in forbidden if m in sys.modules and m not in before]\n"
-        "assert not added, added\n"
+        "preloaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not preloaded, f'preloaded before admin import: {preloaded}'\n"
+        "import taskq.web.admin as admin_pkg\n"
+        "for info in pkgutil.iter_modules(admin_pkg.__path__):\n"
+        "    if not info.name.startswith('_'):\n"
+        "        importlib.import_module(f'taskq.web.admin.{info.name}')\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'admin package loaded forbidden modules: {loaded}'\n"
     )
     result = subprocess.run(  # noqa: S603  # Why: fixed argv running a hardcoded introspection script; no untrusted input.
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=120

@@ -18,6 +18,7 @@ import shlex
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any, NoReturn, cast
+from urllib.parse import urlencode
 from uuid import UUID
 
 import asyncpg
@@ -318,6 +319,20 @@ async def test_list_refuses_undeclared_and_invalid_filters(
     malformed_cursor = await _get(app, f"/dead-letters?cursor={naive_cursor}")
     assert malformed_cursor.status_code == 400
     assert "offset is required" in malformed_cursor.text
+
+    for overflow_ts in (
+        "0001-01-01T00:00:00+05:30",
+        "9999-12-31T23:59:59-05:00",
+    ):
+        overflow_cursor = f"{overflow_ts}|018f2f70-0000-7000-8000-000000000000"
+        overflow_resp = await _get(app, "/dead-letters?" + urlencode({"cursor": overflow_cursor}))
+        assert overflow_resp.status_code == 400, (
+            f"overflowing cursor {overflow_cursor!r} returned {overflow_resp.status_code}"
+        )
+
+    valid_offset_cursor = "2026-01-01T05:30:00+05:30|018f2f70-0000-7000-8000-000000000000"
+    valid_resp = await _get(app, "/dead-letters?" + urlencode({"cursor": valid_offset_cursor}))
+    assert valid_resp.status_code == 200
 
 
 async def test_read_pages_render_with_a_configured_backend(

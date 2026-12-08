@@ -27,9 +27,7 @@ from taskq.web.admin._constants import (
     parse_time_filter,
     reject_unknown_query_params,
 )
-from taskq.web.admin._error_handling import (
-    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family; private prefix scopes it within the admin package.
-)
+from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_realtime_ctx,
@@ -287,7 +285,7 @@ _ERROR_CLASS_FACET_SQL = (
 #: suggestion list, not a page the operator cannot triage from.
 _FACET_DEGRADED_FAMILY: tuple[type[BaseException], ...] = (
     asyncpg.PostgresError,
-    *_PG_UNAVAILABLE_FAMILY,
+    *PG_UNAVAILABLE_FAMILY,
 )
 
 #: How long one facet answer is shared before it is queried again. Thirty

@@ -230,7 +230,9 @@ async def test_each_router_wires_its_own_revision_memo(
         session_verifier: object = None,
         *,
         memo: object,
+        resolve_pool: object = None,
     ) -> AsyncGenerator[str, None]:
+        del pool, schema, run_id, cursor, session_verifier, resolve_pool
         seen.append(memo)
         yield ": done\n\n"
 
@@ -258,13 +260,20 @@ async def test_each_router_wires_its_own_revision_memo(
             for r in router.routes
             if isinstance(r, APIRoute) and r.path == "/api/runs/{run_id}/stream"
         )
-        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+        pool = _SubscribePool()
+        settings = SimpleNamespace(admin_max_sse_connections=50, admin_acquire_timeout=5.0)
+        app_stub = SimpleNamespace(
+            state=SimpleNamespace(taskq_pg_pool=pool, taskq_settings=settings)
+        )
+        request = Request(
+            {"type": "http", "method": "GET", "path": "/", "headers": [], "app": app_stub}
+        )
         response = await route.endpoint(
             new_uuid(),
             request,
-            bounded(_SubscribePool()),
+            bounded(pool),
             "taskq",
-            SimpleNamespace(admin_max_sse_connections=50),
+            settings,
             None,
             None,
         )

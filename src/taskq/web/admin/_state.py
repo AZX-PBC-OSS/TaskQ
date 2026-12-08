@@ -22,11 +22,13 @@ from typing import Any
 import asyncpg
 
 from taskq.backend._protocol import Backend
-from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the shared exception leaf owns the class; the client raises it and this resolver catches it without importing TaskQ at runtime.
+from taskq.exceptions import ClientNotOpenError
 from taskq.web._readiness import AdminPoolUnavailableError
 
 __all__ = [
     "AdminPoolUnavailableError",
+    "admin_pool_ready",
+    "dedicated_stream_pool",
     "is_namespaced_admin_state",
     "resolve_live_backend",
     "resolve_live_pg_pool",
@@ -77,7 +79,7 @@ def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
     if client is not None:
         try:
             pool: asyncpg.Pool | None = client.pg_pool
-        except _ClientNotOpenError as exc:
+        except ClientNotOpenError as exc:
             raise AdminPoolUnavailableError(
                 "the TaskQ client this admin UI was mounted with is not open, so "
                 "no PostgreSQL pool is available: call TaskQ.open() before serving "
@@ -99,6 +101,26 @@ def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
     return pool
 
 
+def admin_pool_ready(state: Any) -> bool:
+    """Whether the admin's live primary pool is available to back a stream."""
+    try:
+        resolve_live_pg_pool(state)
+    except AdminPoolUnavailableError:
+        return False
+    return True
+
+
+def dedicated_stream_pool(state: Any) -> asyncpg.Pool | None:
+    """The host's dedicated LISTEN pool on *state*, or ``None`` in shared mode.
+
+    Reads strictly from the namespaced ``app.state.taskq_stream_pool`` key so
+    pool selection and dedicated LISTEN-budget accounting always agree and an
+    unrelated host ``app.state.stream_pool`` attribute is never captured.
+    """
+    stream_pool: asyncpg.Pool | None = getattr(state, "taskq_stream_pool", None)
+    return stream_pool
+
+
 def resolve_live_stream_pool(state: Any) -> asyncpg.Pool:
     """The live pool a LISTEN stream takes its dedicated connection from.
 
@@ -111,9 +133,7 @@ def resolve_live_stream_pool(state: Any) -> asyncpg.Pool:
     :class:`AdminPoolUnavailableError` when there is none, exactly as a page
     render would.
     """
-    stream_pool: asyncpg.Pool | None = resolve_state_optional(
-        state, "taskq_stream_pool", "stream_pool", None
-    )
+    stream_pool = dedicated_stream_pool(state)
     if stream_pool is not None:
         return stream_pool
     return resolve_live_pg_pool(state)
@@ -130,7 +150,7 @@ def resolve_live_backend(state: Any) -> Backend | None:
     if client is not None:
         try:
             backend: Backend | None = client.backend
-        except _ClientNotOpenError as exc:
+        except ClientNotOpenError as exc:
             raise AdminPoolUnavailableError(
                 "the TaskQ client this admin UI was mounted with is not open, so "
                 "its Backend is unavailable: call TaskQ.open() before serving "
@@ -151,7 +171,7 @@ def resolve_live_redis_client(state: Any) -> Any | None:
     if client is not None:
         try:
             redis_client: Any | None = client.redis_client
-        except _ClientNotOpenError as exc:
+        except ClientNotOpenError as exc:
             raise AdminPoolUnavailableError(
                 "the TaskQ client this admin UI was mounted with is not open, so "
                 "its Redis client is unavailable: call TaskQ.open() before "

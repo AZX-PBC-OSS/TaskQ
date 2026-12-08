@@ -49,7 +49,7 @@ from taskq.web.admin._factory import (
 # Re-exported for the SSE generator tests, which patch this module's binding
 # as their seam; the ``as`` spelling marks it a deliberate re-export.
 from taskq.web.admin._listen import listen_with_reconnect as listen_with_reconnect
-from taskq.web.admin._state import AdminPoolUnavailableError
+from taskq.web.admin._state import AdminPoolUnavailableError, admin_pool_ready
 
 logger = structlog.get_logger("taskq.web.admin.sse")
 
@@ -71,18 +71,12 @@ def _admin_readiness(request: Request) -> Callable[[], bool]:
     A dedicated ``stream_pool`` isolates LISTEN capacity, not the admin's
     lifecycle: when the host's ``TaskQ`` client closes, every admin request
     fails closed, so a stream on the isolated pool must end rather than keep
-    delivering frames a page can no longer fetch. Resolving the primary pool is
-    a lifecycle check (no query, no checkout).
+    delivering frames a page can no longer fetch. Delegates to the shared
+    :func:`~taskq.web.admin._state.admin_pool_ready` predicate so every stream
+    family checks one lifecycle rule (no query, no checkout).
     """
-
-    def _ready() -> bool:
-        try:
-            get_pg_pool(request)
-        except AdminPoolUnavailableError:
-            return False
-        return True
-
-    return _ready
+    state = request.app.state
+    return lambda: admin_pool_ready(state)
 
 
 def _admin_unavailable(

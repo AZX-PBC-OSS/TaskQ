@@ -1,11 +1,12 @@
 """Shared constants for the admin package's list pages and SSE streams."""
 
 from collections.abc import Collection
-from datetime import UTC, datetime
+from datetime import datetime
 
 from fastapi import HTTPException, Request
 
 from taskq._json import check_no_nul_str
+from taskq._timestamps import parse_iso_utc
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
     _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the enqueue-side tag length contract rather than redefining a drifting copy of it.
@@ -142,11 +143,8 @@ def parse_time_filter(raw: str | None, what: str) -> datetime | None:
     if raw is None or not raw.strip():
         return None
     try:
-        parsed = datetime.fromisoformat(raw)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.astimezone(UTC)
-    except (ValueError, OverflowError) as exc:
+        return parse_iso_utc(raw)
+    except ValueError as exc:
         raise HTTPException(
             status_code=400,
             detail=f"{what} is not a valid ISO 8601 timestamp: {raw!r}",

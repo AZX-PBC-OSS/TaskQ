@@ -19,7 +19,7 @@ import structlog.testing
 
 from taskq import TaskQ
 from taskq.auth import PgCredential, make_pg_pool_factory
-from taskq.exceptions import _ClientNotOpenError
+from taskq.exceptions import ClientNotOpenError
 from taskq.testing.assertions import wait_for
 from tests._pg_capability_stub import pg_capability_checkout
 
@@ -224,7 +224,7 @@ async def test_close_waits_for_an_in_flight_reload_and_closes_the_replacement() 
 
         assert len(built) == 2
         assert all(pool.closed.is_set() for pool in built)
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.pg_pool
     finally:
         finish_rebuild.set()
@@ -284,7 +284,7 @@ class TestClientAccessors:
     async def test_pg_pool_returns_the_caller_supplied_pool_and_is_lifecycle_guarded(self) -> None:
         supplied = _FakePool()
         tq = self._client(pool=supplied)
-        with pytest.raises(_ClientNotOpenError) as before_open:
+        with pytest.raises(ClientNotOpenError) as before_open:
             _ = tq.pg_pool
         # Backwards compatibility: the narrow error is still a RuntimeError,
         # what every existing caller catches.
@@ -294,7 +294,7 @@ class TestClientAccessors:
             assert tq.pg_pool is supplied
         finally:
             await tq.close()
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.pg_pool
 
     async def test_pg_pool_returns_the_replacement_pool_after_rotation(self) -> None:
@@ -319,14 +319,14 @@ class TestClientAccessors:
     ) -> None:
         supplied = object()
         tq = self._client(redis_client=supplied)
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.redis_client
         await tq.open()
         try:
             assert tq.redis_client is supplied
         finally:
             await tq.close()
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.redis_client
 
     async def test_redis_client_is_none_when_redis_is_unconfigured(self) -> None:

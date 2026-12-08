@@ -543,6 +543,64 @@ def test_repeated_setup_retains_the_bound_resources(stub_pool: _StubPool) -> Non
     assert bundle.redis_client is redis_client
 
 
+async def test_repeated_setup_preserves_live_swapped_resources_on_app_state() -> None:
+    """A host that rotates ``app.state.taskq_pg_pool`` (or swaps
+    ``taskq_stream_pool``, ``taskq_redis_client``, or ``taskq_backend``) and
+    later re-runs ``setup_admin_state(app, bundle)`` keeps serving the live
+    replacement handles rather than restoring retired handles cached on the
+    bundle."""
+    retired_pool = _ClosableStubPool(progress_seq=1)
+    rotated_pool = _ClosableStubPool(progress_seq=2)
+    initial_stream = _StubPool()
+    rotated_stream = _StubPool()
+    initial_backend = StubBackend()
+    rotated_backend = StubBackend()
+    initial_redis = _RedisProbe(reachable=False)
+    rotated_redis = _RedisProbe(reachable=True)
+
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    setup_admin_state(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+        app,
+        bundle,
+        pg_pool=retired_pool,
+        stream_pool=initial_stream,
+        backend=initial_backend,
+        redis_client=initial_redis,
+    )
+    app.include_router(bundle.router, prefix="/admin")
+
+    # Simulate live rotation directly on app.state followed by retiring the old pool.
+    app.state.taskq_pg_pool = rotated_pool
+    app.state.taskq_stream_pool = rotated_stream
+    app.state.taskq_backend = rotated_backend
+    app.state.taskq_redis_client = rotated_redis
+    await retired_pool.close()
+
+    # Re-running setup_admin_state for the active bundle with no replacement args
+    # must adopt the live swapped resources instead of restoring retired_pool.
+    setup_admin_state(app, bundle)
+
+    assert app.state.taskq_pg_pool is rotated_pool
+    assert app.state.taskq_stream_pool is rotated_stream
+    assert app.state.taskq_backend is rotated_backend
+    assert app.state.taskq_redis_client is rotated_redis
+    assert bundle.pg_pool is rotated_pool
+    assert bundle.stream_pool is rotated_stream
+    assert bundle.backend is rotated_backend
+    assert bundle.redis_client is rotated_redis
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        page = await client.get("/admin/queues")
+        assert page.status_code == 200, page.text[:200]
+        assert "real-time mode" in page.text
+        progress = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+        assert progress.status_code == 200
+        assert progress.json()["progress_seq"] == 2
+
+
 @pytest.mark.parametrize("supplied", ["pg_pool", "client"], ids=["pool", "client"])
 async def test_rebinding_a_bound_bundle_to_another_resource_is_refused(
     supplied: str, stub_pool: _StubPool

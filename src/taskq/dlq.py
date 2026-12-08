@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, get_args
 from uuid import UUID
 
+from taskq._timestamps import parse_iso_utc
 from taskq.constants import check_max_attempts_domain
 
 if TYPE_CHECKING:
@@ -257,18 +258,15 @@ def encode_dead_letter_cursor(entered_at: datetime, dead_letter_id: UUID) -> str
 def decode_dead_letter_cursor(cursor: str) -> tuple[datetime, UUID]:
     """Decode a dead-letter cursor to the columns' own Python types.
 
-    Returning a ``datetime`` and a ``UUID`` — not the raw text — is
+    Returning an aware-UTC ``datetime`` and a ``UUID`` — not the raw text — is
     required: asyncpg infers each placeholder's type from its ``::`` cast
-    and refuses a ``str`` for ``timestamptz``/``uuid``.
+    and refuses a ``str`` for ``timestamptz``/``uuid``, and normalizing to UTC
+    here turns offset-induced range overflow into ``ValueError`` before bind.
     """
     parts = cursor.split("|", 1)
     if len(parts) != 2:
         raise ValueError(f"Invalid dead-letter cursor format: {cursor!r}")
-    entered_at = datetime.fromisoformat(parts[0])
-    if entered_at.utcoffset() is None:
-        raise ValueError(
-            f"Invalid dead-letter cursor timestamp (an offset is required): {parts[0]!r}"
-        )
+    entered_at = parse_iso_utc(parts[0], require_offset=True)
     return entered_at, UUID(parts[1])
 
 

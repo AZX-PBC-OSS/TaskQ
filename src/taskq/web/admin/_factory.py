@@ -48,7 +48,8 @@ from taskq.web.admin._error_handling import (
 )
 from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
 from taskq.web.admin._state import (
-    AdminPoolUnavailableError,
+    admin_pool_ready,
+    dedicated_stream_pool,
     resolve_live_backend,
     resolve_live_pg_pool,
     resolve_live_redis_client,
@@ -274,11 +275,7 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
 
 def _is_admin_pool_ready(request: Request) -> bool:
     """Whether the admin's live primary pool can still back a running stream."""
-    try:
-        get_pg_pool(request)
-    except AdminPoolUnavailableError:
-        return False
-    return True
+    return admin_pool_ready(request.app.state)
 
 
 def get_settings(request: Request) -> TaskQSettings:
@@ -326,10 +323,11 @@ def get_stream_pool(request: Request) -> asyncpg.Pool:
 def has_dedicated_stream_pool(request: Request) -> bool:
     """Whether the host dedicated a separate pool to LISTEN streams.
 
-    Derived from the normalized wiring (``setup_admin_state`` stores ``None``
-    when the streams share the primary pool), never from the pool's own shape.
+    Derived from the normalized ``app.state.taskq_stream_pool`` lookup shared
+    with :func:`get_stream_pool` (``setup_admin_state`` stores ``None`` when
+    the streams share the primary pool), never from the pool's own shape.
     """
-    return getattr(request.app.state, "taskq_stream_pool", None) is not None
+    return dedicated_stream_pool(request.app.state) is not None
 
 
 def live_admin_pool_resolver(request: Request) -> Callable[[], BoundedPool]:
@@ -1063,17 +1061,16 @@ def setup_admin_state(
     lifespan (``create_router()`` with no pool) binds its live resources here,
     and the bindings persist on the bundle, so a repeated
     ``setup_admin_state(app, bundle)`` with no arguments keeps serving them.
-    One caveat on that re-publish: it serves the *bundle's* recorded pool, so
-    a host that swaps the live pool on ``app.state`` directly (a credential
-    rotation — ``taskq ui serve``'s reload does) leaves the bundle pointing
-    at the retired pool, and a later no-argument re-run then re-publishes a
-    closed pool: the admin surface answers 503s against a healthy database.
-    After such a swap, install a rebuilt bundle bound to the new pool.
-    ``client=`` wiring is immune: it serves from a :class:`TaskQ` client
-    (its own pool, backend, and Redis client, resolved live on every
-    request); the client must be open. A bundle that still has no PostgreSQL
-    pool when this returns refuses to start rather than serving a router
-    with nothing to read.
+    When a host rotates live handles directly on ``app.state``
+    (``taskq_pg_pool``, ``taskq_stream_pool``, ``taskq_redis_client``, or
+    ``taskq_backend``) and later re-runs ``setup_admin_state(app, bundle)``
+    with no replacement arguments for the same active bundle, the live handles
+    already published on ``app.state`` are preserved and adopted onto *bundle*
+    rather than overwritten with retired handles. ``client=`` wiring serves
+    from a :class:`TaskQ` client (its own pool, backend, and Redis client,
+    resolved live on every request); the client must be open. A bundle that
+    still has no PostgreSQL pool when this returns refuses to start rather
+    than serving a router with nothing to read.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
     bundle replaces the app's state outright.
@@ -1166,13 +1163,14 @@ def setup_admin_state(
         where="setup_admin_state",
     )
 
+    same_bundle = getattr(app.state, "taskq_db_clock_offset", None) is bundle.db_clock_offset
     bound_pool: asyncpg.Pool | None
     bound_backend: Backend | None
     bound_redis_client: Any | None
     live_pg_pool: asyncpg.Pool | None
     if resolved_client is not None:
         # Readiness: reading the live resources is what proves the client is
-        # open (an unopened client raises its own RuntimeError naming open()).
+        # open (an unopened client raises its own ClientNotOpenError naming open()).
         # They are not stored on the bundle - every request resolves them from
         # the client, so its credential rotation needs no re-wiring here.
         live_pg_pool = resolved_client.pg_pool
@@ -1181,7 +1179,16 @@ def setup_admin_state(
         bound_backend = None
         bound_redis_client = None
     else:
-        resolved_pool = pg_pool if pg_pool is not None else bundle.pg_pool
+        # When re-running setup for the already-active bundle with no explicit
+        # replacement argument, adopt any live resource swapped onto app.state
+        # (for example, after credential rotation) instead of restoring a
+        # retired handle cached on the bundle.
+        if pg_pool is not None:
+            resolved_pool: asyncpg.Pool | None = pg_pool
+        elif same_bundle and getattr(app.state, "taskq_pg_pool", None) is not None:
+            resolved_pool = app.state.taskq_pg_pool
+        else:
+            resolved_pool = bundle.pg_pool
         if resolved_pool is None:
             raise RuntimeError(
                 "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
@@ -1190,9 +1197,19 @@ def setup_admin_state(
                 "nothing to read without one."
             )
         live_pg_pool = resolved_pool
-        resolved_redis_client = redis_client if redis_client is not None else bundle.redis_client
+        if redis_client is not None:
+            resolved_redis_client = redis_client
+        elif same_bundle and hasattr(app.state, "taskq_redis_client"):
+            resolved_redis_client = app.state.taskq_redis_client
+        else:
+            resolved_redis_client = bundle.redis_client
+        if backend is not None:
+            bound_backend = backend
+        elif same_bundle and hasattr(app.state, "taskq_backend"):
+            bound_backend = app.state.taskq_backend
+        else:
+            bound_backend = bundle.backend
         bound_pool = resolved_pool
-        bound_backend = backend if backend is not None else bundle.backend
         bound_redis_client = resolved_redis_client
 
     bundle.client = resolved_client
@@ -1203,7 +1220,12 @@ def setup_admin_state(
     # Shared mode is the absence of a dedicated pool, however it was spelled:
     # the same object as the live primary pool is not a second pool, and the
     # LISTEN budget (plus every consumer's dedicated flag) reads one value.
-    resolved_stream_pool = stream_pool if stream_pool is not None else bundle.stream_pool
+    if stream_pool is not None:
+        resolved_stream_pool: asyncpg.Pool | None = stream_pool
+    elif same_bundle and hasattr(app.state, "taskq_stream_pool"):
+        resolved_stream_pool = app.state.taskq_stream_pool
+    else:
+        resolved_stream_pool = bundle.stream_pool
     if resolved_stream_pool is live_pg_pool:
         resolved_stream_pool = None
     bundle.stream_pool = resolved_stream_pool

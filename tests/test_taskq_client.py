@@ -34,7 +34,7 @@ from taskq.backend._sql_templates import render as render_sql
 from taskq.backend.clock import SystemClock
 from taskq.client._handle import JobHandle
 from taskq.client._taskq import JobEvent, _stream_pg, _stream_redis
-from taskq.exceptions import IdempotencyKeyLockTimeoutError, _ClientNotOpenError
+from taskq.exceptions import ClientNotOpenError, IdempotencyKeyLockTimeoutError
 from taskq.migrate import apply_pending
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
@@ -329,6 +329,70 @@ class _StubPool:
         self.closed = True
 
 
+class _ClosingPoolCheckout:
+    """An ``acquire()`` context that refuses checkouts once its pool closed."""
+
+    def __init__(self, pool: "_AsyncpgShapedClosingPool") -> None:
+        self._pool = pool
+        self._cm: Any = None
+
+    async def __aenter__(self) -> Any:
+        if self._pool.closed:
+            raise asyncpg.InterfaceError("pool is closed")
+        self._cm = pg_capability_checkout()
+        return await self._cm.__aenter__()
+
+    async def __aexit__(self, *exc: object) -> Any:
+        return await self._cm.__aexit__(*exc)
+
+
+class _AsyncpgShapedClosingPool:
+    """Pool stand-in whose interrupted ``close()`` marks the pool closed."""
+
+    def __init__(self, *, block_on_close: bool = True) -> None:
+        self.block_on_close = block_on_close
+        self.close_entered = asyncio.Event()
+        self.closed = False
+
+    def acquire(self, *, timeout: float | None = None) -> _ClosingPoolCheckout:
+        return _ClosingPoolCheckout(self)
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.close_entered.set()
+        if not self.block_on_close:
+            self.closed = True
+            return
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.closed = True
+            raise
+
+    def terminate(self) -> None:
+        self.closed = True
+
+
+class _CancellableRedisClient:
+    """Redis stand-in whose ``aclose()`` blocks until cancelled."""
+
+    def __init__(self) -> None:
+        self.close_entered = asyncio.Event()
+        self.closed = False
+
+    async def initialize(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.close_entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.closed = True
+            raise
+
+
 class TestCloseBounded:
     """TaskQ.close() bounds the owned-pool close - a dead PG cannot wedge it."""
 
@@ -357,6 +421,100 @@ class TestCloseBounded:
         assert fake_pool.close_calls == 1
         assert fake_pool.terminated is True
         assert tq._pool is None
+
+    async def test_open_after_cancelled_pool_close_rebuilds_the_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation during owned-pool teardown detaches the pool so a later
+        ``open()`` builds a fresh pool instead of probing a closed one."""
+        import taskq.client._taskq as taskq_mod
+
+        monkeypatch.setattr(taskq_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        built: list[_AsyncpgShapedClosingPool] = []
+
+        async def factory() -> asyncpg.Pool:
+            pool = _AsyncpgShapedClosingPool(block_on_close=True)
+            built.append(pool)
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(pool_factory=factory, schema=_SCHEMA_LABEL)
+        await tq.open()
+        assert len(built) == 1
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(built[0].close_entered.wait(), timeout=5.0)
+        close_task.cancel()
+        await asyncio.gather(close_task, return_exceptions=True)
+
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+
+        await tq.open()
+        try:
+            assert len(built) == 2
+            assert tq.pg_pool is cast(asyncpg.Pool, built[1])
+            assert tq.pg_pool is not cast(asyncpg.Pool, built[0])
+        finally:
+            await tq.close()
+
+    async def test_open_after_cancelled_client_close_rebuilds_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation while closing the underlying client (Redis exit stack)
+        still leaves ``TaskQ`` coherently closed so a later ``open()`` succeeds
+        instead of raising 'TaskQ is already open'."""
+        import redis.asyncio as redis_async
+
+        import taskq.client._jobs as jobs_mod
+        import taskq.client._taskq as taskq_mod
+
+        monkeypatch.setattr(taskq_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        monkeypatch.setattr(jobs_mod, "CLOSE_TIMEOUT_SECS", 5.0)
+
+        redis_handles: list[_CancellableRedisClient] = []
+
+        def fake_from_url(*args: object, **kwargs: object) -> _CancellableRedisClient:
+            handle = _CancellableRedisClient()
+            redis_handles.append(handle)
+            return handle
+
+        monkeypatch.setattr(redis_async, "from_url", fake_from_url)
+        built: list[_AsyncpgShapedClosingPool] = []
+
+        async def factory() -> asyncpg.Pool:
+            pool = _AsyncpgShapedClosingPool(block_on_close=False)
+            built.append(pool)
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(
+            pool_factory=factory,
+            redis_url="redis://localhost:6379/0",
+            schema=_SCHEMA_LABEL,
+        )
+        await tq.open()
+        assert len(built) == 1
+        assert len(redis_handles) == 1
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(redis_handles[0].close_entered.wait(), timeout=5.0)
+        close_task.cancel()
+        await asyncio.gather(close_task, return_exceptions=True)
+
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+        assert built[0].closed is True
+
+        monkeypatch.setattr(jobs_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        await tq.open()
+        try:
+            assert len(built) == 2
+            assert len(redis_handles) == 2
+            assert tq.pg_pool is cast(asyncpg.Pool, built[1])
+            assert tq.redis_client is redis_handles[1]
+        finally:
+            await tq.close()
 
 
 # ---------------------------------------------------------------------------
@@ -456,9 +614,9 @@ class TestRedisUrlWiring:
 
         assert redis_client.closed
         assert pool.closed
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.pg_pool
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.redis_client
 
 
@@ -474,14 +632,14 @@ class TestLiveResourceAccessors:
         self, pg_dsn: str
     ) -> None:
         tq = TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL)
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.pg_pool
         await tq.open()
         try:
             assert isinstance(tq.pg_pool, asyncpg.Pool)
         finally:
             await tq.close()
-        with pytest.raises(_ClientNotOpenError):
+        with pytest.raises(ClientNotOpenError):
             _ = tq.pg_pool
 
     async def test_redis_client_returns_the_url_opened_live_client(

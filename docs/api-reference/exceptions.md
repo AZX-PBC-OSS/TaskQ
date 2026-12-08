@@ -66,7 +66,8 @@ infrastructure.
 | `ActorNotFoundError` | Deregistering an actor with no stored `actor_config` row. | Lets idempotent cleanup loops treat "already gone" as success. | Catch and continue. |
 | `WorkflowCancellationRequiredError` | A generic cancel (`cancel`, `write_cancel_request`) aimed at a non-terminal workflow graph node or `__flow__` root. | A node's terminal is the workflow engine's to write against its `wf_step_ledger`; the generic verb would strand its dependents. | Nothing was written. Cancel the run: `cancel_workflow_run(flow_id=...)` / `taskq flows cancel <run_id>` / `POST /api/runs/<run_id>/cancel`. Fields: `job_id`, `step_key`, `flow_id`. |
 | `WorkflowRetryRequiredError` | A generic retry (`retry_job`) aimed at a workflow graph node or `__flow__` root. | The generic re-pend skips the root lock, the closure reopen, the `failed_parent` clear and the run-epoch advance; the node returns pending while its run still counts it settled. | Nothing was written. For a `failed` node in a non-cancelled run, re-arm it with `retry_workflow_node(flow_id=..., node_key=...)` / `taskq flows retry <run_id> <node_key>`. Other terminal node states, cancelled runs, and a `__flow__` root require a new run. Fields: `job_id`, `step_key`, `flow_id`. |
-| `TaskQError` | — (base class). | The catch-all for every library-raised error EXCEPT the deliberate builtin-base escapees: `UnencodableValue` (a `TypeError`) and `RateLimitDependencyUnavailable` + `RateLimitStoreCorrupt` (a `RuntimeError`). | An `except TaskQError` handler misses exactly those three; add explicit clauses if they matter to you. |
+| `ClientNotOpenError` | A `TaskQ` client method or resource accessor (`pg_pool`, `backend`, `redis_client`, `actors`, `reload_credentials`, job operations) ran before `open()` or after `close()`. | Subclasses **`RuntimeError`** deliberately so existing `except RuntimeError` callers keep working while hosts and embedders can catch *only* the client's not-open lifecycle state without swallowing unrelated `RuntimeError`s. | Call `await tq.open()` (or enter `async with TaskQ(...) as tq:`) before using the client; treat post-close calls as unavailable until reopened. |
+| `TaskQError` | — (base class). | The catch-all for every library-raised error EXCEPT the deliberate builtin-base escapees: `UnencodableValue` (a `TypeError`) and `ClientNotOpenError`, `RateLimitDependencyUnavailable`, and `RateLimitStoreCorrupt` (all `RuntimeError` subclasses). | An `except TaskQError` handler misses exactly those four; add explicit clauses if they matter to you. |
 
 Control-flow signals `Snooze` and `RetryAfter` also live in this module but
 are NOT errors — they are signals an actor raises to translate into state
@@ -75,12 +76,13 @@ and [Retries](../guides/retries.md).
 
 !!! note "Names outside the package `__all__`"
 
-    The five consumer errors in the table above that are public here but
+    The six consumer errors in the table above that are public here but
     deliberately not re-exported from `taskq.__all__` — the export surface is
-    frozen pending a separate decision — are `CorruptJobDataError`,
-    `UnencodableValue`, `IdempotencyKeyLockTimeoutError`,
-    `RateLimitDependencyUnavailable`, and `RateLimitStoreCorrupt`. Import them
-    from `taskq.exceptions` (as this page does).
+    frozen pending a separate decision — are `ClientNotOpenError`,
+    `CorruptJobDataError`, `UnencodableValue`,
+    `IdempotencyKeyLockTimeoutError`, `RateLimitDependencyUnavailable`, and
+    `RateLimitStoreCorrupt`. Import them from `taskq.exceptions` (as this page
+    does).
 
     The subsystem and runtime names rendered under *Module reference* below
     are likewise imported from `taskq.exceptions`, not from the top-level

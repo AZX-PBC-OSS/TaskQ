@@ -125,6 +125,67 @@ async def test_junk_jobs_count_params_are_never_a_500(
     assert response.status_code < 500, f"/jobs/count?{param}={value!r} -> {response.status_code}"
 
 
+_PAIRED_CURSOR_AT_JUNK: list[tuple[str, str]] = [
+    ("created_at", "not-a-timestamp"),
+    ("created_at", "2025-01-01T00:00:00+99:00"),
+    ("created_at", "0001-01-01T00:00:00+05:30"),  # UTC underflow (OverflowError on astimezone)
+    ("created_at", "9999-12-31T23:59:59-05:00"),  # UTC overflow (OverflowError on astimezone)
+    ("attempt", "99999999999999"),
+    ("attempt", "-99999999999999"),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("sort_col", "cursor_at"), _PAIRED_CURSOR_AT_JUNK)
+async def test_hostile_paired_jobs_cursors_fall_back_to_first_page(
+    clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
+    sort_col: str,
+    cursor_at: str,
+) -> None:
+    """Hostile ``cursor_at`` values paired with a valid ``cursor_id`` actually
+    reach timestamp/int parsing and asyncpg binding; malformed or UTC-overflowing
+    values must fall back to the first page (200) instead of 500ing."""
+    deps, backend = clean_jobs_app
+    client = _admin_client(deps, backend)
+    any_uuid = "00000000-0000-0000-0000-00000000000f"
+    response = await client.get(  # pyright: ignore[reportUnknownVariableType]
+        "/jobs",
+        params={
+            "tab": "live",
+            "sort": sort_col,
+            "order": "desc",
+            "cursor_at": cursor_at,
+            "cursor_id": any_uuid,
+        },
+    )
+    assert response.status_code == 200, (
+        f"/jobs?sort={sort_col}&cursor_at={cursor_at!r}&cursor_id={any_uuid} -> "
+        f"{response.status_code}: expected first-page fallback, not 500"
+    )
+
+
+@pytest.mark.integration
+async def test_valid_offset_bearing_jobs_cursor_normalizes_and_serves(
+    clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
+) -> None:
+    """A valid in-range offset-bearing ``cursor_at`` paired with ``cursor_id``
+    normalizes to aware UTC and executes cleanly against PostgreSQL."""
+    deps, backend = clean_jobs_app
+    client = _admin_client(deps, backend)
+    any_uuid = "00000000-0000-0000-0000-00000000000f"
+    response = await client.get(  # pyright: ignore[reportUnknownVariableType]
+        "/jobs",
+        params={
+            "tab": "live",
+            "sort": "created_at",
+            "order": "desc",
+            "cursor_at": "2026-01-01T05:30:00+05:30",
+            "cursor_id": any_uuid,
+        },
+    )
+    assert response.status_code == 200
+
+
 @pytest.mark.integration
 async def test_out_of_range_int_cursor_returns_the_first_page(
     clean_jobs_app: tuple[WorkerDeps, PostgresBackend],

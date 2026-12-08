@@ -486,7 +486,7 @@ def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
     accept a replay the other replicas refuse. An unbound deferred wiring and
     a closed client both refuse the login instead.
     """
-    from taskq.exceptions import _ClientNotOpenError  # pyright: ignore[reportPrivateUsage]  # Why: the lifecycle error the real client raises, raised here by its stand-in.
+    from taskq.exceptions import ClientNotOpenError
     from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the refusal under test; a private leaf, not a public surface.
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; not public API.
         _InProcessSamlReplayStore,
@@ -500,7 +500,7 @@ def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
 
         @property
         def pg_pool(self) -> Any:
-            raise _ClientNotOpenError("TaskQ is not open, call open() before pg_pool")
+            raise ClientNotOpenError("TaskQ is not open, call open() before pg_pool")
 
     fallback = _InProcessSamlReplayStore()
 

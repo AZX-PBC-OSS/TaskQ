@@ -60,7 +60,7 @@ from . import bounded, revision_memo
 
 pytestmark = pytest.mark.integration
 
-MODULE_NAME = "p4_admin_cure_flows"
+MODULE_NAME = "workflow_admin_lifecycle_flows"
 _TICK = 0.02
 
 
@@ -107,23 +107,23 @@ def _csrf_of(client: Any) -> str:
 
 
 @pytest.fixture
-def cure_app_module() -> Iterator[types.ModuleType]:
+def lifecycle_app_module() -> Iterator[types.ModuleType]:
     module = types.ModuleType(MODULE_NAME)
     app_obj = WorkflowApp()
 
-    @app_obj.workflow("cure_hold_flow")
+    @app_obj.workflow("lifecycle_hold_flow")
     def hold_flow() -> Promise[object]:
         gate = GateDecl(name="Approval", payload_models=(Approval,), timeout_s=120.0)
         return build(step(_wait, Ingest(doc_id="d1"), key="review", gates=(gate,)))
 
-    @app_obj.workflow("cure_map_flow")
+    @app_obj.workflow("lifecycle_map_flow")
     def map_flow() -> Promise[object]:
         source = step(_src, Ingest(doc_id="d1"), key="src")
         mapped = map_source(source, _item_ok)
         del mapped
         return build(step(_tail, source, key="tail"))
 
-    @app_obj.workflow("cure_map_doomed_flow")
+    @app_obj.workflow("lifecycle_map_doomed_flow")
     def map_doomed_flow() -> Promise[object]:
         source = step(_doomed_src, Ingest(doc_id="d1"), key="src")
         mapped = map_source(source, _item_doomed)
@@ -144,7 +144,7 @@ def _make_admin_app(pool: asyncpg.Pool, schema: str, wf_app: Any = None) -> Fast
     return app
 
 
-async def _seed_run(pool: asyncpg.Pool, schema: str, *, name: str = "cure_hold_flow") -> str:
+async def _seed_run(pool: asyncpg.Pool, schema: str, *, name: str = "lifecycle_hold_flow") -> str:
     compiled = sys.modules[MODULE_NAME].app.get(name)  # type: ignore[attr-defined]
     runner = FlowRunner(compiled, pool, schema)
     flow_id = (await runner.create_flow()).flow_id
@@ -162,7 +162,7 @@ async def _seed_run(pool: asyncpg.Pool, schema: str, *, name: str = "cure_hold_f
 async def test_map_hexagon_counter_feeds_from_the_true_parent(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The map children are born parented at the
     MAP SOURCE node; the old read passed the ROOT's id to
@@ -172,7 +172,7 @@ async def test_map_hexagon_counter_feeds_from_the_true_parent(
     children's true counts, the child rows collapse (``map_child``),
     and the ROOT's counter is the SUM across sources."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_map_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_map_flow")
     from taskq.web.admin._wf_rows import fetch_run_view, rows_mermaid, run_state_json
 
     async with module_pg_pool.acquire() as conn:
@@ -202,7 +202,7 @@ async def test_map_hexagon_counter_feeds_from_the_true_parent(
 
 
 async def test_10k_fan_out_renders_one_hexagon_never_10k_lines(
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The amplifier pin (the server+client bound): a 10k-child
     fan-out's view renders a BOUNDED mermaid text and a BOUNDED frame —
@@ -346,14 +346,14 @@ def test_run_view_includes_chain_barrier_source_wait_in_parents_and_mermaid() ->
 async def test_the_collapse_never_hides_a_failure_from_the_derivation(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The rows-are-truth guard on the collapse: a FAILED map child
     still derives the run FAILED (the rows-only verdict derivation reads
     every row) while the RENDER stays collapsed — the hexagon must not
     become a place for a failure to hide."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_map_doomed_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_map_doomed_flow")
     from taskq.web.admin._wf_rows import fetch_run_view, run_state_json
 
     async with module_pg_pool.acquire() as conn:
@@ -376,14 +376,14 @@ async def test_wrong_shaped_resolve_writes_the_refused_audit_row(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """A shape-refused resolve (the typed door's
     422) writes its audit row (refused + the reason) BEFORE the refusal
     propagates — the page's "every Resolve/cancel/deliver is audited"
     claim holds for the refusals too, and the hold survives."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     from taskq.workflows import HitlClient
 
     client = HitlClient(module_pg_pool, schema=schema)
@@ -457,12 +457,12 @@ async def test_wrong_shaped_deliver_writes_the_refused_audit_row_too(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The deliver door's refusal audits exactly like the resolve's (the
     page's claim names deliver)."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     from taskq.workflows import HitlClient
 
     client = HitlClient(module_pg_pool, schema=schema)
@@ -495,7 +495,7 @@ async def test_wrong_shaped_deliver_writes_the_refused_audit_row_too(
 async def test_run_stream_ends_when_the_session_is_revoked_mid_stream(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The run stream carries the mid-stream
@@ -505,7 +505,7 @@ async def test_run_stream_ends_when_the_session_is_revoked_mid_stream(
         "taskq.web.admin._wf_actions._STREAM_POLL_S", _TICK
     )  # the poll is the re-check cadence
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
 
     stream_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
     auth_state = {"valid": True}
@@ -609,7 +609,7 @@ async def test_run_stream_generator_revoked_before_first_frame_yields_nothing(
 
 async def test_run_stream_generator_flip_ends_at_next_tick(
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The verifier passes for the first frames, then fails: the stream
@@ -621,7 +621,7 @@ async def test_run_stream_generator_flip_ends_at_next_tick(
     schema = module_pg_schema.schema_name
     pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
     try:
-        run_id = await _seed_run(pool, schema, name="cure_hold_flow")
+        run_id = await _seed_run(pool, schema, name="lifecycle_hold_flow")
         calls = {"n": 0}
 
         async def _flip() -> bool:
@@ -650,7 +650,7 @@ async def test_run_stream_generator_flip_ends_at_next_tick(
 
 async def test_run_stream_ends_cleanly_when_its_pool_is_terminated_mid_stream(
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pool that disappears under a live run stream (the retired pool of a
@@ -667,7 +667,7 @@ async def test_run_stream_ends_cleanly_when_its_pool_is_terminated_mid_stream(
     # A pool of this test's own: terminating it must not disturb the module's
     # shared fixture pool.
     pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
-    run_id = await _seed_run(pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(pool, schema, name="lifecycle_hold_flow")
     app = _make_admin_app(pool, schema)
     listen_limit = TaskQSettings.load().admin_max_sse_connections
     permits_before = sse_limit_mod._semaphore(  # pyright: ignore[reportPrivateUsage]  # Why: no public API reads a semaphore's permit count; the leak pin needs it.
@@ -732,7 +732,7 @@ async def test_run_stream_ends_cleanly_when_its_pool_is_terminated_mid_stream(
 async def test_refused_cancel_lands_on_the_banner_never_a_400_wall(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """run_cancel's refusal redirects to
     ``?error=cancel-not-applied`` and the detail page renders it: the
@@ -742,7 +742,7 @@ async def test_refused_cancel_lands_on_the_banner_never_a_400_wall(
     # the honest terminal run: the map flow drives to terminal (the root
     # row written by the engine, the status-truth law intact) — the cancel then
     # refuses for real (an already-terminal run cancels nothing).
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_map_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_map_flow")
     app = _make_admin_app(module_pg_pool, schema, wf_app=sys.modules[MODULE_NAME].app)  # type: ignore[attr-defined]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
@@ -910,7 +910,7 @@ async def test_malformed_hold_id_is_an_audited_400_never_a_500(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """A malformed hold id (unparseable, NUL-bearing, oversized) is the
     door's own 400 — AUDITED (the refusal lands in the trail with a
@@ -964,15 +964,15 @@ async def test_resolve_refuses_a_hold_from_another_run(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The resolve door's scope is the HOLD'S OWN RUN: the admin door
     404s a hold whose run_id is not the path's run — the cross-run
     resolve (the operator's typo, or a probe walking ids) moves
     nothing."""
     schema = module_pg_schema.schema_name
-    run_a = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
-    run_b = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_a = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
+    run_b = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     from taskq.workflows import HitlClient
 
     client = HitlClient(module_pg_pool, schema=schema)
@@ -1001,14 +1001,14 @@ async def test_hostile_node_key_is_an_audited_refusal_that_renders(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The node door's own shape check: a NUL-bearing node key is the
     AUDITED refusal (the redirect + the row), never a 500 from the CAS
     bind — and the row RENDERS on the run's trail (the detail carries
     the run_id the page's query keys on)."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     app = _make_admin_app(module_pg_pool, schema, wf_app=sys.modules[MODULE_NAME].app)  # type: ignore[attr-defined]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -1081,7 +1081,7 @@ async def test_a_long_declared_node_key_retries_through_the_door(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """Length is not the door's business: a LEGAL node key (whatever the
     workflow declared — 250 chars included) retries through the engine's
@@ -1091,7 +1091,7 @@ async def test_a_long_declared_node_key_retries_through_the_door(
 
     schema = module_pg_schema.schema_name
     long_key = "node_" + "n" * 245
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     applied = await retry_workflow_node(
         module_pg_pool,
         schema=schema,
@@ -1107,7 +1107,7 @@ async def test_hostile_inputs_on_every_door_are_typed_refusals(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
-    cure_app_module: Any,
+    lifecycle_app_module: Any,
 ) -> None:
     """The doors' last hostile shapes, walked: a map_index past the
     schema-resolved bigint ceiling is a genuine identity (the widened
@@ -1118,7 +1118,7 @@ async def test_hostile_inputs_on_every_door_are_typed_refusals(
     leaf's NUL law covers the detail's strings — the audited refusal
     cannot be the 500 it exists to prevent)."""
     schema = module_pg_schema.schema_name
-    run_id = await _seed_run(module_pg_pool, schema, name="cure_hold_flow")
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_hold_flow")
     app = _make_admin_app(module_pg_pool, schema, wf_app=sys.modules[MODULE_NAME].app)  # type: ignore[attr-defined]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"

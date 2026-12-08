@@ -57,9 +57,7 @@ from taskq.web.admin._constants import (
     parse_time_filter,
     reject_unknown_query_params,
 )
-from taskq.web.admin._error_handling import (
-    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family the stream ends on.
-)
+from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_backend,
@@ -1295,7 +1293,7 @@ def register(router: APIRouter) -> None:
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
-                except _PG_UNAVAILABLE_FAMILY as exc:
+                except PG_UNAVAILABLE_FAMILY as exc:
                     # The database is unreachable mid-stream: the client's
                     # EventSource reconnects and either resumes or gets the
                     # route's own 503. Ending the stream cleanly here keeps

@@ -74,9 +74,7 @@ from taskq.web._sse_limit import (
     session_gate,
 )
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
-from taskq.web.admin._error_handling import (
-    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family the stream degrades across.
-)
+from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_base_path,
@@ -1120,7 +1118,7 @@ async def _stream_generator(
                 logger.warning("wf-stream-pool-exhausted", run_id=str(run_id))
                 return
             raise
-        except _PG_UNAVAILABLE_FAMILY as exc:
+        except PG_UNAVAILABLE_FAMILY as exc:
             # The database is unreachable in any of the shapes asyncpg and the
             # socket layer raise (a lost session, a refused connect, the cap, a
             # timeout): degrade with keepalive/backoff, bounded — never spin

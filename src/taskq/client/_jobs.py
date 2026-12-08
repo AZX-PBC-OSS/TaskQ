@@ -500,8 +500,8 @@ class JobsClient:
 
     async def close(self) -> None:
         """Close the Redis client and release resources via the exit stack."""
-        await self._exit_stack.aclose()
         self._redis_client = None
+        await self._exit_stack.aclose()
 
     def invalidate_actor_capacity_cache(self) -> None:
         """Drop the cached ``actor_config.max_pending`` snapshot.
