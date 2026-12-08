@@ -7,7 +7,7 @@ for the depth view, ``/admin/history`` for the long-running-jobs sort, and so
 on. A playbook row whose page 404s is a dead end mid-incident. The route
 table is read from the router's own source (the ``@router.get/post`` paths in
 ``src/taskq/web/admin/``), and every ``/admin/...`` reference in the ops and
-admin-ui guides must be covered by a registered route template.
+admin-ui guides' prose must be covered by a registered route template.
 """
 
 from __future__ import annotations
@@ -47,10 +47,17 @@ def _router_templates() -> set[str]:
 
 
 def _doc_admin_refs() -> set[str]:
-    """Every concrete ``/admin/<path>`` the guides point an operator at."""
+    """Every concrete ``/admin/<path>`` the guides point an operator at.
+
+    Fenced code blocks are excluded: they are executable examples, and an
+    example may register a host-owned route on ``bundle.router`` that the
+    shipped admin router deliberately does not (the public-CSRF broadcast
+    demo) - only prose and tables make operator-facing claims about shipped
+    surfaces.
+    """
     refs: set[str] = set()
     for md in _GUIDES:
-        text = md.read_text(encoding="utf-8")
+        text = re.sub(r"```.*?```", " ", md.read_text(encoding="utf-8"), flags=re.DOTALL)
         for match in re.finditer(r"/admin/[a-z0-9_][a-z0-9_{}/:_.-]*", text):
             refs.add(match.group(0).rstrip("."))
     return refs
