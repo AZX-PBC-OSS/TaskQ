@@ -284,6 +284,7 @@ from taskq.obs import (
 from taskq.obs._redact_exc import record_exception_text, render_exception
 
 __all__ = [
+    "DISPATCHABLE_QUEUES_SQL",
     "DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL",
     "DISPATCH_CLAIMABLE_PROBE_SQL",
     "DISPATCH_ROUND_ROBIN_SQL",
@@ -2441,6 +2442,49 @@ __WF_FENCE_J__
 LIMIT 1
 """.replace("__WF_FENCE_J__", _wf_probe_fence("j"))
     )
+)
+
+
+# Lightweight index-backed prefilter for budgeted dispatch rounds with >= 3
+# claimable queues on fallback poll / wake_all / slot_freed. Returns the subset
+# of candidate queues ($1::text[]) that currently hold at least one due pending
+# row (either label-routed via jobs_queue_actor_dispatch_idx / jobs_dispatch_idx
+# or assignment-routed via actor_config + jobs_assignment_routed_probe_idx).
+# Uses STABLE statement_timestamp() bounds and LIMIT 1 per EXISTS so cost is
+# O(|Q|) index seeks, independent of backlog depth.
+DISPATCHABLE_QUEUES_SQL: str = strip_sql_comments(
+    """\
+SELECT q.name AS queue
+FROM unnest($1::text[]) AS q(name)
+WHERE EXISTS (
+    SELECT 1
+    FROM "{schema}".jobs j
+    WHERE j.queue = q.name
+      AND j.status = 'pending'
+      AND NOT j.assignment_routed
+      AND j.deps_pending = 0
+      AND j.scheduled_at <= statement_timestamp()
+      AND (j.schedule_to_close IS NULL OR j.schedule_to_close > statement_timestamp())
+    LIMIT 1
+)
+OR EXISTS (
+    SELECT 1
+    FROM "{schema}".actor_config ac
+    WHERE ac.queue = q.name
+      AND EXISTS (
+          SELECT 1
+          FROM "{schema}".jobs j
+          WHERE j.actor = ac.actor
+            AND j.status = 'pending'
+            AND j.assignment_routed
+            AND j.deps_pending = 0
+            AND j.scheduled_at <= statement_timestamp()
+            AND (j.schedule_to_close IS NULL OR j.schedule_to_close > statement_timestamp())
+          LIMIT 1
+      )
+    LIMIT 1
+)
+"""
 )
 
 

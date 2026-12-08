@@ -261,7 +261,12 @@ async def _count_pending_jobs(self: "InMemoryBackend", actors: list[str]) -> dic
 async def _get_actor_max_pending(self: "InMemoryBackend") -> dict[str, int | None]:
     """Mirror of the PG whole-table snapshot: registered actor_config
     meta plays the role of stored rows, including the NULL case."""
-    return {actor: cfg.max_pending for actor, cfg in self._actor_configs_meta.items()}
+    from taskq.actor_config import Unset
+
+    return {
+        actor: (None if isinstance(cfg.max_pending, Unset) else cfg.max_pending)
+        for actor, cfg in self._actor_configs_meta.items()
+    }
 
 
 async def _get_actor_queues(self: "InMemoryBackend") -> dict[str, str]:

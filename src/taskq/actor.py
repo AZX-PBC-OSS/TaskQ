@@ -53,7 +53,9 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
+    UNSET,
     CapacityOwner,
+    Unset,
     normalize_retention_days,
     validate_capacity_owner,
 )
@@ -192,6 +194,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
     __slots__ = (
         "_fn",
         "capacity_owner",
+        "declared_max_pending",
         "dependencies",
         "is_sync",
         "max_concurrent",
@@ -236,7 +239,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         result_ttl: timedelta | None,
         singleton: bool = False,
         max_concurrent: int | None = None,
-        max_pending: int | None = None,
+        max_pending: int | Unset | None = UNSET,
         metadata: dict[str, object] | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         unique_for: timedelta | None = None,
@@ -275,7 +278,8 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         self.result_ttl = result_ttl
         self.singleton = singleton
         self.max_concurrent = max_concurrent
-        self.max_pending = max_pending
+        self.declared_max_pending: int | Unset | None = max_pending
+        self.max_pending: int | None = None if isinstance(max_pending, Unset) else max_pending
         # "operator" (the default) is the estate's own law — the stored row
         # wins on every conflict. "code" hands max_concurrent/result_ttl to the
         # declaration: the startup upsert rewrites them from the literal on
@@ -400,7 +404,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     result_ttl: timedelta | None = None,
     singleton: bool = False,
     max_concurrent: int | None = None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -431,7 +435,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     result_ttl: timedelta | None = None,
     singleton: bool = False,
     max_concurrent: int | None = None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -622,7 +626,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     result_ttl: timedelta | None,
     singleton: bool,
     max_concurrent: int | None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -685,7 +689,11 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         )
     check_priority_domain(priority, what=f"actor handler {fn.__qualname__!r} priority")
 
-    if max_pending is not None and (not isinstance(max_pending, int) or max_pending < 0):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+    if (
+        not isinstance(max_pending, Unset)
+        and max_pending is not None
+        and (isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 0)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+    ):
         raise ValueError(
             f"actor handler {fn.__qualname__!r} max_pending must be None "
             f"or a non-negative integer; got {max_pending!r}.",

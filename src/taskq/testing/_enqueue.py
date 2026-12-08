@@ -382,7 +382,11 @@ async def _enqueue(self: "InMemoryBackend", args: EnqueueArgs) -> JobRow:
     # to a queue it would never claim (None = wake on everything).
     for event, queues in self._wake_queues.items():
         if queues is None or args.queue in queues:
-            event.set()
+            notify_queue = getattr(event, "notify_queue", None)
+            if callable(notify_queue):
+                notify_queue(args.queue)
+            else:
+                event.set()
 
     logger.debug(
         "state-change",
@@ -917,8 +921,11 @@ async def _batch_cap_refusals(
     scan) plus the per-refusal log and metric, nothing else.
     """
     counts = batch_cap_groups(args_list)
+    from taskq.actor_config import Unset
+
     stored_overrides: dict[str, int | None] = {
-        actor: cfg.max_pending for actor, cfg in self._actor_configs_meta.items()
+        actor: (None if isinstance(cfg.max_pending, Unset) else cfg.max_pending)
+        for actor, cfg in self._actor_configs_meta.items()
     }
     existing = {
         actor: sum(

@@ -15,7 +15,7 @@ import asyncio
 import sys
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -48,15 +48,25 @@ from taskq.constants import (
     MAX_QUEUE_MAX_CONCURRENT,
     require_schema,
 )
-from taskq.exceptions import CorruptJobDataError
+from taskq.exceptions import BudgetedDispatchError, CorruptJobDataError
 from taskq.obs import (
+    BudgetedDispatchStage,
     get_logger,
+    record_budgeted_dispatch_duration,
+    record_budgeted_dispatch_failure,
     record_corrupt_dispatch_row,
     record_dispatch_duration,
     record_dispatch_failure,
     record_pool_acquire_duration,
+    record_worker_queue_claims,
 )
 from taskq.obs._redact_exc import safe_exception_message
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    QueueCapacityBudgets,
+    allocate_drr,
+    plan_pass1,
+)
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import SlotSyncTarget, sync_slots_with_conn
 
@@ -70,6 +80,7 @@ __all__ = [
     "QueueState",
     "QueueStateCache",
     "_dispatch_batch",
+    "_dispatch_budgeted",
     "_paused_queues",
     "_resolve_queue_modes",
     "invalidate_queue_state_caches",
@@ -282,6 +293,79 @@ async def _paused_queues(
     return {queue for queue, state in states_by_queue.items() if state.paused}
 
 
+async def _claim_on_conn(
+    conn: ConnLike,
+    sql: SqlTemplates,
+    dispatch_oversample: int,
+    worker_id: UUID,
+    claimable_queues: list[str],
+    queue_modes: set[str],
+    limit: int,
+    lock_lease: timedelta,
+    *,
+    claim_cursor: ClaimCursor | None = None,
+    queue_attr: str = "",
+) -> list[JobRow]:
+    """Execute one autocommit claim (with bounded window expansion) on *conn*."""
+    effective_queue_attr = queue_attr or (claimable_queues[0] if claimable_queues else "")
+    round_queues = set(claimable_queues)
+    oversample = dispatch_oversample
+    expansions = 0
+    while True:
+        round_bound: UUID | None = None
+        if claim_cursor is not None and "round_robin" not in queue_modes:
+            bounds = [b for q in claimable_queues if (b := claim_cursor.bound(q)) is not None]
+            round_bound = min(bounds) if bounds else None
+        if round_bound is not None:
+            sql_stmt = sql.dispatch_strict_fifo_cursor
+        else:
+            sql_stmt = (
+                sql.dispatch_round_robin
+                if "round_robin" in queue_modes
+                else sql.dispatch_strict_fifo
+            )
+        records = await dispatch_batch_helper(
+            conn,
+            sql=sql_stmt,
+            queues=claimable_queues,
+            limit_n=limit,
+            worker_id=worker_id,
+            lock_lease=lock_lease,
+            oversample=oversample,
+            claim_cursor=round_bound,
+        )
+        if records or expansions >= _MAX_DISPATCH_WINDOW_EXPANSIONS:
+            break
+        probe_started = time.monotonic()
+        try:
+            if round_bound is not None:
+                probe_rows = await conn.fetch(
+                    sql.dispatch_claimable_probe_cursor, claimable_queues, round_bound
+                )
+            else:
+                probe_rows = await conn.fetch(sql.dispatch_claimable_probe, claimable_queues)
+        except Exception:
+            record_dispatch_duration(effective_queue_attr, time.monotonic() - probe_started)
+            record_dispatch_failure(effective_queue_attr)
+            raise
+        if not probe_rows:
+            break
+        expansions += 1
+        oversample = dispatch_oversample * (2**expansions)
+        logger.debug(
+            "dispatch-window-expansion",
+            queues=claimable_queues,
+            expansion=expansions,
+            oversample=oversample,
+        )
+    if claim_cursor is not None and records:
+        for rec in records:
+            rec_queue = rec["queue"]
+            if rec_queue in round_queues:
+                claim_cursor.advance(rec_queue, rec["id"])
+    return await _decode_claimed_rows(conn, sql, records, worker_id, effective_queue_attr)
+
+
 async def _dispatch_batch(
     dispatcher_pool: "asyncpg.Pool",
     sql: SqlTemplates,
@@ -348,7 +432,6 @@ async def _dispatch_batch(
     # is not polled, so a re-pended row carrying its label must not move its
     # high-water mark - that would strand the queue's older rows after a
     # resume until the jitter reset.
-    _round_queues: set[str] = set()
     # Queue-state resolution (mode AND pause) rides the cache first, before
     # the pool checkout is even attempted: a warm all-paused round has
     # nothing left to say to the database, so it must not check a connection
@@ -448,7 +531,6 @@ async def _dispatch_batch(
             claimable_queues = (
                 [queue for queue in queues if not states_by_queue[queue].paused] if queues else []
             )
-            _round_queues = set(claimable_queues)
             if queues and not claimable_queues:
                 # Debug, not info: an idle all-paused worker polls at the same
                 # cadence an idle unpaused one does, so info here would be the
@@ -478,112 +560,18 @@ async def _dispatch_batch(
                     modes=sorted(queue_modes),
                     selected_sql="round_robin",
                 )
-            oversample = dispatch_oversample
-            expansions = 0
-            while True:
-                # The bound is re-read per attempt: the jitter reset can
-                # expire a cursor mid-round (the expansion loop), and the
-                # next attempt must then run the plain shape, not a stale
-                # bound. Round-robin rounds are exempt (no cursor render
-                # exists for them; see DISPATCH_STRICT_FIFO_CURSOR_SQL).
-                round_bound: UUID | None = None
-                if claim_cursor is not None and "round_robin" not in queue_modes:
-                    bounds = [
-                        b for q in claimable_queues if (b := claim_cursor.bound(q)) is not None
-                    ]
-                    round_bound = min(bounds) if bounds else None
-                if round_bound is not None:
-                    sql_stmt = sql.dispatch_strict_fifo_cursor
-                else:
-                    # the statement is derived from this attempt's bound, never
-                    # carried — a cursor render pinned by an earlier iteration
-                    # must not survive its own bound's expiry (the expired
-                    # entry dropped the $6 bind and the wire refused the arity:
-                    # the raw InterfaceError that crossed the round). The
-                    # round-robin exemption rides the same re-derivation.
-                    sql_stmt = (
-                        sql.dispatch_round_robin
-                        if "round_robin" in queue_modes
-                        else sql.dispatch_strict_fifo
-                    )
-                records = await dispatch_batch_helper(
-                    conn,
-                    sql=sql_stmt,
-                    queues=claimable_queues,
-                    limit_n=limit,
-                    worker_id=worker_id,
-                    lock_lease=lock_lease,
-                    oversample=oversample,
-                    claim_cursor=round_bound,
-                )
-                if records or expansions >= _MAX_DISPATCH_WINDOW_EXPANSIONS:
-                    break
-                # An empty round means one of two things: nothing
-                # claimable remains, or every row of the candidate
-                # window is row-locked by peers, the window is
-                # deliberately bounded (residual x oversample per cohort
-                # probe) and skip locked slides only within it, so more
-                # than oversample dispatchers on one (actor, queue) can
-                # lock the whole window and starve the rest while deeper
-                # rows sit unlocked. The probe arbitrates before a wider
-                # re-run is paid for: no pending routable rows (the idle
-                # case, by far the commonest empty round) costs one
-                # LIMIT-1 probe and ends the round. A round that returns
-                # empty never holds row locks, zero admissions means
-                # nothing passed the lock stage, so re-executing with a
-                # doubled window starts lock-clean, and the expansion
-                # bound keeps a permanently saturated round from
-                # re-running without limit.
-                probe_started = time.monotonic()
-                try:
-                    if round_bound is not None:
-                        # The cursor-aware probe: the arbiter must see the
-                        # same world the bounded claim just failed from,
-                        # or a fully-stranded round would read as a
-                        # locked-out window and burn its expansion budget
-                        # re-claiming the same bounded set.
-                        probe_rows = await conn.fetch(
-                            sql.dispatch_claimable_probe_cursor, claimable_queues, round_bound
-                        )
-                    else:
-                        probe_rows = await conn.fetch(
-                            sql.dispatch_claimable_probe, claimable_queues
-                        )
-                except Exception:
-                    record_dispatch_duration(queue_attr, time.monotonic() - probe_started)
-                    record_dispatch_failure(queue_attr)
-                    raise
-                if not probe_rows:
-                    break
-                expansions += 1
-                oversample = dispatch_oversample * (2**expansions)
-                logger.debug(
-                    "dispatch-window-expansion",
-                    queues=claimable_queues,
-                    expansion=expansions,
-                    oversample=oversample,
-                )
-            # The claimed records are decoded to JobRows while the round's
-            # connection is still checked out: a poisoned row's terminal
-            # fail-write (see _decode_claimed_rows) runs on this
-            # connection. Decoding after the release made every fail-write
-            # raise InterfaceError ("connection has been released back to
-            # the pool") and degrade to the retry-next-round warning, the
-            # poison row then loops through claim and reclaim forever -
-            # the real-PG pin caught exactly that.
-            # The cursor advances on admission (the statement claimed the
-            # row; a later decode failure terminalizes the row through
-            # its own fence without un-claiming it), per row, only for
-            # queues this round polled (the re-pended arm can claim a row
-            # whose label this worker does not poll - that label earns no
-            # cursor entry, or a round-scoped store could grow with the
-            # fleet's queue vocabulary).
-            if claim_cursor is not None and records:
-                for rec in records:
-                    rec_queue = rec["queue"]
-                    if rec_queue in _round_queues:
-                        claim_cursor.advance(rec_queue, rec["id"])
-            rows = await _decode_claimed_rows(conn, sql, records, worker_id, queue_attr)
+            rows = await _claim_on_conn(
+                conn,
+                sql,
+                dispatch_oversample,
+                worker_id,
+                claimable_queues,
+                queue_modes,
+                limit,
+                lock_lease,
+                claim_cursor=claim_cursor,
+                queue_attr=queue_attr,
+            )
             # Claims deliberately write no job_events rows (see this
             # function's docstring above): the dispatch log line and otel
             # span carry the observability.
@@ -617,6 +605,269 @@ async def _dispatch_batch(
         else:
             await pool_cm.__aexit__(*sys.exc_info())
     return rows
+
+
+async def _dispatch_budgeted(
+    dispatcher_pool: "asyncpg.Pool",
+    sql: SqlTemplates,
+    dispatch_oversample: int,
+    acquire_timeout: float,
+    schema: str,
+    worker_id: UUID,
+    *,
+    capacity: int,
+    budgets: QueueCapacityBudgets,
+    state: BudgetedDispatchState,
+    candidate_queues: Sequence[str] | None,
+    lock_lease: timedelta,
+    queue_state_cache: QueueStateCache | None = None,
+    claim_cursor: ClaimCursor | None = None,
+) -> list[JobRow]:
+    """Single-checkout, two-pass work-conserving budgeted dispatch.
+
+    Acquires **one** dispatcher-pool connection per round and issues
+    independent autocommit per-queue claims (never wrapping multiple queues in
+    a single transaction). Idle reserved slots are strictly non-borrowable.
+
+    * **Zero-checkout fast paths:** returns immediately with no pool checkout
+      when ``capacity <= 0``, no candidate queue can claim any slot, or all
+      candidate queues are cached-paused.
+    * **Adaptive prefilter:** skips ``DISPATCHABLE_QUEUES_SQL`` when
+      ``len(claimable_queues) <= 2`` or on targeted wakes
+      (``candidate_queues is not None``); runs one lightweight index-backed
+      prefilter when ``candidate_queues is None`` and
+      ``len(claimable_queues) >= 3``.
+    * **Pass 1:** upfront pure-Python reserved + DRR elastic allocation
+      followed by one autocommit claim per non-zero target queue.
+    * **Pass 2:** at most one bounded shortfall redistribution pass on the
+      same checkout when ``unused_elastic > 0`` and eligible queues remain.
+    * **Partial-claim preservation:** if a later queue claim raises after
+      earlier queues committed rows, raises :class:`BudgetedDispatchError`
+      carrying the already-committed rows so the caller can register/enqueue
+      them before error handling.
+    """
+    policy = budgets.policy
+    state.needs_followup = False
+
+    if candidate_queues is not None:
+        cand_set = set(candidate_queues)
+        requested_queues = [q for q in policy.queues if q in cand_set]
+    else:
+        requested_queues = list(policy.queues)
+
+    if (
+        capacity <= 0
+        or not requested_queues
+        or budgets.max_claimable_for(requested_queues, capacity=capacity) <= 0
+    ):
+        return []
+
+    # Check warm queue-state cache before paying for a pool checkout.
+    states_by_queue = (
+        queue_state_cache.resolved_states(requested_queues)
+        if queue_state_cache is not None
+        else None
+    )
+    if states_by_queue is not None:
+        unpaused_cached: list[str] = []
+        for q in requested_queues:
+            if states_by_queue[q].paused:
+                state.reset_queue(q, policy.queues)
+            else:
+                unpaused_cached.append(q)
+        if not unpaused_cached:
+            logger.debug(
+                "dispatch-skipped-all-paused",
+                queues=requested_queues,
+                worker_id=str(worker_id),
+            )
+            return []
+        if budgets.max_claimable_for(unpaused_cached, capacity=capacity) <= 0:
+            return []
+
+    queue_attr = requested_queues[0]
+    round_started = time.monotonic()
+    stage: BudgetedDispatchStage = "acquire"
+
+    acquire_started = time.monotonic()
+    pool_ctx = dispatcher_pool.acquire(timeout=acquire_timeout)
+    awaitable_acquire = isinstance(pool_ctx, Awaitable)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: stubs type acquire() as always-awaitable; else arm serves context-manager-only test pools.
+    pool_cm: AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy] | None = (
+        None
+        if awaitable_acquire
+        else cast("AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]", pool_ctx)
+    )
+    try:
+        conn: asyncpg.pool.PoolConnectionProxy = (
+            await pool_ctx if pool_cm is None else await pool_cm.__aenter__()
+        )
+    except asyncio.CancelledError:
+        record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
+        record_budgeted_dispatch_duration(time.monotonic() - round_started)
+        raise
+    except Exception:
+        record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
+        record_dispatch_failure(queue_attr)
+        record_budgeted_dispatch_failure(stage="acquire")
+        record_budgeted_dispatch_duration(time.monotonic() - round_started)
+        raise
+
+    record_pool_acquire_duration(queue_attr, time.monotonic() - acquire_started)
+
+    claimed_rows: list[JobRow] = []
+    failing_queue: str | None = None
+    try:
+        try:
+            if states_by_queue is None:
+                stage = "resolve_state"
+                resolve_generation = (
+                    queue_state_cache.generation if queue_state_cache is not None else None
+                )
+                resolve_started = time.monotonic()
+                try:
+                    states_by_queue = await _resolve_queue_states_by_queue(
+                        conn, list(policy.queues), schema
+                    )
+                except Exception:
+                    record_dispatch_duration(queue_attr, time.monotonic() - resolve_started)
+                    record_dispatch_failure(queue_attr)
+                    raise
+                if queue_state_cache is not None:
+                    queue_state_cache.store(
+                        states_by_queue,
+                        expected_generation=resolve_generation,
+                    )
+
+            claimable_queues: list[str] = []
+            for q in requested_queues:
+                if states_by_queue[q].paused:
+                    state.reset_queue(q, policy.queues)
+                else:
+                    claimable_queues.append(q)
+
+            if not claimable_queues:
+                logger.debug(
+                    "dispatch-skipped-all-paused",
+                    queues=requested_queues,
+                    worker_id=str(worker_id),
+                )
+                return []
+
+            if budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
+                return []
+
+            # Adaptive prefilter: skip for <= 2 queues or targeted wakes; run
+            # ONE lightweight index-backed prefilter on fallback poll /
+            # wake_all / slot_freed when >= 3 queues are claimable.
+            if candidate_queues is None and len(claimable_queues) >= 3:
+                stage = "prefilter"
+                prefilter_rows = await conn.fetch(sql.dispatchable_queues, claimable_queues)
+                dispatchable_set = {cast("str", r["queue"]) for r in prefilter_rows}
+                active_queues: list[str] = []
+                for q in claimable_queues:
+                    if q in dispatchable_set:
+                        active_queues.append(q)
+                    else:
+                        state.reset_queue(q, policy.queues)
+                if not active_queues:
+                    return []
+            else:
+                active_queues = claimable_queues
+
+            # Upfront pure-Python Pass-1 allocation (zero SQL).
+            plan = plan_pass1(policy, budgets, state, active_queues, capacity=capacity)
+            if not plan.ordered_queues:
+                return []
+
+            # Pass 1 SQL: <= |active_queues| independent autocommit claims.
+            stage = "pass1"
+            unused_elastic = 0
+            short_queues: set[str] = set()
+            for q in plan.ordered_queues:
+                target_q = plan.target[q]
+                failing_queue = q
+                rows = await _claim_on_conn(
+                    conn,
+                    sql,
+                    dispatch_oversample,
+                    worker_id,
+                    [q],
+                    {states_by_queue[q].mode},
+                    target_q,
+                    lock_lease,
+                    claim_cursor=claim_cursor,
+                    queue_attr=q,
+                )
+                claimed_rows.extend(rows)
+                n = len(rows)
+                claimed_reserved = min(n, plan.phase_a[q])
+                claimed_elastic = n - claimed_reserved
+                # Reserved shortfall (phase_a[q] - claimed_reserved) is NEVER
+                # added to unused_elastic (non-borrowable guarantee).
+                unused_elastic += plan.phase_b[q] - claimed_elastic
+                if claimed_reserved > 0:
+                    record_worker_queue_claims(q, tranche="reserved", count=claimed_reserved)
+                if claimed_elastic > 0:
+                    record_worker_queue_claims(q, tranche="elastic", count=claimed_elastic)
+                if n < target_q:
+                    state.reset_queue(q, policy.queues)
+                    short_queues.add(q)
+
+            # Pass 2 SQL: at most ONE bounded shortfall redistribution pass on
+            # the same checkout for queues that did not come back short.
+            eligible_pass2 = [q for q in active_queues if q not in short_queues]
+            remaining_capacity = capacity - len(claimed_rows)
+            pass2_elastic = min(unused_elastic, remaining_capacity)
+            if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
+                stage = "pass2"
+                extra_targets = allocate_drr(policy, state, eligible_pass2, pass2_elastic)
+                pass2_short: set[str] = set()
+                pass2_unused = 0
+                for q in eligible_pass2:
+                    extra_q = extra_targets.get(q, 0)
+                    if extra_q <= 0:
+                        continue
+                    failing_queue = q
+                    rows = await _claim_on_conn(
+                        conn,
+                        sql,
+                        dispatch_oversample,
+                        worker_id,
+                        [q],
+                        {states_by_queue[q].mode},
+                        extra_q,
+                        lock_lease,
+                        claim_cursor=claim_cursor,
+                        queue_attr=q,
+                    )
+                    claimed_rows.extend(rows)
+                    n = len(rows)
+                    if n > 0:
+                        record_worker_queue_claims(q, tranche="elastic", count=n)
+                    if n < extra_q:
+                        state.reset_queue(q, policy.queues)
+                        pass2_short.add(q)
+                        pass2_unused += extra_q - n
+                if (
+                    pass2_unused > 0
+                    and (capacity - len(claimed_rows)) > 0
+                    and any(q not in pass2_short for q in eligible_pass2)
+                ):
+                    state.needs_followup = True
+            return claimed_rows
+        except Exception as exc:
+            if isinstance(exc, asyncpg.exceptions.InternalClientError):
+                conn.terminate()
+            record_budgeted_dispatch_failure(stage=stage)
+            if stage in ("pass1", "pass2") and claimed_rows and failing_queue is not None:
+                raise BudgetedDispatchError(claimed_rows, failing_queue, exc) from exc
+            raise
+    finally:
+        record_budgeted_dispatch_duration(time.monotonic() - round_started)
+        if pool_cm is None:
+            await _bounded_release(dispatcher_pool, conn, "dispatch")
+        else:
+            await pool_cm.__aexit__(*sys.exc_info())
 
 
 async def _decode_claimed_rows(
@@ -777,48 +1028,37 @@ async def set_queue_max_concurrent(
     max_concurrent: int | None,
     *,
     schema: str,
+    if_unset: bool = False,
 ) -> asyncpg.Record:
     """Set (or clear, with ``None``) *name*'s leased-slot concurrency cap.
 
-    Returns the stored row (``name, mode, max_concurrent, paused_at``).
+    Returns the stored row (``name, mode, max_concurrent, paused_at``, plus
+    ``seeded`` when ``if_unset=True``).
 
-    The cap IS its slot bucket (``taskq:global:queue:<name>`` in
-    ``reservation_slots``), so the row and the bucket are written in ONE
-    transaction: the dispatch headroom fold and every acquire read the slot
-    rows, and a committed ``max_concurrent`` without matching slot rows is a
-    queue whose cap says ``N`` while its capacity says something else - zero
-    for a fresh ``None -> N`` (every dispatch on it would deny until a
-    worker booted), stale for a shrink. ``pg_notify`` is delivered at
-    COMMIT, so no worker can hear about the new cap before the slot rows it
-    enforces are visible.
+    When ``if_unset=True`` (create-only seeding):
 
-    The transaction is opened with ``conn.transaction()``, which is a
-    SAVEPOINT when the caller already holds one: a caller that needs its own
-    write (an audit row, say) in the same transaction still owns the
-    rollback, and a caller with no transaction gets a real one bounded to
-    this call.
-
-    Clearing the cap drains the bucket (``SlotSyncTarget.drained``): held
-    rows are marked ``draining`` and free ones are deleted, so the rows stop
-    admitting work immediately and disappear as their holders finish.
-    Growing it materialises the missing indices and clears the mark from the
-    rows the larger cap covers again.
-
-    The operator-grade seam: it validates *name* through the same rule the
-    rest of TaskQ applies to a queue name, rejects a cap the table's CHECK
-    would only reject after the round trip (``>= 1`` or ``None``; an
-    emergency drain to 0 belongs to ``actor_config.max_concurrent``), bounds
-    it by the practical row-per-slot ceiling
-    (:data:`~taskq.constants.MAX_QUEUE_MAX_CONCURRENT`) - above which the
-    reconcile's one-statement slot materialisation would outlive the
-    leader's and the Admin UI's statement timeouts - and invalidates every
-    live queue-state cache in this process. All three obligations belong
-    here rather than to each caller, the same doctrine as
-    :func:`set_queue_paused`: the CLI and the admin UI both write this row,
-    and neither should be able to store a name the rest of TaskQ rejects or
-    keep its own dispatch loop on a stale cached view.
+    * ``max_concurrent=None`` is rejected with :class:`ValueError`.
+    * Uses a single-transaction PostgreSQL 18 ``INSERT ... ON CONFLICT (name)
+      DO UPDATE SET max_concurrent = COALESCE(queues.max_concurrent,
+      EXCLUDED.max_concurrent) ... RETURNING ..., (OLD.name IS NULL OR
+      OLD.max_concurrent IS NULL) AS seeded``.
+    * Runs ``sync_slots_with_conn`` against the **actual stored cap** when
+      ``seeded`` is ``True``; when ``not seeded`` and the stored cap differs
+      from the seeded default, emits structured WARNING
+      ``queue-max-concurrent-drift`` without overwriting the operator's cap.
     """
     _validate_queue_name(name)
+    if isinstance(max_concurrent, bool):
+        raise ValueError(
+            f"max_concurrent must be an integer between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
+            f"or None, got {max_concurrent!r} (bool)"
+        )
+    if if_unset and max_concurrent is None:
+        raise ValueError(
+            "set_queue_max_concurrent(..., if_unset=True) requires a numeric "
+            "max_concurrent (>= 1); passing max_concurrent=None with if_unset=True "
+            "cannot seed a default cap"
+        )
     if max_concurrent is not None and not 1 <= max_concurrent <= MAX_QUEUE_MAX_CONCURRENT:
         msg = (
             f"max_concurrent must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} (the "
@@ -831,25 +1071,61 @@ async def set_queue_max_concurrent(
         raise ValueError(msg)
     require_schema(schema)
     async with conn.transaction():
-        row = await conn.fetchrow(
-            f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
-            "ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, "
-            "updated_at = clock_timestamp() "
-            "RETURNING name, mode, max_concurrent, paused_at",
-            name,
-            max_concurrent,
-        )
-        assert row is not None  # RETURNING on an upsert always yields a row
         bucket = queue_concurrency_reservation_name(name)
-        await sync_slots_with_conn(
-            conn,
-            [
-                SlotSyncTarget.drained(bucket)
-                if max_concurrent is None
-                else SlotSyncTarget(name=bucket, slots=max_concurrent)
-            ],
-            schema=schema,
-        )
+        if if_unset:
+            row = await conn.fetchrow(
+                f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+                "ON CONFLICT (name) DO UPDATE SET "
+                "max_concurrent = COALESCE(queues.max_concurrent, EXCLUDED.max_concurrent), "
+                "updated_at = CASE "
+                "WHEN queues.max_concurrent IS NULL THEN clock_timestamp() "
+                "ELSE queues.updated_at END "
+                "RETURNING name, mode, max_concurrent, paused_at, "
+                "(OLD.name IS NULL OR OLD.max_concurrent IS NULL) AS seeded",
+                name,
+                max_concurrent,
+            )
+            assert row is not None  # RETURNING on an upsert always yields a row
+            seeded = bool(row["seeded"])
+            stored_cap: int | None = row["max_concurrent"]
+            if seeded:
+                assert stored_cap is not None
+                await sync_slots_with_conn(
+                    conn,
+                    [SlotSyncTarget(name=bucket, slots=stored_cap)],
+                    schema=schema,
+                )
+            elif stored_cap != max_concurrent:
+                logger.warning(
+                    "queue-max-concurrent-drift",
+                    queue=name,
+                    stored=stored_cap,
+                    default=max_concurrent,
+                    note=(
+                        "queues.max_concurrent was already set, so if_unset=True "
+                        "preserved the stored cap instead of overwriting it with "
+                        "the seeded default"
+                    ),
+                )
+        else:
+            row = await conn.fetchrow(
+                f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+                "ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, "
+                "updated_at = clock_timestamp() "
+                "RETURNING name, mode, max_concurrent, paused_at",
+                name,
+                max_concurrent,
+            )
+            assert row is not None  # RETURNING on an upsert always yields a row
+            await sync_slots_with_conn(
+                conn,
+                [
+                    SlotSyncTarget.drained(bucket)
+                    if max_concurrent is None
+                    else SlotSyncTarget(name=bucket, slots=max_concurrent)
+                ],
+                schema=schema,
+            )
     invalidate_queue_state_caches()
     return row
 

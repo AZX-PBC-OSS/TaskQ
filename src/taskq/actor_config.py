@@ -7,6 +7,16 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 if TYPE_CHECKING:
     from taskq.actor import ActorRef
 
+
+class Unset:
+    """Sentinel distinguishing 'omitted / leave unchanged' from an explicit ``None`` (clear)."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Final = Unset()
+
 MAX_ACTOR_RETENTION_DAYS: Final[int] = timedelta.max.days
 """Maximum supported ``actor_config.metadata.retention_days`` value."""
 _MAX_ACTOR_RETENTION_DAYS_TEXT = str(MAX_ACTOR_RETENTION_DAYS)
@@ -81,7 +91,7 @@ class ActorConfig:
     actor: str
     max_concurrent: int | None
     queue: str
-    max_pending: int | None = None
+    max_pending: int | Unset | None = UNSET
     result_ttl: float | None = None
     metadata: dict[str, object] = field(default_factory=dict[str, object])
     # The declared retry curve, seeded on the row's first create so the
@@ -132,7 +142,7 @@ def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
     return ActorConfig(
         actor=ref.name,
         max_concurrent=ref.max_concurrent,
-        max_pending=ref.max_pending,
+        max_pending=ref.declared_max_pending,
         queue=ref.queue,
         result_ttl=ref.result_ttl.total_seconds() if ref.result_ttl is not None else None,
         metadata=dict(ref.metadata),

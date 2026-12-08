@@ -5,6 +5,7 @@
 """
 
 from collections import defaultdict as _dd
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
@@ -12,12 +13,19 @@ from uuid import UUID
 
 from taskq.backend._protocol import JobId, JobRow, QueueMode
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, SMALLINT_MAX
+from taskq.obs import record_worker_queue_claims
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    QueueCapacityBudgets,
+    allocate_drr,
+    plan_pass1,
+)
 from taskq.testing._reads import _read_copy
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
-__all__ = ["_dispatch_batch", "_set_queue_mode", "_set_queue_paused"]
+__all__ = ["_dispatch_batch", "_dispatch_budgeted", "_set_queue_mode", "_set_queue_paused"]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
 # per-(actor, queue) candidate read is bounded by residual * oversample ,
@@ -560,6 +568,141 @@ async def _dispatch_batch(
             return dispatched
         expansions += 1
         oversample = _DISPATCH_OVERSAMPLE * (2**expansions)
+
+
+def _dispatchable_queues_in_memory(
+    self: "InMemoryBackend",
+    claimable_queues: Sequence[str],
+) -> set[str]:
+    """In-memory mirror of ``DISPATCHABLE_QUEUES_SQL`` (label + assignment routed)."""
+    now = self._clock.now()
+    claimable_set = set(claimable_queues)
+    dispatchable: set[str] = set()
+    for row in self._jobs.values():
+        if row.status != "pending":
+            continue
+        if row.scheduled_at > now:
+            continue
+        if row.schedule_to_close is not None and row.schedule_to_close <= now:
+            continue
+        if not row.assignment_routed:
+            if row.queue in claimable_set:
+                dispatchable.add(row.queue)
+        else:
+            cfg = self._actor_configs_meta.get(row.actor)
+            if cfg is not None and cfg.queue in claimable_set:
+                dispatchable.add(cfg.queue)
+        if len(dispatchable) == len(claimable_set):
+            break
+    return dispatchable
+
+
+async def _dispatch_budgeted(
+    self: "InMemoryBackend",
+    worker_id: UUID,
+    *,
+    capacity: int,
+    budgets: QueueCapacityBudgets,
+    state: BudgetedDispatchState,
+    candidate_queues: Sequence[str] | None,
+    lock_lease: timedelta,
+) -> list[JobRow]:
+    """In-memory parity mirror of :func:`taskq.backend._dispatch._dispatch_budgeted`.
+
+    Shares the exact pure-Python ``plan_pass1`` / ``allocate_drr`` scheduler
+    and delegates each per-queue claim to :func:`_dispatch_batch` (which returns
+    fresh ``_read_copy`` rows with ``claimed_routing_queue`` projected).
+    """
+    policy = budgets.policy
+    state.needs_followup = False
+
+    if candidate_queues is not None:
+        cand_set = set(candidate_queues)
+        requested_queues = [q for q in policy.queues if q in cand_set]
+    else:
+        requested_queues = list(policy.queues)
+
+    if (
+        capacity <= 0
+        or not requested_queues
+        or budgets.max_claimable_for(requested_queues, capacity=capacity) <= 0
+    ):
+        return []
+
+    claimable_queues: list[str] = []
+    for q in requested_queues:
+        if q in self._paused_queues:
+            state.reset_queue(q, policy.queues)
+        else:
+            claimable_queues.append(q)
+
+    if not claimable_queues or budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
+        return []
+
+    if candidate_queues is None and len(claimable_queues) >= 3:
+        dispatchable_set = _dispatchable_queues_in_memory(self, claimable_queues)
+        active_queues: list[str] = []
+        for q in claimable_queues:
+            if q in dispatchable_set:
+                active_queues.append(q)
+            else:
+                state.reset_queue(q, policy.queues)
+        if not active_queues:
+            return []
+    else:
+        active_queues = claimable_queues
+
+    plan = plan_pass1(policy, budgets, state, active_queues, capacity=capacity)
+    if not plan.ordered_queues:
+        return []
+
+    claimed_rows: list[JobRow] = []
+    unused_elastic = 0
+    short_queues: set[str] = set()
+    for q in plan.ordered_queues:
+        target_q = plan.target[q]
+        rows = await _dispatch_batch(self, worker_id, [q], target_q, lock_lease)
+        claimed_rows.extend(rows)
+        n = len(rows)
+        claimed_reserved = min(n, plan.phase_a[q])
+        claimed_elastic = n - claimed_reserved
+        unused_elastic += plan.phase_b[q] - claimed_elastic
+        if claimed_reserved > 0:
+            record_worker_queue_claims(q, tranche="reserved", count=claimed_reserved)
+        if claimed_elastic > 0:
+            record_worker_queue_claims(q, tranche="elastic", count=claimed_elastic)
+        if n < target_q:
+            state.reset_queue(q, policy.queues)
+            short_queues.add(q)
+
+    eligible_pass2 = [q for q in active_queues if q not in short_queues]
+    remaining_capacity = capacity - len(claimed_rows)
+    pass2_elastic = min(unused_elastic, remaining_capacity)
+    if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
+        extra_targets = allocate_drr(policy, state, eligible_pass2, pass2_elastic)
+        pass2_short: set[str] = set()
+        pass2_unused = 0
+        for q in eligible_pass2:
+            extra_q = extra_targets.get(q, 0)
+            if extra_q <= 0:
+                continue
+            rows = await _dispatch_batch(self, worker_id, [q], extra_q, lock_lease)
+            claimed_rows.extend(rows)
+            n = len(rows)
+            if n > 0:
+                record_worker_queue_claims(q, tranche="elastic", count=n)
+            if n < extra_q:
+                state.reset_queue(q, policy.queues)
+                pass2_short.add(q)
+                pass2_unused += extra_q - n
+        if (
+            pass2_unused > 0
+            and (capacity - len(claimed_rows)) > 0
+            and any(q not in pass2_short for q in eligible_pass2)
+        ):
+            state.needs_followup = True
+
+    return claimed_rows
 
 
 def _set_queue_mode(self: "InMemoryBackend", queue_name: str, mode: QueueMode) -> None:

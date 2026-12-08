@@ -147,6 +147,31 @@ def setup_meter(
     )
     monkeypatch.setattr(
         otel_mod,
+        "_worker_queue_claims",
+        new_meter.create_counter("taskq.worker.queue_claims", unit="1"),
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_budgeted_round_duration",
+        new_meter.create_histogram("taskq.dispatch.budgeted_round_duration", unit="s"),
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_budgeted_round_failures",
+        new_meter.create_counter("taskq.dispatch.budgeted_round_failures", unit="1"),
+    )
+    new_meter.create_observable_gauge(
+        name="taskq.worker.queue_reserved_slots",
+        unit="1",
+        callbacks=[otel_mod._observe_worker_queue_reserved_slots],  # type: ignore[reportPrivateUsage]
+    )
+    new_meter.create_observable_gauge(
+        name="taskq.worker.queue_elastic_occupancy",
+        unit="1",
+        callbacks=[otel_mod._observe_worker_queue_elastic_occupancy],  # type: ignore[reportPrivateUsage]
+    )
+    monkeypatch.setattr(
+        otel_mod,
         "_consumed_messages",
         new_meter.create_counter("messaging.client.consumed.messages", unit="1"),
     )
@@ -248,6 +273,7 @@ def reset_otel_gauge_caches() -> None:
     ``_otel_enabled_guard``).
     """
     otel_mod._queue_depth_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: test isolation seam, the suite's established pattern for module-global caches with no other reset surface.
+    otel_mod._worker_queue_capacity_source = None  # pyright: ignore[reportPrivateUsage]  # Why: test isolation seam for per-queue worker capacity gauges.
     otel_mod._sse_connections_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._sse_listen_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._stranded_jobs_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.

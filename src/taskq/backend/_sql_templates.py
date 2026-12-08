@@ -18,6 +18,7 @@ from taskq.backend._dispatch_sql import (
     DISPATCH_ROUND_ROBIN_SQL,
     DISPATCH_STRICT_FIFO_CURSOR_SQL,
     DISPATCH_STRICT_FIFO_SQL,
+    DISPATCHABLE_QUEUES_SQL,
 )
 from taskq.backend._pg_capabilities import (
     VersionSource,
@@ -264,6 +265,7 @@ class SqlTemplates:
     # documented exemption).
     dispatch_strict_fifo_cursor: str
     dispatch_claimable_probe_cursor: str
+    dispatchable_queues: str
 
     # ── Static read SQL ────────────────────────────────────────────
     get_events: str
@@ -2195,6 +2197,7 @@ SELECT * FROM "{s}".job_attempts_archive WHERE job_id = $1 ORDER BY attempt""",
             dispatch_claimable_probe=DISPATCH_CLAIMABLE_PROBE_SQL.format(schema=s),
             dispatch_strict_fifo_cursor=DISPATCH_STRICT_FIFO_CURSOR_SQL.format(schema=s),
             dispatch_claimable_probe_cursor=DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL.format(schema=s),
+            dispatchable_queues=DISPATCHABLE_QUEUES_SQL.format(schema=s),
             # ── Static read SQL ────────────────────────────────────────
             get_events=f"""\
 SELECT id AS event_id, job_id, occurred_at, kind, detail

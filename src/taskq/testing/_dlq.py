@@ -350,8 +350,14 @@ def _redrive_entry(
     if config is not None:
         wake_queues.add(config.queue)
     for event, queues in self._wake_queues.items():  # pyright: ignore[reportPrivateUsage]
-        if queues is None or queues & wake_queues:
-            event.set()
+        matched = wake_queues if queues is None else (queues & wake_queues)
+        if matched:
+            notify_queue = getattr(event, "notify_queue", None)
+            if callable(notify_queue):
+                for q in matched:
+                    notify_queue(q)
+            else:
+                event.set()
     return RedriveOutcome(
         dead_letter_id=entry.dead_letter_id,
         status="redriven",

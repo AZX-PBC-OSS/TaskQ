@@ -128,6 +128,11 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    QueueCapacityBudgets,
+    QueueWakeSignal,
+)
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._batch import (
     _abort_batch,
@@ -142,7 +147,12 @@ from taskq.testing._batch import (
     _reset_batch_failures,
 )
 from taskq.testing._cancel_bulk import _cancel_where
-from taskq.testing._dispatch import _dispatch_batch, _set_queue_mode, _set_queue_paused
+from taskq.testing._dispatch import (
+    _dispatch_batch,
+    _dispatch_budgeted,
+    _set_queue_mode,
+    _set_queue_paused,
+)
 from taskq.testing._dlq import (
     _discard_dead_letters,
     _get_dead_letter,
@@ -798,6 +808,26 @@ class InMemoryBackend:
             return []
         return await _dispatch_batch(self, worker_id, queues, limit, lock_lease)
 
+    async def dispatch_budgeted(
+        self,
+        worker_id: UUID,
+        *,
+        capacity: int,
+        budgets: QueueCapacityBudgets,
+        state: BudgetedDispatchState,
+        candidate_queues: Sequence[str] | None,
+        lock_lease: timedelta,
+    ) -> list[JobRow]:
+        return await _dispatch_budgeted(
+            self,
+            worker_id,
+            capacity=capacity,
+            budgets=budgets,
+            state=state,
+            candidate_queues=candidate_queues,
+            lock_lease=lock_lease,
+        )
+
     # ── Heartbeat ──────────────────────────────────────────────────────
 
     async def heartbeat_jobs(
@@ -1341,7 +1371,7 @@ class InMemoryBackend:
         subscriber. Parity with the PG backend's payload filtering keeps the
         differential tests honest about the wake contract.
         """
-        event = asyncio.Event()
+        event = QueueWakeSignal()
         # A bare str satisfies Iterable[str] and would char-split into a
         # nonsense set ('reports' -> {'r','e',...}), silently falling the
         # subscriber back to poll cadence: single strings are the whole set.

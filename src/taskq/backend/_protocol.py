@@ -63,6 +63,7 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import MaxPendingExceededError
+from taskq.queue_capacity import BudgetedDispatchState, QueueCapacityBudgets
 
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
@@ -2113,14 +2114,14 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    56 async methods plus five sync methods (``subscribe_wake``,
+    57 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (63 public members) covering enqueue,
-    dispatch, queue pause/resume, heartbeat, terminal writes, attempt history,
-    cancel signals, scheduling / sweeps, read, NOTIFY hooks, schedule CRUD,
-    batch operations, the event cursor, and the dead-letter queue. Method order
-    grouped for review-grep ergonomics.
+    two class-level capability flags (64 public members) covering enqueue,
+    dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
+    attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
+    schedule CRUD, batch operations, the event cursor, and the dead-letter queue.
+    Method order grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
     adapter boundary. Payloads are stored as ``dict[str, object]`` (the
@@ -2302,6 +2303,31 @@ class Backend(Protocol):
         admission back to the historical label (the moved-actor queue-cap
         bypass) instead of failing. Every non-claim read leaves the field
         ``None``; ``queue`` stays the immutable first-placement label.
+        """
+        ...
+
+    async def dispatch_budgeted(
+        self,
+        worker_id: UUID,
+        *,
+        capacity: int,
+        budgets: QueueCapacityBudgets,
+        state: BudgetedDispatchState,
+        candidate_queues: Sequence[str] | None,
+        lock_lease: timedelta,
+    ) -> list[JobRow]:
+        """Claim pending jobs using per-queue reserved slots and weighted DRR.
+
+        Executes independent autocommit per-queue claims on a **single**
+        dispatcher-pool connection checkout (up to two passes: upfront
+        reserved + DRR elastic allocation in Pass 1, and at most one bounded
+        shortfall redistribution pass in Pass 2). Idle reserved slots are
+        strictly non-borrowable.
+
+        If a later queue claim fails after earlier queues already committed
+        rows, raises :class:`~taskq.exceptions.BudgetedDispatchError` carrying
+        the committed rows so the producer can register and enqueue them
+        before handling the failure.
         """
         ...
 

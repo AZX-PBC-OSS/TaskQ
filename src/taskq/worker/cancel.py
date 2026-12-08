@@ -1054,6 +1054,7 @@ class _ActiveJob:
     workflow_claim: bool = False
     operator_record_claim: bool = True
     pending_operator_record: tuple[str | None, str | None] | None = None
+    routing_queue: str = ""
 
 
 def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: str | None) -> None:
@@ -1184,7 +1185,15 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
     _stamp_operator_record(active, *record)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _QueuedEntry:
+    """One producer-claimed row parked in ``local_queue`` awaiting a consumer take."""
+
+    claim_epoch: int
+    routing_queue: str
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimIntent:
     """The token a claim take hands back to the taker.
 
@@ -1196,10 +1205,13 @@ class ClaimIntent:
     scopes to; ``claim_epoch`` is what every hand-back pass scopes its SQL
     exclusion to, so a stale attempt's standing intent cannot shield a
     sibling claim of the same ``job_id`` (the same class the registered
-    entries' ``ctx.claim_epoch`` covers).
+    entries' ``ctx.claim_epoch`` covers). ``routing_queue`` carries the
+    claim-time routing queue (never ``JobContext.queue``) for occupancy
+    accounting during the take-to-register window.
     """
 
     claim_epoch: int
+    routing_queue: str = ""
 
 
 class ActiveJobRegistry:
@@ -1277,17 +1289,22 @@ class ActiveJobRegistry:
         # one map. The map is keyed to the claim's epoch for the same reason
         # the intent map carries one: a parked row's claim identity is what
         # the exclusions name.
-        self._queued: dict[JobId, int] = {}
+        self._queued: dict[JobId, _QueuedEntry] = {}
         self._released = 0
 
-    def mark_enqueued(self, job_id: JobId, claim_epoch: int) -> None:
+    def mark_enqueued(
+        self,
+        job_id: JobId,
+        claim_epoch: int,
+        routing_queue: str = "",
+    ) -> None:
         """Record a claim the producer handed to the local queue.
 
         Called by the producer before the queue put (the put is the
         first await after the claim's return, and the mark must precede
         any await a hand-back pass could interleave at).
         """
-        self._queued[job_id] = claim_epoch
+        self._queued[job_id] = _QueuedEntry(claim_epoch=claim_epoch, routing_queue=routing_queue)
 
     def queued_ids(self) -> list[JobId]:
         """Snapshot of the rows parked in local_queue, not yet taken."""
@@ -1295,9 +1312,14 @@ class ActiveJobRegistry:
 
     def queued_claims(self) -> list[tuple[JobId, int]]:
         """Snapshot of the rows parked in local_queue with their claim epochs."""
-        return list(self._queued.items())
+        return [(job_id, entry.claim_epoch) for job_id, entry in self._queued.items()]
 
-    def mark_claimed(self, job_id: JobId, claim_epoch: int) -> ClaimIntent:
+    def mark_claimed(
+        self,
+        job_id: JobId,
+        claim_epoch: int,
+        routing_queue: str = "",
+    ) -> ClaimIntent:
         """Record a queue take's claim identity for the hand-back passes.
 
         Called after the take's waiter cleanup and before actor admission or
@@ -1315,7 +1337,11 @@ class ActiveJobRegistry:
         replaces a newer claim's intent nor removes its queued coverage; the
         stale token simply resolves no intent entry.
         """
-        token = ClaimIntent(claim_epoch=claim_epoch)
+        queued = self._queued.get(job_id)
+        effective_queue = routing_queue
+        if not effective_queue and queued is not None and queued.claim_epoch <= claim_epoch:
+            effective_queue = queued.routing_queue
+        token = ClaimIntent(claim_epoch=claim_epoch, routing_queue=effective_queue)
         current = self._claim_intents.get(job_id)
         # The post-get waiter cleanup can yield, so a consumer holding a
         # stale local copy can record its take after the newer re-claim's
@@ -1323,8 +1349,7 @@ class ActiveJobRegistry:
         # would leave the current DB claim outside the hand-back exclusions.
         if current is None or current.claim_epoch <= claim_epoch:
             self._claim_intents[job_id] = token
-        queued_epoch = self._queued.get(job_id)
-        if queued_epoch is not None and queued_epoch <= claim_epoch:
+        if queued is not None and queued.claim_epoch <= claim_epoch:
             del self._queued[job_id]
         return token
 
@@ -1388,6 +1413,7 @@ class ActiveJobRegistry:
         *,
         workflow_claim: bool = False,
         operator_record_claim: bool = True,
+        routing_queue: str | None = None,
     ) -> _ActiveJob:
         """Register a job as in-flight.
 
@@ -1407,23 +1433,29 @@ class ActiveJobRegistry:
         (see :class:`_ActiveJob`): its terminal belongs to the workflow engine.
         ``operator_record_claim`` is the narrower gate for consuming the row's
         operator metadata; the dispatch clears it until the execution door
-        classifies the row.
+        classifies the row. ``routing_queue`` records the claim-time routing
+        queue (``job.claimed_routing_queue or job.queue``) for occupancy
+        accounting; never inferred from ``ctx.queue``.
         """
-        entry = _ActiveJob(
-            job_id=job_id,
-            task=task,
-            ctx=ctx,
-            workflow_claim=workflow_claim,
-            operator_record_claim=operator_record_claim,
-        )
         async with self._lock:
             # Absorb only the intent for the claim being registered. A stale
             # registration can arrive after a later take has replaced the
             # key's intent; popping that newer intent would unfence its row
             # while its consumer is still pre-registration.
             intent = self._claim_intents.get(job_id)
+            inherited_queue = ""
             if intent is not None and intent.claim_epoch == ctx.claim_epoch:
+                inherited_queue = intent.routing_queue
                 del self._claim_intents[job_id]
+            effective_queue = routing_queue if routing_queue is not None else inherited_queue
+            entry = _ActiveJob(
+                job_id=job_id,
+                task=task,
+                ctx=ctx,
+                workflow_claim=workflow_claim,
+                operator_record_claim=operator_record_claim,
+                routing_queue=effective_queue,
+            )
             current = self._by_id.get(job_id)
             if current is None or current.ctx.claim_epoch <= ctx.claim_epoch:
                 self._by_id[job_id] = entry
@@ -1516,6 +1548,28 @@ class ActiveJobRegistry:
         ``deregister`` / ``resolve_claim`` runs.
         """
         return len(self._claim_intents)
+
+    def occupancy_by_queue(self) -> dict[str, int]:
+        """Conservative per-routing-queue slot occupancy across all three stages.
+
+        Sums queued claims (``_queued``), standing claim intents
+        (``_claim_intents``), and registered active jobs (``_by_id``) keyed by
+        each entry's claim-time ``routing_queue`` (never ``JobContext.queue``).
+        Synchronous and lock-free (no ``await``), consistent with
+        ``producer_loop``'s global availability formula
+        ``local_queue.maxsize - local_queue.qsize() - count() - intent_count()``.
+        """
+        counts: dict[str, int] = {}
+        for queued_entry in self._queued.values():
+            if queued_entry.routing_queue:
+                counts[queued_entry.routing_queue] = counts.get(queued_entry.routing_queue, 0) + 1
+        for intent in self._claim_intents.values():
+            if intent.routing_queue:
+                counts[intent.routing_queue] = counts.get(intent.routing_queue, 0) + 1
+        for active in self._by_id.values():
+            if active.routing_queue:
+                counts[active.routing_queue] = counts.get(active.routing_queue, 0) + 1
+        return counts
 
     def __len__(self) -> int:
         return len(self._by_id)

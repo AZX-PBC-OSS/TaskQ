@@ -34,6 +34,7 @@ import asyncpg
 import structlog
 import typer
 from asyncpg.exceptions import InvalidPasswordError
+from dotenvmodel import DotEnvModelError
 
 # Why: typer >=0.27 vendors click under typer._click and its group classes
 # raise/annotate against the vendored module, not any site-packages click.
@@ -144,6 +145,7 @@ from taskq.insights import (
     fetch_wait_distribution,
 )
 from taskq.obs import OtelExporterConfigurationError, configure_exporters, setup_logging
+from taskq.queue_capacity import QueueCapacityPolicy, parse_queue_int_mapping
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.timescale import (
     TimescaleDBUnavailableError,
@@ -555,6 +557,18 @@ def worker(
         "--max-concurrency",
         help="Upper bound on concurrent jobs. Overrides TASKQ_MAX_CONCURRENCY.",
     ),
+    queue_concurrency_reserved: str | None = typer.Option(
+        None,
+        "--queue-concurrency-reserved",
+        help="JSON object mapping subscribed queue names to non-borrowable reserved "
+        "slot counts (>= 1). Overrides TASKQ_QUEUE_CONCURRENCY_RESERVED.",
+    ),
+    queue_concurrency_weights: str | None = typer.Option(
+        None,
+        "--queue-concurrency-weights",
+        help="JSON object mapping subscribed queue names to elastic-pool DRR weights "
+        "(>= 1). Overrides TASKQ_QUEUE_CONCURRENCY_WEIGHTS.",
+    ),
     poll_interval: float | None = typer.Option(
         None,
         "--poll-interval",
@@ -633,13 +647,54 @@ def worker(
     """Start a TaskQ worker consuming from the given actor registry."""
     registry = _load_actor_registry(actors)
 
-    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
+    cli_overrides: dict[str, str] = {}
+    if queues is not None:
+        cli_overrides["queues"] = ",".join(queues)
+    if max_concurrency is not None:
+        cli_overrides["max_concurrency"] = str(max_concurrency)
+    if queue_concurrency_reserved is not None:
+        cli_overrides["queue_concurrency_reserved"] = queue_concurrency_reserved
+    if queue_concurrency_weights is not None:
+        cli_overrides["queue_concurrency_weights"] = queue_concurrency_weights
+
+    try:
+        settings = load_cli_settings(
+            WorkerSettings,
+            pg_provider_ref=pg_credential_provider,
+            overrides=cli_overrides or None,
+        )
+    except DotEnvModelError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
     if force_update_actor_config:
         settings.force_update_actor_config = True
     if queues is not None:
         settings.queues = queues
     if max_concurrency is not None:
         settings.max_concurrency = max_concurrency
+    if queue_concurrency_reserved is not None:
+        try:
+            settings.queue_concurrency_reserved = parse_queue_int_mapping(
+                queue_concurrency_reserved,
+                field_name="queue_concurrency_reserved",
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+    if queue_concurrency_weights is not None:
+        try:
+            settings.queue_concurrency_weights = parse_queue_int_mapping(
+                queue_concurrency_weights,
+                field_name="queue_concurrency_weights",
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
+    try:
+        QueueCapacityPolicy.from_settings(settings)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
     if poll_interval is not None:
         settings.poll_interval = poll_interval
     if worker_group is not None:

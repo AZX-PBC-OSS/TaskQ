@@ -97,8 +97,14 @@ async def _scheduled_to_pending(
     # promoted row serves one of its queues (None = wake on everything).
     if promoted_queues:
         for event, queues in self._wake_queues.items():
-            if queues is None or queues & promoted_queues:
-                event.set()
+            matched = promoted_queues if queues is None else (queues & promoted_queues)
+            if matched:
+                notify_queue = getattr(event, "notify_queue", None)
+                if callable(notify_queue):
+                    for q in matched:
+                        notify_queue(q)
+                else:
+                    event.set()
     return count
 
 

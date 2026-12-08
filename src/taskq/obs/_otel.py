@@ -75,7 +75,9 @@ an operator cancel outlasting its graces and never a consumer outcome.
 
 __all__ = [
     "INSTRUMENTATION_NAME",
+    "BudgetedDispatchStage",
     "ConsumedOutcome",
+    "QueueClaimTranche",
     "SseListenDegradationReason",
     "SseRejectionReason",
     "SseSurface",
@@ -89,6 +91,8 @@ __all__ = [
     "record_archived_jobs",
     "record_attempt_failure",
     "record_backpressure_error",
+    "record_budgeted_dispatch_duration",
+    "record_budgeted_dispatch_failure",
     "record_caller_page_deferrals",
     "record_cancel_actored",
     "record_cancel_requested",
@@ -130,10 +134,12 @@ __all__ = [
     "record_sub_enqueue_failure",
     "record_sweep_timeout",
     "record_sweep_unexpected_error",
+    "record_worker_queue_claims",
     "record_workflow_deps_resolved",
     "record_workflow_deps_torn_down",
     "safe_start_span",
     "set_otel_enabled",
+    "set_worker_queue_capacity_source",
     "update_cancel_pending_cache",
     "update_chain_barriers_armed_cache",
     "update_cron_slots_behind",
@@ -857,6 +863,77 @@ def record_dispatch_failure(queue: str, error_type: str | None = None) -> None:
     )
 
 
+type QueueClaimTranche = Literal["reserved", "elastic"]
+"""Which capacity tranche a budgeted claim filled."""
+
+type BudgetedDispatchStage = Literal["acquire", "resolve_state", "prefilter", "pass1", "pass2"]
+"""Which stage of a budgeted dispatch round raised."""
+
+_worker_queue_claims = get_meter().create_counter(
+    "taskq.worker.queue_claims",
+    description=(
+        "Jobs claimed in budgeted dispatch mode, labeled by routing queue "
+        "(capped -- see _bounded_queue) and tranche ('reserved' | 'elastic')."
+    ),
+    unit="1",
+)
+
+
+def record_worker_queue_claims(queue: str, *, tranche: QueueClaimTranche, count: int = 1) -> None:
+    """Count rows claimed for *queue* under *tranche* ('reserved' or 'elastic')."""
+    if not _otel_enabled or count <= 0:
+        return
+    _worker_queue_claims.add(count, {"queue": _bounded_queue(queue), "tranche": tranche})
+
+
+_budgeted_round_duration = get_meter().create_histogram(
+    "taskq.dispatch.budgeted_round_duration",
+    description=(
+        "Total wall-clock duration of a budgeted dispatch round (single checkout "
+        "through Pass 1 / Pass 2 completion or failure)."
+    ),
+    unit="s",
+    explicit_bucket_boundaries_advisory=(
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+    ),
+)
+
+
+def record_budgeted_dispatch_duration(elapsed: float) -> None:
+    """Record total duration of one budgeted dispatch round (called in ``finally``)."""
+    if not _otel_enabled:
+        return
+    _budgeted_round_duration.record(elapsed)
+
+
+_budgeted_round_failures = get_meter().create_counter(
+    "taskq.dispatch.budgeted_round_failures",
+    description=(
+        "Budgeted dispatch rounds that failed, labeled by stage "
+        "('acquire' | 'resolve_state' | 'prefilter' | 'pass1' | 'pass2')."
+    ),
+    unit="1",
+)
+
+
+def record_budgeted_dispatch_failure(*, stage: BudgetedDispatchStage) -> None:
+    """Count a budgeted dispatch round failure at *stage*."""
+    if not _otel_enabled:
+        return
+    _budgeted_round_failures.add(1, {"stage": stage})
+
+
 _corrupt_dispatch_rows = get_meter().create_counter(
     "taskq.dispatch.corrupt_rows",
     description=(
@@ -1525,6 +1602,109 @@ get_meter().create_observable_gauge(
     ),
     unit="1",
     callbacks=[_observe_worker_max_concurrency],
+)
+
+
+class _QueueOccupancySource(Protocol):
+    """Structural slice of ``ActiveJobRegistry`` for per-queue occupancy gauges."""
+
+    def occupancy_by_queue(self) -> dict[str, int]: ...
+
+
+class _QueueCapacityPolicySource(Protocol):
+    """Structural slice of ``QueueCapacityPolicy`` for per-queue capacity gauges."""
+
+    @property
+    def queues(self) -> tuple[str, ...]: ...
+
+    @property
+    def reserved(self) -> Mapping[str, int]: ...
+
+
+_worker_queue_capacity_source: tuple[_QueueOccupancySource, _QueueCapacityPolicySource] | None = (
+    None
+)
+"""(active-jobs registry, resolved queue capacity policy), set by worker bootstrap."""
+
+
+def set_worker_queue_capacity_source(
+    active_jobs: _QueueOccupancySource | None,
+    policy: _QueueCapacityPolicySource | None,
+) -> None:
+    """Point the per-queue reserved/elastic worker gauges at *active_jobs* and *policy*.
+
+    Pass ``None`` for either argument to clear the source (unconfigured worker
+    or teardown).
+    """
+    global _worker_queue_capacity_source
+    _worker_queue_capacity_source = (
+        (active_jobs, policy) if active_jobs is not None and policy is not None else None
+    )
+
+
+def _observe_worker_queue_reserved_slots(options: CallbackOptions) -> Iterable[Observation]:
+    source = _worker_queue_capacity_source
+    if source is None:
+        return
+    active_jobs, policy = source
+    try:
+        occupancy = active_jobs.occupancy_by_queue()
+    except Exception:
+        return
+    used_by_label: dict[str, int] = {}
+    free_by_label: dict[str, int] = {}
+    for queue in policy.queues:
+        reserved = policy.reserved.get(queue, 0)
+        if reserved <= 0:
+            continue
+        label = _bounded_queue(queue)
+        used = min(occupancy.get(queue, 0), reserved)
+        free = reserved - used
+        used_by_label[label] = used_by_label.get(label, 0) + used
+        free_by_label[label] = free_by_label.get(label, 0) + free
+    for label, used in sorted(used_by_label.items()):
+        yield Observation(used, {"queue": label, "state": "used"})
+        yield Observation(free_by_label[label], {"queue": label, "state": "free"})
+
+
+def _observe_worker_queue_elastic_occupancy(options: CallbackOptions) -> Iterable[Observation]:
+    source = _worker_queue_capacity_source
+    if source is None:
+        return
+    active_jobs, policy = source
+    try:
+        occupancy = active_jobs.occupancy_by_queue()
+    except Exception:
+        return
+    elastic_by_label: dict[str, int] = {}
+    seen_queues = set(policy.queues) | set(occupancy)
+    for queue in seen_queues:
+        elastic = max(0, occupancy.get(queue, 0) - policy.reserved.get(queue, 0))
+        label = _bounded_queue(queue)
+        elastic_by_label[label] = elastic_by_label.get(label, 0) + elastic
+    for label, value in sorted(elastic_by_label.items()):
+        yield Observation(value, {"queue": label})
+
+
+get_meter().create_observable_gauge(
+    name="taskq.worker.queue_reserved_slots",
+    description=(
+        "Per-queue reserved worker slots broken down by state ('used' | 'free'), "
+        "labeled by queue (capped -- see _bounded_queue)."
+    ),
+    unit="1",
+    callbacks=[_observe_worker_queue_reserved_slots],
+)
+
+get_meter().create_observable_gauge(
+    name="taskq.worker.queue_elastic_occupancy",
+    description=(
+        "Per-queue occupancy currently drawing from the shared elastic slot pool "
+        "(max(0, occupancy[queue] - reserved[queue])), labeled by queue "
+        "(capped -- see _bounded_queue)."
+    ),
+    unit="1",
+    callbacks=[_observe_worker_queue_elastic_occupancy],
 )
 
 

@@ -29,6 +29,7 @@ from dotenvmodel import (
     LoadParams,
     ValidationError,
     ValidatorContext,
+    field_validator,
     read_env_files,
 )
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
@@ -74,6 +75,11 @@ from taskq.constants import (
     USE_STATIC_CREDENTIALS_REF,
     WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS,
     check_channels_fit,
+)
+from taskq.queue_capacity import (
+    QueueCapacityPolicy,
+    QueueCapacityValidationError,
+    parse_queue_int_mapping,
 )
 
 __all__ = ["OIDCSettings", "SAMLSettings", "TaskQSettings", "WorkerSettings"]
@@ -2517,6 +2523,33 @@ class WorkerSettings(TaskQSettings):
         description="TASKQ_QUEUES. Comma-separated list of queue names "
         "this worker will consume from.",
     )
+    queue_concurrency_reserved: dict[str, int] = Field(
+        default_factory=dict,
+        description="TASKQ_QUEUE_CONCURRENCY_RESERVED. Optional JSON object "
+        "mapping subscribed queue names to non-borrowable reserved slot "
+        "counts (>= 1) on this worker. Sum must be <= max_concurrency; when "
+        "equal to max_concurrency, every subscribed queue must have a "
+        "reservation and queue_concurrency_weights must be empty. Empty "
+        "leaves budgeted dispatch disabled.",
+    )
+    queue_concurrency_weights: dict[str, int] = Field(
+        default_factory=dict,
+        description="TASKQ_QUEUE_CONCURRENCY_WEIGHTS. Optional JSON object "
+        "mapping subscribed queue names to integer elastic-pool weights "
+        "(>= 1) for weighted DRR sharing of max_concurrency - sum(reserved). "
+        "Subscribed queues omitted from a sparse map default to weight 1. "
+        "Rejected when elastic slots == 0.",
+    )
+
+    @field_validator("queue_concurrency_reserved", mode="before")
+    @field_validator("queue_concurrency_weights", mode="before")
+    @classmethod
+    def _parse_queue_capacity_mapping(
+        cls,
+        value: object,
+        ctx: ValidatorContext,
+    ) -> dict[str, int]:
+        return parse_queue_int_mapping(value, field_name=ctx.field_name)
 
     worker_label: str | None = Field(
         default=None,
@@ -3482,6 +3515,29 @@ class WorkerSettings(TaskQSettings):
                         f"prior warning. Raise watchdog_loop_lag_budget (keeping it "
                         f"inside lock_lease) or lower the warn budget."
                     ),
+                )
+            )
+
+        try:
+            QueueCapacityPolicy.from_settings(self)
+        except QueueCapacityValidationError as exc:
+            errors.append(
+                ValidationError(
+                    field_name=exc.field_name,
+                    value=getattr(self, exc.field_name, None),
+                    error_msg=str(exc),
+                    env_var_name=_env_var_name(self, exc.field_name)
+                    if exc.field_name in type(self)._fields  # pyright: ignore[reportPrivateUsage]  # Why: reusing the class field registry to derive the exact env var name.
+                    else None,
+                )
+            )
+        except ValueError as exc:
+            errors.append(
+                ValidationError(
+                    field_name="queue_concurrency_reserved",
+                    value=self.queue_concurrency_reserved,
+                    error_msg=str(exc),
+                    env_var_name=_env_var_name(self, "queue_concurrency_reserved"),
                 )
             )
 

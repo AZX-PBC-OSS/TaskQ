@@ -58,7 +58,12 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.context import CancelOrigin, JobContext
-from taskq.exceptions import MissingProvider, ReservationUnavailable, settlement_stage_of
+from taskq.exceptions import (
+    BudgetedDispatchError,
+    MissingProvider,
+    ReservationUnavailable,
+    settlement_stage_of,
+)
 from taskq.obs import (
     ConsumedOutcome,
     bind_job_context,
@@ -67,6 +72,12 @@ from taskq.obs import (
     record_consumed_message,
     record_ratelimit_denial,
     record_reservation_denial,
+)
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    QueueCapacityBudgets,
+    QueueCapacityPolicy,
+    QueueWakeSignal,
 )
 from taskq.ratelimit.composition import AcquiredResource
 from taskq.ratelimit.refs import KeyedReservationRef
@@ -327,6 +338,13 @@ async def producer_loop(
     # private event nobody sets degrades the bounded wait to exactly
     # the fixed-cadence poll it replaces.
     slot_freed = slot_freed_event if slot_freed_event is not None else asyncio.Event()
+    capacity_policy = QueueCapacityPolicy.from_settings(settings)
+    budget_state: BudgetedDispatchState | None = (
+        BudgetedDispatchState() if capacity_policy is not None else None
+    )
+    # Targeted wake candidate list for budgeted dispatch (None = wake_all /
+    # full poll across all subscribed queues).
+    next_candidate_queues: list[str] | None = None
 
     _producer_log.info(
         "producer-loop-start",
@@ -419,6 +437,7 @@ async def producer_loop(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(slot_freed.wait(), timeout=_SLOT_REFILL_POLL_SECONDS)
                 slot_freed.clear()
+                next_candidate_queues = None
                 continue
 
             cooldown_remaining = claim_not_before - time.monotonic()
@@ -435,90 +454,209 @@ async def producer_loop(
             # snapshot predates, and must survive as exactly one
             # follow-up round. Everything that arrived before this point
             # is answered by the round itself.
-            if wake_event is not None:
+            round_candidates: list[str] | None = None
+            if capacity_policy is not None:
+                round_candidates = next_candidate_queues
+                next_candidate_queues = None
+                if wake_event is not None:
+                    if isinstance(wake_event, QueueWakeSignal):
+                        woke_all, woke_queues = wake_event.consume()
+                        if woke_all:
+                            round_candidates = None
+                        elif woke_queues and round_candidates is not None:
+                            merged_candidates = set(round_candidates) | set(woke_queues)
+                            round_candidates = [
+                                q for q in capacity_policy.queues if q in merged_candidates
+                            ]
+                    else:
+                        wake_event.clear()
+            elif wake_event is not None:
                 wake_event.clear()
-            round_started = time.monotonic()
-            # The claim can commit before its response returns. Keep the
-            # heartbeat full for that whole interval, not only from the later
-            # success/error arm, or a stalled reply leaves a possible orphan
-            # with no local owner and no renewal or reconcile.
-            deps.job_dml_window.dispatch_started()
-            try:
-                jobs = await backend.dispatch_batch(
-                    worker_id=worker_id,
-                    queues=queues,
-                    limit=available,
-                    lock_lease=lock_lease_td,
-                )
-            except asyncio.CancelledError:
-                # A cancelled dispatch may already have committed its claim
-                # server-side before cancellation interrupted the reply.
-                deps.job_dml_window.note()
-                raise
-            except Exception as exc:
-                # A round that raised may still have committed its claim
-                # server-side (the connection dying after COMMIT, before the
-                # rows came back). No map in this process holds those rows,
-                # so only the heartbeat's claim-loss reconcile can find them:
-                # keep its window armed past the lease horizon, or an idle
-                # beat would stop renewing the orphans' leases and the sweep
-                # would reclaim them at the charged attempt.
-                deps.job_dml_window.note()
-                # Transient shapes degrade quietly: log at warning and
-                # retry next tick (the TRANSIENT_PG_ERRORS doctrine; the
-                # pooled extension covers a transaction-mode pooler
-                # remapping a prepared statement's server connection out
-                # from under a cached name, SQLSTATE 26000/42P05, declared
-                # via TASKQ_PG_IS_POOLED). Everything else keeps the loud,
-                # exception-level record: a real bug must stay visible.
-                if is_transient_pg_error(exc, pooled=pooled):
-                    _producer_log.warning(
-                        "dispatch-batch-transient",
-                        worker_id=str(worker_id),
-                        error_class=type(exc).__name__,
-                        error=str(exc),
-                    )
-                else:
-                    _producer_log.exception("dispatch-batch-error", worker_id=str(worker_id))
-                    # Outside the transient set: feed the backstop. At the
-                    # consecutive-failure cap this re-raises the original
-                    # error, ending the zombie-tick state the loop would
-                    # otherwise never leave (see the guard construction
-                    # above and taskq.worker._transient).
-                    guard.unexpected(exc)
-                    # the poll's sleep suppresses the CancelledError + continues —
-                # the worker's own cancel never lands here (the documented
-                # absorbed-cancel shape, the uncancel accounting below).
-                # Removing the suppress (letting the cancel propagate) shifted
-                # the e2e tier's leg2 timing (the kill-and-resume's reclaim did
-                # not land within its bound) — the behavioral shift is
-                # un-verified against the tier's own record, so the seat
-                # remains until that verification lands (the pin carries the
-                # seat's name).
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.sleep(poll_interval)
-                    # the suppress absorbed a delivered cancel request — the loop's
-                # documented contract here — and an un-uncancelled request is a
-                # stale count: every later reaper decision (me.cancelling() as
-                # the own-vs-child discriminator) misreads the loop as
-                # cancelled and tears it down. The request was consumed by the
-                # absorb; the count says so.
-                _me = asyncio.current_task()
-                if _me is not None and _me.cancelling():
-                    _me.uncancel()
-                continue
-            finally:
-                deps.job_dml_window.dispatch_finished()
 
-            # The round completed without error: reset the backstop's
-            # streak. An empty round counts, a claimed round counts, and
-            # neither a transient nor an unexpected failure reaches here.
-            guard.ok()
-            if jobs:
-                # A post-stop round is deliberately never registered locally,
-                # and its exit hand-back can fail. Keep reconciliation armed
-                # for every committed claim, not only a lost response.
-                deps.job_dml_window.note()
+            round_started = time.monotonic()
+            round_target_cap = available
+            jobs: list[JobRow] = []
+
+            if capacity_policy is not None and budget_state is not None:
+                round_budgets = QueueCapacityBudgets.from_occupancy(
+                    capacity_policy,
+                    deps.active_jobs.occupancy_by_queue(),
+                )
+                effective_candidates = (
+                    round_candidates if round_candidates is not None else capacity_policy.queues
+                )
+                round_target_cap = round_budgets.max_claimable_for(
+                    effective_candidates, capacity=available
+                )
+                if round_target_cap > 0:
+                    deps.job_dml_window.dispatch_started()
+                    # Set before awaiting dispatch_budgeted so first-round
+                    # cancellation after an earlier queue committed still runs
+                    # the exit hand-back safely.
+                    made_a_claim = True
+                    try:
+                        jobs = await backend.dispatch_budgeted(
+                            worker_id,
+                            capacity=available,
+                            budgets=round_budgets,
+                            state=budget_state,
+                            candidate_queues=round_candidates,
+                            lock_lease=lock_lease_td,
+                        )
+                    except asyncio.CancelledError:
+                        deps.job_dml_window.note()
+                        raise
+                    except BudgetedDispatchError as exc:
+                        deps.job_dml_window.note()
+                        if exc.claimed_rows:
+                            for job in exc.claimed_rows:
+                                deps.disowned_jobs.discard(job.id)
+                            if producer_stop_event.is_set():
+                                post_stop_skipped_rows = len(exc.claimed_rows)
+                                _producer_log.info(
+                                    "producer-post-stop-round-skipped",
+                                    worker_id=str(worker_id),
+                                    rows_skipped=post_stop_skipped_rows,
+                                )
+                                break
+                            for job in exc.claimed_rows:
+                                deps.active_jobs.mark_enqueued(
+                                    job.id,
+                                    job.claim_epoch,
+                                    routing_queue=job.claimed_routing_queue or job.queue,
+                                )
+                                await local_queue.put(job)
+                        cause = exc.cause
+                        if is_transient_pg_error(cause, pooled=pooled):
+                            _producer_log.warning(
+                                "dispatch-batch-transient",
+                                worker_id=str(worker_id),
+                                failing_queue=exc.failing_queue,
+                                partial_claims=len(exc.claimed_rows),
+                                error_class=type(cause).__name__,
+                                error=str(cause),
+                            )
+                        else:
+                            _producer_log.exception(
+                                "dispatch-batch-error",
+                                worker_id=str(worker_id),
+                                failing_queue=exc.failing_queue,
+                                partial_claims=len(exc.claimed_rows),
+                            )
+                            guard.unexpected(cause)
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(poll_interval)
+                        _me = asyncio.current_task()
+                        if _me is not None and _me.cancelling():
+                            _me.uncancel()
+                        continue
+                    except Exception as exc:
+                        deps.job_dml_window.note()
+                        if is_transient_pg_error(exc, pooled=pooled):
+                            _producer_log.warning(
+                                "dispatch-batch-transient",
+                                worker_id=str(worker_id),
+                                error_class=type(exc).__name__,
+                                error=str(exc),
+                            )
+                        else:
+                            _producer_log.exception(
+                                "dispatch-batch-error", worker_id=str(worker_id)
+                            )
+                            guard.unexpected(exc)
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(poll_interval)
+                        _me = asyncio.current_task()
+                        if _me is not None and _me.cancelling():
+                            _me.uncancel()
+                        continue
+                    finally:
+                        deps.job_dml_window.dispatch_finished()
+                    guard.ok()
+                    if jobs:
+                        deps.job_dml_window.note()
+            else:
+                # The claim can commit before its response returns. Keep the
+                # heartbeat full for that whole interval, not only from the later
+                # success/error arm, or a stalled reply leaves a possible orphan
+                # with no local owner and no renewal or reconcile.
+                deps.job_dml_window.dispatch_started()
+                try:
+                    jobs = await backend.dispatch_batch(
+                        worker_id=worker_id,
+                        queues=queues,
+                        limit=available,
+                        lock_lease=lock_lease_td,
+                    )
+                except asyncio.CancelledError:
+                    # A cancelled dispatch may already have committed its claim
+                    # server-side before cancellation interrupted the reply.
+                    deps.job_dml_window.note()
+                    raise
+                except Exception as exc:
+                    # A round that raised may still have committed its claim
+                    # server-side (the connection dying after COMMIT, before the
+                    # rows came back). No map in this process holds those rows,
+                    # so only the heartbeat's claim-loss reconcile can find them:
+                    # keep its window armed past the lease horizon, or an idle
+                    # beat would stop renewing the orphans' leases and the sweep
+                    # would reclaim them at the charged attempt.
+                    deps.job_dml_window.note()
+                    # Transient shapes degrade quietly: log at warning and
+                    # retry next tick (the TRANSIENT_PG_ERRORS doctrine; the
+                    # pooled extension covers a transaction-mode pooler
+                    # remapping a prepared statement's server connection out
+                    # from under a cached name, SQLSTATE 26000/42P05, declared
+                    # via TASKQ_PG_IS_POOLED). Everything else keeps the loud,
+                    # exception-level record: a real bug must stay visible.
+                    if is_transient_pg_error(exc, pooled=pooled):
+                        _producer_log.warning(
+                            "dispatch-batch-transient",
+                            worker_id=str(worker_id),
+                            error_class=type(exc).__name__,
+                            error=str(exc),
+                        )
+                    else:
+                        _producer_log.exception("dispatch-batch-error", worker_id=str(worker_id))
+                        # Outside the transient set: feed the backstop. At the
+                        # consecutive-failure cap this re-raises the original
+                        # error, ending the zombie-tick state the loop would
+                        # otherwise never leave (see the guard construction
+                        # above and taskq.worker._transient).
+                        guard.unexpected(exc)
+                        # the poll's sleep suppresses the CancelledError + continues —
+                    # the worker's own cancel never lands here (the documented
+                    # absorbed-cancel shape, the uncancel accounting below).
+                    # Removing the suppress (letting the cancel propagate) shifted
+                    # the e2e tier's leg2 timing (the kill-and-resume's reclaim did
+                    # not land within its bound) — the behavioral shift is
+                    # un-verified against the tier's own record, so the seat
+                    # remains until that verification lands (the pin carries the
+                    # seat's name).
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.sleep(poll_interval)
+                        # the suppress absorbed a delivered cancel request — the loop's
+                    # documented contract here — and an un-uncancelled request is a
+                    # stale count: every later reaper decision (me.cancelling() as
+                    # the own-vs-child discriminator) misreads the loop as
+                    # cancelled and tears it down. The request was consumed by the
+                    # absorb; the count says so.
+                    _me = asyncio.current_task()
+                    if _me is not None and _me.cancelling():
+                        _me.uncancel()
+                    continue
+                finally:
+                    deps.job_dml_window.dispatch_finished()
+
+                # The round completed without error: reset the backstop's
+                # streak. An empty round counts, a claimed round counts, and
+                # neither a transient nor an unexpected failure reaches here.
+                guard.ok()
+                if jobs:
+                    # A post-stop round is deliberately never registered locally,
+                    # and its exit hand-back can fail. Keep reconciliation armed
+                    # for every committed claim, not only a lost response.
+                    deps.job_dml_window.note()
 
             # DEBUG_ONLY (TASKQ_LOG_EVENTS_LEVEL=debug; see
             # taskq.obs._structlog's classification table): the poll
@@ -534,7 +672,13 @@ async def producer_loop(
                     available=available,
                 )
 
-            if len(jobs) < available:
+            if budget_state is not None and budget_state.needs_followup:
+                # Two-pass work-conserving follow-up: Pass 2 also returned
+                # short while untried backlog hints and free capacity remain;
+                # schedule an immediate follow-up round without cooldown.
+                claim_not_before = 0.0
+                next_candidate_queues = None
+            elif len(jobs) < round_target_cap:
                 # A short round: the backlog is drained or a peer won it.
                 # A round on its heels would only re-run the claim CTE and
                 # the loser's window expansions for nothing. A full round
@@ -579,8 +723,15 @@ async def producer_loop(
                     # locked here, through the queue residence, until the
                     # consumer's take moves the coverage to the intent
                     # map.
-                    deps.active_jobs.mark_enqueued(job.id, job.claim_epoch)
+                    deps.active_jobs.mark_enqueued(
+                        job.id,
+                        job.claim_epoch,
+                        routing_queue=job.claimed_routing_queue or job.queue,
+                    )
                     await local_queue.put(job)
+                continue
+
+            if budget_state is not None and budget_state.needs_followup:
                 continue
 
             wake_wait = asyncio.create_task(wake_event.wait()) if wake_event is not None else None
@@ -659,6 +810,24 @@ async def producer_loop(
             # immediately, a bounded re-check, never a hot loop (the wait
             # is re-entered only after a round that claimed nothing).
             slot_freed.clear()
+
+            if capacity_policy is not None:
+                if poll_wait in _done or slot_wait in _done:
+                    next_candidate_queues = None
+                    if wake_event is not None:
+                        wake_event.clear()
+                elif wake_wait is not None and wake_wait in _done:
+                    if isinstance(wake_event, QueueWakeSignal):
+                        woke_all, woke_queues = wake_event.consume()
+                        if woke_all or not woke_queues:
+                            next_candidate_queues = None
+                        else:
+                            matched_woken = [q for q in capacity_policy.queues if q in woke_queues]
+                            next_candidate_queues = matched_woken if matched_woken else None
+                    else:
+                        next_candidate_queues = None
+                        if wake_event is not None:
+                            wake_event.clear()
 
             if poll_wait in _done:
                 # The fallback poll is its own cadence, already jittered
@@ -2059,6 +2228,7 @@ async def _dispatch_flow_job(
                 # the poll may consume metadata.wf_cancel: the intercept also
                 # admits vanilla rows with a coincidental user flow_id.
                 operator_record_claim=False,
+                routing_queue=job.claimed_routing_queue or job.queue,
             )
             if classification:
                 apply_node_classification(entry, is_workflow_node=classification[-1])
@@ -2278,7 +2448,11 @@ async def consumer_loop_stub(
         # The token is what scopes this iteration's resolve_claim below
         # to its own claim (the issue-461 class): a same-worker re-claim
         # can re-mark the key before this iteration unwinds.
-        _claim = deps.active_jobs.mark_claimed(job.id, job.claim_epoch)
+        _claim = deps.active_jobs.mark_claimed(
+            job.id,
+            job.claim_epoch,
+            routing_queue=job.claimed_routing_queue or job.queue,
+        )
 
         # No wake here: this take moves the slot from the queue to the
         # claim intent (qsize -1, intent_count +1), net availability
@@ -2331,7 +2505,12 @@ async def consumer_loop_stub(
             # 461): deregister must pop this attempt's entry, not a
             # bare-id pop of whatever the key holds if a re-claim
             # overwrote it mid-run.
-            _stub_entry = await deps.active_jobs.register(job.id, current_task, ctx)  # type: ignore[arg-type]  # Why: JobContext[_StubPayload] is a JobContext[BaseModel]; pyright cannot widen Generic[TChild] to Generic[TParent] without explicit covariance.
+            _stub_entry = await deps.active_jobs.register(
+                job.id,
+                current_task,
+                ctx,  # type: ignore[arg-type]  # Why: JobContext[_StubPayload] is a JobContext[BaseModel]; pyright cannot widen Generic[TChild] to Generic[TParent] without explicit covariance.
+                routing_queue=job.claimed_routing_queue or job.queue,
+            )
 
             try:
                 try:
@@ -2503,7 +2682,11 @@ async def di_consumer_loop(
         # The token scopes this iteration's resolve_claim below to its
         # own claim (the issue-461 class): a same-worker re-claim's take
         # can re-mark the key while this iteration's attempt unwinds.
-        _claim = deps.active_jobs.mark_claimed(job.id, job.claim_epoch)
+        _claim = deps.active_jobs.mark_claimed(
+            job.id,
+            job.claim_epoch,
+            routing_queue=job.claimed_routing_queue or job.queue,
+        )
 
         # No wake here: this take moves the slot from the queue to the
         # claim intent (qsize -1, intent_count +1), net availability
@@ -3096,5 +3279,114 @@ def _emit_resolved_capacity_startup_lines(
                     "leaves the capacity columns alone once a row exists, so "
                     "the declared value has no effect until the stored row is "
                     "changed"
+                ),
+            )
+
+    # Zero-extra-query per-queue boot-time capacity diagnostics using the
+    # already-fetched stored_rows and queue_rows snapshots.
+    _emit_queue_capacity_boot_diagnostics(
+        settings,
+        stored_rows=stored_rows,
+        queue_rows=queue_rows,
+        log=log,
+    )
+
+
+def _peer_queue_effective_cap(
+    queue: str,
+    *,
+    stored_rows: Mapping[str, ActorConfigRow],
+    queue_rows: Mapping[str, QueueRow],
+) -> int | None:
+    """Upper bound on concurrent slots *queue* can occupy, or ``None`` if uncapped."""
+    q_row = queue_rows.get(queue)
+    q_cap = q_row.max_concurrent if q_row is not None else None
+    actors_on_queue = [row for row in stored_rows.values() if row.queue == queue]
+    actor_sum: int | None = None
+    if actors_on_queue and all(row.max_concurrent is not None for row in actors_on_queue):
+        actor_sum = sum(
+            row.max_concurrent for row in actors_on_queue if row.max_concurrent is not None
+        )
+    if q_cap is None:
+        return actor_sum
+    if actor_sum is None:
+        return q_cap
+    return min(q_cap, actor_sum)
+
+
+def _emit_queue_capacity_boot_diagnostics(
+    settings: WorkerSettings,
+    *,
+    stored_rows: Mapping[str, ActorConfigRow],
+    queue_rows: Mapping[str, QueueRow],
+    log: structlog.stdlib.BoundLogger,
+) -> None:
+    """Emit zero-extra-query boot-time warnings for per-queue capacity misconfigurations.
+
+    1. ``worker-queue-reserved-exceeds-fleet-cap``: a subscribed queue's
+       worker-local reserved slots exceed its fleet-wide ``queues.max_concurrent``
+       cap (the excess reserved slots are non-borrowable and sit permanently idle).
+    2. ``worker-queue-capacity-starvation-risk``: on multi-queue workers, an
+       unreserved subscribed queue whose computed local floor
+       ``max_concurrency - sum(min(max_concurrency, peer_cap))`` is ``<= 0`` can
+       be starved when peer queues saturate the worker.
+    """
+    unique_queues = list(dict.fromkeys(settings.queues))
+    raw_reserved = cast(
+        "Mapping[str, int]",
+        getattr(settings, "queue_concurrency_reserved", None) or {},
+    )
+    reserved: dict[str, int] = dict(raw_reserved)
+    max_concurrency = settings.max_concurrency
+
+    for queue in unique_queues:
+        res = reserved.get(queue, 0)
+        if res <= 0:
+            continue
+        q_row = queue_rows.get(queue)
+        fleet_cap = q_row.max_concurrent if q_row is not None else None
+        if fleet_cap is not None and res > fleet_cap:
+            log.warning(
+                "worker-queue-reserved-exceeds-fleet-cap",
+                queue=queue,
+                reserved=res,
+                fleet_cap=fleet_cap,
+                max_concurrency=max_concurrency,
+                remedy=(
+                    f"queue {queue!r} reserves {res} worker slot(s), which exceeds "
+                    f"its fleet-wide queues.max_concurrent cap ({fleet_cap}); because "
+                    "reserved slots are non-borrowable, the surplus slot(s) sit "
+                    "permanently idle. Lower queue_concurrency_reserved or raise "
+                    "queues.max_concurrent."
+                ),
+            )
+
+    if len(unique_queues) < 2:
+        return
+
+    peer_caps: dict[str, int] = {}
+    for queue in unique_queues:
+        eff = _peer_queue_effective_cap(queue, stored_rows=stored_rows, queue_rows=queue_rows)
+        peer_caps[queue] = max_concurrency if eff is None else min(max_concurrency, eff)
+
+    for queue in unique_queues:
+        if reserved.get(queue, 0) > 0:
+            continue
+        peer_demand = sum(peer_caps[peer] for peer in unique_queues if peer != queue)
+        local_floor = max_concurrency - peer_demand
+        if local_floor <= 0:
+            log.warning(
+                "worker-queue-capacity-starvation-risk",
+                queue=queue,
+                max_concurrency=max_concurrency,
+                peer_demand=peer_demand,
+                local_floor=local_floor,
+                peer_queues=[p for p in unique_queues if p != queue],
+                remedy=(
+                    f"queue {queue!r} has no reserved slots and its computed local floor "
+                    f"(max_concurrency - sum(min(max_concurrency, peer_cap)) = "
+                    f"{local_floor}) is <= 0; peer queues can saturate all worker slots "
+                    f"and starve {queue!r}. Reserve slots via "
+                    "TASKQ_QUEUE_CONCURRENCY_RESERVED or cap peer queues."
                 ),
             )
