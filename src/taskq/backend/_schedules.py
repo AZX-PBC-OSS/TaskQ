@@ -183,35 +183,7 @@ WITH batch AS MATERIALIZED (
     SELECT s.id
     FROM "{schema}".cron_schedules AS s
     WHERE s.actor = ANY($1::text[])
-      AND NOT s.enabled
-      AND s.disabled_by = 'auto'
-      AND s.id > $2::uuid
-    ORDER BY s.id
-    LIMIT $3
-    FOR UPDATE
-),
-recovered AS (
-    UPDATE "{schema}".cron_schedules AS s
-    SET enabled = true,
-        disabled_by = NULL,
-        consecutive_failures = 0,
-        last_fire_error = NULL
-    WHERE s.id IN (SELECT id FROM batch)
-      AND NOT s.enabled
-      AND s.disabled_by = 'auto'
-    RETURNING s.id
-)
-SELECT
-    (SELECT count(*) FROM batch) AS matched_count,
-    (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
-    (SELECT count(*) FROM recovered) AS affected_count"""
-
-_SCHEDULE_RECOVER_NAMED_BATCH_SQL = """\
-WITH batch AS MATERIALIZED (
-    SELECT s.id
-    FROM "{schema}".cron_schedules AS s
-    WHERE s.actor = ANY($1::text[])
-      AND s.name = ANY($4::text[])
+      AND ($4::text[] IS NULL OR s.name = ANY($4::text[]))
       AND NOT s.enabled
       AND s.disabled_by = 'auto'
       AND s.id > $2::uuid
@@ -251,8 +223,7 @@ class ScheduleSql:
     select_by_id: str
     select_for_update: str
     disable_for_actors_batch: str
-    recover_auto_disabled_batch: str
-    recover_auto_disabled_named_batch: str
+    recover_batch: str
 
     @staticmethod
     def build(schema: str) -> "ScheduleSql":
@@ -268,10 +239,7 @@ class ScheduleSql:
             select_by_id=_SCHEDULE_SELECT_BY_ID_SQL.format(schema=schema),
             select_for_update=_SCHEDULE_SELECT_FOR_UPDATE_SQL.format(schema=schema),
             disable_for_actors_batch=_SCHEDULE_DISABLE_BATCH_SQL.format(schema=schema),
-            recover_auto_disabled_batch=_SCHEDULE_RECOVER_BATCH_SQL.format(schema=schema),
-            recover_auto_disabled_named_batch=_SCHEDULE_RECOVER_NAMED_BATCH_SQL.format(
-                schema=schema
-            ),
+            recover_batch=_SCHEDULE_RECOVER_BATCH_SQL.format(schema=schema),
         )
 
 
@@ -524,7 +492,11 @@ async def delete_schedule(pool: "asyncpg.Pool", sql: ScheduleSql, schedule_id: U
 
 
 def _is_drain_timeout(exc: BaseException) -> bool:
-    """Return True when *exc* belongs to the deadline/cancellation timeout family."""
+    """Return True when *exc* is a client, statement, or transaction deadline timeout.
+
+    Caller task cancellation (``asyncio.CancelledError``) is deliberately
+    excluded so client cancellations are not counted as database timeouts.
+    """
     import asyncpg
 
     return isinstance(exc, (TimeoutError, asyncpg.QueryCanceledError)) or is_transaction_timeout(
@@ -544,21 +516,36 @@ async def _drain_schedule_batch(
 ) -> int:
     """Drain a bounded keyset-ordered schedule mutation across per-batch transactions.
 
-    Each batch commits independently before the next starts. On mid-drain
-    failure or cancellation, earlier batches remain committed; this helper
-    records timeout telemetry on ``taskq.schedule.bulk_drain_timeouts`` when
-    applicable, emits a structured ``schedule-bulk-drain-aborted`` warning
-    with committed progress and exception detail, and re-raises so callers
-    can re-run idempotently to converge.
+    Why this foreground drain carries its own bounded keyset loop instead of
+    reusing the background sweep or bulk-cancel helpers:
+    - ``PostgresBackend._run_bounded_sweep`` wraps maintenance-leader sweeps in
+      the sweep circuit breaker and meters failures onto
+      ``taskq.maintenance_leader.sweep_timeouts`` (which pages
+      ``TaskQSweepTimeouts``).
+    - ``worker/_leader_sweeps._drain_bounded`` is a leader-only maintenance loop
+      that coordinates batch-sizer degradation tiers and leader cancellation.
+    - ``_cancel_bulk._drain_cancel_batches`` targets job rows with job-specific
+      cursor semantics, retry loops, and ``job_events`` audit writes.
+
+    Instead, each batch here is bounded by its CTE ``LIMIT`` and
+    :func:`bounded_batch_gucs` (``SET LOCAL statement_timeout``) and commits
+    independently before the next starts. On mid-drain failure or cancellation,
+    earlier batches remain committed; this helper records timeout telemetry on
+    ``taskq.schedule.bulk_drain_timeouts`` when a deadline expires, emits a
+    structured ``schedule-bulk-drain-aborted`` warning with committed progress
+    and exception detail, and re-raises so callers can re-run idempotently to
+    converge.
     """
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     cursor = _ZERO_UUID
-    started = time.monotonic()
+    total_started = time.monotonic()
+    batch_started = total_started
     batches_completed = 0
     total_affected = 0
     try:
         while True:
+            batch_started = time.monotonic()
             async with (
                 _bounded_checkout(pool, operation) as conn,
                 bounded_batch_gucs(
@@ -583,13 +570,18 @@ async def _drain_schedule_batch(
                 break
             cursor = last_id
     except BaseException as exc:
-        elapsed_ms = int((time.monotonic() - started) * 1000)
+        now = time.monotonic()
+        elapsed_ms = int((now - total_started) * 1000)
+        batch_elapsed_ms = int((now - batch_started) * 1000)
         is_timeout = _is_drain_timeout(exc)
         if is_timeout:
             record_schedule_bulk_drain_timeout(operation)
         sqlstate = getattr(exc, "sqlstate", None)
         log_fields: dict[str, object] = {
             "operation": operation,
+            "batch_size": batch_size,
+            "statement_timeout_ms": statement_timeout_ms,
+            "batch_elapsed_ms": batch_elapsed_ms,
             "elapsed_ms": elapsed_ms,
             "batches_completed": batches_completed,
             "committed_affected": total_affected,
@@ -685,18 +677,9 @@ async def recover_auto_disabled_schedules(
     )
     if not actor_list or (name_list is not None and not name_list):
         return 0
-    if name_list is None:
-        return await _drain_schedule_batch(
-            pool,
-            sql.recover_auto_disabled_batch,
-            "recover_auto_disabled_schedules",
-            actor_list,
-            batch_size=batch_size,
-            statement_timeout_ms=statement_timeout_ms,
-        )
     return await _drain_schedule_batch(
         pool,
-        sql.recover_auto_disabled_named_batch,
+        sql.recover_batch,
         "recover_auto_disabled_schedules",
         actor_list,
         extra_params=(name_list,),

@@ -2147,12 +2147,16 @@ compared against)**:
   (see the [EVAL docs](https://redis.io/docs/latest/commands/eval/)). The
   in-memory limiter backends keep their injected `Clock`: a single process is
   a single domain by construction.
-- `JobsClient.create_schedule` / `update_schedule` seed the first
-  `next_fire_at` anchored to the backend's own clock: for Postgres backends
-  the value is computed from the **server** clock (the same arbiter the cron
-  due-check and catch-up recompute use), so app↔DB skew does not shift the
-  first fire after creation. The in-memory backend keeps its injected
-  `Clock`: a single process is a single domain by construction.
+- `JobsClient.create_schedule` and `JobsClient.converge_schedule` seed
+  `next_fire_at` anchored to the backend's own clock (for Postgres backends,
+  computed from the **server** clock — the same arbiter the cron due-check and
+  catch-up recompute use — so app↔DB skew does not shift the first fire). For
+  timing updates, `Backend.update_schedule` locks the schedule row
+  (`SELECT ... FOR UPDATE`), reads `clock_timestamp()` from the server clock,
+  and recomputes `next_fire_at` atomically only when the effective
+  `(cron_expr, timezone, dst_strategy)` tuple actually changes. The in-memory
+  backend keeps its injected `Clock`: a single process is a single domain by
+  construction.
 - Known residual: ephemeral progress events (Redis pub/sub → SSE, built in
   `src/taskq/progress/_publish.py`) carry a `ts` stamped from the publishing
   process's clock (`datetime.now(UTC)`), not the PG clock. They are ordered

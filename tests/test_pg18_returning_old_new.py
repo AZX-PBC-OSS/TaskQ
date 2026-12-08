@@ -1571,13 +1571,17 @@ async def test_write_cancel_request_removes_the_reservation_key_only_when_termin
 
 
 async def test_converge_schedule_reports_created_via_returning_old_and_new(
+    clean_pg_conn: asyncpg.Connection,
     clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
 ) -> None:
     """``_SCHEDULE_CONVERGE_SQL`` uses PostgreSQL 18 ``RETURNING (OLD.id IS NULL) AS created, NEW.*``
     to distinguish inserts from conflict updates atomically on PostgreSQL 18.6+."""
     backend = clean_jobs_app.backend
+    schema = module_pg_schema.schema_name
     first_fire = datetime(2027, 1, 1, 3, 0, tzinfo=UTC)
     second_fire = datetime(2027, 1, 1, 5, 0, tzinfo=UTC)
+    seeded_last_fired_at = datetime(2026, 12, 15, 3, 0, tzinfo=UTC)
 
     inserted = await backend.converge_schedule(
         ScheduleCreateArgs(
@@ -1601,8 +1605,15 @@ async def test_converge_schedule_reports_created_via_returning_old_and_new(
     assert inserted.schedule.disabled_by == "operator"
     assert inserted.schedule.metadata == {"static_payload": {"v": 1}, "retained": "yes"}
 
+    # Seed a non-NULL last_fired_at to verify conflict convergence preserves it.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".cron_schedules SET last_fired_at = $2 WHERE id = $1',  # noqa: S608  # Why: schema is a fixture-validated identifier; values are $-bound.
+        inserted.schedule.id,
+        seeded_last_fired_at,
+    )
+
     # Conflict update with unchanged timing: OLD.id IS NOT NULL -> created=False,
-    # NEW.* reflects merged metadata while preserving stored next_fire_at and disabled state.
+    # NEW.* reflects merged metadata while preserving stored next_fire_at, last_fired_at, and disabled state.
     unchanged_timing = await backend.converge_schedule(
         ScheduleCreateArgs(
             actor="pg18_converge_actor",
@@ -1619,11 +1630,13 @@ async def test_converge_schedule_reports_created_via_returning_old_and_new(
     assert unchanged_timing.created is False
     assert unchanged_timing.schedule.id == inserted.schedule.id
     assert unchanged_timing.schedule.next_fire_at == first_fire
+    assert unchanged_timing.schedule.last_fired_at == seeded_last_fired_at
     assert unchanged_timing.schedule.enabled is False
     assert unchanged_timing.schedule.disabled_by == "operator"
     assert unchanged_timing.schedule.metadata == {"static_payload": {"v": 2}, "retained": "yes"}
 
-    # Conflict update with changed timing: created=False, NEW.* returns the new timing and next_fire_at.
+    # Conflict update with changed timing: created=False, NEW.* returns the new timing and next_fire_at
+    # while preserving last_fired_at and lifecycle state.
     changed_timing = await backend.converge_schedule(
         ScheduleCreateArgs(
             actor="pg18_converge_actor",
@@ -1643,6 +1656,7 @@ async def test_converge_schedule_reports_created_via_returning_old_and_new(
     assert changed_timing.schedule.timezone == "America/New_York"
     assert changed_timing.schedule.dst_strategy == "allof"
     assert changed_timing.schedule.next_fire_at == second_fire
+    assert changed_timing.schedule.last_fired_at == seeded_last_fired_at
     assert changed_timing.schedule.enabled is False
     assert changed_timing.schedule.disabled_by == "operator"
     assert changed_timing.schedule.metadata == {"retained": "yes"}

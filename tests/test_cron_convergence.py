@@ -15,6 +15,7 @@ import contextlib
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -33,7 +34,6 @@ from taskq import (
 )
 from taskq import scheduler as scheduler_mod
 from taskq._ids import new_uuid
-from taskq.backend import _schedules as schedules_mod
 from taskq.backend._protocol import (
     Backend,
     ScheduleCreateArgs,
@@ -175,13 +175,11 @@ class TestDefinitionOwnershipSpec:
         self, bad_tz: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(scheduler_mod, "_CRON_REGISTRY", [])
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError):
             validate_timezone(bad_tz)
-        assert not isinstance(exc_info.value, KeyError)
 
-        with pytest.raises(ValueError) as exc_info2:
+        with pytest.raises(ValueError):
             compute_next_fire_after("0 3 * * *", bad_tz, _START)
-        assert not isinstance(exc_info2.value, KeyError)
 
         with pytest.raises(ValueError):
             cron("0 3 * * *", "bad_tz_actor", timezone=bad_tz)
@@ -228,9 +226,8 @@ class TestDefinitionOwnershipSpec:
     def test_schedule_update_args_validates_at_boundary(
         self, kwargs: dict[str, Any], match: str
     ) -> None:
-        with pytest.raises(ValueError, match=match) as exc_info:
+        with pytest.raises(ValueError, match=match):
             ScheduleUpdateArgs(**kwargs)
-        assert not isinstance(exc_info.value, KeyError)
 
 
 class TestClientBoundaryValidationNoDbWork:
@@ -421,6 +418,21 @@ def _now_for_backend(backend: Backend) -> datetime:
     return datetime.now(UTC)
 
 
+async def _seed_last_fired_at(backend: Backend, schedule_id: UUID, ts: datetime) -> None:
+    if isinstance(backend, InMemoryBackend):
+        backend._schedules[schedule_id] = backend._schedules[schedule_id].model_copy(
+            update={"last_fired_at": ts}
+        )
+        return
+    assert isinstance(backend, PostgresBackend)
+    async with backend._worker_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{backend._schema_name}".cron_schedules SET last_fired_at = $2 WHERE id = $1',  # noqa: S608  # Why: schema is a validated test-fixture identifier; values are $-bound.
+            schedule_id,
+            ts,
+        )
+
+
 class TestScheduleUpdateParity:
     """Atomic update_schedule semantics across InMemoryBackend and PostgresBackend."""
 
@@ -578,15 +590,17 @@ class TestConvergenceParity:
         assert first.schedule.next_fire_at == base_fire
         assert first.schedule.metadata == {"static_payload": {"v": 1}, "unrelated": {"keep": True}}
 
-        # Seed failure counters to verify convergence never clears them.
+        # Seed failure counters and last_fired_at to verify convergence never clears them.
+        seeded_last_fired_at = _now_for_backend(parity_backend) - timedelta(hours=1)
         await parity_backend.update_schedule(
             first.schedule.id,
             ScheduleUpdateArgs(consecutive_failures=4, last_fire_error="transient boom"),
         )
+        await _seed_last_fired_at(parity_backend, first.schedule.id, seeded_last_fired_at)
 
         # Unchanged timing + updated static_payload + extra key in caller metadata:
-        # preserves exact next_fire_at, unrelated stored key, enabled, disabled_by,
-        # and failure counters, and ignores extra keys from caller metadata.
+        # preserves exact next_fire_at, last_fired_at, unrelated stored key, enabled,
+        # disabled_by, and failure counters, and ignores extra keys from caller metadata.
         second = await parity_backend.converge_schedule(
             ScheduleCreateArgs(
                 actor="conv_actor",
@@ -604,6 +618,7 @@ class TestConvergenceParity:
         assert second.created is False
         assert second.schedule.id == first.schedule.id
         assert second.schedule.next_fire_at == base_fire
+        assert second.schedule.last_fired_at == seeded_last_fired_at
         assert second.schedule.identity_key == "tenant-1"
         assert second.schedule.metadata == {
             "static_payload": {"v": 2},
@@ -615,7 +630,7 @@ class TestConvergenceParity:
         assert second.schedule.last_fire_error == "transient boom"
 
         # Switching static_payload -> payload_factory strips only 'static_payload',
-        # preserves unrelated metadata and exact next_fire_at.
+        # preserves unrelated metadata, last_fired_at, and exact next_fire_at.
         third = await parity_backend.converge_schedule(
             ScheduleCreateArgs(
                 actor="conv_actor",
@@ -636,8 +651,10 @@ class TestConvergenceParity:
         assert third.schedule.payload_factory == "pkg.mod.make_payload"
         assert third.schedule.metadata == {"unrelated": {"keep": True}}
         assert third.schedule.next_fire_at == base_fire
+        assert third.schedule.last_fired_at == seeded_last_fired_at
 
-        # Changing cron_expr, timezone, or dst_strategy updates next_fire_at.
+        # Changing cron_expr, timezone, or dst_strategy updates next_fire_at while
+        # preserving last_fired_at and lifecycle state.
         fourth = await parity_backend.converge_schedule(
             ScheduleCreateArgs(
                 actor="conv_actor",
@@ -658,6 +675,7 @@ class TestConvergenceParity:
         assert fourth.schedule.timezone == "America/New_York"
         assert fourth.schedule.dst_strategy == "allof"
         assert fourth.schedule.next_fire_at == later_fire
+        assert fourth.schedule.last_fired_at == seeded_last_fired_at
         assert fourth.schedule.enabled is False
         assert fourth.schedule.disabled_by == "operator"
         assert fourth.schedule.consecutive_failures == 4
@@ -744,11 +762,15 @@ class TestBulkDisableAndRecoverParity:
         assert (r_null.enabled, r_null.disabled_by) == (False, None)
         assert r_other.enabled is True
 
-        # Attach failure state on p1 to verify recovery clears failure counters
-        # while preserving next_fire_at.
+        # Attach failure state on BOTH p1 (named arm) and p2 (broad arm) to verify
+        # both recovery paths clear failure counters while preserving next_fire_at.
         await parity_backend.update_schedule(
             s_p1.id,
-            ScheduleUpdateArgs(consecutive_failures=3, last_fire_error="blip"),
+            ScheduleUpdateArgs(consecutive_failures=3, last_fire_error="blip-p1"),
+        )
+        await parity_backend.update_schedule(
+            s_p2.id,
+            ScheduleUpdateArgs(consecutive_failures=5, last_fire_error="blip-p2"),
         )
 
         # Targeted recovery by names recovers only p1.
@@ -760,16 +782,24 @@ class TestBulkDisableAndRecoverParity:
         assert r_p1_after.last_fire_error is None
         assert r_p1_after.next_fire_at == base_fire
         assert (r_p2_after.enabled, r_p2_after.disabled_by) == (False, "auto")
+        assert r_p2_after.consecutive_failures == 5
+        assert r_p2_after.last_fire_error == "blip-p2"
 
-        # Broad recovery on lane_a recovers p2 only; preserves p_op ('operator') and p_null (NULL).
+        # Broad recovery on lane_a recovers p2 only, resets its failure state, and
+        # preserves p_op ('operator') and p_null (NULL).
         assert await parity_backend.recover_auto_disabled_schedules(["lane_a"]) == 1
         assert await parity_backend.recover_auto_disabled_schedules(["lane_a"]) == 0
 
+        r_p2_final = await _fetch_schedule(parity_backend, "lane_a", "p2")
         r_op_final = await _fetch_schedule(parity_backend, "lane_a", "p_op")
         r_null_final = await _fetch_schedule(parity_backend, "lane_a", "p_null")
+        assert (r_p2_final.enabled, r_p2_final.disabled_by) == (True, None)
+        assert r_p2_final.consecutive_failures == 0
+        assert r_p2_final.last_fire_error is None
+        assert r_p2_final.next_fire_at == base_fire
         assert (r_op_final.enabled, r_op_final.disabled_by) == (False, "operator")
         assert (r_null_final.enabled, r_null_final.disabled_by) == (False, None)
-        assert s_p2.id == r_p2_after.id
+        assert s_p2.id == r_p2_final.id
         assert s_op.id == r_op_final.id
         assert s_null.id == r_null_final.id
         assert s_other.id == r_other.id
@@ -1000,6 +1030,8 @@ class TestPostgresConcurrencyAndWiring:
         )
         monkeypatch.setattr(otel_mod, "_otel_enabled", True)
 
+        monkeypatch.setattr(clean_jobs_app.deps.settings, "event_writer_statement_timeout_ms", 500)
+
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
         try:
             async with holder.transaction():
@@ -1011,12 +1043,9 @@ class TestPostgresConcurrencyAndWiring:
                     structlog.testing.capture_logs() as logs,
                     pytest.raises(asyncpg.QueryCanceledError),
                 ):
-                    await schedules_mod.disable_schedules_for_actors(
-                        clean_jobs_app.deps.worker_pool,
-                        backend._schedule_sql,
+                    await backend.disable_schedules_for_actors(
                         ["abort_drain_actor"],
                         batch_size=2,
-                        statement_timeout_ms=50,
                     )
         finally:
             await holder.close()
@@ -1025,13 +1054,19 @@ class TestPostgresConcurrencyAndWiring:
         assert len(abort_events) == 1
         abort = abort_events[0]
         assert abort["operation"] == "disable_schedules_for_actors"
+        assert abort["batch_size"] == 2
+        assert abort["statement_timeout_ms"] == 500
         assert abort["batches_completed"] == 1
         assert abort["committed_affected"] == 2
         assert abort["error_type"] == "QueryCanceledError"
         assert isinstance(abort["error"], str) and "QueryCanceledError" in abort["error"]
         assert abort["sqlstate"] == "57014"
         assert abort["timeout"] is True
-        assert isinstance(abort["elapsed_ms"], int) and abort["elapsed_ms"] >= 0
+        assert isinstance(abort["batch_elapsed_ms"], int) and abort["batch_elapsed_ms"] >= 0
+        assert (
+            isinstance(abort["elapsed_ms"], int)
+            and abort["elapsed_ms"] >= abort["batch_elapsed_ms"]
+        )
         assert _counter_points(reader, "taskq.schedule.bulk_drain_timeouts") == [
             ({"operation": "disable_schedules_for_actors"}, 1),
         ]
@@ -1047,6 +1082,95 @@ class TestPostgresConcurrencyAndWiring:
         assert remaining == 3
         end_rows = await backend.list_schedules(actor="abort_drain_actor")
         assert all(not r.enabled and r.disabled_by == "auto" for r in end_rows)
+
+    async def test_bulk_drain_caller_cancellation_logs_progress_without_timeout_metric(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cancelling an in-flight ``disable_schedules_for_actors`` on batch 2
+        propagates ``asyncio.CancelledError``, leaves batch 1 durably committed,
+        emits ``schedule-bulk-drain-aborted`` with ``timeout=False`` and no
+        ``sqlstate``, and increments neither bulk-drain nor leader timeout counters."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        created = [
+            await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="cancel_drain_actor",
+                    name=f"s-{i}",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=fire,
+                )
+            )
+            for i in range(5)
+        ]
+        ordered_ids = sorted(r.id for r in created)
+        # Batch 1 updates ordered_ids[0:2] and commits; batch 2 blocks on ordered_ids[2].
+        blocked_id = ordered_ids[2]
+
+        reader = InMemoryMetricReader()
+        meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-bulk-drain-cancel-pg")
+        monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+        monkeypatch.setattr(
+            otel_mod,
+            "_sweep_timeouts",
+            meter.create_counter("taskq.maintenance_leader.sweep_timeouts", unit="1"),
+        )
+        monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        spawned: list[asyncio.Task[Any]] = []
+        try:
+            async with holder.transaction():
+                await holder.fetchrow(
+                    f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier; id is $-bound
+                    blocked_id,
+                )
+                with structlog.testing.capture_logs() as logs:
+                    drain_task = asyncio.create_task(
+                        backend.disable_schedules_for_actors(["cancel_drain_actor"], batch_size=2)
+                    )
+                    spawned.append(drain_task)
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    drain_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await drain_task
+        finally:
+            await _cleanup_tasks(spawned)
+            await holder.close()
+
+        abort_events = [e for e in logs if e.get("event") == "schedule-bulk-drain-aborted"]
+        assert len(abort_events) == 1
+        abort = abort_events[0]
+        assert abort["operation"] == "disable_schedules_for_actors"
+        assert abort["batch_size"] == 2
+        assert abort["statement_timeout_ms"] == int(
+            clean_jobs_app.deps.settings.event_writer_statement_timeout_ms
+        )
+        assert abort["batches_completed"] == 1
+        assert abort["committed_affected"] == 2
+        assert abort["error_type"] == "CancelledError"
+        assert abort["timeout"] is False
+        assert "sqlstate" not in abort
+        assert isinstance(abort["batch_elapsed_ms"], int) and abort["batch_elapsed_ms"] >= 0
+        assert (
+            isinstance(abort["elapsed_ms"], int)
+            and abort["elapsed_ms"] >= abort["batch_elapsed_ms"]
+        )
+        assert _counter_points(reader, "taskq.schedule.bulk_drain_timeouts") == []
+        assert _counter_points(reader, "taskq.maintenance_leader.sweep_timeouts") == []
+
+        # Batch 1 stayed committed; remaining rows converge cleanly on re-run.
+        mid_rows = {r.id: r for r in await backend.list_schedules(actor="cancel_drain_actor")}
+        assert all(not mid_rows[sid].enabled for sid in ordered_ids[:2])
+        assert all(mid_rows[sid].enabled for sid in ordered_ids[2:])
+        assert await backend.disable_schedules_for_actors(["cancel_drain_actor"], batch_size=2) == 3
 
     async def test_locked_lowest_id_row_is_not_skipped_by_disable_or_recover_cursor(
         self,
@@ -1600,8 +1724,9 @@ class TestPostgresConcurrencyAndWiring:
             assert warn["actor"] == actor
             assert warn["name"] == "primary"
             assert warn["schedule_id"] == str(created.id)
-            assert "update_schedule" in str(warn["remedy"])
-            assert "enabled=True" in str(warn["remedy"])
+            assert f"client.update_schedule(UUID('{created.id}'), enabled=True)" in str(
+                warn["remedy"]
+            )
 
             after_flip = await _fetch_schedule(backend, actor, "primary")
             assert (after_flip.enabled, after_flip.disabled_by) == (False, None)

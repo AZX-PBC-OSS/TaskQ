@@ -461,3 +461,180 @@ class TestMidTickTimingUpdate:
         assert row["cron_expr"] == new_expr
         assert row["next_fire_at"] == updated.next_fire_at
         assert row["last_fired_at"] is None
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["explicit_rephase", "admin_skip"],
+        ids=["explicit_rephase", "admin_skip"],
+    )
+    async def test_mid_tick_phase_only_update_preserves_next_fire_at_on_success(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+        mode: str,
+    ) -> None:
+        """Gated tick + concurrent phase-only write (explicit ``ScheduleUpdateArgs(next_fire_at=...)``
+        or Admin UI schedule skip) that leaves ``(cron_expr, timezone, dst_strategy)`` unchanged.
+
+        The delivered fire still stamps ``last_fired_at`` and resets failure
+        counters, while the phase guard preserves the concurrent ``next_fire_at``
+        and prevents double-delivery on the following tick.
+        """
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = f"mid_tick_phase_success_{mode}"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name=f"tick-vs-{mode}",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            consecutive_failures=2,
+        )
+        # Distinct from the +1h cadence the tick computes from `due`.
+        target_next_fire_at = due + timedelta(hours=5)
+
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        tick_backend = GatedEnqueueBackend(settings, gate=gate, entered=entered)
+
+        async def _tick() -> int:
+            async with clean_pg_conn.transaction():
+                return await tick_cron(clean_pg_conn, settings, tick_backend, schema, new_uuid())
+
+        task = asyncio.create_task(_tick())
+        try:
+            await entered.wait()
+            if mode == "explicit_rephase":
+                updater = pool_backend(settings, module_pg_pool)
+                updated = await updater.update_schedule(
+                    schedule_id,
+                    ScheduleUpdateArgs(next_fire_at=target_next_fire_at),
+                )
+                assert updated.next_fire_at == target_next_fire_at
+            else:
+                async with module_pg_pool.acquire() as admin_conn:
+                    tag = await admin_conn.execute(
+                        f'UPDATE "{schema}".cron_schedules SET next_fire_at = $2 WHERE id = $1',  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                        schedule_id,
+                        target_next_fire_at,
+                    )
+                    assert tag == "UPDATE 1"
+
+            gate.set()
+            assert await task == 1
+        finally:
+            gate.set()
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["cron_expr"] == _HOURLY
+        assert row["next_fire_at"] == target_next_fire_at
+        assert row["last_fired_at"] is not None
+        assert row["consecutive_failures"] == 0
+        assert row["last_fire_error"] is None
+
+        async with clean_pg_conn.transaction():
+            refired = await tick_cron(
+                clean_pg_conn,
+                settings,
+                make_backend(settings),
+                schema,
+                new_uuid(),
+            )
+        assert refired == 0
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["explicit_rephase", "admin_skip"],
+        ids=["explicit_rephase", "admin_skip"],
+    )
+    async def test_mid_tick_phase_only_update_survives_suppression_advance(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+        mode: str,
+    ) -> None:
+        """A suppressed tick's ``next_fire_at`` advance does not overwrite a
+        concurrent explicit re-phase or Admin UI skip that changed only
+        ``next_fire_at`` after the due read."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = f"mid_tick_phase_suppressed_{mode}"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name=f"suppressed-vs-{mode}",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            payload_factory="tests.test_rt_cron_harness.wedge_then_succeed",
+        )
+        # Active singleton job routes this schedule into the suppression UPDATE branch.
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+            "(id, actor, queue, payload, max_attempts, retry_kind, metadata) "
+            "VALUES ($1, $2, 'rt_queue', '{}'::jsonb, 1, 'transient', $3::jsonb)",
+            new_uuid(),
+            actor,
+            '{"singleton": true}',
+        )
+        target_next_fire_at = due + timedelta(hours=5)
+
+        policies = {actor: ActorFirePolicy(singleton=True)}
+        with wedge_events() as (entered, gate):
+
+            async def _tick() -> int:
+                async with clean_pg_conn.transaction():
+                    return await tick_cron(
+                        clean_pg_conn,
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                        actor_policies=policies,
+                    )
+
+            task = asyncio.create_task(_tick())
+            try:
+                await entered.wait()
+                if mode == "explicit_rephase":
+                    updater = pool_backend(settings, module_pg_pool)
+                    updated = await updater.update_schedule(
+                        schedule_id,
+                        ScheduleUpdateArgs(next_fire_at=target_next_fire_at),
+                    )
+                    assert updated.next_fire_at == target_next_fire_at
+                else:
+                    async with module_pg_pool.acquire() as admin_conn:
+                        tag = await admin_conn.execute(
+                            f'UPDATE "{schema}".cron_schedules SET next_fire_at = $2 WHERE id = $1',  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+                            schedule_id,
+                            target_next_fire_at,
+                        )
+                        assert tag == "UPDATE 1"
+                gate.set()
+                assert await task == 0
+            finally:
+                gate.set()
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["cron_expr"] == _HOURLY
+        assert row["next_fire_at"] == target_next_fire_at
+        assert row["last_fired_at"] is None

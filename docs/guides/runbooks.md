@@ -214,11 +214,36 @@ Extra workers consume `pending` jobs faster but promote nothing.
 **Note on foreground schedule bulk drains:** Foreground client bulk operations
 (`disable_schedules_for_actors` and `recover_auto_disabled_schedules`) are
 deliberately excluded from `taskq.maintenance_leader.sweep_timeouts` so
-retryable client drains never page `TaskQSweepTimeouts`. Their timeout aborts
-increment `taskq.schedule.bulk_drain_timeouts` (labeled by `operation`) and emit
-a `schedule-bulk-drain-aborted` warning with `committed_affected`, `error`, and
-`sqlstate`; inspect lock contention on `cron_schedules` (`pg_blocking_pids()`)
-and re-run the client call to converge idempotently over any remaining rows.
+retryable client drains never page `TaskQSweepTimeouts`. See
+[Schedule Bulk-Drain Timeouts](#schedule-bulk-drain-timeouts).
+
+---
+
+## Schedule Bulk-Drain Timeouts
+
+**What happened.** `taskq_schedule_bulk_drain_timeouts_total` (OTel: `taskq.schedule.bulk_drain_timeouts`, labeled by `operation`: `disable_schedules_for_actors` or `recover_auto_disabled_schedules`) incremented: a bounded keyset batch in a foreground client schedule drain hit a client, statement, or transaction deadline (`TimeoutError`, PostgreSQL `57014` / `QueryCanceledError`, or transaction timeout). Caller task cancellation (`asyncio.CancelledError`) is deliberately excluded from this counter and logs `timeout=false` without incrementing it.
+
+**How to confirm.**
+
+- Metric: `taskq_schedule_bulk_drain_timeouts_total{operation="..."}` rising.
+- Logs: look for `schedule-bulk-drain-aborted` warnings carrying `operation`, `batch_size`, `statement_timeout_ms`, `batch_elapsed_ms`, `elapsed_ms`, `batches_completed`, `committed_affected`, `error_type`, `error`, `timeout`, and `sqlstate` (when PostgreSQL returned one).
+- SQL: inspect active lock holders blocking writes on `cron_schedules`:
+
+  ```sql
+  SELECT pid, state, wait_event_type, wait_event,
+         pg_blocking_pids(pid) AS blockers,
+         left(query, 120) AS query
+  FROM pg_stat_activity
+  WHERE datname = current_database()
+    AND query LIKE '%cron_schedules%'
+    AND state <> 'idle';
+  ```
+
+**How to remediate.**
+
+1. Earlier batches already committed durably (`committed_affected` in the abort log); clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) or wait for transient contention to pass.
+2. Re-run the client call (`disable_schedules_for_actors(...)` or `recover_auto_disabled_schedules(...)`) to converge idempotently over any remaining rows.
+3. If `cron_schedules` is legitimately slow for the default batch size, pass a smaller `batch_size` or check table bloat.
 
 ---
 

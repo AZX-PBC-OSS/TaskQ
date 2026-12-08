@@ -1406,19 +1406,20 @@ def _warn_if_disabled_unowned(spec: CronScheduleSpec, row: ScheduleRecord) -> No
     """
     if not spec.enabled or row.enabled or row.disabled_by is not None:
         return
+    schedule_id = str(row.id)
     _startup_log.warning(
         "cron-schedule-disabled-unowned",
         kind="cron_schedule_disabled_unowned",
         actor=spec.actor,
         name=spec.name,
-        schedule_id=str(row.id),
+        schedule_id=schedule_id,
         remedy=(
             "stored schedule is disabled with disabled_by=NULL (e.g. created "
             "disabled with owner='code' or CronScheduleSpec(enabled=False)) "
             "while the code declaration has enabled=True. Worker startup does "
             "not auto-enable unowned disabled rows; call "
-            f"update_schedule({row.id!r}, enabled=True) (or handle.enable()) "
-            "to enable it explicitly."
+            f"client.update_schedule(UUID({schedule_id!r}), enabled=True) "
+            "(or handle.enable()) to enable it explicitly."
         ),
     )
 

@@ -3050,9 +3050,11 @@ type ScheduleBulkDrainOperation = Literal[
 def record_schedule_bulk_drain_timeout(operation: ScheduleBulkDrainOperation) -> None:
     """Count a foreground schedule bulk-drain batch aborted by a timeout.
 
-    Called from ``taskq.backend._schedules._drain_schedule_batch`` on the
-    deadline/cancellation timeout path (``TimeoutError``,
-    ``QueryCanceledError``, or transaction timeout). Kept distinct from
+    Called from ``taskq.backend._schedules._drain_schedule_batch`` when a batch
+    hits a client, statement, or transaction deadline (``TimeoutError``,
+    PostgreSQL ``QueryCanceledError`` / ``57014``, or transaction timeout).
+    Caller task cancellation (``asyncio.CancelledError``) is deliberately
+    excluded from this counter. Kept distinct from
     ``taskq.maintenance_leader.sweep_timeouts`` so retryable foreground client
     drains never fire the maintenance-leader ``TaskQSweepTimeouts`` alert with
     undocumented ``sweep_name`` labels.

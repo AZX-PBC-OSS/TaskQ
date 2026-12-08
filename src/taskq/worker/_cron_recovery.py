@@ -7,11 +7,10 @@ because the import direction forbids sharing through either caller:
 ``_bootstrap`` imports ``leader`` (it constructs ``MaintenanceLeader``),
 so the recovery could not live in either without a cycle.
 
-The ownership model (issue #342) and the mixed-version deploy's NULL
-marker population (issue #460) are documented on
-:func:`revert_stale_auto_disable`; the takeover pass exists because the
-boot is not the only moment an old pod's unmarked auto-disable can land
-(see :func:`revert_stale_auto_disables`).
+The ownership model and the mixed-version deploy's NULL marker population are
+documented on :func:`revert_stale_auto_disable`; the takeover pass exists
+because the boot is not the only moment an old pod's unmarked auto-disable can
+land (see :func:`revert_stale_auto_disables`).
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ async def revert_stale_auto_disable(
 ) -> bool:
     """Re-enable a schedule row the cron loop auto-disabled, at registration.
 
-    The ownership model (issue #342): ``cron_schedules.disabled_by`` records
+    The ownership model: ``cron_schedules.disabled_by`` records
     who disabled a row. ``'auto'`` is the cron loop's failure-count
     auto-disable, and the code re-declaring the schedule at startup proves the
     declaration is live again, so the boot reverts the disable (``enabled=true``,
@@ -103,9 +102,9 @@ async def revert_stale_auto_disables(
     its cron tick keeps firing schedules, and its failure arm writes
     ``enabled=false, disabled_by=NULL`` -- an unmarked auto-disable no boot
     pass has since matched, because no boot happens between the old
-    leader's strike and the new leader's takeover. Without a takeover
-    pass, the schedule the #467 recovery is written for stays disabled
-    until the next full restart.
+    leader's strike and the new leader's takeover. Without a takeover pass, a
+    schedule auto-disabled by an old leader during a rolling deploy stays
+    disabled until the next full restart.
 
     So every leadership assumption re-runs the recovery over the code's
     declared specs: the new leader inherits the cron table and re-evaluates

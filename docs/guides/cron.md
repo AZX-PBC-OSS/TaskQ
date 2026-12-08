@@ -538,8 +538,9 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   `disabled_by='operator'`, and `disabled_by IS NULL`. Each batch commits
   independently; if a later batch fails or times out, earlier batches remain
   committed, a structured `schedule-bulk-drain-aborted` warning records the
-  committed count and exception detail (and timeout aborts increment
-  `taskq.schedule.bulk_drain_timeouts` labeled by `operation`), and
+  committed count, batch timing, and exception detail (and timeout aborts
+  increment `taskq.schedule.bulk_drain_timeouts` labeled by `operation`; see
+  [Schedule Bulk-Drain Timeouts](runbooks.md#schedule-bulk-drain-timeouts)), and
   re-running the call converges idempotently.
 
   **Important:** Because worker boot (`_register_cron_schedules`) and leader
