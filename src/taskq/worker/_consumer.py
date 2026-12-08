@@ -122,6 +122,7 @@ from taskq.worker._handlers import (
     _dispatch_exception,
     _handle_reservation_class_denied,
     _log_terminal_write_failed,
+    _report_snooze_deadline_exceeded,
     _StartToCloseExceededError,
     _terminal_write_with_retry,
     _TerminalWriteFailed,
@@ -1202,6 +1203,9 @@ async def _release_shutdown_unstarted(
     settings: WorkerSettings | None,
     progress_buffers: "dict[UUID, _ProgressBuffer] | None",
     disowned_jobs: set[UUID] | None,
+    span: trace.Span | None = None,
+    actor_config: ActorConfigLike | None = None,
+    error_reporter: ErrorReporter | None = None,
 ) -> AttemptOutcome:
     """Release a pre-registration row at the take-to-register shutdown seam.
 
@@ -1231,6 +1235,17 @@ async def _release_shutdown_unstarted(
         released_event="shutdown-released-before-body",
         released_kind="shutdown_released_before_body",
     )
+    if outcome == "failed":
+        if actor_config is not None:
+            await _report_snooze_deadline_exceeded(
+                backend=backend,
+                job=job,
+                span=span if span is not None else trace.get_current_span(),
+                log=log,
+                actor_config=actor_config,
+                error_reporter=error_reporter,
+            )
+        return "failed"
     return "cancelled" if outcome == "cancelled" else "scheduled"
 
 
@@ -1457,6 +1472,9 @@ async def consume_one_job(
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
+                    span=consumer_span,
+                    actor_config=actor_config,
+                    error_reporter=error_reporter,
                 )
             )
 
@@ -1968,11 +1986,23 @@ async def consume_one_job(
                     released_kind="isolate_pool_unavailable_released",
                 )
             )
+            if release_outcome == "failed":
+                await _report_snooze_deadline_exceeded(
+                    backend=backend,
+                    job=job,
+                    span=consumer_span,
+                    log=job_log,
+                    actor_config=actor_config,
+                    error_reporter=error_reporter,
+                )
+                return "failed"
             if release_outcome == "cancelled":
                 return "cancelled"
-            if release_outcome == "noop":
-                return "noop"
-            return "scheduled"
+            if release_outcome == "scheduled":
+                return "scheduled"
+            # "noop" (fenced out) or None (write failed and row disowned): never
+            # report an unlanded release as "scheduled".
+            return "noop"
 
         except (
             TimeoutError,

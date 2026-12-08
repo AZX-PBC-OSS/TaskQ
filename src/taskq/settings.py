@@ -1515,28 +1515,77 @@ class TaskQSettings(DotEnvConfig):
         return tuple(dsn for dsn in (self.pg_dsn_direct, self.pg_dsn_pooled) if dsn is not None)
 
 
+_CGROUP_V2_CPU_MAX: Final[Path] = Path("/sys/fs/cgroup/cpu.max")
+_CGROUP_V1_QUOTA: Final[Path] = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+_CGROUP_V1_PERIOD: Final[Path] = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+
+
+def _cgroup_cpu_quota_count() -> int | None:
+    """Return the floored Linux cgroup CPU quota (``>= 1``), or ``None`` if uncapped/absent.
+
+    Checks cgroup v2 (``/sys/fs/cgroup/cpu.max``) first, then cgroup v1
+    (``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``). Uses ``max(1, quota // period)``
+    so fractional-CPU containers (e.g. 0.5-1.5 vCPU) do not over-provision
+    pre-warmed interpreter pools.
+    """
+    try:
+        v2_parts = _CGROUP_V2_CPU_MAX.read_text(encoding="ascii").strip().split()
+    except OSError:
+        v2_parts = []
+    if len(v2_parts) >= 2:
+        if v2_parts[0] == "max":
+            return None
+        try:
+            quota = int(v2_parts[0])
+            period = int(v2_parts[1])
+        except ValueError:
+            pass
+        else:
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+
+    try:
+        quota = int(_CGROUP_V1_QUOTA.read_text(encoding="ascii").strip())
+        period = int(_CGROUP_V1_PERIOD.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    if quota > 0 and period > 0:
+        return max(1, quota // period)
+    return None
+
+
 def _available_cpu_count() -> int:
     """Return the number of CPUs available to this process.
 
-    Prefers ``os.process_cpu_count()`` (Python 3.13+, cgroup/affinity aware),
-    then ``len(os.sched_getaffinity(0))`` (Linux on Python 3.12), then
-    ``os.cpu_count()``, falling back to ``1``.
+    Determines the affinity/host CPU count via ``os.process_cpu_count()``
+    (Python 3.13+, affinity-aware), then ``len(os.sched_getaffinity(0))``
+    (Linux on Python 3.12), then ``os.cpu_count()``, falling back to ``1``.
+    When a finite Linux cgroup v2 or v1 CPU quota is present, caps the result
+    with ``min(affinity_cpus, max(1, quota // period))``.
     """
+    affinity_cpus: int | None = None
     process_cpu_count = getattr(os, "process_cpu_count", None)
     if callable(process_cpu_count):
         count = process_cpu_count()
         if isinstance(count, int) and count >= 1:
-            return count
-    sched_getaffinity = getattr(os, "sched_getaffinity", None)
-    if callable(sched_getaffinity):
-        try:
-            affinity = sched_getaffinity(0)
-            if isinstance(affinity, Sized) and len(affinity) >= 1:
-                return len(affinity)
-        except OSError:
-            pass
-    cpu_count = os.cpu_count()
-    return cpu_count if isinstance(cpu_count, int) and cpu_count >= 1 else 1
+            affinity_cpus = count
+    if affinity_cpus is None:
+        sched_getaffinity = getattr(os, "sched_getaffinity", None)
+        if callable(sched_getaffinity):
+            try:
+                affinity = sched_getaffinity(0)
+                if isinstance(affinity, Sized) and len(affinity) >= 1:
+                    affinity_cpus = len(affinity)
+            except OSError:
+                pass
+    if affinity_cpus is None:
+        cpu_count = os.cpu_count()
+        affinity_cpus = cpu_count if isinstance(cpu_count, int) and cpu_count >= 1 else 1
+
+    cgroup_cpus = _cgroup_cpu_quota_count()
+    if cgroup_cpus is not None:
+        return min(affinity_cpus, cgroup_cpus)
+    return affinity_cpus
 
 
 def _parse_groups(raw: str) -> frozenset[str]:
@@ -2378,17 +2427,20 @@ class WorkerSettings(TaskQSettings):
         "it down from the first shutdown signal. Must satisfy "
         "cancellation_grace + cleanup_grace < termination_grace - 5, and "
         "should cover the modelled worst case cancellation_grace + "
-        "cleanup_grace + the ~45s bounded-close teardown tail (including the "
-        "bounded isolated-pool close) + the 5s "
+        "cleanup_grace + the ~42s bounded-close teardown tail + the 5s "
         "rate-limit cancellation-cleanup tail (see "
-        "WorkerSettings.worst_case_shutdown_seconds), the default does: "
-        "30 + 10 + 45 + 5 = 90s. The ~95s sibling-crash path (nine closes, "
-        "including the conditional per-slot pool) exceeds the default by "
-        "5s on per-slot workers, that path is the documented caveat the "
-        "model understates; raise this setting when per-slot workers need "
-        "a tight crash budget. A value below the worst case still "
-        "loads but logs shutdown-budget-exceeds-termination-grace at "
-        "startup. Size the pod/container grace "
+        "WorkerSettings.worst_case_shutdown_seconds), the default does with "
+        "3s to spare: 30 + 10 + 42 + 5 = 87s. Workers hosting "
+        "@actor(isolate=True) add the concurrent isolated-pool close envelope "
+        "(isolate_kill_grace + 2s, i.e. +4s at the default 2s kill grace -> "
+        "91s normal, ~96s sibling crash), so bootstrap warns at startup under "
+        "the 90s default (recommended: 100s worker grace and >= 110s-120s "
+        "platform grace). On non-isolated workers, the ~92s sibling-crash "
+        "path (nine closes, including the conditional per-slot pool) exceeds "
+        "the default by 2s on per-slot workers; raise this setting when "
+        "per-slot workers need a tight crash budget. A value below the worst "
+        "case still loads but logs shutdown-budget-exceeds-termination-grace "
+        "at startup. Size the pod/container grace "
         "(terminationGracePeriodSeconds / stop_grace_period) from the "
         "same worst case, not from this setting alone.",
         validator=_finite_float,
@@ -3345,8 +3397,10 @@ class WorkerSettings(TaskQSettings):
         ge=1,
         description=(
             "TASKQ_ISOLATE_MAX_TASKS_PER_CHILD. Recycle an isolated worker child "
-            "process after this many completed tasks. None disables task-count "
-            "recycling."
+            "process after this many completed tasks. Leaving it unset keeps the "
+            "default (1000); set it to an explicit empty string "
+            '(TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="") or None in code to disable '
+            "task-count recycling."
         ),
     )
     isolate_max_memory_mb: int | None = Field(
@@ -3792,9 +3846,32 @@ class WorkerSettings(TaskQSettings):
             return self.isolate_pool_size
         return min(self.max_concurrency, max(1, _available_cpu_count()))
 
+    def worst_case_shutdown_seconds_for(
+        self,
+        *,
+        has_isolated_actors: bool = False,
+    ) -> float:
+        """Modelled worst-case wall clock from SIGTERM to process exit.
+
+        Combines the shutdown phase graces, the bounded-close tail
+        (:func:`taskq._close.worst_case_teardown_tail`), and the rate-limit
+        cancellation-cleanup budget (:data:`taskq._close.RATE_LIMIT_CLEANUP_TIMEOUT_SECS`).
+        When *has_isolated_actors* is ``True``, includes the concurrent
+        isolated-pool teardown envelope (``isolate_kill_grace + 2.0s``).
+        """
+        return (
+            self.cancellation_grace_period
+            + self.cleanup_grace_period
+            + worst_case_teardown_tail(
+                has_isolated_actors=has_isolated_actors,
+                isolate_kill_grace=self.isolate_kill_grace,
+            )
+            + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
+        )
+
     @property
     def worst_case_shutdown_seconds(self) -> float:
-        """Modelled worst-case wall clock from SIGTERM to process exit.
+        """Base modelled worst-case wall clock from SIGTERM to process exit (87 s at defaults).
 
         The shutdown phase graces, the bounded-close tail that unwinds after
         them (see :func:`taskq._close.worst_case_teardown_tail`), and the
@@ -3803,25 +3880,22 @@ class WorkerSettings(TaskQSettings):
         cancelled mid-admission during the exit-stack unwind — after the
         TaskGroup tears down the unregistered admission task, before the
         stack's own closes — pays that bounded cleanup sequentially, so it
-        is additive exactly like the close tail. Declaration-dependent
-        workflow deps releases are added by the worker bootstrap's own
-        budget warning, which can see the live app bindings.
+        is additive exactly like the close tail. Declaration-dependent terms
+        — workflow deps releases and the isolated sync-actor pool close
+        envelope — are added by the worker bootstrap's budget warnings via
+        :meth:`worst_case_shutdown_seconds_for`, which sees the live
+        registrations.
 
         This is deliberately not enforced by ``post_load``. The cross-field
         validator there rejects a config outright, and a budget below this
         dead-backend worst case is a legitimate operator choice (a tight
         dev deployment that would rather be SIGKILLed mid-unwind than wait
-        out a hung close). The shipped default covers the model, raising
+        out a hung close). The shipped default covers the base model, raising
         the validator to reject sub-worst-case budgets would take that
         choice away. The number is surfaced as a startup warning instead,
         and ``docs/guides/deployment.md`` documents the pod-grace formula.
         """
-        return (
-            self.cancellation_grace_period
-            + self.cleanup_grace_period
-            + worst_case_teardown_tail(isolate_kill_grace=self.isolate_kill_grace)
-            + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
-        )
+        return self.worst_case_shutdown_seconds_for(has_isolated_actors=False)
 
     @property
     def release_exit_tail_seconds(self) -> float:

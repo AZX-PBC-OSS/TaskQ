@@ -34,6 +34,7 @@ from taskq._close import (
     RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
     close_pool_bounded,
     close_provider_bounded,
+    isolated_pool_close_timeout,
     worst_case_teardown_tail,
 )
 from taskq._di import ProviderRegistry, Scope
@@ -1534,7 +1535,10 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
 
 
 def _emit_workflow_deps_shutdown_budget_warning(
-    settings: WorkerSettings, binding_count: int
+    settings: WorkerSettings,
+    binding_count: int,
+    *,
+    has_isolated_actors: bool = False,
 ) -> None:
     """Add the declared workflow deps releases to the shutdown budget.
 
@@ -1547,13 +1551,21 @@ def _emit_workflow_deps_shutdown_budget_warning(
     if binding_count == 0:
         return
     deps_tail = binding_count * CLOSE_TIMEOUT_SECS
-    worst_case = settings.worst_case_shutdown_seconds + deps_tail
+    isolated_close = (
+        isolated_pool_close_timeout(settings.isolate_kill_grace) if has_isolated_actors else 0.0
+    )
+    worst_case = (
+        settings.worst_case_shutdown_seconds_for(has_isolated_actors=has_isolated_actors)
+        + deps_tail
+    )
     if worst_case <= settings.termination_grace_period:
         return
     _startup_log.warning(
         "workflow-deps-shutdown-budget-exceeds-termination-grace",
         workflow_deps_bindings=binding_count,
         workflow_deps_close_tail_seconds=deps_tail,
+        has_isolated_actors=has_isolated_actors,
+        isolated_pool_close_seconds=isolated_close,
         worst_case_seconds=worst_case,
         termination_grace_period=settings.termination_grace_period,
         cancellation_grace_period=settings.cancellation_grace_period,
@@ -1569,12 +1581,17 @@ def _emit_workflow_deps_shutdown_budget_warning(
     )
 
 
-def _emit_startup_warnings(settings: WorkerSettings) -> None:
+def _emit_startup_warnings(
+    settings: WorkerSettings,
+    *,
+    has_isolated_actors: bool = False,
+) -> None:
     """Emit the once-at-startup operator warnings for a worker's settings.
 
     Extracted from ``_main`` so the warnings can be exercised directly: they
-    are pure functions of the settings with no side effect but the log line,
-    and reaching them through ``_main`` means standing up a whole worker.
+    are pure functions of the settings (plus declaration flags) with no side
+    effect but the log line, and reaching them through ``_main`` means
+    standing up a whole worker.
     """
 
     # Why: the bounded-close tail is additive on top of the shutdown phase
@@ -1582,30 +1599,47 @@ def _emit_startup_warnings(settings: WorkerSettings) -> None:
     # which cannot reject a sub-worst-case budget without taking away a
     # legitimate operator choice (a tight deployment that would rather be
     # SIGKILLed mid-unwind than wait out a hung close), see
-    # WorkerSettings.worst_case_shutdown_seconds. The shipped default
-    # covers the model, so this warning only fires for custom budgets that
-    # fall short. Left unsurfaced, the first symptom is a SIGKILL
-    # mid-unwind during an incident, with terminal writes truncated and
-    # jobs recovered later by crash reclaim instead of finalizing cleanly.
-    # Warn once at startup, with the numbers an operator needs to size the
-    # pod grace.
-    if not settings.shutdown_budget_is_sufficient:
+    # WorkerSettings.worst_case_shutdown_seconds. The shipped default (90s)
+    # covers the base model (87s), so this warning fires for custom budgets
+    # that fall short or for workers registering @actor(isolate=True) whose
+    # concurrent isolated-pool teardown pushes the default model past 90s
+    # (91s at the default 2s isolate_kill_grace).
+    worst_case = settings.worst_case_shutdown_seconds_for(
+        has_isolated_actors=has_isolated_actors,
+    )
+    if worst_case > settings.termination_grace_period:
+        isolated_close = (
+            isolated_pool_close_timeout(settings.isolate_kill_grace) if has_isolated_actors else 0.0
+        )
+        recommended_worker_grace = max(100.0, worst_case) if has_isolated_actors else worst_case
+        isolate_note = (
+            f" This worker hosts @actor(isolate=True) actors, which adds "
+            f"{isolated_close:g}s for isolated process pool teardown "
+            f"(recommended: TASKQ_TERMINATION_GRACE_PERIOD={recommended_worker_grace:g} "
+            f"and platform grace >= {max(110.0, recommended_worker_grace + 10.0):g}s)."
+            if has_isolated_actors
+            else ""
+        )
         _startup_log.warning(
             "shutdown-budget-exceeds-termination-grace",
-            worst_case_seconds=settings.worst_case_shutdown_seconds,
+            worst_case_seconds=worst_case,
             termination_grace_period=settings.termination_grace_period,
             cancellation_grace_period=settings.cancellation_grace_period,
             cleanup_grace_period=settings.cleanup_grace_period,
             close_tail_seconds=worst_case_teardown_tail(
-                isolate_kill_grace=settings.isolate_kill_grace
+                has_isolated_actors=has_isolated_actors,
+                isolate_kill_grace=settings.isolate_kill_grace,
             ),
+            has_isolated_actors=has_isolated_actors,
+            isolated_pool_close_seconds=isolated_close,
             rate_limit_cleanup_tail_seconds=RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
             remedy=(
                 "Set the pod/container termination grace to at least "
-                f"{settings.worst_case_shutdown_seconds}s (Kubernetes "
+                f"{worst_case:g}s (Kubernetes "
                 "terminationGracePeriodSeconds, Azure Container Apps "
                 "terminationGracePeriodSeconds), or lower "
-                "TASKQ_CANCELLATION_GRACE_PERIOD / TASKQ_CLEANUP_GRACE_PERIOD. "
+                "TASKQ_CANCELLATION_GRACE_PERIOD / TASKQ_CLEANUP_GRACE_PERIOD."
+                f"{isolate_note} "
                 "If this warning appeared right after an upgrade, see the "
                 "termination-grace default entry in docs/guides/upgrading.md: "
                 "a platform grace pinned to the old 75s default needs raising too."
@@ -2162,7 +2196,7 @@ async def _main(
 
     _producer_log = structlog.get_logger("taskq.worker.run.producer")
 
-    _emit_startup_warnings(settings)
+    _emit_startup_warnings(settings, has_isolated_actors=bool(isolated_specs))
 
     async with open_worker_deps(settings, connections=connections) as deps:
         # The capacity gauges read the registry the consumers fill; pointed
@@ -2432,7 +2466,9 @@ async def _main(
             if wf_execution_capable:
                 _wf_cohort_configs = _wf_execution.project_workflow_actor_configs()
                 _emit_workflow_deps_shutdown_budget_warning(
-                    settings, _wf_execution.workflow_deps_factory_count()
+                    settings,
+                    _wf_execution.workflow_deps_factory_count(),
+                    has_isolated_actors=bool(isolated_specs),
                 )
                 # the authoring face's bucket instances register into the same
                 # resolved registry the vanilla actors' collection pass fills

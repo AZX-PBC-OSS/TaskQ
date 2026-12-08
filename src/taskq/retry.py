@@ -60,6 +60,7 @@ from taskq.exceptions import (
 from taskq.obs._redact_exc import safe_repr
 
 __all__ = [
+    "BUILTIN_NON_RETRYABLE_EXCEPTIONS",
     "MAX_ATTEMPTS_SMALLINT_CEILING",
     "MAX_ENQUEUABLE_MAX_ATTEMPTS",
     "ActorConfigLike",
@@ -88,6 +89,21 @@ __all__ = [
     "safe_mark_failed_or_retry",
     "time_budget_as_interval",
 ]
+
+
+#: Built-in exception classes that are always classified non-retryable and
+#: bypass custom ``retry_classifier`` hooks across both in-process and
+#: process-isolated execution. Single source of truth shared by
+#: :meth:`RetryClassifier.classify`, :func:`decide_after_failure`, and
+#: :mod:`taskq.worker._isolate_child`.
+BUILTIN_NON_RETRYABLE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
+    PayloadValidationError,
+    ValidationError,
+    ResultTooLarge,
+    UnencodableValue,
+    IsolatedResultValidationError,
+    RateLimitCostError,
+)
 
 
 class RetryPolicy(BaseModel):
@@ -1474,42 +1490,15 @@ class RetryClassifier:
         if isinstance(exception, non_retryable_exceptions):
             return Fail(error_class=_safe_type_name(exception), retryable=False)
 
-        if isinstance(exception, PayloadValidationError):
-            return Fail(error_class="PayloadValidationError", retryable=False)
-
-        # Why: an unusable per-job cost (a cost_fn returning a non-number,
-        # nan/inf, or a negative value; or a cost past the bucket's capacity)
-        # is a property of this payload, so a re-run reproduces it exactly and
-        # waiting never makes it satisfiable. Left retryable, such a job would
-        # burn every attempt and, on a transient claim/deny path, wedge in an
-        # endless snooze loop. _safe_type_name keeps the exact subclass
-        # ("RateLimitCostError" / "RateLimitCostExceededError") as error_class
-        # for dashboards.
-        if isinstance(exception, RateLimitCostError):
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
-
-        # Why: the actor already ran to completion, the failure is the size
-        # of the value it returned, which a re-run reproduces exactly. Left
-        # retryable, a single oversized result burns every remaining attempt
-        # (re-running the actor's side effects each time) before landing in
-        # 'failed' anyway.
-        if isinstance(exception, ResultTooLarge):
-            return Fail(error_class="ResultTooLarge", retryable=False)
-
-        # Why the same contract for the encoding half: the actor already
-        # ran to completion, the value it returned is one no UTF-8 JSON
-        # encoding accepts (a lone surrogate, a non-str dict key), and a
-        # re-run reproduces it exactly. Left retryable, a single
-        # unencodable result burns every remaining attempt re-running the
-        # actor's side effects before landing in 'failed' anyway.
-        if isinstance(exception, UnencodableValue):
-            return Fail(error_class="UnencodableValue", retryable=False)
-
-        if isinstance(exception, IsolatedResultValidationError):
-            return Fail(error_class="IsolatedResultValidationError", retryable=False)
-
-        if isinstance(exception, ValidationError):
-            return Fail(error_class="PayloadValidationError", retryable=False)
+        # Built-in unconditional-Fail classes (deterministic payload, cost,
+        # encoding, or result-contract defects that retrying would reproduce).
+        if isinstance(exception, BUILTIN_NON_RETRYABLE_EXCEPTIONS):
+            error_class = (
+                "PayloadValidationError"
+                if isinstance(exception, (PayloadValidationError, ValidationError))
+                else _safe_type_name(exception)
+            )
+            return Fail(error_class=error_class, retryable=False)
 
         reportable_class = (
             exception.fail_error_class
@@ -1724,15 +1713,7 @@ def decide_after_failure(
         override = None
     elif actor_config.retry_classifier is not None and not isinstance(
         exception,
-        (
-            *actor_config.non_retryable_exceptions,
-            PayloadValidationError,
-            ValidationError,
-            ResultTooLarge,
-            UnencodableValue,
-            IsolatedResultValidationError,
-            RateLimitCostError,
-        ),
+        (*actor_config.non_retryable_exceptions, *BUILTIN_NON_RETRYABLE_EXCEPTIONS),
     ):
         try:
             override = actor_config.retry_classifier(exception, job_state.attempt)

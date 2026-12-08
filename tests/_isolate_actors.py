@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import mmap
 import os
 import signal
 import sys
@@ -12,6 +13,7 @@ from datetime import timedelta
 from pydantic import BaseModel, Field, SecretStr
 
 from taskq import (
+    RateLimitCostError,
     ReservationUnavailable,
     RetryAfter,
     RetryOverride,
@@ -19,6 +21,7 @@ from taskq import (
     Snooze,
     actor,
 )
+from taskq.worker._isolate_child import _current_rss_bytes
 
 
 class ComputeInput(BaseModel):
@@ -89,6 +92,42 @@ class PersistedHookOutput(BaseModel):
     token: SecretStr
     label: str
     internal_note: str = Field(default="default-note", exclude=True)
+
+
+class SecretInput(BaseModel):
+    token: SecretStr
+    note: str = ""
+
+
+class ExcludedFieldInput(BaseModel):
+    api_key: str = Field(exclude=True)
+    note: str = ""
+
+
+class LargeErrorInput(BaseModel):
+    message: str
+
+
+class BatchItem(BaseModel):
+    id: int
+    name: str
+
+
+class BatchInput(BaseModel):
+    items: list[BatchItem]
+
+
+class MemoryFootprintInput(BaseModel):
+    mode: str
+    size_mb: int = 0
+
+
+class MemoryFootprintOutput(BaseModel):
+    pid: int
+    rss_bytes: int
+
+
+_RETAINED_MMAPS: list[mmap.mmap] = []
 
 
 class CustomNonRetryableError(RuntimeError):
@@ -196,6 +235,12 @@ def control_and_error_isolated(payload: ControlInput) -> ComputeOutput:
     if payload.action == "pydantic_validation":
         # Trigger a pydantic ValidationError carrying a sensitive input value.
         ComputeInput.model_validate({"value": payload.secret_text})
+    if payload.action == "rate_limit_cost":
+        raise RateLimitCostError(f"invalid per-job cost: {payload.secret_text}")
+    if payload.action == "write_stderr":
+        sys.stderr.write(f"{payload.secret_text}\n")
+        sys.stderr.flush()
+        return ComputeOutput(result=1, pid=os.getpid(), label="stderr-written")
     if payload.action == "sigkill":
         if payload.secret_text:
             sys.stderr.write(f"fatal crash context: {payload.secret_text}\n")
@@ -297,6 +342,60 @@ def raising_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
 )
 def invalid_return_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
     raise RuntimeError(f"actor failure {payload.value}")
+
+
+def attempt_aware_classifier(_exc: BaseException, attempt: int) -> RetryOverride | None:
+    """Marks failures non-retryable once ``attempt >= 2`` to pin attempt forwarding."""
+    if attempt >= 2:
+        return RetryOverride(kind="non_retryable")
+    return RetryOverride(kind="transient", delay=timedelta(seconds=3))
+
+
+@actor(
+    isolate=True,
+    retry=RetryPolicy(kind="transient", max_attempts=5, base=timedelta(seconds=1), jitter=0.0),
+    retry_classifier=attempt_aware_classifier,
+)
+def attempt_aware_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
+    raise RuntimeError(f"attempt-sensitive failure {payload.value}")
+
+
+@actor(isolate=True)
+def secret_payload_isolated(payload: SecretInput) -> dict[str, object]:
+    return {"token": payload.token.get_secret_value(), "note": payload.note, "pid": os.getpid()}
+
+
+@actor(isolate=True)
+def excluded_field_payload_isolated(payload: ExcludedFieldInput) -> dict[str, object]:
+    return {"api_key": payload.api_key, "note": payload.note, "pid": os.getpid()}
+
+
+@actor(isolate=True)
+def large_error_isolated(payload: LargeErrorInput) -> None:
+    raise ValueError(payload.message)
+
+
+@actor(isolate=True)
+def batch_payload_isolated(payload: BatchInput) -> dict[str, object]:
+    return {"count": len(payload.items)}
+
+
+@actor(isolate=True)
+def memory_footprint_isolated(payload: MemoryFootprintInput) -> MemoryFootprintOutput:
+    size_bytes = payload.size_mb * 1024 * 1024
+    if payload.mode == "transient" and size_bytes > 0:
+        mapping = mmap.mmap(-1, size_bytes)
+        try:
+            for offset in range(0, size_bytes, 4096):
+                mapping[offset] = 1
+        finally:
+            mapping.close()
+    elif payload.mode == "retain" and size_bytes > 0:
+        mapping = mmap.mmap(-1, size_bytes)
+        for offset in range(0, size_bytes, 4096):
+            mapping[offset] = 1
+        _RETAINED_MMAPS.append(mapping)
+    return MemoryFootprintOutput(pid=os.getpid(), rss_bytes=_current_rss_bytes())
 
 
 def _unbound_target(payload: ComputeInput) -> ComputeOutput:

@@ -8,7 +8,9 @@ via ``pass_fds`` for length-prefixed ``orjson`` JSON framing.
 
 Invariants:
 - Zero ``pickle``, zero ``fork`` (never triggers ``_forkguard``), zero ``asyncpg`` imports.
-- Bounded non-blocking ring-buffer draining for ``stdout`` and ``stderr`` (8 KiB).
+- Non-blocking pipe draining for ``stdout`` (discarded to prevent pipe-buffer
+  deadlock) and bounded per-task ring-buffer draining for ``stderr`` (8 KiB,
+  cleared before each task for truthful crash diagnostics).
 - Strict inbound frame size cap enforced before reading frame body.
 - Strict ``(slot_id, generation, request_id)`` fencing on every response.
 - Single-slot fault isolation: timeout, forced cancellation, crash, or protocol
@@ -30,13 +32,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 from uuid import UUID
 
 import structlog
 from pydantic import TypeAdapter, ValidationError
 
-from taskq._close import CLOSE_TIMEOUT_SECS, isolated_pool_close_timeout
+from taskq._close import isolated_pool_close_timeout
 from taskq._ids import new_uuid
 from taskq._json import dumps as _json_dumps
 from taskq._json import loads as _json_loads
@@ -47,7 +49,6 @@ from taskq.exceptions import (
     IsolatedProcessCrashedError,
     IsolatedResultValidationError,
     ReservationUnavailable,
-    ResultTooLarge,
     RetryAfter,
     Snooze,
 )
@@ -64,6 +65,7 @@ from taskq.obs._redact_exc import mask_credentials
 from taskq.retry import RetryKind, RetryOverride
 from taskq.worker._isolate_child import (
     FRAME_HEADER_STRUCT,
+    MAX_HEADER_FRAME_BYTES,
     actor_declaration_fingerprint,
     resolve_isolated_actor_ref,
 )
@@ -84,7 +86,6 @@ __all__ = [
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 _RING_BUFFER_CAPACITY: Final[int] = 8192
-_MAX_HEADER_FRAME_BYTES: Final[int] = 1_048_576
 _STDERR_FLUSH_WAIT_SECS: Final[float] = 0.2
 _PIPE_CLOSE_WAIT_SECS: Final[float] = 0.5
 _RESPAWN_BACKOFF_INITIAL_SECS: Final[float] = 0.1
@@ -187,7 +188,6 @@ class _WorkerSlot:
     writer: asyncio.StreamWriter | None = None
     stdout_task: asyncio.Task[None] | None = None
     stderr_task: asyncio.Task[None] | None = None
-    stdout_ring: _BoundedByteRing = field(default_factory=_BoundedByteRing)
     stderr_ring: _BoundedByteRing = field(default_factory=_BoundedByteRing)
     tasks_completed: int = 0
     consecutive_failures: int = 0
@@ -285,17 +285,23 @@ class _SendState:
     in_flight: bool = False
 
 
+def _is_exact_int(value: object, expected: int) -> bool:
+    """Compare integer fence fields without accepting ``bool`` (subclass of ``int``)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
 async def _drain_stream(
     stream: asyncio.StreamReader | None,
-    ring: _BoundedByteRing,
+    ring: _BoundedByteRing | None,
     *,
     slot_id: int,
     stream_name: Literal["stdout", "stderr"],
 ) -> None:
-    """Continuously drain a child stdout/stderr stream into a bounded ring buffer.
+    """Continuously drain a child stdout/stderr stream.
 
-    Stdout is drained purely to keep OS pipe backpressure from stalling a
-    chatty child; stderr is retained in the ring for crash diagnostics.
+    ``stdout`` is drained with ``ring=None`` purely to prevent OS pipe-buffer
+    backpressure from deadlocking a chatty child; ``stderr`` is retained in a
+    bounded per-task ring buffer for crash diagnostics.
     """
     if stream is None:
         return
@@ -304,22 +310,15 @@ async def _drain_stream(
             chunk = await stream.read(4096)
             if not chunk:
                 return
-            ring.append(chunk)
+            if ring is not None:
+                ring.append(chunk)
     except asyncio.CancelledError:
         raise
     except (BrokenPipeError, ConnectionResetError, EOFError):
         return
-    except OSError as exc:
-        if exc.errno in _CLOSED_PIPE_ERRNOS:
-            return
-        logger.warning(
-            "isolated-stream-drain-failed",
-            slot_id=slot_id,
-            stream=stream_name,
-            error_type=type(exc).__name__,
-            error=mask_credentials(str(exc)),
-        )
     except Exception as exc:
+        if isinstance(exc, OSError) and exc.errno in _CLOSED_PIPE_ERRNOS:
+            return
         logger.warning(
             "isolated-stream-drain-failed",
             slot_id=slot_id,
@@ -336,14 +335,18 @@ def _close_fd_quiet(fd: int | None) -> None:
         os.close(fd)
 
 
-async def _close_slot_pipes(slot: _WorkerSlot) -> None:
+async def _close_slot_pipes(slot: _WorkerSlot, *, wait_budget: float | None = None) -> None:
     """Close parent pipe transports cleanly without leaking FDs."""
+    budget = (
+        _PIPE_CLOSE_WAIT_SECS if wait_budget is None else min(_PIPE_CLOSE_WAIT_SECS, wait_budget)
+    )
     writer = slot.writer
     slot.writer = None
     if writer is not None:
         with contextlib.suppress(Exception):
             writer.close()
-            await asyncio.wait_for(writer.wait_closed(), timeout=_PIPE_CLOSE_WAIT_SECS)
+            if budget > 0.0:
+                await asyncio.wait_for(writer.wait_closed(), timeout=budget)
     read_transport = slot.read_transport
     slot.read_transport = None
     slot.reader = None
@@ -352,7 +355,12 @@ async def _close_slot_pipes(slot: _WorkerSlot) -> None:
             read_transport.close()
 
 
-async def _stop_drain_tasks(slot: _WorkerSlot, *, settle_stderr: bool = False) -> None:
+async def _stop_drain_tasks(
+    slot: _WorkerSlot,
+    *,
+    settle_stderr: bool = False,
+    wait_budget: float | None = None,
+) -> None:
     """Cancel and reap stdout/stderr drain tasks for *slot*."""
     tasks: list[asyncio.Task[None]] = []
     if settle_stderr and slot.stderr_task is not None and not slot.stderr_task.done():
@@ -365,8 +373,16 @@ async def _stop_drain_tasks(slot: _WorkerSlot, *, settle_stderr: bool = False) -
             tasks.append(task)
     slot.stdout_task = None
     slot.stderr_task = None
-    if tasks:
+    if not tasks:
+        return
+    if wait_budget is None:
         await cancel_and_reap_tasks(tasks)
+        return
+    for task in tasks:
+        task.cancel()
+    if wait_budget > 0.0:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(cancel_and_reap_tasks(tasks), timeout=wait_budget)
 
 
 def _send_pgid_signal(pgid: int | None, sig: signal.Signals) -> None:
@@ -407,7 +423,7 @@ class IsolatedProcessPool:
         self._max_memory_mb = settings.isolate_max_memory_mb
         self._startup_timeout = settings.isolate_startup_timeout
         self._kill_grace = settings.isolate_kill_grace
-        self._max_header_frame_bytes = _MAX_HEADER_FRAME_BYTES
+        self._max_header_frame_bytes = MAX_HEADER_FRAME_BYTES
         self._slots: list[_WorkerSlot] = [_WorkerSlot(slot_id=i) for i in range(self._pool_size)]
         self._idle_slots: asyncio.Queue[_WorkerSlot | None] = asyncio.Queue()
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -480,7 +496,6 @@ class IsolatedProcessPool:
         slot.generation += 1
         generation = slot.generation
         slot.tasks_completed = 0
-        slot.stdout_ring.clear()
         slot.stderr_ring.clear()
         slot.state = "starting"
 
@@ -558,9 +573,7 @@ class IsolatedProcessPool:
             slot.read_transport = read_transport
             slot.writer = writer
             slot.stdout_task = asyncio.create_task(
-                _drain_stream(
-                    proc.stdout, slot.stdout_ring, slot_id=slot.slot_id, stream_name="stdout"
-                ),
+                _drain_stream(proc.stdout, None, slot_id=slot.slot_id, stream_name="stdout"),
                 name=f"isolate-stdout-{slot.slot_id}-{generation}",
             )
             slot.stderr_task = asyncio.create_task(
@@ -593,7 +606,6 @@ class IsolatedProcessPool:
                 "log_events_level": self._settings.log_events_level,
                 "exception_redaction_enabled": self._settings.exception_redaction_enabled,
                 "exception_message_max_chars": self._settings.exception_message_max_chars,
-                "result_max_bytes": self._settings.result_max_bytes,
             }
             await asyncio.wait_for(
                 self._handshake_locked(slot, init_payload, request_id=request_id),
@@ -632,15 +644,15 @@ class IsolatedProcessPool:
         if op != "ready":
             raise RuntimeError(f"isolated worker slot {slot.slot_id} expected 'ready', got {op!r}")
         if (
-            msg.get("slot_id") != slot.slot_id
-            or msg.get("generation") != slot.generation
+            not _is_exact_int(msg.get("slot_id"), slot.slot_id)
+            or not _is_exact_int(msg.get("generation"), slot.generation)
             or msg.get("request_id") != request_id
         ):
             raise RuntimeError(
                 f"isolated worker slot {slot.slot_id} ready handshake fence mismatch"
             )
         expected_pid = slot.proc.pid if slot.proc is not None else None
-        if expected_pid is not None and msg.get("pid") != expected_pid:
+        if expected_pid is not None and not _is_exact_int(msg.get("pid"), expected_pid):
             raise RuntimeError(
                 f"isolated worker slot {slot.slot_id} pid mismatch: "
                 f"expected {expected_pid}, got {msg.get('pid')!r}"
@@ -870,6 +882,23 @@ class IsolatedProcessPool:
             raise IsolatedPoolUnavailableError("isolated process pool is closed")
         t0 = time.monotonic()
         deadline = t0 + self._startup_timeout
+
+        def _raise_acquire_timeout(cause: TimeoutError | None = None) -> NoReturn:
+            elapsed = time.monotonic() - t0
+            record_isolate_slot_wait(elapsed)
+            logger.warning(
+                "isolated-slot-acquire-timeout",
+                wait_seconds=round(elapsed, 3),
+                timeout=self._startup_timeout,
+                slot_states=dict(self.slot_state_counts()),
+            )
+            err = IsolatedPoolUnavailableError(
+                f"no healthy isolated worker slot became available within {self._startup_timeout}s"
+            )
+            if cause is not None:
+                raise err from cause
+            raise err
+
         while True:
             if self._closed:
                 record_isolate_slot_wait(time.monotonic() - t0)
@@ -884,33 +913,11 @@ class IsolatedProcessPool:
                 return slot
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                elapsed = time.monotonic() - t0
-                record_isolate_slot_wait(elapsed)
-                logger.warning(
-                    "isolated-slot-acquire-timeout",
-                    wait_seconds=round(elapsed, 3),
-                    timeout=self._startup_timeout,
-                    slot_states=dict(self.slot_state_counts()),
-                )
-                raise IsolatedPoolUnavailableError(
-                    f"no healthy isolated worker slot became available within "
-                    f"{self._startup_timeout}s"
-                )
+                _raise_acquire_timeout()
             try:
                 slot = await asyncio.wait_for(self._idle_slots.get(), timeout=remaining)
             except TimeoutError as exc:
-                elapsed = time.monotonic() - t0
-                record_isolate_slot_wait(elapsed)
-                logger.warning(
-                    "isolated-slot-acquire-timeout",
-                    wait_seconds=round(elapsed, 3),
-                    timeout=self._startup_timeout,
-                    slot_states=dict(self.slot_state_counts()),
-                )
-                raise IsolatedPoolUnavailableError(
-                    f"no healthy isolated worker slot became available within "
-                    f"{self._startup_timeout}s"
-                ) from exc
+                _raise_acquire_timeout(exc)
             if slot is None or self._closed:
                 record_isolate_slot_wait(time.monotonic() - t0)
                 raise IsolatedPoolUnavailableError("isolated process pool is closed")
@@ -965,6 +972,69 @@ class IsolatedProcessPool:
         )
         record_isolate_process_crash(signal=signal_label)
 
+    async def _fail_presend_slot(
+        self,
+        slot: _WorkerSlot,
+        *,
+        job_id: UUID,
+        actor_name: str,
+        reason: str,
+        message: str,
+        reap: bool = True,
+        cause: Exception | None = None,
+    ) -> NoReturn:
+        """Reap (when needed), account for consecutive failure, schedule respawn, and raise."""
+        if reap:
+            async with slot.lock:
+                await self._reap_and_report_presend_death_locked(
+                    slot,
+                    job_id=job_id,
+                    actor_name=actor_name,
+                    reason=reason,
+                )
+        slot.consecutive_failures += 1
+        self._schedule_respawn(slot, with_backoff=True)
+        err = IsolatedPoolUnavailableError(message)
+        if cause is not None:
+            raise err from cause
+        raise err
+
+    async def _recover_presend_slot_once(
+        self,
+        slot: _WorkerSlot,
+        *,
+        job_id: UUID,
+        actor_name: str,
+        reason: str,
+        send_state: _SendState,
+    ) -> None:
+        """Reap a dead pre-send slot and respawn one replacement before sending ``exec``."""
+        try:
+            async with slot.lock:
+                await self._reap_and_report_presend_death_locked(
+                    slot,
+                    job_id=job_id,
+                    actor_name=actor_name,
+                    reason=reason,
+                )
+                # Pre-delivery invariant: the prior child never received the
+                # request, so clear in_flight before spawning; a cancellation
+                # landing during or after spawn treats the slot as unstarted
+                # rather than killing a clean replacement child.
+                send_state.in_flight = False
+                await self._spawn_slot_locked(slot)
+                slot.state = "busy"
+        except Exception as exc:
+            await self._fail_presend_slot(
+                slot,
+                job_id=job_id,
+                actor_name=actor_name,
+                reason=reason,
+                message=f"isolated worker slot {slot.slot_id} could not respawn before send: {exc}",
+                reap=False,
+                cause=exc,
+            )
+
     async def _prepare_slot_and_send(
         self,
         slot: _WorkerSlot,
@@ -986,33 +1056,20 @@ class IsolatedProcessPool:
             )
             if dead_before_send:
                 if attempt_send > 0:
-                    async with slot.lock:
-                        await self._reap_and_report_presend_death_locked(
-                            slot,
-                            job_id=job_id,
-                            actor_name=actor_name,
-                            reason="dead_before_send",
-                        )
-                    self._schedule_respawn(slot, with_backoff=True)
-                    raise IsolatedPoolUnavailableError(
-                        f"isolated worker slot {slot.slot_id} failed pre-send recovery"
+                    await self._fail_presend_slot(
+                        slot,
+                        job_id=job_id,
+                        actor_name=actor_name,
+                        reason="dead_before_send",
+                        message=f"isolated worker slot {slot.slot_id} failed pre-send recovery",
                     )
-                try:
-                    async with slot.lock:
-                        await self._reap_and_report_presend_death_locked(
-                            slot,
-                            job_id=job_id,
-                            actor_name=actor_name,
-                            reason="dead_before_send",
-                        )
-                        await self._spawn_slot_locked(slot)
-                        slot.state = "busy"
-                except Exception as exc:
-                    slot.consecutive_failures += 1
-                    self._schedule_respawn(slot, with_backoff=True)
-                    raise IsolatedPoolUnavailableError(
-                        f"isolated worker slot {slot.slot_id} could not respawn before send: {exc}"
-                    ) from exc
+                await self._recover_presend_slot_once(
+                    slot,
+                    job_id=job_id,
+                    actor_name=actor_name,
+                    reason="dead_before_send",
+                    send_state=send_state,
+                )
 
             request_id = str(new_uuid())
             exec_msg: dict[str, object] = {
@@ -1026,43 +1083,30 @@ class IsolatedProcessPool:
                 "payload_json": payload_json,
                 "result_max_bytes": result_max_bytes,
             }
+            # Clear prior task stderr so any crash diagnostic reflects only this task.
+            slot.stderr_ring.clear()
             try:
                 await self._write_frame(slot, exec_msg, send_state=send_state)
                 return request_id
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 if attempt_send == 0:
                     # Pipe broke before the child received the request: reap & respawn once.
-                    try:
-                        async with slot.lock:
-                            await self._reap_and_report_presend_death_locked(
-                                slot,
-                                job_id=job_id,
-                                actor_name=actor_name,
-                                reason="write_failed",
-                            )
-                            send_state.in_flight = False
-                            await self._spawn_slot_locked(slot)
-                            slot.state = "busy"
-                    except Exception as respawn_exc:
-                        slot.consecutive_failures += 1
-                        self._schedule_respawn(slot, with_backoff=True)
-                        raise IsolatedPoolUnavailableError(
-                            f"isolated worker slot {slot.slot_id} pre-send respawn failed: "
-                            f"{respawn_exc}"
-                        ) from respawn_exc
-                    continue
-                async with slot.lock:
-                    await self._reap_and_report_presend_death_locked(
+                    await self._recover_presend_slot_once(
                         slot,
                         job_id=job_id,
                         actor_name=actor_name,
                         reason="write_failed",
+                        send_state=send_state,
                     )
-                slot.consecutive_failures += 1
-                self._schedule_respawn(slot, with_backoff=True)
-                raise IsolatedPoolUnavailableError(
-                    f"isolated worker slot {slot.slot_id} failed to write exec frame: {exc}"
-                ) from exc
+                    continue
+                await self._fail_presend_slot(
+                    slot,
+                    job_id=job_id,
+                    actor_name=actor_name,
+                    reason="write_failed",
+                    message=f"isolated worker slot {slot.slot_id} failed to write exec frame: {exc}",
+                    cause=exc,
+                )
         raise AssertionError("unreachable")
 
     def _finish_healthy_slot(self, slot: _WorkerSlot, *, rss_bytes: int | None) -> None:
@@ -1142,8 +1186,8 @@ class IsolatedProcessPool:
             )
             # Strict (slot_id, generation, request_id) fencing.
             if (
-                msg.get("slot_id") != slot.slot_id
-                or msg.get("generation") != slot.generation
+                not _is_exact_int(msg.get("slot_id"), slot.slot_id)
+                or not _is_exact_int(msg.get("generation"), slot.generation)
                 or msg.get("request_id") != request_id
             ):
                 raise _ProtocolViolationError(
@@ -1152,11 +1196,7 @@ class IsolatedProcessPool:
                     f"{request_id}), got ({msg.get('slot_id')!r}, {msg.get('generation')!r}, "
                     f"{msg.get('request_id')!r})",
                 )
-            parsed_outcome = self._parse_response_frame(
-                msg,
-                result_bytes=result_bytes,
-                result_max_bytes=result_max_bytes,
-            )
+            parsed_outcome = self._parse_response_frame(msg, result_bytes=result_bytes)
             rss_raw = msg.get("rss_bytes")
             rss_bytes = (
                 rss_raw if isinstance(rss_raw, int) and not isinstance(rss_raw, bool) else None
@@ -1303,7 +1343,6 @@ class IsolatedProcessPool:
         msg: dict[str, object],
         *,
         result_bytes: bytes | None = None,
-        result_max_bytes: int,
     ) -> _PreEncodedResult | BaseException:
         """Validate and translate a fenced response frame into result or exception."""
         op = msg.get("op")
@@ -1325,10 +1364,6 @@ class IsolatedProcessPool:
                     "protocol_error",
                     f"result attachment length mismatch: expected {raw_len}, "
                     f"got {len(result_bytes) if result_bytes is not None else None}",
-                )
-            if len(result_bytes) > result_max_bytes:
-                return ResultTooLarge(
-                    f"result size {len(result_bytes)} bytes exceeds {result_max_bytes} byte cap"
                 )
             return _PreEncodedResult(result_bytes=result_bytes, typed_result=None)
 
@@ -1446,23 +1481,40 @@ class IsolatedProcessPool:
         raise _ProtocolViolationError("protocol_error", f"unknown response op: {op!r}")
 
     async def close(self) -> None:
-        """Close all worker slots concurrently within a single bounded teardown budget."""
+        """Close all worker slots concurrently within one monotonic teardown envelope."""
         async with self._close_lock:
             if self._closed:
                 return
             self._closed = True
             clear_isolate_pool_source(self)
             # Wake any waiter parked on _idle_slots.get().
-            for _ in range(self._pool_size + 4):
+            for _ in range(max(self._pool_size, self._settings.max_concurrency) + 4):
                 self._idle_slots.put_nowait(None)
+
+            loop = asyncio.get_running_loop()
+            close_budget = isolated_pool_close_timeout(self._kill_grace)
+            deadline = loop.time() + close_budget
+
+            def _remaining() -> float:
+                return max(0.0, deadline - loop.time())
 
             bg_tasks = list(self._background_tasks)
             self._background_tasks.clear()
             if bg_tasks:
-                await cancel_and_reap_tasks(bg_tasks)
+                for task in bg_tasks:
+                    task.cancel()
+                bg_wait = _remaining()
+                if bg_wait > 0.0:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(cancel_and_reap_tasks(bg_tasks), timeout=bg_wait)
 
-            close_budget = isolated_pool_close_timeout(self._kill_grace, CLOSE_TIMEOUT_SECS)
             failed_slots: list[int] = []
+            # Reserve a bounded slice of the single close envelope for fallback
+            # SIGKILL reap + pipe/drain-task cleanup so total close wall time
+            # never exceeds `close_budget` while still honoring the full
+            # configured `self._kill_grace`.
+            fallback_reserve = min(_CLOSE_FALLBACK_REAP_TIMEOUT_SECS, close_budget * 0.5)
+            phase1_budget = min(_remaining(), max(0.0, close_budget - fallback_reserve))
 
             async def _close_one(slot: _WorkerSlot) -> None:
                 async with slot.lock:
@@ -1477,25 +1529,32 @@ class IsolatedProcessPool:
             async def _force_cleanup_one(slot: _WorkerSlot) -> None:
                 proc = slot.proc
                 pgid = slot.pgid
+                reaped = proc is None or proc.returncode is not None
                 try:
                     if proc is not None and proc.returncode is None:
-                        await asyncio.wait_for(
-                            proc.wait(), timeout=_CLOSE_FALLBACK_REAP_TIMEOUT_SECS
+                        wait_slice = _remaining()
+                        if wait_slice > 0.0:
+                            await asyncio.wait_for(proc.wait(), timeout=wait_slice)
+                        reaped = proc.returncode is not None
+                    if not reaped:
+                        raise TimeoutError(
+                            f"isolated slot {slot.slot_id} did not exit within close envelope"
                         )
                 finally:
-                    if pgid is not None:
-                        unregister_isolated_pgid(pgid)
-                    await _close_slot_pipes(slot)
-                    await _stop_drain_tasks(slot)
-                    slot.proc = None
-                    slot.pgid = None
+                    if proc is None or proc.returncode is not None:
+                        if pgid is not None:
+                            unregister_isolated_pgid(pgid)
+                        slot.proc = None
+                        slot.pgid = None
+                    await _close_slot_pipes(slot, wait_budget=_remaining())
+                    await _stop_drain_tasks(slot, wait_budget=_remaining())
 
             try:
                 results = await asyncio.wait_for(
                     asyncio.gather(
                         *(_close_one(slot) for slot in self._slots), return_exceptions=True
                     ),
-                    timeout=close_budget,
+                    timeout=phase1_budget,
                 )
                 for slot, result in zip(self._slots, results, strict=True):
                     if isinstance(result, BaseException):
@@ -1515,25 +1574,42 @@ class IsolatedProcessPool:
                 for slot in self._slots:
                     slot.state = "closed"
                     _send_pgid_signal(slot.pgid, signal.SIGKILL)
-                fallback_results = await asyncio.gather(
-                    *(_force_cleanup_one(slot) for slot in self._slots),
-                    return_exceptions=True,
-                )
-                for slot, result in zip(self._slots, fallback_results, strict=True):
-                    if isinstance(result, BaseException):
-                        failed_slots.append(slot.slot_id)
-                        logger.error(
-                            "isolated-pool-slot-close-failed",
-                            slot_id=slot.slot_id,
-                            error_type=type(result).__name__,
-                            error=mask_credentials(str(result)),
+                fallback_budget = _remaining()
+                if fallback_budget > 0.0:
+                    try:
+                        fallback_results = await asyncio.wait_for(
+                            asyncio.gather(
+                                *(_force_cleanup_one(slot) for slot in self._slots),
+                                return_exceptions=True,
+                            ),
+                            timeout=fallback_budget,
                         )
+                    except TimeoutError:
+                        for slot in self._slots:
+                            if slot.proc is not None and slot.proc.returncode is None:
+                                failed_slots.append(slot.slot_id)
+                    else:
+                        for slot, result in zip(self._slots, fallback_results, strict=True):
+                            if isinstance(result, BaseException):
+                                failed_slots.append(slot.slot_id)
+                                logger.error(
+                                    "isolated-pool-slot-close-failed",
+                                    slot_id=slot.slot_id,
+                                    error_type=type(result).__name__,
+                                    error=mask_credentials(str(result)),
+                                )
+                else:
+                    for slot in self._slots:
+                        if slot.proc is not None and slot.proc.returncode is None:
+                            failed_slots.append(slot.slot_id)
+                        await _close_slot_pipes(slot, wait_budget=0.0)
+                        await _stop_drain_tasks(slot, wait_budget=0.0)
 
             if failed_slots:
                 logger.warning(
                     "isolated-pool-close-degraded",
                     pool_size=self._pool_size,
-                    failed_slots=failed_slots,
+                    failed_slots=sorted(set(failed_slots)),
                 )
             else:
                 logger.info("isolated-pool-closed", pool_size=self._pool_size)

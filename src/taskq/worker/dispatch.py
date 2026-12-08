@@ -35,6 +35,7 @@ from taskq._di.scopes import (
     ThreadScope,
     build_actor_scope,
 )
+from taskq._json import dumps_str as _json_dumps_str
 from taskq._shield import (
     _log_detached_failure,  # pyright: ignore[reportPrivateUsage]  # Why: the shared detached-shield-outcome retriever; _run_sync_actor_tracked's thread task is a detached inner exactly like a terminal write (see that helper's docstring).
 )
@@ -820,7 +821,10 @@ async def dispatch_one_job(
                                         f"isolated actor {actor_ref.name!r} cannot be dispatched: "
                                         "deps.isolated_pool is None"
                                     )
-                                payload_json = ctx_arg.payload.model_dump_json()
+                                # Serialize the stored JSON-safe job_row.payload rather than
+                                # ctx_arg.payload.model_dump_json() so SecretStr values are
+                                # not masked and required Field(exclude=True) fields survive.
+                                payload_json = _json_dumps_str(job_row.payload)
 
                                 def _attach_reap(reap_task: asyncio.Task[object]) -> None:
                                     ctx_arg._set_sync_actor_task(reap_task)  # pyright: ignore[reportPrivateUsage]  # Why: attach the bounded kill-and-reap task so exit-proof hold invariants cover mid-reap interruption.

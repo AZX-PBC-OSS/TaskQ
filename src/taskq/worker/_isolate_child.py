@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import contextlib
 import ctypes
+import functools
 import hashlib
 import importlib
 import os
@@ -36,12 +37,10 @@ from taskq._json import loads as _json_loads
 from taskq.actor import ActorRef
 from taskq.exceptions import (
     PayloadValidationError,
-    RateLimitCostError,
     ReservationUnavailable,
     ResultTooLarge,
     RetryAfter,
     Snooze,
-    UnencodableValue,
 )
 from taskq.obs._redact_exc import (
     render_exception,
@@ -51,26 +50,159 @@ from taskq.obs._redact_exc import (
     set_exception_redaction_enabled,
 )
 from taskq.obs._structlog import setup_logging
-from taskq.retry import _override_shape_error
+from taskq.retry import BUILTIN_NON_RETRYABLE_EXCEPTIONS, _override_shape_error
 
 __all__ = [
     "FRAME_HEADER_STRUCT",
+    "MAX_HEADER_FRAME_BYTES",
     "actor_declaration_fingerprint",
     "main",
     "resolve_isolated_actor_ref",
 ]
 
 FRAME_HEADER_STRUCT: Final[struct.Struct] = struct.Struct(">I")
+MAX_HEADER_FRAME_BYTES: Final[int] = 1_048_576  # 1 MiB shared cap on child->parent header frames
 _MAX_INBOUND_FRAME_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB hard cap on parent->child frames
 _LINUX_PR_SET_PDEATHSIG: Final[int] = 1
+_TRUNCATED_SUFFIX: Final[str] = "... [truncated]"
+_MACH_TASK_BASIC_INFO: Final[int] = 20
 
-_BUILTIN_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
-    PayloadValidationError,
-    ValidationError,
-    ResultTooLarge,
-    UnencodableValue,
-    RateLimitCostError,
-)
+
+class _DarwinTimeValue(ctypes.Structure):
+    _fields_ = [("seconds", ctypes.c_int32), ("microseconds", ctypes.c_int32)]
+
+
+class _DarwinMachTaskBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64),
+        ("resident_size", ctypes.c_uint64),
+        ("resident_size_max", ctypes.c_uint64),
+        ("user_time", _DarwinTimeValue),
+        ("system_time", _DarwinTimeValue),
+        ("policy", ctypes.c_int32),
+        ("suspend_count", ctypes.c_int32),
+    ]
+
+
+def _is_exact_int(value: object, expected: int) -> bool:
+    """Compare integer fence fields without accepting ``bool`` (subclass of ``int``)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+@functools.cache
+def _darwin_libsystem() -> ctypes.CDLL | None:
+    """Lazily load and configure ``libSystem.B.dylib`` for macOS current-RSS queries."""
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.mach_task_self.restype = ctypes.c_uint32
+        lib.task_info.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.task_info.restype = ctypes.c_int32
+    except (OSError, AttributeError):
+        return None
+    return lib
+
+
+def _darwin_current_rss_bytes() -> int | None:
+    """Query current resident set size (``resident_size``) via Mach ``task_info``."""
+    lib = _darwin_libsystem()
+    if lib is None:
+        return None
+    info = _DarwinMachTaskBasicInfo()
+    count = ctypes.c_uint32(ctypes.sizeof(info) // ctypes.sizeof(ctypes.c_uint32))
+    kr = lib.task_info(
+        lib.mach_task_self(),
+        _MACH_TASK_BASIC_INFO,
+        ctypes.byref(info),
+        ctypes.byref(count),
+    )
+    if kr != 0:
+        return None
+    return int(info.resident_size)
+
+
+def _fit_json_string(value: str, max_encoded_extra_bytes: int) -> str:
+    """Truncate *value* so its JSON-encoded content fits within *max_encoded_extra_bytes*.
+
+    Accounts for UTF-8 encoding and JSON string escaping expansion (e.g. newlines,
+    quotes, control chars) by measuring ``len(_json_dumps(candidate)) - 2`` (excluding
+    the surrounding quotes) via binary search over character prefixes.
+    """
+    if max_encoded_extra_bytes <= 0:
+        return ""
+    if len(_json_dumps(value)) - 2 <= max_encoded_extra_bytes:
+        return value
+    suffix = _TRUNCATED_SUFFIX
+    suffix_extra = len(_json_dumps(suffix)) - 2
+    if max_encoded_extra_bytes <= suffix_extra:
+        return suffix[:max_encoded_extra_bytes]
+    lo = 0
+    hi = len(value)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_json_dumps(value[:mid] + suffix)) - 2 <= max_encoded_extra_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return value[:lo] + suffix
+
+
+def _bound_error_frame(
+    frame: dict[str, object],
+    *,
+    max_frame_bytes: int = MAX_HEADER_FRAME_BYTES,
+) -> dict[str, object]:
+    """Guarantee that serializing an ``error`` or ``init_error`` frame fits within *max_frame_bytes*."""
+    if len(_json_dumps(frame)) <= max_frame_bytes:
+        return frame
+
+    bounded = dict(frame)
+    has_msg = isinstance(bounded.get("error_message"), str)
+    has_tb = isinstance(bounded.get("error_traceback"), str)
+    msg_raw = cast("str", bounded["error_message"]) if has_msg else ""
+    tb_raw = cast("str", bounded["error_traceback"]) if has_tb else ""
+
+    skeleton = dict(bounded)
+    if has_msg:
+        skeleton["error_message"] = ""
+    if has_tb:
+        skeleton["error_traceback"] = ""
+
+    # If a diagnostic classifier_warning alone bloats the skeleton, trim its text first.
+    if len(_json_dumps(skeleton)) > max_frame_bytes and isinstance(
+        skeleton.get("classifier_warning"), dict
+    ):
+        warning = dict(cast("dict[str, object]", skeleton["classifier_warning"]))
+        for key in ("error", "detail"):
+            if isinstance(warning.get(key), str):
+                warning[key] = _fit_json_string(cast("str", warning[key]), 1024)
+        skeleton["classifier_warning"] = warning
+        bounded["classifier_warning"] = warning
+
+    base_len = len(_json_dumps(skeleton))
+    available = max(0, max_frame_bytes - base_len)
+
+    if has_msg and has_tb:
+        msg_extra = len(_json_dumps(msg_raw)) - 2
+        tb_extra = len(_json_dumps(tb_raw)) - 2
+        # Keep up to 25% of available bytes for the message (or more when traceback is small),
+        # giving all remaining capacity to the traceback.
+        msg_budget = min(msg_extra, max(available // 4, available - tb_extra))
+        msg_fitted = _fit_json_string(msg_raw, msg_budget)
+        actual_msg_extra = len(_json_dumps(msg_fitted)) - 2
+        tb_fitted = _fit_json_string(tb_raw, max(0, available - actual_msg_extra))
+        bounded["error_message"] = msg_fitted
+        bounded["error_traceback"] = tb_fitted
+    elif has_msg:
+        bounded["error_message"] = _fit_json_string(msg_raw, available)
+    elif has_tb:
+        bounded["error_traceback"] = _fit_json_string(tb_raw, available)
+
+    return bounded
 
 
 def _arm_parent_death_signal(expected_ppid: int) -> None:
@@ -256,7 +388,14 @@ def _write_frame(
 
 
 def _current_rss_bytes() -> int:
-    """Best-effort current process resident set size (RSS) in bytes."""
+    """Return current process resident set size (RSS) in bytes.
+
+    Reads ``/proc/self/statm`` on Linux and Mach ``task_info(MACH_TASK_BASIC_INFO)``
+    ``resident_size`` on macOS so transient allocations that are released back to
+    the OS do not trigger repeated recycles. Falls back to ``resource.getrusage``
+    ``ru_maxrss`` (monotonic peak RSS) only when neither OS current-RSS source is
+    available.
+    """
     if sys.platform.startswith("linux"):
         try:
             with open("/proc/self/statm", encoding="ascii") as statm:
@@ -265,6 +404,10 @@ def _current_rss_bytes() -> int:
                 return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
         except (OSError, ValueError):
             pass
+    elif sys.platform == "darwin":
+        rss = _darwin_current_rss_bytes()
+        if rss is not None:
+            return rss
     usage = resource.getrusage(resource.RUSAGE_SELF)
     if sys.platform == "darwin":
         return int(usage.ru_maxrss)
@@ -340,7 +483,9 @@ def _handle_init(
     """Process the ``init`` handshake, preloading and verifying all isolated actors."""
     if msg.get("op") != "init":
         raise ValueError(f"expected 'init' frame, got {msg.get('op')!r}")
-    if msg.get("slot_id") != slot_id or msg.get("generation") != generation:
+    if not _is_exact_int(msg.get("slot_id"), slot_id) or not _is_exact_int(
+        msg.get("generation"), generation
+    ):
         raise ValueError(
             f"init fence mismatch: expected ({slot_id}, {generation}), "
             f"got ({msg.get('slot_id')!r}, {msg.get('generation')!r})"
@@ -414,7 +559,9 @@ def _handle_exec(
     generation: int,
 ) -> tuple[dict[str, object], bytes | None]:
     """Execute one isolated sync actor invocation and build ``(header, raw_result_bytes)``."""
-    if msg.get("slot_id") != slot_id or msg.get("generation") != generation:
+    if not _is_exact_int(msg.get("slot_id"), slot_id) or not _is_exact_int(
+        msg.get("generation"), generation
+    ):
         raise ValueError(
             f"exec fence mismatch: expected ({slot_id}, {generation}), "
             f"got ({msg.get('slot_id')!r}, {msg.get('generation')!r})"
@@ -519,7 +666,7 @@ def _handle_exec(
             elif exc.code is not None:
                 exit_code = str(exc.code)
         is_non_retryable = isinstance(
-            exc, (*actor_ref.non_retryable_exceptions, *_BUILTIN_NON_RETRYABLE)
+            exc, (*actor_ref.non_retryable_exceptions, *BUILTIN_NON_RETRYABLE_EXCEPTIONS)
         )
         remote_error_class = safe_type_name(exc)
         fail_error_class = (
@@ -534,26 +681,24 @@ def _handle_exec(
         # include_input=False, include_url=False). Never ship raw_stacktrace,
         # exception args, or frame locals across the pipe.
         rendered = render_exception(exc)
-        return (
-            {
-                "op": "error",
-                "slot_id": slot_id,
-                "generation": generation,
-                "request_id": request_id,
-                "error_class": remote_error_class,
-                "fail_error_class": fail_error_class,
-                "error_message": str(rendered.message),
-                "error_traceback": str(rendered.stacktrace),
-                "is_non_retryable": is_non_retryable,
-                "override_kind": override_kind,
-                "override_delay_seconds": override_delay_seconds,
-                "classifier_warning": classifier_warning,
-                "is_system_exit": is_system_exit,
-                "exit_code": exit_code,
-                "rss_bytes": _current_rss_bytes(),
-            },
-            None,
-        )
+        error_frame: dict[str, object] = {
+            "op": "error",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": request_id,
+            "error_class": remote_error_class,
+            "fail_error_class": fail_error_class,
+            "error_message": str(rendered.message),
+            "error_traceback": str(rendered.stacktrace),
+            "is_non_retryable": is_non_retryable,
+            "override_kind": override_kind,
+            "override_delay_seconds": override_delay_seconds,
+            "classifier_warning": classifier_warning,
+            "is_system_exit": is_system_exit,
+            "exit_code": exit_code,
+            "rss_bytes": _current_rss_bytes(),
+        }
+        return _bound_error_frame(error_frame), None
 
     return (
         {
@@ -606,13 +751,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         with contextlib.suppress(OSError):
             _write_frame(
                 resp_fd,
-                {
-                    "op": "init_error",
-                    "slot_id": slot_id,
-                    "generation": generation,
-                    "error_class": safe_type_name(exc),
-                    "error_message": str(rendered.message),
-                },
+                _bound_error_frame(
+                    {
+                        "op": "init_error",
+                        "slot_id": slot_id,
+                        "generation": generation,
+                        "error_class": safe_type_name(exc),
+                        "error_message": str(rendered.message),
+                    }
+                ),
             )
         return 1
 

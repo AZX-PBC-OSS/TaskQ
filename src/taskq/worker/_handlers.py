@@ -121,6 +121,7 @@ __all__ = [
     "_handle_snooze",
     "_handle_timeout",
     "_log_terminal_write_failed",
+    "_report_snooze_deadline_exceeded",
     "_terminal_write_with_retry",
 ]
 
@@ -780,6 +781,87 @@ async def _handle_timeout(
         return "failed"
 
 
+async def _report_snooze_deadline_exceeded(
+    *,
+    backend: Backend,
+    job: JobRow,
+    span: trace.Span,
+    log: structlog.stdlib.BoundLogger,
+    actor_config: ActorConfigLike,
+    error_reporter: ErrorReporter | None,
+    include_snooze_count: bool = False,
+    bucket_name: str | None = None,
+) -> None:
+    """Emit all terminal-failure signals when ``mark_snoozed`` lands ``"failed"``
+    (crossing ``schedule_to_close``)."""
+    record_job_timeout(job.actor, kind="schedule_to_close")
+    span.add_event(
+        "lifecycle.failed",
+        attributes={
+            "from_state": "running",
+            "to_state": "failed",
+            "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
+        },
+    )
+    hook_row = await _post_write_row(backend, job)
+    if bucket_name is not None:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+            bucket_name=bucket_name,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            bucket_name=bucket_name,
+        )
+    elif include_snooze_count:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+            snooze_count=hook_row.snooze_count,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+    else:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+    deadline_exc = TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED)
+    await invoke_on_retry_exhausted(
+        actor_config.on_retry_exhausted,
+        hook_row,
+        deadline_exc,
+        actor_config.on_retry_exhausted_timeout,
+        log=log,
+    )
+    await invoke_error_reporter(
+        error_reporter,
+        hook_row,
+        deadline_exc,
+        log=log,
+    )
+
+
 async def _handle_snooze(
     backend: Backend,
     job: JobRow,
@@ -828,44 +910,14 @@ async def _handle_snooze(
         )
         return "scheduled"
     elif tri == "failed":
-        record_job_timeout(job.actor, kind="schedule_to_close")
-        span.add_event(
-            "lifecycle.failed",
-            attributes={
-                "from_state": "running",
-                "to_state": "failed",
-                "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
-            },
-        )
-        hook_row = await _post_write_row(backend, job)
-        # The snooze_count log field reads the row counter the terminal
-        # write left behind: the rejected deferral never landed, so the
-        # column still counts only the snoozes that did.
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            snooze_count=hook_row.snooze_count,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-        )
-        await invoke_on_retry_exhausted(
-            actor_config.on_retry_exhausted,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            actor_config.on_retry_exhausted_timeout,
+        await _report_snooze_deadline_exceeded(
+            backend=backend,
+            job=job,
+            span=span,
             log=log,
-        )
-        await invoke_error_reporter(
-            error_reporter,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            log=log,
+            actor_config=actor_config,
+            error_reporter=error_reporter,
+            include_snooze_count=True,
         )
         return "failed"
     else:
@@ -1046,42 +1098,14 @@ async def _handle_reservation_class_denied(
         )
         return "scheduled"
     elif tri == "failed":
-        record_job_timeout(job.actor, kind="schedule_to_close")
-        span.add_event(
-            "lifecycle.failed",
-            attributes={
-                "from_state": "running",
-                "to_state": "failed",
-                "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
-            },
-        )
-        hook_row = await _post_write_row(backend, job)
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=e.bucket_name,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=e.bucket_name,
-        )
-        await invoke_on_retry_exhausted(
-            actor_config.on_retry_exhausted,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            actor_config.on_retry_exhausted_timeout,
+        await _report_snooze_deadline_exceeded(
+            backend=backend,
+            job=job,
+            span=span,
             log=log,
-        )
-        await invoke_error_reporter(
-            error_reporter,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            log=log,
+            actor_config=actor_config,
+            error_reporter=error_reporter,
+            bucket_name=e.bucket_name,
         )
         return "failed"
     else:

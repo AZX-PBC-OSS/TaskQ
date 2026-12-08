@@ -1757,7 +1757,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | TaskQ client handed the request handlers' pool | silent whole-process deadlock at `pool_max` | dedicated small pool; see [§4](#bring-your-own-pools-change-the-arithmetic) |
 | Token auth without reload | healthy for an hour, then cannot connect | `TASKQ_RELOAD_INTERVAL` inside token lifetime, all five roles ([§4](#managed-identities-and-token-rotation)) |
 | NOTIFY reconnect mid-rotation looks like a hang | dispatch on poll fallback, `SIGHUP` reload reports notify as failed, for up to ~155s | `notify_reconnect_lock`'s worst-case hold is the sum of its bounded steps, not a hang; see [§4](#managed-identities-and-token-rotation) |
-| `terminationGracePeriodSeconds` < shutdown worst case | SIGKILL mid-drain, `crashed` jobs | grace ≥ cancellation + cleanup + ~45 s close tail + 5 s rate-limit cleanup tail ([deployment.md](deployment.md#health-probes)) |
+| `terminationGracePeriodSeconds` < shutdown worst case | SIGKILL mid-drain, `crashed` jobs | grace ≥ cancellation + cleanup + ~42 s base close tail + 5 s rate-limit cleanup tail (+ `TASKQ_ISOLATE_KILL_GRACE + 2 s` when `@actor(isolate=True)` is registered) ([deployment.md](deployment.md#health-probes)) |
 | DDL run against live tables mid-deploy | brief `InvalidCachedStatementError` (0A000) in worker logs | transient by design: the pool re-prepares next tick, no restart ([deployment.md](deployment.md#migrations-under-a-running-fleet-what-rides-what-must-wait)) |
 | Migration hangs "waiting for lock" and the whole fleet's queries freeze with it | a queued `ACCESS EXCLUSIVE` parks every later statement on the table behind itself | the runner's 30 s `ddl_lock_timeout` gives up cleanly (`MigrationLockTimeoutError`); find the holder, re-run `migrate up` ([deployment.md](deployment.md#migrations-under-a-running-fleet-what-rides-what-must-wait)) |
 | One job longer than the shutdown budget | watchdog force-exits; *sibling* in-flight jobs die too | size the grace to your slowest actor, or cap it with `start_to_close` ([§2](#2-timeouts-start_to_close-and-schedule_to_close)) |
@@ -1816,8 +1816,10 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
 - [ ] **DSN split**: `TASKQ_PG_DSN_DIRECT` (worker core) vs `TASKQ_PG_DSN_POOLED` (worker_pool)
 - [ ] **Credentials**: reload interval inside token lifetime; all five connection roles covered
 - [ ] **Shutdown budget**: supervisor/`terminationGracePeriodSeconds` ≥
-      `cancellation_grace + cleanup_grace + ~45 s close tail + 5 s rate-limit cleanup tail`
-      (default model: 90 s), and ≥ your slowest actor
+      `cancellation_grace + cleanup_grace + ~42 s base close tail + 5 s rate-limit cleanup tail`
+      (base default model: 87 s; add `TASKQ_ISOLATE_KILL_GRACE + 2 s` → 91 s at default 2 s kill
+      grace when `@actor(isolate=True)` is registered, recommending 100 s worker grace / 120 s
+      platform grace), and ≥ your slowest actor
 - [ ] **Health probes**: for standalone workers, `taskq health live/ready` wired (exec probes;
       unauthenticated TCP `TASKQ_HEALTH_PORT` only where `httpGet` is forced) with a unique socket
       path AND unique probe port per process (a TCP bind collision refuses startup with

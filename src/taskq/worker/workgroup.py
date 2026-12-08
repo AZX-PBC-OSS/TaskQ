@@ -191,8 +191,9 @@ SIGTERM-to-SIGKILL window for its children.
 Why 100.0: the window must cover a child's modelled worst-case clean
 exit, ``WorkerSettings.worst_case_shutdown_seconds`` = cancellation
 grace (30s) + cleanup grace (10s) + the bounded-close teardown tail
-(8 sequential closes x 5s + 2s publish drain + 3s isolated-pool close = 45s)
-+ the rate-limit cancellation-cleanup tail (5s) = 90s, plus ~11%
+(8 sequential closes x 5s + 2s publish drain = 42s) + the rate-limit
+cancellation-cleanup tail (5s) = 87s (91s when hosting
+``@actor(isolate=True)`` actors at the default 2s kill grace), plus
 margin for loop jitter and the shutdown watchdog's non-instantaneous
 deadline trip (the dump interval and bounded metrics flush land inside
 the tail, but the tail is a model, not a bound the supervisor enforces).
