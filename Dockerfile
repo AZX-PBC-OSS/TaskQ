@@ -16,12 +16,16 @@
 
 # ── builder ─────────────────────────────────────────────────────────────
 # uv version-pinned to a release satisfying pyproject's required-version
-# (>=0.13.0); its python3.13-trixie-slim image matches .python-version, so the
-# sync below never downloads a second interpreter.
+# (>=0.13.0). UV_PYTHON_PREFERENCE=only-system + UV_PYTHON=3.13 bind the
+# builder sync to this image's 3.13 interpreter (independent of the repo's
+# .python-version) so `COPY . .` never makes uv download a second
+# interpreter that does not exist in the 3.13 runtime stage.
 FROM ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_PYTHON=3.13
 
 WORKDIR /app
 

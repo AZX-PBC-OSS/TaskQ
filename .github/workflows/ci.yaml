@@ -54,8 +54,8 @@ env:
 #    action writes to $GITHUB_ENV, not via a per-command `--python` flag.
 #    `uv python install 3.12` only downloads an interpreter; it does not
 #    select one, so a later `uv sync` with no `--python` reads .python-version
-#    (3.13) and builds a 3.13 environment under a step labelled "Set up Python
-#    3.12" while actually building a 3.13 environment. UV_PYTHON is read by
+#    (3.14) and builds a 3.14 environment under a step labelled "Set up Python
+#    3.12" while actually building a 3.14 environment. UV_PYTHON is read by
 #    `sync` and `run` alike, so nothing downstream can disagree with the sync.
 #
 # What this discipline does NOT cover, and what is reviewed as its own scope:

@@ -1,0 +1,12 @@
+# Repo toolchain pins (mise).
+#
+# Python stays with uv (.python-version + uv.lock + `uv sync --locked`);
+# pinning Python here would fight uv's interpreter resolution and virtual
+# environment management.
+#
+# Node matches .github/workflows/ci.yaml (admin-css-drift and admin.js tests),
+# and uv matches .github/actions/setup-uv-env/action.yml (satisfying
+# pyproject.toml's `[tool.uv] required-version = ">=0.13.0"`).
+[tools]
+node = "22"
+uv = "0.13.10"
