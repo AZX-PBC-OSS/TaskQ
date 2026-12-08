@@ -971,6 +971,7 @@ class HealthServer:
         t0 = time.perf_counter()
         endpoint = ""
         status_code = 0
+        body_wanted = True
         deps = self._deps
         assert deps is not None
         try:
@@ -1004,14 +1005,23 @@ class HealthServer:
             else:
                 await _write_response(writer, 404, b"Not Found")
                 status_code = 404
-        except (TimeoutError, ValueError, ConnectionError):
+        except (TimeoutError, ConnectionError):
             pass
-        except Exception:  # Why: catch-all guard writes best-effort HTTP 500; writer drain/write may already have failed.
+        except Exception as exc:  # Why: catch-all guard logs unexpected handler errors and writes best-effort HTTP 500; writer drain/write may already have failed.
+            logger.error(
+                "health-request-error",
+                endpoint=endpoint
+                if endpoint in ("/live", "/ready", "/tasks", "/metrics")
+                else "other",
+                error_type=type(exc).__name__,
+            )
             with contextlib.suppress(
                 Exception
             ):  # Why: 500 body write is best-effort; suppress write errors when client disconnected.
                 body = _json.dumps({"error": "internal"})
-                await _write_response(writer, 500, b"Internal Server Error", body=body)
+                await _write_response(
+                    writer, 500, b"Internal Server Error", body=body, include_body=body_wanted
+                )
                 status_code = 500
         finally:
             with contextlib.suppress(OSError):

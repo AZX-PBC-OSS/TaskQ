@@ -62,8 +62,92 @@ def test_empty_expected_token_raises_value_error() -> None:
 
 
 def test_non_ascii_expected_token_raises_value_error() -> None:
-    with pytest.raises(ValueError, match="non-empty ASCII"):
+    with pytest.raises(ValueError, match="ASCII"):
         token_auth("pässwörd")
+
+
+@pytest.mark.parametrize(
+    ("bad_token", "expected_pattern"),
+    [
+        pytest.param("secret-token\n", "control", id="trailing-newline"),
+        pytest.param("secret-token\r", "control", id="trailing-cr"),
+        pytest.param("secret-token\x00", "control", id="embedded-nul"),
+        pytest.param("secret-token\x7f", "control", id="del-char"),
+        pytest.param("secret-token ", "spaces or tabs", id="trailing-space"),
+        pytest.param("secret token", "spaces or tabs", id="embedded-space"),
+        pytest.param("secret\ttoken", "spaces or tabs", id="embedded-tab"),
+    ],
+)
+def test_unpresentable_expected_token_raises_value_error(
+    bad_token: str,
+    expected_pattern: str,
+) -> None:
+    """Secrets with whitespace or ASCII control chars fail fast without echoing the secret."""
+    with pytest.raises(ValueError, match=expected_pattern) as exc_info:
+        token_auth(bad_token)
+    assert "secret" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "auth_headers",
+    [
+        pytest.param(
+            [
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+            ],
+            id="both-valid",
+        ),
+        pytest.param(
+            [
+                (b"authorization", b"Bearer wrong-token"),
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+            ],
+            id="invalid-then-valid",
+        ),
+        pytest.param(
+            [
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+                (b"authorization", b"Bearer wrong-token"),
+            ],
+            id="valid-then-invalid",
+        ),
+    ],
+)
+async def test_duplicate_authorization_headers_rejected_with_401(
+    auth_headers: list[tuple[bytes, bytes]],
+) -> None:
+    """Duplicate Authorization headers fail closed with 401 + WWW-Authenticate: Bearer."""
+    app = _make_app(_TOKEN)
+    statuses: list[int] = []
+    response_headers: dict[bytes, bytes] = {}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(int(message["status"]))
+            for name, val in message.get("headers", []):
+                response_headers[bytes(name).lower()] = bytes(val)
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/protected",
+        "raw_path": b"/protected",
+        "query_string": b"",
+        "root_path": "",
+        "headers": auth_headers,
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+    await app(scope, receive, send)
+    assert statuses == [401]
+    assert response_headers.get(b"www-authenticate") == b"Bearer"
 
 
 async def test_non_ascii_bearer_token_returns_401_not_500() -> None:
@@ -154,6 +238,41 @@ async def test_session_verifier_rejects_non_ascii_bearer_token() -> None:
         "method": "GET",
         "path": "/",
         "headers": [(b"authorization", b"Bearer caf\xe9")],
+        "query_string": b"",
+    }
+    assert await verifier(Request(scope)) is False
+
+
+@pytest.mark.parametrize(
+    "auth_headers",
+    [
+        pytest.param(
+            [
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+            ],
+            id="both-valid",
+        ),
+        pytest.param(
+            [
+                (b"authorization", b"Bearer wrong-token"),
+                (b"authorization", f"Bearer {_TOKEN}".encode()),
+            ],
+            id="invalid-then-valid",
+        ),
+    ],
+)
+async def test_session_verifier_rejects_duplicate_authorization_headers(
+    auth_headers: list[tuple[bytes, bytes]],
+) -> None:
+    """SSE session_verifier fails closed on duplicate Authorization headers."""
+    dep = token_auth(_TOKEN)
+    verifier = dep.session_verifier  # pyright: ignore[reportFunctionMemberAccess]
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": auth_headers,
         "query_string": b"",
     }
     assert await verifier(Request(scope)) is False

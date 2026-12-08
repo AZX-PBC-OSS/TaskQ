@@ -56,10 +56,16 @@ __all__ = [
     "ResolvedSupervisorHealthConfig",
     "WorkerReadyReason",
     "WorkgroupHealthServer",
+    "WorkgroupStartupError",
     "resolve_supervisor_health_config",
     "validate_optional_port",
     "validate_worker_metrics_ports",
 ]
+
+
+class WorkgroupStartupError(RuntimeError):
+    """Documented startup refusal during workgroup configuration or health policy checks."""
+
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -304,7 +310,7 @@ def resolve_supervisor_health_config(
     else:
         token = None
         if not settings.is_dev_environment and settings.health_require_token:
-            raise RuntimeError(
+            raise WorkgroupStartupError(
                 "workgroup TCP health listener requires TASKQ_HEALTH_TOKEN in non-dev "
                 "environments (set TASKQ_HEALTH_REQUIRE_TOKEN=false to disable)"
             )
@@ -412,7 +418,6 @@ class WorkgroupHealthServer:
         children: Mapping[str, ManagedWorkerState],
         shutting_down: asyncio.Event,
         socket_path_for: Callable[[str, UUID], str],
-        worker_count: int | None = None,
         probe_fn: UnixProbeFn = probe_unix_health_socket,
         probe_deadline_secs: float | None = None,
         per_child_timeout_secs: float | None = None,
@@ -426,11 +431,7 @@ class WorkgroupHealthServer:
         self._socket_path_for = socket_path_for
         self._probe_fn = probe_fn
         self._max_concurrent_probes = max(1, max_concurrent_probes)
-        effective_worker_count = max(
-            len(children),
-            worker_count if worker_count is not None else 0,
-        )
-        waves = max(1, math.ceil(effective_worker_count / self._max_concurrent_probes))
+        waves = max(1, math.ceil(len(children) / self._max_concurrent_probes))
         derived_per_child = (
             config.readiness_check_timeout
             + (2.0 * config.pg_ping_timeout)
@@ -829,7 +830,7 @@ class WorkgroupHealthServer:
             else:
                 await _write_response(writer, 404, b"Not Found", include_body=body_wanted)
                 status_code = 404
-        except (TimeoutError, ValueError, ConnectionError):
+        except (TimeoutError, ConnectionError):
             pass
         # Catch-all guard logs unexpected listener failures without headers/tokens
         # and attempts a best-effort HTTP 500; the writer may already be closed.

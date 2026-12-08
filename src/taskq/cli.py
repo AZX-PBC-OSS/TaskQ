@@ -2917,11 +2917,18 @@ def workgroup_start(
 
     from dotenvmodel import DotEnvModelError
 
-    from taskq.worker.workgroup import run_forever
+    from taskq.worker.health import HealthTcpBindError
+    from taskq.worker.workgroup import WorkgroupStartupError, run_forever
 
     try:
         asyncio.run(run_forever(config))
-    except (ValueError, RuntimeError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
+    except (
+        ValueError,
+        WorkgroupStartupError,
+        HealthTcpBindError,
+        DotEnvModelError,
+        tomllib.TOMLDecodeError,
+    ) as e:
         typer.echo(f"workgroup failed to start: {e}", err=True)
         raise typer.Exit(code=1) from None
 
@@ -2942,12 +2949,16 @@ def workgroup_validate(
 
     from dotenvmodel import DotEnvModelError
 
-    from taskq.worker.workgroup import load_workgroup_config, resolve_workgroup_runtime
+    from taskq.worker.workgroup import (
+        WorkgroupStartupError,
+        load_workgroup_config,
+        resolve_workgroup_runtime,
+    )
 
     try:
         cfg = load_workgroup_config(config)
         resolve_workgroup_runtime(cfg)
-    except (ValueError, RuntimeError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
+    except (ValueError, WorkgroupStartupError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
     except OSError as e:

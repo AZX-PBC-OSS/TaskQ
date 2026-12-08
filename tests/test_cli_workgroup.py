@@ -552,7 +552,68 @@ def test_workgroup_validate_and_start_enforce_non_dev_health_token_policy(
     for cmd in ("validate", "start"):
         result = runner.invoke(app, ["workgroup", cmd, str(config_path)])
         assert result.exit_code == 1, f"{cmd} stdout: {result.output}"
+        assert result.exception is None or isinstance(result.exception, SystemExit)
         assert "TASKQ_HEALTH_TOKEN" in plain_cli_output(result.stderr)
+        if cmd == "start":
+            assert "workgroup failed to start" in plain_cli_output(result.stderr)
+
+
+def test_workgroup_start_bind_failure_exits_one_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A HealthTcpBindError at startup exits 1 with a clean diagnostic instead of a traceback."""
+    import socket
+
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen(1)
+    taken_port = int(squatter.getsockname()[1])
+
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-ascii-token")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[supervisor]\n"
+        f"health_port = {taken_port}\n"
+        'health_host = "127.0.0.1"\n'
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+    try:
+        result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    finally:
+        squatter.close()
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "workgroup failed to start" in stderr
+    assert str(taken_port) in stderr
+
+
+def test_workgroup_start_propagates_unexpected_mid_run_runtime_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected RuntimeErrors raised after startup propagate instead of being masked as startup failure."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def crashing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("unexpected mid-run supervisor fault")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", crashing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert "unexpected mid-run supervisor fault" in str(result.exception)
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)
 
 
 def test_workgroup_validate_skips_token_policy_when_health_disabled(

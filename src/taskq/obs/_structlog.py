@@ -114,7 +114,10 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``sweep-evicted-*``,
 ``cron-schedule-registered``,
 ``cron-schedule-already-registered``,
-``health-http-server-started``)
+``health-http-server-started``,
+``workgroup-health-http-server-started``,
+``workgroup-health-ready-recovered``,
+``workgroup-health-live-recovered``)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -189,6 +192,7 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``health-slot-pool-ping-unexpected``,
 ``workgroup-health-kill``,
 ``workgroup-background-task-failed``,
+``workgroup-metrics-port-ignored``,
 ``workgroup-otel-prometheus-pull-ignored``,
 ``register-worker-failed``,
 ``otel-exporter-unavailable``,
@@ -344,6 +348,9 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "health-server-started",
         "health-server-stopped",
         "health-http-server-started",
+        "workgroup-health-http-server-started",
+        "workgroup-health-ready-recovered",
+        "workgroup-health-live-recovered",
         "pool-draining",
         "pool-using-provided",
         "producer-subscribed-wake",
@@ -447,6 +454,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "health-slot-pool-ping-unexpected",
         "workgroup-health-kill",
         "workgroup-background-task-failed",
+        "workgroup-metrics-port-ignored",
         "workgroup-otel-prometheus-pull-ignored",
         "register-worker-failed",
         "otel-exporter-unavailable",

@@ -357,17 +357,43 @@ def test_unclassified_event_fails_open(level: str) -> None:
 def test_classification_table_pins() -> None:
     """The module's classification sets contain the load-bearing members
     (the full table is the module docstring's content)."""
-    assert "state-change" in obs_structlog._HAPPY_PATH_EVENTS
-    assert "cancel_phase_change" in obs_structlog._HAPPY_PATH_EVENTS
-    assert "dispatch" in obs_structlog._HAPPY_PATH_EVENTS
+    for name in (
+        "state-change",
+        "cancel_phase_change",
+        "dispatch",
+        "workgroup-health-http-server-started",
+        "workgroup-health-ready-recovered",
+        "workgroup-health-live-recovered",
+    ):
+        assert name in obs_structlog._HAPPY_PATH_EVENTS
     for name in (
         "job-failed",
         "isolate-self-complete",
         "worker-watchdog-trip",
+        "workgroup-metrics-port-ignored",
         "workgroup-otel-prometheus-pull-ignored",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS
+
+
+def test_workgroup_health_lifecycle_info_events_follow_events_level(
+    events_level: object,
+) -> None:
+    """Workgroup health startup/recovery INFO events emit at info and drop at warning and off."""
+    lifecycle_events = (
+        "workgroup-health-http-server-started",
+        "workgroup-health-ready-recovered",
+        "workgroup-health-live-recovered",
+    )
+    info_captured = _capture_with_filter("info", lifecycle_events)
+    assert _captured_names(info_captured) == set(lifecycle_events)
+
+    warning_captured = _capture_with_filter("warning", lifecycle_events)
+    assert _captured_names(warning_captured) == set()
+
+    off_captured = _capture_with_filter("off", lifecycle_events)
+    assert _captured_names(off_captured) == set()
 
 
 def test_valid_levels_match_the_settings_validator() -> None:

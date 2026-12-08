@@ -665,6 +665,29 @@ async def test_drip_fed_headers_do_not_hold_the_connection_open() -> None:
     assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
 
 
+async def test_post_parse_value_error_returns_500_and_logs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ValueError raised after valid HTTP parsing must return 500 and log health-request-error."""
+
+    async def exploding_compute_health(_deps: object) -> object:
+        raise ValueError("unexpected readiness serialization error")
+
+    monkeypatch.setattr(health_mod, "compute_health", exploding_compute_health)
+    with structlog.testing.capture_logs() as logs:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), "/ready")
+
+    assert resp.startswith(b"HTTP/1.0 500 Internal Server Error\r\n"), resp
+    _, _, body = resp.partition(b"\r\n\r\n")
+    assert json.loads(body) == {"error": "internal"}
+    errors = [e for e in logs if e.get("event") == "health-request-error"]
+    assert len(errors) == 1
+    assert errors[0]["log_level"] == "error"
+    assert errors[0]["endpoint"] == "/ready"
+    assert errors[0]["error_type"] == "ValueError"
+
+
 # ── 6. Consumer-registered readiness checks ────────────────────────────
 
 

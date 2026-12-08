@@ -91,6 +91,7 @@ from taskq.worker._supervisor_health_pool import (
 from taskq.worker._workgroup_health import (
     ResolvedSupervisorHealthConfig,
     WorkgroupHealthServer,
+    WorkgroupStartupError,
     resolve_supervisor_health_config,
     validate_optional_port,
     validate_worker_metrics_ports,
@@ -103,6 +104,7 @@ __all__ = [
     "DEFAULT_SHUTDOWN_GRACE_SECS",
     "WorkerSpec",
     "WorkgroupConfig",
+    "WorkgroupStartupError",
     "load_workgroup_config",
     "run_forever",
     "worst_case_shutdown_seconds",
@@ -1607,7 +1609,6 @@ async def run_forever(config_path: Path) -> None:
                 children=children,
                 shutting_down=shutting_down,
                 socket_path_for=_health_socket_path,
-                worker_count=len(config.workers),
             )
             await health_server.start()
             stack.push_async_callback(health_server.stop)

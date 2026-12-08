@@ -1,20 +1,21 @@
 """Checked-in health stub helpers and subprocess child runner for workgroup health tests.
 
-Shared by ``tests/test_health_http.py`` and ``tests/test_workgroup_health.py`` so
-the stub ``WorkerDeps`` shape has one linted, type-checked owner and the real
-subprocess workgroup tests invoke a static, checked-in entry point rather than
-generating ungated Python source into ``tmp_path``.
+Shared by ``tests/test_health_http.py``, ``tests/test_workgroup_health.py``, and
+``tests/test_workgroup_port_isolation.py`` so stub ``WorkerDeps``, fake child
+processes, raw HTTP test helpers, and the real subprocess workgroup child entry
+point have one linted, type-checked owner.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from dotenvmodel.types import SecretStr
 from pydantic import BaseModel
@@ -23,6 +24,107 @@ from taskq.actor import ActorRef, actor
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.health import HealthServer
 from taskq.worker.shutdown import ShutdownPhase
+
+
+async def raw_tcp_exchange(
+    host: str,
+    port: int,
+    raw_request: bytes,
+    *,
+    read_timeout: float = 5.0,
+) -> bytes:
+    """Send raw HTTP bytes to ``host:port`` and read the complete response until EOF."""
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(raw_request)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(-1), timeout=read_timeout)
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+
+def parse_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    """Parse a raw HTTP/1.x response into ``(status_code, lowercased_headers, body)``."""
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    assert sep == b"\r\n\r\n", f"missing header terminator in {raw!r}"
+    lines = head.split(b"\r\n")
+    status_parts = lines[0].decode("ascii").split(" ", 2)
+    status_code = int(status_parts[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        name, _, val = line.decode("ascii").partition(":")
+        headers[name.strip().lower()] = val.strip()
+    return status_code, headers, body
+
+
+async def http_request(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: tuple[tuple[str, str], ...] = (),
+) -> tuple[int, dict[str, str], bytes]:
+    """Send a minimal HTTP/1.1 request over raw TCP and return parsed response parts."""
+    header_lines = [f"{method} {path} HTTP/1.1", "Host: localhost"]
+    for name, val in headers:
+        header_lines.append(f"{name}: {val}")
+    raw = ("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1")
+    resp = await raw_tcp_exchange(host, port, raw)
+    return parse_http_response(resp)
+
+
+class FakeStreamReader:
+    """Minimal EOF-immediately stream reader for stubbed workgroup child pipes."""
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        _ = separator
+        raise asyncio.IncompleteReadError(b"", None)
+
+
+class FakeChildProcess:
+    """Stub ``asyncio.subprocess.Process`` with controllable exit status and signal tracking."""
+
+    def __init__(self, returncode: int | None = None, pid: int = 20001) -> None:
+        self._returncode = returncode
+        self.pid = pid
+        self.stdout = FakeStreamReader()
+        self.stderr = FakeStreamReader()
+        self.signals: list[int] = []
+        self._exited = asyncio.Event()
+        if returncode is not None:
+            self._exited.set()
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    def set_returncode(self, code: int) -> None:
+        self._returncode = code
+        self._exited.set()
+
+    def send_signal(self, sig: int) -> None:
+        self.signals.append(sig)
+        if sig == signal.SIGTERM:
+            self.set_returncode(0)
+
+    def terminate(self) -> None:
+        self.set_returncode(0)
+
+    def kill(self) -> None:
+        self.set_returncode(-9)
+
+    async def wait(self) -> int:
+        await self._exited.wait()
+        assert self._returncode is not None
+        return self._returncode
+
+
+def as_process(proc: FakeChildProcess) -> asyncio.subprocess.Process:
+    """Narrow a :class:`FakeChildProcess` to ``asyncio.subprocess.Process`` for test wiring."""
+    return cast("asyncio.subprocess.Process", proc)
 
 
 class _SmokePayload(BaseModel):
