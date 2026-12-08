@@ -42,7 +42,7 @@ help:
 # the wrong interpreter, it REMOVES that venv and rebuilds it from the DEFAULT
 # dependency set. Every extra and every non-default group is gone, and the
 # command that triggered it was something as innocent as `make lint`. This
-# repo's .python-version is 3.13, so any venv built on another interpreter is
+# repo's .python-version is 3.14, so any venv built on another interpreter is
 # one bare `uv run` away from being discarded.
 #
 # $(SYNC_ARGS) is the single definition of what a complete TaskQ development

@@ -9,11 +9,12 @@ FROM python:3.14-slim-trixie
 # UV_PYTHON_PREFERENCE=only-system: build the venv on THIS image's
 # interpreter instead of letting uv download a managed CPython (whose
 # bundled pip vendors known-vulnerable copies — see the pip removal below).
-# UV_PYTHON=3.14 outranks the repo's .python-version dev pin (3.13) that
-# `COPY . /app` ships into the build context: without it uv demands the
-# 3.13 interpreter, finds none in this 3.14 image, and the sync dies (the
-# same request governs the compose files' `uv run --no-sync` at container
-# start, so the env var has to live here, in the image).
+# UV_PYTHON=3.14 pins this image's interpreter independently of the repo's
+# .python-version file that `COPY . /app` ships into the build context: if
+# .python-version ever moves ahead of this base image, uv would otherwise
+# demand an interpreter that is not installed here and fail the sync (the
+# same env var governs the compose files' `uv run --no-sync` at container
+# start, so it has to live in the image).
 ENV UV_PYTHON_PREFERENCE=only-system \
     UV_PYTHON=3.14
 

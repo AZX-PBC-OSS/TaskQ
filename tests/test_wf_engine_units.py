@@ -1,10 +1,8 @@
-"""The in-process engine pins: pin 10 (the seam-only generation grep), pin 11 (REDACT-before-PERSIST), pin 12 (CANONICAL-HASH), pin 14 (the deadlock-retry budget), pin 16 (BODY-FROM-DEFINITION).
+"""In-process workflow engine unit tests: seam-only UUID generation, redact-before-persist, canonical and exact persisted hashes, deadlock-retry budget, and body-from-definition resolution.
 
-Driven against a live Postgres through the REAL engine; the shared seed
-helpers + fixtures live in ``tests/_wf_fixtures.py`` (the composed-fixture
-home), the red-output sink flushes to ``.measurements/pin-reds.json`` (a
-file that gets READ — BUILD-PROTOCOL §2), the shipped invariants green,
-the unfenced variants kept in this file forever as the rejected shapes.
+All tests in this module run hermetically in-process without Postgres; the
+shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and the
+red-output sink flushes to ``.measurements/pin-reds.json``.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -15,11 +13,17 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 import pytest
+from pydantic import BaseModel
 
 from taskq.workflows import StepContext
+from taskq.workflows._cache import cache_address
 from taskq.workflows._capture import build_capture
 from taskq.workflows._version import compute_code_version
 from taskq.workflows.engine import (
@@ -153,6 +157,59 @@ def test_pin_12_canonical_hash(engine_redlog: RedLog, monkeypatch: pytest.Monkey
 
     # And the shipped tors hash is canonical under the same mutation.
     assert content_hash({"a": "1", "b": "2"}) == content_hash({"b": "2", "a": "1"})
+
+
+class _StepCachePriority(StrEnum):
+    HIGH = "high"
+
+
+class _StepCacheInput(BaseModel):
+    request_id: UUID
+    scheduled_at: datetime
+    amount: Decimal
+    priority: _StepCachePriority
+
+
+def test_code_version_and_cache_address_exact_digests() -> None:
+    """Exact 64-hex compatibility checks for persisted workflow hashes.
+
+    ``compute_code_version`` values are stored on ``jobs.code_version`` and
+    ``cache_address`` values key ``wf_step_cache``. A serializer drift in
+    ``tors.content_hash`` (escaping, float spelling, large-integer handling,
+    or dict-key folding), a Pydantic ``model_dump(mode="json")`` spelling
+    change (UTC datetime, UUID, Decimal, or Enum formatting), or a
+    payload-shape change would silently invalidate existing persisted hashes
+    while relative canonical-ordering checks stayed green. An intentional
+    version tag or payload-shape invalidation requires recomputing and
+    reviewing the expected literals below.
+    """
+    source = 'def transform(x: int) -> str:\n    return f"café λ:{x + 1}"\n'
+    code_version = compute_code_version("demo.steps", "transform", source=source)
+
+    assert code_version == "364cb73fe0be9d9ce40a80cc75839da014faeac813d0566f31c9b801c803df94"
+
+    expected_cache = "3d5ba4096aa0081d9990b1b46aa4a4298856b43ebd495b1e4b1315677d118588"
+    payload_a: list[object] = [
+        {1: "one", "a": 2},
+        [True, None, "café λ", 1.5, 2**53 + 1],
+    ]
+    payload_b: list[object] = [
+        {"a": 2, 1: "one"},
+        [True, None, "café λ", 1.5, 2**53 + 1],
+    ]
+    assert cache_address(code_version, payload_a) == expected_cache
+    assert cache_address(code_version, payload_b) == expected_cache
+
+    model_input = _StepCacheInput(
+        request_id=UUID("01937c80-0000-7000-8000-000000000001"),
+        scheduled_at=datetime(2026, 9, 1, 12, 30, 45, 123456, tzinfo=UTC),
+        amount=Decimal("12.340"),
+        priority=_StepCachePriority.HIGH,
+    )
+    rehydrated_model = _StepCacheInput.model_validate(model_input.model_dump(mode="json"))
+    expected_model_cache = "2669f8013c4bea3a9c8b36f1d4b3f3e4bbecc8cd2f014279369d6858a768bdd0"
+    assert cache_address(code_version, [model_input]) == expected_model_cache
+    assert cache_address(code_version, [rehydrated_model]) == expected_model_cache
 
 
 # ── Pin 16: body-from-definition (D1) ───────────────────────────────────

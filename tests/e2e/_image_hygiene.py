@@ -15,15 +15,15 @@ containerspec. Two defects made that a permanent leak, one image per run:
 
 The design here (naming in this module, wiring in conftest):
 
-- The image is built under a PID-OWNED repository name,
-  ``taskq-e2e-worker-r<pid>``, so this session's tag is exclusively its own.
-  No concurrent session can be using it - even one with byte-identical
-  source, whose tag carries *their* pid - which is what makes
-  ``remove_worker_image`` safe to call blind in teardown: it removes exactly
-  this run's image and nothing any other run owns. The repository still
-  begins with ``taskq-e2e-worker``, so worker CONTAINERS remain sweep
-  candidates for ``taskq.testing._shared_containers`` (its
-  ``_SWEEP_IMAGE_PREFIXES`` entry matches by prefix).
+- The image is built under a PID-OWNED repository name
+  (``taskq-e2e-worker-r<pid>`` for worker tests, ``taskq-example-e2e-r<pid>``
+  for the example-image spec contract), so this session's tag is exclusively
+  its own. No concurrent session can be using it - even one with
+  byte-identical source, whose tag carries *their* pid - which is what makes
+  ``remove_e2e_image`` safe to call blind in teardown: it removes exactly
+  this run's image and nothing any other run owns. Both repositories begin
+  with an entry in ``taskq.testing._shared_containers._REPO_OWNED_IMAGE_PREFIXES``,
+  so leftover containers remain sweep candidates.
 - Session start sweeps crashed runs' leftovers, mirroring the stale-network
   sweep's rule: the pid suffix IS the owner identity, dead owner ⇒ remove,
   with the shared 24 h age backstop against pid recycling.
@@ -59,26 +59,31 @@ from taskq.testing._shared_containers import (
 )
 
 __all__ = [
+    "E2E_IMAGE_PREFIXES",
+    "EXAMPLE_E2E_IMAGE_PREFIX",
     "WHEEL_CACHE_DIR",
     "WORKER_IMAGE_PREFIX",
     "clean_e2e_strays",
-    "remove_worker_image",
+    "example_e2e_image_target",
+    "remove_e2e_image",
+    "should_sweep_stale_e2e_image",
     "should_sweep_stale_wheel_cache_entry",
     "should_sweep_stale_wheel_scratch_dir",
-    "should_sweep_stale_worker_image",
+    "sweep_stale_e2e_images",
     "sweep_stale_wheel_cache_entries",
     "sweep_stale_wheel_scratch_dirs",
-    "sweep_stale_worker_images",
     "worker_image_target",
 ]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Every worker image repository starts with this prefix. It is also the
-# entry taskq.testing._shared_containers._SWEEP_IMAGE_PREFIXES uses to treat
-# worker containers as sweep candidates - a property pinned by
-# test_image_hygiene.py (worker_image_target keeps the prefix).
+# Every e2e image repository starts with one of these prefixes. They are also
+# the entries taskq.testing._shared_containers._REPO_OWNED_IMAGE_PREFIXES uses
+# to treat e2e containers as sweep candidates - a property pinned by
+# test_image_hygiene.py (target helpers keep these prefixes).
 WORKER_IMAGE_PREFIX = "taskq-e2e-worker"
+EXAMPLE_E2E_IMAGE_PREFIX = "taskq-example-e2e"
+E2E_IMAGE_PREFIXES: tuple[str, ...] = (WORKER_IMAGE_PREFIX, EXAMPLE_E2E_IMAGE_PREFIX)
 
 # Stable, content-addressed cache for the wheels the worker image installs
 # (populated by _build_wheel in conftest; gitignored via the existing
@@ -89,7 +94,9 @@ WORKER_IMAGE_PREFIX = "taskq-e2e-worker"
 # session - so only the age backstop applies.
 WHEEL_CACHE_DIR = _REPO_ROOT / "dist-e2e-wheels"
 
-_PID_OWNED_REPOSITORY_RE = re.compile(rf"^{re.escape(WORKER_IMAGE_PREFIX)}-r(\d+)$")
+_PID_OWNED_REPOSITORY_RE = re.compile(
+    rf"^(?:{'|'.join(re.escape(prefix) for prefix in E2E_IMAGE_PREFIXES)})-r(\d+)$"
+)
 _WHEEL_SCRATCH_DIR_RE = re.compile(r"^dist-e2e-(\d+)$")
 
 
@@ -105,12 +112,19 @@ def worker_image_target(pid: int) -> str:
     return f"{WORKER_IMAGE_PREFIX}-r{pid}"
 
 
-def should_sweep_stale_worker_image(*, repository: str, created: datetime, now: datetime) -> bool:
-    """Keep/remove decision for one worker-image repository - the image twin
-    of ``taskq.testing._shared_containers.should_sweep_stale_network``: the
-    pid suffix IS the owner identity, so sweep iff that pid is dead, with
-    the 24 h age backstop against pid recycling.
+def example_e2e_image_target(pid: int) -> str:
+    """The pid-owned DockerTarget repository name for example-image e2e tests."""
+    return f"{EXAMPLE_E2E_IMAGE_PREFIX}-r{pid}"
 
+
+def should_sweep_stale_e2e_image(*, repository: str, created: datetime, now: datetime) -> bool:
+    """Keep/remove decision for one e2e-image repository - the image twin of
+    ``taskq.testing._shared_containers.should_sweep_stale_network``: the pid
+    suffix IS the owner identity, so sweep iff that pid is dead, with the
+    24 h age backstop against pid recycling.
+
+    Covers both pid-owned worker repositories (``taskq-e2e-worker-r<pid>``)
+    and pid-owned example-image e2e repositories (``taskq-example-e2e-r<pid>``).
     Legacy exact-name repositories and any other name shape are never
     auto-swept: a legacy name records no owner, and a concurrent checkout
     running pre-ownership code can still be building into it -
@@ -126,7 +140,7 @@ def should_sweep_stale_wheel_scratch_dir(*, name: str, created: datetime, now: d
     """Keep/remove decision for one wheel scratch dir (``dist-e2e-<pid>`` -
     the pid-unique ``uv build --out-dir`` of a run's ``_build_wheel``).
 
-    Same rule as :func:`should_sweep_stale_worker_image`: the pid suffix is
+    Same rule as :func:`should_sweep_stale_e2e_image`: the pid suffix is
     the owner identity; sweep iff dead, with the age backstop. The
     content-addressed :data:`WHEEL_CACHE_DIR` and any non-``dist-e2e-<pid>``
     name are not scratch dirs and are never matched.
@@ -153,9 +167,9 @@ def should_sweep_stale_wheel_cache_entry(*, created: datetime, now: datetime) ->
 # ── Docker I/O wrappers (best-effort: never raise) ─────────────────────────
 
 
-def _worker_image_entries() -> list[tuple[str, datetime]]:
-    """``(tag, created)`` for every image whose repository starts with the
-    worker prefix. Best-effort: a Docker error yields ``[]``.
+def _e2e_image_entries() -> list[tuple[str, datetime]]:
+    """``(tag, created)`` for every image whose repository starts with one of
+    :data:`E2E_IMAGE_PREFIXES`. Best-effort: a Docker error yields ``[]``.
 
     One listing call for both sweeps and the manual clean; the created
     timestamp parses through the shared sweep's tolerant
@@ -178,16 +192,16 @@ def _worker_image_entries() -> list[tuple[str, datetime]]:
             entries.extend(
                 (tag, created)
                 for tag in image.tags
-                if tag.rsplit(":", 1)[0].startswith(WORKER_IMAGE_PREFIX)
+                if tag.rsplit(":", 1)[0].startswith(E2E_IMAGE_PREFIXES)
             )
         except DockerException:
             continue
     return entries
 
 
-def sweep_stale_worker_images() -> int:
-    """Session-start sweep: remove pid-owned worker images whose owner pid
-    is dead (crashed runs' leftovers). Never raises; per-image Docker errors
+def sweep_stale_e2e_images() -> int:
+    """Session-start sweep: remove pid-owned e2e images whose owner pid is
+    dead (crashed runs' leftovers). Never raises; per-image Docker errors
     (e.g. an image a leftover container still references) skip that image
     for a later sweep. Returns how many were removed.
     """
@@ -200,8 +214,8 @@ def sweep_stale_worker_images() -> int:
         return 0
     now = datetime.now(tz=UTC)
     swept = 0
-    for tag, created in _worker_image_entries():
-        if not should_sweep_stale_worker_image(
+    for tag, created in _e2e_image_entries():
+        if not should_sweep_stale_e2e_image(
             repository=tag.rsplit(":", 1)[0], created=created, now=now
         ):
             continue
@@ -255,14 +269,15 @@ def sweep_stale_wheel_cache_entries() -> int:
     return swept
 
 
-def remove_worker_image(tag: str) -> bool:
-    """Teardown removal of exactly this session's worker image tag.
+def remove_e2e_image(tag: str) -> bool:
+    """Teardown removal of exactly this session's pid-owned e2e image tag.
 
     Safe to call blind: the pid-owned repository name guarantees no other
-    session can hold this tag (see :func:`worker_image_target`). Non-force,
-    so an image some leftover container still references is refused rather
-    than ripped out - it then falls to the next session-start sweep. Best-
-    effort: a failure is reported on one ``[TaskQ]`` line, never raised.
+    session can hold this tag (see :func:`worker_image_target` and
+    :func:`example_e2e_image_target`). Non-force, so an image some leftover
+    container still references is refused rather than ripped out - it then
+    falls to the next session-start sweep. Best-effort: a failure is reported
+    on one ``[TaskQ]`` line, never raised.
     """
     import docker
     from docker.errors import DockerException
@@ -270,7 +285,7 @@ def remove_worker_image(tag: str) -> bool:
     try:
         docker.from_env().images.remove(tag)
     except DockerException as exc:
-        print(f"[TaskQ] event=e2e-worker-image-removal-failed tag={tag} error={exc!r}")
+        print(f"[TaskQ] event=e2e-image-removal-failed tag={tag} error={exc!r}")
         return False
     return True
 
@@ -303,8 +318,9 @@ def clean_e2e_strays() -> None:
 
     1. Stale test containers + pid-suffixed networks - the standard sweep
        every e2e run starts with (:func:`cleanup_stale_testcontainers`).
-    2. Worker images this tier built: pid-owned repositories whose owner
-       pid is dead, plus LEGACY ``taskq-e2e-worker:sha-*`` images from
+    2. Images this tier built: pid-owned worker (``taskq-e2e-worker-r<pid>``)
+       and example-image (``taskq-example-e2e-r<pid>``) repositories whose
+       owner pid is dead, plus LEGACY ``taskq-e2e-worker:sha-*`` images from
        pre-ownership runs (no owner is recorded in those names, so the
        automatic sweep must leave them; here they are unambiguously this
        tier's strays). Removal is non-force: any image a container still
@@ -331,10 +347,10 @@ def clean_e2e_strays() -> None:
     removed = 0
     skipped = 0
     if client is not None:
-        for tag, created in _worker_image_entries():
+        for tag, created in _e2e_image_entries():
             repository = tag.rsplit(":", 1)[0]
             if _PID_OWNED_REPOSITORY_RE.fullmatch(repository):
-                if not should_sweep_stale_worker_image(
+                if not should_sweep_stale_e2e_image(
                     repository=repository, created=created, now=now
                 ):
                     print(f"[TaskQ] clean-e2e: keeping image {tag} (owner pid alive)")

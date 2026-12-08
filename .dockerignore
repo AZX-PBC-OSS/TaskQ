@@ -1,8 +1,12 @@
 # Keep both the production and examples build contexts small. The example
 # Compose stack builds from the repository root, so examples/ must remain.
 .git
+.github
+.shipwright
+.worktrees
 .venv
 venv
+vendor
 .env
 .env.*
 __pycache__
@@ -10,8 +14,15 @@ __pycache__
 .pytest_cache
 .mypy_cache
 .ruff_cache
+.hypothesis
+.measurements
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
 site
 dist
+dist-e2e-*
 build
 docs
 tests

@@ -3,12 +3,15 @@
 # Multi-stage: a uv builder resolves the locked dependency set (uv.lock,
 # --locked, dev group excluded) and a slim runtime ships only the resulting
 # virtualenv. Reference documentation lives in docs/guides/deployment.md
-# (Container); CI builds this image on every release tag, build only, no push.
+# (Container); CI builds, smoke-tests, and scans this image on every release
+# tag (no push).
 #
-# The image carries the taskq CLI and library only. Applications that use
-# TaskQ extend it (PATH already points at /app/.venv/bin):
+# The image carries the taskq CLI and library only. Build it locally (or in
+# your own registry pipeline) with `docker build -t taskq-worker .` — CI does
+# not publish a prebuilt image — then extend it (PATH already points at
+# /app/.venv/bin):
 #
-#     FROM taskq-worker
+#     FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
 #     COPY myapp/ myapp/
 #     CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
 
@@ -16,12 +19,16 @@
 
 # ── builder ─────────────────────────────────────────────────────────────
 # uv version-pinned to a release satisfying pyproject's required-version
-# (>=0.13.0); its python3.13-trixie-slim image matches .python-version, so the
-# sync below never downloads a second interpreter.
+# (>=0.13.0). UV_PYTHON_PREFERENCE=only-system + UV_PYTHON=3.13 bind the
+# builder sync to this image's 3.13 interpreter (independent of the repo's
+# .python-version) so `COPY . .` never makes uv download a second
+# interpreter that does not exist in the 3.13 runtime stage.
 FROM ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_PYTHON=3.13
 
 WORKDIR /app
 

@@ -42,13 +42,15 @@ The worker is a single asyncio process running a `TaskGroup` of sibling coroutin
 
 The repo carries a production image definition at
 [`Dockerfile`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/Dockerfile) at
-the repository root; CI builds it on every release tag (build only, no push).
+the repository root; CI builds, smoke-tests, and scans it on every release tag
+(no push).
 It is a multi-stage build: a uv builder stage resolves the locked dependency
 set with `uv sync --locked --no-dev --no-install-project` (dev group excluded,
-`otel` and `redis` extras installed), and a slim runtime stage installs the
-project non-editably over that venv with
-`uv sync --locked --no-dev --no-editable`, then ships only the resulting venv,
-run as a non-root `taskq` user. Every release also publishes a CycloneDX bill
+`otel` and `redis` extras installed) and then installs the project non-editably
+into that venv with `uv sync --locked --no-dev --no-editable`; a slim runtime
+stage (`python:3.13-slim-trixie`, with `pip` removed and no `uv` or source tree)
+copies only `/app/.venv` from the builder and runs as a non-root `taskq` user.
+Every release also publishes a CycloneDX bill
 of materials (`uv export --format cyclonedx1.5 --locked --all-extras --no-dev`,
 kept as the `release-sbom` workflow artifact for 90 days and attached to the
 GitHub release), and the release is blocked by a Trivy container scan of the
@@ -59,11 +61,17 @@ the TCP health listener, and its `HEALTHCHECK` runs `taskq health ready`
 against the in-container Unix socket, the same exec probe the Kubernetes and
 Compose recipes below use.
 
-Applications that use TaskQ extend the image rather than duplicating it;
-`PATH` already points at the installed venv:
+Applications that use TaskQ build the base image locally from this repository's
+root `Dockerfile` (CI builds and scans it without pushing to a registry) and
+extend it rather than duplicating it; `PATH` already points at the installed
+venv:
+
+```bash
+docker build -t taskq-worker .
+```
 
 ```dockerfile
-FROM taskq-worker        # this repo's Dockerfile, as built by CI
+FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
 COPY myapp/ myapp/
 CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
 ```
@@ -72,34 +80,36 @@ TaskQ's image surfaces are also expressible as
 [containerspec](https://github.com/AZX-PBC-OSS/containerspec) `ImageSpec`
 chains — fluent, content-hashed specs whose hash is the build's cache key.
 The examples Compose stack uses this opt-in today:
-`benchmarks/example_image_spec.py` expresses `examples/Dockerfile` as a spec
-(byte-equal output, verified) and builds it under a content-hashed tag;
-`examples/docker-compose.yml` picks that tag up from `TASKQ_EXAMPLE_IMAGE`,
+`benchmarks/example_image_spec.py` mirrors `examples/Dockerfile` as a spec
+(same `python:3.14-slim-trixie` base, `UV_PYTHON_PREFERENCE=only-system` and
+`UV_PYTHON=3.14` interpreter binding, pinned `uv`, locked `--no-dev`
+`fastapi`+`redis` sync, `pip` and cache removal, and non-root `taskq` runtime
+user, using containerspec's own staged-context and fixed-UID user/chown layers
+rather than byte-equal Dockerfile output) and builds it under a content-hashed
+tag; `examples/docker-compose.yml` picks that tag up from `TASKQ_EXAMPLE_IMAGE`,
 so repeated compose runs skip the docker build entirely — including after a
 BuildKit cache prune, where the warm run drops from tens of seconds to about
-one. Set it before `docker compose up` (no `--build`):
+one.
+
+The default pull policy is `build` — a plain `docker compose up` always
+rebuilds THIS tree's image, so a cold start can never silently serve a
+stale `taskq-example:dev` left by another checkout (the worktree-global
+tag is shared). The content-hashed fast path opts out explicitly by setting
+`TASKQ_EXAMPLE_PULL_POLICY=missing` beside `TASKQ_EXAMPLE_IMAGE` (the
+hash tag is content-addressed, so `missing` cannot serve a stale tree).
+Sync the repo environment first with `make install` (or
+`uv sync --locked --all-extras --group dev --group e2e` so `containerspec[build]`
+from the `e2e` group is installed), then run:
 
 ```bash
-export TASKQ_EXAMPLE_IMAGE="$(uv run python benchmarks/example_image_spec.py)"
+export TASKQ_EXAMPLE_IMAGE="$(uv run --no-sync python benchmarks/example_image_spec.py)"
+export TASKQ_EXAMPLE_PULL_POLICY=missing
 docker compose -f examples/docker-compose.yml up -d
 ```
 
 The production `Dockerfile` is deliberately NOT spec-expressed: containerspec
 cannot render its `HEALTHCHECK`, and its release-tag-only build cadence has
 no repeated-run cost for a content hash to amortize.
-
-The default pull policy is `build` — a plain `docker compose up` always
-rebuilds THIS tree's image, so a cold start can never silently serve a
-stale `taskq-example:dev` left by another checkout (the worktree-global
-tag is shared). The content-hashed fast path opts out explicitly — set
-`TASKQ_EXAMPLE_PULL_POLICY=missing` beside `TASKQ_EXAMPLE_IMAGE` (the
-hash tag is content-addressed, so `missing` cannot serve a stale tree):
-
-```bash
-export TASKQ_EXAMPLE_IMAGE="$(uv run python benchmarks/example_image_spec.py)"
-export TASKQ_EXAMPLE_PULL_POLICY=missing
-docker compose -f examples/docker-compose.yml up -d
-```
 
 ### systemd
 

@@ -62,6 +62,10 @@ services:
     container_name: taskq-admin
     working_dir: /app
     environment:
+      # Match this image's Python 3.13 interpreter independently of the repo's
+      # mounted .python-version so container start never downloads a second Python.
+      UV_PYTHON_PREFERENCE: only-system
+      UV_PYTHON: "3.13"
       TASKQ_PG_DSN: postgresql://taskq:taskq@postgres:5432/taskq
       TASKQ_REDIS_URL: redis://redis:6379/0
       TASKQ_SCHEMA_NAME: taskq

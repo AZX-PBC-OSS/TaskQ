@@ -30,9 +30,11 @@ built on first use, torn down (and proven torn down) at module exit.
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -46,22 +48,21 @@ from pydantic import TypeAdapter
 from taskq import JobId, TaskQ
 from taskq.testing._shared_containers import creator_labels, skip_test_without_docker
 
-pytestmark = [
-    pytest.mark.integration,
-    # The slow lane's member, not the fast matrix's: the stack's lifecycle is
-    # one module-scoped ``docker compose up -d --build`` whose setup bears the
-    # cold image build (uv sync inside the Dockerfile) — 88% of the module's
-    # summed time is setup, ~105s of wall per fast-matrix leg it rides
-    # (measured 2026-10-06, the CI-runtime measurement). The fast lanes'
-    # ``-m "not slow"`` deselects it here; the slow-suite lane runs it on the
-    # same standard runner (Docker + --all-extras) at -n 2, where the module's
-    # auto xdist_group keeps the whole stack on one worker — exactly one
-    # compose boot, as here.
-    # The 900s timeout below stays: the cold build fits no 300s budget in
-    # either lane.
-    pytest.mark.slow,
-    pytest.mark.timeout(900),
-]
+# Live stack tests belong to the slow integration lane, not the fast matrix:
+# the stack's lifecycle is one module-scoped ``docker compose up -d --build``
+# whose setup bears the cold image build (uv sync inside the Dockerfile) — 88%
+# of the module's summed time is setup, ~105s of wall per fast-matrix leg it
+# rides (measured 2026-10-06, the CI-runtime measurement). The fast lanes'
+# ``-m "not slow"`` deselects them; the slow-suite lane runs them on the same
+# standard runner (Docker + --all-extras) at -n 2, where the module's auto
+# xdist_group keeps the whole stack on one worker — exactly one compose boot.
+# The 900s timeout stays: the cold build fits no 300s budget in either lane.
+# Hermetic unit tests in this file omit these marks so they run in every fast
+# unit lane without Docker.
+_SCRUBBED_COMPOSE_ENV_VARS: tuple[str, ...] = (
+    "TASKQ_EXAMPLE_IMAGE",
+    "TASKQ_EXAMPLE_PULL_POLICY",
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _COMPOSE_FILE = _REPO_ROOT / "examples" / "docker-compose.yml"
@@ -103,8 +104,27 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _compose_subprocess_env() -> dict[str, str]:
+    """Subprocess environment for compose commands with example-image fast-path
+    overrides scrubbed.
+
+    ``compose_stack`` runs ``docker compose up -d --build`` against
+    ``examples/Dockerfile``. Inheriting ``TASKQ_EXAMPLE_IMAGE`` or
+    ``TASKQ_EXAMPLE_PULL_POLICY`` from a caller's shell (e.g. after running the
+    deployment guide's ImageSpec fast path) would cause Compose to overwrite
+    that content-addressed tag with the Dockerfile build.
+    """
+    return {k: v for k, v in os.environ.items() if k not in _SCRUBBED_COMPOSE_ENV_VARS}
+
+
 def _run(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)  # noqa: S603
+    return subprocess.run(  # noqa: S603
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=_compose_subprocess_env(),
+    )
 
 
 def _tail(text: str, lines: int = 40) -> str:
@@ -405,6 +425,41 @@ async def completed_jobs(compose_stack: ComposeStack) -> CompletedJobs:
 # ── Tests ───────────────────────────────────────────────────────────────────
 
 
+def test_compose_run_scrubs_example_image_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running compose commands strips ``TASKQ_EXAMPLE_IMAGE`` and
+    ``TASKQ_EXAMPLE_PULL_POLICY`` from the child environment while preserving
+    unrelated variables, so ``up --build`` cannot overwrite an ImageSpec tag."""
+    monkeypatch.setenv("TASKQ_EXAMPLE_IMAGE", "taskq-example:sha-0123456789abcdef")
+    monkeypatch.setenv("TASKQ_EXAMPLE_PULL_POLICY", "missing")
+    monkeypatch.setenv("TASKQ_COMPOSE_TEST_SENTINEL", "keep-me")
+
+    result = _run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os; print(json.dumps({"
+                "'image': os.environ.get('TASKQ_EXAMPLE_IMAGE'), "
+                "'pull_policy': os.environ.get('TASKQ_EXAMPLE_PULL_POLICY'), "
+                "'sentinel': os.environ.get('TASKQ_COMPOSE_TEST_SENTINEL')"
+                "}))"
+            ),
+        ],
+        timeout=30.0,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "image": None,
+        "pull_policy": None,
+        "sentinel": "keep-me",
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_stack_boots_and_serves_the_operator_endpoints(compose_stack: ComposeStack) -> None:
     """The stack is up: app and admin serve, both workers are live in the DB."""
     stack = compose_stack
@@ -426,6 +481,9 @@ def test_stack_boots_and_serves_the_operator_endpoints(compose_stack: ComposeSta
     ), "both composed workers must be heartbeating"
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_http_enqueued_jobs_all_reach_succeeded_through_the_composed_workers(
     compose_stack: ComposeStack,
     completed_jobs: CompletedJobs,
@@ -447,6 +505,9 @@ def test_http_enqueued_jobs_all_reach_succeeded_through_the_composed_workers(
         assert finished_at, job_id
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_client_enqueued_typed_results_round_trip_through_the_composed_workers(
     completed_jobs: CompletedJobs,
 ) -> None:
@@ -454,6 +515,9 @@ def test_client_enqueued_typed_results_round_trip_through_the_composed_workers(
     assert len(completed_jobs.summer_ids) == len(_SUMMER_VALUES)
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_admin_sidecar_shows_the_completed_jobs_and_counts_agree(
     compose_stack: ComposeStack,
     completed_jobs: CompletedJobs,
@@ -483,6 +547,9 @@ def test_admin_sidecar_shows_the_completed_jobs_and_counts_agree(
             assert counts.json() == {"count": len(ids)}, actor_name
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_a_job_cancels_live_through_the_admin_sidecar(
     compose_stack: ComposeStack,
 ) -> None:
@@ -536,6 +603,9 @@ def test_a_job_cancels_live_through_the_admin_sidecar(
         pytest.fail(f"the job did not reach cancelled through the sidecar's cancel: {_status()}")
 
 
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_compose_project_holds_exactly_the_expected_objects_midrun(
     compose_stack: ComposeStack,
 ) -> None:
