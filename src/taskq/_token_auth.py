@@ -8,7 +8,41 @@ ASCII comparison semantics without duplicating security-sensitive logic.
 from collections.abc import Sequence
 from hmac import compare_digest
 
-__all__ = ["ascii_tokens_match", "verify_bearer_authorization"]
+__all__ = [
+    "ascii_tokens_match",
+    "validate_bearer_token_value",
+    "verify_bearer_authorization",
+]
+
+
+def validate_bearer_token_value(token: str, *, field_name: str) -> str:
+    """Validate that a configured bearer token can actually be presented over HTTP.
+
+    Matches :func:`verify_bearer_authorization`: rejects empty strings, non-ASCII
+    characters, ASCII horizontal whitespace (SP / HTAB), ASCII control characters
+    (``0x00``-``0x1F``), and DEL (``0x7F``) so an invisible secret typo such as a
+    trailing newline from a mounted secret file fails fast at startup/validation
+    instead of booting into permanent ``401`` responses. Never echoes *token* in
+    the error message.
+    """
+    if not token:
+        raise ValueError(f"{field_name} must be a non-empty ASCII bearer token")
+    if not token.isascii():
+        raise ValueError(
+            f"{field_name} must contain only ASCII characters "
+            "(non-ASCII characters cannot be presented in an Authorization: Bearer header)"
+        )
+    if any(ch in (" ", "\t") for ch in token):
+        raise ValueError(
+            f"{field_name} must not contain spaces or tabs "
+            "(SP/HTAB cannot be presented in an Authorization: Bearer header)"
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise ValueError(
+            f"{field_name} must not contain ASCII control characters or DEL "
+            "(0x00-0x1F and 0x7F cannot be presented in an Authorization: Bearer header)"
+        )
+    return token
 
 
 def ascii_tokens_match(presented: object, expected: str) -> bool:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ import structlog
 from taskq import _json
 from taskq._reaper import reap_cancelled_child
 from taskq._shield import shield_until_complete
-from taskq._token_auth import verify_bearer_authorization
+from taskq._token_auth import validate_bearer_token_value, verify_bearer_authorization
 from taskq.obs import get_logger
 from taskq.worker.health import (
     HealthTcpBindError,
@@ -63,10 +64,13 @@ __all__ = [
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS: Final[float] = 0.5
-"""Transport margin added on top of ``health_readiness_check_timeout`` per child probe."""
+"""Transport margin added on top of child readiness work per child probe."""
 
 _AGGREGATE_PROBE_OVERHEAD_SECS: Final[float] = 1.0
-"""Sweep scheduling overhead added on top of the per-child probe timeout."""
+"""Sweep scheduling overhead added on top of the wave-sized aggregate probe budget."""
+
+_MAX_DERIVED_PROBE_DEADLINE_SECS: Final[float] = 60.0
+"""Upper bound on the derived multi-wave aggregate readiness sweep deadline."""
 
 _WAITER_TIMEOUT_MARGIN_SECS: Final[float] = 0.5
 """Safety margin above the aggregate sweep deadline for single-flight waiters."""
@@ -83,6 +87,7 @@ type WorkerReadyReason = Literal[
     "starting",
     "socket_unreachable",
     "probe_timeout",
+    "sweep_deadline_exceeded",
     "not_ready",
     "invalid_response",
     "restarting",
@@ -215,6 +220,7 @@ class ResolvedSupervisorHealthConfig:
     request_timeout: float = 2.0
     max_header_bytes: int = 16 * 1024
     readiness_check_timeout: float = 5.0
+    pg_ping_timeout: float = 0.2
 
 
 def resolve_supervisor_health_config(
@@ -257,6 +263,7 @@ def resolve_supervisor_health_config(
             request_timeout=settings.health_request_timeout,
             max_header_bytes=settings.health_max_header_bytes,
             readiness_check_timeout=settings.health_readiness_check_timeout,
+            pg_ping_timeout=settings.health_pg_ping_timeout,
         )
 
     resolved_port = (
@@ -274,6 +281,7 @@ def resolve_supervisor_health_config(
             request_timeout=settings.health_request_timeout,
             max_header_bytes=settings.health_max_header_bytes,
             readiness_check_timeout=settings.health_readiness_check_timeout,
+            pg_ping_timeout=settings.health_pg_ping_timeout,
         )
 
     if not resolved_host.strip():
@@ -292,9 +300,7 @@ def resolve_supervisor_health_config(
     )
     token: str | None
     if raw_token:
-        if not raw_token.isascii():
-            raise ValueError("TASKQ_HEALTH_TOKEN must be a non-empty ASCII string")
-        token = raw_token
+        token = validate_bearer_token_value(raw_token, field_name="TASKQ_HEALTH_TOKEN")
     else:
         token = None
         if not settings.is_dev_environment and settings.health_require_token:
@@ -313,6 +319,7 @@ def resolve_supervisor_health_config(
         request_timeout=settings.health_request_timeout,
         max_header_bytes=settings.health_max_header_bytes,
         readiness_check_timeout=settings.health_readiness_check_timeout,
+        pg_ping_timeout=settings.health_pg_ping_timeout,
     )
 
 
@@ -405,6 +412,7 @@ class WorkgroupHealthServer:
         children: Mapping[str, ManagedWorkerState],
         shutting_down: asyncio.Event,
         socket_path_for: Callable[[str, UUID], str],
+        worker_count: int | None = None,
         probe_fn: UnixProbeFn = probe_unix_health_socket,
         probe_deadline_secs: float | None = None,
         per_child_timeout_secs: float | None = None,
@@ -417,15 +425,29 @@ class WorkgroupHealthServer:
         self._shutting_down = shutting_down
         self._socket_path_for = socket_path_for
         self._probe_fn = probe_fn
-        derived_per_child = config.readiness_check_timeout + _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS
+        self._max_concurrent_probes = max(1, max_concurrent_probes)
+        effective_worker_count = max(
+            len(children),
+            worker_count if worker_count is not None else 0,
+        )
+        waves = max(1, math.ceil(effective_worker_count / self._max_concurrent_probes))
+        derived_per_child = (
+            config.readiness_check_timeout
+            + (2.0 * config.pg_ping_timeout)
+            + _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS
+        )
         self._per_child_timeout_secs = (
             per_child_timeout_secs if per_child_timeout_secs is not None else derived_per_child
         )
-        derived_deadline = self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS
+        raw_deadline = waves * self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS
+        deadline_cap = max(
+            _MAX_DERIVED_PROBE_DEADLINE_SECS,
+            self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS,
+        )
+        derived_deadline = min(raw_deadline, deadline_cap)
         self._probe_deadline_secs = (
             probe_deadline_secs if probe_deadline_secs is not None else derived_deadline
         )
-        self._max_concurrent_probes = max(1, max_concurrent_probes)
         self._waiter_timeout_secs = (
             waiter_timeout_secs
             if waiter_timeout_secs is not None
@@ -544,15 +566,19 @@ class WorkgroupHealthServer:
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            return _WorkerReadyEntry(ready=False, reason="probe_timeout")
+            return _WorkerReadyEntry(ready=False, reason="sweep_deadline_exceeded")
 
+        probe_started = False
+        truncated_by_sweep_deadline = False
         try:
             async with asyncio.timeout(remaining):
                 async with semaphore:
                     remaining_after_sem = deadline - time.monotonic()
                     if remaining_after_sem <= 0.0:
-                        return _WorkerReadyEntry(ready=False, reason="probe_timeout")
+                        return _WorkerReadyEntry(ready=False, reason="sweep_deadline_exceeded")
+                    truncated_by_sweep_deadline = remaining_after_sem < self._per_child_timeout_secs
                     probe_timeout = min(self._per_child_timeout_secs, remaining_after_sem)
+                    probe_started = True
                     async with asyncio.timeout(probe_timeout):
                         probe_result = await self._probe_fn(
                             snap_socket_path,
@@ -560,6 +586,8 @@ class WorkgroupHealthServer:
                             request_timeout=probe_timeout,
                         )
         except TimeoutError:
+            if not probe_started or truncated_by_sweep_deadline:
+                return _WorkerReadyEntry(ready=False, reason="sweep_deadline_exceeded")
             return _WorkerReadyEntry(ready=False, reason="probe_timeout")
         except asyncio.CancelledError:
             raise
@@ -584,6 +612,9 @@ class WorkgroupHealthServer:
             return _WorkerReadyEntry(ready=False, reason="restarting")
         if snap_process.returncode is not None:
             return _WorkerReadyEntry(ready=False, reason="restarting")
+
+        if probe_result.outcome == "probe_timeout" and truncated_by_sweep_deadline:
+            return _WorkerReadyEntry(ready=False, reason="sweep_deadline_exceeded")
 
         return _map_probe_outcome(probe_result)
 
@@ -734,7 +765,7 @@ class WorkgroupHealthServer:
                 ready=False,
                 status="not_ready",
                 workers={
-                    name: _WorkerReadyEntry(ready=False, reason="probe_timeout")
+                    name: _WorkerReadyEntry(ready=False, reason="sweep_deadline_exceeded")
                     for name in self._children
                 },
             )

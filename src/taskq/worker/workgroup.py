@@ -1460,6 +1460,7 @@ _SUPERVISOR_HEALTH_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
     "health_require_token",
     "health_request_timeout",
     "health_max_header_bytes",
+    "health_pg_ping_timeout",
     "health_readiness_check_timeout",
     "metrics_port",
 )
@@ -1544,6 +1545,23 @@ async def run_forever(config_path: Path) -> None:
                 "OTLP push."
             ),
         )
+    if workers_without_metrics_port:
+        stripped_otel_vars = sorted(
+            neutralize_prometheus_pull_env(dict(os.environ), strip_exporter=True)
+        )
+        if stripped_otel_vars:
+            logger.warning(
+                "workgroup-otel-prometheus-pull-ignored",
+                stripped_env_vars=stripped_otel_vars,
+                workers_without_metrics_port=workers_without_metrics_port,
+                note=(
+                    "Ambient OpenTelemetry Prometheus pull configuration is neutralized for "
+                    "workgroup children without an explicit [[workers]].metrics_port because "
+                    "multiple workers cannot share one scrape port (non-prometheus OTel "
+                    "exporters such as otlp or console are preserved). Configure an explicit "
+                    "per-worker [[workers]].metrics_port in the workgroup TOML or use OTLP push."
+                ),
+            )
 
     # Step 2: Construct complete child registry and shutdown event BEFORE
     # binding any TCP health listener so early /ready requests observe
@@ -1589,6 +1607,7 @@ async def run_forever(config_path: Path) -> None:
                 children=children,
                 shutting_down=shutting_down,
                 socket_path_for=_health_socket_path,
+                worker_count=len(config.workers),
             )
             await health_server.start()
             stack.push_async_callback(health_server.stop)

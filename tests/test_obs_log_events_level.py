@@ -360,7 +360,12 @@ def test_classification_table_pins() -> None:
     assert "state-change" in obs_structlog._HAPPY_PATH_EVENTS
     assert "cancel_phase_change" in obs_structlog._HAPPY_PATH_EVENTS
     assert "dispatch" in obs_structlog._HAPPY_PATH_EVENTS
-    for name in ("job-failed", "isolate-self-complete", "worker-watchdog-trip"):
+    for name in (
+        "job-failed",
+        "isolate-self-complete",
+        "worker-watchdog-trip",
+        "workgroup-otel-prometheus-pull-ignored",
+    ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import signal
 import socket
 import sys
 import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
@@ -18,6 +20,7 @@ import pytest
 import structlog.testing
 
 from taskq._ids import new_uuid
+from taskq._token_auth import verify_bearer_authorization
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker._workgroup_health import (
@@ -309,9 +312,11 @@ async def test_supervisor_aggregate_truth_table() -> None:
         assert payload["workers"]["beta"] == {"ready": False, "reason": "starting"}
 
         # 2. All children spawned and ready -> /ready 200
-        alpha.process = _as_process(_FakeProcess(pid=101))
+        alpha_proc = _FakeProcess(pid=101)
+        beta_proc = _FakeProcess(pid=102)
+        alpha.process = _as_process(alpha_proc)
         alpha.spawned_at = 1.0
-        beta.process = _as_process(_FakeProcess(pid=102))
+        beta.process = _as_process(beta_proc)
         beta.spawned_at = 1.0
         outcomes["alpha"] = UnixHealthProbeResult(outcome="ready", status_code=200)
         outcomes["beta"] = UnixHealthProbeResult(outcome="ready", status_code=200)
@@ -336,6 +341,25 @@ async def test_supervisor_aggregate_truth_table() -> None:
             assert payload["ready"] is False
             assert payload["workers"]["alpha"] == {"ready": True}
             assert payload["workers"]["beta"] == {"ready": False, "reason": outcome_name}
+
+        # 3b. Pre-probe restarting states: exited process (returncode != None) and
+        #     cleared process awaiting respawn (process=None with spawned_at > 0).
+        outcomes["beta"] = UnixHealthProbeResult(outcome="ready", status_code=200)
+        beta_proc.set_returncode(1)
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        payload = json.loads(body)
+        assert payload["workers"]["alpha"] == {"ready": True}
+        assert payload["workers"]["beta"] == {"ready": False, "reason": "restarting"}
+
+        beta.process = None
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        payload = json.loads(body)
+        assert payload["workers"]["alpha"] == {"ready": True}
+        assert payload["workers"]["beta"] == {"ready": False, "reason": "restarting"}
+
+        beta.process = _as_process(_FakeProcess(pid=103))
 
         # 4. One child gave_up: /ready 503 (permanently_failed), /live STILL 200
         beta.gave_up = True
@@ -679,9 +703,10 @@ async def test_probe_deadline_and_bounded_fanout_isolate_slow_child() -> None:
 async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Default aggregate probe timeouts derive from TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + margin
-    so a valid child readiness check exceeding 1.5s succeeds under a workgroup."""
+    """Default per-child probe timeout derives from TASKQ_HEALTH_READINESS_CHECK_TIMEOUT +
+    2 * TASKQ_HEALTH_PG_PING_TIMEOUT + transport margin so valid child checks succeed."""
     monkeypatch.setenv("TASKQ_HEALTH_READINESS_CHECK_TIMEOUT", "3.0")
+    monkeypatch.setenv("TASKQ_HEALTH_PG_PING_TIMEOUT", "0.25")
     monkeypatch.setenv("TASKQ_HEALTH_PORT", "0")
     monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "budget-token")
 
@@ -691,6 +716,7 @@ async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
     )
     runtime = resolve_workgroup_runtime(cfg)
     assert runtime.health_config.readiness_check_timeout == 3.0
+    assert runtime.health_config.pg_ping_timeout == 0.25
 
     observed_timeouts: list[float] = []
 
@@ -707,11 +733,9 @@ async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
         children={"api": child},
         shutting_down=asyncio.Event(),
         socket_path_for=_health_socket_path,
+        worker_count=1,
         probe_fn=recording_probe,
     )
-    assert server._per_child_timeout_secs == 3.5  # pyright: ignore[reportPrivateUsage]
-    assert server._probe_deadline_secs == 4.5  # pyright: ignore[reportPrivateUsage]
-    assert server._waiter_timeout_secs == 5.0  # pyright: ignore[reportPrivateUsage]
 
     await server.start()
     try:
@@ -726,7 +750,130 @@ async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
         assert status == 200
         assert json.loads(body)["ready"] is True
         assert len(observed_timeouts) == 1
-        assert 3.0 < observed_timeouts[0] <= 3.5
+        # 3.0s readiness_check_timeout + 2 * 0.25s pg_ping_timeout + 0.5s margin = 4.0s
+        assert 3.5 < observed_timeouts[0] <= 4.0
+    finally:
+        await server.stop()
+
+
+async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency_cap() -> None:
+    """Workgroups with >16 workers size the aggregate deadline across fan-out waves so
+    later-wave workers receive their full per-child budget instead of starving."""
+    worker_count = 49  # 4 waves under default max_concurrent_probes=16
+    children = {
+        f"w{i}": _make_child(f"w{i}", process=_FakeProcess(pid=560 + i))
+        for i in range(worker_count)
+    }
+    in_flight = 0
+    peak_in_flight = 0
+    observed_timeouts: dict[str, float] = {}
+    sock_to_name = {
+        _health_socket_path(name, child.instance_id): name for name, child in children.items()
+    }
+
+    async def slow_ready_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal in_flight, peak_in_flight
+        _ = path
+        name = sock_to_name[socket_path]
+        observed_timeouts[name] = request_timeout
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            # 4 waves * 0.5s = 2.0s total wall clock, exceeding a single-wave
+            # deadline (0.8s + 1.0s = 1.8s) while staying comfortably inside
+            # the 4-wave derived deadline (4 * 0.8s + 1.0s = 4.2s).
+            await asyncio.sleep(0.5)
+            return UnixHealthProbeResult(outcome="ready", status_code=200)
+        finally:
+            in_flight -= 1
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token=None,
+        require_token=False,
+        readiness_check_timeout=0.3,
+        pg_ping_timeout=0.0,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        worker_count=worker_count,
+        probe_fn=slow_ready_probe,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 200, body
+        payload = json.loads(body)
+        assert payload["ready"] is True
+        assert len(payload["workers"]) == worker_count
+        assert all(entry == {"ready": True} for entry in payload["workers"].values())
+        assert peak_in_flight == 16
+        # Every wave, including the 4th-wave worker, received the full per-child budget (0.8s).
+        assert observed_timeouts[f"w{worker_count - 1}"] == pytest.approx(0.8, abs=0.01)
+    finally:
+        await server.stop()
+
+
+async def test_sweep_deadline_exceeded_distinguished_from_probe_timeout() -> None:
+    """A child that exhausts its own per-child budget reports probe_timeout, whereas children
+    starved or cut short by the aggregate sweep deadline report sweep_deadline_exceeded."""
+    children = {f"w{i}": _make_child(f"w{i}", process=_FakeProcess(pid=580 + i)) for i in range(3)}
+    sock_to_name = {
+        _health_socket_path(name, child.instance_id): name for name, child in children.items()
+    }
+    probed_workers: list[str] = []
+
+    async def hanging_or_timeout_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        _ = path
+        name = sock_to_name[socket_path]
+        probed_workers.append(name)
+        if name == "w1":
+            # Simulate probe_unix_health_socket returning probe_timeout on a truncated budget.
+            await asyncio.sleep(request_timeout)
+            return UnixHealthProbeResult(outcome="probe_timeout")
+        await asyncio.Event().wait()
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=hanging_or_timeout_probe,
+        per_child_timeout_secs=0.15,
+        probe_deadline_secs=0.22,
+        max_concurrent_probes=1,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        payload = json.loads(body)
+        assert payload["ready"] is False
+        # w0 ran first with its full 0.15s per-child allowance -> probe_timeout.
+        assert payload["workers"]["w0"] == {"ready": False, "reason": "probe_timeout"}
+        # w1 received only the truncated remainder (< 0.15s) -> sweep_deadline_exceeded.
+        assert payload["workers"]["w1"] == {"ready": False, "reason": "sweep_deadline_exceeded"}
+        # w2 never acquired the semaphore before the 0.22s sweep deadline -> sweep_deadline_exceeded.
+        assert payload["workers"]["w2"] == {"ready": False, "reason": "sweep_deadline_exceeded"}
+        assert "w0" in probed_workers
+        assert "w2" not in probed_workers
     finally:
         await server.stop()
 
@@ -1028,6 +1175,61 @@ def test_resolve_supervisor_health_config_rejects_non_ascii_token() -> None:
             worker_metrics_ports={"api": None},
             settings=settings,
         )
+
+
+@pytest.mark.parametrize(
+    ("bad_token", "expected_pattern"),
+    [
+        pytest.param("secret-newline\n", "control", id="trailing-lf"),
+        pytest.param("secret-cr\r", "control", id="trailing-cr"),
+        pytest.param("secret-nul\x00val", "control", id="embedded-nul"),
+        pytest.param("secret-del\x7f", "control", id="del-char"),
+        pytest.param("secret-trailing-space ", "spaces or tabs", id="trailing-space"),
+        pytest.param(" secret-leading-space", "spaces or tabs", id="leading-space"),
+        pytest.param("secret with space", "spaces or tabs", id="embedded-space"),
+        pytest.param("secret\twith\ttab", "spaces or tabs", id="embedded-tab"),
+        pytest.param("   ", "spaces or tabs", id="whitespace-only"),
+    ],
+)
+def test_resolve_supervisor_health_config_rejects_unpresentable_tokens(
+    bad_token: str,
+    expected_pattern: str,
+) -> None:
+    """Tokens containing whitespace or ASCII control characters fail resolution fast without echoing the secret."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_HEALTH_PORT": "0",
+            "TASKQ_HEALTH_TOKEN": bad_token,
+        }
+    )
+    with pytest.raises(ValueError, match=expected_pattern) as exc_info:
+        resolve_supervisor_health_config(
+            supervisor_health_port=None,
+            supervisor_health_host=None,
+            worker_metrics_ports={"api": None},
+            settings=settings,
+        )
+    # Never echo the configured secret in the error message.
+    assert "secret" not in str(exc_info.value)
+
+
+def test_resolve_supervisor_health_config_accepts_presentable_ascii_token() -> None:
+    """Printable ASCII tokens resolve cleanly and authenticate via Authorization: Bearer."""
+    token = "valid-Token_123+/=.~!@"
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_HEALTH_PORT": "0",
+            "TASKQ_HEALTH_TOKEN": token,
+        }
+    )
+    resolved = resolve_supervisor_health_config(
+        supervisor_health_port=None,
+        supervisor_health_host=None,
+        worker_metrics_ports={"api": None},
+        settings=settings,
+    )
+    assert resolved.token == token
+    assert verify_bearer_authorization((f"Bearer {token}",), resolved.token) is True
 
 
 @pytest.mark.parametrize(
@@ -1551,6 +1753,155 @@ async def test_run_forever_warns_ambient_metrics_port_only_when_worker_omits_exp
     assert ignored_warnings[0]["workers_without_metrics_port"] == ["beta"]
 
 
+@pytest.mark.parametrize(
+    ("workers", "expect_warning"),
+    [
+        pytest.param(
+            [
+                WorkerSpec(name="alpha", queues=["default"], metrics_port=19501),
+                WorkerSpec(name="beta", queues=["email"]),
+            ],
+            True,
+            id="worker-without-metrics-port-warns",
+        ),
+        pytest.param(
+            [
+                WorkerSpec(name="alpha", queues=["default"], metrics_port=19501),
+                WorkerSpec(name="beta", queues=["email"], metrics_port=19502),
+            ],
+            False,
+            id="all-workers-explicit-metrics-port-silent",
+        ),
+    ],
+)
+async def test_run_forever_warns_ambient_otel_prometheus_pull_only_when_worker_omits_metrics_port(
+    monkeypatch: pytest.MonkeyPatch,
+    workers: list[WorkerSpec],
+    expect_warning: bool,
+) -> None:
+    """workgroup-otel-prometheus-pull-ignored fires once with stripped var names (never values)
+    when ambient OTel Prometheus pull env is present and at least one worker lacks metrics_port."""
+    monkeypatch.delenv("TASKQ_METRICS_PORT", raising=False)
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp,prometheus")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", "19465")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
+
+    config = WorkgroupConfig(actors=SMOKE_REGISTRY_REF, workers=workers)
+    spawned = asyncio.Event()
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProcess:
+        spawned.set()
+        return _FakeProcess()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        task = asyncio.create_task(run_forever(Path("/tmp/fake-otel-prom-warn.toml")))  # noqa: S108
+        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
+        await asyncio.wait_for(spawned.wait(), timeout=3.0)
+        signal_handlers[signal.SIGTERM]()
+        await asyncio.wait_for(task, timeout=3.0)
+
+    otel_warnings = [e for e in logs if e.get("event") == "workgroup-otel-prometheus-pull-ignored"]
+    if not expect_warning:
+        assert otel_warnings == []
+        return
+
+    assert len(otel_warnings) == 1
+    warn = otel_warnings[0]
+    assert warn["log_level"] == "warning"
+    assert warn["workers_without_metrics_port"] == ["beta"]
+    assert warn["stripped_env_vars"] == [
+        "OTEL_EXPORTER_PROMETHEUS_HOST",
+        "OTEL_EXPORTER_PROMETHEUS_PORT",
+        "OTEL_METRICS_EXPORTER",
+    ]
+    # Env var values must never be logged in the warning.
+    rendered = repr(warn)
+    assert "19465" not in rendered
+    assert "otlp,prometheus" not in rendered
+    assert "127.0.0.1" not in rendered
+
+
+_REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
+
+
+def _make_real_child_launcher(
+    real_exec: Callable[..., Awaitable[asyncio.subprocess.Process]],
+) -> Callable[..., Awaitable[asyncio.subprocess.Process]]:
+    """Build a subprocess launcher that redirects ``taskq worker`` to the checked-in child harness
+    with the repository root prepended to ``PYTHONPATH`` so tests work from any working directory."""
+
+    async def launch_real_child(*cmd: object, **kwargs: Any) -> asyncio.subprocess.Process:
+        worker_idx = list(cmd).index("worker")
+        forwarded = [str(a) for a in cmd[worker_idx:]]
+        base_env = kwargs.get("env")
+        env = dict(base_env) if base_env is not None else os.environ.copy()
+        repo_root = str(_REPO_ROOT)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        child_kwargs = {**kwargs, "env": env}
+        return await real_exec(
+            sys.executable,
+            "-m",
+            "tests._workgroup_health_child",
+            *forwarded,
+            **child_kwargs,
+        )
+
+    return launch_real_child
+
+
+async def _wait_for_ready_with_child_diagnostics(
+    condition: Callable[[], Awaitable[bool]],
+    *,
+    logs: Sequence[Mapping[str, Any]],
+    timeout_secs: float,
+    description: str,
+) -> None:
+    """Wait for *condition* and include captured child stdout/stderr and exit events on timeout."""
+    try:
+        await wait_for_condition(condition, timeout=timeout_secs, description=description)
+    except AssertionError as exc:
+        child_lines = [
+            f"[{e.get('worker')}] {e.get('line')}"
+            for e in logs
+            if e.get("event") == "workgroup.child_output"
+        ]
+        child_exits = [
+            f"worker={e.get('worker')} exit_code={e.get('exit_code')}"
+            for e in logs
+            if e.get("event") == "workgroup-child-exit"
+        ]
+        spawn_failures = [
+            f"worker={e.get('worker')} error={e.get('exception.message') or e.get('exc_info') or e}"
+            for e in logs
+            if e.get("event") == "workgroup.spawn_failed"
+        ]
+        parts = [str(exc)]
+        if child_exits:
+            parts.append("child exits: " + "; ".join(child_exits))
+        if spawn_failures:
+            parts.append("spawn failures: " + "; ".join(spawn_failures))
+        if child_lines:
+            parts.append("child output:\n" + "\n".join(child_lines))
+        else:
+            parts.append("child output: <none captured>")
+        raise AssertionError("\n".join(parts)) from exc
+
+
 async def _wait_for_bound_port(logs: list[dict[str, Any]]) -> int:
     """Wait until the supervisor emits workgroup-health-http-server-started and return bound_port."""
     bound_port: int | None = None
@@ -1607,20 +1958,7 @@ async def test_real_two_child_workgroup_with_inherited_ports_and_explicit_worker
     monkeypatch.setenv("TASKQ_METRICS_HOST", "127.0.0.1")
     monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", str(ambient_metrics_port))
 
-    real_exec = asyncio.create_subprocess_exec
-
-    async def launch_real_child(*cmd: object, **kwargs: Any) -> asyncio.subprocess.Process:
-        # Redirect `python -m taskq worker ...` to the checked-in harness module
-        # running the real taskq.cli.app with ALL supervisor-built CLI args and child_env verbatim.
-        worker_idx = list(cmd).index("worker")
-        forwarded = [str(a) for a in cmd[worker_idx:]]
-        return await real_exec(
-            sys.executable,
-            "-m",
-            "tests._workgroup_health_child",
-            *forwarded,
-            **kwargs,
-        )
+    launch_real_child = _make_real_child_launcher(asyncio.create_subprocess_exec)
 
     config = WorkgroupConfig(
         actors=SMOKE_REGISTRY_REF,
@@ -1669,9 +2007,10 @@ async def test_real_two_child_workgroup_with_inherited_ports_and_explicit_worker
                     "beta": {"ready": True},
                 }
 
-            await wait_for_condition(
+            await _wait_for_ready_with_child_diagnostics(
                 _both_ready,
-                timeout=10.0,
+                logs=logs,
+                timeout_secs=10.0,
                 description="both workgroup children ready over supervisor aggregate /ready",
             )
 
@@ -1702,6 +2041,8 @@ async def test_real_two_child_workgroup_with_inherited_ports_and_explicit_worker
     # Every worker configured an explicit metrics_port, so no misleading warning was emitted.
     ignored_warnings = [e for e in logs if e.get("event") == "workgroup-metrics-port-ignored"]
     assert ignored_warnings == []
+    otel_warnings = [e for e in logs if e.get("event") == "workgroup-otel-prometheus-pull-ignored"]
+    assert otel_warnings == []
     # Zero token leaks.
     for event in logs:
         assert token not in repr(event)
@@ -1724,18 +2065,7 @@ async def test_real_two_child_workgroup_neutralizes_inherited_otel_prometheus_pu
     monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", str(inherited_prom_port))
     monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
 
-    real_exec = asyncio.create_subprocess_exec
-
-    async def launch_real_child(*cmd: object, **kwargs: Any) -> asyncio.subprocess.Process:
-        worker_idx = list(cmd).index("worker")
-        forwarded = [str(a) for a in cmd[worker_idx:]]
-        return await real_exec(
-            sys.executable,
-            "-m",
-            "tests._workgroup_health_child",
-            *forwarded,
-            **kwargs,
-        )
+    launch_real_child = _make_real_child_launcher(asyncio.create_subprocess_exec)
 
     config = WorkgroupConfig(
         actors=SMOKE_REGISTRY_REF,
@@ -1778,9 +2108,10 @@ async def test_real_two_child_workgroup_neutralizes_inherited_otel_prometheus_pu
                     "beta": {"ready": True},
                 }
 
-            await wait_for_condition(
+            await _wait_for_ready_with_child_diagnostics(
                 _both_ready,
-                timeout=10.0,
+                logs=logs,
+                timeout_secs=10.0,
                 description="both children ready with OTEL_METRICS_EXPORTER=prometheus neutralized",
             )
 
@@ -1797,3 +2128,11 @@ async def test_real_two_child_workgroup_neutralizes_inherited_otel_prometheus_pu
 
     child_exits = [e for e in logs if e.get("event") == "workgroup-child-exit"]
     assert child_exits == []
+    otel_warnings = [e for e in logs if e.get("event") == "workgroup-otel-prometheus-pull-ignored"]
+    assert len(otel_warnings) == 1
+    assert otel_warnings[0]["workers_without_metrics_port"] == ["alpha", "beta"]
+    assert otel_warnings[0]["stripped_env_vars"] == [
+        "OTEL_EXPORTER_PROMETHEUS_HOST",
+        "OTEL_EXPORTER_PROMETHEUS_PORT",
+        "OTEL_METRICS_EXPORTER",
+    ]
