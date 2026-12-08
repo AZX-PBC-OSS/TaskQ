@@ -81,6 +81,9 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "discard_dead_letters": "tests/test_dlq_parity_pg.py",
     "prune_closed_dead_letters": "tests/test_dlq_parity_pg.py",
     "poll_job_events": "tests/test_events_poll_parity_pg.py",
+    "converge_schedule": "tests/test_cron_convergence.py",
+    "disable_schedules_for_actors": "tests/test_cron_convergence.py",
+    "recover_auto_disabled_schedules": "tests/test_cron_convergence.py",
 }
 
 #: Seams that SELECT or ORDER rows and are not yet pinned by a parity test.

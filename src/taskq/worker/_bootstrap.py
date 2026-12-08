@@ -1294,16 +1294,22 @@ async def _register_cron_schedules(
 ) -> None:
     """Register every code-declared cron spec against the database.
 
-    Create-first: a fresh spec inserts its row, seeded with the PG server
-    clock (the cron tick's due-check and catch-up cutoff are server-side, so
-    a Python-clock seed would shift the first fire by the app↔DB skew). On
-    conflict the pass is otherwise write-free -- an operator's runtime change
-    (disable, retime) must not be reverted by a redeploy -- except the one
-    ownership-driven recovery in :func:`_revert_stale_auto_disable`: a stale
-    auto-disable of a code-owned schedule (an ``'auto'`` marker, or the
-    mixed-version deploy's unmarked fingerprint of one). Structural drift
-    (cron_expr, timezone, dst_strategy the row kept despite a changed
-    declaration) is warned, never written, by :func:`_warn_on_cron_drift`.
+    Every spec is seeded with the PG server clock (the cron tick's due-check
+    and catch-up cutoff are server-side, so a Python-clock seed would shift
+    the first fire by the app↔DB skew).
+
+    When ``spec.definition_owner == "operator"`` (default), registration is
+    create-first, skip-on-conflict: an operator's runtime edits survive
+    redeploys, stale auto-disables are recovered via
+    :func:`_revert_stale_auto_disable`, and structural drift is warned by
+    :func:`_warn_on_cron_drift`.
+
+    When ``spec.definition_owner == "code"``, registration converges the
+    definition columns atomically via :meth:`Backend.converge_schedule`
+    (preserving ``enabled``, ``disabled_by``, failure counters, and unrelated
+    metadata keys), emits ``cron-schedule-registered`` or
+    ``cron-schedule-converged``, runs :func:`_revert_stale_auto_disable` on
+    existing rows, and skips drift warnings.
     """
     async with deps.dispatcher_pool.acquire(
         timeout=settings.dispatcher_command_timeout
@@ -1320,39 +1326,51 @@ async def _register_cron_schedules(
         metadata: dict[str, object] = {}
         if spec.static_payload is not None:
             metadata["static_payload"] = spec.static_payload
-        try:
-            await backend.create_schedule(
-                ScheduleCreateArgs(
+        create_args = ScheduleCreateArgs(
+            actor=spec.actor,
+            cron_expr=spec.cron_expr,
+            timezone=spec.timezone,
+            next_fire_at=next_fire,
+            dst_strategy=spec.dst_strategy,
+            payload_factory=spec.payload_factory,
+            enabled=spec.enabled,
+            owner=spec.owner,
+            name=spec.name,
+            identity_key=spec.identity_key,
+            metadata=metadata,
+        )
+        if spec.definition_owner == "code":
+            result = await backend.converge_schedule(create_args)
+            if result.created:
+                _startup_log.info(
+                    "cron-schedule-registered",
                     actor=spec.actor,
-                    cron_expr=spec.cron_expr,
-                    timezone=spec.timezone,
-                    next_fire_at=next_fire,
-                    dst_strategy=spec.dst_strategy,
-                    payload_factory=spec.payload_factory,
-                    enabled=spec.enabled,
-                    owner=spec.owner,
                     name=spec.name,
-                    identity_key=spec.identity_key,
-                    metadata=metadata,
+                    expr=spec.cron_expr,
+                    next_fire_at=result.schedule.next_fire_at.isoformat(),
                 )
-            )
+            else:
+                _startup_log.info(
+                    "cron-schedule-converged",
+                    actor=spec.actor,
+                    name=spec.name,
+                    expr=spec.cron_expr,
+                    next_fire_at=result.schedule.next_fire_at.isoformat(),
+                )
+                reverted = await _revert_stale_auto_disable(deps, settings, spec)
+                if reverted:
+                    _startup_log.info(
+                        "cron-schedule-auto-disable-reverted",
+                        actor=spec.actor,
+                        name=spec.name,
+                    )
+            continue
+        try:
+            await backend.create_schedule(create_args)
         except asyncpg.UniqueViolationError:
             # Why: the (actor, name) UNIQUE constraint means a schedule
-            # for this (actor, name) already exists; this registration
-            # pass never modifies existing rows except the narrow
-            # auto-disable recovery below.
-            #
-            # Create-only is deliberate -- an operator's runtime change
-            # (disable, retime) must not be reverted by a redeploy. But
-            # it also means that changing a @cron decorator's cron_expr,
-            # timezone or dst_strategy in code deploys "successfully"
-            # and silently keeps the old cadence. Structural
-            # actor_config drift raises ActorConfigDriftList and refuses
-            # to start; cron drift produced one debug line that named
-            # the code's values and never compared them to the stored
-            # row, so the mismatch itself was undetectable at any log
-            # level. Compare and warn, without changing the write
-            # semantics.
+            # for this (actor, name) already exists; operator-owned definitions
+            # are never modified except the narrow auto-disable recovery below.
             reverted = await _revert_stale_auto_disable(deps, settings, spec)
             if reverted:
                 _startup_log.info(

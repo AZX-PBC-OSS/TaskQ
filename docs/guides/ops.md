@@ -1174,10 +1174,14 @@ every trigger, not just one.
   and the `cron fired` line. A sustained skip rate is the runaway fan-out (jobs clearing slower
   than the cron period): the `TaskQCronSkippedSlots` alert pages on it, and the fires-vs-clearance
   SQL in `taskq.insights` (`src/taskq/insights.py`) names the schedule.
-- **Decorator registration is create-only.** `@cron(...)` creates the schedule row on first sight
-  and never updates it; a changed expression, timezone, or a *removed* decorator has no effect
-  on an existing row. Manage live schedules with `client.update_schedule` / `delete_schedule`
-  (an empty expression does not disable a previously-registered schedule).
+- **Decorator registration is create-only by default (`definition_owner="operator"`).**
+  `cron(...)` creates the schedule row on first sight and never updates an existing row unless
+  the declaration opts into `definition_owner="code"` (which converges definition columns on
+  worker boot while preserving `enabled`, `disabled_by`, and failure counters). A *removed*
+  decorator never deletes an existing row. Manage live schedules with `client.update_schedule`
+  (including `timezone` and `dst_strategy`), `client.converge_schedule`,
+  `client.disable_schedules_for_actors`, `client.recover_auto_disabled_schedules`, or
+  `client.delete_schedule`.
 - **Auto-disable is permanent until re-enabled**: check `taskq.cron.disabled_schedules` and the
   `cron schedule auto-disabled` log line (`kind="cron_fire"`; `cron.auto_disabled` is only an
   OTel span event, not a log event); a silently-disabled schedule is an outage with one log line.

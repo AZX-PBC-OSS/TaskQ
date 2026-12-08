@@ -36,7 +36,15 @@ Passing an existing pool (e.g. shared with the rest of the application)::
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Sequence,
+)
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -71,6 +79,7 @@ from taskq.backend._protocol import (
     Backend,
     BatchFilter,
     BatchRow,
+    CronScheduleOwner,
     DstStrategy,
     EventRow,
     IdempotencyKey,
@@ -81,6 +90,7 @@ from taskq.backend._protocol import (
     JobRow,
     JobStatus,
     QueueName,
+    ScheduleConvergenceResult,
     ScheduleRecord,
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -1670,10 +1680,12 @@ class TaskQ:
         name: str = "",
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
     ) -> ScheduleHandle:
         """Create a cron schedule.  Delegates to :meth:`JobsClient.create_schedule`.
 
-        ``dst_strategy`` controls how DST gaps/overlaps are handled; see
+        ``dst_strategy`` controls how DST gaps/overlaps are handled and
+        ``owner`` declares lifecycle ownership; see
         :meth:`JobsClient.create_schedule` for the full semantics.
         """
         return await self._require_open().create_schedule(
@@ -1686,6 +1698,38 @@ class TaskQ:
             name=name,
             identity_key=identity_key,
             enabled=enabled,
+            owner=owner,
+        )
+
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | None = None,
+        static_payload: dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
+
+        Delegates to :meth:`JobsClient.converge_schedule`.
+        """
+        return await self._require_open().converge_schedule(
+            actor,
+            cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            static_payload=static_payload,
+            name=name,
+            identity_key=identity_key,
+            enabled=enabled,
+            owner=owner,
         )
 
     async def list_schedules(
@@ -1702,6 +1746,8 @@ class TaskQ:
         schedule_id: UUID,
         *,
         cron_expr: str | None = None,
+        timezone: str | None = None,
+        dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
@@ -1711,6 +1757,8 @@ class TaskQ:
         return await self._require_open().update_schedule(
             schedule_id,
             cron_expr=cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
             enabled=enabled,
             payload_factory=payload_factory,
             static_payload=static_payload,
@@ -1720,6 +1768,28 @@ class TaskQ:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule.  Delegates to :meth:`JobsClient.delete_schedule`."""
         await self._require_open().delete_schedule(schedule_id)
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+    ) -> int:
+        """Disable enabled cron schedules for *actors* with ``disabled_by='auto'``.
+
+        Delegates to :meth:`JobsClient.disable_schedules_for_actors`.
+        """
+        return await self._require_open().disable_schedules_for_actors(actors)
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+    ) -> int:
+        """Re-enable auto-disabled cron schedules for *actors* (optionally scoped by *names*).
+
+        Delegates to :meth:`JobsClient.recover_auto_disabled_schedules`.
+        """
+        return await self._require_open().recover_auto_disabled_schedules(actors, names=names)
 
     # ── Streaming ──────────────────────────────────────────────────────────
 

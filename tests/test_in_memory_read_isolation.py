@@ -478,6 +478,36 @@ async def test_create_schedule_does_not_alias_storage() -> None:
     assert "injected" not in listed[0].metadata
 
 
+async def test_converge_schedule_does_not_alias_storage() -> None:
+    """Both insert and conflict-update paths of converge_schedule isolate stored metadata."""
+    backend = _make_backend()
+    insert_payload: dict[str, object] = {"tenant": "alpha"}
+    insert_meta: dict[str, object] = {"static_payload": insert_payload, "keep": {"v": 1}}
+
+    inserted = await backend.converge_schedule(_schedule_args(insert_meta))
+    assert inserted.created is True
+    insert_payload["tenant"] = "mutated"
+    insert_meta["injected"] = True
+    inserted.schedule.metadata["injected"] = True
+    assert isinstance(inserted.schedule.metadata["static_payload"], dict)
+    inserted.schedule.metadata["static_payload"]["tenant"] = "mutated_return"
+
+    after_insert = await backend.list_schedules(actor="sched_actor")
+    assert after_insert[0].metadata == {"static_payload": {"tenant": "alpha"}, "keep": {"v": 1}}
+
+    update_payload: dict[str, object] = {"tenant": "beta"}
+    update_meta: dict[str, object] = {"static_payload": update_payload}
+    converged = await backend.converge_schedule(_schedule_args(update_meta))
+    assert converged.created is False
+    update_payload["tenant"] = "mutated_after_converge"
+    converged.schedule.metadata["injected_converge"] = True
+    assert isinstance(converged.schedule.metadata["static_payload"], dict)
+    converged.schedule.metadata["static_payload"]["tenant"] = "mutated_converge_return"
+
+    after_converge = await backend.list_schedules(actor="sched_actor")
+    assert after_converge[0].metadata == {"static_payload": {"tenant": "beta"}, "keep": {"v": 1}}
+
+
 async def test_list_schedules_rows_do_not_alias_storage() -> None:
     backend = _make_backend()
     await backend.create_schedule(_schedule_args({"origin": "test"}))

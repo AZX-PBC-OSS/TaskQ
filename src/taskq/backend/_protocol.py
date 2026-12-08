@@ -31,6 +31,7 @@ from typing import (
     runtime_checkable,
 )
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
     import asyncpg
@@ -107,6 +108,7 @@ __all__ = [
     "QueueName",
     "RateLimitBackend",
     "RetryKind",
+    "ScheduleConvergenceResult",
     "ScheduleCreateArgs",
     "ScheduleDisabledBy",
     "ScheduleRecord",
@@ -115,6 +117,7 @@ __all__ = [
     "SqlOutcomeBranch",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
+    "normalize_schedule_text_collection",
     "parse_batch_status",
     "parse_cancel_phase",
     "parse_outcome_branch",
@@ -123,6 +126,7 @@ __all__ = [
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
     "validate_snooze_outcome",
+    "validate_timezone",
 ]
 
 # ── Protocol version ───────────────────────────────────────────────────
@@ -1672,12 +1676,64 @@ CronScheduleOwner = Literal["code", "operator"]
 ScheduleDisabledBy = Literal["auto", "operator"]
 
 
+def validate_timezone(timezone: str) -> ZoneInfo:
+    """Validate an IANA timezone name and return its :class:`ZoneInfo`.
+
+    Checks for embedded NUL bytes first, rejects an empty string, and wraps
+    :class:`~zoneinfo.ZoneInfoNotFoundError` (which subclasses ``KeyError``)
+    into :class:`ValueError` so unknown timezone names never collide with a
+    missing-schedule ``KeyError`` on schedule updates.
+    """
+    check_no_nul_str(timezone, what="timezone")
+    if not timezone:
+        raise ValueError(f"Invalid timezone: {timezone!r}")
+    try:
+        return ZoneInfo(timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Invalid timezone: {timezone!r}") from exc
+
+
+def _require_schedule_text(value: object, *, what: str) -> str:
+    """Validate one schedule identifier element as a NUL-free ``str``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} elements must be str, got {type(value).__name__}")
+    check_no_nul_str(value, what=what)
+    return value
+
+
+def normalize_schedule_text_collection(
+    values: Collection[str],
+    *,
+    what: str,
+) -> list[str]:
+    """Validate and deduplicate a collection of schedule text identifiers.
+
+    Rejects bare ``str``, ``bytes``, or ``bytearray`` (which are runtime
+    ``Collection`` instances that would iterate over single characters or
+    bytes) with :class:`TypeError`, non-``str`` elements with
+    :class:`TypeError`, and embedded NUL bytes with :class:`ValueError`.
+    Preserves first-seen order.
+    """
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(
+            f"{what} must be a collection of strings, not a bare {type(values).__name__}"
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        text = _require_schedule_text(item, what=what)
+        if text not in seen:
+            seen.add(text)
+            deduped.append(text)
+    return deduped
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduleCreateArgs:
-    """Input struct for :meth:`Backend.create_schedule`.
+    """Input struct for :meth:`Backend.create_schedule` and :meth:`Backend.converge_schedule`.
 
-    Carries every column the caller specifies at schedule creation time.
-    ``next_fire_at`` is computed client-side via
+    Carries every column the caller specifies at schedule creation or
+    convergence time. ``next_fire_at`` is computed client-side via
     :func:`~taskq.cron.compute_next_fire_after`, seeded from the clock
     that arbitrates the schedule's due-check: a PG-backed client anchors
     on the PG server clock (one-row ``SELECT clock_timestamp()`` via
@@ -1706,6 +1762,7 @@ class ScheduleCreateArgs:
 
         if not croniter.is_valid(self.cron_expr):
             raise ValueError(f"Invalid cron expression: {self.cron_expr!r}")
+        validate_timezone(self.timezone)
         if self.dst_strategy not in DST_STRATEGIES:
             raise ValueError(
                 f"Invalid dst_strategy: {self.dst_strategy!r}; "
@@ -1744,17 +1801,25 @@ class ScheduleUpdateArgs:
 
     Only non-None fields are applied in the UPDATE SET clause.
     When ``enabled`` is True, the UPDATE also resets
-    ``consecutive_failures = 0`` and ``last_fire_error = NULL``.
-    When ``cron_expr`` is provided, ``next_fire_at`` must also be
-    provided (recomputed by the caller via
-    :func:`~taskq.cron.compute_next_fire_after`).
+    ``consecutive_failures = 0``, ``last_fire_error = NULL``, and
+    ``disabled_by = NULL``. When ``enabled`` is False, the UPDATE stamps
+    ``disabled_by = 'operator'``.
+
+    When ``next_fire_at`` is ``None`` and at least one of ``cron_expr``,
+    ``timezone``, or ``dst_strategy`` is provided, the backend locks the
+    row, computes the effective ``(cron_expr, timezone, dst_strategy)``
+    tuple, and recomputes ``next_fire_at`` from the backend's clock only
+    when that effective tuple actually changed. Supplying ``next_fire_at``
+    explicitly writes that timestamp directly without recomputing.
 
     To explicitly clear ``payload_factory`` (set the column to NULL),
-    set ``clear_payload_factory=True``, ``None`` for payload_factory
+    set ``clear_payload_factory=True``; ``None`` for ``payload_factory``
     means "don't change this field."
     """
 
     cron_expr: str | None = None
+    timezone: str | None = None
+    dst_strategy: DstStrategy | None = None
     next_fire_at: datetime | None = None
     enabled: bool | None = None
     payload_factory: str | None = None
@@ -1764,10 +1829,18 @@ class ScheduleUpdateArgs:
     last_fire_error: str | None = None
 
     def __post_init__(self) -> None:
-        if self.cron_expr is not None and self.next_fire_at is None:
+        self._check_no_nul_text()
+        if self.cron_expr is not None:
+            from croniter import croniter
+
+            if not croniter.is_valid(self.cron_expr):
+                raise ValueError(f"Invalid cron expression: {self.cron_expr!r}")
+        if self.timezone is not None:
+            validate_timezone(self.timezone)
+        if self.dst_strategy is not None and self.dst_strategy not in DST_STRATEGIES:
             raise ValueError(
-                "next_fire_at must be provided when cron_expr is changed; "
-                "recompute via compute_next_fire_after"
+                f"Invalid dst_strategy: {self.dst_strategy!r}; "
+                f"valid strategies are {sorted(DST_STRATEGIES)}"
             )
         if self.clear_payload_factory and self.payload_factory is not None:
             raise ValueError(
@@ -1775,7 +1848,6 @@ class ScheduleUpdateArgs:
                 "use clear_payload_factory=True to set the column to NULL, "
                 "or payload_factory to assign a new value"
             )
-        self._check_no_nul_text()
 
     def _check_no_nul_text(self) -> None:
         """Reject a NUL (U+0000) in caller-supplied text bound as text.
@@ -1785,15 +1857,15 @@ class ScheduleUpdateArgs:
         ``backend/_schedules.update_schedule``, so an unguarded NUL
         surfaces as asyncpg ``CharacterNotInRepertoireError`` (SQLSTATE
         22021) from inside the UPDATE instead of a clean ``ValueError``
-        at the boundary. ``cron_expr`` is guarded here even though the
-        create twin skips it: that exemption rests on
-        ``croniter.is_valid`` running in the create ``__post_init__``,
-        and this struct performs no expression validation of its own.
-        ``metadata`` transits jsonb via ``jsonb_param``, which guards it
-        at bind time.
+        at the boundary. Runs before ``croniter.is_valid`` and
+        ``validate_timezone`` so embedded NUL bytes always report the NUL
+        violation cleanly. ``metadata`` transits jsonb via
+        ``jsonb_param``, which guards it at bind time.
         """
         if self.cron_expr is not None:
             check_no_nul_str(self.cron_expr, what="cron_expr")
+        if self.timezone is not None:
+            check_no_nul_str(self.timezone, what="timezone")
         if self.payload_factory is not None:
             check_no_nul_str(self.payload_factory, what="payload_factory")
         if self.last_fire_error is not None:
@@ -1824,6 +1896,20 @@ class ScheduleRecord(BaseModel):
     consecutive_failures: int
     next_fire_at: datetime
     metadata: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleConvergenceResult:
+    """Result of :meth:`Backend.converge_schedule`.
+
+    ``schedule`` is the authoritative persisted schedule row after the
+    atomic insert-or-update; ``created`` is ``True`` when the call inserted
+    a new row and ``False`` when it converged an existing ``(actor, name)``
+    row.
+    """
+
+    schedule: ScheduleRecord
+    created: bool
 
 
 class BulkCancelResult(BaseModel):
@@ -3244,6 +3330,11 @@ class Backend(Protocol):
     # ── Schedule crud ────────────────────────────────────────────────────
     async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord: ...
 
+    async def converge_schedule(
+        self,
+        args: ScheduleCreateArgs,
+    ) -> ScheduleConvergenceResult: ...
+
     async def list_schedules(
         self,
         *,
@@ -3258,6 +3349,18 @@ class Backend(Protocol):
     ) -> ScheduleRecord: ...
 
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+    ) -> int: ...
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+    ) -> int: ...
 
     # ── Batch operations ────────────────────────────────────────────
     async def enqueue_batch_atomic(

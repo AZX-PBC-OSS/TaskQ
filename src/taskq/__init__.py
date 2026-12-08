@@ -58,6 +58,7 @@ from taskq.backend._protocol import (
     QueueName,
     RateLimitBackend,
     RetryKind,
+    ScheduleConvergenceResult,
     ScheduleRecord,
 )
 from taskq.backend.clock import Clock, SystemClock
@@ -85,7 +86,7 @@ from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.clock import FakeClock
 from taskq.connections import ConnFactory, PoolFactory, RedisFactory, WorkerConnections
 from taskq.context import ItemOutcomes, JobContext
-from taskq.cron import CronScheduleSpec, ScheduleHandle, cron
+from taskq.cron import CronDefinitionOwner, CronScheduleSpec, ScheduleHandle, cron
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -205,6 +206,7 @@ __all__ = [
     "Clock",
     "ConcurrentConnectionError",
     "ConnFactory",
+    "CronDefinitionOwner",
     "CronScheduleSpec",
     "DIError",
     "DeadLetterEntry",
@@ -284,6 +286,7 @@ __all__ = [
     "RetryOverride",
     "RetryPolicy",
     "SAMLSettings",
+    "ScheduleConvergenceResult",
     "ScheduleHandle",
     "ScheduleRecord",
     "SchemaNotMigratedError",

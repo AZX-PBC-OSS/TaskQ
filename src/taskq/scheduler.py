@@ -13,6 +13,7 @@ prevents duplicate schedules from persisting.
 from datetime import UTC, datetime
 from typing import Final
 
+from taskq.backend._protocol import DST_STRATEGIES, validate_timezone
 from taskq.cron import CronScheduleSpec, compute_next_fire_after
 
 __all__ = [
@@ -55,13 +56,20 @@ def get_registered_crons() -> list[CronScheduleSpec]:
 def _validate_spec(schedule: CronScheduleSpec) -> None:
     """Validate a CronScheduleSpec before registration.
 
-    Raises :class:`ValueError` on invalid cron expression, expressions no
-    calendar date can ever satisfy, or mutually exclusive payload fields.
+    Raises :class:`ValueError` on invalid cron expression, invalid timezone or
+    DST strategy, expressions no calendar date can ever satisfy, or mutually
+    exclusive payload fields.
     """
     from croniter import croniter
 
     if not croniter.is_valid(schedule.cron_expr):
         raise ValueError(f"Invalid cron expression: {schedule.cron_expr!r}")
+    validate_timezone(schedule.timezone)
+    if schedule.dst_strategy not in DST_STRATEGIES:
+        raise ValueError(
+            f"Invalid dst_strategy: {schedule.dst_strategy!r}; "
+            f"valid strategies are {sorted(DST_STRATEGIES)}"
+        )
     _require_landable(schedule.cron_expr)
     if schedule.payload_factory is not None and schedule.static_payload is not None:
         raise ValueError(

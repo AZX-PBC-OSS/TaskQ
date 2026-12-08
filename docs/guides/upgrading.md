@@ -4142,8 +4142,8 @@ nothing was lost, the move is documented here).
   on a transient failure blip **only** when the re-declaring spec is
   code-owned (`CronScheduleSpec.owner="code"`, the default) and declares
   `enabled=True`; operator-disabled rows stay disabled across restarts, the
-  guarantee the create-only registration design always intended but could not
-  express. Upgrades are safe by construction: the follow-up backfill
+  guarantee the default create-only registration design always intended but
+  could not express. Upgrades are safe by construction: the follow-up backfill
   (migration `01.00.19_05`) stamps every disabled row that predates it
   `'operator'`, so every schedule a human or auto-disable left disabled
   before the upgrade stays disabled until the operator acts -- the old

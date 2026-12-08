@@ -1,38 +1,53 @@
-"""Cron schedule CRUD for PostgresBackend.
+"""Cron schedule CRUD, convergence, and bounded bulk lifecycle operations for PostgresBackend.
 
-The schedule create/list/update/delete operations are thin asyncpg
-wrappers.  They live here as module-level functions taking the worker
-pool, a pre-rendered :class:`ScheduleSql` bundle, and the schedule id,
-so :class:`~taskq.backend.postgres.PostgresBackend` can delegate without
-exposing its private SQL templates across module boundaries.
+The schedule create/converge/list/update/delete and bulk disable/recovery
+operations live here as module-level functions taking the worker pool and a
+pre-rendered :class:`ScheduleSql` bundle so
+:class:`~taskq.backend.postgres.PostgresBackend` can delegate without exposing
+private SQL templates across module boundaries.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
 from taskq._json import loads
 from taskq.backend._protocol import (
+    DstStrategy,
+    ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleRecord,
     ScheduleUpdateArgs,
+    normalize_schedule_text_collection,
 )
 from taskq.backend._records import jsonb_param
+from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
+from taskq.constants import DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS
+from taskq.cron import compute_next_fire_after
 
 if TYPE_CHECKING:
     import asyncpg
 
 __all__ = [
+    "DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE",
     "ScheduleSql",
+    "converge_schedule",
     "create_schedule",
     "delete_schedule",
+    "disable_schedules_for_actors",
     "list_schedules",
+    "recover_auto_disabled_schedules",
     "schedule_record_from_record",
     "update_schedule",
 ]
+
+DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
+_ZERO_UUID: Final[UUID] = UUID(int=0)
 
 # Schedule SQL templates.  ``{schema}`` is interpolated via ``.format`` at
 # build time (schema is validated against _IDENT_RE by the caller), which
@@ -43,6 +58,64 @@ INSERT INTO "{schema}".cron_schedules
  next_fire_at, identity_key, metadata, disabled_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
 RETURNING *"""
+
+_SCHEDULE_CONVERGE_SQL = """\
+INSERT INTO "{schema}".cron_schedules AS existing (
+    id,
+    actor,
+    name,
+    cron_expr,
+    timezone,
+    dst_strategy,
+    payload_factory,
+    enabled,
+    next_fire_at,
+    identity_key,
+    metadata,
+    disabled_by
+)
+VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12
+)
+ON CONFLICT (actor, name) DO UPDATE SET
+    cron_expr = EXCLUDED.cron_expr,
+    timezone = EXCLUDED.timezone,
+    dst_strategy = EXCLUDED.dst_strategy,
+    payload_factory = EXCLUDED.payload_factory,
+    identity_key = EXCLUDED.identity_key,
+    metadata = CASE
+        WHEN EXCLUDED.metadata ? 'static_payload'
+            THEN existing.metadata
+                 || jsonb_build_object(
+                        'static_payload',
+                        EXCLUDED.metadata -> 'static_payload'
+                    )
+        ELSE existing.metadata - 'static_payload'
+    END,
+    next_fire_at = CASE
+        WHEN existing.cron_expr IS DISTINCT FROM EXCLUDED.cron_expr
+          OR existing.timezone IS DISTINCT FROM EXCLUDED.timezone
+          OR existing.dst_strategy IS DISTINCT FROM EXCLUDED.dst_strategy
+            THEN EXCLUDED.next_fire_at
+        ELSE existing.next_fire_at
+    END
+RETURNING
+    (OLD.id IS NULL) AS created,
+    NEW.id,
+    NEW.actor,
+    NEW.name,
+    NEW.cron_expr,
+    NEW.timezone,
+    NEW.dst_strategy,
+    NEW.payload_factory,
+    NEW.identity_key,
+    NEW.enabled,
+    NEW.disabled_by,
+    NEW.last_fired_at,
+    NEW.last_fire_error,
+    NEW.consecutive_failures,
+    NEW.next_fire_at,
+    NEW.metadata"""
 
 _SCHEDULE_LIST_SQL = """\
 SELECT * FROM "{schema}".cron_schedules"""
@@ -65,12 +138,103 @@ DELETE FROM "{schema}".cron_schedules WHERE id = $1"""
 _SCHEDULE_SELECT_BY_ID_SQL = """\
 SELECT * FROM "{schema}".cron_schedules WHERE id = $1"""
 
+_SCHEDULE_SELECT_FOR_UPDATE_SQL = """\
+SELECT cron_expr, timezone, dst_strategy, clock_timestamp() AS server_now
+FROM "{schema}".cron_schedules
+WHERE id = $1
+FOR UPDATE"""
+
+# Bounded keyset drains use plain FOR UPDATE (not SKIP LOCKED) in canonical id
+# order so a row transiently locked by tick_cron waits briefly and is processed
+# rather than skipped past the keyset cursor.
+_SCHEDULE_DISABLE_BATCH_SQL = """\
+WITH batch AS MATERIALIZED (
+    SELECT s.id
+    FROM "{schema}".cron_schedules AS s
+    WHERE s.actor = ANY($1::text[])
+      AND s.enabled
+      AND s.id > $2::uuid
+    ORDER BY s.id
+    LIMIT $3
+    FOR UPDATE
+),
+disabled AS (
+    UPDATE "{schema}".cron_schedules AS s
+    SET enabled = false,
+        disabled_by = 'auto'
+    WHERE s.id IN (SELECT id FROM batch)
+      AND s.enabled
+    RETURNING s.id
+)
+SELECT
+    (SELECT count(*) FROM batch) AS matched_count,
+    (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
+    (SELECT count(*) FROM disabled) AS affected_count"""
+
+_SCHEDULE_RECOVER_BATCH_SQL = """\
+WITH batch AS MATERIALIZED (
+    SELECT s.id
+    FROM "{schema}".cron_schedules AS s
+    WHERE s.actor = ANY($1::text[])
+      AND NOT s.enabled
+      AND s.disabled_by = 'auto'
+      AND s.id > $2::uuid
+    ORDER BY s.id
+    LIMIT $3
+    FOR UPDATE
+),
+recovered AS (
+    UPDATE "{schema}".cron_schedules AS s
+    SET enabled = true,
+        disabled_by = NULL,
+        consecutive_failures = 0,
+        last_fire_error = NULL
+    WHERE s.id IN (SELECT id FROM batch)
+      AND NOT s.enabled
+      AND s.disabled_by = 'auto'
+    RETURNING s.id
+)
+SELECT
+    (SELECT count(*) FROM batch) AS matched_count,
+    (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
+    (SELECT count(*) FROM recovered) AS affected_count"""
+
+_SCHEDULE_RECOVER_NAMED_BATCH_SQL = """\
+WITH batch AS MATERIALIZED (
+    SELECT s.id
+    FROM "{schema}".cron_schedules AS s
+    WHERE s.actor = ANY($1::text[])
+      AND s.name = ANY($4::text[])
+      AND NOT s.enabled
+      AND s.disabled_by = 'auto'
+      AND s.id > $2::uuid
+    ORDER BY s.id
+    LIMIT $3
+    FOR UPDATE
+),
+recovered AS (
+    UPDATE "{schema}".cron_schedules AS s
+    SET enabled = true,
+        disabled_by = NULL,
+        consecutive_failures = 0,
+        last_fire_error = NULL
+    WHERE s.id IN (SELECT id FROM batch)
+      AND NOT s.enabled
+      AND s.disabled_by = 'auto'
+    RETURNING s.id
+)
+SELECT
+    (SELECT count(*) FROM batch) AS matched_count,
+    (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
+    (SELECT count(*) FROM recovered) AS affected_count"""
+
 
 @dataclass(frozen=True, slots=True)
 class ScheduleSql:
     """Pre-rendered SQL strings for the cron_schedules table."""
 
     create: str
+    converge: str
     list_all: str
     list_where_actor: str
     list_where_enabled: str
@@ -78,11 +242,16 @@ class ScheduleSql:
     update: str
     delete: str
     select_by_id: str
+    select_for_update: str
+    disable_for_actors_batch: str
+    recover_auto_disabled_batch: str
+    recover_auto_disabled_named_batch: str
 
     @staticmethod
     def build(schema: str) -> "ScheduleSql":
         return ScheduleSql(
             create=_SCHEDULE_CREATE_SQL.format(schema=schema),
+            converge=_SCHEDULE_CONVERGE_SQL.format(schema=schema),
             list_all=_SCHEDULE_LIST_SQL.format(schema=schema),
             list_where_actor=_SCHEDULE_LIST_WHERE_ACTOR_SQL.format(schema=schema),
             list_where_enabled=_SCHEDULE_LIST_WHERE_ENABLED_SQL.format(schema=schema),
@@ -90,6 +259,12 @@ class ScheduleSql:
             update=_SCHEDULE_UPDATE_SQL.format(schema=schema),
             delete=_SCHEDULE_DELETE_SQL.format(schema=schema),
             select_by_id=_SCHEDULE_SELECT_BY_ID_SQL.format(schema=schema),
+            select_for_update=_SCHEDULE_SELECT_FOR_UPDATE_SQL.format(schema=schema),
+            disable_for_actors_batch=_SCHEDULE_DISABLE_BATCH_SQL.format(schema=schema),
+            recover_auto_disabled_batch=_SCHEDULE_RECOVER_BATCH_SQL.format(schema=schema),
+            recover_auto_disabled_named_batch=_SCHEDULE_RECOVER_NAMED_BATCH_SQL.format(
+                schema=schema
+            ),
         )
 
 
@@ -100,6 +275,13 @@ def schedule_record_from_record(rec: "asyncpg.Record") -> ScheduleRecord:
     if raw_meta is not None and not isinstance(raw_meta, dict):
         d["metadata"] = loads(str(raw_meta))
     return ScheduleRecord.model_validate(d)
+
+
+def _initial_disabled_by(args: ScheduleCreateArgs) -> str | None:
+    """Create-time ``disabled_by`` provenance shared by create and converge."""
+    if not args.enabled and args.owner == "operator":
+        return "operator"
+    return None
 
 
 async def create_schedule(
@@ -122,9 +304,7 @@ async def create_schedule(
 
     sid = new_uuid()
     metadata_json = jsonb_param(args.metadata) or "{}"
-    disabled_by: str | None = None
-    if not args.enabled and args.owner == "operator":
-        disabled_by = "operator"
+    disabled_by = _initial_disabled_by(args)
     async with _bounded_checkout(pool, "create_schedule") as conn:
         row = await conn.fetchrow(
             sql.create,
@@ -143,6 +323,48 @@ async def create_schedule(
         )
     assert row is not None
     return schedule_record_from_record(row)
+
+
+async def converge_schedule(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    args: ScheduleCreateArgs,
+) -> ScheduleConvergenceResult:
+    """Atomically insert or converge a ``cron_schedules`` definition by ``(actor, name)``.
+
+    On conflict, updates only the definition columns (``cron_expr``,
+    ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``,
+    and ``metadata['static_payload']``) and recomputes ``next_fire_at`` only
+    when ``cron_expr``, ``timezone``, or ``dst_strategy`` actually changed.
+    Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
+    metadata keys.
+    """
+    from taskq._ids import new_uuid
+
+    sid = new_uuid()
+    metadata_json = jsonb_param(args.metadata) or "{}"
+    disabled_by = _initial_disabled_by(args)
+    async with _bounded_checkout(pool, "converge_schedule") as conn:
+        row = await conn.fetchrow(
+            sql.converge,
+            sid,
+            args.actor,
+            args.name,
+            args.cron_expr,
+            args.timezone,
+            args.dst_strategy,
+            args.payload_factory,
+            args.enabled,
+            args.next_fire_at,
+            args.identity_key,
+            metadata_json,
+            disabled_by,
+        )
+    assert row is not None
+    return ScheduleConvergenceResult(
+        schedule=schedule_record_from_record(row),
+        created=bool(row["created"]),
+    )
 
 
 async def list_schedules(
@@ -165,26 +387,12 @@ async def list_schedules(
     return [schedule_record_from_record(r) for r in rows]
 
 
-async def update_schedule(
-    pool: "asyncpg.Pool",
-    sql: ScheduleSql,
-    schedule_id: UUID,
+def _build_update_clause(
     args: ScheduleUpdateArgs,
-) -> ScheduleRecord:
-    """Update a cron schedule row.  Returns the updated row.
-
-    When ``enabled=True``: the UPDATE also sets
-    ``consecutive_failures = 0``, ``last_fire_error = NULL`` and
-    ``disabled_by = NULL`` (a re-enable is a fresh start).
-    When ``enabled=False``: the UPDATE also sets ``disabled_by = 'operator'``.
-    Every disable that flows through the backend API is operator-driven
-    (schedule handle, CLI, admin actions); the cron loop's auto-disable is a
-    raw statement in ``worker/cron_loop.py`` and stamps ``'auto'`` itself,
-    which is what makes a stale auto-disable recoverable at registration
-    while operator intent is not.
-    When ``cron_expr`` is provided: caller must also provide
-    ``next_fire_at`` (recomputed via ``compute_next_fire_after``).
-    """
+    *,
+    next_fire_at_override: datetime | None,
+) -> tuple[list[str], list[object]]:
+    """Build parameterized ``SET`` clauses for ``update_schedule``."""
     sets: list[str] = []
     params: list[object] = []
     idx = 1
@@ -193,10 +401,21 @@ async def update_schedule(
         idx += 1
         sets.append(f"cron_expr = ${idx}")
         params.append(args.cron_expr)
-    if args.next_fire_at is not None:
+    if args.timezone is not None:
+        idx += 1
+        sets.append(f"timezone = ${idx}")
+        params.append(args.timezone)
+    if args.dst_strategy is not None:
+        idx += 1
+        sets.append(f"dst_strategy = ${idx}")
+        params.append(args.dst_strategy)
+    effective_next_fire_at = (
+        args.next_fire_at if args.next_fire_at is not None else next_fire_at_override
+    )
+    if effective_next_fire_at is not None:
         idx += 1
         sets.append(f"next_fire_at = ${idx}")
-        params.append(args.next_fire_at)
+        params.append(effective_next_fire_at)
     if args.enabled is not None:
         idx += 1
         sets.append(f"enabled = ${idx}")
@@ -226,6 +445,59 @@ async def update_schedule(
         sets.append(f"last_fire_error = ${idx}")
         params.append(args.last_fire_error)
 
+    return sets, params
+
+
+async def update_schedule(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    schedule_id: UUID,
+    args: ScheduleUpdateArgs,
+) -> ScheduleRecord:
+    """Update a cron schedule row. Returns the updated row.
+
+    When ``enabled=True``: the UPDATE also sets ``consecutive_failures = 0``,
+    ``last_fire_error = NULL`` and ``disabled_by = NULL``.
+    When ``enabled=False``: the UPDATE also sets ``disabled_by = 'operator'``.
+
+    When ``args.next_fire_at`` is ``None`` and at least one of ``cron_expr``,
+    ``timezone``, or ``dst_strategy`` is supplied, locks the target row in a
+    single transaction, reads ``clock_timestamp()``, and recomputes
+    ``next_fire_at`` only when the effective ``(cron_expr, timezone,
+    dst_strategy)`` tuple actually changed. Supplying ``args.next_fire_at``
+    directly writes it in one ``UPDATE``.
+    """
+    needs_timing_lock = args.next_fire_at is None and (
+        args.cron_expr is not None or args.timezone is not None or args.dst_strategy is not None
+    )
+    if needs_timing_lock:
+        async with _bounded_checkout(pool, "update_schedule") as conn, conn.transaction():
+            locked = await conn.fetchrow(sql.select_for_update, schedule_id)
+            if locked is None:
+                raise KeyError(f"schedule {schedule_id} not found")
+            stored_cron: str = locked["cron_expr"]
+            stored_tz: str = locked["timezone"]
+            stored_dst: DstStrategy = locked["dst_strategy"]
+            eff_cron = args.cron_expr if args.cron_expr is not None else stored_cron
+            eff_tz = args.timezone if args.timezone is not None else stored_tz
+            eff_dst = args.dst_strategy if args.dst_strategy is not None else stored_dst
+            computed_next_fire_at: datetime | None = None
+            if (eff_cron, eff_tz, eff_dst) != (stored_cron, stored_tz, stored_dst):
+                server_now: datetime = locked["server_now"]
+                computed_next_fire_at = compute_next_fire_after(
+                    eff_cron,
+                    eff_tz,
+                    server_now,
+                    dst_strategy=eff_dst,
+                )[0]
+            sets, params = _build_update_clause(args, next_fire_at_override=computed_next_fire_at)
+            final_sql = f"{sql.update} {', '.join(sets)} WHERE id = $1 RETURNING *"
+            row = await conn.fetchrow(final_sql, schedule_id, *params)
+        if row is None:
+            raise KeyError(f"schedule {schedule_id} not found")
+        return schedule_record_from_record(row)
+
+    sets, params = _build_update_clause(args, next_fire_at_override=None)
     if not sets:
         # No fields to update, return current row.
         async with _bounded_checkout(pool, "update_schedule") as conn:
@@ -246,3 +518,111 @@ async def delete_schedule(pool: "asyncpg.Pool", sql: ScheduleSql, schedule_id: U
     """Delete a cron schedule.  Idempotent, no error if row missing."""
     async with _bounded_checkout(pool, "delete_schedule") as conn:
         await conn.execute(sql.delete, schedule_id)
+
+
+async def _drain_schedule_batch(
+    pool: "asyncpg.Pool",
+    batch_sql: str,
+    operation: str,
+    actors: list[str],
+    *,
+    extra_params: tuple[object, ...] = (),
+    batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> int:
+    """Drain a bounded keyset-ordered schedule mutation across per-batch transactions."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    cursor = _ZERO_UUID
+    total_affected = 0
+    while True:
+        async with (
+            _bounded_checkout(pool, operation) as conn,
+            bounded_batch_gucs(
+                conn,
+                statement_timeout_ms=statement_timeout_ms,
+                statement_count=1,
+            ),
+        ):
+            row = await conn.fetchrow(
+                batch_sql,
+                actors,
+                cursor,
+                batch_size,
+                *extra_params,
+            )
+        assert row is not None
+        matched = int(row["matched_count"])
+        total_affected += int(row["affected_count"])
+        last_id: UUID | None = row["last_id"]
+        if matched < batch_size or last_id is None:
+            break
+        cursor = last_id
+    return total_affected
+
+
+async def disable_schedules_for_actors(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    actors: Collection[str],
+    *,
+    batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> int:
+    """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
+
+    Preserves rows already disabled (including ``disabled_by = 'operator'``).
+    Returns the exact number of rows flipped from enabled to disabled.
+    """
+    actor_list = normalize_schedule_text_collection(actors, what="actors")
+    if not actor_list:
+        return 0
+    return await _drain_schedule_batch(
+        pool,
+        sql.disable_for_actors_batch,
+        "disable_schedules_for_actors",
+        actor_list,
+        batch_size=batch_size,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+
+
+async def recover_auto_disabled_schedules(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    actors: Collection[str],
+    *,
+    names: Collection[str] | None = None,
+    batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+) -> int:
+    """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by = 'auto'``.
+
+    Resets ``disabled_by = NULL``, ``consecutive_failures = 0``, and
+    ``last_fire_error = NULL`` while preserving ``next_fire_at``, definition
+    columns, ``disabled_by = 'operator'``, and ``disabled_by IS NULL`` rows.
+    """
+    actor_list = normalize_schedule_text_collection(actors, what="actors")
+    name_list = (
+        normalize_schedule_text_collection(names, what="names") if names is not None else None
+    )
+    if not actor_list or (name_list is not None and not name_list):
+        return 0
+    if name_list is None:
+        return await _drain_schedule_batch(
+            pool,
+            sql.recover_auto_disabled_batch,
+            "recover_auto_disabled_schedules",
+            actor_list,
+            batch_size=batch_size,
+            statement_timeout_ms=statement_timeout_ms,
+        )
+    return await _drain_schedule_batch(
+        pool,
+        sql.recover_auto_disabled_named_batch,
+        "recover_auto_disabled_schedules",
+        actor_list,
+        extra_params=(name_list,),
+        batch_size=batch_size,
+        statement_timeout_ms=statement_timeout_ms,
+    )

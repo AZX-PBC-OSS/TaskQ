@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -420,6 +421,9 @@ class FakeBackend:
     async def create_schedule(self, args: ScheduleCreateArgs) -> object:
         raise NotImplementedError
 
+    async def converge_schedule(self, args: ScheduleCreateArgs) -> object:
+        raise NotImplementedError
+
     async def list_schedules(
         self,
         *,
@@ -432,6 +436,17 @@ class FakeBackend:
         raise NotImplementedError
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
+        raise NotImplementedError
+
+    async def disable_schedules_for_actors(self, actors: Collection[str]) -> int:
+        raise NotImplementedError
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+    ) -> int:
         raise NotImplementedError
 
 

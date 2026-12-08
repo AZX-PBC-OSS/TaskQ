@@ -16,11 +16,11 @@ either an :class:`~taskq.testing.in_memory.InMemoryBackend` (tests) or a
 
 import asyncio
 import dataclasses
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast, get_args
 from uuid import UUID
 
 import structlog
@@ -28,14 +28,17 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
 from taskq._dsn import dsn_host
+from taskq._json import check_no_nul_str
 from taskq.actor import ActorRef
 from taskq.backend._cursor import encode_job_cursor
 from taskq.backend._protocol import (
+    DST_STRATEGIES,
     MAX_JOB_LIST_LIMIT,
     Backend,
     BatchFilter,
     BatchRow,
     ConnLike,
+    CronScheduleOwner,
     DstStrategy,
     EnqueueArgs,
     IdempotencyKey,
@@ -45,8 +48,10 @@ from taskq.backend._protocol import (
     JobPage,
     JobRow,
     QueueName,
+    ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
+    validate_timezone,
 )
 from taskq.backend._records import (
     _nul_item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: the shared per-item jsonb NUL annotation helper, the same contract the streaming boundary re-locates; redefining it here would let client and backend drift
@@ -2093,6 +2098,76 @@ class JobsClient:
                 "that would mix clock domains against the server-side due-check."
             ) from exc
 
+    async def _prepare_schedule_create_args[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str,
+        dst_strategy: DstStrategy,
+        payload_factory: str | None,
+        static_payload: dict[str, object] | None,
+        name: str,
+        identity_key: IdentityKey | None,
+        enabled: bool,
+        owner: CronScheduleOwner,
+    ) -> ScheduleCreateArgs:
+        """Validate schedule definition inputs before reading the seed clock and build args."""
+        # Lazy import: croniter (+ dateutil) costs ~16ms at import time and
+        # is only needed on the cron-schedule path, not for ``import taskq``.
+        from croniter import croniter
+
+        from taskq.cron import compute_next_fire_after
+
+        if not croniter.is_valid(cron_expr):
+            raise ValueError(f"Invalid cron expression: {cron_expr!r}")
+        validate_timezone(timezone)
+        if dst_strategy not in DST_STRATEGIES:
+            raise ValueError(
+                f"Invalid dst_strategy: {dst_strategy!r}; "
+                f"valid strategies are {sorted(DST_STRATEGIES)}"
+            )
+        if owner not in get_args(CronScheduleOwner):
+            raise ValueError(
+                f"Invalid owner: {owner!r}; valid owners are {sorted(get_args(CronScheduleOwner))}"
+            )
+        if payload_factory is not None and static_payload is not None:
+            raise ValueError(
+                "payload_factory and static_payload are mutually exclusive; "
+                "provide one or the other, not both"
+            )
+        actor_name = actor.name if isinstance(actor, ActorRef) else actor
+        # Why: actor is stored as a name string in the DB; payload type is not preserved at the cron-schedule level
+        del actor
+
+        check_no_nul_str(actor_name, what="actor")
+        check_no_nul_str(name, what="name")
+        if payload_factory is not None:
+            check_no_nul_str(payload_factory, what="payload_factory")
+        if identity_key is not None:
+            check_no_nul_str(identity_key, what="identity_key")
+
+        metadata: dict[str, object] = {}
+        if static_payload is not None:
+            metadata["static_payload"] = static_payload
+
+        now = await self._schedule_seed_now()
+        next_fire = compute_next_fire_after(cron_expr, timezone, now, dst_strategy=dst_strategy)[0]
+
+        return ScheduleCreateArgs(
+            actor=actor_name,
+            cron_expr=cron_expr,
+            timezone=timezone,
+            next_fire_at=next_fire,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            enabled=enabled,
+            owner=owner,
+            name=name,
+            identity_key=identity_key,
+            metadata=metadata,
+        )
+
     async def create_schedule[P: BaseModel, R: BaseModel | None](
         self,
         actor: str | ActorRef[P, R],
@@ -2105,11 +2180,11 @@ class JobsClient:
         name: str = "",
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
-        owner: Literal["code", "operator"] = "operator",
+        owner: CronScheduleOwner = "operator",
     ) -> "ScheduleHandle":
         """Create a cron schedule.  Raises :class:`ValueError` if both
         *payload_factory* and *static_payload* are provided, or if
-        *cron_expr* is invalid.
+        *cron_expr*, *timezone*, *dst_strategy*, or *owner* is invalid.
 
         *owner* declares who owns the schedule's enable/disable lifecycle.
         ``"operator"`` (the default here: a client-created schedule is an
@@ -2150,45 +2225,19 @@ class JobsClient:
                 the earlier wall-clock time in overlaps. ``allof`` fires at
                 both occurrences in overlaps.
         """
-        # Lazy import: croniter (+ dateutil) costs ~16ms at import time and
-        # is only needed on the cron-schedule path, not for ``import taskq``.
-        from croniter import croniter
+        from taskq.cron import ScheduleHandle
 
-        from taskq.cron import (
-            ScheduleHandle,
-            compute_next_fire_after,
-        )
-
-        if not croniter.is_valid(cron_expr):
-            raise ValueError(f"Invalid cron expression: {cron_expr!r}")
-        if payload_factory is not None and static_payload is not None:
-            raise ValueError(
-                "payload_factory and static_payload are mutually exclusive; "
-                "provide one or the other, not both"
-            )
-        actor_name = actor.name if isinstance(actor, ActorRef) else actor
-        # Why: actor is stored as a name string in the DB; payload type is not preserved at the cron-schedule level
-        del actor
-
-        metadata: dict[str, object] = {}
-        if static_payload is not None:
-            metadata["static_payload"] = static_payload
-
-        now = await self._schedule_seed_now()
-        next_fire = compute_next_fire_after(cron_expr, timezone, now, dst_strategy=dst_strategy)[0]
-
-        args = ScheduleCreateArgs(
-            actor=actor_name,
-            cron_expr=cron_expr,
+        args = await self._prepare_schedule_create_args(
+            actor,
+            cron_expr,
             timezone=timezone,
-            next_fire_at=next_fire,
             dst_strategy=dst_strategy,
             payload_factory=payload_factory,
-            enabled=enabled,
-            owner=owner,
+            static_payload=static_payload,
             name=name,
             identity_key=identity_key,
-            metadata=metadata,
+            enabled=enabled,
+            owner=owner,
         )
         record = await self._backend.create_schedule(args)
         return ScheduleHandle(
@@ -2204,6 +2253,43 @@ class JobsClient:
             _backend=self._backend,
         )
 
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | None = None,
+        static_payload: dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
+
+        Strictly definition-only on conflict: updates ``cron_expr``,
+        ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``,
+        and ``metadata["static_payload"]`` while preserving ``enabled``,
+        ``disabled_by``, failure counters, and unrelated metadata keys.
+        Recomputes ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
+        ``dst_strategy`` actually changed.
+        """
+        args = await self._prepare_schedule_create_args(
+            actor,
+            cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            static_payload=static_payload,
+            name=name,
+            identity_key=identity_key,
+            enabled=enabled,
+            owner=owner,
+        )
+        return await self._backend.converge_schedule(args)
+
     async def list_schedules(
         self,
         *,
@@ -2218,48 +2304,36 @@ class JobsClient:
         schedule_id: UUID,
         *,
         cron_expr: str | None = None,
+        timezone: str | None = None,
+        dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
         clear_payload_factory: bool = False,
     ) -> "ScheduleRecord":
-        """Update a cron schedule.  Setting ``enabled=True`` clears
-        ``last_fire_error`` and resets ``consecutive_failures`` to 0.
+        """Update a cron schedule. Setting ``enabled=True`` clears
+        ``last_fire_error``, resets ``consecutive_failures`` to 0, and clears
+        ``disabled_by``.
 
         Raises :class:`ValueError` if both *payload_factory* and
-        *static_payload* are provided, or if *cron_expr* is invalid.
+        *static_payload* are provided, or if *cron_expr*, *timezone*, or
+        *dst_strategy* is invalid.
 
         To explicitly clear ``payload_factory`` (set the column to NULL),
-        pass ``clear_payload_factory=True``, ``None`` for payload_factory
+        pass ``clear_payload_factory=True``; ``None`` for ``payload_factory``
         means "don't change this field."
 
-        When *cron_expr* changes, the recomputed ``next_fire_at`` is
-        seeded from the same clock as ``create_schedule`` (the PG
-        server clock on Postgres-backed clients; the client's injected
-        Clock in-memory), the stored chain keeps its server-anchored
-        phase.
+        When any of *cron_expr*, *timezone*, or *dst_strategy* is provided,
+        the backend locks the schedule row atomically and recomputes
+        ``next_fire_at`` from its authoritative clock (PG ``clock_timestamp()``
+        or the in-memory ``Clock``) only when the effective
+        ``(cron_expr, timezone, dst_strategy)`` tuple actually changed.
         """
-        # Lazy import: croniter (+ dateutil) costs ~16ms at import time and
-        # is only needed on the cron-schedule path, not for ``import taskq``.
-        from croniter import croniter
-
-        from taskq.cron import compute_next_fire_after
-
-        if cron_expr is not None and not croniter.is_valid(cron_expr):
-            raise ValueError(f"Invalid cron expression: {cron_expr!r}")
         if payload_factory is not None and static_payload is not None:
             raise ValueError(
                 "payload_factory and static_payload are mutually exclusive; "
                 "provide one or the other, not both"
             )
-
-        next_fire_at: datetime | None = None
-        if cron_expr is not None:
-            now = await self._schedule_seed_now()
-            records = await self._backend.list_schedules(actor=None, enabled=None)
-            existing = next((r for r in records if r.id == schedule_id), None)
-            tz = existing.timezone if existing is not None else "UTC"
-            next_fire_at = compute_next_fire_after(cron_expr, tz, now)[0]
 
         metadata: dict[str, object] | None = None
         if static_payload is not None:
@@ -2267,7 +2341,9 @@ class JobsClient:
 
         args = ScheduleUpdateArgs(
             cron_expr=cron_expr,
-            next_fire_at=next_fire_at,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            next_fire_at=None,
             enabled=enabled,
             payload_factory=payload_factory,
             clear_payload_factory=clear_payload_factory,
@@ -2278,3 +2354,27 @@ class JobsClient:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule by ID.  Idempotent, no error if missing."""
         await self._backend.delete_schedule(schedule_id)
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+    ) -> int:
+        """Disable all currently-enabled schedules for *actors* with ``disabled_by='auto'``.
+
+        Preserves schedules already disabled (including ``disabled_by='operator'``).
+        Returns the count of schedules flipped from enabled to disabled.
+        """
+        return await self._backend.disable_schedules_for_actors(actors)
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+    ) -> int:
+        """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
+
+        Preserves ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
+        Returns the count of schedules re-enabled.
+        """
+        return await self._backend.recover_auto_disabled_schedules(actors, names=names)

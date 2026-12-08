@@ -243,23 +243,27 @@ async def test_create_seeds_next_fire_from_server_clock(
     )
 
 
-async def test_update_seeds_next_fire_from_server_clock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """update_schedule with a changed cron_expr re-seeds ``next_fire_at``
-    from the SERVER clock, not the (skewed) Python clock."""
+async def test_update_delegates_seed_clock_to_backend_without_scanning() -> None:
+    """update_schedule delegates next_fire_at recomputation to the backend
+    without calling list_schedules() or reading the seed clock client-side."""
     backend = _FakePgBackend(_SERVER_NOW)
     client = JobsClient(backend)  # type: ignore[arg-type]  # Why: see test_create_seeds_next_fire_from_server_clock.
     handle = await client.create_schedule("seeded_actor", "0 3 * * *")
+    queries_after_create = len(backend.conn.queries)
 
-    monkeypatch.setattr(jobs_mod, "datetime", _FixedJobsDatetime(_APP_SKEWED_NOW))
-    record = await client.update_schedule(handle.schedule_id, cron_expr="*/5 * * * *")
+    async def fail_list(*_args: object, **_kwargs: object) -> list[ScheduleRecord]:
+        raise AssertionError("update_schedule must not scan list_schedules()")
 
-    assert backend.updated, "the backend update must have been reached"
-    assert backend.updated[0][1].next_fire_at == _expected("*/5 * * * *", _SERVER_NOW), (
-        "the PERSISTED next_fire_at must be anchored to the server clock"
+    object.__setattr__(backend, "list_schedules", fail_list)
+
+    await client.update_schedule(handle.schedule_id, cron_expr="*/5 * * * *")
+
+    assert len(backend.updated) == 1
+    assert backend.updated[0][1].cron_expr == "*/5 * * * *"
+    assert backend.updated[0][1].next_fire_at is None
+    assert len(backend.conn.queries) == queries_after_create, (
+        "JobsClient.update_schedule must not issue a separate client-side clock read"
     )
-    assert record.next_fire_at == _expected("*/5 * * * *", _SERVER_NOW)
 
 
 async def test_in_memory_seeds_from_client_injected_clock(
@@ -278,6 +282,11 @@ async def test_in_memory_seeds_from_client_injected_clock(
     assert handle.next_fire_at == _expected("*/5 * * * *", clock.now()), (
         "the in-memory seed must come from the client's injected Clock, "
         "not the skewed module-level datetime"
+    )
+
+    updated = await client.update_schedule(handle.schedule_id, cron_expr="*/10 * * * *")
+    assert updated.next_fire_at == _expected("*/10 * * * *", clock.now()), (
+        "in-memory update_schedule must recompute next_fire_at from the backend's injected Clock"
     )
 
 
@@ -316,4 +325,35 @@ async def test_pg_create_seeds_from_server_clock(
         f"next_fire_at {handle.next_fire_at!r} must be anchored to the PG "
         f"server clock (bracket {bracket!r}); a Python clock skewed +10m "
         "would seed a later */5 slot"
+    )
+
+
+@pytest.mark.integration
+async def test_pg_update_seeds_from_server_clock(
+    clean_jobs_app: JobsApp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end on real Postgres: update_schedule recomputes ``next_fire_at``
+    from PG ``clock_timestamp()`` inside the atomic FOR UPDATE transaction."""
+
+    async def _server_now() -> datetime:
+        async with clean_jobs_app.deps.worker_pool.acquire() as conn:
+            now: datetime = await conn.fetchval("SELECT clock_timestamp()")
+            return now
+
+    client = JobsClient(clean_jobs_app.backend)
+    handle = await client.create_schedule("pg_update_seed_actor", "0 3 * * *")
+    monkeypatch.setattr(jobs_mod, "datetime", _SkewedJobsDatetime(timedelta(minutes=10)))
+
+    before = await _server_now()
+    updated = await client.update_schedule(handle.schedule_id, cron_expr="*/5 * * * *")
+    after = await _server_now()
+
+    bracket = (
+        _expected("*/5 * * * *", before),
+        _expected("*/5 * * * *", after),
+    )
+    assert updated.next_fire_at in bracket, (
+        f"updated next_fire_at {updated.next_fire_at!r} must be anchored to the PG "
+        f"server clock (bracket {bracket!r})"
     )

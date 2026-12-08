@@ -3,7 +3,7 @@
 Covers the Definition of Done items:
 - Protocol is @runtime_checkable
 - BACKEND_PROTOCOL_VERSION == 3
-- All 64 public members present (57 async methods + 5 sync
+- All 67 public members present (60 async methods + 5 sync
   subscribe_wake/subscribe_cancel_wake/subscribe_leader_wake/
   subscribe_wf_emit_capacity/subscribe_queue_control_wake +
   supports_transactional_simulation + supports_progress_stream)
@@ -224,9 +224,9 @@ class TestRuntimeCheckable:
 
 
 class TestMethodCount:
-    def test_exactly_sixty_four_public_members(self) -> None:
+    def test_exactly_sixty_seven_public_members(self) -> None:
         public = [m for m in dir(Backend) if not m.startswith("_")]
-        assert len(public) == 64, f"Expected 64 public members, got {len(public)}: {public}"
+        assert len(public) == 67, f"Expected 67 public members, got {len(public)}: {public}"
 
     def test_all_member_names_present(self) -> None:
         expected = {
@@ -275,9 +275,12 @@ class TestMethodCount:
             "subscribe_wf_emit_capacity",
             "subscribe_queue_control_wake",
             "create_schedule",
+            "converge_schedule",
             "list_schedules",
             "update_schedule",
             "delete_schedule",
+            "disable_schedules_for_actors",
+            "recover_auto_disabled_schedules",
             "enqueue_batch_atomic",
             "create_batch",
             "increment_batch_failures",

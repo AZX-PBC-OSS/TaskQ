@@ -12,8 +12,11 @@ startup.
 1. You declare a schedule with `cron(expression, actor_name, ...)` at module import time.
 2. The `cron()` function validates the expression and auto-registers the spec via
    `register_cron()`.
-3. At worker startup, the bootstrap iterates registered specs and calls `create_schedule()`
-   for each one (create-only, skip-on-conflict).
+3. At worker startup, the bootstrap iterates registered specs: by default
+   (`definition_owner="operator"`) it calls `create_schedule()` (create-only,
+   skip-on-conflict, warning on drift), while specs opting into
+   `definition_owner="code"` call `converge_schedule()` to atomically update
+   their definition columns on conflict.
 4. The elected maintenance leader runs a `_cron_loop` that checks `cron_schedules.next_fire_at`
    and enqueues a job for each due schedule.
 5. After firing, the leader computes the next fire time and updates `next_fire_at`.
@@ -63,9 +66,11 @@ cron("* * * * * */30", "ticker")
 | `timezone` | `str` | `"UTC"` | IANA timezone name (e.g. `"America/New_York"`). Controls when the cron expression fires. |
 | `dst_strategy` | `"skip" \| "firstof" \| "allof"` | `"skip"` | How DST gaps and overlaps are handled; see [DST strategies](#dst-strategies). |
 | `enabled` | `bool` | `True` | Whether the schedule is active at registration time. |
+| `definition_owner` | `CronDefinitionOwner` (`"operator" \| "code"`) | `"operator"` | Controls whether worker startup leaves existing schedule definitions untouched (`"operator"`, create-only) or converges them to match code (`"code"`). Orthogonal to lifecycle `owner`. |
 
-`cron()` raises `ValueError` on invalid cron expressions or when both `payload_factory` and
-`static_payload` are provided.
+`cron()` raises `ValueError` on invalid cron expressions, invalid timezones, invalid DST
+strategies, invalid `definition_owner`, or when both `payload_factory` and `static_payload`
+are provided.
 
 ---
 
@@ -463,15 +468,97 @@ deduplication is the caller's responsibility. The database `(actor, name)` uniqu
 prevents duplicate schedules from persisting at startup. When `name` is `""` (the default),
 at most one schedule per actor is allowed, the legacy single-schedule behaviour.
 
-### Auto-discovery at startup
+### Auto-discovery at startup and definition convergence
 
-At worker startup, the bootstrap iterates `get_registered_crons()` and calls
-`create_schedule()` for each spec. This is **create-first, skip-on-conflict**:
-existing `cron_schedules` rows are never modified by the registration pass,
-with exactly one exception (see [Schedule ownership](#schedule-ownership) below:
-a stale `auto` disable of a code-owned schedule is reverted). If a `cron()`
-call's parameters change after the schedule was first registered, the operator
-must manually update or delete and recreate the schedule.
+At worker startup, the bootstrap iterates `get_registered_crons()` and handles
+each spec according to its `definition_owner` (orthogonal to lifecycle `owner`
+in [Schedule ownership](#schedule-ownership)):
+
+| `definition_owner` | `owner` | Boot registration behaviour |
+|---|---|---|
+| `"operator"` (default) | `"code"` (default) | Create-only (`create_schedule`), skip-on-conflict with `cron-schedule-drift` warning; reverts `'auto'` disables when `spec.enabled=True` |
+| `"code"` | `"code"` | Converges stored definition (`converge_schedule`); preserves `enabled`, `disabled_by`, failure counters, and unrelated metadata; then reverts `'auto'` disables when `spec.enabled=True` |
+| `"code"` | `"operator"` | Converges stored definition (`converge_schedule`); never reverts `enabled` or `disabled_by` |
+| `"operator"` | `"operator"` | Create-only (`create_schedule`) with drift warning; never reverts `enabled` or `disabled_by` |
+
+When `definition_owner="code"`:
+
+- Fresh inserts emit `cron-schedule-registered`; updates to an existing
+  `(actor, name)` row emit `cron-schedule-converged` and skip drift warnings.
+- Only definition columns are updated (`cron_expr`, `timezone`, `dst_strategy`,
+  `payload_factory`, `identity_key`, and the `'static_payload'` key inside
+  `metadata`). Unrelated `metadata` keys are preserved; switching from
+  `static_payload` to `payload_factory` strips only `'static_payload'`.
+- `next_fire_at` is recomputed **only** when `cron_expr`, `timezone`, or
+  `dst_strategy` actually changed. Unchanged restarts and payload- or
+  identity-only edits preserve the exact stored `next_fire_at`.
+- `enabled`, `disabled_by`, `last_fired_at`, `last_fire_error`, and
+  `consecutive_failures` are never modified by convergence itself.
+- **Mixed-version rolling deploys:** convergence runs at worker boot only
+  (leader takeover runs auto-disable recovery only). During a rolling deploy
+  where old and new pods carry different `definition_owner="code"`
+  declarations for the same `(actor, name)`, **the last booting declaration
+  wins** until the roll finishes.
+
+### Client schedule CRUD, convergence, and bulk lifecycle operations
+
+Application code managing dynamic or operator schedules through `TaskQ` or
+`JobsClient` has the full schedule surface:
+
+- **`create_schedule(..., owner="operator")`**: both `TaskQ.create_schedule`
+  and `JobsClient.create_schedule` accept `owner` (`"operator"` by default, or
+  `"code"`).
+- **`update_schedule(schedule_id, *, cron_expr=..., timezone=..., dst_strategy=..., ...)`**:
+  updates any subset of `cron_expr`, `timezone`, `dst_strategy`, `enabled`,
+  `payload_factory`, `static_payload`, or `clear_payload_factory`. When any
+  timing column is passed, the backend locks the row (`FOR UPDATE`), reads its
+  authoritative clock (`clock_timestamp()` on PostgreSQL), and recomputes
+  `next_fire_at` only when the effective `(cron_expr, timezone, dst_strategy)`
+  tuple actually changed — idempotent same-value updates preserve the stored
+  `next_fire_at`.
+- **`converge_schedule(...) -> ScheduleConvergenceResult`**: public
+  definition-only atomic insert-or-update by `(actor, name)`, returning
+  `ScheduleConvergenceResult(schedule, created)`. It never implicitly flips
+  `enabled` or `disabled_by` on an existing row.
+- **`disable_schedules_for_actors(actors)`** and
+  **`recover_auto_disabled_schedules(actors, *, names=None)`**: symmetric,
+  bounded keyset-draining bulk operations for feature or lane toggles.
+  `disable_schedules_for_actors` flips currently-enabled schedules for the
+  given actors to `enabled=False, disabled_by='auto'` without overwriting
+  `disabled_by='operator'`. `recover_auto_disabled_schedules` flips only
+  `enabled=False AND disabled_by='auto'` schedules (optionally scoped by
+  `names`) back to `enabled=True, disabled_by=NULL, consecutive_failures=0,
+  last_fire_error=NULL`, preserving `next_fire_at`, `disabled_by='operator'`,
+  and `disabled_by IS NULL`.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+# Converge dynamic per-tenant bindings and manage lane toggles explicitly
+result = await client.converge_schedule(
+    "sync_tenant",
+    "*/15 * * * *",
+    name="tenant:acme",
+    timezone="America/New_York",
+    dst_strategy="firstof",
+    static_payload={"tenant_id": "acme"},
+)
+await client.update_schedule(result.schedule.id, timezone="Europe/London")
+
+# Pause and later recover an integration lane without touching operator disables
+disabled = await client.disable_schedules_for_actors(["sync_tenant"])
+recovered = await client.recover_auto_disabled_schedules(["sync_tenant"])
+single = await client.recover_auto_disabled_schedules(["sync_tenant"], names=["tenant:acme"])
+```
+
+The three recovery paths remain deliberately distinct:
+
+1. **Deliberate operator enable** (`handle.enable()` / `update_schedule(..., enabled=True)`):
+   re-enables any schedule regardless of `disabled_by`.
+2. **Public bulk recovery** (`recover_auto_disabled_schedules`): re-enables only
+   explicit `disabled_by='auto'` rows; never touches `disabled_by='operator'`
+   or `disabled_by IS NULL`.
+3. **Worker boot / takeover recovery** (code-declared `owner="code"` schedules):
+   re-enables `disabled_by='auto'` plus the mixed-version unmarked failure
+   fingerprint described in [Schedule ownership](#schedule-ownership).
 
 ---
 

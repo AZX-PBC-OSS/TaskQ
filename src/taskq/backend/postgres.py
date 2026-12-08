@@ -136,6 +136,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleRecord,
     ScheduleUpdateArgs,
@@ -160,7 +161,11 @@ from taskq.backend._reads import (
 )
 from taskq.backend._records import parse_rowcount
 from taskq.backend._schedules import (
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ScheduleSql,
+)
+from taskq.backend._schedules import (
+    converge_schedule as _converge_schedule,
 )
 from taskq.backend._schedules import (
     create_schedule as _create_schedule,
@@ -169,7 +174,13 @@ from taskq.backend._schedules import (
     delete_schedule as _delete_schedule,
 )
 from taskq.backend._schedules import (
+    disable_schedules_for_actors as _disable_schedules_for_actors,
+)
+from taskq.backend._schedules import (
     list_schedules as _list_schedules,
+)
+from taskq.backend._schedules import (
+    recover_auto_disabled_schedules as _recover_auto_disabled_schedules,
 )
 from taskq.backend._schedules import (
     update_schedule as _update_schedule,
@@ -2094,6 +2105,9 @@ class PostgresBackend:
     async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
         return await _create_schedule(self._worker_pool, self._schedule_sql, args)
 
+    async def converge_schedule(self, args: ScheduleCreateArgs) -> ScheduleConvergenceResult:
+        return await _converge_schedule(self._worker_pool, self._schedule_sql, args)
+
     async def list_schedules(
         self,
         *,
@@ -2113,6 +2127,36 @@ class PostgresBackend:
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
         await _delete_schedule(self._worker_pool, self._schedule_sql, schedule_id)
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        return await _disable_schedules_for_actors(
+            self._worker_pool,
+            self._schedule_sql,
+            actors,
+            batch_size=batch_size,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        return await _recover_auto_disabled_schedules(
+            self._worker_pool,
+            self._schedule_sql,
+            actors,
+            names=names,
+            batch_size=batch_size,
+            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
 
     # ── Batch operations ──────────────────────────────────────────────
 

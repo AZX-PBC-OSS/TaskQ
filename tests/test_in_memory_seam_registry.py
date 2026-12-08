@@ -48,6 +48,7 @@ _ROW_TYPE_NAMES = (
     "AttemptRow",
     "EventBatch",
     "EventRow",
+    "ScheduleConvergenceResult",
     "ScheduleRecord",
     "BatchRow",
     "_ArchivedJobRow",
@@ -119,6 +120,11 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
     "create_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_create_schedule_does_not_alias_storage",
+        True,
+    ),
+    "converge_schedule": (
+        "tests.test_in_memory_read_isolation",
+        "test_converge_schedule_does_not_alias_storage",
         True,
     ),
     "list_schedules": (
@@ -220,6 +226,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "create_batch": "returns None; builds its own metadata dict, scalar arguments",
     "deadline_sweep": "returns a count",
     "delete_schedule": "returns None",
+    "disable_schedules_for_actors": "returns a count; scalar string-collection input",
     "event_prune_watermark": (
         "returns a scalar int watermark - a count of events pruned through, "
         "no caller-held mutable argument"
@@ -247,6 +254,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
         "returns DiscardBatchResult - frozen tuple of ids; mutations apply to stored entries, not to the caller's target"
     ),
     "reclaim_expired_locks": "returns a count",
+    "recover_auto_disabled_schedules": "returns a count; scalar string-collection inputs",
     "reset_batch_failures": "returns a count",
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",

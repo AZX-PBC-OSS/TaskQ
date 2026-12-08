@@ -1,0 +1,1194 @@
+"""Behavioural tests for code-owned cron convergence, atomic schedule updates,
+and bounded bulk disable/recovery.
+
+Exercises both ``InMemoryBackend`` and real PostgreSQL (via ``PostgresBackend``,
+``JobsClient``, ``TaskQ``, and worker bootstrap ``_register_cron_schedules``) to
+pin semantic parity, concurrency safety, boundary validation, and orthogonality
+between definition ownership (``definition_owner``) and lifecycle ownership
+(``owner``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import asyncpg
+import pytest
+import structlog.testing
+
+from taskq import (
+    CronDefinitionOwner,
+    CronScheduleSpec,
+    ScheduleConvergenceResult,
+    TaskQ,
+    cron,
+    register_cron,
+)
+from taskq._ids import new_uuid
+from taskq.backend._protocol import (
+    Backend,
+    ScheduleCreateArgs,
+    ScheduleRecord,
+    ScheduleUpdateArgs,
+    validate_timezone,
+)
+from taskq.backend.postgres import PostgresBackend
+from taskq.client import JobsClient
+from taskq.cron import compute_next_fire_after
+from taskq.scheduler import _CRON_REGISTRY
+from taskq.testing.clock import FakeClock
+from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker._bootstrap import _register_cron_schedules
+from taskq.worker._cron_recovery import revert_stale_auto_disables
+from taskq.worker.deps import WorkerDeps
+
+from .test_rt_cron_harness import pool_backend
+from .test_worker_bootstrap import _settings_for
+
+_START = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+
+async def _wait_for_lock_waiter(
+    conn: asyncpg.Connection,
+    *,
+    query_fragment: str,
+    timeout_s: float = 5.0,
+) -> None:
+    """Wait until another session executing *query_fragment* is blocked on a lock."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        # pg_stat_activity caches its snapshot per transaction unless cleared.
+        await conn.execute("SELECT pg_stat_clear_snapshot()")
+        waiting = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+                  AND query LIKE $1
+            )
+            """,
+            f"%{query_fragment}%",
+        )
+        if waiting:
+            return
+        await asyncio.sleep(0.01)
+    raise TimeoutError(f"timed out waiting for lock waiter matching {query_fragment!r}")
+
+
+async def _fetch_schedule(
+    backend: Backend,
+    actor: str,
+    name: str = "",
+) -> ScheduleRecord:
+    rows = [r for r in await backend.list_schedules(actor=actor) if r.name == name]
+    assert len(rows) == 1, f"expected 1 schedule for ({actor!r}, {name!r}), got {len(rows)}"
+    return rows[0]
+
+
+# ── Unit: Spec, decorator & boundary validation ────────────────────────────
+
+
+class TestDefinitionOwnershipSpec:
+    """Orthogonal definition_owner validation and defaults on CronScheduleSpec and cron()."""
+
+    def test_defaults_preserve_operator_definition_ownership(self) -> None:
+        spec = CronScheduleSpec(actor="daily_job", cron_expr="0 3 * * *")
+        assert spec.owner == "code"
+        assert spec.definition_owner == "operator"
+
+    def test_cron_decorator_accepts_definition_owner_and_rejects_owner_kwarg(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        spec_default = cron("0 3 * * *", "actor_default")
+        spec_code = cron("0 4 * * *", "actor_code", definition_owner="code")
+
+        assert spec_default.definition_owner == "operator"
+        assert spec_default.owner == "code"
+        assert spec_code.definition_owner == "code"
+        assert spec_code.owner == "code"
+        assert CronDefinitionOwner is not None
+
+        with pytest.raises(TypeError, match="owner"):
+            cron("0 3 * * *", "actor_bad", owner="operator")  # type: ignore[call-arg]  # Why: verifying owner= is deliberately not accepted on cron()
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"owner": "invalid"}, "Invalid owner"),
+            ({"definition_owner": "invalid"}, "Invalid definition_owner"),
+        ],
+        ids=["invalid_owner", "invalid_definition_owner"],
+    )
+    def test_spec_rejects_invalid_ownership_values(
+        self, kwargs: dict[str, Any], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            CronScheduleSpec(actor="a", cron_expr="0 3 * * *", **kwargs)
+
+    @pytest.mark.parametrize(
+        "bad_tz",
+        ["", "Mars/Olympus_Mons", "UTC\x00"],
+        ids=["empty", "unknown_iana", "nul_byte"],
+    )
+    def test_validate_timezone_and_cron_reject_invalid_zones_as_value_error(
+        self, bad_tz: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        with pytest.raises(ValueError) as exc_info:
+            validate_timezone(bad_tz)
+        assert not isinstance(exc_info.value, KeyError)
+
+        with pytest.raises(ValueError) as exc_info2:
+            compute_next_fire_after("0 3 * * *", bad_tz, _START)
+        assert not isinstance(exc_info2.value, KeyError)
+
+        with pytest.raises(ValueError):
+            cron("0 3 * * *", "bad_tz_actor", timezone=bad_tz)
+        assert _CRON_REGISTRY == [] or all(s.actor != "bad_tz_actor" for s in _CRON_REGISTRY)
+
+        with pytest.raises(ValueError):
+            register_cron(
+                CronScheduleSpec(actor="bad_tz_reg", cron_expr="0 3 * * *", timezone=bad_tz)
+            )
+
+    def test_register_cron_rejects_invalid_dst_strategy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        spec = CronScheduleSpec(
+            actor="bad_dst_actor",
+            cron_expr="0 3 * * *",
+            dst_strategy="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid dst_strategy for boundary check
+        )
+        with pytest.raises(ValueError, match="Invalid dst_strategy"):
+            register_cron(spec)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"cron_expr": "0\x00 * * * *"}, "cron_expr contains a NUL"),
+            ({"timezone": "UTC\x00"}, "timezone contains a NUL"),
+            ({"timezone": ""}, "Invalid timezone"),
+            ({"timezone": "No/Such_Zone"}, "Invalid timezone"),
+            ({"cron_expr": "not-valid"}, "Invalid cron expression"),
+            ({"dst_strategy": "bogus"}, "Invalid dst_strategy"),
+        ],
+        ids=[
+            "nul_cron_expr",
+            "nul_timezone",
+            "empty_timezone",
+            "unknown_timezone",
+            "invalid_cron_expr",
+            "invalid_dst_strategy",
+        ],
+    )
+    def test_schedule_update_args_validates_at_boundary(
+        self, kwargs: dict[str, Any], match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match) as exc_info:
+            ScheduleUpdateArgs(**kwargs)
+        assert not isinstance(exc_info.value, KeyError)
+
+
+class TestClientBoundaryValidationNoDbWork:
+    """Invalid schedule inputs fail before any backend or pool call."""
+
+    async def test_create_converge_update_reject_invalid_inputs_before_backend(self) -> None:
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        client = JobsClient(backend, clock=clock)
+
+        async def fail_call(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("backend must not be called on invalid input")
+
+        object.__setattr__(backend, "create_schedule", fail_call)
+        object.__setattr__(backend, "converge_schedule", fail_call)
+        object.__setattr__(backend, "update_schedule", fail_call)
+
+        for method in (client.create_schedule, client.converge_schedule):
+            with pytest.raises(ValueError, match="Invalid timezone"):
+                await method("actor_a", "0 * * * *", timezone="Mars/Base")
+            with pytest.raises(ValueError, match="timezone contains a NUL"):
+                await method("actor_a", "0 * * * *", timezone="UTC\x00")
+            with pytest.raises(ValueError, match="Invalid dst_strategy"):
+                await method(
+                    "actor_a",
+                    "0 * * * *",
+                    dst_strategy="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
+                )
+            with pytest.raises(ValueError, match="Invalid owner"):
+                await method(
+                    "actor_a",
+                    "0 * * * *",
+                    owner="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
+                )
+            with pytest.raises(ValueError, match="actor contains a NUL"):
+                await method("bad\x00actor", "0 * * * *")
+
+        with pytest.raises(ValueError, match="Invalid timezone"):
+            await client.update_schedule(new_uuid(), timezone="Mars/Base")
+        with pytest.raises(ValueError, match="Invalid dst_strategy"):
+            await client.update_schedule(
+                new_uuid(),
+                dst_strategy="bogus",  # type: ignore[arg-type]  # Why: deliberately invalid
+            )
+
+    @pytest.mark.parametrize(
+        "bad_collection",
+        ["actor_name", b"actor_name", bytearray(b"actor_name")],
+        ids=["str", "bytes", "bytearray"],
+    )
+    async def test_bulk_ops_reject_bare_str_and_bytes(self, bad_collection: Any) -> None:
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        with pytest.raises(TypeError):
+            await backend.disable_schedules_for_actors(bad_collection)
+        with pytest.raises(TypeError):
+            await backend.recover_auto_disabled_schedules(bad_collection)
+        with pytest.raises(TypeError):
+            await backend.recover_auto_disabled_schedules(["actor_a"], names=bad_collection)
+        # Even when actors is empty, malformed names must still raise TypeError.
+        with pytest.raises(TypeError):
+            await backend.recover_auto_disabled_schedules([], names=bad_collection)
+
+    async def test_bulk_ops_reject_nul_bytes(self) -> None:
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        with pytest.raises(ValueError, match="actors contains a NUL"):
+            await backend.disable_schedules_for_actors(["good", "bad\x00actor"])
+        with pytest.raises(ValueError, match="actors contains a NUL"):
+            await backend.recover_auto_disabled_schedules(["bad\x00actor"])
+        with pytest.raises(ValueError, match="names contains a NUL"):
+            await backend.recover_auto_disabled_schedules(["good"], names=["bad\x00name"])
+
+
+# ── Differential Parity: InMemoryBackend vs PostgresBackend ────────────────
+
+
+@pytest.fixture(params=["in_memory", "postgres"])
+def parity_backend(
+    request: pytest.FixtureRequest,
+) -> Backend:
+    if request.param == "in_memory":
+        return InMemoryBackend(clock=FakeClock(_START))
+    clean_jobs_app: JobsApp = request.getfixturevalue("clean_jobs_app")
+    return clean_jobs_app.backend
+
+
+def _now_for_backend(backend: Backend) -> datetime:
+    if isinstance(backend, InMemoryBackend):
+        return backend._clock.now()
+    return datetime.now(UTC)
+
+
+@pytest.mark.integration
+class TestScheduleUpdateParity:
+    """Atomic update_schedule semantics across InMemoryBackend and PostgresBackend."""
+
+    async def test_timezone_dst_cron_and_idempotent_updates(self, parity_backend: Backend) -> None:
+        client = JobsClient(
+            parity_backend,
+            clock=parity_backend._clock if isinstance(parity_backend, InMemoryBackend) else None,
+        )
+        handle = await client.create_schedule(
+            "upd_actor",
+            "0 9 * * *",
+            timezone="UTC",
+            dst_strategy="allof",
+        )
+
+        # Same-value idempotent update preserves exact stored next_fire_at.
+        custom_fire = _now_for_backend(parity_backend) + timedelta(days=3, minutes=17)
+        seeded = await parity_backend.update_schedule(
+            handle.schedule_id,
+            ScheduleUpdateArgs(next_fire_at=custom_fire),
+        )
+        assert seeded.next_fire_at == custom_fire
+
+        same_val = await client.update_schedule(
+            handle.schedule_id,
+            cron_expr="0 9 * * *",
+            timezone="UTC",
+            dst_strategy="allof",
+        )
+        assert same_val.next_fire_at == custom_fire
+
+        # Timezone-only update recomputes next_fire_at in the new timezone while
+        # preserving cron_expr and non-default dst_strategy.
+        tz_updated = await client.update_schedule(
+            handle.schedule_id,
+            timezone="America/New_York",
+        )
+        assert tz_updated.timezone == "America/New_York"
+        assert tz_updated.cron_expr == "0 9 * * *"
+        assert tz_updated.dst_strategy == "allof"
+        assert tz_updated.next_fire_at != custom_fire
+        assert tz_updated.next_fire_at.astimezone(ZoneInfo("America/New_York")).hour == 9
+
+        # Cron-only update preserves stored non-UTC timezone and non-default dst_strategy.
+        cron_updated = await client.update_schedule(
+            handle.schedule_id,
+            cron_expr="30 14 * * *",
+        )
+        assert cron_updated.cron_expr == "30 14 * * *"
+        assert cron_updated.timezone == "America/New_York"
+        assert cron_updated.dst_strategy == "allof"
+        ny_fire = cron_updated.next_fire_at.astimezone(ZoneInfo("America/New_York"))
+        assert (ny_fire.hour, ny_fire.minute) == (14, 30)
+
+        # DST-only update changes dst_strategy and recomputes next_fire_at.
+        dst_updated = await client.update_schedule(
+            handle.schedule_id,
+            dst_strategy="firstof",
+        )
+        assert dst_updated.dst_strategy == "firstof"
+        assert dst_updated.timezone == "America/New_York"
+        assert dst_updated.cron_expr == "30 14 * * *"
+
+        # Combined update applies all three atomically.
+        combined = await client.update_schedule(
+            handle.schedule_id,
+            cron_expr="15 6 * * *",
+            timezone="Asia/Tokyo",
+            dst_strategy="skip",
+        )
+        assert combined.cron_expr == "15 6 * * *"
+        assert combined.timezone == "Asia/Tokyo"
+        assert combined.dst_strategy == "skip"
+        tokyo_fire = combined.next_fire_at.astimezone(ZoneInfo("Asia/Tokyo"))
+        assert (tokyo_fire.hour, tokyo_fire.minute) == (6, 15)
+
+        # Explicit ScheduleUpdateArgs.next_fire_at override still works for direct callers.
+        explicit_fire = _now_for_backend(parity_backend) + timedelta(days=7)
+        overridden = await parity_backend.update_schedule(
+            handle.schedule_id,
+            ScheduleUpdateArgs(
+                cron_expr="0 1 * * *",
+                timezone="Europe/London",
+                dst_strategy="allof",
+                next_fire_at=explicit_fire,
+            ),
+        )
+        assert overridden.cron_expr == "0 1 * * *"
+        assert overridden.timezone == "Europe/London"
+        assert overridden.dst_strategy == "allof"
+        assert overridden.next_fire_at == explicit_fire
+
+        # Unlandable expression leaves every column unchanged.
+        with pytest.raises(ValueError, match="never matches any calendar date"):
+            await client.update_schedule(handle.schedule_id, cron_expr="0 0 30 2 *")
+        after_err = await _fetch_schedule(parity_backend, "upd_actor")
+        assert after_err == overridden
+
+        # Missing ID raises KeyError.
+        with pytest.raises(KeyError):
+            await client.update_schedule(new_uuid(), timezone="UTC")
+
+
+async def test_in_memory_dst_only_update_recomputes_across_overlap_seed() -> None:
+    """Changing only dst_strategy recomputes next_fire_at under the new DST rule."""
+    # 2025-11-02 01:30 America/New_York is repeated: fold-0 is 05:30Z, fold-1 is 06:30Z.
+    # Seeding at 05:45Z (fold-0 inside the repeated hour, after 01:30 fold-0):
+    #   - 'skip' advances past the repeated hour -> next day 01:30 EST (2025-11-03 06:30Z).
+    #   - 'allof' owes the fold-1 replay -> same day 01:30 EST (2025-11-02 06:30Z).
+    overlap_seed = datetime(2025, 11, 2, 5, 45, 0, tzinfo=UTC)
+    clock = FakeClock(overlap_seed)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend, clock=clock)
+
+    handle = await client.create_schedule(
+        "dst_actor",
+        "30 1 * * *",
+        timezone="America/New_York",
+        dst_strategy="skip",
+    )
+    assert handle.next_fire_at.astimezone(UTC) == datetime(2025, 11, 3, 6, 30, 0, tzinfo=UTC)
+
+    updated = await client.update_schedule(handle.schedule_id, dst_strategy="allof")
+    assert updated.dst_strategy == "allof"
+    assert updated.next_fire_at.astimezone(UTC) == datetime(2025, 11, 2, 6, 30, 0, tzinfo=UTC)
+
+
+@pytest.mark.integration
+class TestConvergenceParity:
+    """converge_schedule semantics across InMemoryBackend and PostgresBackend."""
+
+    async def test_converge_definition_only_and_metadata_scoping(
+        self, parity_backend: Backend
+    ) -> None:
+        base_fire = _now_for_backend(parity_backend) + timedelta(hours=2)
+        later_fire = base_fire + timedelta(hours=5)
+
+        # Fresh insert with operator-disabled provenance and extra metadata key.
+        first = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_actor",
+                name="main",
+                cron_expr="0 3 * * *",
+                timezone="UTC",
+                dst_strategy="skip",
+                next_fire_at=base_fire,
+                enabled=False,
+                owner="operator",
+                metadata={"static_payload": {"v": 1}, "unrelated": {"keep": True}},
+            )
+        )
+        assert isinstance(first, ScheduleConvergenceResult)
+        assert first.created is True
+        assert first.schedule.enabled is False
+        assert first.schedule.disabled_by == "operator"
+        assert first.schedule.next_fire_at == base_fire
+        assert first.schedule.metadata == {"static_payload": {"v": 1}, "unrelated": {"keep": True}}
+
+        # Seed failure counters to verify convergence never clears them.
+        await parity_backend.update_schedule(
+            first.schedule.id,
+            ScheduleUpdateArgs(consecutive_failures=4, last_fire_error="transient boom"),
+        )
+
+        # Unchanged timing + updated static_payload + extra key in caller metadata:
+        # preserves exact next_fire_at, unrelated stored key, enabled, disabled_by,
+        # and failure counters, and ignores extra keys from caller metadata.
+        second = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_actor",
+                name="main",
+                cron_expr="0 3 * * *",
+                timezone="UTC",
+                dst_strategy="skip",
+                next_fire_at=later_fire,
+                enabled=True,
+                owner="code",
+                identity_key="tenant-1",
+                metadata={"static_payload": {"v": 2}, "ignored_extra": "nope"},
+            )
+        )
+        assert second.created is False
+        assert second.schedule.id == first.schedule.id
+        assert second.schedule.next_fire_at == base_fire
+        assert second.schedule.identity_key == "tenant-1"
+        assert second.schedule.metadata == {
+            "static_payload": {"v": 2},
+            "unrelated": {"keep": True},
+        }
+        assert second.schedule.enabled is False
+        assert second.schedule.disabled_by == "operator"
+        assert second.schedule.consecutive_failures == 4
+        assert second.schedule.last_fire_error == "transient boom"
+
+        # Switching static_payload -> payload_factory strips only 'static_payload',
+        # preserves unrelated metadata and exact next_fire_at.
+        third = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_actor",
+                name="main",
+                cron_expr="0 3 * * *",
+                timezone="UTC",
+                dst_strategy="skip",
+                payload_factory="pkg.mod.make_payload",
+                next_fire_at=later_fire,
+                enabled=True,
+                owner="code",
+                identity_key="tenant-1",
+                metadata={},
+            )
+        )
+        assert third.created is False
+        assert third.schedule.id == first.schedule.id
+        assert third.schedule.payload_factory == "pkg.mod.make_payload"
+        assert third.schedule.metadata == {"unrelated": {"keep": True}}
+        assert third.schedule.next_fire_at == base_fire
+
+        # Changing cron_expr, timezone, or dst_strategy updates next_fire_at.
+        fourth = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_actor",
+                name="main",
+                cron_expr="0 6 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                payload_factory="pkg.mod.make_payload",
+                next_fire_at=later_fire,
+                enabled=True,
+                owner="code",
+                metadata={},
+            )
+        )
+        assert fourth.created is False
+        assert fourth.schedule.id == first.schedule.id
+        assert fourth.schedule.cron_expr == "0 6 * * *"
+        assert fourth.schedule.timezone == "America/New_York"
+        assert fourth.schedule.dst_strategy == "allof"
+        assert fourth.schedule.next_fire_at == later_fire
+        assert fourth.schedule.enabled is False
+        assert fourth.schedule.disabled_by == "operator"
+        assert fourth.schedule.consecutive_failures == 4
+
+
+@pytest.mark.integration
+class TestBulkDisableAndRecoverParity:
+    """disable_schedules_for_actors & recover_auto_disabled_schedules parity."""
+
+    async def test_bulk_disable_and_recover_lifecycle(self, parity_backend: Backend) -> None:
+        base_fire = _now_for_backend(parity_backend) + timedelta(hours=3)
+
+        # Empty collections short-circuit to 0.
+        assert await parity_backend.disable_schedules_for_actors([]) == 0
+        assert await parity_backend.recover_auto_disabled_schedules([]) == 0
+        assert await parity_backend.recover_auto_disabled_schedules(["lane_a"], names=[]) == 0
+
+        # Seed schedules across two actors:
+        # lane_a: p1 (enabled), p2 (enabled), p_op (operator-disabled), p_code_off (code-disabled, NULL marker)
+        # lane_b: other (enabled)
+        s_p1 = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lane_a",
+                name="p1",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+            )
+        )
+        s_p2 = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lane_a",
+                name="p2",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+            )
+        )
+        s_op = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lane_a",
+                name="p_op",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+                enabled=False,
+                owner="operator",
+            )
+        )
+        s_null = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lane_a",
+                name="p_null",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+                enabled=False,
+                owner="code",
+            )
+        )
+        s_other = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lane_b",
+                name="other",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+            )
+        )
+
+        # Disable lane_a (with duplicate actor names): flips only p1 and p2.
+        assert await parity_backend.disable_schedules_for_actors(["lane_a", "lane_a"]) == 2
+        # Idempotent second call flips 0.
+        assert await parity_backend.disable_schedules_for_actors(["lane_a"]) == 0
+
+        r_p1 = await _fetch_schedule(parity_backend, "lane_a", "p1")
+        r_p2 = await _fetch_schedule(parity_backend, "lane_a", "p2")
+        r_op = await _fetch_schedule(parity_backend, "lane_a", "p_op")
+        r_null = await _fetch_schedule(parity_backend, "lane_a", "p_null")
+        r_other = await _fetch_schedule(parity_backend, "lane_b", "other")
+
+        assert (r_p1.enabled, r_p1.disabled_by) == (False, "auto")
+        assert (r_p2.enabled, r_p2.disabled_by) == (False, "auto")
+        assert (r_op.enabled, r_op.disabled_by) == (False, "operator")
+        assert (r_null.enabled, r_null.disabled_by) == (False, None)
+        assert r_other.enabled is True
+
+        # Attach failure state on p1 to verify recovery clears failure counters
+        # while preserving next_fire_at.
+        await parity_backend.update_schedule(
+            s_p1.id,
+            ScheduleUpdateArgs(consecutive_failures=3, last_fire_error="blip"),
+        )
+
+        # Targeted recovery by names recovers only p1.
+        assert await parity_backend.recover_auto_disabled_schedules(["lane_a"], names=["p1"]) == 1
+        r_p1_after = await _fetch_schedule(parity_backend, "lane_a", "p1")
+        r_p2_after = await _fetch_schedule(parity_backend, "lane_a", "p2")
+        assert (r_p1_after.enabled, r_p1_after.disabled_by) == (True, None)
+        assert r_p1_after.consecutive_failures == 0
+        assert r_p1_after.last_fire_error is None
+        assert r_p1_after.next_fire_at == base_fire
+        assert (r_p2_after.enabled, r_p2_after.disabled_by) == (False, "auto")
+
+        # Broad recovery on lane_a recovers p2 only; preserves p_op ('operator') and p_null (NULL).
+        assert await parity_backend.recover_auto_disabled_schedules(["lane_a"]) == 1
+        assert await parity_backend.recover_auto_disabled_schedules(["lane_a"]) == 0
+
+        r_op_final = await _fetch_schedule(parity_backend, "lane_a", "p_op")
+        r_null_final = await _fetch_schedule(parity_backend, "lane_a", "p_null")
+        assert (r_op_final.enabled, r_op_final.disabled_by) == (False, "operator")
+        assert (r_null_final.enabled, r_null_final.disabled_by) == (False, None)
+        assert s_p2.id == r_p2_after.id
+        assert s_op.id == r_op_final.id
+        assert s_null.id == r_null_final.id
+        assert s_other.id == r_other.id
+
+
+# ── Real PostgreSQL: Concurrency, Multi-Batch, Locking & TaskQ Wiring ──────
+
+
+@pytest.mark.integration
+class TestPostgresConcurrencyAndWiring:
+    """Real-PG concurrency, multi-batch drain, cursor safety, TaskQ and bootstrap tests."""
+
+    async def test_concurrent_update_schedule_eliminates_toctou(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Concurrent timezone update and cron update serialize on FOR UPDATE so
+        the second recomputation observes the first committed definition."""
+        backend = clean_jobs_app.backend
+        schema = module_pg_schema.schema_name
+        client = JobsClient(backend)
+
+        handle = await client.create_schedule("toctou_actor", "0 3 * * *", timezone="UTC")
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with holder.transaction():
+                await holder.execute(
+                    f'UPDATE "{schema}".cron_schedules SET timezone = $2 WHERE id = $1',  # noqa: S608  # Why: test-fixture schema identifier; values are $-bound
+                    handle.schedule_id,
+                    "America/New_York",
+                )
+                # Launch cron-only update while holder holds the row lock with
+                # uncommitted timezone='America/New_York'.
+                update_task = asyncio.create_task(
+                    client.update_schedule(handle.schedule_id, cron_expr="0 9 * * *")
+                )
+                await _wait_for_lock_waiter(
+                    holder,
+                    query_fragment="cron_schedules",
+                )
+            # Holder committed timezone='America/New_York'; update_task must now
+            # compute 09:00 in America/New_York (not stale UTC).
+            updated = await update_task
+        finally:
+            await holder.close()
+
+        assert updated.timezone == "America/New_York"
+        assert updated.cron_expr == "0 9 * * *"
+        assert updated.next_fire_at.astimezone(ZoneInfo("America/New_York")).hour == 9
+        assert updated.next_fire_at.astimezone(UTC).hour in (13, 14)
+
+    async def test_concurrent_converge_schedule_preserves_single_row_and_stable_id(
+        self,
+        clean_jobs_app: JobsApp,
+    ) -> None:
+        backend = clean_jobs_app.backend
+        fire = datetime.now(UTC) + timedelta(hours=1)
+        args = ScheduleCreateArgs(
+            actor="race_conv_actor",
+            name="shared",
+            cron_expr="*/10 * * * *",
+            timezone="UTC",
+            next_fire_at=fire,
+            metadata={"static_payload": {"k": "v"}},
+        )
+
+        results = await asyncio.gather(*(backend.converge_schedule(args) for _ in range(8)))
+        ids = {r.schedule.id for r in results}
+        created_count = sum(1 for r in results if r.created)
+
+        assert len(ids) == 1
+        assert created_count == 1
+        assert len(await backend.list_schedules(actor="race_conv_actor")) == 1
+
+    async def test_empty_bulk_ops_execute_zero_db_queries(
+        self,
+        clean_jobs_app: JobsApp,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        backend = clean_jobs_app.backend
+
+        class _FailPool:
+            def acquire(self, *_args: object, **_kwargs: object) -> object:
+                raise AssertionError("pool must not be acquired for empty actors/names")
+
+        monkeypatch.setattr(clean_jobs_app.deps, "worker_pool", _FailPool())
+        assert await backend.disable_schedules_for_actors([]) == 0
+        assert await backend.recover_auto_disabled_schedules([]) == 0
+        assert await backend.recover_auto_disabled_schedules(["any_actor"], names=[]) == 0
+
+    async def test_multi_batch_drain_disables_and_recovers_all_rows(
+        self,
+        clean_jobs_app: JobsApp,
+    ) -> None:
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        for i in range(7):
+            await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="batch_actor",
+                    name=f"s-{i}",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=fire,
+                )
+            )
+
+        disabled = await backend.disable_schedules_for_actors(["batch_actor"], batch_size=2)
+        assert disabled == 7
+        rows = await backend.list_schedules(actor="batch_actor")
+        assert all(not r.enabled and r.disabled_by == "auto" for r in rows)
+
+        recovered = await backend.recover_auto_disabled_schedules(["batch_actor"], batch_size=2)
+        assert recovered == 7
+        rows_after = await backend.list_schedules(actor="batch_actor")
+        assert all(r.enabled and r.disabled_by is None for r in rows_after)
+
+    async def test_locked_lowest_id_row_is_not_skipped_by_disable_or_recover_cursor(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Plain FOR UPDATE waits on a transiently locked lowest-ID row instead
+        of skipping past it via the keyset cursor."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        r1 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lock_cursor_actor",
+                name="first",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        r2 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lock_cursor_actor",
+                name="second",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        low_id, high_id = sorted([r1.id, r2.id])
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            # 1. Disable drain: lock lowest-ID row, release without changing it -> both disabled.
+            async with holder.transaction():
+                await holder.fetchrow(
+                    f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier
+                    low_id,
+                )
+                disable_task = asyncio.create_task(
+                    backend.disable_schedules_for_actors(["lock_cursor_actor"], batch_size=1)
+                )
+                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+            assert await disable_task == 2
+            after_disable = {
+                r.id: r for r in await backend.list_schedules(actor="lock_cursor_actor")
+            }
+            assert after_disable[low_id].enabled is False
+            assert after_disable[low_id].disabled_by == "auto"
+            assert after_disable[high_id].enabled is False
+            assert after_disable[high_id].disabled_by == "auto"
+
+            # 2. Recover drain: lock lowest-ID row, release without changing it -> both recovered.
+            async with holder.transaction():
+                await holder.fetchrow(
+                    f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier
+                    low_id,
+                )
+                recover_task = asyncio.create_task(
+                    backend.recover_auto_disabled_schedules(["lock_cursor_actor"], batch_size=1)
+                )
+                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+            assert await recover_task == 2
+            after_recover = {
+                r.id: r for r in await backend.list_schedules(actor="lock_cursor_actor")
+            }
+            assert after_recover[low_id].enabled is True
+            assert after_recover[low_id].disabled_by is None
+            assert after_recover[high_id].enabled is True
+            assert after_recover[high_id].disabled_by is None
+        finally:
+            await holder.close()
+
+    async def test_concurrent_operator_disable_survives_waiting_disable_and_recover_drains(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """An operator disable committing while a batch waits is never overwritten
+        or miscounted by either disable_schedules_for_actors or
+        recover_auto_disabled_schedules."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        # Disable drain race: operator disables low_id while batch waits on it.
+        d1 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="op_race_disable",
+                name="a",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        d2 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="op_race_disable",
+                name="b",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        d_low, d_high = sorted([d1.id, d2.id])
+
+        # Recover drain race: two auto-disabled rows; operator claims low_id while recover waits.
+        c1 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="op_race_recover",
+                name="a",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        c2 = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="op_race_recover",
+                name="b",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=fire,
+            )
+        )
+        assert await backend.disable_schedules_for_actors(["op_race_recover"]) == 2
+        c_low, c_high = sorted([c1.id, c2.id])
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with holder.transaction():
+                await holder.execute(
+                    f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: test-fixture schema identifier
+                    "SET enabled = false, disabled_by = 'operator' WHERE id = $1",
+                    d_low,
+                )
+                disable_task = asyncio.create_task(
+                    backend.disable_schedules_for_actors(["op_race_disable"], batch_size=1)
+                )
+                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+            assert await disable_task == 1
+            d_rows = {r.id: r for r in await backend.list_schedules(actor="op_race_disable")}
+            assert (d_rows[d_low].enabled, d_rows[d_low].disabled_by) == (False, "operator")
+            assert (d_rows[d_high].enabled, d_rows[d_high].disabled_by) == (False, "auto")
+
+            async with holder.transaction():
+                await holder.execute(
+                    f'UPDATE "{schema}".cron_schedules '  # noqa: S608  # Why: test-fixture schema identifier
+                    "SET enabled = false, disabled_by = 'operator' WHERE id = $1",
+                    c_low,
+                )
+                recover_task = asyncio.create_task(
+                    backend.recover_auto_disabled_schedules(["op_race_recover"], batch_size=1)
+                )
+                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+            assert await recover_task == 1
+            c_rows = {r.id: r for r in await backend.list_schedules(actor="op_race_recover")}
+            assert (c_rows[c_low].enabled, c_rows[c_low].disabled_by) == (False, "operator")
+            assert (c_rows[c_high].enabled, c_rows[c_high].disabled_by) == (True, None)
+        finally:
+            await holder.close()
+
+    async def test_taskq_public_surface_and_dynamic_lane_round_trip(
+        self,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """TaskQ forwards create_schedule(owner=...), converge_schedule,
+        update_schedule(timezone=..., dst_strategy=...), disable_schedules_for_actors,
+        and recover_auto_disabled_schedules cleanly end-to-end."""
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as tq:
+            # TaskQ.create_schedule owner= parity: default "operator" vs explicit "code".
+            op_handle = await tq.create_schedule(
+                "taskq_owner_actor",
+                "0 3 * * *",
+                name="op_disabled",
+                enabled=False,
+            )
+            code_handle = await tq.create_schedule(
+                "taskq_owner_actor",
+                "0 3 * * *",
+                name="code_disabled",
+                enabled=False,
+                owner="code",
+            )
+            owner_rows = {r.id: r for r in await tq.list_schedules(actor="taskq_owner_actor")}
+            assert owner_rows[op_handle.schedule_id].disabled_by == "operator"
+            assert owner_rows[code_handle.schedule_id].disabled_by is None
+
+            # Dynamic lane round trip.
+            p1 = await tq.converge_schedule(
+                "dynamic_lane_actor",
+                "0 * * * *",
+                name="prop-1",
+                static_payload={"prop": 1},
+            )
+            p2 = await tq.converge_schedule(
+                "dynamic_lane_actor",
+                "0 * * * *",
+                name="prop-2",
+                static_payload={"prop": 2},
+            )
+            p_op = await tq.create_schedule(
+                "dynamic_lane_actor",
+                "0 * * * *",
+                name="prop-op",
+                enabled=False,
+            )
+            assert p1.created is True
+            assert p2.created is True
+
+            # Update timezone and dst_strategy through TaskQ.
+            updated_p1 = await tq.update_schedule(
+                p1.schedule.id,
+                timezone="Europe/London",
+                dst_strategy="firstof",
+            )
+            assert updated_p1.timezone == "Europe/London"
+            assert updated_p1.dst_strategy == "firstof"
+
+            # Re-converge prop-1 definition cleanly.
+            conv_p1 = await tq.converge_schedule(
+                "dynamic_lane_actor",
+                "*/15 * * * *",
+                name="prop-1",
+                timezone="Europe/London",
+                dst_strategy="firstof",
+                static_payload={"prop": 1, "rev": 2},
+            )
+            assert conv_p1.created is False
+            assert conv_p1.schedule.id == p1.schedule.id
+            assert conv_p1.schedule.cron_expr == "*/15 * * * *"
+            assert conv_p1.schedule.metadata == {"static_payload": {"prop": 1, "rev": 2}}
+
+            # Turn off the dynamic lane.
+            assert await tq.disable_schedules_for_actors(["dynamic_lane_actor"]) == 2
+
+            # Unrelated worker boot/takeover recovery must leave undeclared dynamic rows disabled.
+            settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
+            pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
+            try:
+                deps = WorkerDeps(
+                    settings=settings,
+                    dispatcher_pool=pool,
+                    heartbeat_pool=pool,
+                    worker_pool=pool,
+                    notify_conn=None,
+                    leader_conn=None,
+                )
+                unrelated_spec = CronScheduleSpec(
+                    actor="unrelated_boot_actor",
+                    cron_expr="0 1 * * *",
+                    definition_owner="code",
+                )
+                await _register_cron_schedules(
+                    pool_backend(settings, pool), deps, settings, [unrelated_spec]
+                )
+                assert await revert_stale_auto_disables(deps, settings, [unrelated_spec]) == 0
+            finally:
+                await pool.close()
+
+            mid_rows = {r.name: r for r in await tq.list_schedules(actor="dynamic_lane_actor")}
+            assert (mid_rows["prop-1"].enabled, mid_rows["prop-1"].disabled_by) == (False, "auto")
+            assert (mid_rows["prop-2"].enabled, mid_rows["prop-2"].disabled_by) == (False, "auto")
+            assert (mid_rows["prop-op"].enabled, mid_rows["prop-op"].disabled_by) == (
+                False,
+                "operator",
+            )
+
+            # Re-enable dynamic lane: recovers only 'auto' bindings, leaves prop-op disabled.
+            assert await tq.recover_auto_disabled_schedules(["dynamic_lane_actor"]) == 2
+            end_rows = {r.name: r for r in await tq.list_schedules(actor="dynamic_lane_actor")}
+            assert (end_rows["prop-1"].enabled, end_rows["prop-1"].disabled_by) == (True, None)
+            assert (end_rows["prop-2"].enabled, end_rows["prop-2"].disabled_by) == (True, None)
+            assert (end_rows["prop-op"].enabled, end_rows["prop-op"].disabled_by) == (
+                False,
+                "operator",
+            )
+            assert p_op.schedule_id == end_rows["prop-op"].id
+
+    async def test_worker_bootstrap_orthogonality_matrix_and_log_events(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Worker bootstrap respects all four combinations of (definition_owner, owner)
+        and emits cron-schedule-registered / cron-schedule-converged / cron-schedule-drift."""
+        settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
+        pool = clean_jobs_app.deps.worker_pool
+        backend = pool_backend(settings, pool)
+        deps = WorkerDeps(
+            settings=settings,
+            dispatcher_pool=pool,
+            heartbeat_pool=pool,
+            worker_pool=pool,
+            notify_conn=None,
+            leader_conn=None,
+        )
+
+        # 1. definition_owner="code", owner="code": first boot registers, second boot converges
+        #    and reverts stale auto-disable without emitting drift warning.
+        spec_cc_v1 = CronScheduleSpec(
+            actor="boot_cc",
+            name="s1",
+            cron_expr="0 3 * * *",
+            timezone="UTC",
+            static_payload={"step": 1},
+            owner="code",
+            definition_owner="code",
+        )
+        with structlog.testing.capture_logs() as logs_v1:
+            await _register_cron_schedules(backend, deps, settings, [spec_cc_v1])
+        assert any(
+            e["event"] == "cron-schedule-registered" and e.get("actor") == "boot_cc"
+            for e in logs_v1
+        )
+        assert not any(e["event"] == "cron-schedule-converged" for e in logs_v1)
+
+        # Auto-disable the schedule before redeploy.
+        assert await backend.disable_schedules_for_actors(["boot_cc"]) == 1
+
+        spec_cc_v2 = CronScheduleSpec(
+            actor="boot_cc",
+            name="s1",
+            cron_expr="0 5 * * *",
+            timezone="America/New_York",
+            dst_strategy="allof",
+            static_payload={"step": 2},
+            owner="code",
+            definition_owner="code",
+        )
+        with structlog.testing.capture_logs() as logs_v2:
+            await _register_cron_schedules(backend, deps, settings, [spec_cc_v2])
+        assert any(
+            e["event"] == "cron-schedule-converged" and e.get("actor") == "boot_cc" for e in logs_v2
+        )
+        assert any(
+            e["event"] == "cron-schedule-auto-disable-reverted" and e.get("actor") == "boot_cc"
+            for e in logs_v2
+        )
+        assert not any(e["event"] == "cron-schedule-drift" for e in logs_v2)
+
+        row_cc = await _fetch_schedule(backend, "boot_cc", "s1")
+        assert row_cc.cron_expr == "0 5 * * *"
+        assert row_cc.timezone == "America/New_York"
+        assert row_cc.dst_strategy == "allof"
+        assert row_cc.metadata == {"static_payload": {"step": 2}}
+        assert (row_cc.enabled, row_cc.disabled_by) == (True, None)
+
+        # Operator disable on definition_owner="code", owner="code" is NEVER reverted,
+        # while definition still converges.
+        await backend.update_schedule(row_cc.id, ScheduleUpdateArgs(enabled=False))
+        spec_cc_v3 = CronScheduleSpec(
+            actor="boot_cc",
+            name="s1",
+            cron_expr="0 7 * * *",
+            timezone="UTC",
+            owner="code",
+            definition_owner="code",
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_cc_v3])
+        row_cc_after_op = await _fetch_schedule(backend, "boot_cc", "s1")
+        assert row_cc_after_op.cron_expr == "0 7 * * *"
+        assert (row_cc_after_op.enabled, row_cc_after_op.disabled_by) == (False, "operator")
+
+        # 2. definition_owner="code", owner="operator": converges definition on conflict,
+        #    NEVER reverts auto-disable.
+        spec_co_v1 = CronScheduleSpec(
+            actor="boot_co",
+            cron_expr="0 1 * * *",
+            owner="operator",
+            definition_owner="code",
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_co_v1])
+        assert await backend.disable_schedules_for_actors(["boot_co"]) == 1
+        spec_co_v2 = CronScheduleSpec(
+            actor="boot_co",
+            cron_expr="0 2 * * *",
+            owner="operator",
+            definition_owner="code",
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_co_v2])
+        row_co = await _fetch_schedule(backend, "boot_co")
+        assert row_co.cron_expr == "0 2 * * *"
+        assert (row_co.enabled, row_co.disabled_by) == (False, "auto")
+
+        # 3. definition_owner="code", owner="code", enabled=False: converges definition,
+        #    does NOT revert auto-disable because spec.enabled is False.
+        spec_cc_off = CronScheduleSpec(
+            actor="boot_cc_off",
+            cron_expr="0 1 * * *",
+            owner="code",
+            definition_owner="code",
+            enabled=True,
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_cc_off])
+        assert await backend.disable_schedules_for_actors(["boot_cc_off"]) == 1
+        spec_cc_off_v2 = CronScheduleSpec(
+            actor="boot_cc_off",
+            cron_expr="0 4 * * *",
+            owner="code",
+            definition_owner="code",
+            enabled=False,
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_cc_off_v2])
+        row_cc_off = await _fetch_schedule(backend, "boot_cc_off")
+        assert row_cc_off.cron_expr == "0 4 * * *"
+        assert (row_cc_off.enabled, row_cc_off.disabled_by) == (False, "auto")
+
+        # 4. definition_owner="operator" (default): remains create-only and warns on drift.
+        spec_oc_v1 = CronScheduleSpec(
+            actor="boot_oc",
+            cron_expr="0 3 * * *",
+            owner="code",
+            definition_owner="operator",
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_oc_v1])
+        spec_oc_v2 = CronScheduleSpec(
+            actor="boot_oc",
+            cron_expr="0 8 * * *",
+            owner="code",
+            definition_owner="operator",
+        )
+        with structlog.testing.capture_logs() as logs_drift:
+            await _register_cron_schedules(backend, deps, settings, [spec_oc_v2])
+        assert any(
+            e["event"] == "cron-schedule-drift" and e.get("actor") == "boot_oc" for e in logs_drift
+        )
+        row_oc = await _fetch_schedule(backend, "boot_oc")
+        assert row_oc.cron_expr == "0 3 * * *"

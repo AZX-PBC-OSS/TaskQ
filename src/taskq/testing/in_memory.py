@@ -103,10 +103,13 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     QueueMode,
+    ScheduleConvergenceResult,
     ScheduleCreateArgs,
+    ScheduleDisabledBy,
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    normalize_schedule_text_collection,
 )
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
@@ -120,6 +123,7 @@ from taskq.constants import (
     MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
 )
+from taskq.cron import compute_next_fire_after
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -1439,7 +1443,7 @@ class InMemoryBackend:
         # Same create-time provenance rule as backend/_schedules.py: an
         # operator-owned schedule created disabled carries operator intent
         # from birth; a code-owned one starts unowned (NULL).
-        disabled_by: str | None = None
+        disabled_by: ScheduleDisabledBy | None = None
         if not args.enabled and args.owner == "operator":
             disabled_by = "operator"
         record = ScheduleRecord(
@@ -1466,6 +1470,65 @@ class InMemoryBackend:
         )
         self._schedules[sid] = record
         return _schedule_read_copy(record)
+
+    async def converge_schedule(self, args: ScheduleCreateArgs) -> ScheduleConvergenceResult:
+        incoming_meta: dict[str, object] = loads(dumps_jsonb_str(args.metadata))
+        existing: ScheduleRecord | None = None
+        for rec in self._schedules.values():
+            if rec.actor == args.actor and rec.name == args.name:
+                existing = rec
+                break
+
+        if existing is None:
+            sid = new_uuid()
+            disabled_by: ScheduleDisabledBy | None = None
+            if not args.enabled and args.owner == "operator":
+                disabled_by = "operator"
+            record = ScheduleRecord(
+                id=sid,
+                actor=args.actor,
+                name=args.name,
+                cron_expr=args.cron_expr,
+                timezone=args.timezone,
+                dst_strategy=args.dst_strategy,
+                payload_factory=args.payload_factory,
+                identity_key=args.identity_key,
+                enabled=args.enabled,
+                disabled_by=disabled_by,
+                last_fired_at=None,
+                last_fire_error=None,
+                consecutive_failures=0,
+                next_fire_at=args.next_fire_at,
+                metadata=incoming_meta,
+            )
+            self._schedules[sid] = record
+            return ScheduleConvergenceResult(schedule=_schedule_read_copy(record), created=True)
+
+        merged_meta: dict[str, object] = loads(dumps_jsonb_str(existing.metadata))
+        if "static_payload" in incoming_meta:
+            merged_meta["static_payload"] = incoming_meta["static_payload"]
+        else:
+            merged_meta.pop("static_payload", None)
+
+        timing_changed = (
+            existing.cron_expr != args.cron_expr
+            or existing.timezone != args.timezone
+            or existing.dst_strategy != args.dst_strategy
+        )
+        next_fire_at = args.next_fire_at if timing_changed else existing.next_fire_at
+        updated = existing.model_copy(
+            update={
+                "cron_expr": args.cron_expr,
+                "timezone": args.timezone,
+                "dst_strategy": args.dst_strategy,
+                "payload_factory": args.payload_factory,
+                "identity_key": args.identity_key,
+                "metadata": merged_meta,
+                "next_fire_at": next_fire_at,
+            }
+        )
+        self._schedules[existing.id] = updated
+        return ScheduleConvergenceResult(schedule=_schedule_read_copy(updated), created=False)
 
     async def list_schedules(
         self,
@@ -1494,8 +1557,25 @@ class InMemoryBackend:
         updates: dict[str, object] = {}
         if args.cron_expr is not None:
             updates["cron_expr"] = args.cron_expr
+        if args.timezone is not None:
+            updates["timezone"] = args.timezone
+        if args.dst_strategy is not None:
+            updates["dst_strategy"] = args.dst_strategy
         if args.next_fire_at is not None:
             updates["next_fire_at"] = args.next_fire_at
+        elif (
+            args.cron_expr is not None or args.timezone is not None or args.dst_strategy is not None
+        ):
+            eff_cron = args.cron_expr if args.cron_expr is not None else rec.cron_expr
+            eff_tz = args.timezone if args.timezone is not None else rec.timezone
+            eff_dst = args.dst_strategy if args.dst_strategy is not None else rec.dst_strategy
+            if (eff_cron, eff_tz, eff_dst) != (rec.cron_expr, rec.timezone, rec.dst_strategy):
+                updates["next_fire_at"] = compute_next_fire_after(
+                    eff_cron,
+                    eff_tz,
+                    self._clock.now(),
+                    dst_strategy=eff_dst,
+                )[0]
         if args.enabled is not None:
             updates["enabled"] = args.enabled
             if args.enabled:
@@ -1527,6 +1607,56 @@ class InMemoryBackend:
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
         self._schedules.pop(schedule_id, None)
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+    ) -> int:
+        actor_list = normalize_schedule_text_collection(actors, what="actors")
+        if not actor_list:
+            return 0
+        actor_set = set(actor_list)
+        disabled = 0
+        for sid, rec in list(self._schedules.items()):
+            if rec.actor in actor_set and rec.enabled:
+                self._schedules[sid] = rec.model_copy(
+                    update={"enabled": False, "disabled_by": "auto"}
+                )
+                disabled += 1
+        return disabled
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+    ) -> int:
+        actor_list = normalize_schedule_text_collection(actors, what="actors")
+        name_list = (
+            normalize_schedule_text_collection(names, what="names") if names is not None else None
+        )
+        if not actor_list or (name_list is not None and not name_list):
+            return 0
+        actor_set = set(actor_list)
+        name_set = set(name_list) if name_list is not None else None
+        recovered = 0
+        for sid, rec in list(self._schedules.items()):
+            if (
+                rec.actor in actor_set
+                and (name_set is None or rec.name in name_set)
+                and not rec.enabled
+                and rec.disabled_by == "auto"
+            ):
+                self._schedules[sid] = rec.model_copy(
+                    update={
+                        "enabled": True,
+                        "disabled_by": None,
+                        "consecutive_failures": 0,
+                        "last_fire_error": None,
+                    }
+                )
+                recovered += 1
+        return recovered
 
     # ── Batch operations ──────────────────────────────────────────────
 
