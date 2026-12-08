@@ -368,6 +368,7 @@ def actor_runner() -> ActorRunnerCallable:
                 loop_scope_resolved=None,
                 worker_pool=object(),  # type: ignore[arg-type]  # Why: SubJobEnqueuer only None-checks the pool, it gates its autonomous fallback arm which writes through the backend and never dereferences it; the in-memory backend has no asyncpg pool.
                 backend=backend,
+                idempotency_max_bytes=backend._idempotency_max_bytes,  # type: ignore[reportPrivateUsage]  # Why: fixture is an owned helper forwarding the backend's configured idempotency bound.
             ),
             log=bind_job_context(
                 structlog.get_logger("taskq.testing.actor_runner"),

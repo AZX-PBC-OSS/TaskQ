@@ -1368,6 +1368,19 @@ standard form (`postgresql://taskq:***@host`), the empty-username form
 set), and credential-named query parameters (`?password=***`, `?token=***`,
 `?client_secret=***`).
 
+**Pydantic validation-input stripping is likewise always on and independent of
+`TASKQ_EXCEPTION_REDACTION_ENABLED`.** Whenever `PayloadValidationError` or a
+`pydantic.ValidationError` (directly raised, chained via `__cause__` /
+`__context__`, or inside an `ExceptionGroup`) is rendered for durable error
+records, spans, or logs, TaskQ strips Pydantic's rejected `input_value` (and
+`errors.pydantic.dev` URLs) and retains only the safe structural diagnostics:
+the model title and each error's `loc`, `msg`, and `type`. Setting
+`TASKQ_EXCEPTION_REDACTION_ENABLED=false` never re-exposes rejected validation
+inputs. When you need to inspect the offending value, read the stored
+`jobs.payload` column inside the database trust boundary for a dispatch-time
+failure, or inspect the caller's original request for an enqueue-time refusal
+(nothing was stored).
+
 ### Logging inside an actor
 
 `ctx.log` is a `structlog.stdlib.BoundLogger` already bound with `job_id`,

@@ -753,8 +753,8 @@ dispatched**. If you batch future-scheduled jobs with deadlines, size
 
 - `len(items) == 0` raises `ValueError`.
 - `len(items) > 1000` raises `ValueError`.
-- **All** payloads are validated before any INSERT. A single validation failure raises
-  `PayloadValidationError` and leaves no rows inserted.
+- **All** item and finalizer payloads are validated before any INSERT. A single validation
+  failure raises `PayloadValidationError` and leaves no rows inserted.
 - `max_pending` admission is **partitioned per actor**: the backend counts existing
   `pending + scheduled` per actor in one aggregated query, admits every within-cap
   actor's items, and refuses an over-cap actor's items as a whole group (never
@@ -763,8 +763,9 @@ dispatched**. If you batch future-scheduled jobs with deadlines, size
   it names each refused actor, the refused item indices into `items`, and the
   admitted count. Retry only the refused items, or give items `idempotency_key`s
   so a whole-batch retry deduplicates. The atomic path (`failure_policy`/`finalizer`
-  set, no `connection`) keeps all-or-nothing: a cap violation rolls back the entire
-  single transaction and raises plain `MaxPendingExceededError` with nothing committed.
+  set, with or without a caller-owned `connection`) keeps all-or-nothing: a cap
+  violation rolls back the whole unit and raises plain `MaxPendingExceededError`
+  with nothing committed.
 - Idempotency-key collisions return the existing `JobHandle` with `was_existing=True`,
   same as single-item `enqueue()`.
 
@@ -979,14 +980,17 @@ batch = await client.enqueue_batch(
 
 ### Transactional enqueue
 
-When `failure_policy` or `finalizer` is set and no caller-owned `connection` is
-provided, the entire operation (batch row + all child jobs + finalizer) is
-inserted in a single transaction via `Backend.enqueue_batch_atomic`. If any
-insert fails, no rows are committed.
+When `failure_policy` or `finalizer` is set, the entire operation (batch row +
+all child jobs + finalizer) is inserted in a single atomic unit via
+`Backend.enqueue_batch_atomic`, on every connection mode. With no `connection`
+the backend owns the transaction; with a caller-owned `connection` the unit
+joins that transaction as a nested `SAVEPOINT` (PostgreSQL), so a refusal rolls
+back only this call's rows and leaves the caller's outer transaction usable. If
+any insert fails, none of this call's rows are committed.
 
-When a `connection` is provided, the caller controls the transaction boundary;
-the batch row and finalizer are created as the last statements on that
-connection.
+A sized call writes the finalizer, then the batch row, then the members; a
+streaming call writes the member chunks, then the finalizer, then the batch row
+with the final member count (see [`enqueue_batch_streaming()`](#enqueue_batch_streaming)).
 
 ### Finalizer is NOT stamped with `batch_id`
 
@@ -1084,19 +1088,29 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
 | `items` | `Iterable[EnqueueItem[R]]` | required | Lazy iterable of items. Must not be empty. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs. |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned connection (raw or pool-acquired) for transactional enqueue. |
-| `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
-| `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
+| `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it flips the call to the atomic path on every connection mode**: the whole stream commits in one unit (a nested `SAVEPOINT` on a caller-owned connection), nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
+| `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it flips the call to the atomic path on every connection mode**: the whole stream commits in one unit (a nested `SAVEPOINT` on a caller-owned connection), nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
 | `chunk_size` | `int` | `1000` | Items per INSERT (1-1000). |
 
-When `failure_policy` or `finalizer` is set and `connection` is `None`, the
-entire operation is delegated to `Backend.enqueue_batch_atomic` for
-single-transaction atomicity. Otherwise, chunks are inserted via
-`Backend.enqueue_batch`: with a caller-supplied connection all chunks share
-that connection's open transaction (one transaction aggregate; the caller
-owns the boundary); with **no connection each chunk is its own pool
-transaction**, so progress commits incrementally, chunk by chunk.
+When `failure_policy` or `finalizer` is set, the entire operation is delegated
+to `Backend.enqueue_batch_atomic` on every connection mode: with no connection
+the backend owns the transaction, and with a caller-owned connection the writes
+join it as a nested `SAVEPOINT`, so a refusal rolls back only this call's rows.
+The atomic arm resolves each actor's `max_pending` limit once at call entry from
+the capacity snapshot (live `pending + scheduled` counts are still enforced per
+chunk by the backend); plain streams without extras keep per-chunk limit
+resolution. Otherwise, chunks are inserted via `Backend.enqueue_batch`: with a
+caller-supplied connection all chunks share that connection's open transaction
+(one transaction aggregate; the caller owns the boundary); with **no connection
+each chunk is its own pool transaction**, so progress commits incrementally,
+chunk by chunk.
 
-**No-connection failure surface:** when chunk *N* fails (cap refusal,
+A streaming managed batch writes its `batches` row last because its final size
+is only known once the iterable drains (a sized `enqueue_batch()` writes the
+row first). Because the whole unit runs inside one atomic transaction, the
+members and the `batches` row become visible together on commit.
+
+**Plain-batch no-connection failure surface:** when chunk *N* fails (cap refusal,
 payload validation, a driver error), chunks `1..N-1` (plus the refusing
 chunk's within-cap actors, under the per-actor `max_pending` partition)
 are already durably committed, nothing is returned (the `BatchHandle` is
@@ -2108,18 +2122,58 @@ async def enqueue_batch[R: BaseModel | None](
     *,
     batch_id: UUID | None = None,
     connection: asyncpg.Connection | PoolConnectionProxy | None = None,
-) -> list[JobHandle[R]]: ...
+    failure_policy: BatchFailurePolicy | None = None,
+    finalizer: EnqueueItem[Any] | None = None,
+) -> BatchHandle[R]: ...
 ```
 
-Enqueues multiple sub-jobs and returns one `JobHandle[R]` per item, typed by the items' result
-model: a single-actor batch infers `list[JobHandle[EmailResult]]`, and a batch mixing actors
-infers `list[JobHandle[ResultA | ResultB]]` so `await handle.wait()` narrows accordingly. Each
+Enqueues multiple sub-jobs and returns a [`BatchHandle[R]`](#batchhandleresultt) — the same
+signature and return type as the client's [`enqueue_batch()`](#enqueue_batch), one call site
+down: the actor body's fan-out and the client's are one operation. `R` is typed by the items'
+result model: a single-actor batch infers `BatchHandle[EmailResult]`, and a batch mixing actors
+infers `BatchHandle[ResultA | ResultB]` so `await handle.wait()` narrows accordingly. Each
 `EnqueueItem` carries `actor_ref`, `payload`, and the per-job options (`scheduled_at`, `priority`,
 `fairness_key`, `metadata`).
+
+Read the batch through its typed accessors — the return is a handle, not a list, so index
+subscripting is gone:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+batch = await ctx.jobs.enqueue_batch(items)
+
+batch_id: UUID = batch.batch_id  # shared id stamped into every item's metadata.batch_id
+first: JobHandle[EmailResult] = batch.item_handles[0]  # one handle per item, enqueue order
+result = await first.wait()
+if batch.finalizer_handle is not None:
+    await batch.finalizer_handle.wait()
+```
 
 All items share a single `batch_id` UUID written into each job's `metadata.batch_id` field. When
 `batch_id` is omitted a UUIDv7 is auto-generated; pass it explicitly to correlate the sub-jobs
 with a finalizer job enqueued separately.
+
+**Managed batches (`failure_policy` / `finalizer`) are all-or-nothing.** With either given, the
+batch row, its members, and the finalizer are inserted as one atomic unit through
+`Backend.enqueue_batch_atomic` on every connection mode. A `max_pending` cap refusal surfaces as
+the backend's plain `MaxPendingExceededError` with nothing written (not a
+`PartialBatchError`), and any existing batch row for the id — active or terminal — raises
+`BatchIdExistsError`; on a backend that simulates transactions
+(`supports_transactional_simulation=True`, e.g. `InMemoryBackend`) the managed batch is deferred
+with the rest of the buffer instead, so the call returns a synthetic handle and the refusal
+surfaces when `flush_buffer()` replays the batch after the parent commits — reported as
+`SubEnqueueError` with the batch's members and finalizer in `failed_items` (see
+[Sub-job enqueuing: the deferred flush](actors.md#sub-job-enqueuing)). The finalizer's handle is
+appended last in `batch.job_handles` and exposed
+as `batch.finalizer_handle`, and the finalizer is not stamped with `batch_id` metadata (see
+[Batch finalizer](#batch-finalizer)); `failure_policy` drives the abort-on-consecutive-failures
+semantics ([Batch failure policies](#batch-failure-policies)).
+
+**Without extras, the batch keeps its partial-failure and append contract.** An existing ACTIVE
+batch row keeps accepting appends (resumption); an existing TERMINAL row raises
+`BatchIdExistsError` — except on a backend that simulates transactions
+(`supports_transactional_simulation=True`, e.g. `InMemoryBackend`), where the plain batch is
+buffered in memory and terminal batch-id refusal is deferred to `flush_buffer()`, surfacing in
+`SubEnqueueError` alongside any other lost buffered sub-jobs.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import EnqueueItem
@@ -2132,10 +2186,10 @@ await ctx.jobs.enqueue_batch(
 )
 ```
 
-**Partial failure raises `PartialBatchError`.** The autonomous mode (no LOOP-scope connection)
-enqueues each item independently; items enqueued before the first failure are committed, the
-rest are not inserted, and the call raises with the house shape for partial batch admission:
-`succeeded_count` (items committed by this call), `failed_items` (a list of
+**Partial failure raises `PartialBatchError` on the no-extras arms.** The autonomous mode (no
+LOOP-scope connection) attempts every item independently; every successful item is committed,
+including items after a failure, and the call raises with the house shape for partial batch
+admission: `succeeded_count` (items committed by this call), `failed_items` (a list of
 `(index, exception)` pairs into the caller's `items` list), and `total` (the original batch
 size). The connection arm speaks the same contract: a per-actor `max_pending` partition refusal
 there is converted to `PartialBatchError` (within-cap actors' items are inserted first). Retry
@@ -2170,7 +2224,7 @@ from taskq.exceptions import (
 | `UniqueForLockTimeoutError` | `enqueue()` with `unique_for` + `identity_key` could not acquire the per-`(schema, actor, identity_key)` single-flight advisory lock within its budget (default 5 s, `DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS`): the dedup answer for one identity could not be determined in time; nothing was inserted. NOT a `BackpressureError` (no capacity problem), though it is counted in `taskq.backpressure.errors` under `kind="unique_for_lock_timeout"` alongside the capacity kinds. Response: retry the same enqueue: it typically dedupes against the winner's row (`was_existing=True`). Fields: `actor` (str), `identity_key` (str), `timeout_ms` (float). |
 | `BatchMaxPendingExceededError` | A bulk enqueue (`enqueue_batch()` / `enqueue_batch_fast()` / the chunked arm of `enqueue_batch_streaming()`) partitioned admission per actor and refused some: the within-cap actors' items were inserted first, then this raises. Fields: `refusals` (list of `MaxPendingExceededError`, one per over-cap actor), `refused_indices` (actor -> indices into the caller's items), `admitted_count` (int). Not a `MaxPendingExceededError` subclass: part of the batch is already stored; retry only the refused items or rely on idempotency keys. An `except BackpressureError` handler catches this too and must consult `admitted_count` / `refused_indices` before any whole-batch retry. |
 | `SingletonCollisionError` | `enqueue()` called for a singleton actor that already has an active job. Fields: `actor` (str), `blocking_job_id` (UUID or None), `retry_after` (timedelta or None). |
-| `PayloadValidationError` | Pydantic validation of the payload fails at enqueue time or at dispatch time. Non-retryable regardless of retry policy. Fields: `actor`, `payload_schema_ver`, `validation_errors`. |
+| `PayloadValidationError` | Pydantic validation of the payload fails at enqueue time or at dispatch time. Non-retryable regardless of retry policy. Fields: `actor`, `payload_schema_ver`, `validation_errors`, `item_index`. |
 | `JobFailed` | `JobHandle.wait()` observed a non-success terminal status. Field: `row` (JobRow) with `status`, `error_class`, `error_message`, `error_traceback`. |
 | `ResultUnavailable` | `JobHandle.wait()` observed `"succeeded"` but no usable result is stored (TTL expired, `None` returned where `R` is non-`None`). Fields: `row` (JobRow), `reason` (`"result_ttl_expired"` | `"not_stored"`; the past stamp in the `"result_ttl_expired"` case proves the TTL elapsed, not whether a sweep removed the result). |
 

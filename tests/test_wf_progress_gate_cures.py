@@ -287,7 +287,7 @@ async def _routed_node(
     runner.wsql = wf_sql  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
     runner.schema = wf_schema  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
     runner._worker_id = worker  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
-    runner.compiled = type("C", (), {"capture": "none", "name": "routing-pin"})()  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
+    runner.compiled = type("C", (), {"capture": "none", "name": "routing-pin", "nodes": {}})()  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
     # The ladder route's host fields: the unbounded run pays no §4.1 event
     # tax and never drains.
     runner._emit_capacity = False  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
@@ -830,3 +830,116 @@ async def test_map_index_all_poison_page_refused_before_work(
         f'SELECT count(*) FROM "{wf_schema}".jobs WHERE parent_id = $1', source
     )
     assert int(rows or 0) == 0, "an all-poison page wrote rows"
+
+
+async def test_ladder_and_reclaim_redact_raw_pydantic_validation_error_input(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: Any,
+    wf_sql: Any,
+) -> None:
+    """Durable workflow error writes in ``_ladder_or_fail`` (retry repend and
+    terminal failure) and ``_reclaim_step`` must route through ``safe_str`` so
+    a raw ``pydantic.ValidationError`` never persists rejected input values."""
+    from pydantic import BaseModel, ValidationError
+
+    class _StepInput(BaseModel):
+        count: int
+
+    canary = "SECRET_LADDER_INPUT_CANARY_7744"
+    with pytest.raises(ValidationError) as exc_info:
+        _StepInput.model_validate({"count": canary})
+    raw_validation_error = exc_info.value
+    assert canary in str(raw_validation_error), "precondition: raw ValidationError carries canary"
+
+    # 1. Transient repend write in _ladder_or_fail.
+    repend_flow = await seed_flow(wf_conn, wf_schema)
+    repend_runner, repend_row, repend_claim = await _routed_node(
+        wf_conn, wf_schema, wf_pool, wf_sql, repend_flow
+    )
+    outcome = await repend_runner._ladder_or_fail(
+        repend_flow,
+        repend_row,
+        repend_claim.attempt,
+        _FakeNode(),
+        raw_validation_error,
+        claim_epoch=repend_claim.claim_epoch,
+        ledger_id=repend_claim.ledger_id,
+        ledger_claimed_at=repend_claim.ledger_claimed_at,
+    )  # pyright: ignore[reportPrivateUsage,reportUnknownArgumentType]
+    assert outcome == "retried"
+    repend_job_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs WHERE id = $1', repend_claim.job_id
+    )
+    repend_ledger_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        repend_claim.ledger_id,
+    )
+    assert repend_ledger_msg is not None
+    assert canary not in repend_ledger_msg
+    assert "input_value" not in repend_ledger_msg
+    assert "count" in repend_ledger_msg
+    if repend_job_msg is not None:
+        assert canary not in repend_job_msg
+
+    # 2. Terminal exhaustion write in _ladder_or_fail.
+    class _SingleAttemptNode:
+        max_attempts = 1
+        retry_kind = "non_retryable"
+
+    term_flow = await seed_flow(wf_conn, wf_schema)
+    term_runner, term_row, term_claim = await _routed_node(
+        wf_conn, wf_schema, wf_pool, wf_sql, term_flow
+    )
+    term_row_single = {**term_row, "max_attempts": 1, "retry_kind": "non_retryable"}
+    term_outcome = await term_runner._ladder_or_fail(
+        term_flow,
+        term_row_single,
+        term_claim.attempt,
+        _SingleAttemptNode(),
+        raw_validation_error,
+        claim_epoch=term_claim.claim_epoch,
+        ledger_id=term_claim.ledger_id,
+        ledger_claimed_at=term_claim.ledger_claimed_at,
+    )  # pyright: ignore[reportPrivateUsage,reportUnknownArgumentType]
+    assert term_outcome == "failed"
+    term_job_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs WHERE id = $1', term_claim.job_id
+    )
+    term_ledger_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        term_claim.ledger_id,
+    )
+    for msg in (term_job_msg, term_ledger_msg):
+        assert msg is not None
+        assert canary not in msg
+        assert "input_value" not in msg
+        assert "count" in msg
+
+    # 3. Machinery reclaim write in _reclaim_step.
+    reclaim_flow = await seed_flow(wf_conn, wf_schema)
+    reclaim_runner, reclaim_row, reclaim_claim = await _routed_node(
+        wf_conn, wf_schema, wf_pool, wf_sql, reclaim_flow
+    )
+    await reclaim_runner._reclaim_step(
+        reclaim_flow,
+        reclaim_row,
+        reclaim_claim.attempt,
+        raw_validation_error,
+        claim_epoch=reclaim_claim.claim_epoch,
+        ledger_id=reclaim_claim.ledger_id,
+        ledger_claimed_at=reclaim_claim.ledger_claimed_at,
+    )  # pyright: ignore[reportPrivateUsage,reportUnknownArgumentType]
+    reclaim_job_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs WHERE id = $1', reclaim_claim.job_id
+    )
+    reclaim_ledger_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        reclaim_claim.ledger_id,
+    )
+    assert reclaim_ledger_msg is not None
+    assert canary not in reclaim_ledger_msg
+    assert "input_value" not in reclaim_ledger_msg
+    assert "count" in reclaim_ledger_msg
+    if reclaim_job_msg is not None:
+        assert canary not in reclaim_job_msg

@@ -448,7 +448,6 @@ async def test_enqueue_batch_atomic_returned_rows_do_not_alias_storage() -> None
     rows = await backend.enqueue_batch_atomic(
         [args],
         batch_id=new_uuid(),
-        queue="default",
         batch_row=None,
         finalizer_args=None,
     )

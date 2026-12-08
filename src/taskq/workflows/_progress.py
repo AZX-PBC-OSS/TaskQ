@@ -47,6 +47,7 @@ import structlog
 from taskq._json import dumps as _json_dumps
 from taskq._json import dumps_str as _dumps_str
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.obs import safe_str
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import _jsonb
 
@@ -207,7 +208,7 @@ def validate_emission(
                 model = schema_decl.model_validate(data)
             except ValidationError as exc:
                 raise ProgressRefusedError(
-                    f"data violates the node's declared progress schema: {exc}"
+                    f"data violates the node's declared progress schema: {safe_str(exc)}"
                 ) from exc
             # never the pre-validation dict — see the docstring. the coercion
             # the declared schema performed is the record.

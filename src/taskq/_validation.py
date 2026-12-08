@@ -23,6 +23,7 @@ def validate_actor_payload(
     actor: str | None = None,
     *,
     payload_schema_ver: str | None = None,
+    item_index: int | None = None,
 ) -> BaseModel:
     """Validate a raw payload dict (or existing BaseModel) against the actor's payload model.
 
@@ -49,6 +50,12 @@ def validate_actor_payload(
             today (:data:`CURRENT_PAYLOAD_SCHEMA_VER`), which is also the
             only version any stored row carries until a second version is
             introduced.
+        item_index: The failing item's position in the caller's coordinate
+            space, when the raise site is a batch/streaming arm that knows
+            one. It is embedded in the message for humans and carried as
+            ``PayloadValidationError.item_index`` for machines; ``None``
+            (the scalar shape) keeps the historical ``actor '<name>'``
+            wording.
 
     Returns:
         The validated ``BaseModel`` instance.
@@ -60,8 +67,13 @@ def validate_actor_payload(
         return payload_type.model_validate(raw_payload)
     except ValidationError as exc:
         errs: list[dict[str, object]] = exc.errors(include_url=False, include_input=False)  # type: ignore[assignment]  # Why: pydantic v2 ErrorDetails is a TypedDict (subtype of dict[str, Any]); assignment to list[dict[str,object]] is safe at runtime but pyright cannot prove covariance
+        detail = (
+            f"Payload validation failed for item {item_index} (actor={actor!r}): {exc.title}"
+            if item_index is not None
+            else f"Payload validation failed for actor {actor!r}: {exc.title}"
+        )
         raise PayloadValidationError(
-            f"Payload validation failed for actor {actor!r}: {exc.title}",
+            detail,
             actor=actor,
             payload_schema_ver=(
                 payload_schema_ver
@@ -69,4 +81,5 @@ def validate_actor_payload(
                 else str(CURRENT_PAYLOAD_SCHEMA_VER)
             ),
             validation_errors=errs,
+            item_index=item_index,
         ) from exc

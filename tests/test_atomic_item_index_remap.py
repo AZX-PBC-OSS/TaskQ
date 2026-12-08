@@ -39,6 +39,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq import actor
+from taskq._ids import new_uuid
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._jobs import JobsClient
@@ -208,6 +209,74 @@ async def test_atomic_nul_at_later_stream_position_names_stream_global_index_on_
     assert await count_jobs(clean_pg_conn, schema, _pg_nul_target.name) == 0
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["sized", "streaming"])
+async def test_atomic_finalizer_nul_names_the_member_count(streaming: bool) -> None:
+    """The finalizer follows all members in caller coordinates on both write orders."""
+    backend = _make_backend()
+    client = _make_client(backend)
+    batch_id = new_uuid()
+    items = list(_text_items(3))
+    finalizer = EnqueueItem(
+        actor_ref=_nul_target,
+        payload=_TextPayload(text="bad\x00finalizer"),
+    )
+
+    with pytest.raises(PayloadValidationError, match=r"for item 3") as exc_info:
+        if streaming:
+            await client.enqueue_batch_streaming(
+                items,
+                batch_id=batch_id,
+                finalizer=finalizer,
+                chunk_size=2,
+            )
+        else:
+            await client.enqueue_batch(items, batch_id=batch_id, finalizer=finalizer)
+
+    assert exc_info.value.item_index == len(items)
+    assert _stored_for(backend, _nul_target.name) == 0
+    assert await backend.get_batch(batch_id) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("streaming", [False, True], ids=["sized", "streaming"])
+async def test_atomic_finalizer_nul_names_the_member_count_on_pg(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    streaming: bool,
+) -> None:
+    """Real PG preserves the finalizer's global index and rolls back every member."""
+    from .test_rt_cron_harness import count_jobs, cron_settings, pool_backend
+
+    schema = module_pg_schema.schema_name
+    backend = pool_backend(cron_settings(schema), module_pg_pool)
+    client = JobsClient(backend)
+    batch_id = new_uuid()
+    items = [
+        EnqueueItem(actor_ref=_pg_nul_target, payload=_TextPayload(text=f"value-{i}"))
+        for i in range(3)
+    ]
+    finalizer = EnqueueItem(
+        actor_ref=_pg_nul_target,
+        payload=_TextPayload(text="bad\x00finalizer"),
+    )
+
+    with pytest.raises(PayloadValidationError, match=r"for item 3") as exc_info:
+        if streaming:
+            await client.enqueue_batch_streaming(
+                items,
+                batch_id=batch_id,
+                finalizer=finalizer,
+                chunk_size=2,
+            )
+        else:
+            await client.enqueue_batch(items, batch_id=batch_id, finalizer=finalizer)
+
+    assert exc_info.value.item_index == len(items)
+    assert await count_jobs(clean_pg_conn, schema, _pg_nul_target.name) == 0
+    assert await backend.get_batch(batch_id) is None
+
+
 # ── The field: every raise site that knows an index populates it ─────
 
 
@@ -229,9 +298,9 @@ async def test_chunked_arm_nul_remap_populates_item_index() -> None:
 
 
 async def test_chunked_arm_pydantic_remap_populates_item_index() -> None:
-    """The chunked arm's pydantic remap re-annotates through the
-    client's ``_item_payload_error`` at ``chunk_offset + position`` -
-    the field must ride along there too."""
+    """The chunked arm's args build passes the committed prefix as
+    ``item_index_base``, so the raised ``PayloadValidationError`` carries the
+    stream-global position - ``item_index`` must ride along there too."""
     backend = _make_backend()
     client = _make_client(backend)
 

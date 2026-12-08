@@ -410,7 +410,7 @@ async def compile_batch_digest(
     batch = await ctx.jobs.enqueue_batch(items)
     return BatchDigestResult(
         total_users=len(payload.user_ids),
-        batch_id=str(batch[0].job_id),
+        batch_id=str(batch.batch_id),
     )
 
 

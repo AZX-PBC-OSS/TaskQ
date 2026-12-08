@@ -176,12 +176,13 @@ def metadata_jsonb_param(args: EnqueueArgs) -> str | None:
 def _nul_item_payload_error(*, idx: int, field: str, actor: str) -> PayloadValidationError:
     """The per-item NUL rejection, in the client layer's annotation shape.
 
-    Message and ``validation_errors`` mirror ``_item_payload_error`` in
-    ``taskq.client._jobs`` (item index + actor in the message; sanitized
-    error entries with no ``input``/``url`` keys) so a batch caller sees
-    one consistent annotation contract whether the defect was caught by
-    pydantic or by the jsonb serialization guard. ``item_index`` carries
-    the same position as a field: ``idx`` is already in the CALLER's
+    Message and ``validation_errors`` mirror
+    ``validate_actor_payload(..., item_index=...)`` (the shared
+    payload-validation boundary in ``taskq._validation``): item index + actor
+    in the message, sanitized error entries with no ``input``/``url`` keys, so
+    a batch caller sees one consistent annotation contract whether the defect
+    was caught by pydantic or by the jsonb serialization guard. ``item_index``
+    carries the same position as a field: ``idx`` is already in the CALLER's
     coordinate space at every call site (the bulk build loops add their
     ``index_base`` before calling the guards below), so the field needs
     no second shift anywhere.

@@ -1039,9 +1039,17 @@ await ctx.jobs.enqueue(
     batch is enqueued from inside an actor that may retry, in which case derive the id
     deterministically from the run (e.g. `uuid5`) as above so every attempt reuses it.
 
-The `finalizer=` parameter exists on the *client's* `enqueue_batch` (`client.enqueue_batch(items,
-finalizer=...)`); the in-actor `SubJobEnqueuer.enqueue_batch` takes only `batch_id`, so enqueue the
-finalizer separately as above. The finalizer's `wait_for_batch(db, batch_id)` raises `Snooze` on a
+The in-actor `ctx.jobs.enqueue_batch` accepts the same `failure_policy=` / `finalizer=`
+parameters as the client's, and those managed-batch arms write the batch row, its members, and
+the finalizer as one all-or-nothing unit through `Backend.enqueue_batch_atomic`. Any existing
+batch row for the id raises `BatchIdExistsError`: the managed call is not retry-idempotent. An
+autonomous attempt may already have committed, and a transactional `Snooze` / `RetryAfter`
+deliberately replays the batch after rolling back the actor savepoint, so a later parent attempt
+must not blindly re-enqueue the same managed batch id. Enqueueing the finalizer separately as
+above stays the retry-tolerant shape for the plain arm: the deterministic
+id plus the per-item idempotency keys let a retried parent dedupe into the same batch, and the
+finalizer's own idempotency key dedups its second enqueue (`was_existing=True`). The finalizer's
+`wait_for_batch(db, batch_id)` raises `Snooze` on a
 10 s interval until the batch completes, then runs once. Worked example:
 `examples/actors/batch.py` and
 [jobs-clients.md: Batch finalizer](jobs-clients.md#batch-finalizer).

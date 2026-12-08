@@ -281,10 +281,10 @@ class Backend(Protocol):
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = 1000,
+        connection: ConnLike | None = None,
     ) -> list[JobRow]: ...
     async def create_batch(
         self,
@@ -308,6 +308,14 @@ class Backend(Protocol):
     async def count_batch_non_terminal(self, batch_id: UUID, *, connection=None) -> int: ...
     async def prune_old_batches(self, cutoff: datetime) -> int: ...
 ```
+
+`enqueue_batch_atomic` accepts an optional `connection`: with it, the batch row,
+finalizer, and member chunks are written on the caller's connection inside
+`connection.transaction()` — a nested `SAVEPOINT` when the caller already has a
+transaction open (asyncpg semantics: an inner failure rolls back only this call's
+rows and leaves the outer transaction usable) and a top-level transaction when the
+connection is bare. Without `connection=` the backend owns the scope (a bounded
+pool checkout).
 
 `list_jobs` accepts a `JobFilter` whose `status` field may be a single
 `JobStatus` or a sequence of statuses (e.g. `["pending", "running"]`).  The
@@ -380,6 +388,13 @@ claim-time routing queue (the actor's stored assignment for a re-pended
 defaults to `None`, so an implementation that skips the projection silently
 falls worker admission back to the historical label — the moved-actor
 queue-cap bypass — which is the silent-misbehaviour class the bump rule covers.
+`enqueue_batch_atomic` gained the optional `connection` keyword (see above) and
+dropped the unused `queue` parameter (the batch row's queue comes from
+`batch_row.queue`) as documented no-bump incompatibilities in the unreleased v3
+contract. Because `JobsClient` passes `connection=connection` unconditionally
+(even when `None`), an older third-party backend passes the version-3 assertion
+and fails loudly with `TypeError` on its first managed client batch of any kind;
+`TypeError` is the only runtime signal.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
@@ -422,8 +437,19 @@ class. This means:
 ### `supports_transactional_simulation`
 
 `PostgresBackend` sets this to `False`: atomicity comes from real PG transactions.
-`InMemoryBackend` sets it to `True`: `SubJobEnqueuer` buffers sub-job `EnqueueArgs`
-and flushes on success or discards on failure to simulate rollback semantics.
+The enqueuer writes each operation immediately inside the caller's transaction —
+scalar sub-jobs directly, a managed batch (`failure_policy` / `finalizer`) as one
+atomic unit through `enqueue_batch_atomic` in a nested `SAVEPOINT` — and records
+both shapes, in call order, in an ordered replay log. The parent's commit clears
+the log without replaying it; a `Snooze` / `RetryAfter` savepoint rollback drains
+it and replays every entry — scalars via `enqueue`, managed batches atomically via
+`enqueue_batch_atomic` — in the same relative order, so nothing is written twice
+and nothing is lost.
+
+`InMemoryBackend` sets this to `True`: it has no transaction concept, so
+`SubJobEnqueuer` buffers scalar `EnqueueArgs` and managed batch entries alike,
+flushing them in call order on actor success, discarding on failure, and draining
+them for the same replay on `Snooze` / `RetryAfter` to simulate rollback semantics.
 
 ---
 
@@ -2424,11 +2450,16 @@ fields relevant to batch queries: `queue`, `active` (status terminality),
 
 Accepts an `Iterable[EnqueueItem[R]]` (including generators) and inserts in
 chunks of `chunk_size` (1-1000). All items share the same `batch_id`. When
-`failure_policy` or `finalizer` is set and no caller-owned `connection` is
-provided, the entire operation is delegated to
-`Backend.enqueue_batch_atomic` for single-transaction atomicity. Otherwise,
-chunks are inserted via `Backend.enqueue_batch` on the caller-owned
-connection, with the batch row and finalizer created as the last statements.
+`failure_policy` or `finalizer` is set, the entire operation is delegated to
+`Backend.enqueue_batch_atomic` on every connection mode: with no connection the
+backend owns one transaction; with a caller-owned `connection` the writes join
+the caller's transaction as a nested `SAVEPOINT`, so a refusal rolls back only
+this call's rows and leaves the caller's outer transaction usable. A sized
+managed batch writes the finalizer, then the batch row, then the members; a
+streaming managed batch (`expected_size == 0`) writes the members first and the
+batch row last, once the final count is known. Plain batches (no
+`failure_policy`/`finalizer`) are inserted chunk by chunk via
+`Backend.enqueue_batch`.
 
 ### Security
 

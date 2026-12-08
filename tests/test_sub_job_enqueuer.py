@@ -3,27 +3,44 @@
 Pure-Python tests against the in-memory backend. No PG required.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, cast
+from uuid import UUID
 
 import asyncpg
 import pytest
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
+from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.batch import EnqueueItem
-from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.backend._protocol import BatchRow
+from taskq.batch import BatchHandle, EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
+from taskq.client._enqueuer import SubJobEnqueuer, replay_pending_operations
 from taskq.client._handle import JobHandle
-from taskq.exceptions import PartialBatchError, SubEnqueueError
+from taskq.exceptions import (
+    MaxPendingExceededError,
+    PartialBatchError,
+    PayloadValidationError,
+    SubEnqueueError,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
 
 _SENTINEL_POOL = object()
 
 
 class _Payload(BaseModel):
     value: str = "test"
+
+
+class _OtherPayload(BaseModel):
+    """A payload model none of these actors declare, for the refusal paths."""
+
+    n: int = 0
 
 
 class _Result(BaseModel):
@@ -90,7 +107,7 @@ class _StubConn:
 # ── Sub-enqueue uses loop-scope conn when available ──────────────
 
 
-async def test_tu1_loop_scope_conn_buffers_in_memory() -> None:
+async def test_loop_scope_conn_buffers_in_memory() -> None:
     """With a LOOP-scope conn on an in-memory backend, enqueue buffers."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -109,7 +126,7 @@ async def test_tu1_loop_scope_conn_buffers_in_memory() -> None:
     assert handle._row.id not in backend._jobs
 
 
-async def test_tu1_buffer_empty_until_flush() -> None:
+async def test_buffer_empty_until_flush() -> None:
     """Backend _jobs is empty until flush_buffer is called."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -131,7 +148,7 @@ async def test_tu1_buffer_empty_until_flush() -> None:
 # ── Sub-enqueue falls back to worker pool ────────────────────────
 
 
-async def test_tu2_no_loop_scope_uses_autonomous_path() -> None:
+async def test_no_loop_scope_uses_autonomous_path() -> None:
     """Without LOOP-scope conn, enqueue goes autonomous (no buffer)."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -152,7 +169,7 @@ async def test_tu2_no_loop_scope_uses_autonomous_path() -> None:
 # ── Explicit connection= override ────────────────────────────────
 
 
-async def test_tu3_explicit_connection_overrides() -> None:
+async def test_explicit_connection_bypasses_the_buffer() -> None:
     """Explicit connection= bypasses buffer and inserts directly."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -175,7 +192,7 @@ async def test_tu3_explicit_connection_overrides() -> None:
 # ── Per-100 periodic re-warn ─────────────────────────────────────
 
 
-async def test_tu4_periodic_rewarn_at_100() -> None:
+async def test_one_hundred_autonomous_enqueues_all_land() -> None:
     """100 autonomous enqueues all land in the backend."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -186,17 +203,23 @@ async def test_tu4_periodic_rewarn_at_100() -> None:
     )
     ref = _make_actor_ref()
 
-    for _ in range(100):
-        await enqueuer.enqueue(ref, _Payload())
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(100):
+            await enqueuer.enqueue(ref, _Payload())
 
     assert len(backend._jobs) == 100
     assert enqueuer._autonomous_enqueue_count == 100
+    fallback_warnings = [
+        entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"
+    ]
+    assert len(fallback_warnings) == 1
+    assert fallback_warnings[0]["autonomous_enqueue_count"] == 100
 
 
 # ── Parent succeeds → buffer flushed; rows visible ──────────────
 
 
-async def test_tu5_flush_makes_rows_visible() -> None:
+async def test_flush_makes_rows_visible() -> None:
     """Two enqueues via buffer; flush makes both rows visible."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -221,7 +244,7 @@ async def test_tu5_flush_makes_rows_visible() -> None:
 # ── Parent raises Transient → discard_buffer ─────────────────────
 
 
-async def test_tu6_discard_buffer_transient() -> None:
+async def test_discard_buffer_on_transient_failure() -> None:
     """discard_buffer on transient failure; rows not in _jobs."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -245,7 +268,7 @@ async def test_tu6_discard_buffer_transient() -> None:
 # ── Parent raises Snooze → discard_buffer ────────────────────────
 
 
-async def test_tu7_discard_buffer_snooze() -> None:
+async def test_discard_buffer_on_snooze() -> None:
     """discard_buffer on Snooze; rows not in _jobs."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -266,7 +289,7 @@ async def test_tu7_discard_buffer_snooze() -> None:
 # ── Parent raises RetryAfter → discard_buffer ────────────────────
 
 
-async def test_tu8_discard_buffer_retry_after() -> None:
+async def test_discard_buffer_on_retry_after() -> None:
     """discard_buffer on RetryAfter; rows not in _jobs."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -287,7 +310,7 @@ async def test_tu8_discard_buffer_retry_after() -> None:
 # ── Idempotency_key dedup respected during flush ─────────────────
 
 
-async def test_tu9_idempotency_key_dedup_during_flush() -> None:
+async def test_idempotency_key_dedup_during_flush() -> None:
     """Two items with the same idempotency_key; flush yields one row."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -310,7 +333,7 @@ async def test_tu9_idempotency_key_dedup_during_flush() -> None:
 # ── enqueue() outside actor body raises RuntimeError ─────────────
 
 
-async def test_tn1_outside_actor_body_raises() -> None:
+async def test_outside_actor_body_raises() -> None:
     """enqueue with worker_pool=None and no LOOP-scope conn raises RuntimeError."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
@@ -446,7 +469,7 @@ def test_enqueue_item_defaults() -> None:
 
 
 async def test_enqueue_batch_returns_handles() -> None:
-    """enqueue_batch calls enqueue per item and returns handles."""
+    """enqueue_batch returns one BatchHandle containing a handle per item."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     enqueuer = _make_enqueuer(
@@ -460,9 +483,11 @@ async def test_enqueue_batch_returns_handles() -> None:
         EnqueueItem(actor_ref=ref, payload=_Payload(value="a")),
         EnqueueItem(actor_ref=ref, payload=_Payload(value="b")),
     ]
-    handles = await enqueuer.enqueue_batch(items)
+    batch = await enqueuer.enqueue_batch(items)
 
-    assert len(handles) == 2
+    assert len(batch.item_handles) == 2
+    assert batch.size == 2
+    assert batch.finalizer_handle is None
     assert len(backend._jobs) == 2
 
 
@@ -485,7 +510,7 @@ async def test_enqueue_batch_with_connection() -> None:
     ]
     handles = await enqueuer.enqueue_batch(items, connection=explicit_conn)
 
-    assert len(handles) == 2
+    assert len(handles.item_handles) == 2
     assert len(backend._jobs) == 2
     assert enqueuer.pending_count == 0
 
@@ -569,7 +594,7 @@ async def test_no_loop_scope_no_explicit_uses_autonomous() -> None:
     assert len(backend._jobs) == 1
 
 
-# ── M3: enqueue_batch atomicity ───────────────────────────────────────────
+# ── enqueue_batch atomicity ──────────────────────────────────────────────
 
 
 async def test_enqueue_batch_loop_scope_buffers_all_items() -> None:
@@ -589,9 +614,9 @@ async def test_enqueue_batch_loop_scope_buffers_all_items() -> None:
         EnqueueItem(actor_ref=ref, payload=_Payload(value="b")),
         EnqueueItem(actor_ref=ref, payload=_Payload(value="c")),
     ]
-    handles = await enqueuer.enqueue_batch(items)
+    batch = await enqueuer.enqueue_batch(items)
 
-    assert len(handles) == 3
+    assert len(batch.item_handles) == 3
     assert enqueuer.pending_count == 3
     assert len(backend._jobs) == 0
 
@@ -658,7 +683,7 @@ async def test_enqueue_batch_no_pool_raises_runtime_error() -> None:
         await enqueuer.enqueue_batch(items)
 
 
-# ── M4: enqueue_batch batch_id injection ──────────────────────────────────
+# ── enqueue_batch batch_id injection ─────────────────────────────────────
 
 
 async def test_enqueue_batch_injects_batch_id_autonomous() -> None:
@@ -676,10 +701,10 @@ async def test_enqueue_batch_injects_batch_id_autonomous() -> None:
         EnqueueItem(actor_ref=ref, payload=_Payload(value="a")),
         EnqueueItem(actor_ref=ref, payload=_Payload(value="b")),
     ]
-    handles = await enqueuer.enqueue_batch(items)
+    batch = await enqueuer.enqueue_batch(items)
 
     batch_ids: set[str] = set()
-    for handle in handles:
+    for handle in batch.item_handles:
         meta = handle._row.metadata
         assert "batch_id" in meta
         batch_ids.add(str(meta["batch_id"]))
@@ -704,10 +729,10 @@ async def test_enqueue_batch_injects_batch_id_connected() -> None:
         EnqueueItem(actor_ref=ref, payload=_Payload(value="a")),
         EnqueueItem(actor_ref=ref, payload=_Payload(value="b")),
     ]
-    handles = await enqueuer.enqueue_batch(items, connection=explicit_conn)
+    batch = await enqueuer.enqueue_batch(items, connection=explicit_conn)
 
     batch_ids: set[str] = set()
-    for handle in handles:
+    for handle in batch.item_handles:
         meta = handle._row.metadata
         assert "batch_id" in meta
         batch_ids.add(str(meta["batch_id"]))
@@ -731,9 +756,9 @@ async def test_enqueue_batch_injects_batch_id_buffered() -> None:
         EnqueueItem(actor_ref=ref, payload=_Payload(value="a")),
         EnqueueItem(actor_ref=ref, payload=_Payload(value="b")),
     ]
-    handles = await enqueuer.enqueue_batch(items)
+    batch = await enqueuer.enqueue_batch(items)
 
-    for handle in handles:
+    for handle in batch.item_handles:
         assert "batch_id" in handle._row.metadata
 
     await enqueuer.flush_buffer()
@@ -747,7 +772,7 @@ async def test_enqueue_batch_injects_batch_id_buffered() -> None:
     assert len(flushed_batch_ids) == 1
 
 
-# ── M4: enqueue_batch forwards idempotency_key / identity_key ───────────
+# ── enqueue_batch forwards idempotency_key / identity_key ────────────────
 
 
 async def test_enqueue_batch_forwards_idempotency_key() -> None:
@@ -767,8 +792,8 @@ async def test_enqueue_batch_forwards_idempotency_key() -> None:
     ]
     handles = await enqueuer.enqueue_batch(items)
 
-    assert handles[0]._row.idempotency_key is not None
-    assert handles[1]._row.idempotency_key is not None
+    assert handles.item_handles[0]._row.idempotency_key is not None
+    assert handles.item_handles[1]._row.idempotency_key is not None
 
 
 async def test_enqueue_batch_forwards_identity_key() -> None:
@@ -788,8 +813,8 @@ async def test_enqueue_batch_forwards_identity_key() -> None:
     ]
     handles = await enqueuer.enqueue_batch(items)
 
-    assert handles[0]._row.identity_key is not None
-    assert handles[1]._row.identity_key is not None
+    assert handles.item_handles[0]._row.identity_key is not None
+    assert handles.item_handles[1]._row.identity_key is not None
 
 
 def test_enqueue_item_has_idempotency_key_and_identity_key() -> None:
@@ -807,6 +832,692 @@ def test_enqueue_item_has_idempotency_key_and_identity_key() -> None:
     item_default = EnqueueItem(actor_ref=ref, payload=_Payload())
     assert item_default.idempotency_key is None
     assert item_default.identity_key is None
+
+
+# ── enqueue_batch extras: failure_policy and finalizer ───────────────────
+
+
+class _RealTransactionBackend(InMemoryBackend):
+    """The mirror with transactional simulation off.
+
+    Writes land inside the caller's transaction immediately, the shape
+    :class:`~taskq.backend.postgres.PostgresBackend` has. The mirror cannot
+    roll a savepoint back, so a test that needs the post-rollback state
+    discards the rows the rollback would have discarded itself.
+    """
+
+    supports_transactional_simulation = False
+
+
+def _item(ref: ActorRef[_Payload, _Result], value: str) -> EnqueueItem[_Result]:
+    return EnqueueItem(actor_ref=ref, payload=_Payload(value=value))
+
+
+def _finalizer_item() -> EnqueueItem[_Result]:
+    return EnqueueItem(
+        actor_ref=_make_actor_ref(name="batch_finalizer"),
+        payload=_Payload(value="finalizer"),
+    )
+
+
+def _written_ids(batch: BatchHandle[_Result]) -> set[object]:
+    """Every job the batch wrote: members, plus the finalizer when it has one."""
+    return {handle.job_id for handle in batch.job_handles}
+
+
+def _force_terminal(backend: InMemoryBackend, job_id: object) -> None:
+    """Whitebox: move a stored row to a successful terminal state.
+
+    Lets a deferred dedup hit land on a TERMINAL holder, the distinction
+    ``JobHandle.deduplicated_onto_terminal`` reports after flush/replay.
+    """
+    row = backend._jobs[job_id]  # pyright: ignore[reportPrivateUsage]  # Why: test-only forced terminal transition; the runner's own terminal write requires a claimed attempt.
+    backend._jobs[job_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same forced transition.
+        row, status="succeeded", finished_at=backend._clock.now()
+    )
+
+
+async def test_enqueue_batch_extras_autonomous_writes_row_members_and_finalizer() -> None:
+    """The autonomous arm writes the batch row, its members and the
+    finalizer as one unit and returns them as a ``BatchHandle``."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+    batch_id = new_uuid()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        batch_id=batch_id,
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+
+    assert batch.batch_id == batch_id
+    assert batch.size == 2
+    assert len(batch.item_handles) == 2
+    assert batch.finalizer_handle is not None
+    # The finalizer handle rides last in job_handles, its documented place.
+    assert batch.job_handles[-1] is batch.finalizer_handle
+
+    row = await backend.get_batch(batch_id)
+    assert row is not None
+    assert row.expected_size == 2
+    assert row.failure_threshold == 2
+    assert row.finalizer_job_id == batch.finalizer_handle.job_id
+
+    for handle in batch.item_handles:
+        assert backend._jobs[handle.job_id].metadata["batch_id"] == str(batch_id)
+    # An unstamped finalizer: a stamped one would be counted as its own
+    # batch's member and wait_for_batch would wait on it.
+    assert "batch_id" not in backend._jobs[batch.finalizer_handle.job_id].metadata
+
+
+async def test_autonomous_managed_batch_counts_toward_the_fallback_warning() -> None:
+    """An autonomous managed batch's members and finalizer participate in the
+    same per-100 warning as scalar and plain-batch sub-enqueues."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with structlog.testing.capture_logs() as logs:
+        batch = await enqueuer.enqueue_batch(
+            [_item(ref, str(index)) for index in range(99)],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=_finalizer_item(),
+        )
+
+    assert len(batch.job_handles) == 100
+    fallback_warnings = [
+        entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"
+    ]
+    assert len(fallback_warnings) == 1
+    assert fallback_warnings[0]["autonomous_enqueue_count"] == 100
+
+
+async def test_enqueue_batch_finalizer_without_policy_creates_the_batch_row() -> None:
+    """A finalizer alone selects the managed arm, with no failure threshold."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")], finalizer=_finalizer_item()
+    )
+
+    assert batch.finalizer_handle is not None
+    assert len(batch.item_handles) == 2
+    row = await backend.get_batch(batch.batch_id)
+    assert row is not None
+    assert row.failure_threshold is None
+    assert row.finalizer_job_id == batch.finalizer_handle.job_id
+    for handle in batch.job_handles:
+        assert await backend.get(handle.job_id) is not None
+
+
+async def test_enqueue_batch_extras_on_a_caller_connection_writes_the_whole_unit() -> None:
+    """An explicit ``connection=`` writes the atomic unit there and records
+    nothing for a transaction lifecycle it does not own."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(backend=backend)
+    ref = _make_actor_ref()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a")],
+        connection=_StubConn(),
+        failure_policy=AbortBatchAfter(3),
+        finalizer=_finalizer_item(),
+    )
+
+    assert set(backend._jobs) == _written_ids(batch)
+    assert len(backend._jobs) == 2
+    assert await backend.get_batch(batch.batch_id) is not None
+    assert enqueuer.pending_count == 0
+    assert enqueuer.drain_for_re_enqueue() == []
+
+
+async def test_enqueue_batch_caller_connection_cap_refusal_is_atomic() -> None:
+    """A caller-connection managed batch refuses as one atomic unit: a cap
+    violation raises plain ``MaxPendingExceededError`` with zero residue (no
+    orphan finalizer, no ``batches`` row, no member past the seed), matching
+    the client's managed-batch contract on the same backend and connection."""
+    from taskq.backend._protocol import JobFilter
+    from taskq.testing.jobs import make_enqueue_args
+
+    backend = _make_backend()
+    member = _make_actor_ref(name="caller_conn_capped_member", max_pending=1)
+    finalizer = _make_actor_ref(name="caller_conn_finalizer")
+    # Fill the member actor's single pending slot.
+    await backend.enqueue(make_enqueue_args(actor=member.name, queue=member.queue))
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member, "a"), _item(member, "b")],
+            batch_id=batch_id,
+            connection=_StubConn(),  # type: ignore[arg-type]  # Why: the in-memory backend takes any connection stand-in
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(actor_ref=finalizer, payload=_Payload(value="fin")),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert list(await backend.list_jobs(JobFilter(actor=finalizer.name))) == []
+    assert len(list(await backend.list_jobs(JobFilter(actor=member.name)))) == 1
+
+
+async def test_enqueue_batch_enforces_a_stored_member_cap_override() -> None:
+    """A stored operator ``max_pending`` on a LITERAL-less member actor is
+    resolved by ``_resolve_batch_caps`` and stamped onto the built args, so
+    the managed sub-job batch enforces it instead of silently over-admitting
+    (the backend's cap groups skip actors carrying no cap)."""
+    from taskq.backend._protocol import JobFilter
+    from taskq.testing.jobs import make_enqueue_args
+
+    backend = _make_backend()
+    member = _make_actor_ref(name="subjob_stored_cap_member")  # no literal cap
+    backend.register_actor_config(actor=member.name, max_pending=1)
+    # Fill the actor's single pending slot.
+    await backend.enqueue(make_enqueue_args(actor=member.name, queue=member.queue))
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member, "a"), _item(member, "b")],
+            batch_id=batch_id,
+            failure_policy=AbortBatchAfter(1),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert len(list(await backend.list_jobs(JobFilter(actor=member.name)))) == 1
+
+
+async def test_enqueue_batch_extras_in_a_simulated_transaction_defers_the_unit() -> None:
+    """On a transaction-simulating backend the batch is buffered, not
+    written, and the handles the actor receives are the ids it will write."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+    batch_id = new_uuid()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        batch_id=batch_id,
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+
+    assert backend._jobs == {}
+    assert await backend.get_batch(batch_id) is None
+    assert batch.finalizer_handle is not None
+    assert enqueuer.pending_count == 3
+
+    await enqueuer.flush_buffer()
+
+    assert set(backend._jobs) == _written_ids(batch)
+    assert await backend.get_batch(batch_id) is not None
+    assert enqueuer.pending_count == 0
+
+
+@pytest.mark.parametrize("holder_status", ["pending", "succeeded"])
+@pytest.mark.parametrize("deduped_job", ["member", "finalizer"])
+async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
+    deduped_job: Literal["member", "finalizer"],
+    holder_status: Literal["pending", "succeeded"],
+) -> None:
+    """A deferred idempotency hit returns the stored job's handle, not a
+    synthetic id that no row will carry after the successful flush, and the
+    handle reports whether the hit landed on a TERMINAL holder
+    (``deduplicated_onto_terminal``)."""
+    backend = _make_backend()
+    ref = _make_actor_ref()
+    finalizer_ref = _make_actor_ref(name="batch_finalizer")
+    autonomous = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    holder_ref = ref if deduped_job == "member" else finalizer_ref
+    holder = await autonomous.enqueue(
+        holder_ref, _Payload(value="holder"), idempotency_key="shared"
+    )
+    if holder_status == "succeeded":
+        _force_terminal(backend, holder.job_id)
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+
+    batch = await enqueuer.enqueue_batch(
+        [
+            EnqueueItem(
+                actor_ref=ref,
+                payload=_Payload(value="retry"),
+                idempotency_key="shared" if deduped_job == "member" else None,
+            )
+        ],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=(
+            EnqueueItem(
+                actor_ref=finalizer_ref,
+                payload=_Payload(value="retry"),
+                idempotency_key="shared",
+            )
+            if deduped_job == "finalizer"
+            else None
+        ),
+    )
+    handle = batch.item_handles[0] if deduped_job == "member" else batch.finalizer_handle
+    assert handle is not None
+
+    await enqueuer.flush_buffer()
+
+    assert handle.job_id == holder.job_id
+    assert handle.was_existing is True
+    assert handle.deduplicated_onto_terminal is (holder_status == "succeeded")
+    assert await backend.get(handle.job_id) is not None
+
+
+@pytest.mark.parametrize("holder_status", ["pending", "succeeded"])
+@pytest.mark.parametrize("lifecycle", ["flush", "replay"], ids=["flush", "rollback_replay"])
+@pytest.mark.parametrize(
+    "shape",
+    ["scalar", "plain_batch", "managed_batch"],
+    ids=["scalar", "plain_batch", "managed_batch"],
+)
+async def test_deferred_dedup_handles_reference_the_existing_job(
+    lifecycle: Literal["flush", "replay"],
+    shape: Literal["scalar", "plain_batch", "managed_batch"],
+    holder_status: Literal["pending", "succeeded"],
+) -> None:
+    """Every deferred write reconciles its returned handle on an idempotency hit.
+
+    A real-transaction replay can dedup onto a producer that commits after the
+    actor savepoint rolls back, not only onto a row that existed at call time.
+    When the holder is already terminal, the handle reports
+    ``deduplicated_onto_terminal`` so the caller can tell "already done" from
+    "deduped while still pending".
+    """
+    backend = (
+        _make_backend()
+        if lifecycle == "flush"
+        else _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    )
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    autonomous = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+    holder: JobHandle[_Result] | None = None
+    if lifecycle == "flush":
+        holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+        if holder_status == "succeeded":
+            _force_terminal(backend, holder.job_id)
+
+    if shape == "scalar":
+        handle = await enqueuer.enqueue(ref, _Payload(value="retry"), idempotency_key="shared")
+    else:
+        batch = await enqueuer.enqueue_batch(
+            [
+                EnqueueItem(
+                    actor_ref=ref,
+                    payload=_Payload(value="retry"),
+                    idempotency_key="shared",
+                )
+            ],
+            failure_policy=AbortBatchAfter(1) if shape == "managed_batch" else None,
+        )
+        handle = batch.item_handles[0]
+
+    if lifecycle == "replay":
+        # Model the actor savepoint rollback, then a competing producer
+        # committing the same key before the consumer replays the log.
+        backend._jobs.clear()
+        backend._batches.clear()
+        backend._idempotency_index.clear()
+        holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+        if holder_status == "succeeded":
+            _force_terminal(backend, holder.job_id)
+        assert await replay_pending_operations(backend, enqueuer.drain_for_re_enqueue()) == []
+    else:
+        await enqueuer.flush_buffer()
+
+    assert holder is not None
+    assert handle.job_id == holder.job_id
+    assert handle.was_existing is True
+    assert handle.deduplicated_onto_terminal is (holder_status == "succeeded")
+    assert await backend.get(handle.job_id) is not None
+
+
+async def test_enqueue_batch_extras_in_a_real_transaction_commits_without_replaying() -> None:
+    """On a backend that does not simulate transactions the unit is written
+    inside the parent's transaction, and the parent's commit only clears the
+    replay log, it never writes the batch a second time."""
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    scalar = await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a")], failure_policy=AbortBatchAfter(2), finalizer=_finalizer_item()
+    )
+    written = {scalar.job_id, *_written_ids(batch)}
+    assert set(backend._jobs) == written
+
+    await enqueuer.flush_buffer()
+
+    assert set(backend._jobs) == written
+    assert enqueuer.drain_for_re_enqueue() == []
+
+
+async def test_re_enqueue_replay_writes_what_a_rolled_back_savepoint_discarded() -> None:
+    """After a savepoint rollback the replay writes the interleaved scalars
+    and managed batch again, batch row and finalizer included."""
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    first = await enqueuer.enqueue(ref, _Payload(value="first"))
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+    last = await enqueuer.enqueue(ref, _Payload(value="last"))
+    expected = {first.job_id, last.job_id, *_written_ids(batch)}
+
+    # The savepoint rollback discards the attempt's writes; the mirror has no
+    # transactions to roll back, so the test discards them itself.
+    backend._jobs.clear()
+    backend._batches.clear()
+
+    assert await replay_pending_operations(backend, enqueuer.drain_for_re_enqueue()) == []
+
+    assert set(backend._jobs) == expected
+    assert await backend.get_batch(batch.batch_id) is not None
+    assert enqueuer.drain_for_re_enqueue() == []
+
+
+async def test_pending_views_flatten_scalars_and_managed_batches_in_call_order() -> None:
+    """``pending_count`` and ``pending_items`` expose every buffered job,
+    scalars and a managed batch's members and finalizer alike."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    scalar = await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+    last = await enqueuer.enqueue(ref, _Payload(value="last"))
+    assert batch.finalizer_handle is not None
+
+    assert enqueuer.pending_count == 5
+    assert [args.id for args in enqueuer.pending_items] == [
+        scalar.job_id,
+        *(handle.job_id for handle in batch.item_handles),
+        batch.finalizer_handle.job_id,
+        last.job_id,
+    ]
+
+
+async def test_discard_buffer_clears_scalars_and_managed_batches_together() -> None:
+    """A discarded buffer writes nothing, the managed batch included."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    await enqueuer.enqueue_batch(
+        [_item(ref, "a")], failure_policy=AbortBatchAfter(2), finalizer=_finalizer_item()
+    )
+
+    enqueuer.discard_buffer()
+
+    assert enqueuer.pending_count == 0
+    assert enqueuer.drain_for_re_enqueue() == []
+    await enqueuer.flush_buffer()
+    assert backend._jobs == {}
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "buffered"])
+@pytest.mark.parametrize(
+    ("invalid", "expected"),
+    [("payload", PayloadValidationError), ("idempotency", ValueError)],
+    ids=["payload", "idempotency"],
+)
+async def test_enqueue_batch_without_extras_validates_all_items_before_backend_io(
+    mode: Literal["autonomous", "buffered"],
+    invalid: Literal["payload", "idempotency"],
+    expected: type[Exception],
+) -> None:
+    """The no-extras arms also reject the whole call before capacity or
+    batch-membership reads, rather than writing valid siblings first. A
+    malformed payload raises the sanitized ``PayloadValidationError`` the
+    client's ``enqueue_batch`` documents; an idempotency-key abuse stays
+    a plain ``ValueError``."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved=({asyncpg.Connection: _StubConn()} if mode == "buffered" else None),
+        worker_pool=_SENTINEL_POOL if mode == "autonomous" else None,
+        backend=backend,
+    )
+    ref = _make_actor_ref()
+    bad_item = EnqueueItem(
+        actor_ref=ref,
+        payload=_OtherPayload() if invalid == "payload" else _Payload(),
+        idempotency_key="" if invalid == "idempotency" else None,
+    )
+    capacity_reads = 0
+    batch_reads = 0
+    original_capacity_read = backend.get_actor_max_pending
+    original_batch_read = backend.get_batch
+
+    async def _counting_capacity_read() -> dict[str, int | None]:
+        nonlocal capacity_reads
+        capacity_reads += 1
+        return await original_capacity_read()
+
+    async def _counting_batch_read(batch_id: UUID) -> BatchRow | None:
+        nonlocal batch_reads
+        batch_reads += 1
+        return await original_batch_read(batch_id)
+
+    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+    backend.get_batch = _counting_batch_read  # type: ignore[method-assign]  # Why: the autonomous arm's membership lookup is also backend I/O.
+
+    with pytest.raises(expected):
+        await enqueuer.enqueue_batch([bad_item, _item(ref, "valid sibling")])
+
+    assert capacity_reads == 0
+    assert batch_reads == 0
+    assert enqueuer.pending_count == 0
+    assert backend._jobs == {}
+
+
+@pytest.mark.parametrize(
+    "invalid", ["item", "finalizer"], ids=["item_payload", "finalizer_payload"]
+)
+async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writing(
+    invalid: Literal["item", "finalizer"],
+) -> None:
+    """A refused payload raises the sanitized ``PayloadValidationError``
+    (the class the client's ``enqueue_batch`` documents, naming the actor)
+    before capacity resolution can read the backend, and leaves no
+    buffered or written batch behind."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+    bad_payload = _OtherPayload()
+    capacity_reads = 0
+    original_capacity_read = backend.get_actor_max_pending
+
+    async def _counting_capacity_read() -> dict[str, int | None]:
+        nonlocal capacity_reads
+        capacity_reads += 1
+        return await original_capacity_read()
+
+    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+
+    expected_actor = ref.name if invalid == "item" else "batch_finalizer"
+    expected_index = 0 if invalid == "item" else 1
+    with pytest.raises(
+        PayloadValidationError, match=rf"for item {expected_index} \(actor={expected_actor!r}\)"
+    ) as exc_info:
+        await enqueuer.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=ref, payload=bad_payload)
+                if invalid == "item"
+                else _item(ref, "a")
+            ],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=(
+                EnqueueItem(actor_ref=_make_actor_ref(name="batch_finalizer"), payload=bad_payload)
+                if invalid == "finalizer"
+                else None
+            ),
+        )
+
+    assert exc_info.value.item_index == expected_index
+
+    # The message carries the actor and the model title, never the rejected
+    # payload: pydantic's raw ValidationError text embeds the input value,
+    # which the consumer would persist as the parent's error text.
+    assert "input_value" not in str(exc_info.value)
+    assert exc_info.value.validation_errors, "a payload failure must carry its error details"
+    for entry in exc_info.value.validation_errors:
+        assert "input" not in entry
+        assert "url" not in entry
+
+    assert capacity_reads == 0
+    assert enqueuer.pending_count == 0
+    assert backend._jobs == {}
+    assert backend._batches == {}
+
+
+async def test_scalar_enqueue_rejects_invalid_payload_with_sanitized_error() -> None:
+    """Scalar ``SubJobEnqueuer.enqueue`` raises sanitized ``PayloadValidationError``
+    rather than raw pydantic ``ValidationError``, keeping rejected input values out
+    of error messages persisted by the worker."""
+
+    class _ForeignSecretPayload(BaseModel):
+        secret: str
+
+    canary = "canary-scalar-subjob-secret"
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with pytest.raises(PayloadValidationError, match=f"actor {ref.name!r}") as exc_info:
+        await enqueuer.enqueue(ref, _ForeignSecretPayload(secret=canary))  # type: ignore[arg-type]  # Why: mismatched payload model exercises the validation boundary
+
+    assert canary not in str(exc_info.value)
+    assert "input_value" not in str(exc_info.value)
+    assert exc_info.value.validation_errors
+    for entry in exc_info.value.validation_errors:
+        assert "input" not in entry
+        assert "url" not in entry
+        assert canary not in str(entry)
+    assert backend._jobs == {}
+
+
+@pytest.mark.parametrize(
+    "invalid", ["item", "finalizer"], ids=["item_idempotency", "finalizer_idempotency"]
+)
+async def test_enqueue_batch_extras_rejects_invalid_idempotency_before_buffering(
+    invalid: Literal["item", "finalizer"],
+) -> None:
+    """An empty idempotency key on any job refuses the whole call before
+    capacity reads, buffering, or writes."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+    capacity_reads = 0
+    original_capacity_read = backend.get_actor_max_pending
+
+    async def _counting_capacity_read() -> dict[str, int | None]:
+        nonlocal capacity_reads
+        capacity_reads += 1
+        return await original_capacity_read()
+
+    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+
+    with pytest.raises(ValueError, match=r"idempotency_key.*must not be empty"):
+        await enqueuer.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key="")
+                if invalid == "item"
+                else _item(ref, "a")
+            ],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=(
+                EnqueueItem(
+                    actor_ref=_make_actor_ref(name="batch_finalizer"),
+                    payload=_Payload(),
+                    idempotency_key="",
+                )
+                if invalid == "finalizer"
+                else None
+            ),
+        )
+
+    assert capacity_reads == 0
+    assert enqueuer.pending_count == 0
+    assert backend._jobs == {}
+    assert backend._batches == {}
+
+
+async def test_flush_buffer_reports_every_member_and_the_finalizer_of_a_failed_batch() -> None:
+    """A managed batch that cannot be written reports each of its lost jobs
+    (members, then the finalizer) through ``SubEnqueueError``, and does not
+    block the buffered jobs around it."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    landed_before = await enqueuer.enqueue(ref, _Payload(value="before"))
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+    landed_after = await enqueuer.enqueue(ref, _Payload(value="after"))
+    assert batch.finalizer_handle is not None
+    lost_ids = [
+        *(handle.job_id for handle in batch.item_handles),
+        batch.finalizer_handle.job_id,
+    ]
+
+    async def _failing_batch_write(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("synthetic batch write failure")
+
+    backend.enqueue_batch_atomic = _failing_batch_write  # type: ignore[method-assign] # Why: test injects a failing batch write to exercise the SubEnqueueError collection for a managed batch
+
+    with structlog.testing.capture_logs() as captured, pytest.raises(SubEnqueueError) as exc_info:
+        await enqueuer.flush_buffer()
+
+    failed_items = exc_info.value.failed_items
+    assert [args.id for args, _ in failed_items] == lost_ids
+    assert all(isinstance(exc, RuntimeError) for _, exc in failed_items)
+    assert set(backend._jobs) == {landed_before.job_id, landed_after.job_id}
+    flush_errors = [e for e in captured if e.get("event") == "sub_enqueue_flush_error"]
+    assert [e["job_id"] for e in flush_errors] == [str(job_id) for job_id in lost_ids]
+    assert enqueuer.pending_count == 0
 
 
 # ── Typed batch result deserialization ───────────────────────────────────
@@ -861,13 +1572,13 @@ def _make_enqueuer_for_mode(
 
 @pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
 async def test_enqueue_batch_single_actor_returns_typed_handles(mode: _EnqueuerMode) -> None:
-    """Single-actor sub-job batches return list[JobHandle[R]] deserializing each item."""
+    """Single-actor sub-job batches return a BatchHandle[R] deserializing each item."""
     backend = _make_backend()
     backend.register_stub(_alpha_actor, lambda payload, _ctx: {"alpha": payload["value"]})
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
 
-    handles: list[JobHandle[_ResultAlpha]] = await enqueuer.enqueue_batch(
+    batch: BatchHandle[_ResultAlpha] = await enqueuer.enqueue_batch(
         (
             EnqueueItem(actor_ref=_alpha_actor, payload=_Payload(value="first")),
             EnqueueItem(actor_ref=_alpha_actor, payload=_Payload(value="second")),
@@ -879,7 +1590,8 @@ async def test_enqueue_batch_single_actor_returns_typed_handles(mode: _EnqueuerM
 
     await backend.run_until_drained()
 
-    assert isinstance(handles, list)
+    assert isinstance(batch, BatchHandle)
+    handles = batch.item_handles
     assert all(isinstance(handle, JobHandle) for handle in handles)
     assert await handles[0].wait(timeout=1.0) == _ResultAlpha(alpha="first")
     assert await handles[1].wait(timeout=1.0) == _ResultAlpha(alpha="second")
@@ -902,7 +1614,7 @@ async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(
         EnqueueItem(actor_ref=_beta_actor, payload=_Payload(value="b2")),
         EnqueueItem(actor_ref=_void_actor, payload=_Payload(value="v3")),
     ]
-    handles: list[JobHandle[_ResultAlpha | _ResultBeta | None]] = await enqueuer.enqueue_batch(
+    batch: BatchHandle[_ResultAlpha | _ResultBeta | None] = await enqueuer.enqueue_batch(
         items,
         connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object on the connected path
     )
@@ -911,6 +1623,299 @@ async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(
 
     await backend.run_until_drained()
 
+    handles = batch.item_handles
     assert await handles[0].wait(timeout=1.0) == _ResultAlpha(alpha="a1")
     assert await handles[1].wait(timeout=1.0) == _ResultBeta(beta="b2")
     assert await handles[2].wait(timeout=1.0) is None
+
+
+# ── Stored finalizer cap override ────────────────────────────────────────
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection"])
+async def test_in_actor_managed_batch_enforces_stored_finalizer_cap(mode: _EnqueuerMode) -> None:
+    """An operator-stored ``max_pending`` override on a literal-less finalizer
+    actor refuses the in-actor managed batch and leaves zero new rows."""
+    backend = _make_backend()
+    member_ref = _make_actor_ref(name="in_actor_stored_cap_member")
+    finalizer_ref = _make_actor_ref(name="in_actor_stored_cap_finalizer")
+    backend.register_actor_config(actor=finalizer_ref.name, max_pending=1)
+    await backend.enqueue(make_enqueue_args(actor=finalizer_ref.name, queue=finalizer_ref.queue))
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member_ref, "m0")],
+            batch_id=batch_id,
+            connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object.
+            finalizer=_item(finalizer_ref, "fin"),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert sum(1 for r in backend._jobs.values() if r.actor == member_ref.name) == 0
+    assert sum(1 for r in backend._jobs.values() if r.actor == finalizer_ref.name) == 1
+
+
+# ── Explicit connection resolution for worker transaction connections ────
+
+
+def test_resolve_connection_classifies_worker_transaction_conn_and_proxies() -> None:
+    """Explicit ``connection=`` matching the worker's transaction connection
+    (directly or via its unwrapped physical connection) stays transactional;
+    a distinct caller connection stays non-transactional."""
+
+    class _PhysicalConn:
+        pass
+
+    class _ProxyConn:
+        def __init__(self, physical: _PhysicalConn) -> None:
+            self._con = physical
+
+    physical = _PhysicalConn()
+    proxy_a = _ProxyConn(physical)
+    proxy_b = _ProxyConn(physical)
+    separate = _ProxyConn(_PhysicalConn())
+
+    backend = _make_backend()
+    bound_enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=None,
+        backend=backend,
+        transaction_conn=proxy_a,  # type: ignore[arg-type]  # Why: minimal stand-in exercising _con unwrapping identity.
+    )
+    assert bound_enqueuer._resolve_connection(proxy_a) == (proxy_a, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(physical) == (physical, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(proxy_b) == (proxy_b, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(separate) == (separate, False)  # type: ignore[arg-type]
+
+    loop_enqueuer = SubJobEnqueuer(
+        loop_scope_resolved={asyncpg.Connection: proxy_a},
+        worker_pool=None,
+        backend=backend,
+    )
+    assert loop_enqueuer._resolve_connection(proxy_a) == (proxy_a, True)  # type: ignore[arg-type]
+    assert loop_enqueuer._resolve_connection(physical) == (physical, True)  # type: ignore[arg-type]
+    assert loop_enqueuer._resolve_connection(separate) == (separate, False)  # type: ignore[arg-type]
+
+
+# ── Materialized batch payload validation item_index ─────────────────────
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
+@pytest.mark.parametrize("managed", [False, True], ids=["plain", "managed"])
+async def test_enqueue_batch_payload_validation_reports_item_index(
+    mode: _EnqueuerMode,
+    managed: bool,
+) -> None:
+    """A malformed item at index 2 in a materialized in-actor batch reports
+    ``item_index == 2`` across plain and managed arms."""
+    backend = _make_backend()
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+    ref = _make_actor_ref()
+    items = [
+        _item(ref, "ok-0"),
+        _item(ref, "ok-1"),
+        EnqueueItem(actor_ref=ref, payload=_OtherPayload()),
+    ]
+
+    with pytest.raises(PayloadValidationError, match=r"for item 2") as exc_info:
+        await enqueuer.enqueue_batch(
+            items,
+            connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object.
+            failure_policy=AbortBatchAfter(2) if managed else None,
+        )
+
+    assert exc_info.value.item_index == 2
+
+
+# ── Configured idempotency_max_bytes parity ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("limit", "key_len", "should_accept"),
+    [
+        (64, 64, True),
+        (64, 100, False),
+        (1200, 1100, True),
+        (1200, 1201, False),
+    ],
+    ids=["lowered_at_limit", "lowered_over_limit", "raised_under_limit", "raised_over_limit"],
+)
+async def test_sub_job_enqueuer_enforces_configured_idempotency_max_bytes(
+    limit: int,
+    key_len: int,
+    should_accept: bool,
+) -> None:
+    """Lowered and raised ``idempotency_max_bytes`` bounds apply identically
+    across scalar, plain-batch, managed-batch item, and finalizer arms."""
+    backend = _make_backend()
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=cast("asyncpg.Pool", object()),
+        backend=backend,
+        idempotency_max_bytes=limit,
+    )
+    ref = _make_actor_ref()
+    fin_ref = _make_actor_ref(name="idem_bound_finalizer")
+
+    def _key(prefix: str) -> str:
+        return prefix + "k" * (key_len - len(prefix))
+
+    if should_accept:
+        await enqueuer.enqueue(ref, _Payload(), idempotency_key=_key("s-"))
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-"))]
+        )
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-"))],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(
+                actor_ref=fin_ref, payload=_Payload(), idempotency_key=_key("f-")
+            ),
+        )
+    else:
+        with pytest.raises(
+            ValueError, match=f"idempotency_key must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue(ref, _Payload(), idempotency_key=_key("s-"))
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-")),
+                ]
+            )
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-")),
+                ],
+                failure_policy=AbortBatchAfter(1),
+            )
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue_batch(
+                [EnqueueItem(actor_ref=ref, payload=_Payload())],
+                finalizer=EnqueueItem(
+                    actor_ref=fin_ref, payload=_Payload(), idempotency_key=_key("f-")
+                ),
+            )
+        with pytest.raises(
+            ValueError, match=f"idempotency_scope for item 1 must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(
+                        actor_ref=ref,
+                        payload=_Payload(),
+                        idempotency_key="ok",
+                        idempotency_scope=_key("sc-"),
+                    ),
+                ]
+            )
+
+
+async def test_in_memory_runner_propagates_idempotency_max_bytes_to_ctx_jobs() -> None:
+    """``InMemoryBackend(idempotency_max_bytes=...)`` flows into the actor's ``ctx.jobs``."""
+    backend = InMemoryBackend(
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        idempotency_max_bytes=64,
+    )
+    child_ref = _make_actor_ref(name="runner_idem_child")
+    caught: list[str] = []
+
+    async def _parent_stub(_payload: object, ctx: Any) -> None:
+        try:
+            await ctx.jobs.enqueue(child_ref, _Payload(), idempotency_key="x" * 100)
+        except ValueError as exc:
+            caught.append(str(exc))
+
+    backend.register_stub("runner_idem_parent", _parent_stub, payload_type=_Payload)
+    await backend.enqueue(
+        make_enqueue_args(
+            actor="runner_idem_parent",
+            queue="default",
+            payload={"value": "go"},
+            scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
+        )
+    )
+    await backend.run_until_drained()
+
+    assert len(caught) == 1
+    assert "at most 64 UTF-8 bytes" in caught[0]
+
+
+async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_jobs() -> None:
+    """``consume_one_job(settings=..., enqueuer=None)`` forwards
+    ``settings.idempotency_key_max_bytes`` into the constructed
+    ``SubJobEnqueuer`` so an actor body calling ``ctx.jobs.enqueue`` hits the
+    configured bound rather than the default limit."""
+    from taskq.settings import WorkerSettings
+    from taskq.worker._consumer import consume_one_job
+
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="consumer_idem_child")
+    parent_ref = _make_actor_ref(name="consumer_idem_parent")
+    backend.register_actor_config(actor=parent_ref.name, queue=parent_ref.queue)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_IDEMPOTENCY_KEY_MAX_BYTES": "64",
+        }
+    )
+
+    enqueued = await backend.enqueue(
+        make_enqueue_args(
+            actor=parent_ref.name,
+            queue=parent_ref.queue,
+            payload={"value": "go"},
+            scheduled_at=clock.now(),
+        )
+    )
+    worker_id = new_uuid()
+    dispatched = await backend.dispatch_batch(
+        worker_id=worker_id,
+        queues=[parent_ref.queue],
+        limit=1,
+        lock_lease=timedelta(seconds=60),
+    )
+    assert len(dispatched) == 1 and dispatched[0].id == enqueued.id
+
+    caught: list[str] = []
+
+    async def _run_actor(_job: object, ctx: Any) -> _Result:
+        # 100 bytes passes the default 1024-byte ceiling, so only the lowered
+        # 64-byte setting rejects it here.
+        try:
+            await ctx.jobs.enqueue(child_ref, _Payload(), idempotency_key="x" * 100)
+        except ValueError as exc:
+            caught.append(str(exc))
+        return _Result()
+
+    outcome = await consume_one_job(
+        backend,
+        dispatched[0],
+        worker_id,
+        run_actor=_run_actor,
+        actor_config=parent_ref,
+        payload_type=_Payload,
+        clock=clock,
+        enqueuer=None,
+        settings=settings,
+    )
+
+    assert outcome == "succeeded"
+    assert len(caught) == 1
+    assert "at most 64 UTF-8 bytes" in caught[0]

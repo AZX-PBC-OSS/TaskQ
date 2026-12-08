@@ -186,6 +186,16 @@ class JobHandle[R: BaseModel | None]:
         """
         self._row = row
 
+    def _observe_deferred_write(self, row: JobRow, *, was_existing: bool) -> None:
+        """Reconcile a deferred write with the row its flush or replay landed.
+
+        An idempotency hit can replace both the original row identity and the
+        dedup verdict after the caller already holds this handle.
+        """
+        self._observe(row)
+        self.was_existing = was_existing
+        self._deduplicated_onto_terminal = was_existing and row.status in TERMINAL_STATUSES
+
     async def status(self) -> JobStatus:
         """Return the current status of this job (live read).
 

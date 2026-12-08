@@ -2006,10 +2006,11 @@ class TestStreamingPayloadValidation:
             await client.enqueue_batch_streaming(iter(items), failure_policy=AbortBatchAfter(3))
 
     async def test_streaming_validation_errors_are_sanitized(self) -> None:
-        """validation_errors follows the documented sanitization contract
-        (include_url=False, include_input=False): no hostile caller-controlled
-        field values and no pydantic doc URLs are carried on the exception -
-        it is persisted into job rows / web admin via generic handlers."""
+        """validation_errors and the message follow the documented
+        sanitization contract (include_url=False, include_input=False): no
+        hostile caller-controlled field values and no pydantic doc URLs are
+        carried on the exception - it is persisted into job rows / web admin
+        via generic handlers."""
         _backend, client = _make_client()
         items = [
             EnqueueItem(
@@ -2027,6 +2028,11 @@ class TestStreamingPayloadValidation:
             assert "input" not in err, f"unsanitized payload input leaked: {err}"
             assert "url" not in err, f"pydantic doc URL leaked: {err}"
             assert "hostile caller-controlled-value" not in str(err)
+        # The message too: pydantic's raw ValidationError text embeds the
+        # rejected input, so the wrapped message must not carry that text.
+        assert "hostile caller-controlled-value" not in str(exc_info.value)
+        assert "input_value" not in str(exc_info.value)
+        assert "errors.pydantic.dev" not in str(exc_info.value)
 
     async def test_streaming_payload_dict_is_json_mode_dump(self) -> None:
         """The row payload is the JSON-mode dump of the validated payload -
@@ -2040,3 +2046,53 @@ class TestStreamingPayloadValidation:
         row = await backend.get(handle.job_handles[0].job_id)
         assert row is not None
         assert row.payload == {"value": 7}
+
+    async def test_scalar_enqueue_rejects_invalid_payload_with_sanitized_error(self) -> None:
+        """Scalar ``JobsClient.enqueue`` raises sanitized ``PayloadValidationError``
+        without embedding rejected payload values or pydantic doc URLs."""
+        canary = "canary-scalar-client-secret"
+        backend, client = _make_client()
+
+        with pytest.raises(
+            PayloadValidationError, match=f"actor {_streaming_val_actor.name!r}"
+        ) as exc_info:
+            await client.enqueue(_streaming_val_actor, _ForeignPayload(name=canary))  # type: ignore[arg-type]  # Why: mismatched payload model exercises the validation boundary
+
+        assert canary not in str(exc_info.value)
+        assert "input_value" not in str(exc_info.value)
+        assert "errors.pydantic.dev" not in str(exc_info.value)
+        assert exc_info.value.validation_errors
+        for entry in exc_info.value.validation_errors:
+            assert "input" not in entry
+            assert "url" not in entry
+            assert canary not in str(entry)
+        assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only check that nothing was stored on validation failure
+
+    async def test_enqueue_batch_validates_each_payload_and_finalizer_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``enqueue_batch`` performs one pydantic-core validation pass per item
+        and one for the finalizer on the happy path, never double-validating."""
+        calls: list[object] = []
+        original = _StreamingValPayload.model_validate
+
+        def _counting_validate(cls: type[BaseModel], payload: object) -> object:
+            calls.append(payload)
+            return original.__func__(cls, payload)  # type: ignore[attr-defined]  # Why: original is the bound classmethod; __func__ rebinds it to the patched class
+
+        monkeypatch.setattr(_StreamingValPayload, "model_validate", classmethod(_counting_validate))
+        _backend, client = _make_client()
+        items = [
+            EnqueueItem(actor_ref=_streaming_val_actor, payload=_StreamingValPayload(value=i))
+            for i in range(3)
+        ]
+        finalizer = EnqueueItem(
+            actor_ref=_streaming_val_actor, payload=_StreamingValPayload(value=99)
+        )
+
+        handle = await client.enqueue_batch(items, finalizer=finalizer)
+
+        assert handle.size == 3
+        assert len(calls) == 4, (
+            f"expected one validation per item plus one for finalizer (4), got {len(calls)}"
+        )

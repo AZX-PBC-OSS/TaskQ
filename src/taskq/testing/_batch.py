@@ -8,10 +8,10 @@ module pattern (``_enqueue.py``, ``_terminal.py``, etc.).
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
-from itertools import islice
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID
 
+from taskq.backend._batch_atomic import run_atomic_batch_plan
 from taskq.backend._cursor import decode_batch_cursor
 from taskq.backend._protocol import (
     BatchCounts,
@@ -20,12 +20,15 @@ from taskq.backend._protocol import (
     BatchStatus,
     CancelPhase,
     EnqueueArgs,
-    JobId,
     JobRow,
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import DEFAULT_CHUNK_SIZE, ERROR_CLASS_BATCH_ABORTED
-from taskq.testing._enqueue import _check_batch_jsonb, _rollback_inserted_rows
+from taskq.testing._enqueue import (
+    _enqueue_batch,
+    _InsertedRow,
+    _rollback_inserted_rows,
+)
 from taskq.testing._reads import _batch_row_read_copy
 
 if TYPE_CHECKING:
@@ -88,6 +91,8 @@ def _create_batch(
     originating_actor: str | None,
     connection: object | None = None,
 ) -> None:
+    if failure_threshold is not None and failure_threshold < 1:
+        raise ValueError(f"failure_threshold must be >= 1 when set, got {failure_threshold}")
     if batch_id in backend._batches:
         from taskq.exceptions import BatchIdExistsError
 
@@ -255,119 +260,105 @@ async def _enqueue_batch_atomic(
     items: Iterable[EnqueueArgs],
     *,
     batch_id: UUID,
-    queue: str,
     batch_row: BatchRow | None,
     finalizer_args: EnqueueArgs | None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    connection: object = None,
 ) -> list[JobRow]:
-    batch_id_str = str(batch_id)
-    rows: list[JobRow] = []
-    inserted: list[tuple[JobId, tuple[str, str] | None]] = []
-    item_count = 0
-    batch_created = False
+    """Enqueue every item plus the optional batch row and finalizer as one
+    all-or-nothing unit, returning ``[*members, finalizer]``.
+
+    The sized/streaming write order, chunk coordinates and finalizer linkage
+    are the shared driver-free plan in :mod:`taskq.backend._batch_atomic`
+    (the same plan PostgreSQL runs). This function supplies the two
+    in-memory pieces - chunk inserts through the shared bulk tier and the
+    ``_create_batch`` row write - plus the compensating rollback the mirror
+    uses in place of SQL transaction rollback. *connection* is accepted for
+    protocol parity; the mirror owns no connections and does not simulate
+    caller-transaction rollback joins.
+    """
+    # The call-wide rollback record every chunk appends to: the atomic
+    # contract is the whole call's, not one chunk's.
+    journal: list[_InsertedRow] = []
+    # Batch rows this call created, so the rollback removes only those: a
+    # duplicate-id failure must never delete the pre-existing row.
+    created_batch_ids: list[UUID] = []
+
+    async def _write_chunk(chunk: list[EnqueueArgs], index_base: int) -> list[JobRow]:
+        return await _enqueue_atomic_chunk(backend, chunk, index_base=index_base, journal=journal)
+
+    async def _write_batch_row(
+        row: BatchRow, expected_size: int, finalizer_job_id: UUID | None
+    ) -> None:
+        # Record the id only after _create_batch succeeds, so a duplicate-id
+        # failure leaves the pre-existing batch intact.
+        _create_atomic_batch_row(
+            backend, row, expected_size=expected_size, finalizer_job_id=finalizer_job_id
+        )
+        created_batch_ids.append(row.id)
 
     try:
-        # PG-tier parity for the chunked consumption + per-item failure
-        # coordinates: the PG atomic arm re-chunks the stream inside the
-        # backend and each chunk crosses the bulk build loop, whose
-        # per-item jsonb NUL guard annotates at index_base + the chunk
-        # position, i.e. stream-global indices, before the chunk's
-        # INSERT. The mirror consumes the same chunks (same islice, same
-        # chunk_size) and preflights each stamped chunk through the same
-        # shared guards at the same base, so a NUL-bearing item surfaces
-        # as the same annotated PayloadValidationError naming the same
-        # caller-global index on both backends; a bare
-        # ValueError(NUL_JSONB_ERROR) with no item attribution at all
-        # would break that parity (the per-item single-enqueue path has no
-        # index to name). Check ORDER also matches PG within a chunk
-        # (NUL guard precedes the cap/insert decisions), so a
-        # multi-defect batch raises the same typed error on both sides.
-        it = iter(items)
-        while True:
-            chunk_raw = list(islice(it, chunk_size))
-            if not chunk_raw:
-                break
-            chunk_base = item_count
-            item_count += len(chunk_raw)
-            chunk = [
-                replace(
-                    args,
-                    metadata={**args.metadata, "batch_id": batch_id_str},
-                )
-                for args in chunk_raw
-            ]
-            _check_batch_jsonb(chunk, index_base=chunk_base)
-            for args in chunk:
-                # The compensating rollback (``_rollback_inserted_rows``,
-                # shared with the batch arm) may only withdraw rows this
-                # call inserted. The discriminator is the insert contract
-                # documented on ``_enqueue_with_conn``: an item stored a
-                # row iff its id was absent before its enqueue and present
-                # after, so a dedup hit (which returns a holder row and
-                # stores nothing) never rides the rollback.
-                pair = (
-                    (args.idempotency_scope, args.idempotency_key)
-                    if args.idempotency_key is not None
-                    else None
-                )
-                pre_existing = args.id in backend._jobs
-                row = await backend.enqueue_with_conn(None, args)
-                rows.append(row)
-                if not pre_existing and args.id in backend._jobs:
-                    inserted.append((row.id, pair))
-
-        # Insert finalizer before creating the batch row so the returned
-        # row's id can be used for finalizer_job_id (M4: idempotency
-        # collision may return a different id than finalizer_args.id).
-        finalizer_row: JobRow | None = None
-        if finalizer_args is not None:
-            # Same preflight at the finalizer's caller-global coordinate
-            # (one past the last stream item, the PG arm passes the same
-            # index_base for its finalizer chunk); without it a NUL in
-            # the finalizer's payload surfaced as the bare ValueError
-            # while PG raised the annotated PayloadValidationError.
-            _check_batch_jsonb([finalizer_args], index_base=item_count)
-            # Same insert-contract discriminator as the chunk loop above:
-            # a dedup hit on the finalizer's pair (M4: the collision may
-            # return a different id than finalizer_args.id) returns a
-            # pre-existing holder row the rollback must never pop.
-            pair = (
-                (finalizer_args.idempotency_scope, finalizer_args.idempotency_key)
-                if finalizer_args.idempotency_key is not None
-                else None
-            )
-            pre_existing = finalizer_args.id in backend._jobs
-            row = await backend.enqueue_with_conn(None, finalizer_args)
-            rows.append(row)
-            if not pre_existing and finalizer_args.id in backend._jobs:
-                inserted.append((row.id, pair))
-            finalizer_row = row
-
-        if batch_row is not None:
-            # when expected_size is 0 (streaming sentinel), use the
-            # actual item count consumed from the iterable.
-            expected_size = batch_row.expected_size if batch_row.expected_size > 0 else item_count
-            finalizer_job_id = (
-                finalizer_row.id if finalizer_row is not None else batch_row.finalizer_job_id
-            )
-            _create_batch(
-                backend,
-                batch_id,
-                queue,
-                expected_size,
-                batch_row.failure_threshold,
-                finalizer_job_id,
-                batch_row.originating_actor,
-                None,
-            )
-            batch_created = True
+        return await run_atomic_batch_plan(
+            items,
+            batch_id=batch_id,
+            batch_row=batch_row,
+            finalizer_args=finalizer_args,
+            chunk_size=chunk_size,
+            enqueue_chunk=_write_chunk,
+            create_batch_row=_write_batch_row,
+        )
     except BaseException:
-        _rollback_inserted_rows(backend, inserted)
-        if batch_created:
-            backend._batches.pop(batch_id, None)
+        _rollback_inserted_rows(backend, journal)
+        for created_batch_id in created_batch_ids:
+            backend._batches.pop(created_batch_id, None)
         raise
 
-    return rows
+
+async def _enqueue_atomic_chunk(
+    backend: "InMemoryBackend",
+    chunk: list[EnqueueArgs],
+    *,
+    index_base: int,
+    journal: list[_InsertedRow],
+) -> list[JobRow]:
+    """Insert one chunk of an atomic batch.
+
+    *index_base* is the chunk's stream-global coordinate for the bulk
+    tier's per-item annotations; *journal* is the call-wide rollback record
+    this chunk's rows join.
+    """
+    return await _enqueue_batch(
+        backend,
+        chunk,
+        enforce_max_pending=True,
+        refuse_whole_batch_on_cap=True,
+        index_base=index_base,
+        rollback_journal=journal,
+    )
+
+
+def _create_atomic_batch_row(
+    backend: "InMemoryBackend",
+    batch_row: BatchRow,
+    *,
+    expected_size: int,
+    finalizer_job_id: UUID | None,
+) -> None:
+    """Write the atomic call's batch row.
+
+    *finalizer_job_id* names the row that actually landed: an idempotency
+    collision returns the stored holder's id, not the never-inserted
+    ``finalizer_args.id`` (the shared plan resolves it).
+    """
+    _create_batch(
+        backend,
+        batch_row.id,
+        batch_row.queue,
+        expected_size,
+        batch_row.failure_threshold,
+        finalizer_job_id,
+        batch_row.originating_actor,
+    )
 
 
 def _prune_old_batches(

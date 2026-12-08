@@ -52,7 +52,7 @@ import asyncpg
 import pytest
 import structlog
 from opentelemetry import trace
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._dispatch import _dispatch_batch
@@ -946,7 +946,7 @@ async def test_tx_commit_zombie_whole_tx_lands_nothing_double_writes(
             # The in-tx sub-enqueue joins the transaction on the real
             # backend (no simulation buffer): the child row commits with
             # the parent.
-            await enqueuer._do_enqueue(child_args, None)
+            await enqueuer._do_enqueue(child_args, None, result_adapter=TypeAdapter(None))
             return {"ok": True}
 
         ctx = JobContext(

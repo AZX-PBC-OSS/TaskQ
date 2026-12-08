@@ -1615,9 +1615,10 @@ async def _lock_batch_membership(conn: ConnLike, schema: str, batch_ids: list[UU
     thing that can make a READ COMMITTED completion guard aware of an
     uncommitted member INSERT it cannot see, so the completer delays (see
     ``_COMPLETE_BATCH_SQL``'s comment in _batch_sql.py). Rows that do not
-    exist yet (the atomic path inserts members before create_batch, and
-    the bulk-import paths never create one) lock nothing, a batch that
-    does not exist cannot be completed, so there is no race to close.
+    exist yet (a streaming atomic batch inserts its members before
+    create_batch, and the bulk-import paths never create one) lock
+    nothing, a batch that does not exist cannot be completed, so there is
+    no race to close.
 
     The same locked read refuses a TERMINAL batch row: a member append
     against a row whose status is ``'complete'`` or ``'aborted'`` raises
@@ -1724,8 +1725,9 @@ async def _enqueue_batch(
     # item before any SQL runs, so the first NUL-bearing item aborts the
     # whole batch with nothing written. item_jsonb_param /
     # item_tags_jsonb_param attach the per-item annotation (index, actor,
-    # field) at that raise, the same contract the client layer's
-    # _item_payload_error gives pydantic failures, instead of the bare
+    # field) at that raise, the same sanitized, index-annotated contract the
+    # shared ``validate_actor_payload(..., item_index=...)`` boundary gives
+    # pydantic failures, instead of the bare
     # ValueError(NUL_JSONB_ERROR) that named nothing. Admission semantics
     # ride the partition below: a defective item rejects the whole call
     # (all-or-nothing, caller-space index) before the cap check or INSERT

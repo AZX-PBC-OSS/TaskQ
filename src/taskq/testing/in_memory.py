@@ -117,6 +117,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RECLAIM_POLL_LIMIT,
+    MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
 )
 from taskq.dlq import (
@@ -341,9 +342,11 @@ class InMemoryBackend:
         actor_configs: Iterable[ActorConfig] | None = None,
         result_max_bytes: int = MAX_RESULT_BYTES,
         max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
+        idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     ) -> None:
         self._clock = clock
         self._result_max_bytes = result_max_bytes
+        self._idempotency_max_bytes = idempotency_max_bytes
         self._cancellation_grace = cancellation_grace_period
         self._cleanup_grace = cleanup_grace_period
         # The WorkerSettings.max_retry_backoff knob, carried the same way
@@ -1502,19 +1505,19 @@ class InMemoryBackend:
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
+        connection: object = None,
     ) -> list[JobRow]:
         return await _enqueue_batch_atomic(
             self,
             items,
             batch_id=batch_id,
-            queue=queue,
             batch_row=batch_row,
             finalizer_args=finalizer_args,
             chunk_size=chunk_size,
+            connection=connection,
         )
 
     async def create_batch(

@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from taskq import ConcurrentConnectionError, JobsClient, SubJobEnqueuer, TaskQ, actor
 from taskq.backend._protocol import JobRow
 from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.constants import require_schema, wake_channel
 from taskq.exceptions import (
     IdempotencyKeyActorMismatchError,
@@ -739,14 +740,15 @@ class TestClientEnqueueWithConnectionIntegration:
         finally:
             await stack.aclose()
 
+    @pytest.mark.parametrize("managed", [False, True], ids=["plain", "managed"])
     async def test_concurrent_sub_job_enqueuer_enqueue_batch_on_same_connection_refuses(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
+        managed: bool,
     ) -> None:
-        """Overlapping ``SubJobEnqueuer.enqueue_batch(..., connection=conn)``
-        calls: one batch lands, the other refuses with
-        ``ConcurrentConnectionError``."""
+        """Overlapping plain and managed sub-job batches on one connection:
+        one batch lands, the other refuses with ``ConcurrentConnectionError``."""
         stack, _deps, backend = await _open_pg_backend_on_schema(
             module_pg_schema.pg_dsn, module_pg_schema.schema_name
         )
@@ -762,6 +764,7 @@ class TestClientEnqueueWithConnectionIntegration:
                             for i in range(2)
                         ],
                         connection=clean_pg_conn,
+                        failure_policy=AbortBatchAfter(2) if managed else None,
                     ),
                     enqueuer.enqueue_batch(
                         [
@@ -772,13 +775,14 @@ class TestClientEnqueueWithConnectionIntegration:
                             for i in range(2)
                         ],
                         connection=clean_pg_conn,
+                        failure_policy=AbortBatchAfter(2) if managed else None,
                     ),
                     return_exceptions=True,
                 )
 
             assert not clean_pg_conn.is_in_transaction()
             winner, _ = await self._assert_one_wins_one_refused(results)
-            for handle in winner:
+            for handle in winner.item_handles:
                 assert await backend.get(handle.job_id) is not None
         finally:
             await stack.aclose()

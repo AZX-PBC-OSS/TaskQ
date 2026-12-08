@@ -234,9 +234,9 @@ class TestNulPayloadAttribution:
     """A NUL riding in one item's payload (pydantic accepts NUL in str
     fields, so client-side validation cannot catch it) surfaces through
     ``JobsClient.enqueue_batch`` as the per-item-annotated
-    ``PayloadValidationError`` - the same annotation contract
-    ``_item_payload_error`` established for pydantic failures - with the
-    whole batch refused atomically."""
+    ``PayloadValidationError`` - the same sanitized annotation contract the
+    shared payload-validation boundary establishes for pydantic failures -
+    with the whole batch refused atomically."""
 
     async def test_nul_in_one_item_names_it_through_client(self) -> None:
         backend = _make_backend()

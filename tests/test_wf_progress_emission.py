@@ -401,3 +401,81 @@ async def test_terminal_projection_lands_after_the_finalize(
     payload = terminal if isinstance(terminal, dict) else json.loads(terminal or "{}")
     assert payload["outcome"] == "failed"
     assert payload["error_class"] == "ValueError"
+
+
+async def test_progress_schema_refusal_redacts_rejected_input_across_channels(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A progress schema refusal must never embed the rejected input value
+    in ``ProgressRefusedError``, rendered telemetry, or durable workflow error
+    columns while retaining ``loc`` / ``msg`` / ``type`` diagnostics."""
+    from pydantic import ValidationError
+
+    from taskq.obs import render_exception, safe_str
+    from taskq.workflows._progress import validate_emission
+
+    canary = "SECRET_PROGRESS_INPUT_CANARY_9911"
+
+    with pytest.raises(ProgressRefusedError) as exc_info:
+        validate_emission(50, "progressing", {"page": canary}, Page)
+
+    exc = exc_info.value
+    assert isinstance(exc.__cause__, ValidationError)
+    assert canary in str(exc.__cause__), "precondition: raw ValidationError carries the canary"
+
+    rendered = render_exception(exc)
+    for channel_text in (
+        str(exc),
+        safe_str(exc),
+        rendered.message,
+        rendered.stacktrace,
+        rendered.raw_stacktrace,
+    ):
+        assert canary not in channel_text
+        assert "input_value" not in channel_text
+    assert "page" in str(exc)
+    assert "int_parsing" in str(exc)
+
+    app = WorkflowApp()
+
+    async def bad_progress_body(ctx: StepContext, params: Ingest) -> dict[str, object]:
+        await ctx.progress(50, "progressing", {"page": canary})
+        return {"ok": True}
+
+    @app.workflow("progress_schema_redaction")
+    def progress_schema_redaction() -> Promise[object]:
+        return build(
+            step(bad_progress_body, Ingest(doc_id="d1"), key="bad_progress", progress_schema=Page)
+        )
+
+    runner = FlowRunner(app.get("progress_schema_redaction"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    await runner.drive(flow_id)
+
+    job_row = await wf_conn.fetchrow(
+        f"""SELECT status::text AS status, error_class, error_message
+            FROM "{wf_schema}".jobs
+            WHERE step_key = 'bad_progress'
+              AND (metadata->>'flow_id')::uuid = $1::uuid""",
+        flow_id,
+    )
+    assert job_row is not None
+    assert job_row["status"] == "failed"
+    assert job_row["error_class"] == "ProgressRefusedError"
+    assert job_row["error_message"] is not None
+    assert canary not in job_row["error_message"]
+    assert "input_value" not in job_row["error_message"]
+    assert "page" in job_row["error_message"]
+
+    ledger_message = await wf_conn.fetchval(
+        f"""SELECT error_message FROM "{wf_schema}".wf_step_ledger
+            WHERE flow_id = $1 AND step_key = 'bad_progress'
+            ORDER BY attempt DESC LIMIT 1""",
+        flow_id,
+    )
+    assert ledger_message is not None
+    assert canary not in ledger_message
+    assert "input_value" not in ledger_message
+    assert "page" in ledger_message

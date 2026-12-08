@@ -52,15 +52,21 @@ from taskq.backend._protocol import (
     CancelPhase,
     ConnLike,
     DenialReason,
-    EnqueueArgs,
     JobRow,
     SnoozeOutcome,
 )
 from taskq.backend.clock import Clock
-from taskq.client._enqueuer import SubJobEnqueuer, _parent_job_id_var, _parent_tags_var
+from taskq.client._enqueuer import (
+    SubJobEnqueuer,
+    _EnqueueOperation,
+    _parent_job_id_var,
+    _parent_tags_var,
+    replay_pending_operations,
+)
 from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RESERVATION_BACKOFF,
+    MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
 )
 from taskq.context import CancelOrigin, JobContext
@@ -1490,6 +1496,13 @@ async def consume_one_job(
                 # source.
                 queues_strict=bool(getattr(_effective_settings, "queues_strict", False)),
                 env_queues=getattr(_effective_settings, "queues", None),
+                idempotency_max_bytes=int(
+                    getattr(
+                        _effective_settings,
+                        "idempotency_key_max_bytes",
+                        MAX_IDEMPOTENCY_KEY_BYTES,
+                    )
+                ),
             )
         )
 
@@ -2409,7 +2422,7 @@ async def _consume_transactional(
         nonlocal _tx_result
         nonlocal actor_finished
         _preserved_exc: Snooze | RetryAfter | None = None
-        _re_enqueue_list: list[EnqueueArgs] = []
+        _re_enqueue_list: list[_EnqueueOperation] = []
 
         async with transaction_conn.transaction():
             await transaction_conn.execute("SAVEPOINT _tq_actor")
@@ -2543,18 +2556,15 @@ async def _consume_transactional(
 
         if _preserved_exc is not None:
             _re_enqueue_failures: list[str] = []
-            for args in _re_enqueue_list:
-                try:
-                    await backend.enqueue(args)
-                except Exception as exc:
-                    log.warning(
-                        "sub_enqueue_re_enqueue_error",
-                        kind="sub_enqueue_re_enqueue_error",
-                        job_id=str(args.id),
-                        error_class=type(exc).__name__,
-                        error_message=str(exc),
-                    )
-                    _re_enqueue_failures.append(f"{args.id}: {exc}")
+            for args, exc in await replay_pending_operations(backend, _re_enqueue_list):
+                log.warning(
+                    "sub_enqueue_re_enqueue_error",
+                    kind="sub_enqueue_re_enqueue_error",
+                    job_id=str(args.id),
+                    error_class=type(exc).__name__,
+                    error_message=str(exc),
+                )
+                _re_enqueue_failures.append(f"{args.id}: {exc}")
             if _re_enqueue_failures:
                 raise RuntimeError(
                     f"re_enqueue_failed: {', '.join(_re_enqueue_failures)}"

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Generator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -347,10 +348,16 @@ async def test_keyed_rollback_does_not_over_admit_the_cap() -> None:
 
 
 async def test_atomic_arm_rollback_covers_finalizer_and_batch_row() -> None:
-    """A pre-existing batch id fails the batch-row write after every item
-    and the finalizer inserted: the rollback withdraws all of them (the
-    finalizer's in-batch dedup alias included) and leaves the pre-existing
-    batch row untouched."""
+    """A pre-existing batch id fails the batch-row write after every member
+    chunk, the finalizer and their dedup aliases were inserted: the rollback
+    withdraws all of them and leaves the pre-existing batch row untouched.
+
+    The batch row is given the streaming sentinel ``expected_size=0`` on
+    purpose: a sized batch writes the row before its members, so the refusal
+    would land before any insert and prove nothing about the rollback. The
+    streaming shape is the one that reaches the late ``create_batch`` with a
+    full in-transaction member prefix.
+    """
     backend = InMemoryBackend(clock=FakeClock(_START))
     bid = new_uuid()
     # A pre-existing batch row the call collides with.
@@ -364,6 +371,8 @@ async def test_atomic_arm_rollback_covers_finalizer_and_batch_row() -> None:
     )
     # The batch_row the caller carries (its metadata feeds the batch write).
     batch_row = await backend.get_batch(bid)
+    assert batch_row is not None
+    batch_row = replace(batch_row, expected_size=0)
 
     item_ids = [new_job_id() for _ in range(3)]
     finalizer_id = new_job_id()
@@ -374,7 +383,6 @@ async def test_atomic_arm_rollback_covers_finalizer_and_batch_row() -> None:
         await backend.enqueue_batch_atomic(
             iter(items),
             batch_id=bid,
-            queue="default",
             batch_row=batch_row,
             finalizer_args=finalizer,
         )

@@ -701,6 +701,7 @@ async def dispatch_one_job(
                 backend=backend,
                 capacity_cache=enqueuer.capacity_cache,
                 transaction_conn=transaction_conn,
+                idempotency_max_bytes=enqueuer.idempotency_max_bytes,
             )
         else:
             # Why registry-trust instead of isinstance: the loop-scope

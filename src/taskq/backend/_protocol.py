@@ -217,6 +217,14 @@ __all__ = [
 #     projection silently falls worker admission back to the historical
 #     label - the moved-actor queue-cap bypass, the same silent-misbehaviour
 #     class the bump rule covers.
+#     enqueue_batch_atomic gained the optional `connection` keyword and
+#     dropped the unused `queue` parameter (the batch row's queue comes
+#     from `batch_row.queue`): both are documented no-bump incompatibilities
+#     in the unreleased v3 contract. Because JobsClient passes
+#     `connection=connection` unconditionally (even when `None`), an older
+#     third-party backend passes the version-3 assertion and fails loudly
+#     with TypeError on its first managed client batch of any kind;
+#     TypeError is the only runtime signal.
 #     poll_job_events and latest_event_id added (required), the general
 #     job_events cursor. A pre-v3 implementation lacks both, so a consumer
 #     call raises AttributeError (loud, not silent). latest_event_id gained
@@ -1901,7 +1909,17 @@ class JobPage:
 
 @dataclass(frozen=True, slots=True)
 class BatchRow:
-    """Read-model of a ``taskq.batches`` row."""
+    """Read-model of a ``taskq.batches`` row.
+
+    ``expected_size`` is the batch's member count. A positive value is
+    authoritative: a sized batch states the count up front, which is what
+    lets :meth:`Backend.enqueue_batch_atomic` write the batch row (and its
+    finalizer) before the members. ``0`` is the STREAMING SENTINEL on the
+    input to that method: the member count is unknown until the iterable
+    drains, so the backend consumes the members first and writes the row with
+    the real count. A stored row normally carries the final count; an
+    intentionally-empty batch may legitimately store ``0``.
+    """
 
     id: UUID
     queue: str
@@ -2126,10 +2144,10 @@ class Backend(Protocol):
     writes if the actor raises.
 
     ``InMemoryBackend`` returns True, it has no real transaction
-    concept, so ``SubJobEnqueuer`` buffers ``EnqueueArgs`` and flushes on
-    actor success / discards on failure. A third-party ``Backend``
-    implementation that wants transactional simulation in tests can opt
-    in by overriding this to True.
+    concept, so ``SubJobEnqueuer`` buffers scalar and managed-batch
+    operations, flushing on actor success / discarding on failure. A
+    third-party ``Backend`` implementation that wants transactional
+    simulation in tests can opt in by overriding this to True.
     """
 
     supports_progress_stream: ClassVar[bool] = True
@@ -3208,11 +3226,32 @@ class Backend(Protocol):
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-    ) -> list[JobRow]: ...
+        connection: "ConnLike | None" = None,
+    ) -> list[JobRow]:
+        """Enqueue every item plus the optional batch row and finalizer in
+        one atomic scope, returning ``[*members, finalizer]``.
+
+        With *connection* the writes join the caller's transaction: a
+        backend that supports nested transactions (PostgreSQL savepoints)
+        must leave the caller's transaction usable after a refusal, and
+        must open a top-level transaction when the caller's connection is
+        bare. Without *connection* the backend owns the scope.
+
+        Each member's queue comes from its ``EnqueueArgs.queue`` and the
+        batch row's queue comes from ``batch_row.queue``.
+        ``batch_row.expected_size`` selects the write order. A positive
+        value is a sized batch: the finalizer, then the batch row, then the
+        members. ``0`` is the streaming sentinel (or there is no batch row):
+        the members are drained first and the row is written with the real
+        count. ``batch_row.finalizer_job_id`` records the finalizer row that
+        actually landed (an idempotency collision can return a different id
+        than the requested one). The finalizer is never stamped with
+        ``batch_id`` metadata.
+        """
+        ...
 
     async def create_batch(
         self,

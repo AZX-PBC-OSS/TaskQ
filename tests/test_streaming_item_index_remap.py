@@ -29,7 +29,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from taskq import actor
 from taskq.batch import EnqueueItem
@@ -118,7 +118,13 @@ async def test_nul_payload_on_later_chunk_names_stream_global_index() -> None:
 async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> None:
     """A payload that fails pydantic validation at stream position 4
     raises ``PayloadValidationError`` naming item 4, with the committed
-    prefix (items 0-3) durable - the pydantic arm of the same boundary."""
+    prefix (items 0-3) durable - the pydantic arm of the same boundary.
+
+    The class boundary is part of the contract: the raw
+    ``pydantic.ValidationError`` never escapes the chunked arm, because
+    payload validation now happens inside ``build_enqueue_args`` and raises
+    the sanitized, index-annotated error directly.
+    """
     backend = _make_backend()
     client = _make_client(backend)
 
@@ -127,10 +133,58 @@ async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> No
             payload: BaseModel = _ForeignPayload() if i == 4 else _TextPayload(text=f"value-{i}")
             yield EnqueueItem(actor_ref=_nul_target, payload=payload)  # type: ignore[arg-type]  # Why: the wrong-model instance is the defect under test - build_enqueue_args must reject it
 
-    with pytest.raises(PayloadValidationError, match=r"for item 4"):
+    with pytest.raises(PayloadValidationError, match=r"for item 4") as exc_info:
         await client.enqueue_batch_streaming(_stream(), chunk_size=2)
 
+    assert exc_info.value.item_index == 4
     assert _stored_for(backend, _nul_target.name) == 4
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["chunked", "atomic"])
+async def test_idempotency_failure_on_later_chunk_names_stream_global_index(
+    atomic: bool,
+) -> None:
+    """An invalid ``idempotency_key`` or ``idempotency_scope`` on a later
+    streaming chunk names its stream-global index on both chunked and atomic
+    arms."""
+    from taskq.batch_policy import AbortBatchAfter
+    from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
+
+    backend = _make_backend()
+    client = _make_client(backend)
+    oversized = "k" * (MAX_IDEMPOTENCY_KEY_BYTES + 1)
+    policy = AbortBatchAfter(1) if atomic else None
+
+    def _bad_key_stream() -> Iterable[EnqueueItem[None]]:
+        for i in range(6):
+            yield EnqueueItem(
+                actor_ref=_nul_target,
+                payload=_TextPayload(text=f"value-{i}"),
+                idempotency_key=oversized if i == 4 else f"ok-{i}",
+            )
+
+    with pytest.raises(ValueError, match=r"idempotency_key for item 4 must be at most"):
+        await client.enqueue_batch_streaming(_bad_key_stream(), chunk_size=2, failure_policy=policy)
+
+    assert _stored_for(backend, _nul_target.name) == (0 if atomic else 4)
+
+    backend_scope = _make_backend()
+    client_scope = _make_client(backend_scope)
+
+    def _bad_scope_stream() -> Iterable[EnqueueItem[None]]:
+        for i in range(6):
+            yield EnqueueItem(
+                actor_ref=_nul_target,
+                payload=_TextPayload(text=f"value-{i}"),
+                idempotency_key=f"ok-{i}",
+                idempotency_scope=oversized if i == 5 else "s",
+            )
+
+    with pytest.raises(ValueError, match=r"idempotency_scope for item 5 must be at most"):
+        await client_scope.enqueue_batch_streaming(
+            _bad_scope_stream(), chunk_size=2, failure_policy=policy
+        )
+    assert _stored_for(backend_scope, _nul_target.name) == (0 if atomic else 4)
 
 
 async def test_cap_refusal_on_later_chunk_names_stream_global_indices() -> None:
@@ -178,12 +232,15 @@ def test_boundary_registry_is_the_single_exhaustive_source() -> None:
     The membership is pinned exhaustively: adding a remappable per-item
     error type without registering it (the defect class this file guards
     - it would silently inherit chunk-local indices) or removing an
-    entry must change this assertion consciously.
+    entry must change this assertion consciously. Payload validation is
+    the deliberate absence: it raises the already-indexed
+    ``PayloadValidationError`` from the args build, so a raw
+    ``ValidationError`` must never reach this boundary (pinned
+    behaviourally above).
     """
     from taskq.client._jobs import _ITEM_ERROR_REMAPS, _REMAPPABLE_ITEM_ERROR_TYPES
 
     assert set(_ITEM_ERROR_REMAPS) == {
-        ValidationError,
         PayloadValidationError,
         BatchMaxPendingExceededError,
     }, "the registry must be the exhaustive list of remapped per-item error types"

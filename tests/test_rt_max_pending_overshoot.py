@@ -339,7 +339,6 @@ async def test_atomic_batch_enforces_cap_per_chunk(
         await backend.enqueue_batch_atomic(
             iter(args_list),
             batch_id=_batch_id(),
-            queue="default",
             batch_row=None,
             finalizer_args=None,
             chunk_size=2,

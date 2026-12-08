@@ -2300,7 +2300,7 @@ party who starts a login and captures the signed response for their own
 account could plant it on a cookie-less victim (login CSRF); and the
 same process-local pending-set requirement rejected every SAML login whose
 callback landed on a different admin replica or `uvicorn --workers N`
-process than the one that issued it (#239).
+process than the one that issued it.
 
 One policy fixes both: **the signed correlation cookie is the binding**;
 verifiable by every replica sharing `session_secret`, so cross-replica
@@ -2323,6 +2323,97 @@ fallback moved behind `TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK`, **default
 - Sticky sessions are **no longer required** for the default (cookie)
   path; multi-replica and `uvicorn --workers N` deployments can drop them
   for SAML logins.
+
+### `ctx.jobs.enqueue_batch()` returns `BatchHandle[R]`
+
+> **Unreleased.** Breaking for in-actor code that indexes the batch return value.
+
+`SubJobEnqueuer.enqueue_batch` — the in-actor `ctx.jobs.enqueue_batch()` — now
+returns a [`BatchHandle[R]`](jobs-clients.md#batchhandleresultt), the handle type
+the client's `enqueue_batch()` returns, instead of a bare
+`list[JobHandle[R]]`. It also accepts the client API's `failure_policy` and
+`finalizer` parameters, so the actor body's fan-out is the same operation as the
+client's, one call site down. `BatchHandle` is not subscriptable, so `batch[0]`
+raises `TypeError`; migrate to the typed accessors:
+
+```python no-exec — not executed: migration sketch, names bound at the reader's call site
+# Before: indexing the list return; batch[0].job_id was the FIRST ITEM'S OWN
+# job id, never the shared batch id.
+batch = await ctx.jobs.enqueue_batch(items)
+batch_id = batch[0].job_id
+first = batch[0]
+
+# After: the handle's typed accessors.
+batch = await ctx.jobs.enqueue_batch(items)
+batch_id = batch.batch_id  # shared id stamped into every item's metadata.batch_id
+first = batch.item_handles[0]  # one handle per item, in enqueue order
+finalizer = batch.finalizer_handle  # None unless finalizer= was given
+```
+
+`batch.job_handles` still holds one handle per item in enqueue order (with the
+finalizer's handle appended last when one was enqueued), and `batch.size` is the
+non-finalizer item count. Two contracts come with the unification: managed-batch
+arms (`failure_policy=` / `finalizer=`) are all-or-nothing and raise
+`BatchIdExistsError` on any existing batch row for the id, while the no-extras
+arms keep the historical partial-failure (`PartialBatchError`) and active-batch
+append behaviour. See [jobs-clients.md: the in-actor `SubJobEnqueuer`](jobs-clients.md#subjobenqueuer).
+
+Batch payload validation raises the wrapped, sanitized
+[`PayloadValidationError`](../api-reference/exceptions.md) everywhere the two
+surfaces meet, instead of pydantic's raw `ValidationError` (a `ValueError`
+subclass whose message embeds the rejected payload). On
+`ctx.jobs.enqueue_batch()` a malformed item or finalizer payload now raises the
+class the client's `enqueue_batch()` documents — non-retryable, naming the
+actor, details on `validation_errors`, no payload value in the message. On the
+client's `enqueue_batch()` / `enqueue_batch_streaming()` an invalid *finalizer*
+payload makes the same move (the raw class escaped there too), and the wrapped
+message no longer embeds pydantic's raw error text.
+
+Scalar `enqueue()` now makes the same move on every surface
+(`JobsClient.enqueue`, `TaskQ.enqueue`, `SubJobEnqueuer.enqueue`): a payload
+that fails `ref.payload_type` raises the sanitized `PayloadValidationError`
+instead of pydantic's raw `ValidationError`, so the rejected value can no
+longer become the persisted `error_message` / `error_traceback`.
+`render_exception` / `safe_str` also strip `input_value` from any
+`ValidationError` reachable through a cause/context chain or an
+`ExceptionGroup`, while appending input-free field diagnostics
+(`loc`/`type`/`msg`). Idempotency-key abuse stays a plain `ValueError` on
+every arm. Migrate payload-validation `except pydantic.ValidationError` /
+`except ValueError` guards to `except taskq.exceptions.PayloadValidationError`,
+and keep your `ValueError` handler alongside it for all remaining
+argument-validation failures (empty or oversized batches, idempotency-key
+validation, naive `scheduled_at` or `schedule_to_close`, non-positive
+`start_to_close` or `heartbeat_timeout`, negative `result_ttl` or retry
+time-budget intervals, out-of-range `priority`, invalid tags, and invalid queue
+names).
+
+### Caller-connection managed batches are now atomic
+
+> **Unreleased.** Breaking for callers that matched
+> `BatchMaxPendingExceededError` or read its partial-admission fields.
+
+`JobsClient.enqueue_batch()` / `enqueue_batch_streaming()` with
+`failure_policy=` or `finalizer=` and a caller-owned `connection=` now write the
+whole unit inside `Backend.enqueue_batch_atomic`, the same atomic scope the
+no-connection path already used. On PostgreSQL the writes join the caller's
+transaction as a nested `SAVEPOINT`; `InMemoryBackend` applies its compensating
+rollback. Two contract changes follow:
+
+- A cap refusal on a caller-connection managed batch raises the plain
+  `MaxPendingExceededError` with nothing committed, not
+  `BatchMaxPendingExceededError`. The partition error's `refusals`,
+  `refused_indices` and `admitted_count` fields are gone from this path (they
+  remain for plain batches). Migrate `except BatchMaxPendingExceededError`
+  handlers on managed batches to `except MaxPendingExceededError` and retry the
+  whole batch after shedding capacity, or give the items `idempotency_key`s.
+- The atomic arm resolves each actor's `max_pending` limit once at call entry
+  from the capacity snapshot rather than re-reading it per chunk. Live
+  `pending + scheduled` counts are still enforced per chunk by the backend;
+  plain streams without extras keep per-chunk limit resolution.
+
+The previous behaviour wrote the finalizer and `batches` row as separate
+statements before the member insert, so a refusal stranded both on the caller's
+connection. Nothing is left behind now.
 
 ---
 

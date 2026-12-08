@@ -24,11 +24,24 @@ from taskq.backend import (
     JobRow,
 )
 from taskq.backend._cancel_bulk import _cancel_where
-from taskq.backend._protocol import ErrorInfo, EventRow, IdentityKey, JobId, JobSortField, JobStatus
+from taskq.backend._protocol import (
+    BatchRow,
+    ErrorInfo,
+    EventRow,
+    IdentityKey,
+    JobId,
+    JobSortField,
+    JobStatus,
+)
 from taskq.backend._reads import _list_jobs
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import MIN_DEFERRAL_INTERVAL
-from taskq.exceptions import BatchMaxPendingExceededError, DuplicateIdempotencyKeyError
+from taskq.exceptions import (
+    BatchIdExistsError,
+    BatchMaxPendingExceededError,
+    DuplicateIdempotencyKeyError,
+    MaxPendingExceededError,
+)
 from taskq.testing.in_memory import InMemoryBackend, encode_cursor
 
 # The harness exercises PG via backend_pair; PG branch must be opt-in.
@@ -481,9 +494,280 @@ async def test_enqueue_batch_fast_partitions_cap_admission_per_actor(
     assert counts == {healthy: 2, capped: 1}
 
 
+# ── atomic batch write-order parity ─────────────────────────────
+
+
+def _atomic_args(
+    actor: str,
+    *,
+    value: int = 1,
+    max_pending: int | None = None,
+    idempotency_key: str | None = None,
+) -> EnqueueArgs:
+    return EnqueueArgs(
+        id=new_job_id(),
+        actor=actor,
+        queue="default",
+        payload={"value": value},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+        priority=0,
+        max_pending=max_pending,
+        idempotency_key=idempotency_key,
+    )
+
+
+def _atomic_batch_row(
+    batch_id: UUID,
+    *,
+    expected_size: int,
+    failure_threshold: int | None = None,
+    finalizer_job_id: UUID | None = None,
+) -> BatchRow:
+    return BatchRow(
+        id=batch_id,
+        queue="default",
+        status="active",
+        expected_size=expected_size,
+        consecutive_failures=0,
+        failure_threshold=failure_threshold,
+        finalizer_job_id=finalizer_job_id,
+        originating_actor=None,
+        created_at=_START,
+        completed_at=None,
+        metadata={},
+    )
+
+
+async def test_atomic_sized_batch_write_order_and_duplicate_rollback(
+    backend_pair: Backend,
+) -> None:
+    """The sized atomic plan is identical on both backends: finalizer ->
+    batch row -> members, ``batch_id`` stamped on members only, return shape
+    ``[*members, finalizer]``. A duplicate ``batch_id`` raises
+    ``BatchIdExistsError`` and leaves the pre-existing batch and its members
+    untouched."""
+    member = "atomic_eq_sized_member"
+    finalizer = "atomic_eq_sized_finalizer"
+    batch_id = new_uuid()
+    finalizer_args = _atomic_args(finalizer, value=99)
+
+    rows = await backend_pair.enqueue_batch_atomic(
+        [_atomic_args(member, value=1)],
+        batch_id=batch_id,
+        batch_row=_atomic_batch_row(batch_id, expected_size=1, failure_threshold=2),
+        finalizer_args=finalizer_args,
+    )
+
+    assert [row.actor for row in rows] == [member, finalizer], (
+        "the return shape is [*members, finalizer] on both backends"
+    )
+    assert rows[0].metadata.get("batch_id") == str(batch_id)
+    assert "batch_id" not in rows[1].metadata, "the finalizer is never stamped"
+    row = await backend_pair.get_batch(batch_id)
+    assert row is not None
+    assert row.expected_size == 1
+    assert row.finalizer_job_id == finalizer_args.id
+
+    # Retrying the id refuses before the second call writes anything.
+    with pytest.raises(BatchIdExistsError):
+        await backend_pair.enqueue_batch_atomic(
+            [_atomic_args(member, value=2), _atomic_args(member, value=3)],
+            batch_id=batch_id,
+            batch_row=_atomic_batch_row(batch_id, expected_size=2, failure_threshold=2),
+            finalizer_args=_atomic_args(finalizer, value=98),
+        )
+
+    assert await backend_pair.count_pending_jobs([member, finalizer]) == {
+        member: 1,
+        finalizer: 1,
+    }, "the rolled-back retry must leave no finalizer or member rows"
+    row = await backend_pair.get_batch(batch_id)
+    assert row is not None and row.expected_size == 1, (
+        "the pre-existing batches row must survive the refused retry"
+    )
+
+
+async def test_atomic_streaming_batch_computes_size_and_refuses_terminal_id(
+    backend_pair: Backend,
+) -> None:
+    """The streaming plan (``expected_size=0`` sentinel) drains members in
+    chunks, writes the finalizer last, then the batch row with the real
+    count. A pre-existing TERMINAL batch id refuses the call and rolls back
+    every chunk and the finalizer on both backends."""
+    member = "atomic_eq_stream_member"
+    finalizer = "atomic_eq_stream_finalizer"
+
+    # A completed (terminal) batch row for the reused id: no members, so
+    # complete_batch marks it complete.
+    existing_id = new_uuid()
+    await backend_pair.create_batch(existing_id, "default", 0, None, None, None)
+    await backend_pair.complete_batch(existing_id)
+    existing = await backend_pair.get_batch(existing_id)
+    assert existing is not None and existing.status == "complete"
+
+    items = [_atomic_args(member, value=i) for i in range(5)]
+    finalizer_args = _atomic_args(finalizer, value=99)
+    with pytest.raises(BatchIdExistsError):
+        await backend_pair.enqueue_batch_atomic(
+            iter(items),
+            batch_id=existing_id,
+            batch_row=_atomic_batch_row(existing_id, expected_size=0),
+            finalizer_args=finalizer_args,
+            chunk_size=2,
+        )
+
+    leaked = await backend_pair.count_pending_jobs([member, finalizer])
+    assert leaked.get(member, 0) == 0 and leaked.get(finalizer, 0) == 0, (
+        "a terminal batch id must roll back every streamed chunk and the finalizer"
+    )
+
+    # The happy path: the same streaming plan writes the real computed size.
+    batch_id = new_uuid()
+    rows = await backend_pair.enqueue_batch_atomic(
+        iter([_atomic_args(member, value=i) for i in range(5)]),
+        batch_id=batch_id,
+        batch_row=_atomic_batch_row(batch_id, expected_size=0),
+        finalizer_args=finalizer_args,
+        chunk_size=2,
+    )
+    assert [row.actor for row in rows] == [member] * 5 + [finalizer]
+    row = await backend_pair.get_batch(batch_id)
+    assert row is not None
+    assert row.expected_size == 5, "the streaming arm computes the real member count"
+    assert row.finalizer_job_id == finalizer_args.id
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["sized", "streaming"])
+async def test_atomic_finalizer_idempotency_links_the_existing_row(
+    backend_pair: Backend, streaming: bool
+) -> None:
+    """The batch row's ``finalizer_job_id`` names the row the finalizer INSERT
+    actually returned on both backends: an idempotency collision links the
+    stored holder, and the stored row is not retro-stamped with
+    ``batch_id``."""
+    member = "atomic_eq_idem_member"
+    holder_actor = "atomic_eq_idem_finalizer"
+    holder = await backend_pair.enqueue(
+        _atomic_args(holder_actor, value=7, idempotency_key="atomic-eq-fin-key")
+    )
+    batch_id = new_uuid()
+    finalizer_args = _atomic_args(holder_actor, value=8, idempotency_key="atomic-eq-fin-key")
+
+    rows = await backend_pair.enqueue_batch_atomic(
+        iter([_atomic_args(member, value=1)]),
+        batch_id=batch_id,
+        batch_row=_atomic_batch_row(batch_id, expected_size=0 if streaming else 1),
+        finalizer_args=finalizer_args,
+        chunk_size=1,
+    )
+
+    assert rows[-1].id == holder.id, "the finalizer handle carries the stored holder id"
+    row = await backend_pair.get_batch(batch_id)
+    assert row is not None
+    assert row.finalizer_job_id == holder.id, (
+        "the batch row must link the row that actually landed, not the "
+        "never-inserted finalizer args id"
+    )
+    stored = await backend_pair.get(holder.id)
+    assert stored is not None
+    assert "batch_id" not in stored.metadata, (
+        "the collided holder must not be retro-stamped with batch_id"
+    )
+
+
+async def test_atomic_cap_refusal_rolls_back_members_and_finalizer(
+    backend_pair: Backend,
+) -> None:
+    """A cap refusal aborts the whole atomic batch on both backends: plain
+    ``MaxPendingExceededError``, zero member rows, zero finalizers, and no
+    batch row - for an over-cap member (sized order) and an over-cap
+    finalizer (streaming order, after the members were written)."""
+    capped_member = "atomic_eq_cap_member"
+    capped_finalizer = "atomic_eq_cap_finalizer"
+    healthy = "atomic_eq_cap_healthy"
+
+    # Over-cap MEMBER: seed the cap, then a sized batch refuses.
+    await backend_pair.enqueue(_atomic_args(capped_member, max_pending=1))
+    member_batch = new_uuid()
+    with pytest.raises(MaxPendingExceededError):
+        await backend_pair.enqueue_batch_atomic(
+            [
+                _atomic_args(capped_member, value=1, max_pending=1),
+                _atomic_args(capped_member, value=2, max_pending=1),
+            ],
+            batch_id=member_batch,
+            batch_row=_atomic_batch_row(member_batch, expected_size=2, failure_threshold=2),
+            finalizer_args=_atomic_args(healthy, value=99),
+        )
+    assert await backend_pair.get_batch(member_batch) is None
+    cap_counts = await backend_pair.count_pending_jobs([healthy, capped_member])
+    assert cap_counts.get(healthy, 0) == 0, (
+        "the sized refusal must discard the finalizer written ahead of the members"
+    )
+    assert cap_counts.get(capped_member, 0) == 1, "only the seed remains for the capped actor"
+
+    # Over-cap FINALIZER on the streaming order: members are written first,
+    # then the finalizer refuses and the whole unit rolls back.
+    await backend_pair.enqueue(_atomic_args(capped_finalizer, max_pending=1))
+    stream_batch = new_uuid()
+    with pytest.raises(MaxPendingExceededError):
+        await backend_pair.enqueue_batch_atomic(
+            iter([_atomic_args(healthy, value=i) for i in range(4)]),
+            batch_id=stream_batch,
+            batch_row=_atomic_batch_row(stream_batch, expected_size=0),
+            finalizer_args=_atomic_args(capped_finalizer, value=99, max_pending=1),
+            chunk_size=2,
+        )
+    assert await backend_pair.get_batch(stream_batch) is None
+    stream_counts = await backend_pair.count_pending_jobs([healthy, capped_finalizer])
+    assert stream_counts.get(healthy, 0) == 0, (
+        "the streaming finalizer refusal must roll back the written member prefix"
+    )
+    assert stream_counts.get(capped_finalizer, 0) == 1, "only the finalizer seed remains"
+
+
+@pytest.mark.parametrize("threshold", [0, -1], ids=["zero", "negative"])
+async def test_batch_creation_enforces_failure_threshold_floor(
+    backend_pair: Backend,
+    threshold: int,
+) -> None:
+    """Both ``create_batch`` and ``enqueue_batch_atomic`` reject
+    ``failure_threshold < 1`` with ``ValueError`` on both backends, matching
+    the ``batches`` table ``CHECK (failure_threshold >= 1)`` invariant and
+    rolling back any member or finalizer writes on the atomic seam."""
+    member = "atomic_eq_threshold_member"
+    finalizer = "atomic_eq_threshold_finalizer"
+
+    direct_batch_id = new_uuid()
+    with pytest.raises(ValueError, match="failure_threshold must be >= 1"):
+        await backend_pair.create_batch(
+            direct_batch_id,
+            "default",
+            1,
+            threshold,
+            None,
+            None,
+        )
+    assert await backend_pair.get_batch(direct_batch_id) is None
+
+    atomic_batch_id = new_uuid()
+    with pytest.raises(ValueError, match="failure_threshold must be >= 1"):
+        await backend_pair.enqueue_batch_atomic(
+            [_atomic_args(member, value=1)],
+            batch_id=atomic_batch_id,
+            batch_row=_atomic_batch_row(
+                atomic_batch_id, expected_size=1, failure_threshold=threshold
+            ),
+            finalizer_args=_atomic_args(finalizer, value=99),
+        )
+    assert await backend_pair.get_batch(atomic_batch_id) is None
+    counts = await backend_pair.count_pending_jobs([member, finalizer])
+    assert counts.get(member, 0) == 0 and counts.get(finalizer, 0) == 0
+
+
 # ── write_attempt / get_attempts round-trip ─────────────────────
-
-
 async def test_write_attempt_get_attempts_roundtrip(backend_pair: Backend) -> None:
     """enqueue, simulate dispatch, write two AttemptRows.
     Assert get_attempts returns them in attempt order with correct fields.

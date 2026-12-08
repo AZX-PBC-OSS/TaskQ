@@ -1182,13 +1182,14 @@ class ActorNotFoundError(ActorDeregistrationError):
 
 
 class PartialBatchError(TaskQError):
-    """Raised when an autonomous enqueue_batch partially fails.
+    """Raised when a no-extras ``SubJobEnqueuer.enqueue_batch`` partially fails.
 
-    Items enqueued before the first failure are committed; remaining
-    items are not inserted.  ``succeeded_count`` is the number of items
-    that were successfully enqueued.  ``failed_items`` maps the index
-    of each failed item to its exception.  ``total`` is the original
-    batch size.
+    The autonomous arm attempts every item independently; every successful
+    item is committed, including items after a failure. The caller-connection
+    arm converts a per-actor ``max_pending`` partition refusal to this error
+    after inserting the within-cap actors' items. ``succeeded_count`` is the
+    number of items successfully enqueued, ``failed_items`` contains
+    ``(index, exception)`` pairs, and ``total`` is the original batch size.
     """
 
     def __init__(
@@ -1532,11 +1533,12 @@ class ConcurrentConnectionError(TaskQError):
 
 
 class SubEnqueueError(TaskQError):
-    """Raised by flush_buffer() when one or more buffered sub-job enqueues fail after parent commit.
+    """Raised by flush_buffer() when one or more buffered sub-jobs or managed batches fail to enqueue after parent commit.
 
     ``failed_items`` carries each failed ``EnqueueArgs`` and the exception
-    that caused the enqueue to fail.  The parent job has already been
-    marked succeeded, this exception signals that child jobs were lost.
+    that caused the enqueue to fail (a failed managed batch reports each of
+    its members and its finalizer). The parent job has already been marked
+    succeeded; this exception signals that child jobs were lost.
     """
 
     def __init__(
@@ -1621,9 +1623,11 @@ class BatchIdExistsError(TaskQError):
     fallback) targets a batch row that already reached a terminal status:
     a terminal batch must not gain a member, every counter write guards
     ``status = 'active'`` so its failure policy would be dead and the
-    stale-batch sweep (active rows only) could never reconcile. An ACTIVE
-    row keeps accepting appends (resumption). Appending is a backend-level
-    rule, so both backends refuse it the same way.
+    stale-batch sweep (active rows only) could never reconcile. Plain appends
+    to an ACTIVE row keep succeeding (resumption), while managed batch
+    creation (``failure_policy`` / ``finalizer``) refuses any existing row,
+    active or terminal. Terminal-batch append refusal is a backend-level
+    rule, so both backends enforce it identically.
 
     The original ``asyncpg.UniqueViolationError`` (PG) is chained via
     ``__cause__`` when available.

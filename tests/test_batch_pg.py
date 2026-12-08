@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -18,7 +19,8 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._protocol import BatchFilter, EnqueueArgs
+from taskq.backend._protocol import BatchFilter, BatchRow, EnqueueArgs
+from taskq.exceptions import BatchIdExistsError, MaxPendingExceededError, SingletonCollisionError
 from taskq.testing.fixtures import JobsApp
 from taskq.testing.jobs import make_enqueue_args
 
@@ -515,6 +517,282 @@ class TestPostgresPruneOldBatches:
         assert row is not None
 
 
+# ── enqueue_batch_atomic on a caller connection ──────────────────
+
+
+def _batch_row_for(batch_id: UUID, *, expected_size: int) -> BatchRow:
+    """The caller-carried batch row ``JobsClient.enqueue_batch`` builds."""
+    return BatchRow(
+        id=batch_id,
+        queue="default",
+        status="active",
+        expected_size=expected_size,
+        consecutive_failures=0,
+        failure_threshold=None,
+        finalizer_job_id=None,
+        originating_actor=None,
+        created_at=datetime.now(UTC),
+        completed_at=None,
+        metadata={},
+    )
+
+
+async def _count_batch_members(conn: _Conn, schema: str, batch_id: UUID) -> int:
+    value: int = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608  # Why: schema is a validated test identifier, not user input
+        json.dumps({"batch_id": str(batch_id)}),
+    )
+    return value
+
+
+async def _count_actor_jobs(conn: _Conn, schema: str, actor: str) -> int:
+    value: int = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',  # noqa: S608  # Why: same
+        actor,
+    )
+    return value
+
+
+class TestPostgresEnqueueBatchAtomicCallerConnection:
+    """``enqueue_batch_atomic(..., connection=...)`` joins the caller's scope.
+
+    ``async with connection.transaction()`` is a nested ``SAVEPOINT`` inside
+    an open caller transaction and a real transaction on a bare caller
+    connection, so the caller decides durability while a refusal here only
+    ever costs this call's own rows.
+    """
+
+    async def test_outer_transaction_rollback_discards_the_whole_batch(
+        self, jobs_app: JobsApp
+    ) -> None:
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        schema = deps.settings.schema_name
+        bid = new_uuid()
+        items = [make_enqueue_args(actor="atomic_member", queue="default") for _ in range(2)]
+        finalizer = make_enqueue_args(actor="atomic_finalizer", queue="default")
+
+        async with deps.worker_pool.acquire() as conn:
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                rows = await backend.enqueue_batch_atomic(
+                    items,
+                    batch_id=bid,
+                    batch_row=_batch_row_for(bid, expected_size=2),
+                    finalizer_args=finalizer,
+                    connection=conn,
+                )
+                # Sized batches write finalizer first but still RETURN
+                # members first: the positional contract JobsClient slices.
+                assert [row.id for row in rows] == [item.id for item in items] + [finalizer.id]
+                assert await _count_batch_members(conn, schema, bid) == 2
+                assert await _count_actor_jobs(conn, schema, "atomic_finalizer") == 1
+            finally:
+                # The writes joined this transaction, so discarding it must
+                # discard every one of them.
+                await tx.rollback()
+
+        async with deps.worker_pool.acquire() as conn:
+            assert await _count_batch_members(conn, schema, bid) == 0
+            assert await _count_actor_jobs(conn, schema, "atomic_finalizer") == 0
+        assert await backend.get_batch(bid) is None
+
+    async def test_outer_transaction_commit_persists_the_whole_batch(
+        self, jobs_app: JobsApp
+    ) -> None:
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        schema = deps.settings.schema_name
+        bid = new_uuid()
+        items = [make_enqueue_args(actor="atomic_member", queue="default") for _ in range(2)]
+        finalizer = make_enqueue_args(actor="atomic_finalizer", queue="default")
+
+        async with deps.worker_pool.acquire() as conn, conn.transaction():
+            await backend.enqueue_batch_atomic(
+                items,
+                batch_id=bid,
+                batch_row=_batch_row_for(bid, expected_size=2),
+                finalizer_args=finalizer,
+                connection=conn,
+            )
+            # Visible on the caller's own connection before its commit: the
+            # writes joined this transaction rather than committing themselves.
+            assert await _count_batch_members(conn, schema, bid) == 2
+            assert await _count_actor_jobs(conn, schema, "atomic_finalizer") == 1
+
+        batch = await backend.get_batch(bid)
+        assert batch is not None
+        assert batch.expected_size == 2
+        assert batch.finalizer_job_id == finalizer.id
+        async with deps.worker_pool.acquire() as conn:
+            assert await _count_batch_members(conn, schema, bid) == 2
+            assert await _count_actor_jobs(conn, schema, "atomic_finalizer") == 1
+            # The finalizer is deliberately unstamped, so the batch's member
+            # count never counts it as its own child.
+            finalizer_row = await conn.fetchrow(
+                f'SELECT metadata FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: same
+                finalizer.id,
+            )
+            assert finalizer_row is not None
+            assert json.loads(finalizer_row["metadata"]).get("batch_id") is None
+
+    async def test_duplicate_batch_id_refuses_before_member_cap_admission(
+        self, jobs_app: JobsApp
+    ) -> None:
+        """A sized batch's duplicate ``batch_id`` must win over a member that
+        would fail ``max_pending`` admission.
+
+        The sized write order (finalizer, batch row, members) is what makes
+        the refusal ``BatchIdExistsError``: with members first, the capped
+        member chunk would refuse first and report ``MaxPendingExceededError``.
+        """
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        schema = deps.settings.schema_name
+        bid = new_uuid()
+        await backend.create_batch(bid, "default", 1, None, None, None)
+
+        # Fill the member actor's cap so a member chunk would refuse.
+        await backend.enqueue(make_enqueue_args(actor="atomic_capped_member", queue="default"))
+        items = [
+            replace(make_enqueue_args(actor="atomic_capped_member", queue="default"), max_pending=1)
+            for _ in range(2)
+        ]
+        after_refusal = make_enqueue_args(actor="atomic_after_refusal", queue="default")
+
+        async with deps.worker_pool.acquire() as conn, conn.transaction():
+            # The cap is genuinely armed: the same members under a fresh
+            # batch_id refuse on admission, which is exactly the refusal the
+            # duplicate batch_id has to pre-empt.
+            armed_bid = new_uuid()
+            with pytest.raises(MaxPendingExceededError):
+                await backend.enqueue_batch_atomic(
+                    items,
+                    batch_id=armed_bid,
+                    batch_row=_batch_row_for(armed_bid, expected_size=2),
+                    finalizer_args=None,
+                    connection=conn,
+                )
+            with pytest.raises(BatchIdExistsError) as exc_info:
+                await backend.enqueue_batch_atomic(
+                    items,
+                    batch_id=bid,
+                    batch_row=_batch_row_for(bid, expected_size=2),
+                    finalizer_args=None,
+                    connection=conn,
+                )
+            assert exc_info.value.reason == "exists"
+            # The nested savepoint rolled back, so the caller's own
+            # transaction still takes writes and its commit lands.
+            await backend.enqueue_with_conn(conn, after_refusal)
+
+        assert await backend.get(after_refusal.id) is not None
+        async with deps.worker_pool.acquire() as conn:
+            assert await _count_batch_members(conn, schema, bid) == 0, (
+                "the refused call's member chunks must never have inserted"
+            )
+            assert await _count_batch_members(conn, schema, armed_bid) == 0
+        batch = await backend.get_batch(bid)
+        assert batch is not None and batch.expected_size == 1, (
+            "the pre-existing batch row must be untouched by the refused call"
+        )
+        assert await backend.get_batch(armed_bid) is None
+
+    async def test_bare_supplied_connection_commits_on_its_own(self, jobs_app: JobsApp) -> None:
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        schema = deps.settings.schema_name
+        bid = new_uuid()
+        items = [make_enqueue_args(actor="atomic_member", queue="default")]
+
+        async with deps.worker_pool.acquire() as conn:
+            assert not conn.is_in_transaction(), "the call must own the top-level transaction"
+            await backend.enqueue_batch_atomic(
+                items,
+                batch_id=bid,
+                batch_row=_batch_row_for(bid, expected_size=1),
+                finalizer_args=None,
+                connection=conn,
+            )
+            # The call opened and committed its own transaction, so it must
+            # hand the connection back outside one: left open, every later
+            # statement on this connection would ride an invisible transaction.
+            assert not conn.is_in_transaction(), (
+                "the atomic call must close the transaction it opened on a bare connection"
+            )
+
+        assert await backend.get_batch(bid) is not None
+        async with deps.worker_pool.acquire() as conn:
+            assert await _count_batch_members(conn, schema, bid) == 1
+
+    async def test_keyed_hit_inside_the_savepoint_leaves_the_holder_intact(
+        self, jobs_app: JobsApp
+    ) -> None:
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        bid = new_uuid()
+        holder = await backend.enqueue(
+            make_enqueue_args(actor="atomic_keyed", queue="default", idempotency_key="atomic-key")
+        )
+        keyed = make_enqueue_args(
+            actor="atomic_keyed", queue="default", idempotency_key="atomic-key"
+        )
+        fresh = make_enqueue_args(actor="atomic_fresh", queue="default")
+
+        async with deps.worker_pool.acquire() as conn:
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                rows = await backend.enqueue_batch_atomic(
+                    [keyed, fresh],
+                    batch_id=bid,
+                    batch_row=_batch_row_for(bid, expected_size=2),
+                    finalizer_args=None,
+                    connection=conn,
+                )
+                assert rows[0].id == holder.id, "a keyed hit must report the stored holder"
+                assert rows[1].id == fresh.id
+            finally:
+                await tx.rollback()
+
+        assert await backend.get(holder.id) is not None
+        assert await backend.get(fresh.id) is None
+        assert await backend.get_batch(bid) is None
+
+    async def test_singleton_collision_inside_the_savepoint_leaves_outer_tx_usable(
+        self, jobs_app: JobsApp
+    ) -> None:
+        deps = jobs_app.deps
+        backend = jobs_app.backend
+        bid = new_uuid()
+        blocker = await backend.enqueue(
+            make_enqueue_args(
+                actor="atomic_singleton", queue="default", metadata={"singleton": True}
+            )
+        )
+        colliding = make_enqueue_args(
+            actor="atomic_singleton", queue="default", metadata={"singleton": True}
+        )
+        after_refusal = make_enqueue_args(actor="atomic_after_singleton", queue="default")
+
+        async with deps.worker_pool.acquire() as conn, conn.transaction():
+            with pytest.raises(SingletonCollisionError):
+                await backend.enqueue_batch_atomic(
+                    [colliding],
+                    batch_id=bid,
+                    batch_row=_batch_row_for(bid, expected_size=1),
+                    finalizer_args=None,
+                    connection=conn,
+                )
+            await backend.enqueue_with_conn(conn, after_refusal)
+
+        assert await backend.get(after_refusal.id) is not None
+        assert await backend.get(colliding.id) is None
+        assert await backend.get(blocker.id) is not None
+        assert await backend.get_batch(bid) is None
+
+
 # ── enqueue_batch_atomic rollback ────────────────────────────────
 
 
@@ -536,7 +814,6 @@ class TestPostgresEnqueueBatchAtomicRollback:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=bid,
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
             )

@@ -1,11 +1,14 @@
-"""Pure helper for constructing EnqueueArgs from caller-facing parameters.
+"""Pure helpers for turning caller-facing parameters into enqueue rows.
 
-Extracted from :meth:`JobsClient.enqueue` so that both ``JobsClient`` and
-the future ``SubJobEnqueuer`` share the same validation and argument-assembly
-logic. The helper is pure: no I/O, no global state.
-Neither helper takes a clock: "immediate" is expressed as
+Extracted from :meth:`JobsClient.enqueue` and
+:meth:`JobsClient.enqueue_batch` so that ``JobsClient`` and
+``SubJobEnqueuer`` share the same validation and argument-assembly
+logic. Everything here is pure: no I/O, no global state, no awaits.
+Nothing reads a clock: "immediate" is expressed as
 ``scheduled_at=None`` and the backend's server stamps it and decides the
 status, so there is no app-clock value to inject (single clock arbiter).
+The one builder that needs a timestamp — the ``batches`` row a batch with
+extras carries — takes ``created_at`` from its caller.
 """
 
 import contextlib
@@ -13,6 +16,7 @@ import inspect
 import re
 import warnings
 from collections.abc import Generator, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import FrameType
 from typing import TYPE_CHECKING, Any
@@ -24,8 +28,10 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
+from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
+    BatchRow,
     EnqueueArgs,
     IdempotencyKey,
     IdentityKey,
@@ -43,10 +49,15 @@ from taskq.retry import time_budget_as_interval
 
 if TYPE_CHECKING:
     from taskq.batch import EnqueueItem
+    from taskq.batch_policy import BatchFailurePolicy
 
 __all__ = [
     "UniqueForNoIdentityWarner",
+    "apply_max_pending_overrides",
+    "build_batch_args",
     "build_enqueue_args",
+    "build_extras_batch_row",
+    "build_finalizer_args",
     "enqueue_span",
     "validate_idempotency",
 ]
@@ -155,10 +166,10 @@ def validate_idempotency(
 ) -> None:
     """Validate an idempotency key/scope pair, raising ValueError on abuse.
 
-    The single definition of the bound: ``build_enqueue_args`` and
-    ``JobsClient.enqueue_batch``'s pre-flight both call this, rather than
-    carrying their own copy of the limit (they did, and it was a 256 in two
-    files with no comment in either).
+    The single definition of the bound: ``build_enqueue_args`` calls this for
+    every scalar and batch enqueue, rather than the callers carrying their own
+    copy of the limit (they did, and it was a 256 in two files with no comment
+    in either).
 
     *max_bytes* is measured on the UTF-8 encoding, not on ``len(str)``: the
     pair is covered by the composite unique index
@@ -241,6 +252,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     stamp_batch_id: str | None = None,
     parent_id: JobId | None = None,
+    item_index: int | None = None,
 ) -> EnqueueArgs:
     """Validate inputs and construct :class:`EnqueueArgs`.
 
@@ -248,12 +260,31 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     docstring): ``scheduled_at`` passes through as ``None`` when the caller
     wants "immediate", and the backend's server stamps and decides it.
 
+    Payload validation runs **first**, through
+    :func:`~taskq._validation.validate_actor_payload` (the one sanitized
+    boundary), and the validated model is what gets serialized. That keeps
+    the scalar and batch surfaces on the same fail-at-the-door contract
+    (``PayloadValidationError``, never pydantic's raw ``ValidationError``
+    with its embedded ``input_value``) and removes the redundant
+    pre-validation passes batch callers used to run around this builder.
+    ``item_index`` threads a batch item's caller-global coordinate into the
+    raised error; ``None`` keeps the scalar wording.
+
     ``unique_for`` and ``unique_states`` default to ``None`` so the
     caller can pass actor-declared values (``ref.unique_for``,
     ``ref.unique_states``) or per-call overrides. When ``None``,
     the actor-declared values from ``ref`` are used.
     """
-    validate_idempotency(idempotency_key, idempotency_scope, idempotency_max_bytes)
+    validated_payload = validate_actor_payload(
+        ref.payload_type, payload, actor=ref.name, item_index=item_index
+    )
+
+    validate_idempotency(
+        idempotency_key,
+        idempotency_scope,
+        idempotency_max_bytes,
+        where=f" for item {item_index}" if item_index is not None else "",
+    )
 
     if start_to_close is not None and start_to_close <= timedelta(0):
         raise ValueError(f"start_to_close must be > 0, got {start_to_close!r}")
@@ -290,7 +321,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
             f"non-negative, got {budget_interval!r}"
         )
 
-    payload_dict = ref.payload_type.model_validate(payload).model_dump(mode="json")
+    payload_dict = validated_payload.model_dump(mode="json")
     metadata_dict: dict[str, object] = dict(metadata) if metadata is not None else {}
     # Security boundary: "batch_id" is a reserved key injected by the library
     # during batch enqueue. Strip any caller-supplied value to prevent a
@@ -404,20 +435,34 @@ def build_batch_args(
     *,
     max_pending_by_actor: Mapping[str, int | None] | None = None,
     parent_id: "JobId | None" = None,
+    idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
+    item_index_base: int | None = 0,
 ) -> list[EnqueueArgs]:
     """Build EnqueueArgs for every item in a batch, merging ``batch_id`` into metadata.
 
     Shared by :class:`~taskq.client.JobsClient` and
     :class:`~taskq.client.SubJobEnqueuer` to avoid duplicating the
-    metadata-merge + ``build_enqueue_args`` loop.
+    metadata-merge + ``build_enqueue_args`` loop. Each item's payload is
+    validated exactly once, by ``build_enqueue_args``.
 
     ``max_pending_by_actor`` optionally carries the caller-resolved
     *effective* ``max_pending`` per actor name (operator-owned stored
     value when set, else the ``@actor(...)`` literal, see
-    :class:`taskq.client._capacity.ActorCapacityCache`). Pass it so the
-    per-item args enforce the same limit the caller's aggregated check
-    just admitted; when omitted, each actor's literal is used, exactly
-    as before.
+    :class:`taskq.client._capacity.ActorCapacityCache`). Pass it when the
+    caller has the caps in hand *before* building; a caller that builds
+    first and resolves caps afterwards applies them with
+    :func:`apply_max_pending_overrides` instead. When omitted, each
+    actor's literal is used, exactly as before.
+
+    ``idempotency_max_bytes`` forwards the configured key bound
+    (``TASKQ_IDEMPOTENCY_KEY_MAX_BYTES``) into every item's validation, so
+    the batch arms enforce the same limit the scalar arm does.
+
+    ``item_index_base`` is the caller-global coordinate of ``items[0]``
+    (``0`` for materialized batches, the committed prefix for streaming
+    chunks), so a payload failure names the failing item's position in
+    the caller's batch or stream. Pass ``None`` only when no item
+    coordinate applies.
 
     ``parent_id`` is the fan-out ledger stamp: the caller read
     the ambient parent context once per call and passed it here, every
@@ -426,7 +471,7 @@ def build_batch_args(
     """
     args_list: list[EnqueueArgs] = []
     batch_id_str = str(batch_id)
-    for item in items:
+    for i, item in enumerate(items):
         item_max_pending = (
             max_pending_by_actor.get(item.actor_ref.name)
             if max_pending_by_actor is not None
@@ -445,6 +490,8 @@ def build_batch_args(
             start_to_close=item.start_to_close,
             max_pending=item_max_pending,
             tags=item.tags,
+            idempotency_max_bytes=idempotency_max_bytes,
+            item_index=item_index_base + i if item_index_base is not None else None,
             # The strip-then-stamp boundary runs inside
             # build_enqueue_args: any batch_id on item.metadata is stripped
             # before the library's own batch_id is stamped.
@@ -453,6 +500,121 @@ def build_batch_args(
         )
         args_list.append(args)
     return args_list
+
+
+def apply_max_pending_overrides(
+    args_list: Sequence[EnqueueArgs],
+    max_pending_by_actor: Mapping[str, int | None],
+) -> list[EnqueueArgs]:
+    """Apply per-actor *effective* caps to args that were built without them.
+
+    The batch arms build every item's args *before* resolving capacity, so
+    payload failures refuse before any backend read. The resolved effective
+    cap (operator-stored override when set, else the ``@actor`` literal) is
+    then stamped on in one place here rather than hand-rolled at each call
+    site. An entry whose resolved cap is ``None`` or already equal to the
+    args' cap is left untouched, avoiding per-item ``replace``
+    allocations in the common uncapped case.
+    """
+    resolved: list[EnqueueArgs] = []
+    for args in args_list:
+        effective = max_pending_by_actor.get(args.actor)
+        if effective is not None and effective != args.max_pending:
+            args = replace(args, max_pending=effective)
+        resolved.append(args)
+    return resolved
+
+
+def build_finalizer_args(
+    finalizer: "EnqueueItem[Any]",
+    *,
+    max_pending: int | None = None,
+    parent_id: "JobId | None" = None,
+    idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
+    item_index: int | None = None,
+) -> EnqueueArgs:
+    """Build the args for the finalizer job of a batch that has extras.
+
+    Shared by every batch arm that accepts a ``finalizer``
+    (:class:`~taskq.client.JobsClient`'s materialized and streaming
+    forms, and :class:`~taskq.client.SubJobEnqueuer`) so the one rule
+    they must agree on lives in a single place: the finalizer is
+    deliberately left **unstamped** with ``batch_id``. Stamped, the
+    finalizer would count as a member of its own batch, ``wait_for_batch``
+    would include it in the completion counts, and an in-actor
+    ``wait_for_batch`` would wait on the job that waits for it.
+
+    The finalizer's payload crosses the same fail-at-the-door boundary as
+    the items': :func:`~taskq._validation.validate_actor_payload` runs
+    inside the shared ``build_enqueue_args``, so an invalid finalizer
+    raises the sanitized
+    :class:`~taskq.exceptions.PayloadValidationError` on every arm —
+    pydantic's raw ``ValidationError`` embeds the payload value in its
+    message. Pass ``item_index=len(items)`` on sized batches so the
+    finalizer's coordinate matches the backend's ``[*members, finalizer]``
+    layout; streaming batches leave it ``None`` until the stream length is
+    known. ``max_pending`` optionally supplies the resolved effective cap
+    for the finalizer's actor when already known before building.
+    """
+    return build_enqueue_args(
+        finalizer.actor_ref,
+        finalizer.payload,
+        scheduled_at=finalizer.scheduled_at,
+        priority=finalizer.priority,
+        fairness_key=finalizer.fairness_key,
+        identity_key=finalizer.identity_key,
+        idempotency_key=finalizer.idempotency_key,
+        idempotency_scope=finalizer.idempotency_scope,
+        metadata=dict(finalizer.metadata),
+        start_to_close=finalizer.start_to_close,
+        max_pending=max_pending,
+        tags=finalizer.tags,
+        idempotency_max_bytes=idempotency_max_bytes,
+        parent_id=parent_id,
+        item_index=item_index,
+    )
+
+
+def build_extras_batch_row(
+    *,
+    batch_id: UUID,
+    queue: str,
+    expected_size: int,
+    failure_policy: "BatchFailurePolicy | None",
+    finalizer_args: EnqueueArgs | None,
+    created_at: datetime,
+) -> BatchRow:
+    """Build the ``batches`` row for a batch that carries extras.
+
+    A batch with a ``finalizer`` needs the row even when no
+    ``failure_policy`` is set: the row is what makes the batch
+    discoverable through ``list_batches`` and is where
+    ``finalizer_job_id`` records the finalizer, which
+    ``wait_for_batch`` excludes from the member counts. Shared by every
+    arm that writes such a row (:class:`~taskq.client.JobsClient`'s
+    materialized and streaming forms and
+    :class:`~taskq.client.SubJobEnqueuer`) so they cannot drift on the
+    fields ``wait_for_batch`` depends on.
+
+    ``expected_size`` is the member count the caller already knows; the
+    streaming arm passes the ``0`` sentinel because the backend computes
+    the real size as it drains the iterable.
+    """
+    return BatchRow(
+        id=batch_id,
+        queue=queue,
+        status="active",
+        expected_size=expected_size,
+        consecutive_failures=0,
+        failure_threshold=(
+            failure_policy.failure_threshold if failure_policy is not None else None
+        ),
+        finalizer_job_id=finalizer_args.id if finalizer_args is not None else None,
+        originating_actor=None,
+        created_at=created_at,
+        completed_at=None,
+        metadata={},
+    )
 
 
 @contextlib.contextmanager

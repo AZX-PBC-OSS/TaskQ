@@ -1003,19 +1003,32 @@ connection at a time). Either way, sub-job INSERTs are part of the parent's data
 transaction:
 
 - If the parent actor **succeeds**, the transaction commits and the sub-jobs become visible.
-- If the parent actor **raises an exception** (and will be retried or failed), the transaction
-  rolls back and the sub-jobs vanish atomically; they are never seen by the queue.
+- If the parent actor **raises an ordinary exception** (and will be retried or failed), the
+  transaction rolls back and the sub-jobs vanish atomically; they are never seen by the queue.
+- If the parent actor **raises `Snooze` or `RetryAfter`**, the actor's savepoint rolls back and the
+  consumer deliberately **replays** every transactional sub-enqueue (scalar sub-jobs and managed
+  batches alike, in call order) outside the rolled-back savepoint so children enqueued before the
+  deferral still run. Because those sub-jobs persist across the deferral, a re-dispatched attempt
+  must not blindly repeat the same fan-out: attach per-item `idempotency_key`s to scalar and
+  plain-batch children so repeats deduplicate, and do not re-issue a managed
+  `ctx.jobs.enqueue_batch(..., failure_policy=... / finalizer=...)` call after a deferral (an
+  existing deterministic `batch_id` raises `BatchIdExistsError`, and an auto-generated id creates a
+  second batch and re-runs its finalizer). See
+  [Operations: Pattern B: fan-out batch + finalizer](ops.md#pattern-b-fan-out-batch-finalizer) and
+  [Architecture: `supports_transactional_simulation`](../architecture.md#supports_transactional_simulation).
 
-This is the correct default for fan-out patterns where sub-jobs should only exist if the parent
-completes successfully.
+This gives fan-out patterns atomic rollback on real failures while still allowing actors to enqueue
+child work and then defer with `Snooze` (for example, polling via `wait_for_batch`).
 
-**The post-commit flush can still fail.** On the transactional path the actor's sub-enqueues are
-buffered and replayed against the backend only after the parent's transaction has committed and
-the parent has been marked succeeded. If one or more of those replayed enqueues fails
-(a batch row that went terminal mid-flight, a capacity refusal, a driver error),
-`flush_buffer()` collects every failure and raises `SubEnqueueError` — the parent job is already
-`succeeded`, so this is the signal that **child jobs were lost**: the caller believes work exists
-that was never durably enqueued. `SubEnqueueError.failed_items` carries each failed
+**The deferred post-commit flush can still fail on simulated transactions.** With
+`InMemoryBackend` (or another backend with `supports_transactional_simulation=True`), the actor's
+sub-enqueues are buffered and replayed against the backend only after the parent's transaction has
+committed and the parent has been marked succeeded. On PostgreSQL, the writes instead join the
+parent's transaction directly; the post-commit flush only clears their replay log. If one or more
+replayed enqueues fails (a batch row that went terminal mid-flight, a capacity refusal, a driver
+error), `flush_buffer()` collects every failure and raises `SubEnqueueError` — the parent job is
+already `succeeded`, so this is the signal that **child jobs were lost**: the caller believes work
+exists that was never durably enqueued. `SubEnqueueError.failed_items` carries each failed
 `EnqueueArgs` together with the exception that sank it; re-enqueue from it. See the
 [Exceptions API reference](../api-reference/exceptions.md).
 
@@ -1045,17 +1058,18 @@ transactional consume is silently disabled, not enabled.
     activation signal; the slot connections are fresh direct-DSN connections that never
     carried its session state. If your writes depend on session state (`SET ROLE`,
     `search_path`, an RLS-driving GUC) set up on the registered connection, run the
-    transactional actor on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction
-    the actor's injected connection) keep using the registered connection; that is also the
+    transactional actor on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction and
+    the actor's injected connection keep using the registered connection; that is also the
     minimal-connection-budget shape (no `max_concurrency + 1` slot pool). See
     [Jobs & Clients: SubJobEnqueuer](jobs-clients.md#subjobenqueuer).
 
 ### Handle limitations
 
-Handles returned by `ctx.jobs.enqueue()` do **not** have a client bound to them. Calling
-`.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles raises `RuntimeError`.
-`.wait()` works because it reads through the backend directly. To poll a sub-job's result from
-outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` (both
+`batch.item_handles` and `batch.finalizer_handle`) do **not** have a client bound to them.
+Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles raises
+`RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a sub-job's
+result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))

@@ -54,6 +54,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
 from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client import JobsClient, SubJobEnqueuer
 from taskq.exceptions import TaskQError, UnknownQueueError
 from taskq.retry import RetryPolicy
@@ -350,6 +351,26 @@ async def test_sub_enqueuer_fanout_refuses_unknown_queue() -> None:
     assert enqueuer.drain_for_re_enqueue() == []
 
 
+async def test_sub_enqueuer_plain_batch_refuses_unknown_queue_before_any_member_write() -> None:
+    """Strict routing rejects the whole plain batch before a valid sibling
+    can be stored by the autonomous per-item writer."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    served = _make_ref(name="served", queue="email")
+    unknown = _make_ref(name="unknown", queue="emial")
+    _configure(backend, served)
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),  # type: ignore[arg-type]  # Why: the autonomous arm only None-checks the pool; the in-memory backend performs the write.
+        backend=backend,
+        queues_strict=True,
+    )
+
+    with pytest.raises(UnknownQueueError):
+        await enqueuer.enqueue_batch([_item(served), _item(unknown)])
+
+    assert await backend.count_active_jobs(["email", "emial"]) == 0
+
+
 async def test_sub_enqueuer_fanout_registered_queue_enqueues() -> None:
     """The fan-out green twin: a registered route flows, no refusal."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
@@ -378,6 +399,36 @@ async def test_sub_enqueuer_fanout_escape() -> None:
     ref = _make_ref(queue="shard_7_dyn")
     handle = await enqueuer.enqueue(ref, _Payload(), allow_unregistered=True)
     assert handle.row.status == "pending"
+
+
+@pytest.mark.parametrize("unknown_job", ["member", "finalizer"])
+async def test_sub_enqueuer_managed_batch_refuses_unknown_queue(unknown_job: str) -> None:
+    """A managed sub-job batch applies strict routing to its finalizer as
+    well as its members, and a refusal leaves nothing buffered or stored."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    served = _make_ref(name="served", queue="email")
+    unknown = _make_ref(name="unknown", queue="emial")
+    _configure(backend, served)
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),  # type: ignore[arg-type]  # Why: the autonomous arm only None-checks the pool; the in-memory backend performs the write.
+        backend=backend,
+        queues_strict=True,
+    )
+
+    with pytest.raises(UnknownQueueError):
+        await enqueuer.enqueue_batch(
+            [_item(unknown if unknown_job == "member" else served)],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=(
+                EnqueueItem(actor_ref=unknown, payload=_Payload())
+                if unknown_job == "finalizer"
+                else None
+            ),
+        )
+
+    assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: refusal must include the finalizer's otherwise-unstamped row.
+    assert enqueuer.drain_for_re_enqueue() == []
 
 
 async def test_sub_enqueuer_without_strict_stays_silent() -> None:
@@ -494,9 +545,9 @@ async def test_batch_finalizer_refuses_unknown_queue_atomic() -> None:
 
 
 async def test_batch_finalizer_refuses_unknown_queue_caller_connection() -> None:
-    """The caller-connection write site of enqueue_batch's finalizer (the
-    enqueue_with_conn arm) refuses through the same verdict — one seam
-    covers both write sites, pinned drivable."""
+    """A caller-connection managed batch runs the unified atomic arm over the
+    caller's connection; the finalizer's strict verdict refuses before any
+    write, so a typo'd finalizer queue cannot strand an orphan row."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     client = JobsClient(backend, settings=_strict_settings())
     served = _make_ref(queue="email")
@@ -545,10 +596,9 @@ async def test_streaming_finalizer_refuses_unknown_queue_atomic() -> None:
 
 
 async def test_streaming_finalizer_refuses_unknown_queue_caller_connection() -> None:
-    """The streaming arm's chunked (caller-connection) path writes the
-    finalizer first, before any chunk loop refresh — the distinct seam:
-    the verdict warms the snapshot itself (the single-refresh budget),
-    then refuses before the insert."""
+    """The streaming arm's caller-connection managed batch runs the unified
+    atomic arm: its call-entry warm-up resolves the snapshot, the finalizer's
+    strict verdict refuses, and nothing lands on the caller's connection."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     client = JobsClient(backend, settings=_strict_settings())
     served = _make_ref(queue="email")

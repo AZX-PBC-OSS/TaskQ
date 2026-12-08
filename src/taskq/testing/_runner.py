@@ -11,7 +11,6 @@ preserved without test-file changes.
 """
 
 import asyncio
-import traceback
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -42,7 +41,7 @@ from taskq.context import (
     _for_each,  # Why: one for_each loop serves production and this stub, so the runner cannot drift from the documented contract.
 )
 from taskq.exceptions import PayloadValidationError, Snooze
-from taskq.obs import bind_job_context
+from taskq.obs import bind_job_context, render_exception, safe_str
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._reads import _event_read_copy, _read_copy
 from taskq.worker._cancel_delivery import deliver_first_cancel
@@ -333,6 +332,7 @@ def _build_run_actor(
         loop_scope_resolved=None,
         worker_pool=autonomous_pool_marker,
         backend=backend,
+        idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
     )
 
     async def run_actor(job_row: JobRow, ctx: JobContext[BaseModel]) -> object:  # pyright: ignore[reportUnusedParameter]  # Why: _build_run_actor receives the production JobContext from consume_one_job but passes a duck-typed _StubContext to the stub; the ctx parameter is unused here.
@@ -1166,12 +1166,15 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
                     fallback_result_ttl=actor_cfg.result_ttl,
                 )
             except PayloadValidationError as exc:
+                # Match production's worker/_handlers._handle_generic_exception:
+                # render through the one sanitized formatter rather than a raw
+                # traceback chain, which would persist pydantic's rejected input
+                # into the stored ErrorInfo.
+                text = render_exception(exc)
                 error_info = ErrorInfo(
                     error_class="PayloadValidationError",
-                    error_message=str(exc),
-                    error_traceback="".join(
-                        traceback.format_exception(type(exc), exc, exc.__traceback__)
-                    ),
+                    error_message=safe_str(exc),
+                    error_traceback=text.raw_stacktrace,
                 )
                 await backend.mark_failed_or_retry(
                     job_id=job.id,

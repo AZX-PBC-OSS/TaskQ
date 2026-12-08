@@ -2254,6 +2254,7 @@ async def _main(
             # set.
             queues_strict=settings.queues_strict,
             env_queues=settings.queues,
+            idempotency_max_bytes=settings.idempotency_key_max_bytes,
         )
 
         if actor_registry is not None:
