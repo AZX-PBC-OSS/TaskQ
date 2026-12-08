@@ -132,55 +132,86 @@ transaction block, notably `CREATE INDEX CONCURRENTLY` and
 `DROP INDEX CONCURRENTLY`, the only forms that build or drop an index without
 blocking writes on the table. On hot tables (`jobs`, `job_events`) a plain
 `CREATE INDEX` takes a `SHARE` lock that blocks `INSERT`/`UPDATE`/`DELETE`
-for the duration of a full-table scan and stalls the worker fleet. The
-bundled set nevertheless keeps every `CREATE INDEX` transactional, one build
-per file: a bundled `CREATE INDEX CONCURRENTLY` waits on the migration
-advisory lock's waiting applier, whose open transaction is an older snapshot -
-a structural deadlock - and TimescaleDB rejects the concurrent form on a
-hypertable. For a very large table, pre-build the same index with
-`CREATE INDEX CONCURRENTLY` out of band; the migration's `IF NOT EXISTS` then
-makes its own build a no-op. The directive below is therefore used by the
-bundle only for `DROP INDEX CONCURRENTLY`, whose wait is over table/index
-lock holders rather than old snapshots (`01.00.44_02`, `01.00.44_10`,
-`01.00.51_04` and `01.00.52_05`'s `post` phase). That distinction is pinned by
-`tests/test_migrations_unit.py`'s allowlist.
+for the duration of a full-table scan and stalls the worker fleet.
 
-A migration opts out of the transaction wrapper with a header directive in its
-leading comment block (`--` line comments only, before the first SQL token):
+The migration runner serializes concurrent appliers with a non-blocking
+`pg_try_advisory_lock` poll loop (so waiting migrators sit `idle` with no open
+transaction or snapshot, avoiding `WaitForOlderSnapshots` deadlocks) and
+supports single-statement concurrent index migrations via `-- taskq:no-transaction`:
 
 ```sql
 -- taskq:no-transaction
-DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_queue_idx;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_queue_idx
+    ON "{schema}".jobs (queue);
 ```
 
-The runner then executes the file **statement by statement, each in its own
-implicit transaction** (the same semantics as Alembic's `autocommit_block` or
-Rails' `disable_ddl_transaction!`). This changes the failure contract, so
-three rules apply:
+If a concurrent index migration may target a TimescaleDB hypertable or a native
+PostgreSQL partitioned table (which reject `CONCURRENTLY`), opt into the
+blocking fallback explicitly in the leading comment block:
+
+```sql
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_actor_idx
+    ON "{schema}".jobs_archive (actor);
+```
+
+Without `-- taskq:hypertable-fallback=blocking`, targeting a hypertable or
+partitioned table fails closed before any DDL runs with
+`HypertableConcurrentIndexError`. With it, vanilla PostgreSQL regular tables
+still execute true non-blocking `CREATE INDEX CONCURRENTLY`, while hypertables
+and partitioned tables log `migration-concurrently-downgraded` and run a
+lock-bounded transactional `CREATE INDEX` recording the identical ledger
+checksum and `use_transaction = false`.
+
+The runner executes a `-- taskq:no-transaction` file **statement by statement,
+each in its own implicit transaction** (the same semantics as Alembic's
+`autocommit_block` or Rails' `disable_ddl_transaction!`). Key rules and
+protections:
 
 - **The migration must be idempotent and re-runnable.** Nothing rolls back: if
-  the third statement fails, the first two stay applied. The ledger records
-  the migration only after *every* statement succeeds, so the next
-  `migrate up` re-executes the whole file: every statement must tolerate
-  being re-run (`IF NOT EXISTS`, guarded inserts, etc.).
-- **An interrupted `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index
-  behind.** This applies to an out-of-band pre-build: drop the debris before
-  retrying, because `CREATE INDEX CONCURRENTLY IF NOT EXISTS` alone would
-  silently skip the rebuild while the invalid index keeps its name. When a
-  non-transactional migration fails, `taskq migrate up` lists any INVALID
-  indexes in its failure report.
-- **No transaction-control statements.** `BEGIN`/`COMMIT`/`ROLLBACK` (and
-  aliases) are rejected before anything executes: they would silently
-  re-open a transaction, defeating the directive. The statement splitter
-  assumes the server default `standard_conforming_strings=on`.
+  a statement fails, earlier statements stay applied and the migration is **not**
+  recorded in `schema_migrations`, so the next `migrate up` re-executes the
+  file.
+- **Runner-owned `INVALID` index recovery and post-flight verification.**
+  Before running `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`, the runner
+  inspects `pg_class` / `pg_index`: an already-valid index on the target table
+  is preserved untouched (never dropped), an `INVALID` index on the target
+  table is logged (`migration-dropping-invalid-index`) and dropped before
+  rebuilding, and a same-named index on a different table or non-index relation
+  fails loudly before dropping anything. After the build completes, the runner
+  acquires `SHARE UPDATE EXCLUSIVE` on the target table, verifies
+  `indisvalid AND indisready AND indislive` (raising
+  `InvalidIndexAfterMigrationError` if not), and records `schema_migrations`
+  atomically in the same transaction. Operators can monitor long builds via
+  `pg_stat_progress_create_index` alongside the runner's
+  `migration-concurrent-index-started` / `migration-concurrent-index-completed`
+  log events.
+- **Pre-execution guards.** Transaction-control statements
+  (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`SET LOCAL`/`SET TRANSACTION`) and
+  unsafe concurrent index definitions (unnamed, missing `IF NOT EXISTS`,
+  `ON ONLY`, wrong schema, or multiple concurrent creates in one file) are
+  rejected before any statement executes. The statement splitter assumes the
+  server default `standard_conforming_strings=on`.
+- **Fail-fast transaction check.** Calling `apply_pending` inside an open
+  caller-owned transaction when any pending migration carries
+  `-- taskq:no-transaction` fails immediately with `ValueError` before running
+  any migration or ledger write.
 
 Operators can see the distinction two ways: `taskq migrate status` annotates
-non-transactional migrations with `(no transaction)`, and the
-`{schema}.schema_migrations` ledger records how each migration ran in its
-`use_transaction` column (`false` = ran outside a transaction). The runner
-adds that column when recording the next migration, so deployments upgraded
-from older TaskQ versions need no manual step; rows applied before the column
-existed read `true`.
+non-transactional migrations with `(no transaction)` and lists any `INVALID`
+indexes in the schema, and the `{schema}.schema_migrations` ledger records how
+each migration ran in its `use_transaction` column (`false` = ran outside a
+transaction). The runner adds that column when recording the next migration, so
+deployments upgraded from older TaskQ versions need no manual step; rows
+applied before the column existed read `true`.
+
+Shipped migrations `01.00.00` through `01.00.52` remain untouched (only the
+four shipped `DROP INDEX CONCURRENTLY` migrations in that history carry
+`-- taskq:no-transaction`, pinned in `tests/test_migrations_unit.py`). For
+older transactional `CREATE INDEX` migrations on large tables, pre-building the
+index with `CREATE INDEX CONCURRENTLY` out of band still works seamlessly via
+`IF NOT EXISTS`.
 
 ## Workflow run-scoped strict reservations (workflow schema 3)
 
@@ -1222,18 +1253,22 @@ bound governs the *wait* only: a statement that already holds its lock,
 such as an index build, is never interrupted by it. The runner's own upgrade
 of the `schema_migrations` ledger (an `ALTER TABLE` before the first
 migration of a run) waits under the same bound and reports the same error,
-naming the ledger instead of a migration. `-- taskq:no-transaction`
-migrations are not bounded: their `CONCURRENTLY` phases wait on heavyweight
-locks by design.
+naming the ledger instead of a migration. Regular-table `CREATE/DROP INDEX
+CONCURRENTLY` statements in `-- taskq:no-transaction` migrations also apply a
+scoped session `SET lock_timeout` equal to `ddl_lock_timeout` (restored to `0`
+in `finally`), raising `MigrationLockTimeoutError(..., rolled_back=False)` if
+a conflicting lock or old snapshot blocks acquisition past the bound; pass
+`ddl_lock_timeout=0` to wait indefinitely.
 
 ### Non-transactional migration (`-- taskq:no-transaction`)
 
 Nothing rolls back: statements before the failure remain applied, and the
 migration is **not** recorded. Re-run `taskq migrate up`; the migration is
-idempotent, and the command's failure report lists any INVALID indexes the
-interrupted attempt left behind; the drop-and-rebuild already written into
-the migration cleans them up on the re-run. Only pin `taskq-py` back to the
-previous version if the migration SQL itself is wrong and you need time to
+idempotent, and both `taskq migrate status` and `taskq migrate up`'s failure
+report list any `INVALID` indexes an interrupted attempt left behind. On re-run,
+the runner automatically drops `INVALID` debris on the target table before
+rebuilding and preserves any already-valid index. Only pin `taskq-py` back to
+the previous version if the migration SQL itself is wrong and you need time to
 ship a correction.
 
 ### A migration applied successfully but broke older workers

@@ -48,14 +48,28 @@ class _RecordingConn:
     def __init__(self) -> None:
         self.executed: list[str] = []
 
-    async def fetchval(self, sql: str, *args: object) -> int | bool:
+    def is_in_transaction(self) -> bool:
+        return False
+
+    async def fetchval(self, sql: str, *args: object) -> int | bool | str:
         if "server_version_num" in sql:
             # The capability probe's fallback (this stand-in models a
             # connection whose version metadata is unusable).
             return 180006
         if "information_schema.tables" in sql:
             return True  # the schema_migrations ledger exists
+        if "pg_catalog.pg_extension" in sql:
+            return False  # vanilla PostgreSQL
+        if "pg_catalog.pg_class" in sql and "relkind" in sql:
+            return "r"  # ordinary heap table
         raise AssertionError(f"unmatched fetchval: {sql}")
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
+        if "LEFT JOIN pg_catalog.pg_index" in sql:
+            return None  # pre-flight: index does not exist yet
+        if "ix.indisvalid" in sql:
+            return {"indisvalid": True, "indisready": True, "indislive": True}
+        raise AssertionError(f"unmatched fetchrow: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
         return []
@@ -211,6 +225,12 @@ class _AdvisoryConn:
     def get_server_version(self) -> object:
         return split_server_version_string("18.6")
 
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.executed.append(sql)
+        if "pg_try_advisory_lock" in sql:
+            return True
+        return None
+
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append(sql)
         return "OK"
@@ -290,10 +310,10 @@ async def test_fresh_ledger_upgrade_after_a_no_transaction_migration_is_bounded(
 ) -> None:
     """A fresh install has no ledger until the initial migration creates
     one; when the first recorded migration is a ``-- taskq:no-transaction``
-    file, the ledger upgrade runs after its statements, outside any
-    migration transaction - and still under the bound."""
+    file, the ledger upgrade runs inside the atomic post-flight bounded
+    transaction."""
     migration = _migration(
-        "-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY i ON t (c);",
+        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "{schema}".t (c);',
         use_transaction=False,
     )
     monkeypatch.setattr(migrate_mod, "discover", lambda: [migration])
@@ -311,35 +331,49 @@ async def test_fresh_ledger_upgrade_after_a_no_transaction_migration_is_bounded(
     ), conn.executed
 
 
-async def _no_ledger_yet(sql: str, *args: object) -> int | bool:
+async def _no_ledger_yet(sql: str, *args: object) -> int | bool | str:
     if "server_version_num" in sql:
         return 180006  # the capability probe's fallback
     if "information_schema.tables" in sql:
         return False  # no schema_migrations ledger yet: a fresh install
+    if "pg_catalog.pg_extension" in sql:
+        return False
+    if "pg_catalog.pg_class" in sql and "relkind" in sql:
+        return "r"
     raise AssertionError(f"unmatched fetchval: {sql}")
 
 
-async def test_no_transaction_migration_keeps_the_unbounded_wait(monkeypatch: Any) -> None:
-    """``-- taskq:no-transaction`` files run statement by statement with no
-    transaction to scope a bound to; their CONCURRENTLY waits are meant to
-    be long."""
+async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_zero(
+    monkeypatch: Any,
+) -> None:
+    """Regular-table ``CREATE INDEX CONCURRENTLY`` bounds lock acquisition
+    with a scoped session ``SET lock_timeout`` and restores ``0`` in
+    ``finally``; passing ``ddl_lock_timeout=0`` remains the explicit
+    unlimited opt-out."""
     migration = _migration(
-        "-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY i ON t (c);",
+        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "{schema}".t (c);',
         use_transaction=False,
     )
     monkeypatch.setattr(migrate_mod, "discover", lambda: [migration])
     conn = _RecordingConn()
 
-    await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+    await migrate_mod.apply_pending(conn, schema="taskq", ddl_lock_timeout=2.5)  # type: ignore[arg-type]
 
     outside = conn.statements_outside_any_transaction()
-    assert any("CREATE INDEX CONCURRENTLY" in sql for sql in outside)
-    assert not any("lock_timeout" in sql for sql in outside), (
-        "a session-level lock_timeout would bound the CONCURRENTLY wait"
-    )
+    assert outside == [
+        "SET lock_timeout = 2500",
+        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)',
+        "SET lock_timeout = 0",
+    ]
     assert not any(
         any("CONCURRENTLY" in sql for sql in block) for block in conn.bounded_transactions()
     )
+
+    unlimited_conn = _RecordingConn()
+    await migrate_mod.apply_pending(unlimited_conn, schema="taskq", ddl_lock_timeout=0)  # type: ignore[arg-type]
+    assert unlimited_conn.statements_outside_any_transaction() == [
+        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)'
+    ]
 
 
 # ── Against Postgres: a held lock fails the migration within the bound ────

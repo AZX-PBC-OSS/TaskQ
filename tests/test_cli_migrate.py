@@ -240,6 +240,24 @@ def test_migrate_status_marks_no_transaction_migrations(monkeypatch: Any) -> Non
     assert "01.00.00_01_pre_normal.sql" in plain
 
 
+def test_migrate_status_surfaces_invalid_indexes(monkeypatch: Any) -> None:
+    """migrate status surfaces any INVALID indexes left behind in the schema."""
+    _patch_connect(monkeypatch)
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "list_invalid_indexes",
+        AsyncMock(return_value=["jobs_queue_idx", "jobs_status_idx"]),
+    )
+
+    result = runner.invoke(app, ["migrate", "status"])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    plain = plain_cli_output(result.output)
+    assert 'INVALID index(es) in schema "taskq": jobs_queue_idx, jobs_status_idx' in plain
+    assert "taskq migrate up" in plain
+
+
 # ── migrate up ─────────────────────────────────────────────────────────────
 
 
@@ -347,32 +365,39 @@ def test_migrate_up_takes_the_advisory_lock(monkeypatch: Any) -> None:
     assert result.exit_code == 0, f"stderr: {result.stderr}"
 
     joined = " | ".join(fake_conn.executed)
-    assert "pg_advisory_lock" in joined, "migrate up ran unlocked"
+    assert "pg_try_advisory_lock" in joined, "migrate up ran unlocked"
     assert "pg_advisory_unlock" in joined, "the lock must be released"
-    # The wait is bounded, then reset so long DDL is not killed midway.
-    assert any(sql.startswith("SET lock_timeout =") for sql in fake_conn.executed)
+    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_try_advisory_lock" in sql)
+    unlock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql)
     assert "SET lock_timeout = 0" in fake_conn.executed
-    assert fake_conn.executed.index("SET lock_timeout = 0") < next(
-        i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql
-    )
+    assert lock_idx < fake_conn.executed.index("SET lock_timeout = 0") < unlock_idx
 
 
 def test_migrate_up_lock_contention_exits_with_a_named_reason(monkeypatch: Any) -> None:
-    """Losing the race must abort with a precise message, not hang.
-
-    `pg_advisory_lock` is a BLOCKING acquire: before the bound, a replica
-    arriving mid-DDL waited indefinitely with no log line, blew past its
-    startup probe, was killed, restarted, and blocked again.
-    """
+    """Losing the race must abort with a precise message, not hang."""
     fake_conn = _patch_connect(monkeypatch)
 
-    async def _execute(sql: str, *args: object) -> str:
+    async def _fetchval(sql: str, *args: object) -> object:
         fake_conn.executed.append(sql)
-        if "pg_advisory_lock" in sql:
-            raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout")
-        return "SELECT 1"
+        return "pg_try_advisory_lock" not in sql
 
-    monkeypatch.setattr(fake_conn, "execute", _execute)
+    monkeypatch.setattr(fake_conn, "fetchval", _fetchval)
+    original_lock = cli_mod.migrate_mod._migration_advisory_lock_with_capabilities
+
+    def _short_timeout_lock(
+        conn: object,
+        lock_timeout: float = 0.05,
+        *,
+        schema: str,
+        prefer_sql: bool = False,
+    ) -> Any:
+        return original_lock(conn, 0.05, schema=schema, prefer_sql=prefer_sql)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "_migration_advisory_lock_with_capabilities",
+        _short_timeout_lock,
+    )
     apply_pending_mock = AsyncMock(return_value=[])
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", apply_pending_mock)
 
@@ -850,7 +875,7 @@ def test_migrate_up_runs_enable_hypertables_under_migration_advisory_lock(
     result = runner.invoke(app, ["migrate", "up"])
     assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
 
-    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_lock" in sql)
+    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_try_advisory_lock" in sql)
     enable_idx = fake_conn.executed.index("ENABLE_HYPERTABLES")
     unlock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql)
     assert lock_idx < enable_idx < unlock_idx, (
@@ -878,7 +903,7 @@ def test_migrate_disable_hypertables_runs_under_migration_advisory_lock(
     result = runner.invoke(app, ["migrate", "disable-hypertables"])
     assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
 
-    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_lock" in sql)
+    lock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_try_advisory_lock" in sql)
     disable_idx = fake_conn.executed.index("DISABLE_HYPERTABLES")
     unlock_idx = next(i for i, sql in enumerate(fake_conn.executed) if "pg_advisory_unlock" in sql)
     assert lock_idx < disable_idx < unlock_idx, (

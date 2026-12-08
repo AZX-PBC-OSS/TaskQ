@@ -53,6 +53,12 @@ class _RecordingConn:
         # answering from metadata keeps the probe off the recorded path.
         return server_version_metadata()
 
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.executed.append((sql, args))
+        if "pg_try_advisory_lock" in sql:
+            return True
+        return None
+
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append((sql, args))
         return "OK"
@@ -71,7 +77,7 @@ async def test_migration_lock_key_is_schema_qualified() -> None:
     async with migrate_mod.migration_advisory_lock(conn, schema="sweepaudit_q"):
         pass
 
-    lock_calls = [(sql, args) for sql, args in conn.executed if "pg_advisory_lock(" in sql]
+    lock_calls = [(sql, args) for sql, args in conn.executed if "pg_try_advisory_lock(" in sql]
     assert lock_calls, f"no advisory-lock acquire recorded: {conn.executed}"
     lock_sql, lock_args = lock_calls[0]
     assert "hashtextextended" in lock_sql, (

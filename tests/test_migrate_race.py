@@ -49,6 +49,7 @@ import os
 import sys
 import uuid
 from collections.abc import Iterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
 import pytest
@@ -129,14 +130,27 @@ class PodOutcome:
     stderr: str
 
 
+def _dsn_with_app_name(dsn: str, app_name: str) -> str:
+    parts = urlsplit(dsn)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    params["application_name"] = app_name
+    return urlunsplit(parts._replace(query=urlencode(params)))
+
+
 async def _spawn_migrate(
-    dsn: str, schema: str, argv: list[str], *, flag: bool
+    dsn: str,
+    schema: str,
+    argv: list[str],
+    *,
+    flag: bool,
+    app_name: str | None = None,
 ) -> asyncio.subprocess.Process:
     """One REAL ``taskq migrate`` subprocess — the deploy E2E's env
     cascade, asyncio-flavored so pods can be launched simultaneously."""
+    effective_dsn = _dsn_with_app_name(dsn, app_name) if app_name is not None else dsn
     env = {
         **os.environ,
-        "TASKQ_PG_DSN": dsn,
+        "TASKQ_PG_DSN": effective_dsn,
         "TASKQ_SCHEMA_NAME": schema,
         "TASKQ_TIMESCALEDB_HYPERTABLES": "true" if flag else "false",
     }
@@ -224,33 +238,24 @@ async def _gate_on_ledger_rows(dsn: str, schema: str, *, minimum: int) -> int:
 
 
 async def _gate_on_queued_join(
-    conn: asyncpg.Connection, schema: str, *, pods: tuple[asyncio.subprocess.Process, ...] = ()
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    pods: tuple[asyncio.subprocess.Process, ...] = (),
+    app_names: tuple[str, ...] = (),
 ) -> None:
     """Fail-closed proof that the second pod's join landed MID-first-run.
 
-    Spawning pod B after a ledger gate proves pod A was mid-chain at
-    GATE-FIRE time, not that B's own ledger read landed inside A's apply
-    window: B's interpreter boot (~0.8s) is on the same order as the
-    whole-chain apply (~0.8s), so a broken-lock mutant can finish A before
-    B arrives and the join degenerates to a sequential no-op — silently.
+    With non-blocking ``pg_try_advisory_lock`` polling, a waiting pod does not
+    block in ``pg_locks`` (``NOT granted``); instead it sits idle between poll
+    probes with no open transaction while the winner holds the granted
+    advisory lock. This gate demands one sampled instant where:
 
-    So the gate demands a POSITIVE observation, sampled in one instant,
-    that the serialization actually engaged: the ledger already carries
-    rows (pod A provably inside the chain) and at least one session is
-    BLOCKED on the migration advisory lock (``pg_locks``: locktype
-    'advisory', not granted, keyed on the migration lock key's two 32-bit
-    halves — B queueing
-    behind A). Every ``migrate up`` acquires the lock before reading the
-    ledger, even a no-op one, so on correct code B must queue whenever it
-    arrives before A releases; the gate fails closed if that instant is
-    never observed, with a lock mutant (barge / early-release / private
-    key) B never queues at all and the test reds.
-
-    A pod that EXITS before the join is proven can never queue, so the
-    gate fails fast naming it (with its stderr) instead of burning the
-    full budget on a corpse and reporting only the generic lapse — the
-    diagnosis the ProcessLookupError masking hid in the loaded soak of
-    2026-09-27.
+    * the ledger already carries at least one row (winner is mid-chain);
+    * one of the two pods holds the granted migration advisory lock in
+      ``pg_locks`` (and zero sessions are blocked on ``NOT granted``);
+    * the second pod's session (identified by its ``application_name``) is
+      connected to PostgreSQL and waiting without holding the lock.
     """
     name = migration_lock_name(schema)
     loop = asyncio.get_running_loop()
@@ -268,25 +273,47 @@ async def _gate_on_queued_join(
             rows = 0
         if rows >= 1:
             # A single-bigint advisory key is stored in pg_locks split
-            # across classid (low 32 bits) and objid (high 32 bits);
-            # comparing objid against the full 64-bit hash is an OID
-            # range error. Reconstruct both halves.
-            waiters = await conn.fetchval(
+            # across classid (high 32 bits) and objid (low 32 bits).
+            holder_pids = [
+                int(r["pid"])
+                for r in await conn.fetch(
+                    "SELECT pid FROM pg_locks "
+                    "WHERE locktype = 'advisory' AND granted "
+                    "AND classid::bigint = ((hashtextextended($1, 0) >> 32) & 4294967295) "
+                    "AND objid::bigint = (hashtextextended($1, 0) & 4294967295)",
+                    name,
+                )
+            ]
+            blocked_waiters = await conn.fetchval(
                 "SELECT count(*) FROM pg_locks "
                 "WHERE locktype = 'advisory' AND NOT granted "
                 "AND classid::bigint = ((hashtextextended($1, 0) >> 32) & 4294967295) "
                 "AND objid::bigint = (hashtextextended($1, 0) & 4294967295)",
                 name,
             )
-            if waiters >= 1:
-                return
+            assert blocked_waiters == 0, (
+                "waiting migrators must poll pg_try_advisory_lock instead of "
+                f"blocking in pg_locks (found {blocked_waiters} blocked waiter(s))"
+            )
+            if holder_pids:
+                connected_peers = await conn.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND application_name = ANY($1::text[]) "
+                    "AND pid <> ALL($2::int[])",
+                    list(app_names),
+                    holder_pids,
+                )
+                if connected_peers >= 1:
+                    return
         if loop.time() > deadline:
             pytest.fail(
                 f"the join was never proven mid-run: no instant showed the "
-                f"ledger mid-chain ({rows} row(s)) AND a session blocked on "
-                f"the migration advisory lock — either the second pod "
-                f"arrived after the first finished (overlap window missed) "
-                f"or the advisory-lock serialization did not engage"
+                f"ledger mid-chain ({rows} row(s)) with one pod holding the "
+                "granted migration advisory lock and the second pod connected "
+                "and polling — either the second pod arrived after the first "
+                "finished (overlap window missed) or the advisory-lock "
+                "serialization did not engage"
             )
         await asyncio.sleep(0.025)
 
@@ -597,10 +624,18 @@ async def test_second_migrator_joins_mid_first_run(pg_dsn: str, race_schema: str
         for attempt in range(_JOIN_ATTEMPTS):
             schema = f"{schema_base}_join{attempt}"
             await _drop_schema(conn, schema)
-            pod_a = await _spawn_migrate(pg_dsn, schema, ["migrate", "up"], flag=False)
-            pod_b = await _spawn_migrate(pg_dsn, schema, ["migrate", "up"], flag=False)
+            app_a = f"tq_join_a_{attempt}_{schema}"[:63]
+            app_b = f"tq_join_b_{attempt}_{schema}"[:63]
+            pod_a = await _spawn_migrate(
+                pg_dsn, schema, ["migrate", "up"], flag=False, app_name=app_a
+            )
+            pod_b = await _spawn_migrate(
+                pg_dsn, schema, ["migrate", "up"], flag=False, app_name=app_b
+            )
             try:
-                await _gate_on_queued_join(conn, schema, pods=(pod_a, pod_b))
+                await _gate_on_queued_join(
+                    conn, schema, pods=(pod_a, pod_b), app_names=(app_a, app_b)
+                )
                 proven = True
                 budget = _pod_budget(2)
                 outcome_a, outcome_b = await asyncio.gather(

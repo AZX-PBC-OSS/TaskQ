@@ -45,7 +45,13 @@ class _FakeMigrateConn:
         self._server_version_num = server_version_num
         self.executed: list[str] = []
 
+    def is_in_transaction(self) -> bool:
+        return False
+
     async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self.executed.append(sql)
+            return True
         if "server_version_num" in sql:
             # The probe's fallback: this stand-in models a connection whose
             # version metadata is unusable (a pooler shape), so the version
@@ -331,7 +337,8 @@ async def test_guard_rejection_report_is_truthful_about_zero_execution(
 
     assert d.failed_filename == "01.00.02_01_post_txctl.sql"
     assert "Nothing was executed" in report
-    assert "remove the transaction-control statement" in report
+    assert "transaction-control statement 'BEGIN'" in report
+    assert "fix the rejected migration file" in report
     assert "statements before the failure remain applied" not in report, (
         "false: a guard rejection executes zero statements"
     )
@@ -378,7 +385,7 @@ async def test_migration_advisory_lock_warns_when_reset_fails() -> None:
     assert body_ran, "a reset failure must not abort the lock flow"
     assert conn.reset_attempts == 1
     executed = " ".join(conn.executed)
-    assert "pg_advisory_lock" in executed
+    assert "pg_try_advisory_lock" in executed
     assert "pg_advisory_unlock" in executed
     reset_warnings = [
         e
@@ -388,7 +395,7 @@ async def test_migration_advisory_lock_warns_when_reset_fails() -> None:
     ]
     assert reset_warnings, (
         "the swallowed reset failure must be logged: the caller-owned "
-        "connection keeps lock_timeout=120000ms for the rest of its session"
+        "connection keeps its session lock_timeout"
     )
     assert repr(conn) in str(reset_warnings[0].get("conn", "")), (
         "the warning must name the connection so its owner can find it"
@@ -418,10 +425,14 @@ async def test_migration_advisory_lock_widens_statement_timeout_before_the_apply
 
     assert body_ran
     executed = conn.executed
-    assert "pg_advisory_lock" in " ".join(executed)
-    lock_idx = next(i for i, sql in enumerate(executed) if "pg_advisory_lock" in sql)
+    assert "pg_try_advisory_lock" in " ".join(executed)
+    lock_idx = next(i for i, sql in enumerate(executed) if "pg_try_advisory_lock" in sql)
     apply_idx = next(i for i, sql in enumerate(executed) if "apply_phase_marker" in sql)
-    for widen in ("SET statement_timeout = 0", "SET transaction_timeout = 0"):
+    for widen in (
+        "SET lock_timeout = 0",
+        "SET statement_timeout = 0",
+        "SET transaction_timeout = 0",
+    ):
         assert executed.count(widen) == 1, f"{widen} must run once for the whole apply phase"
         assert lock_idx < executed.index(widen) < apply_idx, (
             f"{widen} must run after acquiring the lock and before applying migrations: {executed}"
@@ -429,46 +440,45 @@ async def test_migration_advisory_lock_widens_statement_timeout_before_the_apply
 
 
 class _ContendedLockConn(_FakeMigrateConn):
-    """_FakeMigrateConn whose ``pg_advisory_lock`` raises
-    ``LockNotAvailableError`` - a caller-owned connection that merely lost
-    the lock race. Every other SQL completes normally."""
+    """_FakeMigrateConn whose ``pg_try_advisory_lock`` returns ``False`` - a
+    caller-owned connection that loses the lock race. Every other SQL
+    completes normally."""
 
     def __init__(self, applied: set[str]) -> None:
         super().__init__(applied)
         self.acquire_attempts = 0
 
-    async def execute(self, sql: str, *args: object) -> str:
-        if "pg_advisory_lock" in sql:
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
             self.acquire_attempts += 1
-            raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout")
-        return await super().execute(sql, *args)
+            return False
+        return await super().fetchval(sql, *args)
 
 
 async def test_migration_advisory_lock_contention_does_not_widen_statement_timeout() -> None:
-    """Losing the lock race must return the caller-owned connection
-    without a session-wide unlimited statement_timeout.
-
-    The contention path raises SystemExit before any migration runs, and
-    the connection returns to its owner (the CLI keeps it precisely to
-    run diagnostics after a failure) - a widening that fires on this path
-    leaves an unbounded statement timeout on a session that will never
-    run DDL, with no restore anywhere.
+    """Losing the lock race must return the caller-owned connection with
+    zero session GUC mutations (lock_timeout, statement_timeout, or
+    transaction_timeout) and emit the waiting info log.
     """
     conn = _ContendedLockConn(applied=set())
 
-    with pytest.raises(SystemExit, match="another process is applying migrations"):
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(SystemExit, match="another process is applying migrations"),
+    ):
         async with migrate_mod.migration_advisory_lock(  # type: ignore[arg-type]  # Why: _FakeMigrateConn stands in for asyncpg.Connection.
-            conn, lock_timeout=120.0, schema="taskq"
+            conn, lock_timeout=0.08, schema="taskq"
         ):
             pytest.fail("the body must never run when the lock is not acquired")
 
-    assert conn.acquire_attempts == 1
-    assert not any(
-        "statement_timeout" in sql or "transaction_timeout" in sql for sql in conn.executed
-    ), (
-        "a contention exit widened session timeouts on a caller-owned "
-        f"connection that merely lost the lock race: {conn.executed}"
+    assert conn.acquire_attempts >= 1
+    assert conn.executed == [], (
+        "a contention exit mutated session GUCs on a caller-owned connection "
+        f"that merely lost the lock race: {conn.executed}"
     )
+    waiting_logs = [e for e in captured if e.get("event") == "migration-advisory-lock-waiting"]
+    assert waiting_logs, "contention must emit migration-advisory-lock-waiting"
+    assert waiting_logs[0].get("schema") == "taskq"
 
 
 class _FailStatementTimeoutWidenConn(_FakeMigrateConn):
@@ -507,7 +517,7 @@ async def test_migration_advisory_lock_warns_when_statement_timeout_widen_fails(
     assert body_ran, "a widening failure must not abort the lock flow"
     assert conn.widen_attempts == 1
     executed = " ".join(conn.executed)
-    assert "pg_advisory_lock" in executed
+    assert "pg_try_advisory_lock" in executed
     assert "pg_advisory_unlock" in executed
     widen_warnings = [
         e
@@ -642,16 +652,18 @@ async def test_apply_pending_locked_bounds_hung_unlock_execute(monkeypatch: Any)
             "-- leading note\n/* block */ CREATE UNIQUE INDEX idx ON taskq.jobs (id)",
         ),
         (
+            "CREATE /* note */ INDEX /* inner */ CONCURRENTLY IF NOT EXISTS idx ON taskq.jobs (id)",
+            "CREATE /* note */ INDEX /* inner */  IF NOT EXISTS idx ON taskq.jobs (id)",
+        ),
+        (
             "INSERT INTO taskq.notes(body) VALUES ('DROP INDEX CONCURRENTLY IF EXISTS x')",
             "INSERT INTO taskq.notes(body) VALUES ('DROP INDEX CONCURRENTLY IF EXISTS x')",
         ),
     ],
 )
-def test_strip_concurrently_for_scratch_anchors_to_leading_ddl_keyword(
-    raw: str, expected: str
-) -> None:
+def test_strip_concurrently_anchors_to_leading_ddl_keyword(raw: str, expected: str) -> None:
     """Only leading CREATE/DROP INDEX CONCURRENTLY DDL is rewritten; string literals are untouched."""
-    assert migrate_mod._strip_concurrently_for_scratch(raw) == expected  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the anchored SQL-rewrite helper directly.
+    assert migrate_mod._strip_concurrently(raw) == expected  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the anchored SQL-rewrite helper directly.
 
 
 # ── schema_status and SchemaStatus unit contract ─────────────────────────

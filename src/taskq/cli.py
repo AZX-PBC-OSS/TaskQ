@@ -887,9 +887,10 @@ def migrate_up(
         migrate_mod.DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
         "--ddl-lock-timeout",
         min=0.0,
-        help="Seconds a transactional migration waits for a table lock before it "
-        "fails and rolls back (SET LOCAL lock_timeout). 0 waits indefinitely, "
-        "parking every statement on the table behind the queued DDL.",
+        help="Seconds a migration's DDL waits for a table lock before giving up "
+        "(SET LOCAL lock_timeout for transactional migrations; scoped session "
+        "lock_timeout around regular-table CONCURRENTLY index DDL). 0 waits "
+        "indefinitely, parking conflicting statements behind queued DDL.",
     ),
     allow_checksum_drift: bool = typer.Option(
         False,
@@ -929,6 +930,7 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
         # must see it here, not discover it as a deploy-time refusal. The
         # connection is the one this command owns; the call is read-only.
         drifts = await migrate_mod.checksum_drifts(conn, schema=settings.schema_name)
+        invalid_indexes = await migrate_mod.list_invalid_indexes(conn, settings.schema_name)
     typer.echo(f"schema: {settings.schema_name}")
     typer.echo(f"applied: {len(applied)}")
     for migration in migrate_mod.discover():
@@ -948,6 +950,14 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
         )
         for key, drift in sorted(drifts.items()):
             typer.echo(f"  {key}: ledger {drift.stored[:12]} != file {drift.current[:12]}")
+    if invalid_indexes:
+        names = ", ".join(invalid_indexes)
+        typer.echo(f'INVALID index(es) in schema "{settings.schema_name}": {names}')
+        typer.echo(
+            "Action: run `taskq migrate up` to drop and rebuild any pending concurrent "
+            "index migration, or drop orphaned INVALID indexes with "
+            "`DROP INDEX CONCURRENTLY`."
+        )
 
 
 async def _up(

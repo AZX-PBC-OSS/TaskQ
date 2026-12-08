@@ -36,7 +36,8 @@ class _FakeConn:
         return []
 
     async def fetchval(self, sql: str, *args: object) -> bool:
-        return False  # schema_migrations table doesn't exist
+        self.executed.append((sql, args))
+        return "pg_try_advisory_lock" in sql
 
     def transaction(self) -> contextlib.AbstractAsyncContextManager[None]:
         @contextlib.asynccontextmanager
@@ -110,7 +111,7 @@ async def test_caller_owned_conn_not_closed() -> None:
         await apply_pending_locked(schema="taskq", conn=conn)  # type: ignore[arg-type]
 
     # Advisory lock was acquired and released
-    lock_sqls = [sql for sql, _ in conn.executed if "pg_advisory_lock" in sql]
+    lock_sqls = [sql for sql, _ in conn.executed if "pg_try_advisory_lock" in sql]
     unlock_sqls = [sql for sql, _ in conn.executed if "pg_advisory_unlock" in sql]
     assert len(lock_sqls) == 1
     assert len(unlock_sqls) == 1

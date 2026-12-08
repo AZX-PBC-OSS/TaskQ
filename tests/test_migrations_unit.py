@@ -14,9 +14,10 @@ import pytest
 import structlog.testing
 
 from taskq import migrate
-from taskq.migrate import (  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the guard directly; the end-to-end path is pinned separately in test_migrate_no_transaction.py.
+from taskq.migrate import (  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the guards directly; the end-to-end path is pinned separately in test_migrate_no_transaction.py.
     Migration,
     _reject_transaction_control,
+    _validate_no_transaction_index_statements,
 )
 
 
@@ -295,34 +296,35 @@ def test_migration_use_transaction_defaults_to_true() -> None:
     assert m.use_transaction is True
 
 
-#: The bundled migrations allowed to run outside a transaction, by key.
-#: Each entry needs a reason the transactional form cannot serve:
-#: 01.00.44_02, 01.00.44_10, 01.00.51_04 and 01.00.52_05's post file drop
-#: indexes CONCURRENTLY so the system's hottest tables keep no ACCESS
-#: EXCLUSIVE lock - the migrations' headers carry the measured evidence that
-#: a concurrent DROP, unlike a concurrent CREATE, does not deadlock against
-#: the migration advisory lock's waiter.
+#: The shipped migrations (version <= 01.00.52_05) allowed to run outside a
+#: transaction, by key. Pins shipped history so older transactional migrations
+#: cannot be accidentally retrofitted, while allowing 01.00.53+ migrations to
+#: adopt concurrent index creation validated by the runner's guards.
 _NO_TRANSACTION_ALLOWLIST: frozenset[str] = frozenset(
     {"01.00.44_02:pre", "01.00.44_10:pre", "01.00.51_04:pre", "01.00.52_05:post"}
 )
+_SHIPPED_HISTORY_CEILING: str = "01.00.52_05"
 
 
 def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
-    """No bundled migration rides the no-transaction directive unlisted.
-
-    Guards against accidentally retrofitting the mechanism onto existing
-    migrations, which the framework requires to stay transactional: an old
-    file that gains the directive appears here as a key outside the
-    allowlist, and so does any new one.
-    """
+    """Shipped history (<= 01.00.52_05) keeps its exact no-transaction set, and
+    every bundled no-transaction migration (including 01.00.53+) passes both
+    the transaction-control and concurrent-index pre-execution guards."""
     discovered = migrate.discover()
     assert discovered, "expected bundled migrations"
-    outside_a_transaction = {m.key for m in discovered if not m.use_transaction}
-    assert outside_a_transaction == _NO_TRANSACTION_ALLOWLIST, (
-        "the bundled set's no-transaction migrations drifted from the "
-        f"allowlist (unexpected: {outside_a_transaction - _NO_TRANSACTION_ALLOWLIST}, "
-        f"stale: {_NO_TRANSACTION_ALLOWLIST - outside_a_transaction})"
+    shipped_outside_tx = {
+        m.key for m in discovered if m.version <= _SHIPPED_HISTORY_CEILING and not m.use_transaction
+    }
+    assert shipped_outside_tx == _NO_TRANSACTION_ALLOWLIST, (
+        "the shipped history's no-transaction migrations drifted from the "
+        f"allowlist (unexpected: {shipped_outside_tx - _NO_TRANSACTION_ALLOWLIST}, "
+        f"stale: {_NO_TRANSACTION_ALLOWLIST - shipped_outside_tx})"
     )
+    for m in discovered:
+        if not m.use_transaction:
+            statements = migrate.split_statements(m.render("taskq"))
+            _reject_transaction_control(m, statements)
+            _validate_no_transaction_index_statements(m, statements, schema="taskq")
 
 
 def test_discover_marks_directive_in_leading_comment_block(
@@ -847,10 +849,9 @@ _GUARD_REJECTION_LINES = [
     "migration 01.00.02_01_post_txctl.sql failed: migration '01.00.02_01_post_txctl.sql' "
     "is marked no-transaction but contains transaction-control statement 'BEGIN'; "
     "remove it, the runner manages transactions",
-    "Nothing was executed, the file was rejected before any "
-    "statement ran (transaction-control statements are forbidden "
-    "in a -- taskq:no-transaction migration).",
-    "Action: remove the transaction-control statement and re-run `taskq migrate up`.",
+    "Nothing was executed: the file was rejected by the pre-execution "
+    "migration guard before any statement ran.",
+    "Action: fix the rejected migration file and re-run `taskq migrate up`.",
 ]
 
 
@@ -1033,3 +1034,251 @@ async def test_diagnose_apply_failure_headline_falls_back_to_type_name() -> None
         object(), "taskq", RuntimeError("   \nDETAIL: something")
     )
     assert d.headline == "RuntimeError"
+
+
+# ── concurrent-index SQL head parser, directives & error contracts ──────────
+
+
+def test_discover_parses_hypertable_fallback_directive_with_no_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both leading directives are parsed in a single leading comment block."""
+    with structlog.testing.capture_logs() as captured:
+        m = _discover_with_content(
+            monkeypatch,
+            "-- taskq:no-transaction\n"
+            "-- TaskQ:Hypertable-Fallback=Blocking  -- safe for jobs_archive\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_idx ON "{schema}".jobs (id);\n',
+        )
+    assert m.use_transaction is False
+    assert m.hypertable_fallback_blocking is True
+    assert not any(e.get("event") == "migration-directive-unrecognized" for e in captured)
+
+
+def test_discover_warns_on_unknown_hypertable_fallback_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid hypertable-fallback value fails closed and logs a warning."""
+    with structlog.testing.capture_logs() as captured:
+        m = _discover_with_content(
+            monkeypatch,
+            "-- taskq:no-transaction\n"
+            "-- taskq:hypertable-fallback=skip\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_idx ON "{schema}".jobs (id);\n',
+        )
+    assert m.use_transaction is False
+    assert m.hypertable_fallback_blocking is False
+    assert any(e.get("event") == "migration-directive-unrecognized" for e in captured)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_index", "expected_table", "expected_unique"),
+    [
+        pytest.param(
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON "taskq".jobs (queue)',
+            "jobs_q_idx",
+            "jobs",
+            False,
+            id="basic-create",
+        ),
+        pytest.param(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Jobs_Unique_Idx ON TASKQ.Jobs (id)",
+            "jobs_unique_idx",
+            "jobs",
+            True,
+            id="unquoted-case-folding-unique",
+        ),
+        pytest.param(
+            "CREATE /* a /* b */ c */ UNIQUE INDEX /* d */ CONCURRENTLY\n"
+            'IF /* e */ NOT -- line\nEXISTS "Mixed""Idx"\n'
+            'ON "taskq"."MixedTable" (id)',
+            'Mixed"Idx',
+            "MixedTable",
+            True,
+            id="quoted-identifiers-and-nested-comments",
+        ),
+    ],
+)
+def test_validate_no_transaction_index_statements_parses_valid_creates(
+    sql: str, expected_index: str, expected_table: str, expected_unique: bool
+) -> None:
+    plan = _validate_no_transaction_index_statements(_nt_migration(), [sql], schema="taskq")
+    assert plan.has_concurrently is True
+    assert plan.create is not None
+    assert plan.create.index_name == expected_index
+    assert plan.create.table_schema == "taskq"
+    assert plan.create.table_name == expected_table
+    assert plan.create.unique is expected_unique
+
+
+def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
+    multi_drop = _validate_no_transaction_index_statements(
+        _nt_migration(),
+        [
+            'DROP INDEX CONCURRENTLY IF EXISTS "taskq".idx_a',
+            'DROP INDEX CONCURRENTLY IF EXISTS "taskq".idx_b',
+        ],
+        schema="taskq",
+    )
+    assert multi_drop.create is None
+    assert multi_drop.has_concurrently is True
+    assert len(multi_drop.drops) == 2
+
+    legacy_pair = _validate_no_transaction_index_statements(
+        _nt_migration(),
+        [
+            'DROP INDEX CONCURRENTLY IF EXISTS "taskq".jobs_q_idx',
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON "taskq".jobs (queue)',
+        ],
+        schema="taskq",
+    )
+    assert legacy_pair.create is not None
+    assert legacy_pair.create.index_name == "jobs_q_idx"
+    assert len(legacy_pair.drops) == 1
+
+
+@pytest.mark.parametrize(
+    ("statements", "match"),
+    [
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY ON "taskq".jobs (queue)'],
+            "unnamed",
+            id="unnamed-create",
+        ),
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY IF NOT EXISTS ON "taskq".jobs (queue)'],
+            "unnamed",
+            id="unnamed-create-with-if-not-exists",
+        ),
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY jobs_q_idx ON "taskq".jobs (queue)'],
+            "IF NOT EXISTS",
+            id="missing-if-not-exists",
+        ),
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON ONLY "taskq".jobs (queue)'],
+            "ONLY",
+            id="on-only-rejected",
+        ),
+        pytest.param(
+            ["CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON jobs (queue)"],
+            "expected 'taskq'",
+            id="unqualified-table-schema",
+        ),
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON "other".jobs (queue)'],
+            "expected 'taskq'",
+            id="mismatched-table-schema",
+        ),
+        pytest.param(
+            ['CREATE INDEX CONCURRENTLY IF NOT EXISTS "taskq".jobs_q_idx ON "taskq".jobs (queue)'],
+            "schema-qualified the index name",
+            id="schema-qualified-index-name",
+        ),
+        pytest.param(
+            ['DROP INDEX CONCURRENTLY IF EXISTS "other".jobs_q_idx'],
+            "expected 'taskq'",
+            id="mismatched-drop-schema",
+        ),
+        pytest.param(
+            [
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON "taskq".jobs (queue)',
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_b ON "taskq".jobs (status)',
+            ],
+            "at most one",
+            id="multiple-concurrent-creates",
+        ),
+        pytest.param(
+            [
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON "taskq".jobs (queue)',
+                'CREATE TABLE "taskq".extra (id int)',
+            ],
+            "unrelated statements",
+            id="mixed-unrelated-statement",
+        ),
+        pytest.param(
+            [
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON "taskq".jobs (queue)',
+                'DROP INDEX CONCURRENTLY IF EXISTS "taskq".idx_a',
+            ],
+            "incompatible DROP INDEX CONCURRENTLY",
+            id="drop-after-create",
+        ),
+        pytest.param(
+            [
+                'DROP INDEX CONCURRENTLY IF EXISTS "taskq".other_idx',
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON "taskq".jobs (queue)',
+            ],
+            "incompatible DROP INDEX CONCURRENTLY",
+            id="drop-different-index-with-create",
+        ),
+    ],
+)
+def test_validate_no_transaction_index_statements_rejects_unsafe_forms(
+    statements: list[str], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match) as exc_info:
+        _validate_no_transaction_index_statements(_nt_migration(), statements, schema="taskq")
+    assert getattr(exc_info.value, "taskq_guard_rejection", False) is True
+
+
+def test_migration_lock_timeout_error_rolled_back_wording() -> None:
+    """rolled_back=False never falsely claims rollback and states re-run is self-healing."""
+    m = _nt_migration()
+    tx_err = migrate.MigrationLockTimeoutError(m, 5.0)
+    assert tx_err.rolled_back is True
+    assert "The migration rolled back and nothing was applied." in str(tx_err)
+
+    nt_err = migrate.MigrationLockTimeoutError(m, 5.0, rolled_back=False)
+    assert nt_err.rolled_back is False
+    msg = str(nt_err)
+    assert "The migration rolled back and nothing was applied." not in msg
+    assert "WITHOUT a transaction" in msg
+    assert "NOT roll back" in msg
+    assert "self-healing" in msg
+
+
+def test_new_migration_exceptions_are_exported_with_attributes() -> None:
+    m = _nt_migration()
+    assert "InvalidIndexAfterMigrationError" in migrate.__all__
+    assert "HypertableConcurrentIndexError" in migrate.__all__
+
+    inv_err = migrate.InvalidIndexAfterMigrationError(m, schema="taskq", index_name="jobs_idx")
+    assert isinstance(inv_err, RuntimeError)
+    assert inv_err.migration is m
+    assert inv_err.schema == "taskq"
+    assert inv_err.index_name == "jobs_idx"
+    assert "jobs_idx" in str(inv_err)
+
+    hyp_err = migrate.HypertableConcurrentIndexError(
+        m,
+        schema="taskq",
+        table_name="jobs_archive",
+        index_name="jobs_archive_idx",
+        reason="timescaledb_hypertable",
+    )
+    assert isinstance(hyp_err, RuntimeError)
+    assert hyp_err.migration is m
+    assert hyp_err.schema == "taskq"
+    assert hyp_err.table_name == "jobs_archive"
+    assert hyp_err.index_name == "jobs_archive_idx"
+    assert "-- taskq:hypertable-fallback=blocking" in str(hyp_err)
+
+
+def test_render_apply_failure_lines_reports_concurrent_index_guard_message() -> None:
+    d = migrate.ApplyFailureDiagnosis(
+        headline=(
+            "migration '90.00.00_01_post_bad.sql' contains CREATE INDEX CONCURRENTLY "
+            "'jobs_idx' without IF NOT EXISTS"
+        ),
+        failed_filename="90.00.00_01_post_bad.sql",
+        use_transaction=False,
+        invalid_indexes=(),
+        schema="taskq",
+        guard_rejected=True,
+    )
+    lines = migrate.render_apply_failure_lines(d)
+    joined = "\n".join(lines)
+    assert "without IF NOT EXISTS" in joined
+    assert "Nothing was executed" in joined
+    assert "transaction-control statements" not in joined

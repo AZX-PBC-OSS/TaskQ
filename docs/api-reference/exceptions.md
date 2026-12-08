@@ -11,7 +11,8 @@ the worker/subsystem errors (`BatchIdExistsError`, `PgCapabilityProbeError`,
 *Module reference* below but are not job-operation errors, so the consumer
 taxonomy does not index them. Operator machinery keeps its own typed errors
 beside its code, not here: `taskq.migrate`'s `MigrationLockTimeoutError` /
-`ChecksumDriftError` (the CLI surfaces them as `SystemExit`), the worker
+`ChecksumDriftError` / `InvalidIndexAfterMigrationError` /
+`HypertableConcurrentIndexError` (the CLI surfaces them as `SystemExit`), the worker
 health probes' bind errors, `OtelExporterConfigurationError`,
 `TimescaleDBUnavailableError`. None of them is a job-operation error.
 

@@ -1037,7 +1037,12 @@ async def _apply_template_migrations(
         # module does not pull in the migration runner (and its driver).
         from taskq.migrate import apply_pending
 
-        await apply_pending(conn, schema=schema, phase=phase)
+        await apply_pending(
+            conn,
+            schema=schema,
+            phase=phase,
+            _plain_concurrent_indexes=True,
+        )
         if seed_default_actors:
             await testing_pg.seed_actors(conn, schema=schema)
         if extra_setup is not None:

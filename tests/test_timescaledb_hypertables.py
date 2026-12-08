@@ -3315,3 +3315,128 @@ def test_census_point_in_time_posture_is_documented() -> None:
         "the deploy window's exclusivity is what closes the window in practice"
     )
     assert "re-run" in section, "the recovery (remediate, re-run) must stay named"
+
+
+async def test_hypertable_concurrent_index_refuses_without_fallback_and_succeeds_with_directive(
+    timescale_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Already-converted hypertable refuses CONCURRENTLY without the opt-in
+    directive, succeeds with ``-- taskq:hypertable-fallback=blocking`` (logged
+    as downgraded, bounded by ddl_lock_timeout, byte-identical checksum and
+    use_transaction=False), and ``disable_hypertables`` preserves the index."""
+    import structlog.testing
+
+    from taskq import migrate as migrate_mod
+    from taskq.migrate import HypertableConcurrentIndexError, Migration
+
+    schema = "tscic_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    locker = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        real_migrations = discover()
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+
+        no_fallback = Migration(
+            version="90.30.00_01",
+            phase="pre",
+            description="archive_actor_idx",
+            filename="90.30.00_01_pre_archive_actor_idx.sql",
+            sql_template=(
+                "-- taskq:no-transaction\n"
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_actor_queue_idx "
+                'ON "{schema}".jobs_archive (actor, queue);\n'
+            ),
+            use_transaction=False,
+            hypertable_fallback_blocking=False,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real_migrations, no_fallback])
+
+        with pytest.raises(HypertableConcurrentIndexError) as exc_info:
+            await apply_pending(conn, schema=schema)
+        assert exc_info.value.reason == "timescaledb_hypertable"
+        assert exc_info.value.table_name == "jobs_archive"
+        assert no_fallback.key not in await migrate_mod.list_applied(conn, schema)
+
+        with_fallback = Migration(
+            version="90.30.00_01",
+            phase="pre",
+            description="archive_actor_idx",
+            filename="90.30.00_01_pre_archive_actor_idx.sql",
+            sql_template=(
+                "-- taskq:no-transaction\n"
+                "-- taskq:hypertable-fallback=blocking\n"
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_actor_queue_idx "
+                'ON "{schema}".jobs_archive (actor, queue);\n'
+            ),
+            use_transaction=False,
+            hypertable_fallback_blocking=True,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real_migrations, with_fallback])
+
+        # Verify ddl_lock_timeout bounds the downgraded plain index build.
+        locker_tx = locker.transaction()
+        await locker_tx.start()
+        try:
+            await locker.execute(f'LOCK TABLE "{schema}".jobs_archive IN ACCESS EXCLUSIVE MODE')
+            with pytest.raises(migrate_mod.MigrationLockTimeoutError) as lock_exc:
+                async with asyncio.timeout(15):
+                    await apply_pending(conn, schema=schema, ddl_lock_timeout=0.5)
+            assert lock_exc.value.rolled_back is False
+            assert with_fallback.key not in await migrate_mod.list_applied(conn, schema)
+        finally:
+            await locker_tx.rollback()
+
+        with structlog.testing.capture_logs() as captured:
+            applied = await apply_pending(conn, schema=schema)
+        assert [m.key for m in applied] == [with_fallback.key]
+        assert any(
+            e.get("event") == "migration-concurrently-downgraded"
+            and e.get("reason") == "timescaledb_hypertable"
+            and e.get("table") == "jobs_archive"
+            for e in captured
+        )
+        ledger_row = await conn.fetchrow(
+            f'SELECT checksum, use_transaction FROM "{schema}".schema_migrations '
+            "WHERE version = $1",
+            with_fallback.key,
+        )
+        assert ledger_row is not None
+        assert ledger_row["checksum"] == with_fallback.checksum(schema)
+        assert ledger_row["use_transaction"] is False
+
+        idx_valid = await conn.fetchval(
+            """
+            SELECT ix.indisvalid AND ix.indisready AND ix.indislive
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_actor_queue_idx'
+            """,
+            schema,
+        )
+        assert idx_valid is True
+
+        # disable_hypertables rebuilds the staging schema with the same
+        # discovered migration set and preserves the new index on plain PG.
+        await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert await _hypertable_names(conn, schema) == set()
+        preserved = await conn.fetchval(
+            """
+            SELECT ix.indisvalid AND ix.indisready AND ix.indislive
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_actor_queue_idx'
+            """,
+            schema,
+        )
+        assert preserved is True, "disable_hypertables must preserve the new index"
+    finally:
+        await locker.close()
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()

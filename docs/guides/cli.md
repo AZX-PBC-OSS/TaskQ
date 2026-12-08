@@ -118,7 +118,7 @@ Shows which migrations have been applied and which are pending.
 taskq migrate status
 ```
 
-Connects to the resolved Postgres DSN (`TASKQ_PG_DSN_DIRECT`, then `TASKQ_PG_DSN`, falling back to `TASKQ_PG_DSN_POOLED` in pooled-only pods), queries `{schema}.schema_migrations`, and prints one line per discovered migration file.
+Connects to the resolved Postgres DSN (`TASKQ_PG_DSN_DIRECT`, then `TASKQ_PG_DSN`, falling back to `TASKQ_PG_DSN_POOLED` in pooled-only pods), queries `{schema}.schema_migrations`, prints one line per discovered migration file, and reports any checksum drifts or `INVALID` indexes present in the schema.
 
 **Example output:**
 
@@ -155,7 +155,7 @@ taskq migrate up [OPTIONS]
 | `--phase` | `pre \| post \| None` | `None` | Restrict to only `pre` or only `post` phase migrations. When absent, applies both phases in order. |
 | `--target` | `str \| None` | `None` | Stop after applying this migration version (inclusive). Version format matches the filename prefix, e.g. `01.00.00_01`. |
 | `--max-steps` | `int \| None` | `None` | Maximum number of migrations to apply in this invocation. |
-| `--ddl-lock-timeout` | `float` | `30` | Seconds a transactional migration waits for a table lock before it fails and rolls back (`SET LOCAL lock_timeout`; see [Upgrading: the migration gave up waiting for a table lock](upgrading.md#the-migration-gave-up-waiting-for-a-table-lock)). `0` waits indefinitely, parking every statement on the table behind the queued DDL. Values below one millisecond and non-finite values (`nan`, `inf`) are refused: a sub-millisecond bound would truncate to `lock_timeout = 0` and wait indefinitely, the opposite of what was asked. |
+| `--ddl-lock-timeout` | `float` | `30` | Seconds a migration's DDL waits for a table lock before giving up (`SET LOCAL lock_timeout` for transactional migrations; scoped session `SET lock_timeout` around regular-table `CONCURRENTLY` index DDL, restored to `0` in `finally`; see [Upgrading: the migration gave up waiting for a table lock](upgrading.md#the-migration-gave-up-waiting-for-a-table-lock)). `0` waits indefinitely, parking conflicting statements behind queued DDL. Values below one millisecond and non-finite values (`nan`, `inf`) are refused: a sub-millisecond bound would truncate to `lock_timeout = 0` and wait indefinitely, the opposite of what was asked. |
 | `--allow-checksum-drift` | `bool` | `false` | Proceed past a drifted checksum ledger: an APPLIED migration's ledger checksum differs from the bundled file, which refuses the run by default. Verify the edit is safe first; the drift is still logged as a `migration-checksum-drift` warning on every run and the ledger keeps the stored checksum. See [Upgrading: the checksum ledger](upgrading.md). |
 | `--pg-credential-provider` | `str \| None` | `None` | `module:attr` reference to a `PgCredentialProvider`. The connection is opened through it instead of the DSN's static password. Overrides `TASKQ_PG_CREDENTIAL_PROVIDER`. See [Managed identities](managed-identities.md). |
 
