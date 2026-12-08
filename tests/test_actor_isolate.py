@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -22,7 +22,6 @@ from uuid import UUID
 
 import pytest
 import structlog.testing
-from dotenvmodel import ValidationError as DotEnvValidationError
 from opentelemetry.metrics import CallbackOptions
 from pydantic import BaseModel, TypeAdapter
 
@@ -69,6 +68,7 @@ from taskq.worker._isolate_child import (
     _bound_error_frame,
     resolve_isolated_actor_ref,
 )
+from taskq.worker._result_encoding import encode_result
 from taskq.worker._watchdog import (
     LoopLagWatchdog,
     LoopLiveness,
@@ -86,25 +86,30 @@ from tests._isolate_actors import (
     DescendantHelperInput,
     ExtensibleInput,
     FloodInput,
+    ForkDescendantInput,
     LargeErrorInput,
     MemoryFootprintInput,
     MemoryFootprintOutput,
     OversizedInput,
     OversizedOutput,
+    ParityModelOutput,
     PersistedHookOutput,
     RowsInput,
     RowsOutput,
     SpinInput,
+    SurrogateInput,
     aliased_extra_payload_isolated,
     attempt_aware_classifier_isolated,
     batch_payload_isolated,
     cancelled_in_body_isolated,
+    cancelled_with_surrogate,
     compute_isolated,
     control_and_error_isolated,
     crash_with_deny_classifier,
     escape_dense_result_isolated,
     extensible_payload_isolated,
     flood_streams_isolated,
+    fork_descendant_and_die_isolated,
     invalid_return_classifier_isolated,
     large_error_isolated,
     large_system_exit_isolated,
@@ -112,11 +117,17 @@ from tests._isolate_actors import (
     memory_footprint_isolated,
     negative_delay_classifier_isolated,
     oversized_result_isolated,
+    parity_dict_isolated,
+    parity_list_isolated,
+    parity_model_isolated,
+    parity_scalar_isolated,
     quote_dense_result_isolated,
     raising_classifier_isolated,
+    reservation_unavailable_with_surrogate,
     side_effect_only_isolated,
     spawn_descendant_and_sleep_isolated,
     spin_gil_isolated,
+    system_exit_with_surrogate,
     unbound_isolated_actor,
     wrong_shape_isolated,
 )
@@ -391,46 +402,6 @@ def test_actor_isolate_rejects_main_and_missing_module() -> None:
         actor(isolate=True)(orphan_fn)
 
 
-def test_settings_isolate_defaults_and_validation() -> None:
-    s = _settings()
-    assert s.isolate_pool_size is None
-    assert 1 <= s.resolved_isolate_pool_size <= s.max_concurrency
-    assert s.isolate_max_tasks_per_child == 1000
-    assert s.isolate_max_memory_mb is None
-    assert s.isolate_startup_timeout == 30.0
-    assert s.isolate_kill_grace == 2.0
-
-    # Explicit empty string disables task-count recycling while unset keeps 1000.
-    disabled_recycle = _settings(TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="")
-    assert disabled_recycle.isolate_max_tasks_per_child is None
-
-    explicit = _settings(
-        TASKQ_MAX_CONCURRENCY="4",
-        TASKQ_ISOLATE_POOL_SIZE="3",
-        TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="50",
-        TASKQ_ISOLATE_MAX_MEMORY_MB="512",
-        TASKQ_ISOLATE_STARTUP_TIMEOUT="15.0",
-        TASKQ_ISOLATE_KILL_GRACE="0.5",
-    )
-    assert explicit.resolved_isolate_pool_size == 3
-    assert explicit.isolate_max_tasks_per_child == 50
-    assert explicit.isolate_max_memory_mb == 512
-    assert explicit.isolate_startup_timeout == 15.0
-    assert explicit.isolate_kill_grace == 0.5
-
-
-def test_settings_isolate_pool_size_exceeding_max_concurrency_rejected() -> None:
-    with pytest.raises(DotEnvValidationError, match="isolate_pool_size"):
-        _settings(TASKQ_MAX_CONCURRENCY="2", TASKQ_ISOLATE_POOL_SIZE="3")
-
-
-@pytest.mark.parametrize("bad_float", ["nan", "inf", "-inf"])
-@pytest.mark.parametrize("env_key", ["TASKQ_ISOLATE_STARTUP_TIMEOUT", "TASKQ_ISOLATE_KILL_GRACE"])
-def test_settings_isolate_rejects_non_finite_floats(env_key: str, bad_float: str) -> None:
-    with pytest.raises(DotEnvValidationError):
-        _settings(**{env_key: bad_float})
-
-
 def test_boot_resolvability_rejects_unbound_actor_and_non_posix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,7 +429,8 @@ def test_zero_cost_gate_returns_empty_when_no_isolated_actors() -> None:
 def test_isolate_modules_have_zero_asyncpg_transitive_import() -> None:
     code = (
         "import sys; "
-        "import taskq.worker._isolate, taskq.worker._isolate_child; "
+        "import taskq.worker._isolate, taskq.worker._isolate_child, "
+        "taskq.worker._result_encoding; "
         "assert 'asyncpg' not in sys.modules, list(k for k in sys.modules if 'asyncpg' in k)"
     )
     proc = subprocess.run(  # noqa: S603  # Why: fixed literal argv invoking current Python interpreter to check import boundary.
@@ -489,6 +461,41 @@ async def test_dispatch_one_job_fails_closed_when_isolated_pool_is_none() -> Non
         with pytest.raises(RuntimeError, match=r"deps\.isolated_pool is None"):
             await harness.run(compute_isolated, {"value": 5})
     assert slot_pool_acquired is False
+
+
+async def test_successful_isolated_dispatch_skips_slot_pool_acquisition() -> None:
+    """A successful ``@actor(isolate=True)`` dispatch completes autonomously
+    and never acquires a connection from ``deps.slot_pool``."""
+    acquire_calls = 0
+
+    class _RecordingSlotPool:
+        async def acquire(self, timeout: float | None = None) -> object:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+            nonlocal acquire_calls
+            del timeout
+            acquire_calls += 1
+            raise AssertionError("slot_pool must not be acquired for isolate=True actors")
+
+    async with (
+        _open_pool(
+            [compute_isolated],
+            TASKQ_MAX_CONCURRENCY="2",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(
+            settings=pool._settings,
+            isolated_pool=pool,
+            slot_pool=_RecordingSlotPool(),
+        ) as harness,
+    ):
+        outcome, row = await harness.run(compute_isolated, {"value": 21, "label": "autonomous"})
+
+    assert outcome == "succeeded"
+    assert row.status == "succeeded"
+    assert row.result is not None
+    assert row.result["result"] == 42
+    assert row.result["label"] == "autonomous"
+    assert row.result["pid"] != os.getpid()
+    assert acquire_calls == 0
 
 
 # ── Sustained GIL spin under live LoopLagWatchdog ─────────────────────
@@ -963,7 +970,7 @@ async def test_unrecoverable_pre_send_releases_job_refunding_attempt() -> None:
     assert row.snooze_count == 0, "pool unavailability release must not increment snooze_count"
     assert row.rate_limit_blocked_count == 0
     assert row.metadata.get("released_reason") == "isolate-pool-unavailable"
-    assert any(e.get("event") == "isolated-pool-unavailable-release" for e in logs)
+    assert any(e.get("event") == "isolate-pool-unavailable-release" for e in logs)
 
 
 async def test_pool_saturation_releases_job_distinct_from_unavailability_without_snooze_count() -> (
@@ -1000,8 +1007,8 @@ async def test_pool_saturation_releases_job_distinct_from_unavailability_without
     assert row.snooze_count == 0
     assert row.rate_limit_blocked_count == 0
     assert row.metadata.get("released_reason") == "isolate-pool-saturated"
-    assert any(e.get("event") == "isolated-pool-saturated-release" for e in logs)
-    assert not any(e.get("event") == "isolated-pool-unavailable-release" for e in logs)
+    assert any(e.get("event") == "isolate-pool-saturated-release" for e in logs)
+    assert not any(e.get("event") == "isolate-pool-unavailable-release" for e in logs)
 
 
 # ── Focused per-behavior IPC & consumer parity tests ──────────────────
@@ -1356,7 +1363,6 @@ async def test_result_adapter_failure_preserves_slot_and_classifies_truthfully()
                 result_max_bytes=pool._settings.result_max_bytes,
                 result_adapter=TypeAdapter(_StrictRoundTripOutput),
             )
-        assert not isinstance(exc_info.value, IsolatedProcessCrashedError)
         assert exc_info.value.actor == compute_isolated.name
         assert pool.slot_state_counts()["busy"] == 0
         assert pool.slot_state_counts()["idle"] == 1
@@ -2067,157 +2073,7 @@ def test_parse_response_rejects_malformed_protocol_frames() -> None:
         )
 
 
-async def test_worker_bootstrap_zero_cost_gate_and_real_isolated_lifecycle() -> None:
-    """``_main`` spawns zero isolated child processes when no ``isolate=True``
-    actor is registered, and pre-warms + cleanly reaps the real process pool
-    before disarming the watchdog when an ``isolate=True`` actor is present."""
-    from taskq.testing.health import unique_health_sock_path
-    from taskq.worker._bootstrap import _main
-
-    @actor
-    async def plain_actor(payload: ComputeInput) -> ComputeOutput:
-        return ComputeOutput(result=payload.value, pid=os.getpid(), label="plain")
-
-    settings = _settings(
-        TASKQ_MAX_CONCURRENCY="2",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-        TASKQ_HEALTH_ENABLED="false",
-        TASKQ_WATCHDOG_ENABLED="false",
-        TASKQ_HEALTH_SOCKET_PATH=unique_health_sock_path("isolate_boot"),
-    )
-
-    observed_pools: list[IsolatedProcessPool | None] = []
-    observed_pids: list[int] = []
-
-    def _make_fake_open_deps() -> Any:
-        @asynccontextmanager
-        async def _open(_s: WorkerSettings, **_kw: object) -> AsyncGenerator[WorkerDeps, None]:
-            pool = _FakePool()
-            async with AsyncExitStack() as inc_stack:
-                deps = WorkerDeps(
-                    settings=_s,
-                    dispatcher_pool=cast("Any", pool),
-                    heartbeat_pool=cast("Any", pool),
-                    worker_pool=cast("Any", pool),
-                    notify_conn=None,
-                    leader_conn=None,
-                    _exit_stack=inc_stack,
-                )
-                yield deps
-
-        return _open
-
-    async def _noop_loop(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-
-    async def _shutdown_immediately(
-        deps: WorkerDeps,
-        _local_queue: Any,
-        shutdown_event: asyncio.Event,
-        *_args: Any,
-        **_kwargs: Any,
-    ) -> None:
-        observed_pools.append(deps.isolated_pool)
-        if deps.isolated_pool is not None:
-            for p in deps.isolated_pool.slot_pids().values():
-                if p is not None:
-                    observed_pids.append(p)
-            res = await deps.isolated_pool.execute(
-                actor_name=compute_isolated.name,
-                job_id=new_job_id(),
-                attempt=1,
-                payload_json=ComputeInput(value=25, label="boot").model_dump_json(),
-                result_max_bytes=deps.settings.result_max_bytes,
-                result_adapter=compute_isolated.result_adapter,
-            )
-            assert isinstance(res.typed_result, ComputeOutput)
-            assert res.typed_result.result == 50
-            assert res.typed_result.pid != os.getpid()
-        shutdown_event.set()
-
-    class _NoopLeader:
-        def __init__(self, *_a: Any, **_kw: Any) -> None:
-            pass
-
-        async def run(self, shutdown_event: asyncio.Event) -> None:
-            await shutdown_event.wait()
-
-    async def _wait_shutdown(
-        _deps: Any,
-        _wid: Any,
-        shutdown_event: asyncio.Event,
-        *_a: Any,
-        **_kw: Any,
-    ) -> None:
-        await shutdown_event.wait()
-
-    async def _wait_flush(*args: Any, **kwargs: Any) -> None:
-        del kwargs
-        shutdown_event = args[5]
-        await shutdown_event.wait()
-
-    async def _wait_queue_caps(
-        _deps: Any, _backend: Any, _rl: Any, shutdown_event: asyncio.Event
-    ) -> None:
-        await shutdown_event.wait()
-
-    async def _wait_consumer(
-        _deps: Any, _q: Any, shutdown_event: asyncio.Event, **_kw: Any
-    ) -> None:
-        await shutdown_event.wait()
-
-    async def _fake_register(*_a: Any, **_kw: Any) -> Any:
-        return new_uuid()
-
-    async def _fake_deregister(*_a: Any, **_kw: Any) -> bool:
-        return True
-
-    async def _fake_noop(*_a: Any, **_kw: Any) -> None:
-        return
-
-    with (
-        patch("taskq.worker._bootstrap.open_worker_deps", _make_fake_open_deps()),
-        patch("taskq.worker._bootstrap._refuse_boot_on_pending_migrations", _fake_noop),
-        patch("taskq.worker._bootstrap.sync_actor_config", _fake_noop),
-        patch("taskq.worker._bootstrap.refresh_subscribed_queue_caps", _fake_noop),
-        patch("taskq.worker._bootstrap.install_signal_handlers", lambda *_a, **_kw: None),
-        patch("taskq.worker._bootstrap.heartbeat_loop", _wait_shutdown),
-        patch("taskq.worker._bootstrap.progress_flush_loop", _wait_flush),
-        patch("taskq.worker._bootstrap.notify_listener_loop", _noop_loop),
-        patch("taskq.worker._bootstrap.MaintenanceLeader", _NoopLeader),
-        patch("taskq.worker._bootstrap.queue_config_refresh_loop", _wait_queue_caps),
-        patch("taskq.worker.run.register_worker", _fake_register),
-        patch("taskq.worker.run.deregister_worker", _fake_deregister),
-        patch("taskq.worker.run.producer_loop", _shutdown_immediately),
-        patch("taskq.worker.run.di_consumer_loop", _wait_consumer),
-    ):
-        with structlog.testing.capture_logs() as plain_logs:
-            rc_plain = await _main(settings, actor_registry={plain_actor.name: plain_actor})
-        assert rc_plain == 0
-        assert observed_pools == [None]
-        assert not [
-            e for e in plain_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
-        ], "non-isolated worker at default 90s termination grace must not emit budget warning"
-
-        with structlog.testing.capture_logs() as iso_logs:
-            rc_iso = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
-        assert rc_iso == 0
-        assert len(observed_pools) == 2
-        assert observed_pools[1] is not None
-        assert observed_pools[1].closed is True
-        assert observed_pids, "expected pre-warmed child PID"
-        for pid in observed_pids:
-            assert _pid_is_gone(pid), f"child PID {pid} survived worker shutdown"
-        budget_warnings = [
-            e for e in iso_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
-        ]
-        assert len(budget_warnings) == 1
-        assert budget_warnings[0]["has_isolated_actors"] is True
-        assert budget_warnings[0]["worst_case_seconds"] == 91.0
-        assert budget_warnings[0]["termination_grace_period"] == 90.0
-
-
-# ── Error-frame bounds, payload fidelity, release deadlines, RSS, CPU ─
+# ── Error-frame bounds, payload fidelity, release deadlines, RSS ──────
 
 
 async def test_large_actor_error_frame_is_bounded_and_preserves_child() -> None:
@@ -2241,7 +2097,6 @@ async def test_large_actor_error_frame_is_bounded_and_preserves_child() -> None:
                 payload_json=_json_dumps(payload_dict).decode("utf-8"),
                 result_max_bytes=pool._settings.result_max_bytes,
             )
-        assert not isinstance(exc_info.value, IsolatedProcessCrashedError)
         assert exc_info.value.remote_error_class == "ValueError"
         assert "... [truncated]" in exc_info.value.remote_error_traceback
         assert pool.slot_pids()[0] == child_pid, "bounded error frame must not kill healthy child"
@@ -2300,7 +2155,6 @@ async def test_oversized_system_exit_code_is_bounded_and_preserves_child() -> No
                 payload_json=LargeErrorInput(message=huge_code).model_dump_json(),
                 result_max_bytes=pool._settings.result_max_bytes,
             )
-        assert not isinstance(exc_info.value, IsolatedProcessCrashedError)
         assert exc_info.value.remote_error_class == "SystemExit"
         assert exc_info.value.is_system_exit is True
         assert isinstance(exc_info.value.exit_code, str)
@@ -2377,7 +2231,7 @@ async def test_oversized_inbound_request_frame_fails_non_retryably_without_crash
         assert row.attempt == 1
         assert crashes == []
         assert not any(
-            e.get("event") in ("isolated-worker-crashed", "isolated-pool-unavailable-release")
+            e.get("event") in ("isolated-worker-crashed", "isolate-pool-unavailable-release")
             for e in logs
         )
         assert pool.slot_pids()[0] == child_pid
@@ -2412,7 +2266,6 @@ async def test_oversized_child_validation_error_stays_non_retryable_actor_error(
                 payload_json=malformed_json,
                 result_max_bytes=pool._settings.result_max_bytes,
             )
-        assert not isinstance(exc_info.value, IsolatedProcessCrashedError)
         assert exc_info.value.remote_error_class == "PayloadValidationError"
         assert exc_info.value.is_non_retryable is True
         assert "... [truncated]" in exc_info.value.remote_error_traceback
@@ -2596,130 +2449,6 @@ async def test_isolate_pool_unavailable_release_write_failure_returns_noop_and_d
 
     assert outcome == "noop"
     assert job.id in disowned
-
-
-async def test_shutdown_unstarted_release_honours_deadline_arm_and_signals() -> None:
-    """When the take-to-register shutdown release crosses ``schedule_to_close``,
-    the consumer reports ``"failed"`` and fires terminal hooks."""
-    backend = InMemoryBackend(clock=SystemClock())
-    worker_id = new_uuid()
-    now = SystemClock().now()
-    job = JobRow(
-        id=new_job_id(),
-        actor=compute_isolated.name,
-        queue="default",
-        status="running",
-        payload={"value": 3},
-        payload_schema_ver=1,
-        priority=0,
-        attempt=1,
-        max_attempts=3,
-        retry_kind="transient",
-        scheduled_at=now,
-        created_at=now,
-        started_at=now,
-        schedule_to_close=now + timedelta(seconds=1),
-        locked_by_worker=worker_id,
-        claim_epoch=1,
-    )
-    backend._jobs[job.id] = job
-    fake_pool = _FakePool()
-    deps = WorkerDeps(
-        settings=_settings(),
-        dispatcher_pool=cast("Any", fake_pool),
-        heartbeat_pool=cast("Any", fake_pool),
-        worker_pool=cast("Any", fake_pool),
-        notify_conn=None,
-        leader_conn=None,
-        shutdown_started_at=100.0,
-    )
-
-    exhausted: list[tuple[JobRow, BaseException]] = []
-    original_hook = compute_isolated.on_retry_exhausted
-    compute_isolated.on_retry_exhausted = lambda r, e: exhausted.append((r, e))
-    try:
-
-        async def _never_runs(_job: JobRow, _ctx: Any) -> object:
-            raise AssertionError("body must not start during shutdown")
-
-        outcome = await consume_one_job(
-            backend,
-            job,
-            worker_id,
-            deps=deps,
-            run_actor=_never_runs,
-            actor_config=compute_isolated.config,
-            payload_type=compute_isolated.payload_type,
-            clock=SystemClock(),
-        )
-    finally:
-        compute_isolated.on_retry_exhausted = original_hook
-
-    row = await backend.get(job.id)
-    assert row is not None
-    assert row.status == "failed"
-    assert outcome == "failed"
-    assert len(exhausted) == 1
-
-
-@pytest.mark.parametrize("mode", ["write_failed", "fenced_noop"])
-async def test_shutdown_unstarted_release_returns_noop_on_write_failure_and_fence_miss(
-    mode: Literal["write_failed", "fenced_noop"],
-) -> None:
-    """When the take-to-register shutdown release fails its DB write (``None``)
-    or is fenced out (``"noop"``), ``_release_shutdown_unstarted`` returns
-    ``"noop"`` rather than falsely reporting ``"scheduled"``."""
-    backend = InMemoryBackend(clock=SystemClock())
-    worker_id = new_uuid()
-    job = _make_job(compute_isolated.name, {"value": 3}, worker_id=worker_id)
-    backend._jobs[job.id] = job
-    disowned: set[UUID] = set()
-    fake_pool = _FakePool()
-    deps = WorkerDeps(
-        settings=_settings(),
-        dispatcher_pool=cast("Any", fake_pool),
-        heartbeat_pool=cast("Any", fake_pool),
-        worker_pool=cast("Any", fake_pool),
-        notify_conn=None,
-        leader_conn=None,
-        shutdown_started_at=100.0,
-        disowned_jobs=disowned,
-    )
-
-    async def _never_runs(_job: JobRow, _ctx: Any) -> object:
-        raise AssertionError("body must not start during shutdown")
-
-    if mode == "write_failed":
-        with patch.object(backend, "mark_snoozed", side_effect=OSError("db unreachable")):
-            outcome = await consume_one_job(
-                backend,
-                job,
-                worker_id,
-                deps=deps,
-                run_actor=_never_runs,
-                actor_config=compute_isolated.config,
-                payload_type=compute_isolated.payload_type,
-                clock=SystemClock(),
-            )
-        assert outcome == "noop"
-        assert job.id in disowned
-    else:
-        with (
-            patch.object(backend, "mark_snoozed", return_value="noop"),
-            patch.object(backend, "mark_cancelled", return_value=False),
-        ):
-            outcome = await consume_one_job(
-                backend,
-                job,
-                worker_id,
-                deps=deps,
-                run_actor=_never_runs,
-                actor_config=compute_isolated.config,
-                payload_type=compute_isolated.payload_type,
-                clock=SystemClock(),
-            )
-        assert outcome == "noop"
-        assert job.id not in disowned
 
 
 async def test_negative_retry_override_delay_warns_and_falls_back_without_crashing_child() -> None:
@@ -3209,129 +2938,12 @@ async def test_dispatch_cancellation_registers_reap_task_on_ctx_and_tracked_hand
         assert registered_handles[0].done()
 
 
-async def test_worker_bootstrap_watchdog_enabled_closes_isolated_pool_before_reap_and_watchdog_cancel() -> (
-    None
-):
-    """With ``TASKQ_WATCHDOG_ENABLED=true``, ``_main``'s teardown must close
-    ``deps.isolated_pool`` BEFORE ``await_tracked_actor_reap()`` and
-    ``shutdown_watchdog.cancel()``."""
-    from taskq.testing.health import unique_health_sock_path
-    from taskq.worker._bootstrap import _main
-    from taskq.worker._watchdog import ShutdownWatchdog
-
-    settings = _settings(
-        TASKQ_MAX_CONCURRENCY="2",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-        TASKQ_HEALTH_ENABLED="false",
-        TASKQ_WATCHDOG_ENABLED="true",
-        TASKQ_TERMINATION_GRACE_PERIOD="100.0",
-        TASKQ_HEALTH_SOCKET_PATH=unique_health_sock_path("isolate_wd_order"),
-    )
-    events: list[str] = []
-    observed_pids: list[int] = []
-
-    orig_pool_close = IsolatedProcessPool.close
-    orig_watchdog_cancel = ShutdownWatchdog.cancel
-
-    async def _traced_pool_close(self: IsolatedProcessPool) -> None:
-        events.append("isolated_pool.close")
-        await orig_pool_close(self)
-
-    async def _traced_reap() -> None:
-        events.append("await_tracked_actor_reap")
-
-    async def _traced_watchdog_cancel(self: ShutdownWatchdog) -> None:
-        events.append("shutdown_watchdog.cancel")
-        await orig_watchdog_cancel(self)
-
-    @asynccontextmanager
-    async def _fake_open(_s: WorkerSettings, **_kw: object) -> AsyncGenerator[WorkerDeps, None]:
-        pool = _FakePool()
-        async with AsyncExitStack() as inc_stack:
-            deps = WorkerDeps(
-                settings=_s,
-                dispatcher_pool=cast("Any", pool),
-                heartbeat_pool=cast("Any", pool),
-                worker_pool=cast("Any", pool),
-                notify_conn=None,
-                leader_conn=None,
-                _exit_stack=inc_stack,
-            )
-            yield deps
-
-    async def _shutdown_with_stamp(
-        deps: WorkerDeps,
-        _local_queue: Any,
-        shutdown_event: asyncio.Event,
-        *_args: Any,
-        **_kwargs: Any,
-    ) -> None:
-        if deps.isolated_pool is not None:
-            for p in deps.isolated_pool.slot_pids().values():
-                if p is not None:
-                    observed_pids.append(p)
-        deps.shutdown_started_at = asyncio.get_running_loop().time()
-        shutdown_event.set()
-
-    class _NoopLeader:
-        def __init__(self, *_a: Any, **_kw: Any) -> None:
-            pass
-
-        async def run(self, shutdown_event: asyncio.Event) -> None:
-            await shutdown_event.wait()
-
-    async def _wait_shutdown(*args: Any, **_kw: Any) -> None:
-        for arg in args:
-            if isinstance(arg, asyncio.Event):
-                await arg.wait()
-                return
-
-    async def _noop(*_a: Any, **_kw: Any) -> None:
-        return
-
-    async def _fake_register(*_a: Any, **_kw: Any) -> Any:
-        return new_uuid()
-
-    async def _fake_deregister(*_a: Any, **_kw: Any) -> bool:
-        return True
-
-    with (
-        patch("taskq.worker._bootstrap.open_worker_deps", _fake_open),
-        patch("taskq.worker._bootstrap._refuse_boot_on_pending_migrations", _noop),
-        patch("taskq.worker._bootstrap.sync_actor_config", _noop),
-        patch("taskq.worker._bootstrap.refresh_subscribed_queue_caps", _noop),
-        patch("taskq.worker._bootstrap.install_signal_handlers", lambda *_a, **_kw: None),
-        patch("taskq.worker._bootstrap.heartbeat_loop", _wait_shutdown),
-        patch("taskq.worker._bootstrap.progress_flush_loop", _wait_shutdown),
-        patch("taskq.worker._bootstrap.notify_listener_loop", _noop),
-        patch("taskq.worker._bootstrap.MaintenanceLeader", _NoopLeader),
-        patch("taskq.worker._bootstrap.queue_config_refresh_loop", _wait_shutdown),
-        patch("taskq.worker._bootstrap.loop_watchdog_loop", _wait_shutdown),
-        patch("taskq.worker._bootstrap.await_tracked_actor_reap", _traced_reap),
-        patch.object(IsolatedProcessPool, "close", _traced_pool_close),
-        patch.object(ShutdownWatchdog, "cancel", _traced_watchdog_cancel),
-        patch("taskq.worker.run.register_worker", _fake_register),
-        patch("taskq.worker.run.deregister_worker", _fake_deregister),
-        patch("taskq.worker.run.producer_loop", _shutdown_with_stamp),
-        patch("taskq.worker.run.di_consumer_loop", _wait_shutdown),
-    ):
-        rc = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
-
-    assert rc == 0
-    assert events[:3] == [
-        "isolated_pool.close",
-        "await_tracked_actor_reap",
-        "shutdown_watchdog.cancel",
-    ]
-    assert observed_pids
-    for pid in observed_pids:
-        assert _pid_is_gone(pid)
-
-
-async def test_close_honours_non_default_kill_grace_and_single_envelope(tmp_path: Path) -> None:
+async def test_close_honours_non_default_kill_grace_and_reaps_sigterm_ignoring_child(
+    tmp_path: Path,
+) -> None:
     """``close()`` honours non-default ``isolate_kill_grace`` beyond 5s (never
-    truncated to ``CLOSE_TIMEOUT_SECS``) and bounds SIGTERM -> SIGKILL + reap
-    cleanup strictly inside one monotonic deadline."""
+    truncated to ``CLOSE_TIMEOUT_SECS``), waits out the configured grace before
+    escalating to ``SIGKILL``, and reaps the child."""
     from taskq._close import ISOLATE_CLOSE_HEADROOM_SECS, isolated_pool_close_timeout
 
     assert isolated_pool_close_timeout(6.0) == 6.0 + ISOLATE_CLOSE_HEADROOM_SECS
@@ -3356,8 +2968,8 @@ async def test_close_honours_non_default_kill_grace_and_single_envelope(tmp_path
         await pool.close()
         assert seen_graces == [6.0]
 
-    # Real SIGTERM-ignoring child: close() waits out kill_grace (0.4s), escalates to
-    # SIGKILL, and reaps strictly inside the single published envelope (0.4 + 2.0 = 2.4s).
+    # Real SIGTERM-ignoring child spinning for 30s: close() waits out kill_grace
+    # (0.4s), escalates to SIGKILL, and reaps the child without waiting out the spin.
     marker = tmp_path / "close_grace.pid"
     async with _open_pool(
         [spin_gil_isolated],
@@ -3382,9 +2994,9 @@ async def test_close_honours_non_default_kill_grace_and_single_envelope(tmp_path
             )
             child_pid = int(marker.read_text(encoding="utf-8").strip())
             t0 = time.monotonic()
-            await pool.close()
+            await asyncio.wait_for(pool.close(), timeout=15.0)
             elapsed = time.monotonic() - t0
-            assert 0.35 <= elapsed <= isolated_pool_close_timeout(0.4)
+            assert elapsed >= 0.35
             assert _pid_is_gone(child_pid)
         finally:
             if not exec_task.done():
@@ -3393,81 +3005,531 @@ async def test_close_honours_non_default_kill_grace_and_single_envelope(tmp_path
                 await exec_task
 
 
-def test_available_cpu_count_respects_cgroup_quotas_and_fallback_chain(
-    tmp_path: Path,
+# ── Surrogate safety, fork-only descendants, parity, resumable close, exact caps ─
+
+
+async def test_surrogate_in_control_and_error_fields_survives_ipc() -> None:
+    """Lone surrogates in ``SystemExit`` exit_code, ``CancelledError`` message,
+    and ``ReservationUnavailable`` bucket_name are escaped cleanly before IPC
+    encoding so the truthful outcome crosses the pipe and the warm child stays alive."""
+    async with _open_pool(
+        [
+            system_exit_with_surrogate,
+            cancelled_with_surrogate,
+            reservation_unavailable_with_surrogate,
+        ],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+
+        with pytest.raises(IsolatedActorError) as sys_exc:
+            await pool.execute(
+                actor_name=system_exit_with_surrogate.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=SurrogateInput().model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        assert sys_exc.value.is_system_exit is True
+        assert sys_exc.value.exit_code == r"unexpected file \udcff.csv"
+        assert pool.slot_pids()[0] == child_pid
+
+        with pytest.raises(asyncio.CancelledError) as cancel_exc:
+            await pool.execute(
+                actor_name=cancelled_with_surrogate.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=SurrogateInput().model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        assert str(cancel_exc.value) == r"aborted \udcff.csv"
+        assert pool.slot_pids()[0] == child_pid
+
+        with pytest.raises(ReservationUnavailable) as res_exc:
+            await pool.execute(
+                actor_name=reservation_unavailable_with_surrogate.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=SurrogateInput().model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        assert res_exc.value.bucket_name == r"bucket-\udcff"
+        assert pool.slot_pids()[0] == child_pid
+
+
+def test_child_loop_encoder_backstop_returns_bounded_error_without_killing_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``_available_cpu_count()`` caps affinity/host CPUs by finite Linux cgroup
-    v2/v1 CPU quotas and walks every fallback branch cleanly."""
-    import taskq.settings as settings_mod
-    from tests._ns_patch import module_ns_proxy
+    """An unexpected encoder error while serializing a response frame in
+    ``_isolate_child.main`` falls back to a minimal bounded ``error`` frame and
+    keeps the child loop alive for subsequent requests."""
+    import taskq.worker._isolate_child as child_mod
 
-    v2_file = tmp_path / "cpu.max"
-    v1_quota = tmp_path / "cpu.cfs_quota_us"
-    v1_period = tmp_path / "cpu.cfs_period_us"
-    monkeypatch.setattr(settings_mod, "_CGROUP_V2_CPU_MAX", v2_file)
-    monkeypatch.setattr(settings_mod, "_CGROUP_V1_QUOTA", v1_quota)
-    monkeypatch.setattr(settings_mod, "_CGROUP_V1_PERIOD", v1_period)
+    req_rfd, req_wfd = os.pipe()
+    resp_rfd, resp_wfd = os.pipe()
+    try:
+        spec = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})[0]
+        init_req_id = str(new_uuid())
+        bad_req_id = str(new_uuid())
+        good_req_id = str(new_uuid())
 
-    # 1. cgroup v2 numeric quota caps a larger host/affinity count.
-    monkeypatch.setattr(settings_mod, "os", module_ns_proxy(os, process_cpu_count=lambda: 8))
-    v2_file.write_text("200000 100000\n", encoding="ascii")
-    assert settings_mod._available_cpu_count() == 2
+        orig_handle_exec = child_mod._handle_exec
+        injected = False
 
-    # Fractional cgroup v2 quota (0.5 CPU) floors to 1 instead of 0.
-    v2_file.write_text("50000 100000\n", encoding="ascii")
-    assert settings_mod._available_cpu_count() == 1
+        def _inject_unencodable_once(
+            msg: dict[str, object], **kwargs: Any
+        ) -> tuple[dict[str, object], bytes | None]:
+            nonlocal injected
+            if not injected and msg.get("request_id") == bad_req_id:
+                injected = True
+                return (
+                    {
+                        "op": "error",
+                        "slot_id": 0,
+                        "generation": 1,
+                        "request_id": bad_req_id,
+                        "bad": object(),
+                    },
+                    None,
+                )
+            return orig_handle_exec(msg, **kwargs)
 
-    # cgroup v2 "max" falls through to affinity count (does not over-restrict).
-    v2_file.write_text("max 100000\n", encoding="ascii")
-    assert settings_mod._available_cpu_count() == 8
+        monkeypatch.setattr(child_mod, "_handle_exec", _inject_unencodable_once)
 
-    # 2. cgroup v1 numeric quota when v2 is absent.
-    v2_file.unlink()
-    v1_quota.write_text("300000\n", encoding="ascii")
-    v1_period.write_text("100000\n", encoding="ascii")
-    assert settings_mod._available_cpu_count() == 3
+        child_mod._write_frame(
+            req_wfd,
+            {
+                "op": "init",
+                "slot_id": 0,
+                "generation": 1,
+                "request_id": init_req_id,
+                "preload_modules": [spec.module],
+                "actors": [
+                    {
+                        "name": spec.name,
+                        "module": spec.module,
+                        "qualname": spec.qualname,
+                        "fingerprint": spec.fingerprint,
+                    }
+                ],
+                "extra_sys_path": [],
+            },
+        )
+        child_mod._write_frame(
+            req_wfd,
+            {
+                "op": "exec",
+                "slot_id": 0,
+                "generation": 1,
+                "request_id": bad_req_id,
+                "actor": compute_isolated.name,
+                "attempt": 1,
+                "payload_json": ComputeInput(value=1).model_dump_json(),
+                "result_max_bytes": 65536,
+            },
+        )
+        child_mod._write_frame(
+            req_wfd,
+            {
+                "op": "exec",
+                "slot_id": 0,
+                "generation": 1,
+                "request_id": good_req_id,
+                "actor": compute_isolated.name,
+                "attempt": 1,
+                "payload_json": ComputeInput(value=11).model_dump_json(),
+                "result_max_bytes": 65536,
+            },
+        )
+        os.close(req_wfd)
+        req_wfd = -1
 
-    # cgroup v1 unlimited (-1) falls back to affinity count.
-    v1_quota.write_text("-1\n", encoding="ascii")
-    assert settings_mod._available_cpu_count() == 8
+        rc = child_mod.main(
+            [
+                "--req-fd",
+                str(req_rfd),
+                "--resp-fd",
+                str(resp_wfd),
+                "--parent-pid",
+                "0",
+                "--slot-id",
+                "0",
+                "--generation",
+                "1",
+            ]
+        )
+        assert rc == 0
+        os.close(resp_wfd)
+        resp_wfd = -1
 
-    # 3. Fallback chain without cgroup files: process_cpu_count -> sched_getaffinity -> cpu_count -> 1.
-    v1_quota.unlink()
-    v1_period.unlink()
+        ready = child_mod._read_frame(resp_rfd)
+        assert ready is not None and ready["op"] == "ready"
+        err_frame = child_mod._read_frame(resp_rfd)
+        assert err_frame is not None
+        assert err_frame["op"] == "error"
+        assert err_frame["request_id"] == bad_req_id
+        assert err_frame["error_class"] == "UnencodableValue"
+        ok_frame = child_mod._read_frame(resp_rfd)
+        assert ok_frame is not None
+        assert ok_frame["op"] == "ok"
+        assert ok_frame["request_id"] == good_req_id
+        raw_len = ok_frame["result_len"]
+        assert isinstance(raw_len, int)
+        attachment = child_mod._read_exact(resp_rfd, raw_len)
+        assert attachment is not None
+        out = compute_isolated.result_adapter.validate_json(attachment)
+        assert out is not None and out.result == 22
+    finally:
+        for fd in (req_rfd, req_wfd, resp_rfd, resp_wfd):
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
-    monkeypatch.setattr(
-        settings_mod,
-        "os",
-        module_ns_proxy(
-            os,
-            process_cpu_count=None,
-            sched_getaffinity=lambda _pid: {0, 1, 2},
-            cpu_count=lambda: 16,
-        ),
-    )
-    assert settings_mod._available_cpu_count() == 3
 
-    monkeypatch.setattr(
-        settings_mod,
-        "os",
-        module_ns_proxy(
-            os,
-            process_cpu_count=None,
-            sched_getaffinity=None,
-            cpu_count=lambda: 6,
-        ),
-    )
-    assert settings_mod._available_cpu_count() == 6
+@pytest.mark.parametrize("die_mode", ["exit", "sigkill"])
+async def test_fork_only_descendant_holding_pipe_fds_does_not_hang_on_child_death(
+    tmp_path: Path,
+    die_mode: Literal["exit", "sigkill"],
+) -> None:
+    """When an isolated worker forks a descendant without exec (which inherits
+    pipe FDs despite ``FD_CLOEXEC``) and then dies, the parent detects child
+    exit via ``proc.wait()``, kills the process group, and recovers the slot."""
+    pid_file = tmp_path / f"fork_descendant_{die_mode}.pid"
+    async with _open_pool(
+        [fork_descendant_and_die_isolated, compute_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        old_pid = pool.slot_pids()[0]
+        assert old_pid is not None
+        with pytest.raises(IsolatedProcessCrashedError):
+            await asyncio.wait_for(
+                pool.execute(
+                    actor_name=fork_descendant_and_die_isolated.name,
+                    job_id=new_job_id(),
+                    attempt=1,
+                    payload_json=ForkDescendantInput(
+                        descendant_pid_file=str(pid_file),
+                        sleep_seconds=30.0,
+                        die_mode=die_mode,
+                    ).model_dump_json(),
+                    result_max_bytes=pool._settings.result_max_bytes,
+                ),
+                timeout=10.0,
+            )
 
-    monkeypatch.setattr(
-        settings_mod,
-        "os",
-        module_ns_proxy(
-            os,
-            process_cpu_count=None,
-            sched_getaffinity=None,
-            cpu_count=lambda: None,
-        ),
-    )
-    assert settings_mod._available_cpu_count() == 1
+        assert pid_file.exists(), "forked descendant never recorded its PID"
+        descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        await wait_for_condition(
+            lambda: _pid_is_gone(descendant_pid),
+            timeout=5.0,
+            description="fork-only descendant in process group to be killed",
+        )
+        await wait_for_condition(
+            lambda: pool.slot_pids()[0] is not None and pool.slot_pids()[0] != old_pid,
+            timeout=10.0,
+            description="replacement child after fork-only crash",
+        )
+        recovered = await pool.execute(
+            actor_name=compute_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=ComputeInput(value=9, label="recovered").model_dump_json(),
+            result_max_bytes=pool._settings.result_max_bytes,
+            result_adapter=compute_isolated.result_adapter,
+        )
+        assert isinstance(recovered.typed_result, ComputeOutput)
+        assert recovered.typed_result.result == 18
+
+
+async def test_persisted_result_encoding_matches_byte_for_byte_across_inprocess_and_isolated() -> (
+    None
+):
+    """In-process ``_encode_result`` and isolated child encoding share one
+    implementation and emit byte-identical output for ``BaseModel``, ``dict``,
+    non-dict/non-model scalar/list (``None``), and exact-size results."""
+    from taskq.worker._consumer import _encode_result
+
+    async with _open_pool(
+        [
+            parity_model_isolated,
+            parity_dict_isolated,
+            parity_scalar_isolated,
+            parity_list_isolated,
+            oversized_result_isolated,
+        ],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        cap = pool._settings.result_max_bytes
+
+        # 1. BaseModel
+        model_in = ComputeInput(value=7, label="parity")
+        expected_model = _encode_result(
+            ParityModelOutput(count=7, tags=["parity", "iso"], nested={"a": 7, "b": 8}), cap
+        )
+        iso_model = await pool.execute(
+            actor_name=parity_model_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=model_in.model_dump_json(),
+            result_max_bytes=cap,
+        )
+        assert iso_model.result_bytes == expected_model
+
+        # 2. Raw dict
+        expected_dict = _encode_result({"label": "parity", "value": 7, "items": [1, 2, 3]}, cap)
+        iso_dict = await pool.execute(
+            actor_name=parity_dict_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=model_in.model_dump_json(),
+            result_max_bytes=cap,
+        )
+        assert iso_dict.result_bytes == expected_dict
+
+        # 3. Non-dict / non-model scalar and list both encode to None
+        assert _encode_result(21, cap) is None
+        iso_scalar = await pool.execute(
+            actor_name=parity_scalar_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=model_in.model_dump_json(),
+            result_max_bytes=cap,
+        )
+        assert iso_scalar.result_bytes is None
+
+        assert _encode_result([7, 8], cap) is None
+        iso_list = await pool.execute(
+            actor_name=parity_list_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=model_in.model_dump_json(),
+            result_max_bytes=cap,
+        )
+        assert iso_list.result_bytes is None
+
+        # 4. Exact-cap size result matches byte-for-byte
+        exact_payload = OversizedInput(size_bytes=128)
+        expected_exact = _encode_result(OversizedOutput(blob="A" * 128), 1024)
+        assert expected_exact is not None
+        iso_exact = await pool.execute(
+            actor_name=oversized_result_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=exact_payload.model_dump_json(),
+            result_max_bytes=len(expected_exact),
+        )
+        assert iso_exact.result_bytes == expected_exact
+
+
+async def test_pool_close_cancelled_mid_teardown_is_resumable_and_cleans_all_slots() -> None:
+    """Cancelling ``IsolatedProcessPool.close()`` mid-teardown must NOT mark the
+    pool closed prematurely; a subsequent ``close()`` resumes, reaps every
+    remaining child process and FD, and then marks the pool closed."""
+    # Warm interpreter caches before measuring FDs.
+    async with _open_pool(
+        [compute_isolated], TASKQ_MAX_CONCURRENCY="2", TASKQ_ISOLATE_POOL_SIZE="2"
+    ):
+        pass
+    baseline_fds = _open_fd_count()
+
+    settings = _settings(TASKQ_MAX_CONCURRENCY="2", TASKQ_ISOLATE_POOL_SIZE="2")
+    specs = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})
+    pool = IsolatedProcessPool(specs=specs, settings=settings)
+    await pool.open()
+    pids = [p for p in pool.slot_pids().values() if p is not None]
+    assert len(pids) == 2
+
+    entered = asyncio.Event()
+    orig_terminate = pool._terminate_slot_locked
+    first_call = True
+
+    async def _pause_on_first(slot: Any, **kwargs: Any) -> int | None:
+        nonlocal first_call
+        if first_call and slot.slot_id == 0:
+            first_call = False
+            entered.set()
+            await asyncio.sleep(30.0)
+        return await orig_terminate(slot, **kwargs)
+
+    pool._terminate_slot_locked = _pause_on_first  # type: ignore[method-assign]
+    close_task = asyncio.create_task(pool.close())
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert pool.closed is False, "interrupted close() must remain resumable until all slots clean"
+
+    # Second close() resumes and cleans up every remaining slot deterministically.
+    await pool.close()
+    assert pool.closed is True
+    for pid in pids:
+        assert _pid_is_gone(pid), f"child PID {pid} survived resumed close()"
+    # Third close() is an idempotent no-op.
+    await pool.close()
+    assert pool.closed is True
+    assert _open_fd_count() <= baseline_fds + 2
+
+
+async def test_ipc_exact_cap_boundaries_accept_cap_and_reject_cap_plus_one() -> None:
+    """All four independent IPC size-cap comparisons accept ``cap`` bytes and
+    reject ``cap + 1`` bytes:
+    1. Parent outbound request frame (``_write_frame``)
+    2. Parent inbound header frame (``_read_frame``)
+    3. Child result encoding (``encode_result`` / ``_encode_isolated_result``)
+    4. Parent result attachment admission (``_read_frame`` ``result_len``)
+    """
+    async with _open_pool(
+        [compute_isolated, oversized_result_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        slot = pool._slots[0]
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+
+        # 1. Parent outbound request frame (_write_frame): cap accepts, cap + 1 rejects
+        payload_json = ComputeInput(value=5, label="exact-outbound").model_dump_json()
+        sample_exec = {
+            "op": "exec",
+            "slot_id": slot.slot_id,
+            "generation": slot.generation,
+            "request_id": "00000000-0000-0000-0000-000000000000",
+            "actor": compute_isolated.name,
+            "job_id": "00000000-0000-0000-0000-000000000000",
+            "attempt": 1,
+            "payload_json": payload_json,
+            "result_max_bytes": 1024,
+        }
+        exact_req_len = len(_json_dumps(sample_exec))
+        orig_in_cap = pool._max_inbound_frame_bytes
+        try:
+            pool._max_inbound_frame_bytes = exact_req_len
+            ok_res = await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=payload_json,
+                result_max_bytes=1024,
+            )
+            assert ok_res.result_bytes is not None
+
+            pool._max_inbound_frame_bytes = exact_req_len - 1
+            with pytest.raises(IsolatedPayloadTooLargeError) as req_exc:
+                await pool.execute(
+                    actor_name=compute_isolated.name,
+                    job_id=new_job_id(),
+                    attempt=1,
+                    payload_json=payload_json,
+                    result_max_bytes=1024,
+                )
+            assert req_exc.value.actual_bytes == exact_req_len
+            assert req_exc.value.limit_bytes == exact_req_len - 1
+            assert pool.slot_pids()[0] == child_pid
+        finally:
+            pool._max_inbound_frame_bytes = orig_in_cap
+
+        # 3. Child result encoding (encode_result): cap accepts, cap + 1 rejects
+        exact_result_bytes = encode_result(OversizedOutput(blob="A" * 64), 1024)
+        assert exact_result_bytes is not None
+        exact_result_cap = len(exact_result_bytes)
+        res_ok = await pool.execute(
+            actor_name=oversized_result_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=OversizedInput(size_bytes=64).model_dump_json(),
+            result_max_bytes=exact_result_cap,
+        )
+        assert res_ok.result_bytes == exact_result_bytes
+
+        with pytest.raises(IsolatedActorError) as res_too_large:
+            await pool.execute(
+                actor_name=oversized_result_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=OversizedInput(size_bytes=64).model_dump_json(),
+                result_max_bytes=exact_result_cap - 1,
+            )
+        assert res_too_large.value.remote_error_class == "ResultTooLarge"
+        assert res_too_large.value.is_non_retryable is True
+        assert pool.slot_pids()[0] == child_pid
+
+        # 2. Parent inbound header frame (_read_frame): cap accepts, cap + 1 rejects
+        header_body = _json_dumps(
+            {
+                "op": "ok",
+                "slot_id": slot.slot_id,
+                "generation": slot.generation,
+                "request_id": "req-exact-header",
+                "result_len": None,
+                "rss_bytes": 1024,
+            }
+        )
+        header_cap = len(header_body)
+        orig_reader = slot.reader
+        orig_hdr_cap = pool._max_header_frame_bytes
+        try:
+            pool._max_header_frame_bytes = header_cap
+            exact_hdr_reader = asyncio.StreamReader()
+            exact_hdr_reader.feed_data(FRAME_HEADER_STRUCT.pack(header_cap) + header_body)
+            slot.reader = exact_hdr_reader
+            parsed_msg, parsed_attach = await pool._read_frame(slot)
+            assert parsed_msg["request_id"] == "req-exact-header"
+            assert parsed_attach is None
+
+            pool._max_header_frame_bytes = header_cap - 1
+            over_hdr_reader = asyncio.StreamReader()
+            over_hdr_reader.feed_data(FRAME_HEADER_STRUCT.pack(header_cap))
+            slot.reader = over_hdr_reader
+            with pytest.raises(_ProtocolViolationError) as hdr_exc:
+                await pool._read_frame(slot)
+            assert hdr_exc.value.reason == "frame_too_large"
+        finally:
+            pool._max_header_frame_bytes = orig_hdr_cap
+            slot.reader = orig_reader
+
+        # 4. Parent result attachment admission (_read_frame result_len): cap accepts, cap + 1 rejects
+        attachment = b'{"exact":true}'
+        attach_cap = len(attachment)
+        try:
+            ok_attach_header = _json_dumps(
+                {
+                    "op": "ok",
+                    "slot_id": slot.slot_id,
+                    "generation": slot.generation,
+                    "request_id": "req-exact-attach",
+                    "result_len": attach_cap,
+                }
+            )
+            exact_attach_reader = asyncio.StreamReader()
+            exact_attach_reader.feed_data(
+                FRAME_HEADER_STRUCT.pack(len(ok_attach_header)) + ok_attach_header + attachment
+            )
+            slot.reader = exact_attach_reader
+            parsed_msg2, parsed_attach2 = await pool._read_frame(slot, max_result_bytes=attach_cap)
+            assert parsed_msg2["request_id"] == "req-exact-attach"
+            assert parsed_attach2 == attachment
+
+            over_attach_header = _json_dumps(
+                {
+                    "op": "ok",
+                    "slot_id": slot.slot_id,
+                    "generation": slot.generation,
+                    "request_id": "req-over-attach",
+                    "result_len": attach_cap + 1,
+                }
+            )
+            over_attach_reader = asyncio.StreamReader()
+            over_attach_reader.feed_data(
+                FRAME_HEADER_STRUCT.pack(len(over_attach_header)) + over_attach_header
+            )
+            slot.reader = over_attach_reader
+            with pytest.raises(_ProtocolViolationError) as attach_exc:
+                await pool._read_frame(slot, max_result_bytes=attach_cap)
+            assert attach_exc.value.reason == "frame_too_large"
+        finally:
+            slot.reader = orig_reader

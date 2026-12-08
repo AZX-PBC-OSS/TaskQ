@@ -4013,10 +4013,17 @@ class WorkerSettings(TaskQSettings):
             + self.release_exit_tail_seconds
         )
 
-    @property
-    def shutdown_budget_is_sufficient(self) -> bool:
-        """Whether ``termination_grace_period`` covers the modelled worst case."""
-        return self.worst_case_shutdown_seconds <= self.termination_grace_period
+    def shutdown_budget_is_sufficient_for(self, *, has_isolated_actors: bool) -> bool:
+        """Whether ``termination_grace_period`` covers the modelled worst case.
+
+        Accepts *has_isolated_actors* explicitly so callers evaluate the
+        declaration-aware shutdown budget rather than silently checking an
+        isolated-actor worker against the base (non-isolated) model.
+        """
+        return (
+            self.worst_case_shutdown_seconds_for(has_isolated_actors=has_isolated_actors)
+            <= self.termination_grace_period
+        )
 
 
 #: ``WorkerSettings`` field names excluding the worker-dispatch-only per-queue

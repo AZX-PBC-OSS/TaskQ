@@ -115,6 +115,22 @@ class DescendantHelperInput(BaseModel):
     block_seconds: float = 30.0
 
 
+class ForkDescendantInput(BaseModel):
+    descendant_pid_file: str
+    sleep_seconds: float = 30.0
+    die_mode: str = "exit"
+
+
+class SurrogateInput(BaseModel):
+    value: int = 1
+
+
+class ParityModelOutput(BaseModel):
+    count: int
+    tags: list[str]
+    nested: dict[str, int]
+
+
 class LargeErrorInput(BaseModel):
     message: str
 
@@ -425,6 +441,83 @@ def spawn_descendant_and_sleep_isolated(payload: DescendantHelperInput) -> None:
     )
     Path(payload.marker_path).write_text("helper-spawned", encoding="utf-8")
     time.sleep(payload.block_seconds)
+
+
+@actor(isolate=True)
+def fork_descendant_and_die_isolated(payload: ForkDescendantInput) -> None:
+    """Fork a descendant without exec so it inherits pipe FDs despite ``FD_CLOEXEC``,
+    then exit abruptly so the parent must detect child death independently of pipe EOF."""
+    child_pid = os.fork()
+    if child_pid == 0:
+        tmp_path = f"{payload.descendant_pid_file}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        os.replace(tmp_path, payload.descendant_pid_file)
+        time.sleep(payload.sleep_seconds)
+        os._exit(0)
+    marker = Path(payload.descendant_pid_file)
+    deadline = time.monotonic() + 5.0
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if payload.die_mode == "sigkill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    os._exit(1)
+
+
+_SURROGATE = "\udcff"
+
+
+@actor(isolate=True)
+def system_exit_with_surrogate(payload: SurrogateInput) -> None:
+    """Raise ``SystemExit`` carrying a lone surrogate (e.g. from ``os.fsdecode``)."""
+    del payload
+    raise SystemExit(f"unexpected file {_SURROGATE}.csv")
+
+
+@actor(isolate=True)
+def cancelled_with_surrogate(payload: SurrogateInput) -> None:
+    """Raise ``asyncio.CancelledError`` carrying a lone surrogate."""
+    del payload
+    raise asyncio.CancelledError(f"aborted {_SURROGATE}.csv")
+
+
+@actor(isolate=True)
+def reservation_unavailable_with_surrogate(payload: SurrogateInput) -> None:
+    """Raise ``ReservationUnavailable`` whose bucket name carries a lone surrogate."""
+    del payload
+    raise ReservationUnavailable(
+        f"bucket-{_SURROGATE}",
+        timedelta(seconds=2.0),
+        source="reservation",
+    )
+
+
+@actor(isolate=True)
+def parity_model_isolated(payload: ComputeInput) -> ParityModelOutput:
+    """Return a structured Pydantic model for in-process vs isolated byte-parity checks."""
+    return ParityModelOutput(
+        count=payload.value,
+        tags=[payload.label, "iso"],
+        nested={"a": payload.value, "b": payload.value + 1},
+    )
+
+
+@actor(isolate=True)
+def parity_dict_isolated(payload: ComputeInput) -> dict[str, object]:
+    """Return a raw dict for in-process vs isolated byte-parity checks."""
+    return {"label": payload.label, "value": payload.value, "items": [1, 2, 3]}
+
+
+@actor(isolate=True)
+def parity_scalar_isolated(payload: ComputeInput) -> int:
+    """Return a non-dict/non-model scalar (encodes to ``None`` in both paths)."""
+    return payload.value * 3
+
+
+@actor(isolate=True)
+def parity_list_isolated(payload: ComputeInput) -> list[int]:
+    """Return a non-dict/non-model list (encodes to ``None`` in both paths)."""
+    return [payload.value, payload.value + 1]
 
 
 @actor(isolate=True)

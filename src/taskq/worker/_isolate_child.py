@@ -30,17 +30,18 @@ import sys
 from collections.abc import Sequence
 from typing import Any, Final, cast
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from taskq._json import dumps as _json_dumps
 from taskq._json import loads as _json_loads
+from taskq._json import sanitize_surrogates
 from taskq.actor import ActorRef
 from taskq.exceptions import (
     PayloadValidationError,
     ReservationUnavailable,
-    ResultTooLarge,
     RetryAfter,
     Snooze,
+    UnencodableValue,
 )
 from taskq.obs._redact_exc import (
     render_exception,
@@ -51,12 +52,14 @@ from taskq.obs._redact_exc import (
 )
 from taskq.obs._structlog import setup_logging
 from taskq.retry import BUILTIN_NON_RETRYABLE_EXCEPTIONS, _override_shape_error
+from taskq.worker._result_encoding import encode_result as _encode_isolated_result
 
 __all__ = [
     "FRAME_HEADER_STRUCT",
     "MAX_HEADER_FRAME_BYTES",
     "MAX_INBOUND_FRAME_BYTES",
     "actor_declaration_fingerprint",
+    "is_exact_int",
     "main",
     "resolve_isolated_actor_ref",
 ]
@@ -85,7 +88,7 @@ class _DarwinMachTaskBasicInfo(ctypes.Structure):
     ]
 
 
-def _is_exact_int(value: object, expected: int) -> bool:
+def is_exact_int(value: object, expected: int) -> bool:
     """Compare integer fence fields without accepting ``bool`` (subclass of ``int``)."""
     return isinstance(value, int) and not isinstance(value, bool) and value == expected
 
@@ -429,19 +432,38 @@ def _current_rss_bytes() -> int:
     return int(usage.ru_maxrss) * 1024
 
 
-def _encode_isolated_result(result: object, max_bytes: int) -> bytes | None:
-    """Encode an actor return value in-child, enforcing *max_bytes* before pipe transfer."""
-    storable: object
-    if isinstance(result, BaseModel):
-        storable = result.model_dump(mode="json")
-    elif isinstance(result, dict):
-        storable = cast("dict[object, object]", result)
-    else:
-        return None
-    data = _json_dumps(storable)
-    if len(data) > max_bytes:
-        raise ResultTooLarge(f"result size {len(data)} bytes exceeds {max_bytes} byte cap")
-    return data
+def _minimal_encoder_error_frame(
+    *,
+    slot_id: int,
+    generation: int,
+    request_id: str,
+    exc: Exception,
+) -> dict[str, object]:
+    """Build a minimal bounded error frame when encoding an error/control response fails."""
+    err_cls = sanitize_surrogates(safe_type_name(exc))
+    try:
+        err_msg = sanitize_surrogates(str(render_exception(exc).message))
+    except Exception:
+        err_msg = "IPC response frame encoding failed"
+    return _bound_error_frame(
+        {
+            "op": "error",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": sanitize_surrogates(request_id),
+            "error_class": err_cls,
+            "fail_error_class": err_cls,
+            "error_message": err_msg,
+            "error_traceback": "",
+            "is_non_retryable": False,
+            "override_kind": None,
+            "override_delay_seconds": None,
+            "classifier_warning": None,
+            "is_system_exit": False,
+            "exit_code": None,
+            "rss_bytes": _current_rss_bytes(),
+        }
+    )
 
 
 def _evaluate_retry_override(
@@ -461,7 +483,7 @@ def _evaluate_retry_override(
         return None, None, None
     try:
         override = actor_ref.retry_classifier(exc, attempt)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         raise
     except BaseException as hook_exc:
         return (
@@ -469,7 +491,7 @@ def _evaluate_retry_override(
             None,
             {
                 "event": "retry-classifier-hook-failed",
-                "error": safe_repr(hook_exc),
+                "error": sanitize_surrogates(safe_repr(hook_exc)),
             },
         )
     if override is None:
@@ -481,8 +503,8 @@ def _evaluate_retry_override(
             None,
             {
                 "event": "retry-classifier-hook-invalid-return",
-                "return_type": type(override).__name__,
-                "detail": shape_error,
+                "return_type": sanitize_surrogates(type(override).__name__),
+                "detail": sanitize_surrogates(shape_error),
             },
         )
     delay_s: float | None = override.delay.total_seconds() if override.delay is not None else None
@@ -498,7 +520,7 @@ def _handle_init(
     """Process the ``init`` handshake, preloading and verifying all isolated actors."""
     if msg.get("op") != "init":
         raise ValueError(f"expected 'init' frame, got {msg.get('op')!r}")
-    if not _is_exact_int(msg.get("slot_id"), slot_id) or not _is_exact_int(
+    if not is_exact_int(msg.get("slot_id"), slot_id) or not is_exact_int(
         msg.get("generation"), generation
     ):
         raise ValueError(
@@ -574,7 +596,7 @@ def _handle_exec(
     generation: int,
 ) -> tuple[dict[str, object], bytes | None]:
     """Execute one isolated sync actor invocation and build ``(header, raw_result_bytes)``."""
-    if not _is_exact_int(msg.get("slot_id"), slot_id) or not _is_exact_int(
+    if not is_exact_int(msg.get("slot_id"), slot_id) or not is_exact_int(
         msg.get("generation"), generation
     ):
         raise ValueError(
@@ -651,7 +673,7 @@ def _handle_exec(
                 "generation": generation,
                 "request_id": request_id,
                 "kind": "reservation_unavailable",
-                "bucket_name": exc.bucket_name,
+                "bucket_name": sanitize_surrogates(exc.bucket_name),
                 "retry_after_seconds": exc.retry_after.total_seconds(),
                 "source": exc.source,
                 "rss_bytes": _current_rss_bytes(),
@@ -665,7 +687,7 @@ def _handle_exec(
                 "slot_id": slot_id,
                 "generation": generation,
                 "request_id": request_id,
-                "message": str(exc) if exc.args else None,
+                "message": sanitize_surrogates(str(exc)) if exc.args else None,
                 "rss_bytes": _current_rss_bytes(),
             },
             None,
@@ -676,10 +698,12 @@ def _handle_exec(
         is_system_exit = isinstance(exc, SystemExit)
         exit_code: int | str | None = None
         if isinstance(exc, SystemExit):
-            if isinstance(exc.code, (int, str)):
+            if isinstance(exc.code, str):
+                exit_code = sanitize_surrogates(exc.code)
+            elif isinstance(exc.code, int):
                 exit_code = exc.code
             elif exc.code is not None:
-                exit_code = str(exc.code)
+                exit_code = sanitize_surrogates(str(exc.code))
         is_non_retryable = isinstance(
             exc, (*actor_ref.non_retryable_exceptions, *BUILTIN_NON_RETRYABLE_EXCEPTIONS)
         )
@@ -703,8 +727,8 @@ def _handle_exec(
             "request_id": request_id,
             "error_class": remote_error_class,
             "fail_error_class": fail_error_class,
-            "error_message": str(rendered.message),
-            "error_traceback": str(rendered.stacktrace),
+            "error_message": sanitize_surrogates(str(rendered.message)),
+            "error_traceback": sanitize_surrogates(str(rendered.stacktrace)),
             "is_non_retryable": is_non_retryable,
             "override_kind": override_kind,
             "override_delay_seconds": override_delay_seconds,
@@ -713,7 +737,18 @@ def _handle_exec(
             "exit_code": exit_code,
             "rss_bytes": _current_rss_bytes(),
         }
-        return _bound_error_frame(error_frame), None
+        try:
+            return _bound_error_frame(error_frame), None
+        except (UnencodableValue, TypeError) as enc_exc:
+            return (
+                _minimal_encoder_error_frame(
+                    slot_id=slot_id,
+                    generation=generation,
+                    request_id=request_id,
+                    exc=enc_exc,
+                ),
+                None,
+            )
 
     return (
         {
@@ -778,7 +813,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "slot_id": slot_id,
                         "generation": generation,
                         "error_class": safe_type_name(exc),
-                        "error_message": str(rendered.message),
+                        "error_message": sanitize_surrogates(str(rendered.message)),
                     }
                 ),
             )
@@ -801,6 +836,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_frame(resp_fd, response, attachment=attachment)
         except (BrokenPipeError, OSError):
             return 0
+        except (UnencodableValue, TypeError) as enc_exc:
+            req_id = msg.get("request_id")
+            fallback = _minimal_encoder_error_frame(
+                slot_id=slot_id,
+                generation=generation,
+                request_id=req_id if isinstance(req_id, str) else "",
+                exc=enc_exc,
+            )
+            try:
+                _write_frame(resp_fd, fallback)
+            except (BrokenPipeError, OSError):
+                return 0
 
 
 if __name__ == "__main__":

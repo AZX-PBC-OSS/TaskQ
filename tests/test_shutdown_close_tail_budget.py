@@ -92,9 +92,12 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
     # ...and covers the base worst case (30 + 10 + 42 + 5 = 87.0) with 3s margin.
     assert s.worst_case_shutdown_seconds == 87.0
-    assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
     # Declaration-aware isolated worker budget at default 2s kill grace: 87 + 4 = 91.0.
     assert s.worst_case_shutdown_seconds_for(has_isolated_actors=True) == 91.0
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
+    raised = _settings(TASKQ_TERMINATION_GRACE_PERIOD="91")
+    assert raised.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is True
 
 
 def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -> None:
@@ -147,11 +150,13 @@ def test_sufficient_budget_is_recognised() -> None:
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
     # The unguarded default: valid, and short of the 87s modelled worst case.
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
 
     lowered = _settings(TASKQ_CANCELLATION_GRACE_PERIOD="20", TASKQ_CLEANUP_GRACE_PERIOD="5")
     assert lowered.worst_case_shutdown_seconds == 72.0
-    assert lowered.shutdown_budget_is_sufficient is True
+    assert lowered.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
+    assert lowered.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is True
 
 
 # The claim "deps.py bounds the publish drain with this same constant, so the
@@ -172,7 +177,7 @@ def test_no_base_budget_warning_at_default_settings() -> None:
     from taskq.worker._bootstrap import _emit_startup_warnings
 
     s = _settings()
-    assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     assert [e for e in logs if e["event"] == "shutdown-budget-exceeds-termination-grace"] == []
@@ -191,7 +196,7 @@ def test_startup_warning_names_the_numbers_and_the_remedy() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
@@ -256,7 +261,7 @@ def test_startup_warning_remedy_cross_references_the_upgrading_entry() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
@@ -466,4 +471,5 @@ def test_worst_case_shutdown_models_cancellation_cleanup_tail() -> None:
         + PUBLISH_DRAIN_TIMEOUT_SECS
     )
     assert s.worst_case_shutdown_seconds >= base_without_cancellation_cleanup + cleanup_budget
-    assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False

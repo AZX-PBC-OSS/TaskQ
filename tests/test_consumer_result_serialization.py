@@ -100,7 +100,7 @@ async def test_autonomous_success_serializes_result_exactly_once(
     """One ``dumps`` call in the consumer per successful completion, and its
     bytes - not a dict - are what reach ``mark_succeeded``."""
     counter = _CountingDumps()
-    monkeypatch.setattr("taskq.worker._consumer._json_dumps", counter)
+    monkeypatch.setattr("taskq.worker._result_encoding._json_dumps", counter)
     backend = FakeBackend()
 
     async def actor(_job: object, _ctx: JobContext[BaseModel]) -> dict[str, object]:
@@ -128,7 +128,7 @@ async def test_autonomous_none_result_no_serialization(
 ) -> None:
     """A non-dict actor return stores no result and serializes nothing."""
     counter = _CountingDumps()
-    monkeypatch.setattr("taskq.worker._consumer._json_dumps", counter)
+    monkeypatch.setattr("taskq.worker._result_encoding._json_dumps", counter)
     backend = FakeBackend()
 
     async def actor(_job: object, _ctx: JobContext[BaseModel]) -> object:
@@ -179,7 +179,7 @@ async def test_autonomous_cap_exceeded_raises_result_too_large_in_encode(
 ) -> None:
     """``ResultTooLarge`` is still raised from the consumer's encode helper
     (same site), before ``mark_succeeded`` - routed to failure, not success."""
-    monkeypatch.setattr("taskq.worker._consumer._json_dumps", _CountingDumps())
+    monkeypatch.setattr("taskq.worker._result_encoding._json_dumps", _CountingDumps())
     backend = FakeBackend()
     raised_from: list[str] = []
     original = _encode_result
@@ -219,7 +219,7 @@ async def test_transactional_success_serializes_result_exactly_once(
 ) -> None:
     """Same single-serialization contract on the transactional path."""
     counter = _CountingDumps()
-    monkeypatch.setattr("taskq.worker._consumer._json_dumps", counter)
+    monkeypatch.setattr("taskq.worker._result_encoding._json_dumps", counter)
     backend = _TxBackend()
     enqueuer = SubJobEnqueuer(
         loop_scope_resolved={asyncpg.Connection: _FakeConnection()},

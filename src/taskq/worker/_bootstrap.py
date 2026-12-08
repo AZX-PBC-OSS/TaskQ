@@ -43,6 +43,7 @@ from taskq._dsn import dsn_host as _dsn_host
 from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._reaper import reap_cancelled_child
+from taskq._shield import shield_until_complete
 from taskq.actor import ActorRef
 from taskq.actor_config import ActorConfig, actor_config_from_ref
 from taskq.actor_config_ops import ActorConfigRow, list_actor_configs
@@ -3226,9 +3227,19 @@ async def _main(
                 _quit_task = asyncio.current_task()
                 while _quit_task is not None and _quit_task.cancelling():
                     _quit_task.uncancel()
+                cancelled_exc: asyncio.CancelledError | None = None
+
+                async def _run_mandatory_tail_step(coro: Awaitable[object]) -> None:
+                    nonlocal cancelled_exc
+                    try:
+                        await shield_until_complete(coro)
+                    except asyncio.CancelledError as exc:
+                        if cancelled_exc is None:
+                            cancelled_exc = exc
+
                 if deps.isolated_pool is not None:
                     try:
-                        await deps.isolated_pool.close()
+                        await _run_mandatory_tail_step(deps.isolated_pool.close())
                     except Exception:
                         _producer_log.warning("isolated-pool-close-failed", exc_info=True)
                 #
@@ -3256,14 +3267,15 @@ async def _main(
                 # await_tracked_actor_reap is non-raising by construction
                 # (a liveness poll), matching this block's discipline.
                 if settings.watchdog_enabled and deps.shutdown_started_at is not None:
-                    await await_tracked_actor_reap()
-                await shutdown_watchdog.cancel()
+                    await _run_mandatory_tail_step(await_tracked_actor_reap())
+                await _run_mandatory_tail_step(shutdown_watchdog.cancel())
                 lag_watchdog.stop()
+
                 # deregister_worker must run even when the group exit raised
                 # (the sibling-crash path): a crashed worker that leaves its
                 # workers row behind makes the supervisor's staleness check ,
                 # the fleet-level backstop, start from a staler picture.
-                try:
+                async def _deregister_step() -> None:
                     outcome = await deregister_worker(deps.dispatcher_pool, settings, worker_id)
                     # Cleared only when the DELETE is confirmed or
                     # unreported: deregister_worker swallows a transient
@@ -3282,11 +3294,16 @@ async def _main(
                     # staleness sweep is the final backstop.
                     if outcome is not False:
                         deps.registered_worker_id = None
+
+                try:
+                    await _run_mandatory_tail_step(_deregister_step())
                 except Exception:
                     _producer_log.warning(
                         "deregister_worker_failed_in_cleanup",
                         worker_id=worker_id,
                     )
+                if cancelled_exc is not None:
+                    raise cancelled_exc
 
     if orchestrator_holder:
         exit_code = await orchestrator_holder[0]

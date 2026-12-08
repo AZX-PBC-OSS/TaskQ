@@ -44,7 +44,6 @@ from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
 
 from taskq._forkguard import assert_own_process
-from taskq._json import dumps as _json_dumps
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq._validation import validate_actor_payload
 from taskq.backend._protocol import (
@@ -132,6 +131,7 @@ from taskq.worker._isolate import (
     IsolatedPoolUnavailableError,
     _PreEncodedResult,
 )
+from taskq.worker._result_encoding import encode_result as _encode_result
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry registration for a detached tx unwind: the designated-writer contract mirrors the ctx stash beside it; no cycle (_watchdog imports nothing from the consumer side).
     register_tracked_actor_handle,
 )
@@ -362,38 +362,6 @@ def bind_job_log(
         trace_id=trace_id,
         batch_id=batch_id,
     )
-
-
-def _encode_result(result: object, max_bytes: int = MAX_RESULT_BYTES) -> bytes | None:
-    """Serialize an actor return value to orjson bytes exactly once.
-
-    ``BaseModel`` results are dumped via ``model_dump(mode="json")``;
-    ``dict`` results are dumped as-is (the actor contract guarantees
-    ``dict[str, object]``); all other types return ``None`` (no result
-    stored).  Raises :class:`ResultTooLarge` (non-retryable, a re-run
-    returns the same oversized value) when the serialized size exceeds
-    *max_bytes*, which the callers take from
-    ``WorkerSettings.result_max_bytes`` and which defaults to
-    :data:`~taskq.constants.MAX_RESULT_BYTES`.
-
-    The returned bytes are the result's only serialization: they reach the
-    backend as the ``result_bytes`` terminal-write parameter, which binds
-    them decoded and stores ``len`` as ``result_size_bytes`` without
-    serializing again.  The NUL guard deliberately does not run here, it
-    stays at the terminal write (the single consumption point), so a
-    recording backend observes the exact bytes.
-    """
-    storable: object
-    if isinstance(result, BaseModel):
-        storable = result.model_dump(mode="json")
-    elif isinstance(result, dict):
-        storable = result  # pyright: ignore[reportUnknownVariableType]  # Why: run_actor returns Awaitable[object]; isinstance narrows to dict[Unknown, Unknown]. At runtime the actor contract guarantees dict[str, object]; the value flows through the object-typed storable and orjson's Any parameter unharmed.
-    else:
-        return None
-    data = _json_dumps(storable)
-    if len(data) > max_bytes:
-        raise ResultTooLarge(f"result size {len(data)} bytes exceeds {max_bytes} byte cap")
-    return data
 
 
 async def _pre_terminal_flush(
@@ -1970,44 +1938,10 @@ async def consume_one_job(
             # without incrementing snooze_count or rate_limit_blocked_count).
             is_saturated = isinstance(pool_exc, IsolatedPoolSaturatedError)
             event_prefix = "isolate-pool-saturated" if is_saturated else "isolate-pool-unavailable"
-            release_event = (
-                "isolated-pool-saturated-release"
-                if is_saturated
-                else "isolated-pool-unavailable-release"
-            )
-            release_kind = (
-                "isolated_pool_saturated_release"
-                if is_saturated
-                else "isolated_pool_unavailable_release"
-            )
-            release_failed_event = (
-                "isolate-pool-saturated-release-failed"
-                if is_saturated
-                else "isolate-pool-unavailable-release-failed"
-            )
-            noop_event = (
-                "isolate-pool-saturated-release-noop"
-                if is_saturated
-                else "isolate-pool-unavailable-release-noop"
-            )
-            noop_kind = (
-                "isolate_pool_saturated_release_noop"
-                if is_saturated
-                else "isolate_pool_unavailable_release_noop"
-            )
-            released_event = (
-                "isolate-pool-saturated-released"
-                if is_saturated
-                else "isolate-pool-unavailable-released"
-            )
-            released_kind = (
-                "isolate_pool_saturated_released"
-                if is_saturated
-                else "isolate_pool_unavailable_released"
-            )
+            kind_prefix = event_prefix.replace("-", "_")
             job_log.warning(
-                release_event,
-                kind=release_kind,
+                f"{event_prefix}-release",
+                kind=f"{kind_prefix}_release",
                 job_id=str(job.id),
                 actor=job.actor,
                 error=str(pool_exc),
@@ -2025,12 +1959,12 @@ async def consume_one_job(
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
-                    release_failed_event=release_failed_event,
+                    release_failed_event=f"{event_prefix}-release-failed",
                     cancel_failed_event="cancel-fenced-release-failed",
-                    noop_event=noop_event,
-                    noop_kind=noop_kind,
-                    released_event=released_event,
-                    released_kind=released_kind,
+                    noop_event=f"{event_prefix}-release-noop",
+                    noop_kind=f"{kind_prefix}_release_noop",
+                    released_event=f"{event_prefix}-released",
+                    released_kind=f"{kind_prefix}_released",
                     outcome="released",
                 )
             )

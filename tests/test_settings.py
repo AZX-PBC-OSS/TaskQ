@@ -2471,16 +2471,17 @@ def test_disown_floor_conserves_the_exit_tail(
 def test_shutdown_budget_flag_tracks_the_model(
     termination: float, cancellation: float, cleanup: float, heartbeat: float, lease_slack: float
 ) -> None:
-    """The budget-sufficiency flag means exactly 'the model fits the grace'.
+    """The budget-sufficiency check means exactly 'the model fits the grace'.
 
     ``worst_case_shutdown_seconds`` conserves the additive model (graces
     plus the bounded-close tail plus the rate-limit cancellation-cleanup
     tail, both tails taken from their owner in taskq._close, never
-    restated), and ``shutdown_budget_is_sufficient``
-    is the flag the startup warning consumes, so a re-derivation of either
-    cannot drift from the other. Monotonicity pins the model's direction:
-    a larger cancellation grace never shrinks the modelled worst case and
-    never raises the park's budget bound.
+    restated), and ``shutdown_budget_is_sufficient_for``
+    evaluates the declaration-aware model for both non-isolated and
+    isolated-actor workers so a re-derivation of either cannot drift from
+    the other. Monotonicity pins the model's direction: a larger
+    cancellation grace never shrinks the modelled worst case and never
+    raises the park's budget bound.
     """
     # max() with the old defaults' floor: the draw's cancellation+cleanup
     # graces (up to 20) need a lease above them whatever the interval, and
@@ -2491,8 +2492,11 @@ def test_shutdown_budget_flag_tracks_the_model(
     assert s.worst_case_shutdown_seconds == (
         cancellation + cleanup + worst_case_teardown_tail() + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     )
-    assert s.shutdown_budget_is_sufficient == (
-        s.worst_case_shutdown_seconds <= s.termination_grace_period
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) == (
+        s.worst_case_shutdown_seconds_for(has_isolated_actors=False) <= s.termination_grace_period
+    )
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) == (
+        s.worst_case_shutdown_seconds_for(has_isolated_actors=True) <= s.termination_grace_period
     )
 
     tighter = _remedy_settings(termination, cancellation + 0.5, cleanup, lock_lease, heartbeat)
@@ -3195,3 +3199,126 @@ def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(
     assert str(settings.resolved_pg_dsn_direct) == cli_dsn
     assert str(settings.resolved_pg_dsn_pooled) == cli_dsn
     assert settings.has_separate_direct_dsn is False
+
+
+# ── Process-isolated sync-actor settings & cgroup CPU count ──────────
+
+
+def test_settings_isolate_defaults_and_validation() -> None:
+    s = _load()
+    assert s.isolate_pool_size is None
+    assert 1 <= s.resolved_isolate_pool_size <= s.max_concurrency
+    assert s.isolate_max_tasks_per_child == 1000
+    assert s.isolate_max_memory_mb is None
+    assert s.isolate_startup_timeout == 30.0
+    assert s.isolate_kill_grace == 2.0
+
+    # Explicit empty string disables task-count recycling while unset keeps 1000.
+    disabled_recycle = _load(TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="")
+    assert disabled_recycle.isolate_max_tasks_per_child is None
+
+    explicit = _load(
+        TASKQ_MAX_CONCURRENCY="4",
+        TASKQ_ISOLATE_POOL_SIZE="3",
+        TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="50",
+        TASKQ_ISOLATE_MAX_MEMORY_MB="512",
+        TASKQ_ISOLATE_STARTUP_TIMEOUT="15.0",
+        TASKQ_ISOLATE_KILL_GRACE="0.5",
+    )
+    assert explicit.resolved_isolate_pool_size == 3
+    assert explicit.isolate_max_tasks_per_child == 50
+    assert explicit.isolate_max_memory_mb == 512
+    assert explicit.isolate_startup_timeout == 15.0
+    assert explicit.isolate_kill_grace == 0.5
+
+
+def test_settings_isolate_pool_size_exceeding_max_concurrency_rejected() -> None:
+    with pytest.raises(ValidationError, match="isolate_pool_size"):
+        _load(TASKQ_MAX_CONCURRENCY="2", TASKQ_ISOLATE_POOL_SIZE="3")
+
+
+@pytest.mark.parametrize("bad_float", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("env_key", ["TASKQ_ISOLATE_STARTUP_TIMEOUT", "TASKQ_ISOLATE_KILL_GRACE"])
+def test_settings_isolate_rejects_non_finite_floats(env_key: str, bad_float: str) -> None:
+    with pytest.raises(ValidationError):
+        _load(**{env_key: bad_float})
+
+
+def test_available_cpu_count_respects_cgroup_quotas_and_fallback_chain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_available_cpu_count()`` caps affinity/host CPUs by finite Linux cgroup
+    v2/v1 CPU quotas and walks every fallback branch cleanly."""
+    import taskq.settings as settings_mod
+    from tests._ns_patch import module_ns_proxy
+
+    v2_file = tmp_path / "cpu.max"
+    v1_quota = tmp_path / "cpu.cfs_quota_us"
+    v1_period = tmp_path / "cpu.cfs_period_us"
+    monkeypatch.setattr(settings_mod, "_CGROUP_V2_CPU_MAX", v2_file)
+    monkeypatch.setattr(settings_mod, "_CGROUP_V1_QUOTA", v1_quota)
+    monkeypatch.setattr(settings_mod, "_CGROUP_V1_PERIOD", v1_period)
+
+    # 1. cgroup v2 numeric quota caps a larger host/affinity count.
+    monkeypatch.setattr(settings_mod, "os", module_ns_proxy(os, process_cpu_count=lambda: 8))
+    v2_file.write_text("200000 100000\n", encoding="ascii")
+    assert settings_mod._available_cpu_count() == 2
+
+    # Fractional cgroup v2 quota (0.5 CPU) floors to 1 instead of 0.
+    v2_file.write_text("50000 100000\n", encoding="ascii")
+    assert settings_mod._available_cpu_count() == 1
+
+    # cgroup v2 "max" falls through to affinity count (does not over-restrict).
+    v2_file.write_text("max 100000\n", encoding="ascii")
+    assert settings_mod._available_cpu_count() == 8
+
+    # 2. cgroup v1 numeric quota when v2 is absent.
+    v2_file.unlink()
+    v1_quota.write_text("300000\n", encoding="ascii")
+    v1_period.write_text("100000\n", encoding="ascii")
+    assert settings_mod._available_cpu_count() == 3
+
+    # cgroup v1 unlimited (-1) falls back to affinity count.
+    v1_quota.write_text("-1\n", encoding="ascii")
+    assert settings_mod._available_cpu_count() == 8
+
+    # 3. Fallback chain without cgroup files: process_cpu_count -> sched_getaffinity -> cpu_count -> 1.
+    v1_quota.unlink()
+    v1_period.unlink()
+
+    monkeypatch.setattr(
+        settings_mod,
+        "os",
+        module_ns_proxy(
+            os,
+            process_cpu_count=None,
+            sched_getaffinity=lambda _pid: {0, 1, 2},
+            cpu_count=lambda: 16,
+        ),
+    )
+    assert settings_mod._available_cpu_count() == 3
+
+    monkeypatch.setattr(
+        settings_mod,
+        "os",
+        module_ns_proxy(
+            os,
+            process_cpu_count=None,
+            sched_getaffinity=None,
+            cpu_count=lambda: 6,
+        ),
+    )
+    assert settings_mod._available_cpu_count() == 6
+
+    monkeypatch.setattr(
+        settings_mod,
+        "os",
+        module_ns_proxy(
+            os,
+            process_cpu_count=None,
+            sched_getaffinity=None,
+            cpu_count=lambda: None,
+        ),
+    )
+    assert settings_mod._available_cpu_count() == 1
