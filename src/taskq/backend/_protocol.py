@@ -3353,14 +3353,47 @@ class Backend(Protocol):
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
-    ) -> int: ...
+    ) -> int:
+        """Disable currently-enabled schedules for *actors* with ``disabled_by='auto'``.
+
+        Preserves rows that are already disabled (including
+        ``disabled_by='operator'``). Writing ``'auto'`` is intentional for
+        feature-flagged or disabled integration lanes: when the lane is later
+        re-enabled and deployed with a code-owned declaration
+        (``owner="code", enabled=True``), worker startup
+        (``_register_cron_schedules``) and leader takeover
+        (``revert_stale_auto_disables``) automatically recover it, while
+        dynamic/undeclared schedules recover via
+        :meth:`recover_auto_disabled_schedules`.
+
+        Important: because worker boot and leader takeover recover
+        ``disabled_by='auto'`` rows matching a live
+        ``owner="code", enabled=True`` declaration, this method is NOT a
+        durable incident pause for a still-declared live lane. For a durable
+        operator pause that survives worker restarts and leader takeovers, call
+        :meth:`update_schedule` with ``enabled=False`` (stamping
+        ``disabled_by='operator'``).
+        """
+        ...
 
     async def recover_auto_disabled_schedules(
         self,
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
-    ) -> int: ...
+    ) -> int:
+        """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
+
+        Symmetric recovery counterpart to :meth:`disable_schedules_for_actors`
+        for dynamic/undeclared schedules and failure-count auto-disables;
+        code-declared lanes with ``owner="code", enabled=True`` also recover
+        automatically at worker startup (``_register_cron_schedules``) and
+        leader takeover (``revert_stale_auto_disables``). Resets
+        ``disabled_by=NULL``, ``consecutive_failures=0``, and
+        ``last_fire_error=NULL`` while preserving ``next_fire_at``,
+        ``disabled_by='operator'``, and ``disabled_by IS NULL`` rows.
+        """
+        ...
 
     # ── Batch operations ────────────────────────────────────────────
     async def enqueue_batch_atomic(

@@ -613,6 +613,22 @@ async def disable_schedules_for_actors(
     """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
 
     Preserves rows already disabled (including ``disabled_by = 'operator'``).
+    Writing ``'auto'`` is intentional for feature-flagged or disabled
+    integration lanes: when the lane is later re-enabled and deployed with a
+    code-owned declaration (``owner="code", enabled=True``), worker startup
+    (``_register_cron_schedules``) and leader takeover
+    (``revert_stale_auto_disables``) automatically recover it;
+    dynamic/undeclared schedules recover via
+    :func:`recover_auto_disabled_schedules`.
+
+    Important: because worker boot and leader takeover recover
+    ``disabled_by = 'auto'`` rows matching a live
+    ``owner="code", enabled=True`` declaration, this operation is NOT a
+    durable incident pause for a still-declared live lane. For a durable
+    operator pause that survives worker restarts and leader takeovers, call
+    :func:`update_schedule` with ``enabled=False`` (which stamps
+    ``disabled_by = 'operator'``).
+
     Commits in bounded keyset-ordered batches of at most *batch_size* rows; on
     mid-drain failure or cancellation, earlier batches remain committed,
     ``schedule-bulk-drain-aborted`` logs the committed count, and re-running
@@ -644,6 +660,12 @@ async def recover_auto_disabled_schedules(
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
 ) -> int:
     """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by = 'auto'``.
+
+    Symmetric recovery counterpart to :func:`disable_schedules_for_actors` for
+    dynamic/undeclared schedules (and cron failure-count auto-disables);
+    code-declared lanes with ``owner="code", enabled=True`` also recover
+    automatically at worker startup (``_register_cron_schedules``) and leader
+    takeover (``revert_stale_auto_disables``).
 
     Resets ``disabled_by = NULL``, ``consecutive_failures = 0``, and
     ``last_fire_error = NULL`` while preserving ``next_fire_at``, definition

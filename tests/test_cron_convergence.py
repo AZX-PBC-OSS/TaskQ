@@ -1379,3 +1379,104 @@ class TestPostgresConcurrencyAndWiring:
         )
         row_oc = await _fetch_schedule(backend, "boot_oc")
         assert row_oc.cron_expr == "0 3 * * *"
+
+    async def test_bulk_disable_auto_recovery_contract_for_boot_and_leader_takeover(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Bulk disable marks rows disabled_by='auto' so a still-declared live
+        code-owned lane recovers on worker boot and leader takeover, while
+        undeclared off-lane rows and durable operator pauses remain disabled."""
+        settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
+        pool = clean_jobs_app.deps.worker_pool
+        backend = pool_backend(settings, pool)
+        deps = WorkerDeps(
+            settings=settings,
+            dispatcher_pool=pool,
+            heartbeat_pool=pool,
+            worker_pool=pool,
+            notify_conn=None,
+            leader_conn=None,
+        )
+
+        # Default cron() declaration: owner="code", enabled=True, definition_owner="operator".
+        live_spec = CronScheduleSpec(
+            actor="lane_live_actor",
+            name="primary",
+            cron_expr="0 3 * * *",
+            timezone="UTC",
+            owner="code",
+            definition_owner="operator",
+        )
+        off_lane_spec = CronScheduleSpec(
+            actor="lane_off_actor",
+            name="primary",
+            cron_expr="0 4 * * *",
+            timezone="UTC",
+            owner="code",
+            definition_owner="operator",
+        )
+        await _register_cron_schedules(backend, deps, settings, [live_spec, off_lane_spec])
+
+        # Arm 1a — Same-actor worker boot recovers bulk-disabled live code-owned lane.
+        assert await backend.disable_schedules_for_actors(["lane_live_actor"]) == 1
+        paused_before_boot = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (paused_before_boot.enabled, paused_before_boot.disabled_by) == (False, "auto")
+
+        with structlog.testing.capture_logs() as boot_logs:
+            await _register_cron_schedules(backend, deps, settings, [live_spec])
+        assert any(
+            e["event"] == "cron-schedule-auto-disable-reverted"
+            and e.get("actor") == "lane_live_actor"
+            for e in boot_logs
+        )
+        after_boot = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (after_boot.enabled, after_boot.disabled_by) == (True, None)
+        assert await backend.recover_auto_disabled_schedules(["lane_live_actor"]) == 0
+
+        # Arm 1b — Same-actor leader takeover also recovers bulk-disabled live code-owned lane.
+        assert await backend.disable_schedules_for_actors(["lane_live_actor"]) == 1
+        paused_before_takeover = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (paused_before_takeover.enabled, paused_before_takeover.disabled_by) == (
+            False,
+            "auto",
+        )
+
+        with structlog.testing.capture_logs() as takeover_logs:
+            reverted = await revert_stale_auto_disables(deps, settings, [live_spec])
+        assert reverted == 1
+        assert any(
+            e["event"] == "cron-schedule-auto-disable-reverted-at-takeover"
+            and e.get("actor") == "lane_live_actor"
+            for e in takeover_logs
+        )
+        after_takeover = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (after_takeover.enabled, after_takeover.disabled_by) == (True, None)
+
+        # Arm 2a — Off-lane teardown: when the actor is no longer declared on the
+        # booting worker or taking-over leader, both leave the row disabled.
+        assert await backend.disable_schedules_for_actors(["lane_off_actor"]) == 1
+        await _register_cron_schedules(backend, deps, settings, [live_spec])
+        assert await revert_stale_auto_disables(deps, settings, [live_spec]) == 0
+        off_row = await _fetch_schedule(backend, "lane_off_actor", "primary")
+        assert (off_row.enabled, off_row.disabled_by) == (False, "auto")
+        # Explicit recovery re-enables the undeclared off-lane row.
+        assert await backend.recover_auto_disabled_schedules(["lane_off_actor"]) == 1
+        off_row_recovered = await _fetch_schedule(backend, "lane_off_actor", "primary")
+        assert (off_row_recovered.enabled, off_row_recovered.disabled_by) == (True, None)
+
+        # Arm 2b — Durable operator pause (update_schedule(..., enabled=False) ->
+        # disabled_by='operator') survives BOTH worker boot and leader takeover
+        # even while live_spec remains declared with owner="code", enabled=True.
+        await backend.update_schedule(after_takeover.id, ScheduleUpdateArgs(enabled=False))
+        op_paused = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (op_paused.enabled, op_paused.disabled_by) == (False, "operator")
+
+        await _register_cron_schedules(backend, deps, settings, [live_spec])
+        assert await revert_stale_auto_disables(deps, settings, [live_spec]) == 0
+        after_op_boot_and_takeover = await _fetch_schedule(backend, "lane_live_actor", "primary")
+        assert (
+            after_op_boot_and_takeover.enabled,
+            after_op_boot_and_takeover.disabled_by,
+        ) == (False, "operator")

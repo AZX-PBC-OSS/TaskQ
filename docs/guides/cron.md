@@ -522,18 +522,33 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   `enabled` or `disabled_by` on an existing row.
 - **`disable_schedules_for_actors(actors)`** and
   **`recover_auto_disabled_schedules(actors, *, names=None)`**: symmetric,
-  bounded keyset-draining bulk operations for feature or lane toggles.
-  `disable_schedules_for_actors` flips currently-enabled schedules for the
-  given actors to `enabled=False, disabled_by='auto'` without overwriting
-  `disabled_by='operator'`. `recover_auto_disabled_schedules` flips only
-  `enabled=False AND disabled_by='auto'` schedules (optionally scoped by
-  `names`) back to `enabled=True, disabled_by=NULL, consecutive_failures=0,
-  last_fire_error=NULL`, preserving `next_fire_at`, `disabled_by='operator'`,
-  and `disabled_by IS NULL`. Each batch commits independently; if a later batch
-  fails or times out, earlier batches remain committed, a structured
-  `schedule-bulk-drain-aborted` warning records the committed count (and
-  timeout telemetry records the operation name), and re-running the call
-  converges idempotently.
+  bounded keyset-draining bulk operations for feature-flagged or disabled
+  integration lanes. `disable_schedules_for_actors` flips currently-enabled
+  schedules for the given actors to `enabled=False, disabled_by='auto'` without
+  overwriting existing `disabled_by='operator'` rows. Writing `'auto'` is
+  **intentional for feature-flagged / disabled integration lanes**: when the
+  lane is later re-enabled and deployed with a code-owned declaration
+  (`owner="code", enabled=True`), worker startup (`_register_cron_schedules`)
+  and leader takeover (`revert_stale_auto_disables`) automatically recover it,
+  while dynamic/undeclared schedules recover via
+  `recover_auto_disabled_schedules(...)`. `recover_auto_disabled_schedules`
+  flips only `enabled=False AND disabled_by='auto'` schedules (optionally
+  scoped by `names`) back to `enabled=True, disabled_by=NULL,
+  consecutive_failures=0, last_fire_error=NULL`, preserving `next_fire_at`,
+  `disabled_by='operator'`, and `disabled_by IS NULL`. Each batch commits
+  independently; if a later batch fails or times out, earlier batches remain
+  committed, a structured `schedule-bulk-drain-aborted` warning records the
+  committed count (and timeout telemetry records the operation name), and
+  re-running the call converges idempotently.
+
+  **Important:** Because worker boot (`_register_cron_schedules`) and leader
+  takeover (`revert_stale_auto_disables`) automatically recover
+  `disabled_by='auto'` rows matching a live `owner="code", enabled=True`
+  declaration, `disable_schedules_for_actors` is **NOT** a durable incident
+  pause for a still-declared live lane. For a durable operator pause that
+  survives worker restarts and leader takeovers, call
+  `update_schedule(schedule_id, enabled=False)` (which stamps
+  `disabled_by='operator'`).
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 # Converge dynamic per-tenant bindings and manage lane toggles explicitly
@@ -547,7 +562,9 @@ result = await client.converge_schedule(
 )
 await client.update_schedule(result.schedule.id, timezone="Europe/London")
 
-# Pause and later recover an integration lane without touching operator disables
+# Tear down an undeclared / feature-flagged integration lane without touching operator disables,
+# then recover dynamic rows explicitly (code-owned owner="code", enabled=True lanes also recover
+# automatically at worker boot / leader takeover once re-declared)
 disabled = await client.disable_schedules_for_actors(["sync_tenant"])
 recovered = await client.recover_auto_disabled_schedules(["sync_tenant"])
 single = await client.recover_auto_disabled_schedules(["sync_tenant"], names=["tenant:acme"])
@@ -558,10 +575,14 @@ The three recovery paths remain deliberately distinct:
 1. **Deliberate operator enable** (`handle.enable()` / `update_schedule(..., enabled=True)`):
    re-enables any schedule regardless of `disabled_by`.
 2. **Public bulk recovery** (`recover_auto_disabled_schedules`): re-enables only
-   explicit `disabled_by='auto'` rows; never touches `disabled_by='operator'`
-   or `disabled_by IS NULL`.
-3. **Worker boot / takeover recovery** (code-declared `owner="code"` schedules):
-   re-enables `disabled_by='auto'` plus the mixed-version unmarked failure
+   explicit `disabled_by='auto'` rows (such as dynamic/undeclared lanes torn
+   down with `disable_schedules_for_actors` or failure-count auto-disables);
+   never touches `disabled_by='operator'` or `disabled_by IS NULL`.
+3. **Worker boot / takeover recovery** (`_register_cron_schedules` /
+   `revert_stale_auto_disables`, for code-declared `owner="code", enabled=True`
+   schedules): automatically re-enables `disabled_by='auto'` rows (including
+   those marked by `disable_schedules_for_actors` when a feature-flagged lane
+   is re-enabled and deployed) plus the mixed-version unmarked failure
    fingerprint described in [Schedule ownership](#schedule-ownership).
 
 ---
@@ -611,7 +632,7 @@ disabled need opposite treatment at worker restart:
 
 | `disabled_by` | Meaning | At the next worker restart |
 |---|---|---|
-| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)) | **Reverted** for code-owned, code-enabled specs: the boot is proof the `@cron` declaration is live again, so the disable is stale |
+| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)), or bulk lane teardown via `disable_schedules_for_actors` | **Reverted** for code-owned, code-enabled specs (`owner="code", enabled=True`): the boot or leader takeover is proof the `@cron` declaration is live again, so the disable is recovered automatically (dynamic/undeclared schedules stay disabled until `recover_auto_disabled_schedules`) |
 | `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration | **Never reverted**, whatever owns the spec |
 | NULL | Enabled, or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint it reads as an old pod's operator disable and is untouched |
 
