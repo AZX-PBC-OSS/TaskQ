@@ -2362,7 +2362,10 @@ class JobsClient:
         """Disable all currently-enabled schedules for *actors* with ``disabled_by='auto'``.
 
         Preserves schedules already disabled (including ``disabled_by='operator'``).
-        Returns the count of schedules flipped from enabled to disabled.
+        Drains in bounded per-batch transactions; on mid-drain failure or
+        cancellation, earlier batches remain committed and re-running converges
+        idempotently. Returns the count of schedules flipped from enabled to
+        disabled.
         """
         return await self._backend.disable_schedules_for_actors(actors)
 
@@ -2375,6 +2378,8 @@ class JobsClient:
         """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
 
         Preserves ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
-        Returns the count of schedules re-enabled.
+        Drains in bounded per-batch transactions; on mid-drain failure or
+        cancellation, earlier batches remain committed and re-running converges
+        idempotently. Returns the count of schedules re-enabled.
         """
         return await self._backend.recover_auto_disabled_schedules(actors, names=names)

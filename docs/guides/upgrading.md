@@ -2443,6 +2443,21 @@ connection. Nothing is left behind now.
 These change what your code *does* without changing what it *accepts*. Nothing
 raises, so nothing points you at the call site; audit for them explicitly.
 
+* **Same-value `update_schedule` calls preserve `next_fire_at` instead of
+  re-phasing.** Calling `update_schedule(...)` with `cron_expr`, `timezone`, or
+  `dst_strategy` values identical to the stored row (and `next_fire_at=None`)
+  used to recompute `next_fire_at` from the current clock on every call. The
+  backend now locks the row (`FOR UPDATE`), compares the effective
+  `(cron_expr, timezone, dst_strategy)` tuple against the stored values, and
+  recomputes `next_fire_at` from the server clock only when that tuple actually
+  changed — idempotent updates keep the stored schedule phase intact. Callers
+  that explicitly want to re-phase a schedule without changing its definition
+  can pass `ScheduleUpdateArgs(next_fire_at=...)` directly. Custom third-party
+  `Backend.update_schedule` implementations should match this contract: when
+  `args.next_fire_at` is `None`, recompute from the backend's authoritative
+  clock only when the effective `(cron_expr, timezone, dst_strategy)` tuple
+  changes.
+
 * **State-change events now consume the progress `seq` (it is the event
   stream's total order).** A state-change event (the dispatch `running`
   transition, retries, snoozes, and every terminal or interrupted exit) used

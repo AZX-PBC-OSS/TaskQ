@@ -105,9 +105,11 @@ _SCHEDULE_DISABLE_SQL = (
     "UPDATE \"{schema}\".cron_schedules SET enabled = false, disabled_by = 'operator' WHERE id = $1"
 )
 
+# Lock the row in the skip transaction so a concurrent update_schedule or
+# converge_schedule timing change cannot commit between read and write.
 _SCHEDULE_FETCH_FOR_SKIP_SQL = (
     "SELECT cron_expr, timezone, dst_strategy, next_fire_at, clock_timestamp() AS db_now "
-    'FROM "{schema}".cron_schedules WHERE id = $1'
+    'FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE'
 )
 
 _SCHEDULE_SKIP_SQL = 'UPDATE "{schema}".cron_schedules SET next_fire_at = $2 WHERE id = $1'

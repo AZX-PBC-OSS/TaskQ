@@ -28,11 +28,16 @@ domains file uses - then assert the observable end state.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from datetime import UTC, timedelta
 
 import asyncpg
 import pytest
 
+from taskq._fire_policy import ActorFirePolicy
 from taskq._ids import new_uuid
+from taskq.backend._protocol import ScheduleCreateArgs, ScheduleUpdateArgs
+from taskq.cron import compute_next_fire_after
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.cron_loop import tick_cron
 
@@ -42,10 +47,13 @@ from .test_rt_cron_harness import (
     count_jobs,
     cron_settings,
     make_backend,
+    pool_backend,
     schedule_row,
     seed_actor_config,
     seed_schedule,
     server_hour_floor,
+    server_now,
+    wedge_events,
 )
 
 pytestmark = pytest.mark.integration
@@ -73,10 +81,17 @@ async def _run_gated_tick(
             return await tick_cron(conn, settings, backend, schema, new_uuid())
 
     task = asyncio.create_task(_run())
-    await entered.wait()
-    await operator_conn.execute(operator_sql, schedule_id)
-    gate.set()
-    return await task
+    try:
+        await entered.wait()
+        await operator_conn.execute(operator_sql, schedule_id)
+        gate.set()
+        return await task
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
 
 
 class TestMidTickDisable:
@@ -217,3 +232,232 @@ class TestMidTickDelete:
             str(schedule_id),
         )
         assert provenance == 1, "the delivered job carries the schedule id as provenance"
+
+
+class TestMidTickTimingUpdate:
+    """A concurrent timing update or convergence commits while a tick is in flight."""
+
+    async def test_mid_tick_update_schedule_preserves_new_next_fire_at_and_never_refires(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+    ) -> None:
+        """Gated tick + concurrent ``update_schedule`` changing ``cron_expr``.
+
+        The already-enqueued fire records ``last_fired_at`` and resets
+        ``consecutive_failures = 0``, while the timing-identity guard preserves
+        the concurrent update's recomputed ``next_fire_at`` and a subsequent
+        tick does not double-deliver the fired slot.
+        """
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "mid_tick_update_actor"
+        new_expr = "37 9 * * *"  # :37 minute can never coincide with hourly :00 plan
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="tick-vs-update",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            consecutive_failures=2,
+        )
+
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        tick_backend = GatedEnqueueBackend(settings, gate=gate, entered=entered)
+
+        async def _tick() -> int:
+            async with clean_pg_conn.transaction():
+                return await tick_cron(clean_pg_conn, settings, tick_backend, schema, new_uuid())
+
+        task = asyncio.create_task(_tick())
+        try:
+            await entered.wait()
+            updater = pool_backend(settings, module_pg_pool)
+            updated = await updater.update_schedule(
+                schedule_id,
+                ScheduleUpdateArgs(cron_expr=new_expr),
+            )
+            assert updated.next_fire_at.astimezone(UTC).strftime("%H:%M") == "09:37"
+
+            gate.set()
+            assert await task == 1
+        finally:
+            gate.set()
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["cron_expr"] == new_expr
+        assert row["next_fire_at"] == updated.next_fire_at
+        assert row["last_fired_at"] is not None
+        assert row["consecutive_failures"] == 0
+        assert row["last_fire_error"] is None
+
+        # Subsequent tick must not double-deliver the already-fired slot.
+        async with clean_pg_conn.transaction():
+            refired = await tick_cron(
+                clean_pg_conn,
+                settings,
+                make_backend(settings),
+                schema,
+                new_uuid(),
+            )
+        assert refired == 0
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1
+
+    async def test_mid_tick_converge_schedule_preserves_new_next_fire_at(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+    ) -> None:
+        """Gated tick + concurrent ``converge_schedule`` changing timing columns."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "mid_tick_converge_actor"
+        new_expr = "41 11 * * *"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="tick-vs-converge",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+        )
+
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        tick_backend = GatedEnqueueBackend(settings, gate=gate, entered=entered)
+
+        async def _tick() -> int:
+            async with clean_pg_conn.transaction():
+                return await tick_cron(clean_pg_conn, settings, tick_backend, schema, new_uuid())
+
+        task = asyncio.create_task(_tick())
+        try:
+            await entered.wait()
+            now = await server_now(clean_pg_conn)
+            converged_fire = compute_next_fire_after(
+                new_expr, "America/New_York", now, dst_strategy="allof"
+            )[0]
+            updater = pool_backend(settings, module_pg_pool)
+            res = await updater.converge_schedule(
+                ScheduleCreateArgs(
+                    actor=actor,
+                    name="tick-vs-converge",
+                    cron_expr=new_expr,
+                    timezone="America/New_York",
+                    dst_strategy="allof",
+                    next_fire_at=converged_fire,
+                )
+            )
+            assert res.created is False
+            assert res.schedule.next_fire_at == converged_fire
+
+            gate.set()
+            assert await task == 1
+        finally:
+            gate.set()
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["cron_expr"] == new_expr
+        assert row["timezone"] == "America/New_York"
+        assert row["dst_strategy"] == "allof"
+        assert row["next_fire_at"] == converged_fire
+        assert row["last_fired_at"] is not None
+
+        async with clean_pg_conn.transaction():
+            refired = await tick_cron(
+                clean_pg_conn,
+                settings,
+                make_backend(settings),
+                schema,
+                new_uuid(),
+            )
+        assert refired == 0
+        assert await count_jobs(clean_pg_conn, schema, actor) == 1
+
+    async def test_mid_tick_timing_update_survives_suppression_advance(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+    ) -> None:
+        """A suppressed tick's ``next_fire_at`` advance does not overwrite a
+        concurrent timing update committed after the due read."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "mid_tick_suppressed_actor"
+        new_expr = "37 9 * * *"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="suppressed-vs-update",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            payload_factory="tests.test_rt_cron_harness.wedge_then_succeed",
+        )
+        # Active singleton job causes the tick to route this schedule into the
+        # suppression UPDATE branch instead of enqueuing.
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier; values are $-bound.
+            "(id, actor, queue, payload, max_attempts, retry_kind, metadata) "
+            "VALUES ($1, $2, 'rt_queue', '{}'::jsonb, 1, 'transient', $3::jsonb)",
+            new_uuid(),
+            actor,
+            '{"singleton": true}',
+        )
+
+        policies = {actor: ActorFirePolicy(singleton=True)}
+        with wedge_events() as (entered, gate):
+
+            async def _tick() -> int:
+                async with clean_pg_conn.transaction():
+                    return await tick_cron(
+                        clean_pg_conn,
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                        actor_policies=policies,
+                    )
+
+            task = asyncio.create_task(_tick())
+            try:
+                await entered.wait()
+                updater = pool_backend(settings, module_pg_pool)
+                updated = await updater.update_schedule(
+                    schedule_id,
+                    ScheduleUpdateArgs(cron_expr=new_expr),
+                )
+                assert updated.next_fire_at > due + timedelta(minutes=1)
+                gate.set()
+                assert await task == 0
+            finally:
+                gate.set()
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["cron_expr"] == new_expr
+        assert row["next_fire_at"] == updated.next_fire_at
+        assert row["last_fired_at"] is None

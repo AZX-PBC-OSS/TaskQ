@@ -11,6 +11,8 @@ between definition ownership (``definition_owner``) and lifecycle ownership
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,14 +22,15 @@ import pytest
 import structlog.testing
 
 from taskq import (
-    CronDefinitionOwner,
     CronScheduleSpec,
     ScheduleConvergenceResult,
     TaskQ,
     cron,
     register_cron,
 )
+from taskq import scheduler as scheduler_mod
 from taskq._ids import new_uuid
+from taskq.backend import _schedules as schedules_mod
 from taskq.backend._protocol import (
     Backend,
     ScheduleCreateArgs,
@@ -38,7 +41,6 @@ from taskq.backend._protocol import (
 from taskq.backend.postgres import PostgresBackend
 from taskq.client import JobsClient
 from taskq.cron import compute_next_fire_after
-from taskq.scheduler import _CRON_REGISTRY
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -83,6 +85,15 @@ async def _wait_for_lock_waiter(
     raise TimeoutError(f"timed out waiting for lock waiter matching {query_fragment!r}")
 
 
+async def _cleanup_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    """Cancel and await spawned tasks so none are orphaned when a barrier raises."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+
+
 async def _fetch_schedule(
     backend: Backend,
     actor: str,
@@ -107,7 +118,7 @@ class TestDefinitionOwnershipSpec:
     def test_cron_decorator_accepts_definition_owner_and_rejects_owner_kwarg(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        monkeypatch.setattr(scheduler_mod, "_CRON_REGISTRY", [])
         spec_default = cron("0 3 * * *", "actor_default")
         spec_code = cron("0 4 * * *", "actor_code", definition_owner="code")
 
@@ -115,7 +126,6 @@ class TestDefinitionOwnershipSpec:
         assert spec_default.owner == "code"
         assert spec_code.definition_owner == "code"
         assert spec_code.owner == "code"
-        assert CronDefinitionOwner is not None
 
         with pytest.raises(TypeError, match="owner"):
             cron("0 3 * * *", "actor_bad", owner="operator")  # type: ignore[call-arg]  # Why: verifying owner= is deliberately not accepted on cron()
@@ -142,7 +152,7 @@ class TestDefinitionOwnershipSpec:
     def test_validate_timezone_and_cron_reject_invalid_zones_as_value_error(
         self, bad_tz: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        monkeypatch.setattr(scheduler_mod, "_CRON_REGISTRY", [])
         with pytest.raises(ValueError) as exc_info:
             validate_timezone(bad_tz)
         assert not isinstance(exc_info.value, KeyError)
@@ -153,17 +163,18 @@ class TestDefinitionOwnershipSpec:
 
         with pytest.raises(ValueError):
             cron("0 3 * * *", "bad_tz_actor", timezone=bad_tz)
-        assert _CRON_REGISTRY == [] or all(s.actor != "bad_tz_actor" for s in _CRON_REGISTRY)
+        assert scheduler_mod._CRON_REGISTRY == []
 
         with pytest.raises(ValueError):
             register_cron(
                 CronScheduleSpec(actor="bad_tz_reg", cron_expr="0 3 * * *", timezone=bad_tz)
             )
+        assert scheduler_mod._CRON_REGISTRY == []
 
     def test_register_cron_rejects_invalid_dst_strategy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("taskq.scheduler._CRON_REGISTRY", [])
+        monkeypatch.setattr(scheduler_mod, "_CRON_REGISTRY", [])
         spec = CronScheduleSpec(
             actor="bad_dst_actor",
             cron_expr="0 3 * * *",
@@ -171,6 +182,7 @@ class TestDefinitionOwnershipSpec:
         )
         with pytest.raises(ValueError, match="Invalid dst_strategy"):
             register_cron(spec)
+        assert scheduler_mod._CRON_REGISTRY == []
 
     @pytest.mark.parametrize(
         ("kwargs", "match"),
@@ -666,6 +678,7 @@ class TestPostgresConcurrencyAndWiring:
         handle = await client.create_schedule("toctou_actor", "0 3 * * *", timezone="UTC")
 
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        spawned: list[asyncio.Task[Any]] = []
         try:
             async with holder.transaction():
                 await holder.execute(
@@ -678,14 +691,20 @@ class TestPostgresConcurrencyAndWiring:
                 update_task = asyncio.create_task(
                     client.update_schedule(handle.schedule_id, cron_expr="0 9 * * *")
                 )
-                await _wait_for_lock_waiter(
-                    holder,
-                    query_fragment="cron_schedules",
-                )
+                spawned.append(update_task)
+                try:
+                    await _wait_for_lock_waiter(
+                        holder,
+                        query_fragment="cron_schedules",
+                    )
+                except BaseException:
+                    update_task.cancel()
+                    raise
             # Holder committed timezone='America/New_York'; update_task must now
             # compute 09:00 in America/New_York (not stale UTC).
             updated = await update_task
         finally:
+            await _cleanup_tasks(spawned)
             await holder.close()
 
         assert updated.timezone == "America/New_York"
@@ -735,10 +754,33 @@ class TestPostgresConcurrencyAndWiring:
     async def test_multi_batch_drain_disables_and_recovers_all_rows(
         self,
         clean_jobs_app: JobsApp,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
     ) -> None:
+        """Per-transaction write bound is enforced across disable, broad recover,
+        and named recover drains: no single transaction mutates more than
+        ``batch_size`` rows (verified via PostgreSQL ``xmin``), and nonpositive
+        ``batch_size`` raises ``ValueError``."""
         backend = clean_jobs_app.backend
         assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
         fire = datetime.now(UTC) + timedelta(hours=2)
+
+        for bad_batch_size in (0, -1, -25):
+            with pytest.raises(ValueError, match="batch_size"):
+                await backend.disable_schedules_for_actors(
+                    ["batch_actor"], batch_size=bad_batch_size
+                )
+            with pytest.raises(ValueError, match="batch_size"):
+                await backend.disable_schedules_for_actors([], batch_size=bad_batch_size)
+            with pytest.raises(ValueError, match="batch_size"):
+                await backend.recover_auto_disabled_schedules(
+                    ["batch_actor"], batch_size=bad_batch_size
+                )
+            with pytest.raises(ValueError, match="batch_size"):
+                await backend.recover_auto_disabled_schedules(
+                    ["batch_actor"], names=["s-0"], batch_size=bad_batch_size
+                )
 
         for i in range(7):
             await backend.create_schedule(
@@ -751,15 +793,136 @@ class TestPostgresConcurrencyAndWiring:
                 )
             )
 
+        async def _xmin_counts(names: list[str] | None = None) -> list[int]:
+            if names is None:
+                recs = await clean_pg_conn.fetch(
+                    "SELECT xmin::text AS txid, count(*)::int AS cnt "  # noqa: S608  # Why: test-fixture schema identifier; actor is $-bound
+                    f'FROM "{schema}".cron_schedules '
+                    "WHERE actor = $1 GROUP BY xmin",
+                    "batch_actor",
+                )
+            else:
+                recs = await clean_pg_conn.fetch(
+                    "SELECT xmin::text AS txid, count(*)::int AS cnt "  # noqa: S608  # Why: test-fixture schema identifier; actor/names are $-bound
+                    f'FROM "{schema}".cron_schedules '
+                    "WHERE actor = $1 AND name = ANY($2::text[]) GROUP BY xmin",
+                    "batch_actor",
+                    names,
+                )
+            return sorted(int(r["cnt"]) for r in recs)
+
         disabled = await backend.disable_schedules_for_actors(["batch_actor"], batch_size=2)
         assert disabled == 7
+        disable_tx_counts = await _xmin_counts()
+        assert disable_tx_counts == [1, 2, 2, 2], (
+            f"expected 4 distinct transactions of <= 2 rows each, got {disable_tx_counts}"
+        )
         rows = await backend.list_schedules(actor="batch_actor")
         assert all(not r.enabled and r.disabled_by == "auto" for r in rows)
 
         recovered = await backend.recover_auto_disabled_schedules(["batch_actor"], batch_size=2)
         assert recovered == 7
+        recover_tx_counts = await _xmin_counts()
+        assert recover_tx_counts == [1, 2, 2, 2], (
+            f"expected 4 distinct transactions of <= 2 rows each, got {recover_tx_counts}"
+        )
         rows_after = await backend.list_schedules(actor="batch_actor")
         assert all(r.enabled and r.disabled_by is None for r in rows_after)
+
+        # Named recovery drain enforces the same per-transaction bound.
+        assert await backend.disable_schedules_for_actors(["batch_actor"], batch_size=2) == 7
+        target_names = [f"s-{i}" for i in range(5)]
+        recovered_named = await backend.recover_auto_disabled_schedules(
+            ["batch_actor"], names=target_names, batch_size=2
+        )
+        assert recovered_named == 5
+        named_tx_counts = await _xmin_counts(names=target_names)
+        assert named_tx_counts == [1, 2, 2], (
+            f"expected 3 distinct transactions of <= 2 rows each, got {named_tx_counts}"
+        )
+
+    async def test_bulk_drain_mid_failure_emits_progress_telemetry_and_converges_on_rerun(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When a later batch hits PostgreSQL statement_timeout on a locked row,
+        earlier batches stay committed, ``schedule-bulk-drain-aborted`` logs the
+        committed count, timeout telemetry names the operation, and re-running
+        after the lock clears converges idempotently."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        created = [
+            await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="abort_drain_actor",
+                    name=f"s-{i}",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=fire,
+                )
+            )
+            for i in range(5)
+        ]
+        ordered_ids = sorted(r.id for r in created)
+        # Batch 1 updates ordered_ids[0:2] and commits; batch 2 blocks on ordered_ids[2].
+        blocked_id = ordered_ids[2]
+
+        recorded_timeouts: list[str] = []
+        real_record_sweep_timeout = schedules_mod.record_sweep_timeout
+
+        def _spy_timeout(name: str) -> None:
+            recorded_timeouts.append(name)
+            real_record_sweep_timeout(name)
+
+        monkeypatch.setattr(schedules_mod, "record_sweep_timeout", _spy_timeout)
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with holder.transaction():
+                await holder.fetchrow(
+                    f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier; id is $-bound
+                    blocked_id,
+                )
+                with (
+                    structlog.testing.capture_logs() as logs,
+                    pytest.raises(asyncpg.QueryCanceledError),
+                ):
+                    await schedules_mod.disable_schedules_for_actors(
+                        clean_jobs_app.deps.worker_pool,
+                        backend._schedule_sql,
+                        ["abort_drain_actor"],
+                        batch_size=2,
+                        statement_timeout_ms=50,
+                    )
+        finally:
+            await holder.close()
+
+        abort_events = [e for e in logs if e.get("event") == "schedule-bulk-drain-aborted"]
+        assert len(abort_events) == 1
+        abort = abort_events[0]
+        assert abort["operation"] == "disable_schedules_for_actors"
+        assert abort["batches_completed"] == 1
+        assert abort["committed_affected"] == 2
+        assert abort["error_type"] == "QueryCanceledError"
+        assert abort["timeout"] is True
+        assert isinstance(abort["elapsed_ms"], int) and abort["elapsed_ms"] >= 0
+        assert recorded_timeouts == ["disable_schedules_for_actors"]
+
+        # Earlier batch remained durably committed.
+        mid_rows = {r.id: r for r in await backend.list_schedules(actor="abort_drain_actor")}
+        assert all(not mid_rows[sid].enabled for sid in ordered_ids[:2])
+        assert all(mid_rows[sid].enabled for sid in ordered_ids[2:])
+
+        # Re-running after lock release converges idempotently over the remaining 3 rows.
+        remaining = await backend.disable_schedules_for_actors(["abort_drain_actor"], batch_size=2)
+        assert remaining == 3
+        end_rows = await backend.list_schedules(actor="abort_drain_actor")
+        assert all(not r.enabled and r.disabled_by == "auto" for r in end_rows)
 
     async def test_locked_lowest_id_row_is_not_skipped_by_disable_or_recover_cursor(
         self,
@@ -794,6 +957,7 @@ class TestPostgresConcurrencyAndWiring:
         low_id, high_id = sorted([r1.id, r2.id])
 
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        spawned: list[asyncio.Task[Any]] = []
         try:
             # 1. Disable drain: lock lowest-ID row, release without changing it -> both disabled.
             async with holder.transaction():
@@ -804,7 +968,12 @@ class TestPostgresConcurrencyAndWiring:
                 disable_task = asyncio.create_task(
                     backend.disable_schedules_for_actors(["lock_cursor_actor"], batch_size=1)
                 )
-                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                spawned.append(disable_task)
+                try:
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                except BaseException:
+                    disable_task.cancel()
+                    raise
             assert await disable_task == 2
             after_disable = {
                 r.id: r for r in await backend.list_schedules(actor="lock_cursor_actor")
@@ -823,7 +992,12 @@ class TestPostgresConcurrencyAndWiring:
                 recover_task = asyncio.create_task(
                     backend.recover_auto_disabled_schedules(["lock_cursor_actor"], batch_size=1)
                 )
-                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                spawned.append(recover_task)
+                try:
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                except BaseException:
+                    recover_task.cancel()
+                    raise
             assert await recover_task == 2
             after_recover = {
                 r.id: r for r in await backend.list_schedules(actor="lock_cursor_actor")
@@ -833,6 +1007,7 @@ class TestPostgresConcurrencyAndWiring:
             assert after_recover[high_id].enabled is True
             assert after_recover[high_id].disabled_by is None
         finally:
+            await _cleanup_tasks(spawned)
             await holder.close()
 
     async def test_concurrent_operator_disable_survives_waiting_disable_and_recover_drains(
@@ -892,6 +1067,7 @@ class TestPostgresConcurrencyAndWiring:
         c_low, c_high = sorted([c1.id, c2.id])
 
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        spawned: list[asyncio.Task[Any]] = []
         try:
             async with holder.transaction():
                 await holder.execute(
@@ -902,7 +1078,12 @@ class TestPostgresConcurrencyAndWiring:
                 disable_task = asyncio.create_task(
                     backend.disable_schedules_for_actors(["op_race_disable"], batch_size=1)
                 )
-                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                spawned.append(disable_task)
+                try:
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                except BaseException:
+                    disable_task.cancel()
+                    raise
             assert await disable_task == 1
             d_rows = {r.id: r for r in await backend.list_schedules(actor="op_race_disable")}
             assert (d_rows[d_low].enabled, d_rows[d_low].disabled_by) == (False, "operator")
@@ -917,12 +1098,18 @@ class TestPostgresConcurrencyAndWiring:
                 recover_task = asyncio.create_task(
                     backend.recover_auto_disabled_schedules(["op_race_recover"], batch_size=1)
                 )
-                await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                spawned.append(recover_task)
+                try:
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                except BaseException:
+                    recover_task.cancel()
+                    raise
             assert await recover_task == 1
             c_rows = {r.id: r for r in await backend.list_schedules(actor="op_race_recover")}
             assert (c_rows[c_low].enabled, c_rows[c_low].disabled_by) == (False, "operator")
             assert (c_rows[c_high].enabled, c_rows[c_high].disabled_by) == (True, None)
         finally:
+            await _cleanup_tasks(spawned)
             await holder.close()
 
     async def test_taskq_public_surface_and_dynamic_lane_round_trip(

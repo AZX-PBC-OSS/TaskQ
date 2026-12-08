@@ -1,9 +1,12 @@
 """Cron schedule registry, ``register_cron`` and ``get_registered_crons``.
 
 The registry is a module-level list of :class:`~taskq.cron.CronScheduleSpec`
-objects populated at import time by the ``@cron`` decorator (or manually
-via :func:`register_cron`).  At worker startup, the bootstrap iterates
-the registry and calls ``create_schedule()`` for each spec (cron_loop).
+objects populated at import time by ``cron()`` (or manually via
+:func:`register_cron`).  At worker startup, the bootstrap iterates the
+registry and calls ``create_schedule()`` for default
+``definition_owner="operator"`` specs (create-only, skip-on-conflict) or
+``converge_schedule()`` for opt-in ``definition_owner="code"`` specs
+(atomic definition convergence).
 
 The registry is a plain ``list``, deduplication is the caller's
 responsibility.  The DB-layer ``(actor, name)`` UNIQUE constraint
@@ -47,8 +50,9 @@ def register_cron(schedule: CronScheduleSpec) -> None:
 def get_registered_crons() -> list[CronScheduleSpec]:
     """Return a snapshot copy of the registry.
 
-    Used at worker startup to call ``create_schedule()`` for each
-    registered spec.
+    Used at worker startup to register each spec via ``create_schedule()``
+    (default ``definition_owner="operator"``) or ``converge_schedule()``
+    (opt-in ``definition_owner="code"``).
     """
     return list(_CRON_REGISTRY)
 

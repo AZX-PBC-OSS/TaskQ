@@ -529,7 +529,11 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   `enabled=False AND disabled_by='auto'` schedules (optionally scoped by
   `names`) back to `enabled=True, disabled_by=NULL, consecutive_failures=0,
   last_fire_error=NULL`, preserving `next_fire_at`, `disabled_by='operator'`,
-  and `disabled_by IS NULL`.
+  and `disabled_by IS NULL`. Each batch commits independently; if a later batch
+  fails or times out, earlier batches remain committed, a structured
+  `schedule-bulk-drain-aborted` warning records the committed count (and
+  timeout telemetry records the operation name), and re-running the call
+  converges idempotently.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 # Converge dynamic per-tenant bindings and manage lane toggles explicitly

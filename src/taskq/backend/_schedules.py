@@ -7,11 +7,14 @@ pre-rendered :class:`ScheduleSql` bundle so
 private SQL templates across module boundaries.
 """
 
+import time
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 from uuid import UUID
+
+import structlog
 
 from taskq._json import loads
 from taskq.backend._protocol import (
@@ -23,15 +26,18 @@ from taskq.backend._protocol import (
     normalize_schedule_text_collection,
 )
 from taskq.backend._records import jsonb_param
-from taskq.backend._txn_gucs import bounded_batch_gucs
+from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
-from taskq.constants import DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS
+from taskq.constants import DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS, validate_positive
 from taskq.cron import compute_next_fire_after
+from taskq.obs import get_logger, record_sweep_timeout
 
 if TYPE_CHECKING:
     import asyncpg
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 __all__ = [
     "DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE",
@@ -520,6 +526,15 @@ async def delete_schedule(pool: "asyncpg.Pool", sql: ScheduleSql, schedule_id: U
         await conn.execute(sql.delete, schedule_id)
 
 
+def _is_drain_timeout(exc: BaseException) -> bool:
+    """Return True when *exc* belongs to the deadline/cancellation timeout family."""
+    import asyncpg
+
+    return isinstance(exc, (TimeoutError, asyncpg.QueryCanceledError)) or is_transaction_timeout(
+        exc
+    )
+
+
 async def _drain_schedule_batch(
     pool: "asyncpg.Pool",
     batch_sql: str,
@@ -530,34 +545,60 @@ async def _drain_schedule_batch(
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
 ) -> int:
-    """Drain a bounded keyset-ordered schedule mutation across per-batch transactions."""
-    if batch_size <= 0:
-        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    """Drain a bounded keyset-ordered schedule mutation across per-batch transactions.
+
+    Each batch commits independently before the next starts. On mid-drain
+    failure or cancellation, earlier batches remain committed; this helper
+    records timeout telemetry when applicable, emits a structured
+    ``schedule-bulk-drain-aborted`` warning with committed progress, and
+    re-raises so callers can re-run idempotently to converge.
+    """
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     cursor = _ZERO_UUID
+    started = time.monotonic()
+    batches_completed = 0
     total_affected = 0
-    while True:
-        async with (
-            _bounded_checkout(pool, operation) as conn,
-            bounded_batch_gucs(
-                conn,
-                statement_timeout_ms=statement_timeout_ms,
-                statement_count=1,
-            ),
-        ):
-            row = await conn.fetchrow(
-                batch_sql,
-                actors,
-                cursor,
-                batch_size,
-                *extra_params,
-            )
-        assert row is not None
-        matched = int(row["matched_count"])
-        total_affected += int(row["affected_count"])
-        last_id: UUID | None = row["last_id"]
-        if matched < batch_size or last_id is None:
-            break
-        cursor = last_id
+    try:
+        while True:
+            async with (
+                _bounded_checkout(pool, operation) as conn,
+                bounded_batch_gucs(
+                    conn,
+                    statement_timeout_ms=statement_timeout_ms,
+                    statement_count=1,
+                ),
+            ):
+                row = await conn.fetchrow(
+                    batch_sql,
+                    actors,
+                    cursor,
+                    batch_size,
+                    *extra_params,
+                )
+            assert row is not None
+            matched = int(row["matched_count"])
+            total_affected += int(row["affected_count"])
+            batches_completed += 1
+            last_id: UUID | None = row["last_id"]
+            if matched < batch_size or last_id is None:
+                break
+            cursor = last_id
+    except BaseException as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        is_timeout = _is_drain_timeout(exc)
+        if is_timeout:
+            record_sweep_timeout(operation)
+        logger.warning(
+            "schedule-bulk-drain-aborted",
+            operation=operation,
+            elapsed_ms=elapsed_ms,
+            batches_completed=batches_completed,
+            committed_affected=total_affected,
+            error_type=type(exc).__name__,
+            timeout=is_timeout,
+        )
+        raise
     return total_affected
 
 
@@ -572,8 +613,14 @@ async def disable_schedules_for_actors(
     """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
 
     Preserves rows already disabled (including ``disabled_by = 'operator'``).
-    Returns the exact number of rows flipped from enabled to disabled.
+    Commits in bounded keyset-ordered batches of at most *batch_size* rows; on
+    mid-drain failure or cancellation, earlier batches remain committed,
+    ``schedule-bulk-drain-aborted`` logs the committed count, and re-running
+    converges idempotently. Returns the exact number of rows flipped from
+    enabled to disabled.
     """
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     actor_list = normalize_schedule_text_collection(actors, what="actors")
     if not actor_list:
         return 0
@@ -601,7 +648,13 @@ async def recover_auto_disabled_schedules(
     Resets ``disabled_by = NULL``, ``consecutive_failures = 0``, and
     ``last_fire_error = NULL`` while preserving ``next_fire_at``, definition
     columns, ``disabled_by = 'operator'``, and ``disabled_by IS NULL`` rows.
+    Commits in bounded keyset-ordered batches of at most *batch_size* rows; on
+    mid-drain failure or cancellation, earlier batches remain committed,
+    ``schedule-bulk-drain-aborted`` logs the committed count, and re-running
+    converges idempotently.
     """
+    validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     actor_list = normalize_schedule_text_collection(actors, what="actors")
     name_list = (
         normalize_schedule_text_collection(names, what="names") if names is not None else None

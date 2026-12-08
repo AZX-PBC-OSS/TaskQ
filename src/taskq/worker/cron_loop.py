@@ -728,6 +728,9 @@ class _SuppressedFire:
     schedule_id: UUID
     actor: str
     next_fire_at: datetime
+    cron_expr: str
+    timezone: str
+    dst_strategy: str
     reason: Literal["singleton_collision", "max_pending", "tick_budget"]
     blocking_job_id: UUID | None
     current_count: int | None
@@ -979,6 +982,9 @@ def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _Suppres
         schedule_id=plan.schedule_id,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
+        cron_expr=str(plan.row["cron_expr"]),
+        timezone=str(plan.row["timezone"]),
+        dst_strategy=str(plan.row["dst_strategy"]),
         reason="singleton_collision",
         blocking_job_id=blocking_job_id,
         current_count=None,
@@ -992,6 +998,9 @@ def _max_pending_suppressed(plan: _FireSuccess, current_count: int, cap: int) ->
         schedule_id=plan.schedule_id,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
+        cron_expr=str(plan.row["cron_expr"]),
+        timezone=str(plan.row["timezone"]),
+        dst_strategy=str(plan.row["dst_strategy"]),
         reason="max_pending",
         blocking_job_id=None,
         current_count=current_count,
@@ -1471,6 +1480,9 @@ async def tick_cron(
                         schedule_id=row["id"],
                         actor=row["actor"],
                         next_fire_at=server_now + _TICK_BUDGET_RETRY_DELAY,
+                        cron_expr=str(row["cron_expr"]),
+                        timezone=str(row["timezone"]),
+                        dst_strategy=str(row["dst_strategy"]),
                         reason="tick_budget",
                         blocking_job_id=None,
                         current_count=None,
@@ -1531,16 +1543,29 @@ async def tick_cron(
 
     if successes:
         # One statement advances every fired schedule: server-clock
-        # last_fired_at, error cleared, failure count reset, next_fire_at
-        # from the plan.
+        # last_fired_at, error cleared, failure count reset, and next_fire_at
+        # from the plan only while the timing identity (cron_expr, timezone,
+        # dst_strategy) still matches what was planned. A concurrent
+        # update_schedule or converge_schedule that changed timing already
+        # wrote the new future next_fire_at, so preserving s.next_fire_at
+        # avoids clobbering it while still recording the delivered fire.
         await conn.execute(
             f'UPDATE "{schema}".cron_schedules s '
             f"SET last_fired_at = clock_timestamp(), last_fire_error = NULL, "
-            f"consecutive_failures = 0, next_fire_at = f.next_fire "
-            f"FROM unnest($1::uuid[], $2::timestamptz[]) AS f(id, next_fire) "
+            f"consecutive_failures = 0, "
+            f"next_fire_at = CASE "
+            f"WHEN s.cron_expr = f.cron_expr "
+            f"AND s.timezone = f.timezone "
+            f"AND s.dst_strategy = f.dst_strategy "
+            f"THEN f.next_fire ELSE s.next_fire_at END "
+            f"FROM unnest($1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[]) "
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy) "
             f"WHERE s.id = f.id",
             [plan.schedule_id for plan in successes],
             [plan.next_fire_at for plan in successes],
+            [str(plan.row["cron_expr"]) for plan in successes],
+            [str(plan.row["timezone"]) for plan in successes],
+            [str(plan.row["dst_strategy"]) for plan in successes],
         )
 
     if suppressed:
@@ -1552,14 +1577,22 @@ async def tick_cron(
         # prevents a hot re-fire loop against the active blocker; a
         # budget-deferred entry rides the same statement with its
         # one-cadence retry (see _SuppressedFire for why the two flavours
-        # advance differently).
+        # advance differently). Guarded on the planned timing identity so a
+        # concurrent timing update's next_fire_at is never overwritten.
         await conn.execute(
             f'UPDATE "{schema}".cron_schedules s '
             f"SET next_fire_at = f.next_fire "
-            f"FROM unnest($1::uuid[], $2::timestamptz[]) AS f(id, next_fire) "
-            f"WHERE s.id = f.id",
+            f"FROM unnest($1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[]) "
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy) "
+            f"WHERE s.id = f.id "
+            f"AND s.cron_expr = f.cron_expr "
+            f"AND s.timezone = f.timezone "
+            f"AND s.dst_strategy = f.dst_strategy",
             [entry.schedule_id for entry in suppressed],
             [entry.next_fire_at for entry in suppressed],
+            [entry.cron_expr for entry in suppressed],
+            [entry.timezone for entry in suppressed],
+            [entry.dst_strategy for entry in suppressed],
         )
 
     disabled_count_after: int | None = None
