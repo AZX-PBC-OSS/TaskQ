@@ -49,7 +49,11 @@ from taskq.web.admin._factory import (
 # Re-exported for the SSE generator tests, which patch this module's binding
 # as their seam; the ``as`` spelling marks it a deliberate re-export.
 from taskq.web.admin._listen import listen_with_reconnect as listen_with_reconnect
-from taskq.web.admin._state import AdminPoolUnavailableError, admin_pool_ready
+from taskq.web.admin._state import (
+    AdminPoolUnavailableError,
+    admin_pool_ready,
+    resolve_live_schema,
+)
 
 logger = structlog.get_logger("taskq.web.admin.sse")
 
@@ -65,18 +69,28 @@ _SSE_HEADERS: dict[str, str] = {
 }
 
 
-def _admin_readiness(request: Request) -> Callable[[], bool]:
-    """Whether the admin's primary pool is still live, for a running stream.
+def _admin_readiness(request: Request, *, expected_schema: str | None = None) -> Callable[[], bool]:
+    """Whether the admin's primary pool and schema are still live for a running stream.
 
     A dedicated ``stream_pool`` isolates LISTEN capacity, not the admin's
     lifecycle: when the host's ``TaskQ`` client closes, every admin request
     fails closed, so a stream on the isolated pool must end rather than keep
-    delivering frames a page can no longer fetch. Delegates to the shared
-    :func:`~taskq.web.admin._state.admin_pool_ready` predicate so every stream
-    family checks one lifecycle rule (no query, no checkout).
+    delivering frames a page can no longer fetch. A rebuilt bundle installed
+    with a different schema likewise invalidates open feeds so browsers
+    reconnect cleanly onto the new schema's channel instead of receiving
+    keepalives on a retired one. Delegates to the shared
+    :func:`~taskq.web.admin._state.admin_pool_ready` and
+    :func:`~taskq.web.admin._state.resolve_live_schema` helpers (no query, no
+    checkout).
     """
     state = request.app.state
-    return lambda: admin_pool_ready(state)
+
+    def _ready() -> bool:
+        if not admin_pool_ready(state):
+            return False
+        return expected_schema is None or resolve_live_schema(state) == expected_schema
+
+    return _ready
 
 
 def _admin_unavailable(
@@ -159,9 +173,18 @@ async def _sse_generator(
 
             def _live_pool() -> asyncpg.Pool:
                 # Re-resolved on every LISTEN (re)connect: a credential
-                # rotation replaces the admin pool under a running stream.
+                # rotation replaces the admin pool under a running stream, and
+                # a closed client or rebuilt-bundle schema change ends the feed
+                # before it can attach to the replacement on a retired channel.
+                if admin_ready is not None and not admin_ready():
+                    raise AdminPoolUnavailableError(
+                        "the admin stream's pool or schema is no longer active"
+                    )
                 current = resolve_pool()
-                assert current is not None, "the admin pool was unset under a live SSE stream"
+                if current is None:
+                    raise AdminPoolUnavailableError(
+                        "the admin pool was unset under a live SSE stream"
+                    )
                 return current
 
             feed = listen_with_reconnect(
@@ -351,9 +374,18 @@ async def _holds_generator(
 
         def _live_pool() -> asyncpg.Pool:
             # Re-resolved on every LISTEN (re)connect: a rotation replaces
-            # the stream pool under a running holds stream.
+            # the stream pool under a running holds stream, and a closed client
+            # or rebuilt-bundle schema change ends the feed before it can
+            # attach to the replacement on a retired schema.
+            if admin_ready is not None and not admin_ready():
+                raise AdminPoolUnavailableError(
+                    "the holds stream's pool or schema is no longer active"
+                )
             current = resolve_pool()
-            assert current is not None, "the stream pool was unset under a live holds stream"
+            if current is None:
+                raise AdminPoolUnavailableError(
+                    "the stream pool was unset under a live holds stream"
+                )
             return current
 
         listener = HitlListener(
@@ -526,7 +558,7 @@ def register(router: APIRouter) -> None:
                     schema,
                     _session_verifier,
                     topic=topic,
-                    admin_ready=_admin_readiness(request),
+                    admin_ready=_admin_readiness(request, expected_schema=schema),
                 )
             else:
                 gen = _sse_generator(
@@ -535,7 +567,7 @@ def register(router: APIRouter) -> None:
                     schema,
                     _session_verifier,
                     topic=topic,
-                    admin_ready=_admin_readiness(request),
+                    admin_ready=_admin_readiness(request, expected_schema=schema),
                 )
             return ManagedStreamingResponse(
                 content=gen,

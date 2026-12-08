@@ -330,8 +330,13 @@ def _is_descending(order: str) -> bool:
 
     ``_build_order`` and the keyset predicate must agree exactly: a
     predicate derived independently of the ORDER BY is how ascending Next
-    ended up filtering backwards.
+    ended up filtering backwards. Unknown values fail closed with 400.
     """
+    if order not in ("asc", "desc"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid order {order!r}; expected one of: asc, desc",
+        )
     return order == "desc"
 
 
@@ -342,9 +347,20 @@ def _build_order(sort: str, order: str, sortable: dict[str, SortColumn]) -> JobO
     against it: the keyset predicate is a row-wise tuple comparison, which
     can only describe a page seam when every column of the tuple sorts the
     same way.  ``id`` is UUIDv7 and therefore time-ordered, so ordering it
-    with the primary column reorders nothing in practice.
+    with the primary column reorders nothing in practice. An empty ``sort``
+    selects the tab's default column; an unknown column name fails closed
+    with 400.
     """
-    col = sortable.get(sort) or next(iter(sortable.values()))
+    if sort == "":
+        col = next(iter(sortable.values()))
+    else:
+        col = sortable.get(sort)
+        if col is None:
+            valid = ", ".join(sortable)
+            raise HTTPException(
+                status_code=400,
+                detail=f"invalid sort {sort!r}; expected one of: {valid}",
+            )
     descending = _is_descending(order)
     return JobOrdering(
         (
@@ -551,9 +567,15 @@ def _parse_time_range(
     precedence the pair always had: the caller's explicit instants are
     the more specific ask.
     """
+    if time_range and time_range not in _TIME_RANGE_MAP:
+        valid = ", ".join(_TIME_RANGE_MAP)
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid time_range {time_range!r}; expected one of: {valid}",
+        )
     if time_from is not None or time_to is not None:
         return time_from, time_to, None
-    if time_range and time_range in _TIME_RANGE_MAP:
+    if time_range:
         return None, None, _TIME_RANGE_MAP[time_range]
     return None, None, None
 
@@ -630,7 +652,10 @@ async def _resolve_filter_args(
     shared ``_build_where``. Returns ``(where, params, resolved_tab)``.
     """
     if tab not in ("live", "archived"):
-        tab = "live"
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid tab {tab!r}; expected one of: live, archived",
+        )
     actor = parse_text_filter(raw_actor, "actor")
     queue = parse_text_filter(raw_queue, "queue")
     identity_key = parse_text_filter(raw_identity_key, "identity_key")
@@ -1255,6 +1280,34 @@ def register(router: APIRouter) -> None:
 
             async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
                 listener: Any = None
+
+                async def _stop_listener() -> None:
+                    nonlocal listener
+                    active = listener
+                    listener = None
+                    if active is None:
+                        return
+                    try:
+                        await shield_with_retrieval(
+                            asyncio.wait_for(active.stop(), timeout=CLOSE_TIMEOUT_SECS)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "flow-progress-listener-stop-failed",
+                            flow_id=str(flow_id),
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+
+                async def _drop_listener_and_release_lease() -> None:
+                    try:
+                        await _stop_listener()
+                    finally:
+                        if listen_lease is not None:
+                            listen_lease.release()
+
                 try:
                     if listen_lease is not None:
                         from taskq.workflows.api._progress_listen import ProgressListener
@@ -1274,6 +1327,7 @@ def register(router: APIRouter) -> None:
                         last_event_id=cursor,
                         listener=listener,
                         resolve_pool=read_pool,
+                        on_listener_closed=_drop_listener_and_release_lease,
                     ):
                         yield ServerSentEvent(
                             event=frame["event"], id=frame["id"], data=frame["data"]
@@ -1305,27 +1359,12 @@ def register(router: APIRouter) -> None:
                         error=str(exc),
                     )
                 finally:
-                    if listener is not None:
-                        # Bounded and shielded: the pump stop is what returns
-                        # the dedicated LISTEN connection, so it must survive
-                        # the cancellation that can land on this teardown.
-                        # The LISTEN lease itself is the managed response's
-                        # innermost finally — after this close completes — so
-                        # a stop that fails or hangs past the bound can never
-                        # strand the permit.
-                        try:
-                            await shield_with_retrieval(
-                                asyncio.wait_for(listener.stop(), timeout=CLOSE_TIMEOUT_SECS)
-                            )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            logger.warning(
-                                "flow-progress-listener-stop-failed",
-                                flow_id=str(flow_id),
-                                error_type=type(exc).__name__,
-                                error=str(exc),
-                            )
+                    # Bounded and shielded: the pump stop is what returns the
+                    # dedicated LISTEN connection, so it must survive any
+                    # cancellation landing on teardown. The managed response's
+                    # innermost finally releases all remaining leases even if
+                    # stop times out.
+                    await _stop_listener()
 
             return ManagedEventSourceResponse(
                 _frames(),

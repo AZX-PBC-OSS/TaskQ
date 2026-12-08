@@ -33,6 +33,7 @@ __all__ = [
     "resolve_live_backend",
     "resolve_live_pg_pool",
     "resolve_live_redis_client",
+    "resolve_live_schema",
     "resolve_live_stream_pool",
     "resolve_state_attr",
     "resolve_state_optional",
@@ -110,14 +111,31 @@ def admin_pool_ready(state: Any) -> bool:
     return True
 
 
+def resolve_live_schema(state: Any) -> str | None:
+    """The live schema name *state* currently serves from, or ``None`` if unset."""
+    schema: str | None = resolve_state_optional(state, "taskq_schema", "schema", None)
+    return schema
+
+
 def dedicated_stream_pool(state: Any) -> asyncpg.Pool | None:
     """The host's dedicated LISTEN pool on *state*, or ``None`` in shared mode.
 
     Reads strictly from the namespaced ``app.state.taskq_stream_pool`` key so
     pool selection and dedicated LISTEN-budget accounting always agree and an
     unrelated host ``app.state.stream_pool`` attribute is never captured.
+    Normalizes a stream pool pointing at the live primary pool to ``None`` so
+    a host keeping ``app.state.taskq_stream_pool`` in step with a shared
+    primary pool never activates the dedicated LISTEN budget.
     """
     stream_pool: asyncpg.Pool | None = getattr(state, "taskq_stream_pool", None)
+    if stream_pool is None:
+        return None
+    try:
+        live_pg_pool = resolve_live_pg_pool(state)
+    except AdminPoolUnavailableError:
+        return stream_pool
+    if stream_pool is live_pg_pool:
+        return None
     return stream_pool
 
 

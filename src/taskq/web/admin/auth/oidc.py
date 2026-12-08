@@ -21,6 +21,7 @@ from taskq.web.admin.auth._session import (
     IdentityClaims,
     SessionManager,
     _logout_route,
+    ascii_tokens_match,
     create_auth_dependency,
     error_redirect,
     warn_if_no_group_allowlist,
@@ -339,8 +340,6 @@ def create_oidc_auth(
     @router.get("/callback")
     async def callback(request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         try:
-            import hmac
-
             state_cookie = request.cookies.get(_STATE_COOKIE_NAME)
             if not state_cookie:
                 raise ValueError("missing state cookie")
@@ -352,7 +351,7 @@ def create_oidc_auth(
             nonce = state_data["nonce"]
 
             query_state = request.query_params.get("state")
-            if not query_state or not hmac.compare_digest(query_state, expected_state):
+            if not ascii_tokens_match(query_state, expected_state):
                 raise ValueError("state mismatch")
             if request.query_params.get("error"):
                 raise ValueError("IdP returned error")

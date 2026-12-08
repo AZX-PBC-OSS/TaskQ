@@ -33,21 +33,25 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
+import structlog
 
 from taskq._json import dumps_str as _dumps_str
 from taskq._json import loads as _loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.connections import CheckoutPool
+from taskq.obs import get_logger
 from taskq.workflows._progress import CLASS_USER, KIND_PROGRESS
 from taskq.workflows._sql import WorkflowSql
 
 if TYPE_CHECKING:
     from taskq.workflows.api._progress_listen import ProgressListener
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 __all__ = [
     "AggregateRead",
@@ -406,6 +410,7 @@ async def progress_stream_generator(
     stop: asyncio.Event | None = None,
     listener: ProgressListener | None = None,
     resolve_pool: Callable[[], CheckoutPool] | None = None,
+    on_listener_closed: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[dict[str, str], None]:
     """The run's progress SSE stream — the frames the HTTP face maps onto
     ``sse-starlette`` (the route is the thin mapping; this generator is
@@ -456,7 +461,25 @@ async def progress_stream_generator(
         "id": str(cursor),
         "data": _dumps_str({"nodes": display}),
     }
+
+    async def _drop_closed_listener() -> None:
+        nonlocal listener
+        if listener is None or not listener.closed:
+            return
+        # A listener that exhausted its reconnect budget stops being a
+        # latency accelerator; drop it, let the owner stop/release its
+        # LISTEN lease immediately, and continue serving on the poll belt.
+        listener = None
+        logger.warning(
+            "progress-stream-listener-degraded-to-polling",
+            flow_id=str(flow_id),
+            poll_s=poll_s,
+        )
+        if on_listener_closed is not None:
+            await on_listener_closed()
+
     while stop is None or not stop.is_set():
+        await _drop_closed_listener()
         read_pool = resolve_pool() if resolve_pool is not None else pool
         if _pool_identity(read_pool) is not resolved_pool:
             # The connect shape, re-applied: a replacement pool's display is
@@ -499,10 +522,11 @@ async def progress_stream_generator(
         if listener is None:
             await _asyncio.sleep(poll_s)
         else:
-            await listener.wait(poll_s)
+            waited = False
+            if not listener.closed:
+                await listener.wait(poll_s)
+                waited = True
             if listener.closed:
-                # A listener that exhausted its reconnect budget will never
-                # knock again. End the stream so its managed response releases
-                # the SSE and LISTEN leases instead of polling forever while
-                # still holding a dead LISTEN permit.
-                return
+                await _drop_closed_listener()
+                if not waited:
+                    await _asyncio.sleep(poll_s)

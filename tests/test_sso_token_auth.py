@@ -61,6 +61,37 @@ def test_empty_expected_token_raises_value_error() -> None:
         token_auth("")
 
 
+async def test_non_ascii_bearer_token_returns_401_not_500() -> None:
+    """Raw non-ASCII bearer credentials (latin-1 header bytes) must be refused
+    with 401 instead of raising TypeError inside hmac.compare_digest."""
+    app = _make_app(_TOKEN)
+    statuses: list[int] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(int(message["status"]))
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/protected",
+        "raw_path": b"/protected",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"authorization", b"Bearer caf\xe9")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+    await app(scope, receive, send)
+    assert statuses == [401]
+
+
 # ── Session re-check exposed for long-lived SSE streams (#316) ────────────
 
 
@@ -107,3 +138,17 @@ async def test_session_verifier_rejects_wrong_scheme() -> None:
     dep = token_auth(_TOKEN)
     verifier = dep.session_verifier  # pyright: ignore[reportFunctionMemberAccess]
     assert await verifier(_request_with_bearer("Basic " + _TOKEN)) is False
+
+
+async def test_session_verifier_rejects_non_ascii_bearer_token() -> None:
+    """Non-ASCII bearer bytes return False cleanly instead of raising TypeError."""
+    dep = token_auth(_TOKEN)
+    verifier = dep.session_verifier  # pyright: ignore[reportFunctionMemberAccess]
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(b"authorization", b"Bearer caf\xe9")],
+        "query_string": b"",
+    }
+    assert await verifier(Request(scope)) is False

@@ -15,6 +15,7 @@ Test plan IDs map to the spec in the task description:
 """
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -1097,6 +1098,68 @@ class TestStream:
         with pytest.raises(RuntimeError, match=r"tq\.open"):
             async for _ in tq.stream(new_job_id()):
                 pass
+
+    async def test_stream_uses_redis_transport_when_configured_via_redis_url(
+        self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A client opened with ``redis_url=`` selects the Redis pub/sub
+        transport in ``stream()``, matching caller-supplied ``redis_client=``."""
+        import taskq.client._taskq as taskq_mod
+
+        class _TransportSelectedError(Exception):
+            pass
+
+        def _recorder(name: str) -> Any:
+            def _f(*_args: object, **_kwargs: object) -> Any:
+                raise _TransportSelectedError(name)
+
+            return _f
+
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            assert tq.redis_client is not None
+            monkeypatch.setattr(taskq_mod, "_stream_pg", _recorder("pg"))
+            monkeypatch.setattr(taskq_mod, "_stream_redis", _recorder("redis"))
+            handle = await tq.enqueue(_test_actor, _Payload(value=41))
+            selected: str | None = None
+            async with contextlib.aclosing(tq.stream(handle.job_id)) as gen:  # type: ignore[type-var]  # Why: stream() is an async generator annotated as AsyncIterator[JobEvent] on the public surface.
+                await anext(gen)
+                try:
+                    await anext(gen)
+                except _TransportSelectedError as exc:
+                    selected = str(exc.args[0])
+
+        assert selected == "redis"
+
+    async def test_watch_reclaims_uses_poll_transport_when_configured_via_redis_url(
+        self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A client opened with ``redis_url=`` selects the poll transport in
+        ``watch_reclaims()``, matching caller-supplied ``redis_client=``."""
+        import taskq.client._taskq as taskq_mod
+
+        class _TransportSelectedError(Exception):
+            pass
+
+        def _recorder(name: str) -> Any:
+            def _f(*_args: object, **_kwargs: object) -> Any:
+                raise _TransportSelectedError(name)
+
+            return _f
+
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            assert tq.redis_client is not None
+            monkeypatch.setattr(taskq_mod, "_watch_reclaims_pg", _recorder("pg"))
+            monkeypatch.setattr(taskq_mod, "_watch_reclaims_poll", _recorder("poll"))
+            selected: str | None = None
+            async with contextlib.aclosing(tq.watch_reclaims()) as gen:  # type: ignore[type-var]  # Why: watch_reclaims() is an async generator annotated as AsyncIterator[EventRow] on the public surface.
+                try:
+                    await anext(gen)
+                except _TransportSelectedError as exc:
+                    selected = str(exc.args[0])
+
+        assert selected == "poll"
 
 
 # ---------------------------------------------------------------------------

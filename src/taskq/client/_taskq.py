@@ -58,6 +58,7 @@ if TYPE_CHECKING:
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._json_response import orjson_response_class
+from taskq._reaper import reap_cancelled_child
 from taskq._redis_client import validate_redis_protocol
 from taskq.actor import ActorRef
 from taskq.backend._pg_capabilities import (
@@ -1027,8 +1028,7 @@ class TaskQ:
         self._reload_task = None
         if reload_task is not None:
             reload_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reload_task
+            await reap_cancelled_child(reload_task)
         # An explicit reload is not the scheduled task cancelled above. Share
         # its lock so close cannot clear the client while a rebuild is halfway
         # through publishing its replacement pool.
@@ -1048,10 +1048,14 @@ class TaskQ:
                     # Why bounded: an enqueue in flight at close time can stall
                     # Pool.close() indefinitely against a dead PG.
                     await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
-        if self._pool_drain_tasks:
+        while pending := tuple(task for task in self._pool_drain_tasks if not task.done()):
             # A cancelled reload leaves its old-pool close running by design.
-            # Join those bounded closes before declaring the client closed.
-            await asyncio.gather(*tuple(self._pool_drain_tasks), return_exceptions=True)
+            # Shield each tracked drain while joining so cancelling close()
+            # keeps in-flight drains running and tracked for a retry close().
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending),
+                return_exceptions=True,
+            )
 
     async def reload_credentials(self) -> None:
         """Rebuild the pool from ``pool_factory`` and swap it in, live.
@@ -1779,9 +1783,10 @@ class TaskQ:
         if event.terminal:
             return
 
+        redis_client = client.redis_client
         gen: AsyncGenerator[JobEvent, None] = (
             _stream_redis(
-                self._redis_client,
+                redis_client,
                 self._schema,
                 job_id,
                 client,
@@ -1789,7 +1794,7 @@ class TaskQ:
                 last_seq=row.progress_seq,
                 last_status=row.status,
             )
-            if self._redis_client is not None
+            if redis_client is not None
             else _stream_pg(
                 job_id,
                 client,
@@ -1936,7 +1941,7 @@ class TaskQ:
             or self._pg_conn_factory is not None
             or self._listen_conn is not None
         )
-        if self._redis_client is None and has_listen_source:
+        if client.redis_client is None and has_listen_source:
             gen: AsyncGenerator[EventRow, None] = _watch_reclaims_pg(
                 self._dsn,
                 self._schema,

@@ -918,11 +918,13 @@ zero idle connections). A host that wires a dedicated `stream_pool` (see
 those `LISTEN` connections off the primary pool entirely, and the whole
 `stream_pool`'s `max_size` becomes the budget — the pool is reserved for
 streams, so it has no page renders to protect. Mid-stream, repeated database
-acquisition failures
-terminate the stream after a small bounded retry count and release all SSE
-slots cleanly rather than spinning indefinitely on keepalives. Flow progress
-streams degrade cleanly to short-lived `BoundedPool` polling when no dedicated
-`LISTEN` slot is available.
+acquisition failures terminate `/sse/{topic}` `LISTEN` feeds after a small
+bounded retry count and release all SSE slots cleanly rather than spinning
+indefinitely on keepalives. Flow progress streams degrade cleanly to
+short-lived `BoundedPool` polling both when no dedicated `LISTEN` slot is
+available at subscribe time and if a granted `ProgressListener` later exhausts
+its reconnect budget mid-stream — the dead listener is stopped and its `LISTEN`
+slot is released immediately while the stream continues on the poll cadence.
 
 Every `LISTEN` stream re-resolves its pool on each (re)connect, and every
 long-lived workflow/progress poll re-resolves the primary pool on each

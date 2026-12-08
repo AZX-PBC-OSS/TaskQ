@@ -14,8 +14,12 @@ import asyncio
 import contextlib
 import functools
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -1085,6 +1089,49 @@ def test_schema_resolver_reaches_the_stream_channel_and_snapshot() -> None:
     assert queries == [
         'SELECT progress_state, progress_seq, status FROM "other_schema".jobs WHERE id = $1'
     ]
+
+
+def test_importing_the_progress_module_pulls_in_no_admin_or_jinja2_modules() -> None:
+    """In a fresh interpreter, importing ``taskq.web.progress`` must load zero
+    ``taskq.web.admin*`` modules and zero ``jinja2`` modules so standalone
+    progress embeds stay independent of the admin UI surface."""
+    script = (
+        "import importlib.util, sys, types\n"
+        "spec = importlib.util.find_spec('taskq')\n"
+        "assert spec is not None and spec.submodule_search_locations is not None\n"
+        "pkg = types.ModuleType('taskq')\n"
+        "pkg.__path__ = list(spec.submodule_search_locations)\n"
+        "pkg.__package__ = 'taskq'\n"
+        "pkg.__spec__ = spec\n"
+        "sys.modules['taskq'] = pkg\n"
+        "def forbidden_loaded():\n"
+        "    return sorted(\n"
+        "        name for name in sys.modules\n"
+        "        if name == 'taskq.web.admin'\n"
+        "        or name.startswith('taskq.web.admin.')\n"
+        "        or name == 'jinja2'\n"
+        "        or name.startswith('jinja2.')\n"
+        "    )\n"
+        "preloaded = forbidden_loaded()\n"
+        "assert not preloaded, f'preloaded before progress import: {preloaded}'\n"
+        "import taskq.web.progress\n"
+        "loaded = forbidden_loaded()\n"
+        "assert not loaded, f'progress module loaded forbidden modules: {loaded}'\n"
+    )
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else src_dir
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv running a hardcoded introspection script; no untrusted input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert result.returncode == 0, f"the progress import boundary broke: {result.stderr}"
 
 
 # ── Cleanup on disconnect ───────────────────────────────────────────────

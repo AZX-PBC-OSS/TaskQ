@@ -43,6 +43,7 @@ from typing import Any
 
 import pytest
 from sse_starlette.sse import AppStatus
+from starlette.requests import ClientDisconnect
 
 #: The watcher polls every 0.5 s; four poll cycles of headroom for a
 #: loaded runner before the minted tasks are left to the leak guard.
@@ -193,6 +194,27 @@ async def open_sse_stream(
     return status
 
 
+class _ClientDisconnectError(OSError):
+    """Sentinel raised by the test ASGI ``send`` callable on a forced abort."""
+
+
+def _is_expected_disconnect(exc: BaseException) -> bool:
+    """Whether *exc* consists solely of expected ASGI disconnect exceptions.
+
+    Starlette's exception middleware wraps an ``OSError`` raised by ``send``
+    after ``http.response.start`` in ``RuntimeError(...) from exc`` when an
+    app registers an ``OSError`` handler; inspecting ``__cause__`` preserves
+    only that exact wrapper while letting genuine route ``RuntimeError``s fail.
+    """
+    if isinstance(exc, (_ClientDisconnectError, ClientDisconnect)):
+        return True
+    if isinstance(exc, RuntimeError) and exc.__cause__ is not None:
+        return _is_expected_disconnect(exc.__cause__)
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(_is_expected_disconnect(sub) for sub in exc.exceptions)
+    return False
+
+
 async def abort_before_first_chunk(app: Any, path: str) -> None:
     """Drive an ASGI GET whose client disconnects before the first body chunk."""
     first_receive = True
@@ -205,8 +227,15 @@ async def abort_before_first_chunk(app: Any, path: str) -> None:
         return {"type": "http.disconnect"}
 
     async def send(_message: dict[str, Any]) -> None:
-        raise OSError("client disconnected")
+        raise _ClientDisconnectError("client disconnected")
 
-    with pytest.raises(BaseException):  # noqa: B017  # Why: Starlette/anyio may surface OSError or ClientDisconnect; release on any abort is what is tested.
+    try:
         async with settled_sse_shutdown_watcher():
             await app(_asgi_http_scope(path), receive, send)
+    except (_ClientDisconnectError, ClientDisconnect):
+        return
+    except (RuntimeError, BaseExceptionGroup) as exc:
+        if _is_expected_disconnect(exc):
+            return
+        raise
+    pytest.fail(f"abort_before_first_chunk({path!r}) returned without raising a disconnect error")

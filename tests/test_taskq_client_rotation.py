@@ -234,6 +234,138 @@ async def test_close_waits_for_an_in_flight_reload_and_closes_the_replacement() 
         await tq.close()
 
 
+async def test_cancelled_close_shields_and_retains_in_flight_pool_drains() -> None:
+    """Cancelling ``close()`` while it joins a replaced pool's drain must leave
+    that bounded close running and tracked so a retried ``close()`` joins and
+    finishes it instead of orphaning the old pool."""
+    close_started = asyncio.Event()
+    close_cancelled = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class _BlockingClosePool(_FakePool):
+        async def close(self) -> None:
+            close_started.set()
+            try:
+                await finish_close.wait()
+            except asyncio.CancelledError:
+                close_cancelled.set()
+                raise
+            self.closed.set()
+
+    built: list[_FakePool] = []
+
+    async def pool_factory() -> _FakePool:
+        pool = _BlockingClosePool() if not built else _FakePool()
+        built.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq", reload_interval=0.01)
+    await tq.open()
+    close_task: asyncio.Task[None] | None = None
+    retry_close: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
+        reload_task = tq._reload_task  # pyright: ignore[reportPrivateUsage]
+        assert reload_task is not None
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(asyncio.gather(reload_task, return_exceptions=True), timeout=5.0)
+        # Allow close() to enter the drain join before cancelling it.
+        await asyncio.sleep(0)
+        assert not close_task.done()
+
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+        await asyncio.sleep(0)
+
+        assert not close_cancelled.is_set(), (
+            "cancelling close() cancelled the in-flight old-pool drain"
+        )
+        assert not built[0].closed.is_set()
+
+        # A retried close() must still find and join the in-flight drain.
+        retry_close = asyncio.create_task(tq.close())
+        await asyncio.sleep(0)
+        assert not retry_close.done(), "retried close() returned before the tracked drain finished"
+
+        finish_close.set()
+        await asyncio.wait_for(retry_close, timeout=5.0)
+        assert all(pool.closed.is_set() for pool in built)
+    finally:
+        finish_close.set()
+        for task in (close_task, retry_close):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        await tq.close()
+
+
+async def test_reload_waiting_behind_close_raises_client_not_open_without_rebuilding() -> None:
+    """When ``close()`` wins the reload lock ahead of a concurrent
+    ``reload_credentials()`` that entered while the client was still open, the
+    waiting reload must re-check client state inside the lock and raise
+    ``ClientNotOpenError`` without invoking the pool factory again."""
+    built: list[_FakePool] = []
+    rebuild_started = asyncio.Event()
+    finish_rebuild = asyncio.Event()
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class _GatedClosePool(_FakePool):
+        async def close(self) -> None:
+            close_started.set()
+            await finish_close.wait()
+            self.closed.set()
+
+    async def pool_factory() -> _FakePool:
+        if len(built) == 0:
+            pool: _FakePool = _FakePool()
+            built.append(pool)
+            return pool
+        if len(built) == 1:
+            pool = _GatedClosePool()
+            built.append(pool)
+            rebuild_started.set()
+            await finish_rebuild.wait()
+            return pool
+        pool = _FakePool()
+        built.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq")
+    await tq.open()
+    first_reload = asyncio.create_task(tq.reload_credentials())
+    close_task: asyncio.Task[None] | None = None
+    second_reload: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(rebuild_started.wait(), timeout=5.0)
+        # Queue close() ahead of a second reload_credentials() while the client
+        # is still open (so an out-of-lock open check would already have passed).
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.sleep(0)
+        second_reload = asyncio.create_task(tq.reload_credentials())
+        await asyncio.sleep(0)
+
+        finish_rebuild.set()
+        await asyncio.wait_for(first_reload, timeout=5.0)
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
+        assert not second_reload.done(), "reload must wait on the reload lock behind close()"
+
+        finish_close.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+        with pytest.raises(ClientNotOpenError):
+            await asyncio.wait_for(second_reload, timeout=5.0)
+
+        assert len(built) == 2, "pool_factory must not run after close() detached the client"
+        assert all(pool.closed.is_set() for pool in built)
+    finally:
+        finish_rebuild.set()
+        finish_close.set()
+        for task in (first_reload, close_task, second_reload):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        await tq.close()
+
+
 def test_reload_interval_requires_a_factory() -> None:
     with pytest.raises(ValueError, match="reload_interval"):
         TaskQ(dsn="postgresql://u:p@h/db", schema="taskq", reload_interval=60)

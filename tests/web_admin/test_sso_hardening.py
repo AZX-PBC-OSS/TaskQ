@@ -200,8 +200,11 @@ def _logout_pins_for(
         "the refused GET still cleared the session cookie"
     )
 
-    # POST without the token, and with a wrong token, is refused.
-    for data in ({}, {"csrf_token": "0" * 64}):
+    # POST without the token, with an empty/wrong token, or with non-ASCII
+    # input is refused with 403 (never a 500 from hmac.compare_digest).
+    client = TestClient(app, raise_server_exceptions=False)
+    client.cookies.set("taskq_session", session_cookie)
+    for data in ({}, {"csrf_token": ""}, {"csrf_token": "0" * 64}, {"csrf_token": "café"}):
         posted = client.post(f"{base_path}/logout", data=data, follow_redirects=False)
         assert posted.status_code == 403, (data, posted.status_code)
         assert not any(

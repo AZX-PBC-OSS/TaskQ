@@ -1,0 +1,1128 @@
+"""Tests for the workflow progress and run-state SSE streams carried by the admin router.
+
+Covers ``flow_progress_stream``, ``progress_stream_generator``,
+``ProgressListener`` degradation to bounded polling, and the workflow run
+stream (``/api/runs/{run_id}/stream``): LISTEN-slot reservation and release,
+pool-rotation display/cursor rebuilds, split LISTEN vs. primary read pools,
+and clean termination on database unavailability.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from typing import Any
+
+import asyncpg
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("jinja2")
+
+import taskq.web._sse_limit as _sse_limit_mod
+from taskq.testing.assertions import wait_for_condition
+from taskq.web.admin._state import AdminPoolUnavailableError
+from tests._sse_asgi import (
+    open_sse_stream as _open_stream_status,
+)
+from tests._sse_asgi import (
+    settled_sse_shutdown_watcher,
+)
+
+from . import _StubPool, bounded
+
+pytestmark = [pytest.mark.fastapi]
+
+
+class _SizedPool(_StubPool):
+    """Pool duck-type exposing asyncpg's get_max_size / get_size / get_idle_size."""
+
+    def __init__(self, *, max_size: int, size: int = 1, idle: int = 1) -> None:
+        super().__init__()
+        self._max_size = max_size
+        self._size = size
+        self._idle = idle
+
+    def get_max_size(self) -> int:
+        return self._max_size
+
+    def get_size(self) -> int:
+        return self._size
+
+    def get_idle_size(self) -> int:
+        return self._idle
+
+
+class _StubWorkflowReadDatabase:
+    """One stub database: the object whose identity names it, the checkout a
+    ``bounded()`` wrapper drives, and the reads it answers (matched by
+    *statement object* against the real
+    :class:`~taskq.workflows._sql.WorkflowSql`, so a query rewrite cannot
+    silently route a read to the wrong answer here)."""
+
+    def __init__(
+        self,
+        wsql: Any,
+        *,
+        nodes: list[dict[str, Any]] | None = None,
+        events: list[dict[str, Any]] | None = None,
+        oldest: int | None = None,
+    ) -> None:
+        self._wsql = wsql
+        self._nodes = nodes or []
+        self._events = events or []
+        self._oldest = oldest
+        self.acquire_calls = 0
+        self.replay_cursors: list[int] = []
+
+    def acquire(self, timeout: float | None = None) -> Any:  # the raw pool's own signature
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _checkout() -> AsyncGenerator[_StubWorkflowReadDatabase]:
+            self.acquire_calls += 1
+            yield self
+
+        return _checkout()
+
+    async def fetch(self, query: Any, *args: Any) -> list[dict[str, Any]]:
+        if query is self._wsql.workflow_nodes:
+            return self._nodes
+        if query is self._wsql.progress_state_read_run:
+            return []
+        if query is self._wsql.progress_replay_run:
+            cursor = int(args[0])
+            self.replay_cursors.append(cursor)
+            return [event for event in self._events if int(event["seq"]) > cursor]
+        raise AssertionError(f"unscripted progress read: {query!r}")
+
+    async def fetchval(self, query: Any, *args: Any) -> int | None:
+        if query is self._wsql.progress_ring_oldest_run:
+            return self._oldest
+        raise AssertionError(f"unscripted progress read: {query!r}")
+
+
+class _QuietRunPool:
+    """A pool whose revision and run-root reads both answer no rows.
+
+    Every poll therefore sees the same revision string (``"0"``) on every
+    pool, which is exactly the case a replacement pool must not be confused
+    with "nothing changed"."""
+
+    def __init__(self) -> None:
+        self.acquire_calls = 0
+        self.pool = self
+
+    def acquire(self, timeout: float | None = None) -> Any:  # the raw pool's own signature
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _checkout() -> AsyncGenerator[_QuietRunPool]:
+            self.acquire_calls += 1
+            yield self
+
+        return _checkout()
+
+    async def fetchrow(self, query: str, *args: Any) -> None:
+        return None
+
+
+class _FailingPool:
+    """A pool whose every checkout raises *exc* (the failing-boundary double)."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        self.calls = 0
+        self.pool = self
+
+    def acquire(self) -> Any:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _checkout() -> AsyncGenerator[Any]:
+            self.calls += 1
+            raise self._exc
+            yield  # pragma: no cover
+
+        return _checkout()
+
+
+def _flow_progress_frames_double(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hold_first: bool = False,
+) -> Callable[[], Any]:
+    """Replace the flow progress stream's bounded poll with a stub double.
+
+    Every stream yields one frame and completes, except the first when
+    *hold_first* is set: it keeps yielding frames until its client
+    disconnects (a live stream holding its LISTEN permit). Returns a
+    zero-argument callable counting the streams the route served."""
+    import taskq.workflows._progress_read as progress_read_mod
+
+    served = {"n": 0}
+
+    async def _frames(
+        pool: Any,
+        wsql: str,
+        *,
+        flow_id: Any,
+        last_event_id: int,
+        listener: Any = None,
+        resolve_pool: Any = None,
+        on_listener_closed: Any = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        served["n"] += 1
+        if hold_first and served["n"] == 1:
+            yield {"event": "progress", "id": "1", "data": "{}"}
+            await asyncio.Event().wait()  # hold until the client disconnects
+        yield {"event": "progress", "id": "2", "data": "{}"}
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _frames)
+    return lambda: served["n"]
+
+
+def _capture_flow_progress_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[Any, Any]], list[tuple[Any, Any]]]:
+    """Replace the flow progress stream's LISTEN consumer and poll machine with
+    recorders returning ``(listener_calls, generator_calls)``.
+
+    Each entry is ``(pool, resolve_pool)`` as the route supplied it — the two
+    ends whose pools must differ under a dedicated ``stream_pool``."""
+    import taskq.workflows._progress_read as progress_read_mod
+    import taskq.workflows.api._progress_listen as progress_listen_mod
+
+    listener_calls: list[tuple[Any, Any]] = []
+    generator_calls: list[tuple[Any, Any]] = []
+
+    class _RecordingListener:
+        def __init__(self, pool: Any, schema: str, **kwargs: Any) -> None:
+            listener_calls.append((pool, kwargs.get("resolve_pool")))
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    async def _one_frame(
+        pool: Any,
+        wsql: Any,
+        *,
+        flow_id: Any,
+        last_event_id: int,
+        listener: Any = None,
+        resolve_pool: Any = None,
+        on_listener_closed: Any = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        generator_calls.append((pool, resolve_pool))
+        yield {"event": "progress", "id": "1", "data": "{}"}
+
+    monkeypatch.setattr(progress_listen_mod, "ProgressListener", _RecordingListener)
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _one_frame)
+    return listener_calls, generator_calls
+
+
+# ── Flow progress stream: LISTEN degradation, leases, and poll fallback ──
+
+
+async def test_flow_progress_stream_degrades_to_polling_loudly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flow progress stream on a pool with no capacity for a dedicated
+    LISTEN connection degrades to bounded polling loudly: the structured
+    warning and the degradation counter fire, and no rejection is recorded
+    — the stream still serves, so a refusal counter would misread a
+    slowdown as a refusal."""
+    import httpx
+    import structlog.testing
+
+    import taskq.web._sse_limit as sse_limit_mod
+    from tests.web_admin._fixtures import admin_app
+
+    served = _flow_progress_frames_double(monkeypatch)
+    degradations: list[tuple[str, str]] = []
+    rejections: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append((topic, reason)),
+    )
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_rejection",
+        lambda surface, topic, **_: rejections.append((surface, topic)),
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    # Saturated (size at max_size, nothing idle): no LISTEN capacity to spare.
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            from taskq._ids import new_uuid
+
+            response = await client.get(f"/api/flow/{new_uuid()}/progress/stream")
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    assert served() == 1
+    assert degradations == [("flow-progress-stream", "pool_saturated")], (
+        f"the degraded stream must count exactly one listen degradation, got {degradations}"
+    )
+    assert rejections == [], "a degraded stream still serves; no rejection may be counted"
+    degraded = [e for e in logs if e["event"] == "admin-sse-listen-degraded-to-polling"]
+    assert degraded and degraded[0]["topic"] == "flow-progress-stream"
+    assert degraded[0]["reason"] == "pool_saturated"
+
+
+async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flow progress stream's dedicated LISTEN permit is held for the
+    stream's life and handed back exactly when it ends: a second
+    concurrent stream degrades to polling while the first is live, and a
+    stream opened after the first ended takes the LISTEN permit again —
+    no second degradation."""
+    import httpx
+
+    import taskq.workflows.api._progress_listen as progress_listen_mod
+    from tests.web_admin._fixtures import admin_app
+
+    served = _flow_progress_frames_double(monkeypatch, hold_first=True)
+
+    class _IdleProgressListener:
+        """A listener double: the pin is the LISTEN permit's lifecycle, not
+        the pump's (the real listener has its own coverage)."""
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(progress_listen_mod, "ProgressListener", _IdleProgressListener)
+
+    degradations: list[str] = []
+    import taskq.web._sse_limit as sse_limit_mod
+
+    monkeypatch.setattr(
+        sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append(reason),
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    # max_size=2 -> a LISTEN budget of exactly one permit.
+    app = admin_app(_SizedPool(max_size=2, size=1, idle=1), schema="taskq")
+    from taskq._ids import new_uuid
+
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    first = asyncio.create_task(_open_stream_status(app, path, hold_until=hold, opened=opened))
+    try:
+        await asyncio.wait_for(opened.wait(), timeout=2.0)
+
+        # The live stream holds the sole LISTEN permit: a concurrent stream
+        # must degrade rather than oversubscribe the pool.
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            degraded = await client.get(path)
+            assert degraded.status_code == 200
+        assert degradations == ["listen_cap"], (
+            f"the concurrent stream must degrade on the held LISTEN budget, got {degradations}"
+        )
+    finally:
+        hold.set()
+        assert await asyncio.wait_for(first, timeout=2.0) == 200
+
+    # The ended stream handed its permit back: the next stream takes the
+    # LISTEN budget again instead of degrading a second time.
+    async with (
+        settled_sse_shutdown_watcher(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        admitted = await client.get(path)
+    assert admitted.status_code == 200
+    assert served() == 3
+    assert degradations == ["listen_cap"], "the reclaimed LISTEN permit must serve the next stream"
+
+
+async def test_flow_progress_stream_terminates_when_the_bounded_pool_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the bounded poll behind the flow progress stream cannot check a
+    connection out (BoundedPool's 503), the stream terminates with a
+    warning instead of spinning on keepalives forever, and hands its SSE
+    permit back — the next stream is admitted."""
+    import httpx
+    import structlog.testing
+    from fastapi import HTTPException
+
+    import taskq.workflows._progress_read as progress_read_mod
+    from tests.web_admin._fixtures import admin_app
+
+    async def _pool_exhausted(
+        pool: Any,
+        wsql: str,
+        *,
+        flow_id: Any,
+        last_event_id: int,
+        listener: Any = None,
+        resolve_pool: Any = None,
+        on_listener_closed: Any = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        raise HTTPException(status_code=503, detail="pool exhausted")
+        yield  # pragma: no cover  # Why: the double raises before the first frame; the yield makes it the generator the route awaits.
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _pool_exhausted)
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+    from taskq._ids import new_uuid
+
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            terminated = await client.get(path)
+            assert terminated.status_code == 200
+            assert terminated.text == "", (
+                "the exhausted-pool stream must end without frames, not hang"
+            )
+
+            # The terminated stream handed its (sole) SSE permit back.
+            admitted = await client.get(path)
+            assert admitted.status_code == 200, (
+                f"the pool-exhausted stream leaked its SSE permit; follow-up got "
+                f"{admitted.status_code}"
+            )
+
+    assert any(e["event"] == "flow-progress-stream-pool-exhausted" for e in logs), (
+        "the pool-exhausted termination must warn, never spin silently"
+    )
+
+
+async def test_the_progress_stream_resolves_the_pool_for_its_initial_display() -> None:
+    """A rotation before the body's first iteration must use the live pool and
+    reset a reconnect cursor that belongs to the replaced pool's sequence space."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    replaced = _StubWorkflowReadDatabase(wsql, nodes=[{"id": "old-node", "status": "running"}])
+    live = _StubWorkflowReadDatabase(
+        wsql,
+        nodes=[{"id": "live-node", "status": "running"}],
+        events=[
+            {
+                "seq": 1,
+                "node_id": "live-node",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 10},
+                "emitted_at": None,
+            }
+        ],
+    )
+    gen = progress_stream_generator(
+        bounded(replaced),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        last_event_id=5,
+        resolve_pool=lambda: bounded(live),  # pyright: ignore[reportArgumentType]  # Why: as above.
+    )
+    try:
+        first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+
+        assert (first["event"], first["id"]) == ("display", "0")
+        assert "live-node" in first["data"]
+        assert replaced.acquire_calls == 0, "the initial display used the replaced pool"
+
+        replayed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert (replayed["event"], replayed["id"]) == ("progress", "1")
+        assert live.replay_cursors == [0], "the replacement inherited the old pool's cursor"
+    finally:
+        await gen.aclose()
+
+
+async def test_the_progress_stream_degrades_to_polling_when_its_listener_stops() -> None:
+    """When a granted ``ProgressListener`` exhausts its reconnect budget, the
+    stream drops the dead listener, invokes ``on_listener_closed`` so the route
+    can release its LISTEN lease immediately, logs a structured warning, and
+    continues serving progress frames on the bounded poll cadence."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    import structlog.testing
+
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.api._progress_listen import ProgressListener
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database = _StubWorkflowReadDatabase(wsql)
+    stream_pool = MagicMock()
+    stream_pool.acquire = AsyncMock(
+        side_effect=asyncpg.exceptions.InterfaceError("the stream pool is closed")
+    )
+    listener = ProgressListener(
+        stream_pool,
+        "taskq",
+        flow_id=flow_id,
+        max_consecutive_failures=1,
+        wsql=wsql,
+    )
+    released = asyncio.Event()
+    release_calls = 0
+
+    async def _on_listener_closed() -> None:
+        nonlocal release_calls
+        release_calls += 1
+        released.set()
+
+    await listener.start()
+    stop = asyncio.Event()
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=flow_id,
+        poll_s=0.01,
+        stop=stop,
+        listener=listener,
+        on_listener_closed=_on_listener_closed,
+    )
+    try:
+        with structlog.testing.capture_logs() as logs:
+            first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+            assert first["event"] == "display"
+
+            # Wait for the listener to exhaust its budget, then verify the next
+            # poll delivers new progress frames without ending the stream.
+            await wait_for_condition(
+                lambda: listener.closed,
+                description="listener exhausted its reconnect budget",
+                timeout=2.0,
+            )
+            database._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: test injects a post-degradation progress row into its own stub database.
+                {
+                    "seq": 1,
+                    "node_id": "node-1",
+                    "flow_id": str(flow_id),
+                    "class": "user",
+                    "kind": "wf.node.progress",
+                    "payload": {"pct": 50},
+                    "emitted_at": None,
+                }
+            )
+            polled = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+
+        assert (polled["event"], polled["id"]) == ("progress", "1")
+        assert released.is_set(), "on_listener_closed must run to release the LISTEN lease"
+        assert release_calls == 1
+        assert any(
+            entry["event"] == "progress-stream-listener-degraded-to-polling" for entry in logs
+        )
+
+        # A second progress update proves polling continues with no listener.
+        database._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: same stub injection.
+            {
+                "seq": 2,
+                "node_id": "node-1",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 100},
+                "emitted_at": None,
+            }
+        )
+        second = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert (second["event"], second["id"]) == ("progress", "2")
+        assert release_calls == 1
+    finally:
+        stop.set()
+        await gen.aclose()
+        await listener.stop()
+
+
+async def test_flow_progress_stream_releases_listen_slot_and_keeps_polling_when_listener_exhausts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At the HTTP route boundary, when a flow progress stream's granted
+    ``ProgressListener`` stops mid-stream, the route immediately releases its
+    LISTEN lease (so a concurrent stream acquires it without degradation) while
+    the first stream continues emitting progress frames over polling."""
+    import taskq.workflows._progress_read as progress_read_mod
+    import taskq.workflows.api._progress_listen as progress_listen_mod
+    from taskq._ids import new_uuid
+    from taskq.workflows.engine import render_workflow_sql
+    from tests.web_admin._fixtures import admin_app
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = new_uuid()
+    read_db = _StubWorkflowReadDatabase(wsql)
+
+    class _SizedReadPool(_StubWorkflowReadDatabase):
+        def get_max_size(self) -> int:
+            return 2
+
+        def get_size(self) -> int:
+            return 1
+
+        def get_idle_size(self) -> int:
+            return 1
+
+    primary = _SizedReadPool(wsql)
+    primary._events = read_db._events  # pyright: ignore[reportPrivateUsage]  # Why: shared event list injected mid-stream by this test.
+    dedicated = _SizedPool(max_size=1, size=1, idle=1)
+
+    listener_created = 0
+    listener_stopped = asyncio.Event()
+
+    class _ExhaustingOnceListener:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            nonlocal listener_created
+            listener_created += 1
+            self._index = listener_created
+            self._closed = False
+
+        @property
+        def closed(self) -> bool:
+            return self._closed
+
+        async def start(self) -> None:
+            if self._index == 1:
+                self._closed = True
+
+        async def wait(self, timeout: float) -> bool:  # noqa: ASYNC109  # Why: mirrors ProgressListener.wait signature.
+            await asyncio.sleep(timeout)
+            return False
+
+        async def stop(self) -> None:
+            if self._index == 1:
+                listener_stopped.set()
+
+    orig_gen = progress_read_mod.progress_stream_generator
+
+    def _fast_poll_gen(*args: Any, **kwargs: Any) -> Any:
+        kwargs["poll_s"] = 0.01
+        return orig_gen(*args, **kwargs)
+
+    degradations: list[str] = []
+    monkeypatch.setattr(progress_listen_mod, "ProgressListener", _ExhaustingOnceListener)
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _fast_poll_gen)
+    monkeypatch.setattr(
+        _sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append(reason),
+    )
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+
+    app = admin_app(primary, schema="taskq", stream_pool=dedicated)
+    path = f"/api/flow/{flow_id}/progress/stream"
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    first = asyncio.create_task(
+        _open_stream_status(app, path, hold_until=hold, opened=opened, frames=frames, timeout=10.0)
+    )
+    try:
+        await asyncio.wait_for(opened.wait(), timeout=5.0)
+        await asyncio.wait_for(listener_stopped.wait(), timeout=5.0)
+
+        # The sole LISTEN permit on dedicated (max_size=1) was released as soon
+        # as the dead listener dropped: a second stream acquires it with zero
+        # degradation while the first stream stays open and keeps polling.
+        second_status = await _open_stream_status(app, path, timeout=5.0)
+        assert second_status == 200
+        assert listener_created == 2, "second stream should have acquired the released LISTEN slot"
+        assert degradations == [], f"unexpected degradation after lease release: {degradations}"
+
+        primary._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: test injects a post-degradation progress row.
+            {
+                "seq": 1,
+                "node_id": "node-1",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 75},
+                "emitted_at": None,
+            }
+        )
+        await wait_for_condition(
+            lambda: any("event: progress" in chunk for chunk in frames),
+            description="first stream continued emitting progress frames over polling",
+            timeout=5.0,
+        )
+    finally:
+        hold.set()
+        assert await asyncio.wait_for(first, timeout=5.0) == 200
+
+
+async def test_the_progress_stream_rebuilds_its_display_and_cursor_on_pool_replacement() -> None:
+    """A replacement pool (a credential rotation, or a failover target) answers
+    from its own database: the stream re-emits the ``display`` frame with the
+    cursor reset to 0 before the tail resumes, and stops acquiring from the old
+    pool. A cursor carried over would name a seq the new database never had."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
+    database_a = _StubWorkflowReadDatabase(
+        wsql,
+        nodes=[{"id": "node-a", "status": "running"}],
+        events=[
+            {
+                "seq": 6,
+                "node_id": "node-a",
+                "flow_id": str(flow_id),
+                "class": "auto",
+                "kind": "wf.node.terminal",
+                "payload": {"outcome": "succeeded"},
+                "emitted_at": None,
+            }
+        ],
+    )
+    database_b = _StubWorkflowReadDatabase(
+        wsql,
+        nodes=[{"id": "node-b", "status": "pending"}],
+        events=[
+            {
+                "seq": 1,
+                "node_id": "node-b",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 10},
+                "emitted_at": None,
+            }
+        ],
+    )
+    current = [database_a]
+    stop = asyncio.Event()
+
+    def _resolve() -> Any:
+        # The production shape: the live resolver builds a fresh bounded wrapper
+        # around the current raw pool on every call, so a wrapper's identity
+        # says nothing about which database the read targets.
+        return bounded(current[0])
+
+    gen = progress_stream_generator(
+        _resolve(),
+        wsql,
+        flow_id=flow_id,
+        last_event_id=5,
+        poll_s=0.01,
+        stop=stop,
+        resolve_pool=_resolve,
+    )
+    try:
+        first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert (first["event"], first["id"]) == ("display", "5")
+        replayed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert (replayed["event"], replayed["id"]) == ("progress", "6")
+
+        # The next poll re-resolves a *fresh* bounded wrapper around the same
+        # database: a wrapper is not a new pool, so the tail continues instead
+        # of the display frame restarting.
+        database_a._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: test injects the next event on the same stub database.
+            {
+                "seq": 7,
+                "node_id": "node-a",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 90},
+                "emitted_at": None,
+            }
+        )
+        same_database = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert same_database["event"] == "progress", (
+            "a fresh wrapper around the same pool re-sent the display frame"
+        )
+
+        acquires_at_rotation = database_a.acquire_calls
+        current[0] = database_b
+        redisplayed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert (redisplayed["event"], redisplayed["id"]) == ("display", "0"), (
+            "a replacement pool must re-send the display frame with its own fresh cursor"
+        )
+        assert "node-b" in redisplayed["data"], "the display frame must come from the new pool"
+
+        # The next replay read starts over at the new pool's own baseline: the
+        # old cursor (7) never governed the replacement's seq space.
+        next_frame = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert next_frame["event"] == "progress"
+        assert database_b.replay_cursors[0] == 0, (
+            f"the replacement pool was read at cursor {database_b.replay_cursors[0]}, "
+            "not its own baseline"
+        )
+        assert database_a.acquire_calls == acquires_at_rotation, (
+            "the stream kept reading the replaced pool"
+        )
+    finally:
+        stop.set()
+        await gen.aclose()
+
+
+async def test_the_flow_progress_stream_splits_its_listen_transport_from_its_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a dedicated ``stream_pool`` the LISTEN consumer is that pool's
+    (its ``max_size`` is the whole LISTEN budget, while the saturated primary
+    pool could spare no shared LISTEN slot at all) and follows a host swapping
+    it; the poll's short-lived reads stay on the primary pool and follow *its*
+    rotation instead. Neither pool's rotation moves the other end."""
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    listener_calls, generator_calls = _capture_flow_progress_wiring(monkeypatch)
+
+    primary = _SizedPool(max_size=4, size=4, idle=0)  # no shared LISTEN headroom
+    dedicated = _SizedPool(max_size=1, size=1, idle=1)  # dedicated: one LISTEN slot
+    replacement_stream = _SizedPool(max_size=1, size=1, idle=1)
+    replacement_primary = _SizedPool(max_size=4, size=4, idle=0)
+    app = admin_app(primary, schema="taskq", stream_pool=dedicated)
+
+    status = await _open_stream_status(app, f"/api/flow/{new_uuid()}/progress/stream")
+    assert status == 200
+
+    assert len(listener_calls) == 1, "the dedicated stream pool owes the LISTEN consumer a budget"
+    listener_pool, listener_resolve = listener_calls[0]
+    assert listener_pool is dedicated
+    assert listener_resolve() is dedicated
+
+    read_pool, read_resolve = generator_calls[0]
+    assert read_pool.pool is primary
+
+    # A host swapping its stream pool moves only the LISTEN transport.
+    app.state.taskq_stream_pool = replacement_stream
+    assert listener_resolve() is replacement_stream
+    assert read_resolve().pool is primary
+
+    # A primary-pool rotation moves only the reads.
+    app.state.taskq_pg_pool = replacement_primary
+    assert read_resolve().pool is replacement_primary
+    assert listener_resolve() is replacement_stream
+
+
+@pytest.mark.parametrize(
+    "exc_type",
+    [
+        pytest.param(asyncpg.exceptions.InterfaceError, id="closed-pool"),
+        pytest.param(AdminPoolUnavailableError, id="closed-client"),
+    ],
+)
+async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away(
+    monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]
+) -> None:
+    """A database that disappears under a started flow progress stream ends it
+    cleanly — no frames, no exception escaping into ASGI after the headers —
+    and the stream's SSE permit is handed back for the next one."""
+    import httpx
+    import structlog.testing
+
+    import taskq.workflows._progress_read as progress_read_mod
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    async def _failing(
+        pool: Any,
+        wsql: Any,
+        *,
+        flow_id: Any,
+        last_event_id: int,
+        listener: Any = None,
+        resolve_pool: Any = None,
+        on_listener_closed: Any = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        raise exc_type("the database is gone")
+        yield  # pragma: no cover  # Why: the double raises before the first frame; the yield makes it a generator.
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _failing)
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            terminated = await client.get(path)
+            assert terminated.status_code == 200
+            assert terminated.text == "", "the lost-database stream must end without frames"
+
+            admitted = await client.get(path)
+            assert admitted.status_code == 200, (
+                f"the ended stream leaked its SSE permit; follow-up got {admitted.status_code}"
+            )
+
+    assert any(
+        e["event"] in {"flow-progress-stream-no-pool", "flow-progress-stream-degraded"}
+        for e in logs
+    ), "the clean termination must be visible to the operator, never silent"
+
+
+# ── Workflow run stream: degradation, rotation, and clean termination ────
+
+
+async def test_wf_run_stream_terminates_cleanly_on_a_bounded_pool_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A BoundedPool checkout that never arrives (its 503) ends the stream on
+    the first tick instead of spinning on keepalives."""
+    from fastapi import HTTPException
+
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+
+    pool_503 = _FailingPool(HTTPException(status_code=503, detail="pool exhausted"))
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: the memo under test; a zero TTL disables its sharing so every poll reaches the pool.
+    frames: list[str] = []
+    async with asyncio.timeout(2.0):
+        async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+            pool_503,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
+            "taskq",
+            new_uuid(),
+            0,
+            memo=memo,
+        ):
+            frames.append(frame)
+    assert pool_503.calls == 1
+    assert frames == []
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        asyncpg.exceptions.PostgresConnectionError("connection was closed"),
+        asyncpg.exceptions.InterfaceError("connection is closed"),
+        TimeoutError(),
+        asyncpg.exceptions.CannotConnectNowError("the database system is starting up"),
+        asyncpg.exceptions.TooManyConnectionsError("no connection slots"),
+    ],
+    ids=[
+        "connection-lost",
+        "interface-error",
+        "timeout",
+        "cannot-connect-now",
+        "too-many-connections",
+    ],
+)
+async def test_the_run_stream_degrades_across_the_postgres_unavailable_family(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """Every member of the Postgres-unavailable family — not just a lost
+    connection — degrades with keepalive/backoff and then ends the stream,
+    rather than escaping into the ASGI call after the headers are sent."""
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+    pool = _FailingPool(exc)
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: the memo under test; a zero TTL disables its sharing so every poll reaches the pool.
+
+    frames: list[str] = []
+    async with asyncio.timeout(5.0):
+        async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+            pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
+            "taskq",
+            new_uuid(),
+            0,
+            memo=memo,
+        ):
+            frames.append(frame)
+
+    assert pool.calls == 3, "the stream must stop after the bounded consecutive failures"
+    assert frames == [": keepalive\n\n", ": keepalive\n\n"]
+
+
+async def test_the_run_stream_propagates_a_sql_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SQL bug is not a database outage: a syntax error must reach the
+    caller instead of being degraded into keepalives that never end."""
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+    pool = _FailingPool(asyncpg.exceptions.PostgresSyntaxError("syntax error at or near"))
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    with pytest.raises(asyncpg.exceptions.PostgresSyntaxError):
+        async with asyncio.timeout(5.0):
+            async for _frame_text in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+                pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
+                "taskq",
+                new_uuid(),
+                0,
+                memo=memo,
+            ):
+                pass
+
+
+async def test_the_run_stream_ends_cleanly_when_no_pool_is_live() -> None:
+    """A closed client (``AdminPoolUnavailableError``) is terminal for the
+    stream: it ends with no frames and no exception escaping into ASGI."""
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    pool = _FailingPool(AdminPoolUnavailableError("the TaskQ client is not open"))
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    frames: list[str] = []
+    async with asyncio.timeout(5.0):
+        async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+            pool,  # pyright: ignore[reportArgumentType]  # Why: as above.
+            "taskq",
+            new_uuid(),
+            0,
+            memo=memo,
+        ):
+            frames.append(frame)
+
+    assert frames == []
+
+
+async def test_the_run_stream_refetches_when_the_pool_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement pool answers from its own database: even with the same
+    revision string, the next poll runs a fresh ``fetch_run_view`` (here the
+    "run has no rows yet" frame) instead of trusting the old pool's baseline —
+    and the replaced pool is not polled again."""
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+    pool_a = _QuietRunPool()
+    pool_b = _QuietRunPool()
+    current = [pool_a]
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    gen = wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]
+        bounded(pool_a),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        "taskq",
+        new_uuid(),
+        0,
+        memo=memo,
+        # The production shape: a fresh bounded wrapper per poll around the live
+        # raw pool, so the wrapper's identity never stands for the database's.
+        resolve_pool=lambda: bounded(current[0]),  # pyright: ignore[reportArgumentType]  # Why: as above.
+    )
+    try:
+        first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert '"status":"unknown"' in first, "the not-yet-populated run frame"
+
+        # The quiet polls that follow re-resolve a *fresh* bounded wrapper
+        # around the same database: a wrapper is not a new pool, so none of
+        # them may emit a frame. The rotation lands only after several such
+        # polls have completed, so a spurious reset would already have resolved
+        # the pending frame.
+        acquires_before_rotation = pool_a.acquire_calls
+        refreshed_task = asyncio.create_task(gen.__anext__())
+        await wait_for_condition(
+            lambda: refreshed_task.done() or pool_a.acquire_calls >= acquires_before_rotation + 3,
+            description="three quiet polls completed on the unchanged pool",
+        )
+        assert not refreshed_task.done(), (
+            "a fresh wrapper around the same pool restarted the stream's baseline"
+        )
+        acquires_at_rotation = pool_a.acquire_calls
+        current[0] = pool_b
+        refreshed = await asyncio.wait_for(refreshed_task, timeout=5.0)
+        assert '"seq":2' in refreshed, (
+            "the replacement pool's identical revision string suppressed the fresh read"
+        )
+        assert pool_b.acquire_calls > 0
+        assert pool_a.acquire_calls == acquires_at_rotation, (
+            "the stream kept polling the replaced pool"
+        )
+    finally:
+        await gen.aclose()
+
+
+async def test_the_run_stream_wires_a_resolver_that_follows_the_primary_pool_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route hands the stream a resolver over the live primary pool, not a
+    captured one: a credential rotation between polls must move the reads."""
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    recorded: dict[str, Any] = {}
+
+    async def _empty_stream(
+        pool: Any,
+        schema: str,
+        run_id: Any,
+        cursor: int,
+        session_verifier: Any = None,
+        *,
+        memo: Any,
+        resolve_pool: Any = None,
+    ) -> AsyncGenerator[str, None]:
+        recorded["resolve_pool"] = resolve_pool
+        return
+        yield  # pragma: no cover  # Why: the double is an async generator; The yield makes it one.
+
+    monkeypatch.setattr(wf_actions, "_stream_generator", _empty_stream)
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+
+    primary = _StubPool()
+    primary.scripts['SELECT 1 FROM "taskq".jobs'] = 1  # the run-exists probe
+    replacement = _StubPool()
+    app = admin_app(primary, schema="taskq")
+
+    status = await _open_stream_status(app, f"/api/runs/{new_uuid()}/stream")
+    assert status == 200
+
+    resolve = recorded["resolve_pool"]
+    assert resolve is not None
+    assert resolve().pool is primary
+
+    app.state.taskq_pg_pool = replacement
+    assert resolve().pool is replacement

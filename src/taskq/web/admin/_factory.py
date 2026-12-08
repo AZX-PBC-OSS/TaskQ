@@ -4,7 +4,6 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
 
 import asyncio
-import hmac
 import importlib
 import pkgutil
 import secrets
@@ -57,7 +56,7 @@ from taskq.web.admin._state import (
     resolve_state_attr,
     resolve_state_optional,
 )
-from taskq.web.admin.auth._session import current_sso_logout_token
+from taskq.web.admin.auth._session import ascii_tokens_match, current_sso_logout_token
 
 if TYPE_CHECKING:
     # Why: the admin package must stay importable without the TaskQ client (and
@@ -618,15 +617,9 @@ async def validate_csrf(request: Request) -> None:
             detail="CSRF token missing from form — the page's token is stale "
             "— reload the page and submit again",
         )
-    # Minted tokens are ASCII hex. Reject other Unicode before
-    # ``compare_digest``: its ``str`` form raises ``TypeError`` for non-ASCII
-    # input, which would turn a malformed, caller-supplied cookie into a 500
-    # instead of the CSRF refusal this dependency promises.
-    if (
-        not cookie_token.isascii()
-        or not form_token.isascii()
-        or not hmac.compare_digest(cookie_token, form_token)
-    ):
+    # Minted tokens are ASCII hex; ascii_tokens_match rejects non-ASCII input
+    # before compare_digest so malformed caller cookies return 403, not 500.
+    if not ascii_tokens_match(form_token, cookie_token):
         raise HTTPException(
             status_code=403,
             detail="CSRF token mismatch — the page's token is stale — reload "

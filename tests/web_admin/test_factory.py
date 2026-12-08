@@ -1,9 +1,11 @@
 """Tests for taskq.web.admin: create_router factory function and related invariants."""
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -173,6 +175,36 @@ def test_manual_stream_pool_wiring_uses_only_the_namespaced_key() -> None:
     app.state.taskq_stream_pool = dedicated
     assert has_dedicated_stream_pool(request) is True
     assert get_stream_pool(request) is dedicated
+
+
+def test_stream_pool_swapped_to_live_primary_identity_normalizes_to_shared_mode() -> None:
+    """A host keeping ``app.state.taskq_stream_pool`` in step with a shared
+    primary pool must never flip ``has_dedicated_stream_pool`` to True or
+    double the shared LISTEN budget."""
+    from taskq.web.admin import get_stream_pool
+    from taskq.web.admin._factory import has_dedicated_stream_pool
+
+    primary = _StubPool()
+    replacement = _StubPool()
+
+    app = FastAPI()
+    bundle = create_router(primary)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+    request = Request(scope={"type": "http", "app": app})
+
+    # Host swaps primary and mirrors the same handle into taskq_stream_pool.
+    app.state.taskq_pg_pool = replacement
+    app.state.taskq_stream_pool = replacement
+    assert has_dedicated_stream_pool(request) is False
+    assert get_stream_pool(request) is replacement
+
+    # Also applies under legacy manual wiring where pg_pool is the live primary.
+    legacy_app = FastAPI()
+    legacy_app.state.pg_pool = primary
+    legacy_app.state.taskq_stream_pool = primary
+    legacy_request = Request(scope={"type": "http", "app": legacy_app})
+    assert has_dedicated_stream_pool(legacy_request) is False
+    assert get_stream_pool(legacy_request) is primary
 
 
 # ── Schema validation ──────────────────────────────────────────────────
@@ -415,8 +447,18 @@ def test_importing_the_admin_package_pulls_in_no_worker_or_workflows_modules() -
         "loaded = [m for m in forbidden if m in sys.modules]\n"
         "assert not loaded, f'admin package loaded forbidden modules: {loaded}'\n"
     )
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else src_dir
+    )
     result = subprocess.run(  # noqa: S603  # Why: fixed argv running a hardcoded introspection script; no untrusted input.
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
     )
     assert result.returncode == 0, f"the admin import boundary broke: {result.stderr}"
 

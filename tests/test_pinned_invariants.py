@@ -29,11 +29,10 @@ Scope of this file (and what is deliberately not here):
 # no parameter binding for identifiers. Same suppression as
 # tests/test_watch_reclaims.py and tests/test_ratelimit_reservation_pg.py.
 
-import ast
 import asyncio
 import dataclasses
-import inspect
-import textwrap
+import re
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -359,185 +358,237 @@ async def _window_entry_count(pool: asyncpg.Pool, schema: str, bucket: str) -> i
 # ── pin 4 - the admin mutating-route surface stays gated ────────────
 
 
-@pytest.mark.fastapi
-def test_every_mutating_admin_route_is_gated_by_actions_and_csrf() -> None:
-    """PIN (surface sweep): every state-changing route under
-    ``taskq.web.admin`` checks ``settings.admin_actions_enabled`` and depends
-    on ``validate_csrf``. A NEW mutating route fails here on arrival.
-
-    WHY IT MATTERS: ``admin_actions_enabled`` defaults to ``False``
-    (``src/taskq/settings.py``) precisely so that mounting the admin UI never
-    by itself exposes retry/cancel/run-now/deregister. That default is only
-    as good as its weakest route. ``tests/test_admin_security_fixes.py`` and
-    ``tests/test_web_admin_actors.py`` pin individual routes behaviourally;
-    ``tests/test_web_router_factories_fail_closed.py`` pins the *auth* gate
-    on the factories. Nothing pins the mutating-route surface - the seventh
-    POST route can ship ungated and every existing test still passes.
-
-    UPCOMING CHANGE THIS PROTECTS AGAINST: any admin-UI work that adds a
-    mutating route (bulk cancel, requeue, schedule edit, rate-limit reset
-    variants). This is a static check over the handler sources - it needs no
-    PG, no running app, and it cannot be satisfied by a route that merely
-    *looks* gated, because it matches on the attribute access
-    ``admin_actions_enabled`` and the ``validate_csrf`` dependency by name.
-
-    WHAT TO DO IF THIS FAILS on a route you added: add both gates. If you
-    believe a mutating admin route should run without the opt-in, that is a
-    security decision - take it to review, and expect to be asked why the
-    sibling pattern does not fit.
-    """
-    register_fns = _admin_register_functions()
-    assert register_fns, "no taskq.web.admin register() functions found - sweep is blind"
-
-    ungated: list[str] = []
-    uncsrfed: list[str] = []
-    seen: list[str] = []
-
-    for module_name, fn in register_fns:
-        source = textwrap.dedent(inspect.getsource(fn))
-        tree = ast.parse(source)
-        for handler, methods in _mutating_handlers(tree):
-            qualname = f"{module_name}.{handler.name} [{'/'.join(sorted(methods))}]"
-            seen.append(qualname)
-            body = ast.dump(handler)
-            # Either fail-safe gate counts. `rate_limit_reset` deliberately
-            # uses its own `admin_ui_allow_rate_limit_reset` flag (also
-            # defaulting to False) rather than the shared one, so the
-            # invariant is "a mutating route consults some opt-in flag that
-            # defaults off", not "every route reads one specific name".
-            # Narrowing this to the shared flag would report a correctly
-            # gated route as ungated - a false positive that trains readers
-            # to ignore the guard.
-            # The gate either consults the setting in the body (the
-            # original shape) or hangs the shared
-            # ``require_actions_enabled`` dependency (the B2 wave's shape:
-            # the gate declared before validate_csrf, so a disabled
-            # deployment's refusal names the knob, never CSRF). Both are
-            # the fail-safe opt-in; the dependency is matched by name.
-            if not any(
-                gate in body
-                for gate in (
-                    "admin_actions_enabled",
-                    "admin_ui_allow_rate_limit_reset",
-                    "require_actions_enabled",
-                )
-            ):
-                ungated.append(qualname)
-            if "validate_csrf" not in body:
-                uncsrfed.append(qualname)
-
-    assert seen, (
-        "the sweep found no mutating admin routes at all - the walk is broken, "
-        "not the codebase (taskq.web.admin.ops alone defines several POST routes)"
-    )
-    assert not ungated, (
-        "mutating admin route(s) do not check settings.admin_actions_enabled "
-        f"(default False): {ungated}"
-    )
-    assert not uncsrfed, f"mutating admin route(s) do not depend on validate_csrf: {uncsrfed}"
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_PATH_PARAM_RE = re.compile(r"\{([^{}:]+)(?::[^{}]+)?\}")
 
 
-_MUTATING_METHODS = frozenset({"post", "put", "patch", "delete"})
+def _materialize_route_path(route: Any) -> str:
+    """Substitute valid concrete values for every path parameter on *route*."""
+    param_types: dict[str, Any] = {}
+    dependant = getattr(route, "dependant", None)
+    if dependant is not None:
+        for param in getattr(dependant, "path_params", ()):
+            field_info = getattr(param, "field_info", None)
+            param_types[param.name] = getattr(field_info, "annotation", None)
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        annotation = param_types.get(name)
+        if annotation is uuid.UUID:
+            return "00000000-0000-0000-0000-000000000001"
+        return "sample"
+
+    return _PATH_PARAM_RE.sub(_replace, route.path)
 
 
-def test_mutating_sso_factory_routes_carry_a_csrf_gate() -> None:
-    """PIN (enumeration completeness): the state-changing routes the SSO
-    auth factories register are CSRF-gated, though no ``register()``
-    function ever declares them.
+def _discover_mutating_routes(router: Any) -> list[tuple[str, str, str]]:
+    """Return ``(method, template_path, concrete_path)`` for every mutating route."""
+    from fastapi.routing import APIRoute
 
-    WHY IT MATTERS: the pin above walks only module-level ``register()``
-    functions, and the SSO routers are built by ``create_oidc_auth`` /
-    ``create_saml_auth`` - different names, same decorator shapes. Their
-    POST routes (``/logout``, ``/callback``) were invisible to that
-    enumeration: a future state-changing route added to an auth factory
-    with no CSRF at all would ship while every pin stays green. The gap
-    is closed the same way - statically, over the factory sources - with
-    the SSO-appropriate gates:
-
-    * ``logout`` depends on ``require_logout_csrf`` (the session-bound
-      token the shared ``validate_csrf`` cannot serve: there is no admin
-      session to key it from before login, and the logout token is derived
-      from the live session cookie instead).
-    * ``callback`` is the documented IdP-POSTed exception: the IdP cannot
-      carry this deployment's CSRF token, the binding is the signed
-      request-id cookie / InResponseTo match instead.
-
-    A NEW mutating handler in an auth factory must reference one of those
-    gates by name or this fails on arrival; an exemption must be a
-    deliberate edit here, with the same review bar as the register-side
-    pin's.
-    """
-    import pkgutil
-    from importlib import import_module
-
-    import taskq.web.admin.auth as auth_pkg
-
-    checked: list[str] = []
-    ungated: list[str] = []
-    for info in pkgutil.walk_packages(auth_pkg.__path__, prefix="taskq.web.admin.auth."):
-        module = import_module(info.name)
-        for fname, fn in inspect.getmembers(module, inspect.isfunction):
-            if fn.__module__ != module.__name__ or fname.startswith("_"):
-                continue
-            try:
-                source = textwrap.dedent(inspect.getsource(fn))
-                tree = ast.parse(source)
-            except (OSError, SyntaxError, TypeError):
-                continue
-            for handler, methods in _mutating_handlers(tree):
-                qualname = f"{info.name}.{fname}.{handler.name} [{'/'.join(sorted(methods))}]"
-                checked.append(qualname)
-                body = ast.dump(handler)
-                gated = any(gate in body for gate in ("require_logout_csrf", "validate_csrf"))
-                # The IdP-POSTed callback: authentication binding, not CSRF.
-                exempt = handler.name == "callback"
-                if not (gated or exempt):
-                    ungated.append(qualname)
-
-    assert checked, (
-        "the sweep found no mutating SSO factory routes at all - the walk is "
-        "broken, not the codebase (both create_oidc_auth and create_saml_auth "
-        "register a POST /logout)"
-    )
-    assert not ungated, (
-        "mutating SSO factory route(s) reference no CSRF gate and name no "
-        f"documented exemption: {ungated}"
-    )
-
-
-def _admin_register_functions() -> list[tuple[str, Any]]:
-    """Every ``register(router)`` under ``taskq.web.admin`` - the only place
-    admin routes are declared."""
-    import pkgutil
-    from importlib import import_module
-
-    import taskq.web.admin
-
-    found: list[tuple[str, Any]] = []
-    for info in pkgutil.walk_packages(taskq.web.admin.__path__, prefix="taskq.web.admin."):
-        module = import_module(info.name)
-        register = getattr(module, "register", None)
-        if register is not None and inspect.isfunction(register):
-            found.append((info.name, register))
+    found: list[tuple[str, str, str]] = []
+    for route in router.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted((route.methods or set()) & _MUTATING_METHODS):
+            found.append((method, route.path, _materialize_route_path(route)))
     return found
 
 
-def _mutating_handlers(tree: ast.AST) -> list[tuple[ast.AsyncFunctionDef, set[str]]]:
-    """Nested handler defs decorated with a mutating ``@router.<method>``."""
-    out: list[tuple[ast.AsyncFunctionDef, set[str]]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.AsyncFunctionDef):
-            continue
-        methods = {
-            deco.func.attr
-            for deco in node.decorator_list
-            if isinstance(deco, ast.Call)
-            and isinstance(deco.func, ast.Attribute)
-            and deco.func.attr in _MUTATING_METHODS
-        }
-        if methods:
-            out.append((node, methods))
-    return out
+@pytest.mark.fastapi
+async def test_every_mutating_admin_route_is_gated_by_actions_and_csrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behavioural surface guard: every state-changing route registered on the
+    assembled admin router refuses with 403 when actions are disabled (even
+    with a valid CSRF token) and refuses with 403 when actions are enabled
+    without a valid CSRF token."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+    import httpx
+    from fastapi import FastAPI
+
+    from taskq.web.admin import create_router, setup_admin_state
+    from tests.web_admin import _StubPool
+
+    def _build_app(*, actions_enabled: bool, reset_enabled: bool) -> tuple[FastAPI, Any]:
+        monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+        monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true" if actions_enabled else "false")
+        monkeypatch.setenv(
+            "TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true" if reset_enabled else "false"
+        )
+        monkeypatch.setenv(
+            "TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", "true" if actions_enabled else "false"
+        )
+        monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+        bundle = create_router(
+            _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; gates reject before DB access.
+            schema="taskq",
+        )
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router)
+        return app, bundle
+
+    disabled_app, disabled_bundle = _build_app(actions_enabled=False, reset_enabled=False)
+    routes = _discover_mutating_routes(disabled_bundle.router)
+    assert routes, "assembled admin router yielded no mutating routes"
+
+    # 1. With opt-in gates disabled and a valid CSRF token, every mutating
+    # route must still fail closed with 403 naming the disabled gate.
+    csrf_token = "a" * 64
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=disabled_app),
+        base_url="http://test",
+        cookies={"taskq_csrf_token": csrf_token},
+    ) as client:
+        for method, template, path in routes:
+            resp = await client.request(method, path, data={"csrf_token": csrf_token})
+            assert resp.status_code == 403, (
+                f"{method} {template} returned {resp.status_code} with actions disabled: "
+                f"{resp.text[:200]}"
+            )
+            assert "disabled" in resp.text.lower(), (
+                f"{method} {template} did not refuse on the disabled-actions gate: "
+                f"{resp.text[:200]}"
+            )
+            assert "csrf" not in resp.text.lower(), (
+                f"{method} {template} rejected a valid CSRF token instead of the disabled gate: "
+                f"{resp.text[:200]}"
+            )
+
+    # 2. With opt-in gates enabled and NO CSRF token, every mutating route
+    # must fail closed with 403 naming CSRF.
+    enabled_app, _enabled_bundle = _build_app(actions_enabled=True, reset_enabled=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=enabled_app),
+        base_url="http://test",
+    ) as client:
+        for method, template, path in routes:
+            resp = await client.request(method, path)
+            assert resp.status_code == 403, (
+                f"{method} {template} returned {resp.status_code} without CSRF: {resp.text[:200]}"
+            )
+            assert "csrf" in resp.text.lower(), (
+                f"{method} {template} did not refuse on CSRF: {resp.text[:200]}"
+            )
+
+
+@pytest.mark.fastapi
+async def test_mutating_sso_factory_routes_carry_a_csrf_gate() -> None:
+    """Behavioural surface guard: every mutating route registered on the
+    assembled OIDC and SAML auth routers fails closed without a valid CSRF
+    token (with the documented IdP-POSTed SAML ``/callback`` refusing
+    unauthenticated POSTs without minting a session)."""
+    pytest.importorskip("fastapi")
+    import httpx
+    from fastapi import FastAPI
+
+    from taskq.web.admin.auth._session import (  # pyright: ignore[reportPrivateUsage]  # Why: test constructs a live signed session cookie to reach the logout CSRF gate.
+        IdentityClaims,
+        SessionManager,
+    )
+
+    secret = "s" * 32
+    session_cookie = SessionManager(secret=secret, secure_cookie=False).create_session_cookie(
+        IdentityClaims(
+            subject="ops@example.test", email="ops@example.test", groups=frozenset(), raw={}
+        )
+    )
+
+    factories: list[tuple[str, Any]] = []
+    try:
+        from taskq.web.admin.auth.oidc import OIDCAuthConfig, create_oidc_auth
+
+        factories.append(
+            (
+                "oidc",
+                create_oidc_auth(
+                    OIDCAuthConfig(
+                        issuer="https://idp.test.invalid",
+                        client_id="client-id",
+                        client_secret="client-secret",
+                        redirect_uri="https://admin.test.invalid/admin/callback",
+                        session_secret=secret,
+                        secure_cookie=False,
+                    ),
+                    base_path="/admin",
+                ),
+            )
+        )
+    except ImportError:
+        pass
+
+    try:
+        from taskq.web.admin.auth.saml import SAMLAuthConfig, create_saml_auth
+        from tests._sso_saml_crypto import (
+            ACS_URL,
+            IDP_CERT_PEM,
+            IDP_ENTITY_ID,
+            SP_ENTITY_ID,
+        )
+
+        factories.append(
+            (
+                "saml",
+                create_saml_auth(
+                    SAMLAuthConfig(
+                        entity_id=SP_ENTITY_ID,
+                        acs_url=ACS_URL,
+                        idp_entity_id=IDP_ENTITY_ID,
+                        idp_sso_url="https://idp.test.invalid/sso",
+                        idp_x509_cert=IDP_CERT_PEM,
+                        session_secret=secret,
+                        secure_cookie=False,
+                    ),
+                    base_path="/admin",
+                ),
+            )
+        )
+    except ImportError:
+        pass
+
+    assert factories, "at least one SSO auth extra (oidc or saml) must be available to verify gates"
+
+    checked = 0
+    for backend_name, bundle in factories:
+        app = FastAPI()
+        app.include_router(bundle.router, prefix="/admin")
+        routes = _discover_mutating_routes(bundle.router)
+        assert routes, f"{backend_name} auth router yielded no mutating routes"
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            cookies={"taskq_session": session_cookie},
+        ) as client:
+            for method, template, concrete in routes:
+                checked += 1
+                full_path = f"/admin{concrete}"
+                if backend_name == "saml" and template == "/callback":
+                    # IdP-POSTed assertion callback: fails closed without a
+                    # signed AuthnRequest correlation cookie and mints no session.
+                    resp = await client.request(method, full_path, follow_redirects=False)
+                    assert resp.status_code in (302, 400, 403), (
+                        backend_name,
+                        template,
+                        resp.status_code,
+                    )
+                    assert "taskq_session=" not in resp.headers.get("set-cookie", "")
+                    continue
+
+                for data in ({}, {"csrf_token": "0" * 64}):
+                    resp = await client.request(
+                        method, full_path, data=data, follow_redirects=False
+                    )
+                    assert resp.status_code == 403, (
+                        f"{backend_name} {method} {template} with {data!r} returned "
+                        f"{resp.status_code} instead of 403 CSRF refusal"
+                    )
+                    assert "taskq_session=" not in resp.headers.get("set-cookie", ""), (
+                        f"{backend_name} {method} {template} cleared session cookie on refused POST"
+                    )
+
+    assert checked >= 1
 
 
 # ── pin 5 - unique_for's window and the succeeded state ─────────────
