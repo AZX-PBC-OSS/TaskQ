@@ -2881,3 +2881,362 @@ def test_redis_protocol_rejects_invalid_values(validate: bool, raw: object) -> N
             {"TASKQ_PG_DSN": _DSN, "TASKQ_REDIS_PROTOCOL": raw},
             validate=validate,
         )
+
+
+# ── Split-DSN resolution & explicit provenance ────────────────────────
+
+_DEFAULT_PG_DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
+_BASE_DSN = "postgresql://u:base-secret@base-host:5432/taskq"
+_DIRECT_DSN = "postgresql://u:direct-secret@direct-host:5432/taskq"
+_POOLED_DSN = "postgresql://u:pooled-secret@pooler-host:6432/taskq"
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    "settings_cls", [TaskQSettings, WorkerSettings], ids=["TaskQSettings", "WorkerSettings"]
+)
+@pytest.mark.parametrize(
+    (
+        "base",
+        "direct",
+        "pooled",
+        "expected_configured",
+        "expected_direct",
+        "expected_pooled",
+        "expected_split",
+        "expected_dialled",
+    ),
+    [
+        (
+            None,
+            None,
+            None,
+            False,
+            _DEFAULT_PG_DSN,
+            _DEFAULT_PG_DSN,
+            False,
+            (_DEFAULT_PG_DSN, _DEFAULT_PG_DSN),
+        ),
+        (_BASE_DSN, None, None, True, _BASE_DSN, _BASE_DSN, False, (_BASE_DSN, _BASE_DSN)),
+        (
+            _BASE_DSN,
+            _DIRECT_DSN,
+            _POOLED_DSN,
+            True,
+            _DIRECT_DSN,
+            _POOLED_DSN,
+            True,
+            (_DIRECT_DSN, _POOLED_DSN),
+        ),
+        (
+            None,
+            _DIRECT_DSN,
+            _POOLED_DSN,
+            True,
+            _DIRECT_DSN,
+            _POOLED_DSN,
+            True,
+            (_DIRECT_DSN, _POOLED_DSN),
+        ),
+        (
+            _BASE_DSN,
+            _DIRECT_DSN,
+            None,
+            True,
+            _DIRECT_DSN,
+            _BASE_DSN,
+            True,
+            (_DIRECT_DSN, _BASE_DSN),
+        ),
+        (
+            _BASE_DSN,
+            None,
+            _POOLED_DSN,
+            True,
+            _BASE_DSN,
+            _POOLED_DSN,
+            True,
+            (_BASE_DSN, _POOLED_DSN),
+        ),
+        (
+            None,
+            _DIRECT_DSN,
+            None,
+            True,
+            _DIRECT_DSN,
+            _DIRECT_DSN,
+            False,
+            (_DIRECT_DSN, _DIRECT_DSN),
+        ),
+    ],
+    ids=[
+        "all_unset",
+        "base_only",
+        "base_direct_pooled",
+        "direct_and_pooled",
+        "base_and_direct",
+        "base_and_pooled",
+        "direct_only",
+    ],
+)
+def test_split_dsn_resolution_matrix(
+    settings_cls: type[TaskQSettings],
+    validate: bool,
+    base: str | None,
+    direct: str | None,
+    pooled: str | None,
+    expected_configured: bool,
+    expected_direct: str,
+    expected_pooled: str,
+    expected_split: bool,
+    expected_dialled: tuple[str, ...],
+) -> None:
+    """Both TaskQSettings and WorkerSettings follow the exact two-role resolution rules."""
+    data: dict[str, str] = {}
+    if base is not None:
+        data["TASKQ_PG_DSN"] = base
+    if direct is not None:
+        data["TASKQ_PG_DSN_DIRECT"] = direct
+    if pooled is not None:
+        data["TASKQ_PG_DSN_POOLED"] = pooled
+
+    settings = settings_cls.load_from_dict(data, validate=validate)
+
+    assert settings.is_dsn_configured() is expected_configured
+    assert str(settings.resolved_pg_dsn_direct) == expected_direct
+    assert str(settings.resolved_pg_dsn_pooled) == expected_pooled
+    assert settings.has_separate_direct_dsn is expected_split
+    assert tuple(str(d) for d in settings._dialled_dsns()) == expected_dialled  # pyright: ignore[reportPrivateUsage]  # Why: verifies the exact dialled endpoint set fed to direct-TLS validation.
+    # Raw pg_dsn is never overwritten by split role resolution.
+    assert str(settings.pg_dsn) == (base if base is not None else _DEFAULT_PG_DSN)
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+def test_pooled_only_resolution_on_taskq_settings_and_worker_rejection(validate: bool) -> None:
+    """Pooled-only loads on TaskQSettings (refusing direct access without leaking credentials)
+    and fails closed at load time on WorkerSettings."""
+    secret_pooled = "postgresql://svc:top-secret-pw@pooler-host:6432/taskq"
+
+    taskq_settings = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN_POOLED": secret_pooled}, validate=validate
+    )
+    assert taskq_settings.is_dsn_configured() is True
+    assert str(taskq_settings.resolved_pg_dsn_pooled) == secret_pooled
+    assert taskq_settings.has_separate_direct_dsn is False
+    assert tuple(str(d) for d in taskq_settings._dialled_dsns()) == (secret_pooled,)  # pyright: ignore[reportPrivateUsage]  # Why: confirms unused localhost default is not in dialled DSNs.
+    assert str(taskq_settings.pg_dsn) == _DEFAULT_PG_DSN
+
+    with pytest.raises(ValueError) as direct_refusal:
+        _ = taskq_settings.resolved_pg_dsn_direct
+    message = str(direct_refusal.value)
+    assert "TASKQ_PG_DSN_DIRECT" in message
+    assert "TASKQ_PG_DSN" in message
+    assert "top-secret-pw" not in message
+
+    with pytest.raises(ValidationError) as worker_refusal:
+        WorkerSettings.load_from_dict({"TASKQ_PG_DSN_POOLED": secret_pooled}, validate=validate)
+    worker_message = str(worker_refusal.value)
+    assert "TASKQ_PG_DSN_DIRECT" in worker_message
+    assert "top-secret-pw" not in worker_message
+
+
+def test_is_dsn_configured_distinguishes_explicit_localhost_from_unset_and_provider_only() -> None:
+    """Explicit localhost counts as configured; default, unloaded, and provider-only do not."""
+    unloaded = TaskQSettings()
+    assert unloaded.is_dsn_configured() is False
+    with pytest.raises(RuntimeError, match="before post_load"):
+        _ = unloaded.resolved_pg_dsn_direct
+    with pytest.raises(RuntimeError, match="before post_load"):
+        _ = unloaded.resolved_pg_dsn_pooled
+
+    explicit_localhost = TaskQSettings.load_from_dict({"TASKQ_PG_DSN": _DEFAULT_PG_DSN})
+    assert explicit_localhost.is_dsn_configured() is True
+    assert str(explicit_localhost.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+
+    provider_only = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_CREDENTIAL_PROVIDER": "myapp.auth:make_provider"}
+    )
+    assert provider_only.is_dsn_configured() is False
+
+
+def test_split_dsn_load_from_dict_accepts_field_names_and_empty_string_rules() -> None:
+    """Field-name keys set provenance, empty split vars coerce to unset, and empty base fails."""
+    by_field = TaskQSettings.load_from_dict(
+        {"pg_dsn_direct": _DIRECT_DSN, "pg_dsn_pooled": _POOLED_DSN}
+    )
+    assert by_field.is_dsn_configured() is True
+    assert str(by_field.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(by_field.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+    empty_splits = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN_DIRECT": "", "TASKQ_PG_DSN_POOLED": ""}
+    )
+    assert empty_splits.is_dsn_configured() is False
+    assert str(empty_splits.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+    assert str(empty_splits.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
+
+    with pytest.raises(ValidationError, match="TASKQ_PG_DSN"):
+        TaskQSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": "",
+                "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN,
+                "TASKQ_PG_DSN_POOLED": _POOLED_DSN,
+            }
+        )
+
+
+def test_split_dsn_load_respects_dotenv_cascade_and_override_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit provenance and split resolution work across .env + os.environ + override."""
+    (tmp_path / ".env").write_text(
+        f"TASKQ_PG_DSN_DIRECT={_DIRECT_DSN}\nTASKQ_PG_DSN_POOLED={_POOLED_DSN}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+
+    from_file = TaskQSettings.load(env_dir=tmp_path)
+    assert from_file.is_dsn_configured() is True
+    assert str(from_file.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(from_file.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+    env_direct = "postgresql://u:p@env-direct:5432/taskq"
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", env_direct)
+
+    env_wins = TaskQSettings.load(env_dir=tmp_path, override=False)
+    assert str(env_wins.resolved_pg_dsn_direct) == env_direct
+
+    file_wins = TaskQSettings.load(env_dir=tmp_path, override=True)
+    assert str(file_wins.resolved_pg_dsn_direct) == _DIRECT_DSN
+
+
+def test_reload_resets_dsn_provenance_and_recovers_after_rejected_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """reload() clears stale provenance on unset and leaves all fields, resolved
+    DSNs, provenance, and pooler topology completely unchanged when rejected."""
+    from taskq.connections import role_reaches_pooler
+
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+
+    settings = TaskQSettings.load(read_dotfiles=False)
+    assert settings.is_dsn_configured() is True
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+    assert settings.has_separate_direct_dsn is False
+    assert role_reaches_pooler(settings, direct_role=True) is True
+
+    # Direction 1: rejected reload attempting to introduce a split must not
+    # install the rejected DSNs, pg_direct_tls, or alter pooler topology.
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
+    with pytest.raises(DotEnvModelError):
+        settings.reload()
+    assert settings.is_dsn_configured() is True
+    assert settings.pg_direct_tls is False
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+    assert settings.has_separate_direct_dsn is False
+    assert role_reaches_pooler(settings, direct_role=True) is True
+
+    # Unsetting all DSNs and reloading must clear explicit provenance cleanly.
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS")
+    monkeypatch.delenv("TASKQ_PG_DSN")
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED")
+    settings.reload()
+    assert settings.is_dsn_configured() is False
+    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+
+    # Establish a valid split topology.
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
+    settings.reload()
+    assert settings.is_dsn_configured() is True
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(settings, direct_role=True) is False
+
+    # Direction 2: rejected reload attempting to collapse a split onto the
+    # pooler (unsetting direct/base while failing direct-TLS) must preserve the
+    # prior split DSNs, provenance, and non-pooler direct topology atomically.
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    with pytest.raises(DotEnvModelError):
+        settings.reload()
+    assert settings.is_dsn_configured() is True
+    assert settings.pg_direct_tls is False
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(settings, direct_role=True) is False
+
+    # Subsequent valid reload still succeeds cleanly.
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS")
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED")
+    settings.reload()
+    assert settings.is_dsn_configured() is False
+    assert settings.has_separate_direct_dsn is False
+    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
+
+    # WorkerSettings subclass: a rejected reload into pooled-only leaves the
+    # prior split DSNs, provenance, TLS flag, and pooler topology intact
+    # without leaking the pooled password.
+    secret_pooled = "postgresql://u:worker-reload-secret@pooler-only:6432/taskq"
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    worker_settings = WorkerSettings.load(read_dotfiles=False)
+    assert worker_settings.is_dsn_configured() is True
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert worker_settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(worker_settings, direct_role=True) is False
+
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", secret_pooled)
+    with pytest.raises(DotEnvModelError) as worker_exc:
+        worker_settings.reload()
+    assert "TASKQ_PG_DSN_DIRECT" in str(worker_exc.value)
+    assert "worker-reload-secret" not in str(worker_exc.value)
+    assert worker_settings.is_dsn_configured() is True
+    assert worker_settings.pg_direct_tls is False
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert worker_settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(worker_settings, direct_role=True) is False
+
+    # Restoring a direct DSN lets the worker reload recover cleanly.
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    worker_settings.reload()
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == secret_pooled
+    assert worker_settings.has_separate_direct_dsn is True
+
+
+def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing None in load_with_overrides removes that field's env var before load."""
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:p@ambient-direct:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@ambient-pooler:6432/taskq")
+
+    cli_dsn = "postgresql://u:p@cli-host:5432/taskq?sslmode=verify-full"
+    settings = TaskQSettings.load_with_overrides(
+        {"pg_dsn": cli_dsn, "pg_dsn_direct": None, "pg_dsn_pooled": None}
+    )
+    assert settings.is_dsn_configured() is True
+    assert str(settings.resolved_pg_dsn_direct) == cli_dsn
+    assert str(settings.resolved_pg_dsn_pooled) == cli_dsn
+    assert settings.has_separate_direct_dsn is False

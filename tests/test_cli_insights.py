@@ -481,6 +481,35 @@ def test_cron_renders_fires_cleared_and_outstanding(
         assert value in plain
 
 
+def test_insights_dials_pooled_dsn_in_pooled_only_pod(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq insights`` falls back to TASKQ_PG_DSN_POOLED with pooler-safe
+    statement cache kwargs when direct/base DSNs are unset."""
+    calls: list[dict[str, Any]] = []
+    conn = _FakeConn()
+
+    async def _fake_connect(dsn: str, **kwargs: Any) -> _FakeConn:
+        calls.append({"dsn": dsn, **kwargs})
+        return conn
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
+    pooled_dsn = "postgresql://u:p@pooler:6432/taskq"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", pooled_dsn)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = runner.invoke(app, ["insights", "wait"])
+
+    assert result.exit_code == 0, f"stderr={result.stderr!r}"
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == pooled_dsn
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
 # ── all (the default surface) ────────────────────────────────────────────
 
 

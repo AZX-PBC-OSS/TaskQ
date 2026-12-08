@@ -330,3 +330,54 @@ def test_get_renders_a_paused_row_with_the_pause_instant(
 
     assert result.exit_code == 0
     assert f"paused_since={paused_at.isoformat()}" in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["queues", "list"],
+        ["queues", "get", "tenants"],
+        ["queues", "set-mode", "tenants", "strict_fifo"],
+        ["queues", "set-max-concurrent", "tenants", "--max-concurrent", "4"],
+        ["queues", "pause", "tenants"],
+        ["queues", "resume", "tenants"],
+        ["queues", "depth"],
+    ],
+    ids=[
+        "queues_list",
+        "queues_get",
+        "queues_set_mode",
+        "queues_set_max_concurrent",
+        "queues_pause",
+        "queues_resume",
+        "queues_depth",
+    ],
+)
+def test_queues_verbs_dial_pooled_dsn_in_pooled_only_pod(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """Every ``queues`` verb falls back to TASKQ_PG_DSN_POOLED with pooler-safe
+    statement cache kwargs when direct/base DSNs are unset."""
+    calls: list[dict[str, Any]] = []
+    conn = _FakeConn(rows=[], stored_row=_stored("tenants", "strict_fifo", 4, None))
+
+    async def _fake_connect(dsn: str, **kwargs: Any) -> _FakeConn:
+        calls.append({"dsn": dsn, **kwargs})
+        return conn
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
+    pooled_dsn = "postgresql://u:p@pooler:6432/taskq"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", pooled_dsn)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, f"{argv}: stderr={result.stderr!r}"
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == pooled_dsn
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0

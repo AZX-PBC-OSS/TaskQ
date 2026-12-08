@@ -82,7 +82,9 @@ Applies to all commands: `worker`, `migrate`, `ui serve`, `health`.
 
 | Env Var | Type | Default | Description | Used By |
 |---|---|---|---|---|
-| `TASKQ_PG_DSN` | `PostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Direct (non-PgBouncer) DSN. LISTEN/NOTIFY and advisory locks require a session-mode connection. | all |
+| `TASKQ_PG_DSN` | `PostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Base Postgres DSN. Used as the fallback for `TASKQ_PG_DSN_DIRECT` and `TASKQ_PG_DSN_POOLED` when either role is unset (except a pooled-only configuration where `TASKQ_PG_DSN` and `TASKQ_PG_DSN_DIRECT` are both unset: direct/session-scoped operations then refuse rather than falling back to localhost). | all |
+| `TASKQ_PG_DSN_DIRECT` | `PostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN` unless pooled-only) | Direct (non-PgBouncer) Postgres endpoint for session-scoped and DDL roles: worker `dispatcher_pool`, `heartbeat_pool`, per-slot pool, `notify_conn`, and `leader_conn`, plus `taskq migrate up`, `taskq migrate disable-hypertables`, `taskq ui serve`, `taskq doctor`, and `taskq flows`. Combined with `TASKQ_PG_IS_POOLED` it is what keeps those roles' prepared-statement caches on: the split is real only when the two roles dial **different endpoints** (`same_pg_endpoint` percent-decodes host and database, with the host compared case-insensitively and the database compared case-sensitively, defaulting a missing port to 5432). Templating the same PgBouncer URL into both role variables is not a split — every role then reaches the pooler and is treated as pooler-facing, failing closed toward a cold statement cache rather than a cache on a remapping connection. | all |
+| `TASKQ_PG_DSN_POOLED` | `PostgresDsn \| None` | `None` (falls back to explicit `TASKQ_PG_DSN`, else `TASKQ_PG_DSN_DIRECT`) | Pooled Postgres endpoint (may route through PgBouncer transaction mode; set `TASKQ_PG_IS_POOLED=true` when this endpoint is a transaction-mode pooler) for short transactional roles: worker `worker_pool` and CLI client commands (`taskq dlq *`, `taskq job cancel/retry/cancel-where`). Non-session commands (`migrate status`, `flows list/status/holds`, `queues *`, `actor-config *`, `job show/events`, `insights`, `wf cache *`) also fall back to this endpoint when only `TASKQ_PG_DSN_POOLED` is configured. | all |
 | `TASKQ_PG_IS_POOLED` | `bool` | `false` | Declare that the DSN(s) TaskQ builds pools from route through a transaction-mode pooler (PgBouncer `pool_mode=transaction`, RDS Proxy, Supavisor). asyncpg cannot detect a pooler from the wire protocol, so the operator declares the topology. When `true`, every pool that actually reaches the declared pooler disables the prepared-statement cache (`statement_cache_size=0`, `max_cached_statement_lifetime=0`, overriding the two knobs below) so a prepared statement can never cross a pooler's server-connection remap. Direct roles in a split-DSN topology keep their caches; `TASKQ_PG_POOLER_PREPARED_STATEMENTS` can re-enable them on pooler-facing roles. The worker treats pooler-remap statement errors (SQLSTATE `26000`, `42P05`) as transient instead of loud errors. Applies only to pools TaskQ builds; bring-your-own pools must set the same `create_pool` kwargs themselves. | all |
 | `TASKQ_PG_DIRECT_TLS` | `bool` | `false` | Connect to Postgres with direct TLS (TLS from the first byte, negotiated by the `postgresql` ALPN protocol) instead of STARTTLS. Applied to every pool TaskQ builds and every dedicated connection it opens, including the `TaskQ` client's pool and LISTEN connection. Requires an explicit `sslmode=require`, `verify-ca` or `verify-full` in the DSN; a missing sslmode or `disable`/`allow`/`prefer` raises dotenvmodel's `ValidationError` at settings load naming the conflict, never a silent fallback to STARTTLS. Leave `false` behind a PgBouncer or a server without TLS — except on PgBouncer 1.25+, which can terminate direct TLS on the client leg itself (see the [PgBouncer Configuration Pattern](#pgbouncer-configuration-pattern); its own server leg is configured separately). | all |
 | `TASKQ_SCHEMA_NAME` | `str` | `taskq` | Postgres schema for all TaskQ tables. Must match `^[A-Za-z_][A-Za-z0-9_]*$`. Read by workers, the CLI, the admin UI **and** the `TaskQ` client (an explicit `schema=` argument to `TaskQ(...)` wins; otherwise the client resolves this variable through the same process-env → `.env` cascade the worker reads, validating it alone; an unrelated malformed `TASKQ_*` value cannot break `TaskQ()` construction). | all |
@@ -153,13 +155,6 @@ Both `SESSION_SECRET` fields sign session cookies: use at least 32 bytes of rand
 ## WorkerSettings Reference
 
 Extends `TaskQSettings`. All fields below apply to the worker process only.
-
-### Database Connections
-
-| Env Var | Type | Default | Description | Constraints |
-|---|---|---|---|---|
-| `TASKQ_PG_DSN_DIRECT` | `PostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Non-pooler endpoint for the dispatcher, heartbeat and per-slot pools; used by `dispatcher_pool`, `heartbeat_pool`, `notify_conn`, and `leader_conn`. Combined with `TASKQ_PG_IS_POOLED` it is what keeps those roles' prepared-statement caches on: the split is real only when the two roles dial **different endpoints** (`same_pg_endpoint` percent-decodes host and database, with the host compared case-insensitively and the database compared case-sensitively, defaulting a missing port to 5432). Templating the same PgBouncer URL into both role variables is not a split — every role then reaches the pooler and is treated as pooler-facing, failing closed toward a cold statement cache rather than a cache on a remapping connection. | n/a |
-| `TASKQ_PG_DSN_POOLED` | `PostgresDsn \| None` | falls back to `TASKQ_PG_DSN` | May route through PgBouncer transaction mode. Used by `worker_pool` only. | n/a |
 
 ### Pool Sizing
 
@@ -709,21 +704,24 @@ worker_pool_size = int(max_concurrency * 1.5)
 
 The worker pool is sized at 1.5× `TASKQ_MAX_CONCURRENCY` to provide burst headroom: jobs that briefly block on I/O can release connections while new ones are dispatched, preventing pool exhaustion at full concurrency.
 
-### `resolved_pg_dsn_direct`
+### `resolved_pg_dsn_direct`, `resolved_pg_dsn_pooled`, and `is_dsn_configured()`
 
-```
-TASKQ_PG_DSN_DIRECT  →  falls back to TASKQ_PG_DSN when unset
-```
+Both split-DSN fields (`TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED`) and their resolved properties live on `TaskQSettings` (inherited by `WorkerSettings`). Raw `settings.pg_dsn` is never overwritten; `post_load()` resolves `pg_dsn_direct` and `pg_dsn_pooled` on load (leaving `pg_dsn_direct` as `None` only in the pooled-only shape), and `resolved_pg_dsn_direct` / `resolved_pg_dsn_pooled` expose those resolved endpoints with fail-closed checks:
 
-Used by `dispatcher_pool`, `heartbeat_pool`, `notify_conn`, and `leader_conn`. Always points to a session-mode connection that supports LISTEN/NOTIFY and advisory locks.
+| `TASKQ_PG_DSN` | `TASKQ_PG_DSN_DIRECT` | `TASKQ_PG_DSN_POOLED` | `is_dsn_configured()` | `resolved_pg_dsn_direct` | `resolved_pg_dsn_pooled` |
+|---|---|---|---|---|---|
+| unset | unset | unset | `False` | shipped localhost default | shipped localhost default |
+| `B` | unset | unset | `True` | `B` | `B` |
+| `B` | `D` | `P` | `True` | `D` | `P` |
+| unset | `D` | `P` | `True` | `D` | `P` |
+| `B` | `D` | unset | `True` | `D` | `B` |
+| `B` | unset | `P` | `True` | `B` | `P` |
+| unset | `D` | unset | `True` | `D` | `D` |
+| unset | unset | `P` | `True` | raises `ValueError` (`WorkerSettings` rejects at load) | `P` |
 
-### `resolved_pg_dsn_pooled`
-
-```
-TASKQ_PG_DSN_POOLED  →  falls back to TASKQ_PG_DSN when unset
-```
-
-Used exclusively by `worker_pool`. May safely route through PgBouncer in transaction mode because the worker pool does not use session-level features.
+- **`resolved_pg_dsn_direct`** is used by `dispatcher_pool`, `heartbeat_pool`, the per-slot pool, `notify_conn`, `leader_conn`, `taskq migrate up`, `taskq migrate disable-hypertables`, `taskq ui serve`, `taskq doctor`, and `taskq flows signal/resolve/abandon/cancel/retry`. When only `TASKQ_PG_DSN_POOLED` is configured (no base or direct DSN), accessing `resolved_pg_dsn_direct` raises `ValueError` naming `TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN` (CLI commands exit `1` before opening a connection), and `WorkerSettings.post_load()` rejects the configuration with `ValidationError`.
+- **`resolved_pg_dsn_pooled`** is used by `worker_pool` and short transactional CLI commands (`taskq dlq *`, `taskq job cancel/retry/cancel-where`). Non-session commands (`migrate status`, `flows list/status/holds`, `queues *`, `actor-config *`, `job show/events`, `insights`, `wf cache *`) prefer `resolved_pg_dsn_direct` whenever present and fall back to `resolved_pg_dsn_pooled` only in pooled-only deployments (set `TASKQ_PG_IS_POOLED=true` when this endpoint is a transaction-mode pooler).
+- **`is_dsn_configured()`** returns `True` iff at least one of `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, or `TASKQ_PG_DSN_POOLED` was explicitly supplied (including an explicit localhost URL matching the default), and `False` when only the shipped default applies or only `TASKQ_PG_CREDENTIAL_PROVIDER` is set.
 
 ### `dispatcher_pool` command timeout
 

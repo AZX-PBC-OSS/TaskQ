@@ -226,7 +226,7 @@ async def main() -> None:
     from taskq.settings import TaskQSettings
 
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             send_email,
             SendEmailPayload(to="user@example.com", subject="Hello", body="World"),

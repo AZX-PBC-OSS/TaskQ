@@ -1183,6 +1183,9 @@ def make_dedicated_conn_factory(
     *,
     command_timeout: float | None = None,
     connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
+    statement_cache_size: int | None = None,
+    max_cached_statement_lifetime: int | None = None,
+    max_cacheable_statement_size: int | None = None,
     setup: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
     server_settings: dict[str, str] | None = None,
     connection_class: type[asyncpg.Connection] | None = None,
@@ -1219,6 +1222,13 @@ def make_dedicated_conn_factory(
     bound. It matches the DSN path's ``TASKQ_PG_CONNECT_TIMEOUT``; without it
     a credential-backed connection keeps asyncpg's 60 s default and a
     black-holed endpoint stalls startup for a minute per host.
+
+    *statement_cache_size*, *max_cached_statement_lifetime*, and
+    *max_cacheable_statement_size* are forwarded to ``asyncpg.connect`` when
+    explicitly provided (omitted otherwise, preserving asyncpg's defaults).
+    Dedicated CLI connections pass values resolved through
+    :func:`taskq.connections.statement_cache_kwargs` so pooled-fallback paths
+    under ``TASKQ_PG_IS_POOLED=true`` disable prepared statements safely.
 
     *setup* runs once inside the factory, immediately after
     ``asyncpg.connect`` establishes the connection (e.g. registering type
@@ -1283,6 +1293,12 @@ def make_dedicated_conn_factory(
             kwargs["user"] = credential.username
         if command_timeout is not None:
             kwargs["command_timeout"] = command_timeout
+        if statement_cache_size is not None:
+            kwargs["statement_cache_size"] = statement_cache_size
+        if max_cached_statement_lifetime is not None:
+            kwargs["max_cached_statement_lifetime"] = max_cached_statement_lifetime
+        if max_cacheable_statement_size is not None:
+            kwargs["max_cacheable_statement_size"] = max_cacheable_statement_size
         if server_settings is not None:
             kwargs["server_settings"] = server_settings
         if connection_class is not None:

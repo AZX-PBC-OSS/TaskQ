@@ -42,7 +42,8 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address for the admin server. |
 | `TASKQ_ADMIN_PORT` | `8080` | Bind port for the admin server. |
 | `TASKQ_ADMIN_URL` | `http://localhost:8080` | Public base URL as seen from a browser. Used by the example trigger app to build redirect URLs after enqueueing. Override when admin and trigger app are on different hosts or ports. |
-| `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Postgres connection string. |
+| `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Base Postgres connection string (fallback when `TASKQ_PG_DSN_DIRECT` is unset). |
+| `TASKQ_PG_DSN_DIRECT` | _(none)_ | Direct (non-PgBouncer) Postgres connection string. Preferred over `TASKQ_PG_DSN` by `taskq ui serve` (including `--migrate`) because admin SSE streams use `LISTEN`. Passing `--pg-dsn` overrides both `TASKQ_PG_DSN` and split-DSN variables; pooled-only configs (`TASKQ_PG_DSN_POOLED` without `TASKQ_PG_DSN_DIRECT` or `TASKQ_PG_DSN`) exit `1` before connecting. |
 | `TASKQ_REDIS_URL` | _(none)_ | Optional. When set, per-job progress streams over Redis pub/sub (the "real-time mode" badge) and the rate-limits page shows live Redis state. Pages that poll Postgres do so either way; the dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Refresh interval for pages that poll Postgres. The dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | When `True`, enables the reset button on the `/rate-limits` page. |
@@ -1168,7 +1169,7 @@ from taskq.web.admin import create_router, setup_admin_state
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = TaskQSettings.load()
-    pool = await asyncpg.create_pool(str(settings.pg_dsn))
+    pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
     try:
         bundle = create_router(
             pool,

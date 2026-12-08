@@ -488,3 +488,48 @@ def test_a_query_carried_password_is_masked_from_the_resolved_dsn_report() -> No
         rendered = _redacted_dsn(WorkerSettings.load_from_dict({"TASKQ_PG_DSN": dsn}))
         assert secret not in rendered
         assert "db.internal" in rendered
+
+
+def test_worker_pooled_only_exits_cleanly_without_traceback_or_secret_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled-only WorkerSettings rejection exits 1 with a clean stderr remedy,
+    no Python/Rich traceback, and no leaked DSN password."""
+    secret = "super-secret-pooler-pw"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", f"postgresql://user:{secret}@pooler:6432/taskq")
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    combined = plain_cli_output(result.output)
+    assert "Traceback" not in combined
+    assert secret not in combined
+    assert "TASKQ_PG_DSN_DIRECT" in plain_cli_output(result.stderr)
+
+
+def test_worker_invalid_password_hint_names_split_dsn_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """InvalidPasswordError on a split worker names TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED."""
+    import asyncpg
+
+    def _raise_invalid_pw(*_args: Any, **_kwargs: Any) -> int:
+        raise asyncpg.InvalidPasswordError('password authentication failed for user "taskq"')
+
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:direct-pw@direct.internal:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:pooled-pw@pooler.internal:6432/taskq")
+    monkeypatch.setattr("taskq.cli._worker_main", _raise_invalid_pw)
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "TASKQ_PG_DSN_DIRECT" in stderr
+    assert "TASKQ_PG_DSN_POOLED" in stderr
+    assert "TASKQ_PG_DSN" in stderr
+    assert "direct-pw" not in stderr
+    assert "pooled-pw" not in stderr

@@ -39,6 +39,11 @@ from taskq._ids import new_base62
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
 from taskq.cli import app
+from taskq.connections import (
+    DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
+    DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+    DEFAULT_STATEMENT_CACHE_SIZE,
+)
 from taskq.doctor.engine import DoctorReads, doctor_report
 from taskq.doctor.fetchers import (  # pyright: ignore[reportPrivateUsage]  # Why: the live tier reads the engine snapshot through the fetcher itself; a re-implementation would test a copy.
     _collect_reads,
@@ -753,13 +758,12 @@ async def test_an_unexpected_chunk_query_error_is_not_degraded_as_a_visibility_g
 
 
 def _one_shot_settings() -> TaskQSettings:
-    return cast(
-        "TaskQSettings",
-        SimpleNamespace(
-            pg_dsn="postgresql://taskq:taskq@localhost/taskq",
-            pg_direct_tls=False,
-            pg_connect_timeout=10.0,
-        ),
+    return TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost/taskq",
+            "TASKQ_PG_DIRECT_TLS": "false",
+            "TASKQ_PG_CONNECT_TIMEOUT": "10.0",
+        }
     )
 
 
@@ -800,6 +804,9 @@ async def test_collect_passes_the_connect_and_statement_budgets_to_asyncpg(
         "dsn": "postgresql://taskq:taskq@localhost/taskq",
         "timeout": 10.0,
         "command_timeout": 5.0,
+        "statement_cache_size": DEFAULT_STATEMENT_CACHE_SIZE,
+        "max_cached_statement_lifetime": DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        "max_cacheable_statement_size": DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
     }
     assert conn.closed
 
@@ -895,6 +902,9 @@ async def test_collect_uses_the_direct_dsn_and_bounded_provider_factory(
         *,
         command_timeout: float,
         connect_timeout: float = 10.0,
+        statement_cache_size: int | None = None,
+        max_cached_statement_lifetime: int | None = None,
+        max_cacheable_statement_size: int | None = None,
         setup: object = None,
         server_settings: object = None,
         connection_class: object = None,
@@ -906,6 +916,9 @@ async def test_collect_uses_the_direct_dsn_and_bounded_provider_factory(
             provider=provider_arg,
             command_timeout=command_timeout,
             connect_timeout=connect_timeout,
+            statement_cache_size=statement_cache_size,
+            max_cached_statement_lifetime=max_cached_statement_lifetime,
+            max_cacheable_statement_size=max_cacheable_statement_size,
             direct_tls=direct_tls,
         )
 
@@ -936,6 +949,9 @@ async def test_collect_uses_the_direct_dsn_and_bounded_provider_factory(
         "provider": provider,
         "command_timeout": 5.0,
         "connect_timeout": 3.0,
+        "statement_cache_size": DEFAULT_STATEMENT_CACHE_SIZE,
+        "max_cached_statement_lifetime": DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        "max_cacheable_statement_size": DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
         "direct_tls": True,
     }
     assert conn.closed
@@ -967,16 +983,119 @@ async def test_collect_forwards_the_direct_tls_mode_to_the_driver(
     monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", fake_connect)
     monkeypatch.setattr("taskq.doctor.fetchers._collect_reads", fake_reads)
 
-    settings = cast(
-        "TaskQSettings",
-        SimpleNamespace(
-            pg_dsn="postgresql://taskq:taskq@localhost/taskq?sslmode=verify-full",
-            pg_direct_tls=True,
-            pg_connect_timeout=10.0,
-        ),
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost/taskq?sslmode=verify-full",
+            "TASKQ_PG_DIRECT_TLS": "true",
+            "TASKQ_PG_CONNECT_TIMEOUT": "10.0",
+        }
     )
     assert await collect(settings) is expected
     assert seen["direct_tls"] is True
+
+
+async def test_collect_dials_split_direct_dsn_on_taskq_settings_and_refuses_pooled_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``fetchers.collect`` uses ``resolved_pg_dsn_direct`` on ``TaskQSettings``."""
+    expected = cast("DoctorReads", object())
+    seen: list[str] = []
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> _Conn:
+        seen.append(dsn)
+        return _Conn()
+
+    async def fake_reads(_conn: object, _settings: object) -> DoctorReads:
+        return expected
+
+    monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.doctor.fetchers._collect_reads", fake_reads)
+
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct-host:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq",
+        }
+    )
+    assert await collect(split) is expected
+    assert seen == ["postgresql://u:p@direct-host:5432/taskq"]
+
+    pooled_only = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq"}
+    )
+    with pytest.raises(ValueError, match="TASKQ_PG_DSN_DIRECT"):
+        await collect(pooled_only)
+    assert seen == ["postgresql://u:p@direct-host:5432/taskq"]
+
+
+@pytest.mark.parametrize("use_provider", [False, True], ids=["static_dsn", "provider_backed"])
+async def test_collect_forwards_role_correct_statement_cache_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    use_provider: bool,
+) -> None:
+    """``fetchers.collect`` disables asyncpg's statement cache on a same-endpoint
+    pooler topology and preserves default cache kwargs on a true split direct role,
+    across both static DSN and credential-provider connection arms."""
+    from taskq.auth import PgCredential
+
+    expected = cast("DoctorReads", object())
+    calls: list[dict[str, Any]] = []
+
+    class _Provider:
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="tok")
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def fake_connect(*args: Any, **kwargs: Any) -> _Conn:
+        target = args[0] if args else kwargs["dsn"]
+        calls.append({"target": target, **kwargs})
+        return _Conn()
+
+    async def fake_reads(_conn: object, _settings: object) -> DoctorReads:
+        return expected
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    monkeypatch.setattr("taskq.doctor.fetchers._collect_reads", fake_reads)
+
+    provider = _Provider() if use_provider else None
+
+    same_endpoint_pooler = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@pooler-host:6432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+    assert await collect(same_endpoint_pooler, pg_provider=provider) is expected
+
+    split_direct = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct-host:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+    assert await collect(split_direct, pg_provider=provider) is expected
+
+    assert len(calls) == 2
+    assert "pooler-host:6432" in calls[0]["target"]
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+    assert calls[0]["max_cacheable_statement_size"] == DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE
+
+    assert "direct-host:5432" in calls[1]["target"]
+    assert calls[1]["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
+    assert calls[1]["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME
+    assert calls[1]["max_cacheable_statement_size"] == DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE
 
 
 @pytest.mark.parametrize(

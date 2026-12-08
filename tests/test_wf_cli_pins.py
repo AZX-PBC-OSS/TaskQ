@@ -333,13 +333,13 @@ async def test_flows_pool_provider_backed_pool_dials_the_split_direct_dsn(
     assert await password() == "pg-token", "the provider's credential never reached asyncpg"
 
 
-async def test_flows_list_provider_connection_preserves_the_read_verbs_dsn(
+async def test_flows_list_provider_connection_prefers_direct_dsn_over_base(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The read verbs keep their configured DSN on the provider path.
+    """The read verbs follow unified direct-over-base DSN precedence on the provider path.
 
-    Worker-role endpoints may share the process environment, but this
-    command's dedicated connection must still dial its own configured DSN.
+    When both ``TASKQ_PG_DSN`` and ``TASKQ_PG_DSN_DIRECT`` are set, the direct
+    role wins over the base DSN (and never routes through the pooled endpoint).
     """
     import taskq.cli as cli_mod
 
@@ -371,11 +371,299 @@ async def test_flows_list_provider_connection_preserves_the_read_verbs_dsn(
 
     assert result.exit_code == 0, result.stderr
     dsn = str(seen["dsn"])
-    assert dsn.startswith("postgresql://u:p@read-role/taskq"), dsn
-    assert "direct" not in dsn and "pooler" not in dsn
+    assert dsn.startswith("postgresql://u:p@direct/taskq"), dsn
+    assert "read-role" not in dsn and "pooler" not in dsn
     assert "sslmode=require" in dsn
     password = cast("Callable[[], Awaitable[str]]", seen["password"])
     assert await password() == "pg-token"
+
+
+async def test_flows_list_uses_split_direct_dsn_without_base_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With only split DSNs set (no TASKQ_PG_DSN), flows list dials the direct endpoint."""
+    import taskq.cli as cli_mod
+
+    seen: list[str] = []
+
+    class _FakeConn:
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return []
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(dsn: str, **_kwargs: Any) -> _FakeConn:
+        seen.append(dsn)
+        return _FakeConn()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:p@direct/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler/taskq")
+
+    result = await to_thread(runner.invoke, app, ["flows", "list"])
+
+    assert result.exit_code == 0, result.stderr
+    assert seen == ["postgresql://u:p@direct/taskq"]
+
+
+async def test_flows_list_falls_back_to_pooled_dsn_when_only_pooled_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a pooled-only pod, read-only flows list falls back to TASKQ_PG_DSN_POOLED."""
+    import taskq.cli as cli_mod
+
+    seen: list[str] = []
+
+    class _FakeConn:
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return []
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(dsn: str, **_kwargs: Any) -> _FakeConn:
+        seen.append(dsn)
+        return _FakeConn()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler/taskq")
+
+    result = await to_thread(runner.invoke, app, ["flows", "list"])
+
+    assert result.exit_code == 0, result.stderr
+    assert seen == ["postgresql://u:p@pooler/taskq"]
+
+
+async def test_flows_holds_falls_back_to_pooled_dsn_with_pooler_safe_statement_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a pooled-only pod, ``flows holds`` dials TASKQ_PG_DSN_POOLED with
+    pooler-safe statement cache kwargs."""
+    import contextlib
+    from collections.abc import AsyncGenerator
+    from unittest.mock import AsyncMock
+
+    import taskq.cli as cli_mod
+
+    calls: list[dict[str, Any]] = []
+    probe_queries: list[str] = []
+
+    class _PooledProbeConn:
+        async def fetchval(self, sql: str, *_args: object) -> int:
+            probe_queries.append(sql)
+            return 180006
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            @contextlib.asynccontextmanager
+            async def _checkout() -> AsyncGenerator[_PooledProbeConn]:
+                yield _PooledProbeConn()
+
+            return _checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(dsn: str, **kwargs: Any) -> _FakePool:
+        calls.append({"dsn": dsn, **kwargs})
+        return _FakePool()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(
+        "taskq.workflows.api._hitl.HitlClient.list",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler:6432/taskq")
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    run_id = str(new_uuid())
+    result = await to_thread(runner.invoke, app, ["flows", "holds", run_id])
+
+    assert result.exit_code == 0, result.stderr
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == "postgresql://u:p@pooler:6432/taskq"
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+    assert any("server_version_num" in sql for sql in probe_queries)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["wf", "cache", "list"],
+        ["wf", "cache", "evict", "--all"],
+    ],
+    ids=["wf_cache_list", "wf_cache_evict"],
+)
+async def test_wf_cache_verbs_dial_pooled_dsn_in_pooled_only_pod(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """Both ``wf cache`` commands dial TASKQ_PG_DSN_POOLED with pooler-safe
+    statement cache kwargs when only the pooled DSN is configured."""
+    import taskq.cli as cli_mod
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return []
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(dsn: str, **kwargs: Any) -> _FakeConn:
+        calls.append({"dsn": dsn, **kwargs})
+        return _FakeConn()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler:6432/taskq")
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = await to_thread(runner.invoke, app, argv)
+
+    assert result.exit_code == 0, f"{argv}: stderr={result.stderr!r}"
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == "postgresql://u:p@pooler:6432/taskq"
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
+async def test_flows_pool_dials_split_direct_dsn_on_taskq_settings_and_refuses_pooled_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_flows_pool`` dials direct on TaskQSettings and fails closed on pooled-only."""
+    import typer
+
+    import taskq.cli as cli_mod
+    from taskq.settings import TaskQSettings
+    from tests._pg_capability_stub import pg_capability_checkout
+
+    seen: list[str] = []
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(dsn: str, **_kwargs: Any) -> _FakePool:
+        seen.append(dsn)
+        return _FakePool()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler/taskq",
+        }
+    )
+    async with cli_mod._flows_pool(split):  # pyright: ignore[reportPrivateUsage]  # Why: exercises the real flows pool helper directly with TaskQSettings.
+        pass
+    assert seen == ["postgresql://u:p@direct/taskq"]
+
+    pooled_only = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler/taskq"}
+    )
+    with pytest.raises(typer.Exit) as exc_info:
+        async with cli_mod._flows_pool(pooled_only):  # pyright: ignore[reportPrivateUsage]  # Why: verifies fail-closed refusal before pool creation.
+            pass
+    assert exc_info.value.exit_code == 1
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "pg_provider_ref",
+    [None, TOKEN_PROVIDER_REF],
+    ids=["static_dsn", "provider_backed"],
+)
+async def test_flows_pool_split_direct_preserves_statement_cache_and_metadata_init_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_provider_ref: str | None,
+) -> None:
+    """On a split deployment under ``TASKQ_PG_IS_POOLED=true``, ``_flows_pool``
+    preserves the tuned statement cache on the direct leg and configures its
+    per-connection ``init`` hook with ``pooler=False`` so physical connections
+    use zero-RTT metadata instead of a ``server_version_num`` SQL probe."""
+    import taskq.cli as cli_mod
+    from taskq.connections import (
+        DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
+        DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        DEFAULT_STATEMENT_CACHE_SIZE,
+    )
+    from taskq.settings import TaskQSettings
+    from tests._pg_capability_stub import (
+        PgCapabilityConnStub,
+        StubServerVersion,
+        pg_capability_checkout,
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(*args: Any, **kwargs: Any) -> _FakePool:
+        dsn = str(args[0] if args else kwargs["dsn"])
+        captured.append({"dsn": dsn, **kwargs})
+        return _FakePool()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler:6432/taskq",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+
+    async with cli_mod._flows_pool(split, pg_provider_ref=pg_provider_ref):  # pyright: ignore[reportPrivateUsage]  # Why: exercises both static and provider arms of the real flows pool helper.
+        pass
+
+    assert len(captured) == 1
+    pool_call = captured[0]
+    assert pool_call["dsn"].startswith("postgresql://u:p@direct:5432/taskq")
+    assert pool_call["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
+    assert pool_call["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME
+    assert pool_call["max_cacheable_statement_size"] == DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE
+
+    init_hook = cast("Callable[[Any], Awaitable[None]]", pool_call["init"])
+    assert callable(init_hook)
+
+    class _MetadataProbeConn(PgCapabilityConnStub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.metadata_reads = 0
+
+        def get_server_version(self) -> StubServerVersion:
+            self.metadata_reads += 1
+            return super().get_server_version()
+
+    conn = _MetadataProbeConn()
+    await init_hook(conn)
+    assert conn.metadata_reads == 1
 
 
 async def test_flows_pool_refuses_a_below_floor_server(

@@ -245,10 +245,12 @@ def role_reaches_pooler(settings: TaskQSettings, *, direct_role: bool) -> bool:
     per-slot pool, the admin/CLI pools), so the declaration must not strip
     their prepared-statement caches. Where neither role DSN is configured
     independently the roles share ``pg_dsn`` - the DSN the operator declared
-    pooled - and every role reaches the pooler. A pooled-only override leaves
-    the base ``pg_dsn`` as the direct endpoint, so it is a split too - unless
-    both name one endpoint, which is what ``has_separate_direct_dsn`` decides:
-    the split is an endpoint question, never a "was the field set" one.
+    pooled - and every role reaches the pooler. Setting only ``pg_dsn_pooled``
+    (with neither ``pg_dsn`` nor ``pg_dsn_direct`` explicitly configured)
+    leaves ``pg_dsn_direct`` unset (``None``) and is not a split. Only when
+    both roles resolve to distinct endpoints does ``has_separate_direct_dsn``
+    report a split: the split is an endpoint question, never a "was the field
+    set" one.
 
     *direct_role* names which family the caller is building: ``True`` for
     a pool dialed from the direct DSN, ``False`` for one dialed from the
@@ -258,8 +260,8 @@ def role_reaches_pooler(settings: TaskQSettings, *, direct_role: bool) -> bool:
         return False
     if not direct_role:
         return True
-    # A TaskQSettings-only client has no direct endpoint concept at all and
-    # passes direct_role=False; only WorkerSettings records the split.
+    # TaskQSettings (inherited by WorkerSettings) owns has_separate_direct_dsn,
+    # so CLI/UI/DDL direct surfaces and worker direct pools share one topology check.
     return not getattr(settings, "has_separate_direct_dsn", False)
 
 

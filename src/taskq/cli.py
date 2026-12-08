@@ -50,8 +50,10 @@ from taskq._bounded_open import open_within_connect_budget
 from taskq._cli_common import (
     PgCredentialProviderOption,
     cli_client,
+    cli_direct_dsn,
     cli_pg_connection,
     cli_pg_provider,
+    cli_pg_target,
     duration_flag,
     format_max_attempts,
     load_cli_settings,
@@ -447,10 +449,14 @@ def _load_actor_registry(actors: str) -> Mapping[str, ActorRef[Any, Any]]:
 
 
 def _redacted_dsn(settings: WorkerSettings) -> str:
-    """The resolved Postgres DSN with credentials masked, for error faces."""
+    """The resolved Postgres DSN(s) with credentials masked, for error faces."""
     from taskq.obs._redact_exc import mask_credentials
 
-    return mask_credentials(str(settings.pg_dsn))
+    direct = mask_credentials(str(settings.resolved_pg_dsn_direct))
+    pooled = mask_credentials(str(settings.resolved_pg_dsn_pooled))
+    if direct == pooled:
+        return direct
+    return f"direct={direct}, pooled={pooled}"
 
 
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
@@ -745,15 +751,16 @@ def worker(
         raise typer.Exit(code=1) from None
     except InvalidPasswordError as e:
         # The default DSN points at localhost:5432 (quick-start.md); a
-        # worker that forgot TASKQ_PG_DSN on a machine where something
-        # else (or nothing) listens there crashes with asyncpg's
+        # worker that forgot its Postgres DSN env var on a machine where
+        # something else (or nothing) listens there crashes with asyncpg's
         # "password authentication failed" — which teaches "wrong
-        # password", not "wrong server". Name the resolved DSN (password
-        # redacted) and the env var that fixes it.
+        # password", not "wrong server". Name the resolved DSN(s) (password
+        # redacted) and the env vars that control them.
         typer.echo(
             f"{e}\nThe worker connected to the resolved DSN: {_redacted_dsn(settings)}."
-            " If that host/port is not your TaskQ database, set TASKQ_PG_DSN"
-            " (default postgresql://taskq:taskq@localhost:5432/taskq).",
+            " If that host/port is not your TaskQ database, check"
+            " TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED (or TASKQ_PG_DSN,"
+            " default postgresql://taskq:taskq@localhost:5432/taskq).",
             err=True,
         )
         raise typer.Exit(code=1) from None
@@ -867,7 +874,10 @@ def migrate_up(
 
 async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="migrate-status"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="migrate-status",
+        allow_pooled_fallback=True,
     ) as conn:
         applied = await migrate_mod.list_applied(conn, settings.schema_name)
         # checksum_drifts' docstring promises status shares the drift report
@@ -936,7 +946,9 @@ async def _up(
                 )
             )
             async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: the CLI shares the migration runner's single-probe lock boundary; the exported wrapper preserves its None-yield contract for external callers.
-                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+                conn,
+                schema=settings.schema_name,
+                prefer_sql=role_reaches_pooler(settings, direct_role=True),
             ) as capabilities:
                 applied = await migrate_mod.apply_pending(
                     conn,
@@ -1056,7 +1068,9 @@ async def _disable_hypertables(
                 )
             )
             async with migrate_mod._migration_advisory_lock_with_capabilities(  # pyright: ignore[reportPrivateUsage]  # Why: share the single pre-lock capability probe with disable_hypertables' scratch rebuild.
-                conn, schema=settings.schema_name, prefer_sql=settings.pg_is_pooled
+                conn,
+                schema=settings.schema_name,
+                prefer_sql=role_reaches_pooler(settings, direct_role=True),
             ) as capabilities:
                 report = await disable_hypertables(
                     conn,
@@ -1123,7 +1137,10 @@ async def _actor_config_list(
     settings: TaskQSettings, *, pg_provider_ref: str | None = None
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-list"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-list",
+        allow_pooled_fallback=True,
     ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
     if not rows:
@@ -1147,7 +1164,10 @@ async def _actor_config_get(
     settings: TaskQSettings, actor: str, *, pg_provider_ref: str | None = None
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-get"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-get",
+        allow_pooled_fallback=True,
     ) as conn:
         row = await get_actor_config(conn, actor, schema=settings.schema_name)
     if row is None:
@@ -1269,7 +1289,10 @@ async def _actor_config_set(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-set"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-set",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             row = await set_actor_config_capacity(
@@ -1343,7 +1366,10 @@ async def _actor_config_deregister(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-deregister"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-deregister",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             if force:
@@ -1429,7 +1455,10 @@ async def _actor_config_move_queue(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-move-queue"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-move-queue",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             result = await move_actor_queue(
@@ -1726,7 +1755,10 @@ async def _actor_config_diff(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="actor-config-diff"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="actor-config-diff",
+        allow_pooled_fallback=True,
     ) as conn:
         rows = await list_actor_configs(conn, schema=settings.schema_name)
     stored_by_actor = {row.actor: row for row in rows}
@@ -1938,8 +1970,8 @@ async def _health_request(settings: WorkerSettings, path: str) -> int:
 
 @health_app.command("live")
 def health_live() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/live"))
@@ -1948,8 +1980,8 @@ def health_live() -> None:
 
 @health_app.command("ready")
 def health_ready() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/ready"))
@@ -1958,8 +1990,8 @@ def health_ready() -> None:
 
 @health_app.command("metrics")
 def health_metrics() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/metrics"))
@@ -2190,7 +2222,9 @@ async def _apply_pre_phase_migrations(
         raise typer.Exit(code=1) from None
 
 
-async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
+async def _probe_pg_floor(
+    pool: asyncpg.Pool, settings: TaskQSettings, *, direct_role: bool = True
+) -> None:
     """Refuse a below-floor server for a CLI-owned pool.
 
     The admin UI's and the flows commands' statements both assume PG 18+ SQL,
@@ -2207,7 +2241,7 @@ async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
         async with _bounded_checkout(pool, "pg-capabilities") as conn:
             require_supported_pg(
                 await probe_pg_capabilities(
-                    conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
+                    conn, prefer_sql=role_reaches_pooler(settings, direct_role=direct_role)
                 )
             )
 
@@ -2333,7 +2367,7 @@ def _ui_serve(
                     schema=schema,
                     direct_tls=settings.pg_direct_tls,
                     connect_timeout=settings.pg_connect_timeout,
-                    prefer_sql=settings.pg_is_pooled,
+                    prefer_sql=role_reaches_pooler(settings, direct_role=True),
                 )
 
             # A credential-provider pool passes password= as an async
@@ -2613,7 +2647,7 @@ def ui_serve(
     pg_dsn: str | None = typer.Option(
         None,
         "--pg-dsn",
-        help="Postgres DSN. Falls back to TASKQ_PG_DSN via dotenvmodel.",
+        help="Postgres DSN. Overrides TASKQ_PG_DSN, TASKQ_PG_DSN_DIRECT, and TASKQ_PG_DSN_POOLED.",
     ),
     schema: str | None = typer.Option(
         None,
@@ -2661,7 +2695,7 @@ def ui_serve(
     """Start the admin UI server on the given host:port."""
     settings = _load_ui_settings(pg_dsn, pg_credential_provider)
 
-    resolved_dsn = pg_dsn if pg_dsn is not None else str(settings.pg_dsn)
+    resolved_dsn = cli_direct_dsn(settings)
     resolved_schema = schema if schema is not None else settings.schema_name
     resolved_redis = (
         redis_url
@@ -2909,7 +2943,10 @@ def queues_list(
 
 async def _queues_list(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="queues-list"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-list",
+        allow_pooled_fallback=True,
     ) as conn:
         rows = await list_queues(conn, schema=settings.schema_name)
     if not rows:
@@ -2936,7 +2973,10 @@ async def _queues_get(
     settings: TaskQSettings, name: str, *, pg_provider_ref: str | None = None
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="queues-get"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-get",
+        allow_pooled_fallback=True,
     ) as conn:
         row = await get_queue(conn, name, schema=settings.schema_name)
     if row is None:
@@ -2976,7 +3016,10 @@ async def _queues_set_mode(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-mode"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-set-mode",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             row = await set_queue_mode(conn, name, mode, schema=settings.schema_name)
@@ -3039,7 +3082,10 @@ async def _queues_set_max_concurrent(
     pg_provider_ref: str | None = None,
 ) -> None:
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="queues-set-max-concurrent"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-set-max-concurrent",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             row = await set_queue_max_concurrent(
@@ -3099,6 +3145,7 @@ async def _queues_set_paused(
         settings,
         pg_provider_ref=pg_provider_ref,
         close_label="queues-pause" if paused else "queues-resume",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             row = await set_queue_paused(conn, name, paused, schema=settings.schema_name)
@@ -3153,7 +3200,10 @@ async def _queues_depth(settings: TaskQSettings, *, pg_provider_ref: str | None 
         raise typer.Exit(code=1)
     sql = _DEPTH_SQL_TEMPLATE.format(schema=settings.schema_name)
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="queues-depth"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-depth",
+        allow_pooled_fallback=True,
     ) as conn:
         rows = await conn.fetch(
             sql
@@ -3378,7 +3428,10 @@ async def _insights(
         typer.echo(f"invalid schema name: {settings.schema_name!r}", err=True)
         raise typer.Exit(code=1)
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="insights"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="insights",
+        allow_pooled_fallback=True,
     ) as conn:
         first = True
         if surface in ("wait", "all"):
@@ -3700,7 +3753,10 @@ async def _job_show(
     columns += extra_columns
     archived = False
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="job-show"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="job-show",
+        allow_pooled_fallback=True,
     ) as conn:
         row = await conn.fetchrow(
             f'SELECT {columns} FROM "{settings.schema_name}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is identifier-validated above; asyncpg cannot bind identifiers.
@@ -4231,7 +4287,10 @@ async def _cancel_where_dry_run(
         "ORDER BY created_at DESC, id LIMIT 5) sample) AS sample_ids"
     )
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="job-cancel-where-dry-run"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="job-cancel-where-dry-run",
+        allow_pooled_fallback=True,
     ) as conn:
         row = await conn.fetchrow(count_sql, *filter_sql.params)
     total = int(row["total"]) if row is not None else 0
@@ -4267,7 +4326,10 @@ async def _job_events(
 
     archived = False
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="job-events"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="job-events",
+        allow_pooled_fallback=True,
     ) as conn:
         # Existence probe first (the show command's jobs -> jobs_archive
         # fallback): an unknown id must read as "no such job", not as the
@@ -4373,7 +4435,10 @@ def _parse_run_id(run_id: str) -> UUID:
 
 @contextlib.asynccontextmanager
 async def _flows_pool(
-    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+    settings: TaskQSettings,
+    *,
+    pg_provider_ref: str | None = None,
+    allow_pooled_fallback: bool = False,
 ) -> AsyncGenerator[asyncpg.Pool, None]:
     """A short-lived pool for one flows command (the job write path's
     lifecycle convention — the engine's operators are pool-shaped).
@@ -4397,6 +4462,11 @@ async def _flows_pool(
     inside the factory, before asyncpg sees the DSN, so its open is bounded by
     ``pg_connect_timeout`` — the same budget the TCP/TLS handshake gets.
 
+    *allow_pooled_fallback* permits read-only flow commands (``flows holds``)
+    to fall back to ``resolved_pg_dsn_pooled`` with pooler-safe statement
+    cache and capability-probe settings in pooled-only deployments; session-
+    or mutation-scoped flow commands keep the default strict-direct routing.
+
     Teardown is LIFO on the calling loop: the pool closes first (registered
     after the provider, before the floor probe), the provider last. The
     :class:`~contextlib.AsyncExitStack` is what holds that order on all four
@@ -4404,16 +4474,14 @@ async def _flows_pool(
     ``typer.Exit`` refusal, and cancellation.
     """
     _flows_guard(settings)
-    dsn = str(
-        settings.resolved_pg_dsn_direct if isinstance(settings, WorkerSettings) else settings.pg_dsn
-    )
-    stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+    dsn, used_direct = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
+    stmt_kwargs = statement_cache_kwargs(settings, direct_role=used_direct)
     # Same per-connection setup on both arms: the fork guard's connection class
     # and this hook are what make the pool a TaskQ pool, not a bare asyncpg one.
     per_connection_init = pool_connection_init(
         label="flows",
         keepalive=settings.pg_tcp_keepalive,
-        pooler=role_reaches_pooler(settings, direct_role=True),
+        pooler=role_reaches_pooler(settings, direct_role=used_direct),
         probe_timeout=settings.pg_connect_timeout,
     )
     provider = cli_pg_provider(settings, pg_provider_ref)
@@ -4466,7 +4534,7 @@ async def _flows_pool(
         # command body both run inside this scope, and the pool is down before
         # the provider is released.
         stack.push_async_callback(close_pool_bounded, pool, "flows", CLOSE_TIMEOUT_SECS)
-        await _probe_pg_floor(pool, settings)
+        await _probe_pg_floor(pool, settings, direct_role=used_direct)
         yield pool
 
 
@@ -4562,7 +4630,10 @@ async def _cache_list(
 ) -> None:
     schema = settings.schema_name
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-list"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="wf-cache-list",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             where = ""
@@ -4690,7 +4761,10 @@ async def _cache_evict(
         return clause.replace("$N", f"${len(params)}")
 
     async with cli_pg_connection(
-        settings, pg_provider_ref=pg_provider_ref, close_label="wf-cache-evict"
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="wf-cache-evict",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             if all_rows:
@@ -4786,6 +4860,7 @@ async def _flows_list(
     )
     from taskq.workflows._sql_status import absorbed_projection, ordinary_member_predicate
 
+    _flows_guard(settings)
     # The projection's EXISTS carries the schema token; render it once here
     # (the surrounding statement's other braces are f-string fields).
     absorbed_sql = absorbed_projection("n").format(schema=settings.schema_name)
@@ -4797,9 +4872,9 @@ async def _flows_list(
 
     async with cli_pg_connection(
         settings,
-        dsn=_dsn_of(settings),
         pg_provider_ref=pg_provider_ref,
         close_label="flows-list",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             rows = await conn.fetch(
@@ -4898,13 +4973,6 @@ async def _flows_list(
         typer.echo(line)
 
 
-def _dsn_of(settings: TaskQSettings) -> str:
-    """The read verbs' DSN, after the schema guard (the job-show
-    convention)."""
-    _flows_guard(settings)
-    return str(settings.pg_dsn)
-
-
 @flows_app.command("status")
 def flows_status(
     run_id: Annotated[str, typer.Argument(help="The workflow run's id (UUID).")],
@@ -4943,9 +5011,9 @@ async def _flows_status(
     wsql = WorkflowSql.build(settings.schema_name)
     async with cli_pg_connection(
         settings,
-        dsn=_dsn_of(settings),
         pg_provider_ref=pg_provider_ref,
         close_label="flows-status",
+        allow_pooled_fallback=True,
     ) as conn:
         root = await conn.fetchrow(
             f"SELECT status, actor, metadata->>'workflow' AS workflow, "  # noqa: S608  # Why: schema identifier-validated above.
@@ -5139,7 +5207,11 @@ def flows_holds(
     )
 
     async def run() -> None:
-        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
+        async with _flows_pool(
+            settings,
+            pg_provider_ref=pg_credential_provider,
+            allow_pooled_fallback=True,
+        ) as pool:
             try:
                 holds = await HitlClient(pool, schema=settings.schema_name).list(str(parsed))
             except asyncpg.exceptions.UndefinedTableError:

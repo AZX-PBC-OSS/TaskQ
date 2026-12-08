@@ -14,7 +14,8 @@ Two lifecycle patterns are supported:
 
 **Explicit open/close** (FastAPI lifespan, long-lived processes)::
 
-    tq = TaskQ(dsn=settings.pg_dsn)
+    settings = TaskQSettings.load()
+    tq = TaskQ(dsn=str(settings.resolved_pg_dsn_pooled))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1269,7 +1270,7 @@ class TaskQ:
         # open() builds the pool before publishing the client and close()
         # clears the client first, so an open client always has one. A guard
         # rather than an assert: under -O an assert would hand back a None
-        # typed as Pool (WorkerSettings.resolved_pg_dsn_direct's pattern).
+        # typed as Pool (TaskQSettings.resolved_pg_dsn_direct's pattern).
         if pool is None:  # pragma: no cover - an open client always has a pool
             raise RuntimeError(
                 "TaskQ.pg_pool read no pool on an open client; open() builds the "
