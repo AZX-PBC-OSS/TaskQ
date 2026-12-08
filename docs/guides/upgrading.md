@@ -2356,7 +2356,7 @@ non-finalizer item count. Two contracts come with the unification: managed-batch
 arms (`failure_policy=` / `finalizer=`) are all-or-nothing and raise
 `BatchIdExistsError` on any existing batch row for the id, while the no-extras
 arms keep the historical partial-failure (`PartialBatchError`) and active-batch
-append behaviour. See [jobs-clients.md: the in-actor `enqueue_batch()`](jobs-clients.md#enqueue_batch_1).
+append behaviour. See [jobs-clients.md: the in-actor `SubJobEnqueuer`](jobs-clients.md#subjobenqueuer).
 
 Batch payload validation raises the wrapped, sanitized
 [`PayloadValidationError`](../api-reference/exceptions.md) everywhere the two
