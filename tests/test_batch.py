@@ -415,6 +415,51 @@ class TestFinalizerPayloadValidation:
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only access to verify zero rows inserted
         assert await backend.get_batch(batch_id) is None
 
+    async def test_bad_idempotency_key_and_scope_name_failing_item_index(self) -> None:
+        """Idempotency validation failures in ``enqueue_batch`` name the
+        failing item's caller index (including the finalizer at ``len(items)``)."""
+        from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
+
+        backend = _make_backend()
+        client = _make_client(backend)
+        oversized = "k" * (MAX_IDEMPOTENCY_KEY_BYTES + 1)
+
+        with pytest.raises(ValueError, match=r"idempotency_key for item 2 must be at most"):
+            await client.enqueue_batch(
+                [
+                    _make_item(0),
+                    _make_item(1),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=2),
+                        idempotency_key=oversized,
+                    ),
+                ]
+            )
+
+        with pytest.raises(ValueError, match=r"idempotency_scope for item 1 must be at most"):
+            await client.enqueue_batch(
+                [
+                    _make_item(0),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=1),
+                        idempotency_key="valid-key",
+                        idempotency_scope=oversized,
+                    ),
+                ]
+            )
+
+        with pytest.raises(ValueError, match=r"idempotency_key for item 2 must not be empty"):
+            await client.enqueue_batch(
+                [_make_item(0), _make_item(1)],
+                finalizer=EnqueueItem(
+                    actor_ref=_test_actor,
+                    payload=_Payload(value=99),
+                    idempotency_key="",
+                ),
+            )
+
 
 class TestTU9PerItemMetadataMerged:
     """Per-item metadata merged with batch_id."""

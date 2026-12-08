@@ -15,7 +15,7 @@ import structlog
 from opentelemetry import trace
 
 from taskq.backend._protocol import JobId
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_str
 from taskq.retry import compute_backoff
 from taskq.workflows._obs import record_step_laddered
 from taskq.workflows._policy import (
@@ -536,7 +536,7 @@ class LadderOps(_LadderHost):
                         map_index=row["map_index"],
                     ),
                     error_class=type(exc).__name__,
-                    error_message=str(exc)[:500],
+                    error_message=safe_str(exc)[:500],
                     failures_before=failed_count,
                     max_attempts=max_attempts,
                     retry_kind=retry_kind,
@@ -593,7 +593,7 @@ class LadderOps(_LadderHost):
             # (the refusal the remedy names), never the group's own
             # wrapper name.
             error_class=recorded_class,
-            error_message=str(leaf)[:MESSAGE_TERMINAL_MAX],
+            error_message=safe_str(leaf)[:MESSAGE_TERMINAL_MAX],
             capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile (the workflow decorator's declaration); the host protocol's compiled is the runner's Any-typed field.
             map_index=row["map_index"],
             ledger_id=ledger_id,
@@ -897,7 +897,7 @@ class LadderOps(_LadderHost):
                     map_index=row["map_index"],
                 ),
                 error_class=type(exc).__name__,
-                error_message=str(exc)[:500],
+                error_message=safe_str(exc)[:500],
                 failures_before=0,
                 max_attempts=1,
                 retry_kind="transient",

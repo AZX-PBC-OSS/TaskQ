@@ -6,7 +6,7 @@ collector, a vendor SaaS), so exception text must be scrubbed before it goes
 there -- the same discipline :func:`taskq._dsn.dsn_host` already applies to
 logs, which the span path bypassed entirely.
 
-Three concrete leaks, all verified by execution rather than assumed:
+Four concrete leaks, all verified by execution rather than assumed:
 
 * **Postgres error DETAIL carries row values.** ``str()`` of an asyncpg
   ``PostgresError`` appends the server's ``DETAIL:`` and ``HINT:`` lines, and
@@ -47,6 +47,14 @@ Three concrete leaks, all verified by execution rather than assumed:
   JOSE-header prefix), so it leaves dotted hostnames alone -- narrower than
   the conservative three-segment Python shape it replaces, which masked a
   hostname whose three labels were each 16+ base64url chars.
+* **Rejected Pydantic validation inputs.** ``str()`` of a
+  ``pydantic.ValidationError`` embeds ``input_value=...`` (which can carry
+  raw payloads, PII, or credentials) and ``errors.pydantic.dev`` URLs.
+  :func:`safe_str`, :func:`safe_traceback_text`, and :func:`render_exception`
+  always render ``ValidationError`` and ``PayloadValidationError`` input-free
+  at any depth in a ``__cause__``/``__context__`` chain or
+  ``BaseExceptionGroup``, retaining only the model title and sanitized
+  ``loc``/``msg``/``type`` diagnostics.
 
 Scope, deliberately narrow: only ``DETAIL`` is dropped. ``HINT`` is Postgres's
 suggested fix and ``CONTEXT`` is the PL/pgSQL call stack -- both structural,
@@ -55,9 +63,10 @@ sake. Dropping them leaves an operator with a constraint name and nothing else.
 
 The DETAIL drop is switchable off by :func:`set_exception_redaction_enabled`
 (``TASKQ_EXCEPTION_REDACTION_ENABLED=false``) for advanced debugging, and the
-worker warns loudly at startup when it is. The credential masks are not
-switchable: no debugging case justifies shipping a password or token to a
-telemetry vendor.
+worker warns loudly at startup when it is. Credential masking and Pydantic
+validation-input stripping are not switchable: no debugging case justifies
+shipping a password, token, or rejected validation payload to durable error
+columns or a telemetry vendor.
 
 Note ``opentelemetry``'s ``Span.record_exception`` always derives
 ``exception.message`` from ``str(exception)`` with no hook to override it,

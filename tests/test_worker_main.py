@@ -1159,6 +1159,64 @@ async def test_main_applies_every_documented_watchdog_knob() -> None:
     assert watchdog_loop_kwargs["check_interval"] == 3.5
 
 
+async def test_main_wires_idempotency_key_max_bytes_into_worker_enqueuer() -> None:
+    """Worker bootstrap forwards ``settings.idempotency_key_max_bytes`` into
+    the ``SubJobEnqueuer`` handed to ``di_consumer_loop``."""
+    from pydantic import BaseModel
+
+    from taskq import actor
+    from taskq.client._enqueuer import SubJobEnqueuer
+
+    class _SamplePayload(BaseModel):
+        value: str = "ok"
+
+    @actor(name="bootstrap_idem_child")
+    async def _child(payload: _SamplePayload) -> None:
+        del payload
+
+    lowered_settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path("idem_bound"),
+            "TASKQ_MAX_CONCURRENCY": "1",
+            "TASKQ_IDEMPOTENCY_KEY_MAX_BYTES": "64",
+        }
+    )
+    captured_enqueuers: list[SubJobEnqueuer] = []
+
+    with _use_test_harness(lowered_settings) as h, ExitStack() as stack:
+
+        async def _capture_di_consumer(*args: object, **kwargs: object) -> None:
+            enq = kwargs.get("enqueuer")
+            assert isinstance(enq, SubJobEnqueuer)
+            captured_enqueuers.append(enq)
+            if h.shutdown_event is not None:
+                await h.shutdown_event.wait()
+
+        stack.enter_context(
+            patch("taskq.worker._bootstrap.sync_actor_config", new=AsyncMock(return_value=[]))
+        )
+        stack.enter_context(
+            patch(
+                "taskq.worker._bootstrap.read_stored_queue_assignments",
+                new=AsyncMock(return_value={}),
+            )
+        )
+        stack.enter_context(
+            patch("taskq.worker.run.di_consumer_loop", side_effect=_capture_di_consumer)
+        )
+        result = await _main(lowered_settings, actor_registry={_child.name: _child})
+
+    assert result == 0
+    assert len(captured_enqueuers) == 1
+    enqueuer = captured_enqueuers[0]
+    assert enqueuer.idempotency_max_bytes == 64
+    # 100 bytes passes the default 1024-byte ceiling, proving the configured
+    # 64-byte ceiling is actively enforced on the worker's live enqueuer.
+    with pytest.raises(ValueError, match="at most 64 UTF-8 bytes"):
+        await enqueuer.enqueue(_child, _SamplePayload(), idempotency_key="k" * 100)
+
+
 # ── Watchdog disarm ordering ────────────────────────────────────────
 
 

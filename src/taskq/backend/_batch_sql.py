@@ -562,7 +562,7 @@ async def create_batch(
     on the table).
 
     Raises :class:`~taskq.exceptions.BatchIdExistsError` when *batch_id*
-    already exists (M2: typed domain error instead of raw
+    already exists (typed domain error instead of raw
     ``UniqueViolationError``).
     """
     if failure_threshold is not None and failure_threshold < 1:
@@ -1228,17 +1228,13 @@ async def _create_atomic_batch_row(
     collision returns the stored holder's id, not the never-inserted
     ``finalizer_args.id`` (the shared plan resolves it).
     """
-    try:
-        await conn.execute(
-            batch_sql.create_batch,
-            batch_row.id,
-            batch_row.queue,
-            expected_size,
-            batch_row.failure_threshold,
-            finalizer_job_id,
-            batch_row.originating_actor,
-        )
-    except UniqueViolationError as exc:
-        from taskq.exceptions import BatchIdExistsError
-
-        raise BatchIdExistsError(batch_row.id) from exc
+    await create_batch(
+        conn,
+        batch_sql,
+        batch_row.id,
+        batch_row.queue,
+        expected_size,
+        batch_row.failure_threshold,
+        finalizer_job_id,
+        batch_row.originating_actor,
+    )

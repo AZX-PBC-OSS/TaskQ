@@ -2168,9 +2168,12 @@ as `batch.finalizer_handle`, and the finalizer is not stamped with `batch_id` me
 [Batch finalizer](#batch-finalizer)); `failure_policy` drives the abort-on-consecutive-failures
 semantics ([Batch failure policies](#batch-failure-policies)).
 
-**Without extras, the batch keeps its partial-failure and append contract.** On a LOOP-scope
-connection, an existing ACTIVE batch row keeps accepting appends (resumption); an existing
-TERMINAL row raises `BatchIdExistsError`.
+**Without extras, the batch keeps its partial-failure and append contract.** An existing ACTIVE
+batch row keeps accepting appends (resumption); an existing TERMINAL row raises
+`BatchIdExistsError` — except on a backend that simulates transactions
+(`supports_transactional_simulation=True`, e.g. `InMemoryBackend`), where the plain batch is
+buffered in memory and terminal batch-id refusal is deferred to `flush_buffer()`, surfacing in
+`SubEnqueueError` alongside any other lost buffered sub-jobs.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import EnqueueItem

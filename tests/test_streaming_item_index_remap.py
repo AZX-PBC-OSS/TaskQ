@@ -140,6 +140,53 @@ async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> No
     assert _stored_for(backend, _nul_target.name) == 4
 
 
+@pytest.mark.parametrize("atomic", [False, True], ids=["chunked", "atomic"])
+async def test_idempotency_failure_on_later_chunk_names_stream_global_index(
+    atomic: bool,
+) -> None:
+    """An invalid ``idempotency_key`` or ``idempotency_scope`` on a later
+    streaming chunk names its stream-global index on both chunked and atomic
+    arms."""
+    from taskq.batch_policy import AbortBatchAfter
+    from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
+
+    backend = _make_backend()
+    client = _make_client(backend)
+    oversized = "k" * (MAX_IDEMPOTENCY_KEY_BYTES + 1)
+    policy = AbortBatchAfter(1) if atomic else None
+
+    def _bad_key_stream() -> Iterable[EnqueueItem[None]]:
+        for i in range(6):
+            yield EnqueueItem(
+                actor_ref=_nul_target,
+                payload=_TextPayload(text=f"value-{i}"),
+                idempotency_key=oversized if i == 4 else f"ok-{i}",
+            )
+
+    with pytest.raises(ValueError, match=r"idempotency_key for item 4 must be at most"):
+        await client.enqueue_batch_streaming(_bad_key_stream(), chunk_size=2, failure_policy=policy)
+
+    assert _stored_for(backend, _nul_target.name) == (0 if atomic else 4)
+
+    backend_scope = _make_backend()
+    client_scope = _make_client(backend_scope)
+
+    def _bad_scope_stream() -> Iterable[EnqueueItem[None]]:
+        for i in range(6):
+            yield EnqueueItem(
+                actor_ref=_nul_target,
+                payload=_TextPayload(text=f"value-{i}"),
+                idempotency_key=f"ok-{i}",
+                idempotency_scope=oversized if i == 5 else "s",
+            )
+
+    with pytest.raises(ValueError, match=r"idempotency_scope for item 5 must be at most"):
+        await client_scope.enqueue_batch_streaming(
+            _bad_scope_stream(), chunk_size=2, failure_policy=policy
+        )
+    assert _stored_for(backend_scope, _nul_target.name) == (0 if atomic else 4)
+
+
 async def test_cap_refusal_on_later_chunk_names_stream_global_indices() -> None:
     """A per-actor cap refusal on chunk 2 raises
     ``BatchMaxPendingExceededError`` with STREAM-GLOBAL refused indices

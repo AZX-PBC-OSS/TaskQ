@@ -279,7 +279,12 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         ref.payload_type, payload, actor=ref.name, item_index=item_index
     )
 
-    validate_idempotency(idempotency_key, idempotency_scope, idempotency_max_bytes)
+    validate_idempotency(
+        idempotency_key,
+        idempotency_scope,
+        idempotency_max_bytes,
+        where=f" for item {item_index}" if item_index is not None else "",
+    )
 
     if start_to_close is not None and start_to_close <= timedelta(0):
         raise ValueError(f"start_to_close must be > 0, got {start_to_close!r}")

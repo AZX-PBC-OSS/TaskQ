@@ -728,6 +728,45 @@ async def test_atomic_cap_refusal_rolls_back_members_and_finalizer(
     assert stream_counts.get(capped_finalizer, 0) == 1, "only the finalizer seed remains"
 
 
+@pytest.mark.parametrize("threshold", [0, -1], ids=["zero", "negative"])
+async def test_batch_creation_enforces_failure_threshold_floor(
+    backend_pair: Backend,
+    threshold: int,
+) -> None:
+    """Both ``create_batch`` and ``enqueue_batch_atomic`` reject
+    ``failure_threshold < 1`` with ``ValueError`` on both backends, matching
+    the ``batches`` table ``CHECK (failure_threshold >= 1)`` invariant and
+    rolling back any member or finalizer writes on the atomic seam."""
+    member = "atomic_eq_threshold_member"
+    finalizer = "atomic_eq_threshold_finalizer"
+
+    direct_batch_id = new_uuid()
+    with pytest.raises(ValueError, match="failure_threshold must be >= 1"):
+        await backend_pair.create_batch(
+            direct_batch_id,
+            "default",
+            1,
+            threshold,
+            None,
+            None,
+        )
+    assert await backend_pair.get_batch(direct_batch_id) is None
+
+    atomic_batch_id = new_uuid()
+    with pytest.raises(ValueError, match="failure_threshold must be >= 1"):
+        await backend_pair.enqueue_batch_atomic(
+            [_atomic_args(member, value=1)],
+            batch_id=atomic_batch_id,
+            batch_row=_atomic_batch_row(
+                atomic_batch_id, expected_size=1, failure_threshold=threshold
+            ),
+            finalizer_args=_atomic_args(finalizer, value=99),
+        )
+    assert await backend_pair.get_batch(atomic_batch_id) is None
+    counts = await backend_pair.count_pending_jobs([member, finalizer])
+    assert counts.get(member, 0) == 0 and counts.get(finalizer, 0) == 0
+
+
 # ── write_attempt / get_attempts round-trip ─────────────────────
 async def test_write_attempt_get_attempts_roundtrip(backend_pair: Backend) -> None:
     """enqueue, simulate dispatch, write two AttemptRows.

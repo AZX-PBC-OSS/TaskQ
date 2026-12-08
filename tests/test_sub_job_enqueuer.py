@@ -1778,23 +1778,51 @@ async def test_sub_job_enqueuer_enforces_configured_idempotency_max_bytes(
             ),
         )
     else:
-        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+        with pytest.raises(
+            ValueError, match=f"idempotency_key must be at most {limit} UTF-8 bytes"
+        ):
             await enqueuer.enqueue(ref, _Payload(), idempotency_key=_key("s-"))
-        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
             await enqueuer.enqueue_batch(
-                [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-"))]
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-")),
+                ]
             )
-        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
             await enqueuer.enqueue_batch(
-                [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-"))],
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-")),
+                ],
                 failure_policy=AbortBatchAfter(1),
             )
-        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+        with pytest.raises(
+            ValueError, match=f"idempotency_key for item 1 must be at most {limit} UTF-8 bytes"
+        ):
             await enqueuer.enqueue_batch(
                 [EnqueueItem(actor_ref=ref, payload=_Payload())],
                 finalizer=EnqueueItem(
                     actor_ref=fin_ref, payload=_Payload(), idempotency_key=_key("f-")
                 ),
+            )
+        with pytest.raises(
+            ValueError, match=f"idempotency_scope for item 1 must be at most {limit} UTF-8 bytes"
+        ):
+            await enqueuer.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=ref, payload=_Payload()),
+                    EnqueueItem(
+                        actor_ref=ref,
+                        payload=_Payload(),
+                        idempotency_key="ok",
+                        idempotency_scope=_key("sc-"),
+                    ),
+                ]
             )
 
 
@@ -1824,5 +1852,70 @@ async def test_in_memory_runner_propagates_idempotency_max_bytes_to_ctx_jobs() -
     )
     await backend.run_until_drained()
 
+    assert len(caught) == 1
+    assert "at most 64 UTF-8 bytes" in caught[0]
+
+
+async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_jobs() -> None:
+    """``consume_one_job(settings=..., enqueuer=None)`` forwards
+    ``settings.idempotency_key_max_bytes`` into the constructed
+    ``SubJobEnqueuer`` so an actor body calling ``ctx.jobs.enqueue`` hits the
+    configured bound rather than the default limit."""
+    from taskq.settings import WorkerSettings
+    from taskq.worker._consumer import consume_one_job
+
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="consumer_idem_child")
+    parent_ref = _make_actor_ref(name="consumer_idem_parent")
+    backend.register_actor_config(actor=parent_ref.name, queue=parent_ref.queue)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+            "TASKQ_IDEMPOTENCY_KEY_MAX_BYTES": "64",
+        }
+    )
+
+    enqueued = await backend.enqueue(
+        make_enqueue_args(
+            actor=parent_ref.name,
+            queue=parent_ref.queue,
+            payload={"value": "go"},
+            scheduled_at=clock.now(),
+        )
+    )
+    worker_id = new_uuid()
+    dispatched = await backend.dispatch_batch(
+        worker_id=worker_id,
+        queues=[parent_ref.queue],
+        limit=1,
+        lock_lease=timedelta(seconds=60),
+    )
+    assert len(dispatched) == 1 and dispatched[0].id == enqueued.id
+
+    caught: list[str] = []
+
+    async def _run_actor(_job: object, ctx: Any) -> _Result:
+        # 100 bytes passes the default 1024-byte ceiling, so only the lowered
+        # 64-byte setting rejects it here.
+        try:
+            await ctx.jobs.enqueue(child_ref, _Payload(), idempotency_key="x" * 100)
+        except ValueError as exc:
+            caught.append(str(exc))
+        return _Result()
+
+    outcome = await consume_one_job(
+        backend,
+        dispatched[0],
+        worker_id,
+        run_actor=_run_actor,
+        actor_config=parent_ref,
+        payload_type=_Payload,
+        clock=clock,
+        enqueuer=None,
+        settings=settings,
+    )
+
+    assert outcome == "succeeded"
     assert len(caught) == 1
     assert "at most 64 UTF-8 bytes" in caught[0]

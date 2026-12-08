@@ -433,7 +433,6 @@ class SubJobEnqueuer:
         unique_for: timedelta | None = None,
         unique_states: tuple[JobStatus, ...] | None = None,
         max_pending: int | None = None,
-        _batch_id: str | None = None,
         tags: list[str] | None = None,
         inherit_tags: bool = True,
         schedule_to_close: datetime | None = None,
@@ -458,11 +457,6 @@ class SubJobEnqueuer:
         the flag skips that verdict for THIS call, for genuinely dynamic
         child queue names. The unserved-queue NOTE still fires on an
         escaped call. With strict off the flag changes nothing.
-
-        ``_batch_id`` is a library-internal parameter used by
-        :meth:`enqueue_batch` to stamp ``batch_id`` into metadata after
-        :func:`build_enqueue_args` has stripped any caller-supplied
-        ``batch_id`` (the security boundary). Callers MUST not pass it.
         """
         resolved_queue = actor_ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
@@ -514,13 +508,6 @@ class SubJobEnqueuer:
                 # contextvar once).
                 parent_id=current_parent_id(),
             )
-            if _batch_id is not None:
-                #  stamp batch_id after build_enqueue_args, which strips
-                # any caller-supplied batch_id as a security boundary.
-                args = replace(
-                    args,
-                    metadata={**args.metadata, "batch_id": _batch_id},
-                )
             if span.is_recording():
                 # Why the guard: on a non-recording span (no SDK, sampling)
                 # set_attribute discards the value, so the str() of the job
@@ -717,11 +704,17 @@ class SubJobEnqueuer:
         **``batch_id`` reuse:** the no-extras arms keep the historical
         behavior — an existing ACTIVE batch row keeps accepting appends
         (resumption) and an existing TERMINAL row raises
-        :class:`~taskq.exceptions.BatchIdExistsError`. The arms that carry
-        a ``batches`` row (``failure_policy`` / ``finalizer``) create it,
-        so there any existing batch row raises
-        :class:`~taskq.exceptions.BatchIdExistsError`, exactly as
-        :meth:`~taskq.client.JobsClient.enqueue_batch` does.
+        :class:`~taskq.exceptions.BatchIdExistsError`, except on a backend
+        with ``supports_transactional_simulation=True``, where the plain
+        batch is buffered and terminal refusal is deferred to
+        ``flush_buffer()`` and surfaced in
+        :class:`~taskq.exceptions.SubEnqueueError`. The arms that carry a
+        ``batches`` row (``failure_policy`` / ``finalizer``) create it, so
+        there any existing batch row raises
+        :class:`~taskq.exceptions.BatchIdExistsError` (likewise deferred
+        to ``flush_buffer()`` as :class:`~taskq.exceptions.SubEnqueueError`
+        under transactional simulation), matching
+        :meth:`~taskq.client.JobsClient.enqueue_batch`.
 
         Raises ``ValueError`` when ``items`` is empty or exceeds
         ``MAX_BATCH_SIZE`` — before any connection is resolved, so the

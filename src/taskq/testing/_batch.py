@@ -91,6 +91,8 @@ def _create_batch(
     originating_actor: str | None,
     connection: object | None = None,
 ) -> None:
+    if failure_threshold is not None and failure_threshold < 1:
+        raise ValueError(f"failure_threshold must be >= 1 when set, got {failure_threshold}")
     if batch_id in backend._batches:
         from taskq.exceptions import BatchIdExistsError
 

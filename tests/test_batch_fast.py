@@ -235,6 +235,41 @@ class TestTU8PayloadValidationFailure:
 
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]
 
+    async def test_bad_idempotency_key_and_scope_name_failing_item_index(self) -> None:
+        from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
+
+        backend = _make_backend()
+        client = _make_client(backend)
+        oversized = "k" * (MAX_IDEMPOTENCY_KEY_BYTES + 1)
+
+        with pytest.raises(ValueError, match=r"idempotency_key for item 1 must be at most"):
+            await client.enqueue_batch_fast(
+                [
+                    _make_item(0),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=1),
+                        idempotency_key=oversized,
+                    ),
+                    _make_item(2),
+                ]
+            )
+
+        with pytest.raises(ValueError, match=r"idempotency_scope for item 2 must be at most"):
+            await client.enqueue_batch_fast(
+                [
+                    _make_item(0),
+                    _make_item(1),
+                    EnqueueItem(
+                        actor_ref=_test_actor,
+                        payload=_Payload(value=2),
+                        idempotency_key="valid-key",
+                        idempotency_scope=oversized,
+                    ),
+                ]
+            )
+        assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]
+
 
 class TestTU9SingleItem:
     """Single item batch_fast."""

@@ -1623,9 +1623,11 @@ class BatchIdExistsError(TaskQError):
     fallback) targets a batch row that already reached a terminal status:
     a terminal batch must not gain a member, every counter write guards
     ``status = 'active'`` so its failure policy would be dead and the
-    stale-batch sweep (active rows only) could never reconcile. An ACTIVE
-    row keeps accepting appends (resumption). Appending is a backend-level
-    rule, so both backends refuse it the same way.
+    stale-batch sweep (active rows only) could never reconcile. Plain appends
+    to an ACTIVE row keep succeeding (resumption), while managed batch
+    creation (``failure_policy`` / ``finalizer``) refuses any existing row,
+    active or terminal. Terminal-batch append refusal is a backend-level
+    rule, so both backends enforce it identically.
 
     The original ``asyncpg.UniqueViolationError`` (PG) is chained via
     ``__cause__`` when available.
