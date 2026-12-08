@@ -6,9 +6,6 @@ asyncpg" applies to SQL behaviour tests. For listener lifecycle tests -
 ``is_closed`` - the asyncpg interaction surface is small enough that a
 hand-rolled ``MockConnection`` is acceptable and necessary; full integration
 with a real PG connection lives in integration tests.
-
-Covers:
-
 """
 
 import ast
@@ -146,6 +143,26 @@ def _make_channels(
         _NotifyEntry(worker_channel(schema, str(worker_id)), _make_worker_events_callback(backend)),
         _NotifyEntry(leader_wake_channel(schema), _make_leader_wake_callback(backend, worker_id)),
     ]
+
+
+def _timeout_attempt_logged_and_lock_released(logger_mock: Mock, deps: Mock) -> Callable[[], bool]:
+    """Atomic wait predicate for the reconnect-bound tests: the
+    ``error_type=TimeoutError`` reconnect attempt was logged AND
+    ``notify_reconnect_lock`` is released at the same observed instant.
+    Both facts must be sampled by one poll: after the attempt is logged
+    the retry loop sleeps its backoff and re-enters reconnect,
+    re-acquiring the lock - a separate post-wait lock assertion would
+    race that re-entry under load.
+    """
+
+    def _check() -> bool:
+        attempt_logged = any(
+            c.args[0] == "notify-reconnect-attempt" and c.kwargs.get("error_type") == "TimeoutError"
+            for c in logger_mock.warning.call_args_list
+        )
+        return attempt_logged and not deps.notify_reconnect_lock.locked()
+
+    return _check
 
 
 # ---- Module-state cleanup fixture ----------------------------------------------------------------------------
@@ -645,7 +662,7 @@ class TestCallbackLockContract:
 
 class TestNoPoolConnectionAccess:
     def test_notify_module_has_no_pool_attribute_access(self) -> None:
-        """(a): Static guard - parse the module source and assert
+        """Static guard - parse the module source and assert
         no ``dispatcher_pool``, ``worker_pool``, or ``heartbeat_pool``
         attribute access is present in any function body.
         """
@@ -679,7 +696,7 @@ class TestNoPoolConnectionAccess:
 
 class TestGaugeCallbackRegistryCleanup:
     async def test_active_listeners_empty_before_and_after_loop(self) -> None:
-        """(1-4): _active_listeners starts empty, is non-empty
+        """_active_listeners starts empty, is non-empty
         during notify_listener_loop, returns to empty after the loop's
         finally runs.
         """
@@ -1021,27 +1038,18 @@ class TestReconnectFactoryBound:
             try:
                 await wait_for(factory_entered, timeout=2.0, description="factory entered")
 
-                def _timeout_attempt_logged() -> bool:
-                    return any(
-                        c.args[0] == "notify-reconnect-attempt"
-                        and c.kwargs.get("error_type") == "TimeoutError"
-                        for c in logger_mock.warning.call_args_list
-                    )
-
-                # red unguarded: the loop is parked inside factory() - no
-                # reconnect attempt is ever logged and this bounded wait
-                # fails by name.
+                # Without the factory bound, the loop remains parked inside
+                # factory(): no reconnect attempt is logged and this bounded
+                # wait fails by name.
                 await wait_for_condition(
-                    _timeout_attempt_logged,
-                    description="notify-reconnect-attempt logged with error_type=TimeoutError",
+                    _timeout_attempt_logged_and_lock_released(logger_mock, deps),
+                    description="notify-reconnect-attempt logged with error_type=TimeoutError "
+                    "and notify_reconnect_lock released",
                     timeout=2.0,
                 )
 
                 assert deps.notify_conn is old_conn, (
                     "an exhausted factory must not swap the connection"
-                )
-                assert not deps.notify_reconnect_lock.locked(), (
-                    "the reconnect lock must be released once the bound fires"
                 )
 
                 # The loop must stay responsive: shutdown set during the
@@ -1176,27 +1184,18 @@ class TestReconnectListenBound:
             try:
                 await wait_for(listen_entered, timeout=2.0, description="LISTEN execute entered")
 
-                def _timeout_attempt_logged() -> bool:
-                    return any(
-                        c.args[0] == "notify-reconnect-attempt"
-                        and c.kwargs.get("error_type") == "TimeoutError"
-                        for c in logger_mock.warning.call_args_list
-                    )
-
-                # red unguarded: the loop is parked inside execute(LISTEN) -
-                # no reconnect attempt is ever logged and this bounded
-                # wait fails by name.
+                # Without the LISTEN bound, the loop remains parked inside
+                # execute(LISTEN): no reconnect attempt is logged and this
+                # bounded wait fails by name.
                 await wait_for_condition(
-                    _timeout_attempt_logged,
-                    description="notify-reconnect-attempt logged with error_type=TimeoutError",
+                    _timeout_attempt_logged_and_lock_released(logger_mock, deps),
+                    description="notify-reconnect-attempt logged with error_type=TimeoutError "
+                    "and notify_reconnect_lock released",
                     timeout=2.0,
                 )
 
                 assert deps.notify_conn is old_conn, (
                     "an exhausted LISTEN bound must not swap the connection"
-                )
-                assert not deps.notify_reconnect_lock.locked(), (
-                    "the reconnect lock must be released once the bound fires"
                 )
 
                 # The loop must stay responsive: shutdown set during the
