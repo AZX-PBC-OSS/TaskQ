@@ -85,6 +85,7 @@ _ANOMALY_REPRESENTATIVES = (
     "isolate-pool-saturated-release-failed",
     "isolate-pool-saturated-release-noop",
     "isolate-pool-saturated-released",
+    "isolate-slot-killed",
     "isolated-pool-close-failed",
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")

@@ -2492,6 +2492,9 @@ def test_shutdown_budget_flag_tracks_the_model(
     assert s.worst_case_shutdown_seconds == (
         cancellation + cleanup + worst_case_teardown_tail() + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     )
+    assert s.shutdown_budget_is_sufficient == s.shutdown_budget_is_sufficient_for(
+        has_isolated_actors=False
+    )
     assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) == (
         s.worst_case_shutdown_seconds_for(has_isolated_actors=False) <= s.termination_grace_period
     )
@@ -3256,6 +3259,7 @@ def test_available_cpu_count_respects_cgroup_quotas_and_fallback_chain(
     v2_file = tmp_path / "cpu.max"
     v1_quota = tmp_path / "cpu.cfs_quota_us"
     v1_period = tmp_path / "cpu.cfs_period_us"
+    monkeypatch.setattr(settings_mod, "_PROC_SELF_CGROUP", tmp_path / "missing_proc_cgroup")
     monkeypatch.setattr(settings_mod, "_CGROUP_V2_CPU_MAX", v2_file)
     monkeypatch.setattr(settings_mod, "_CGROUP_V1_QUOTA", v1_quota)
     monkeypatch.setattr(settings_mod, "_CGROUP_V1_PERIOD", v1_period)
@@ -3322,3 +3326,77 @@ def test_available_cpu_count_respects_cgroup_quotas_and_fallback_chain(
         ),
     )
     assert settings_mod._available_cpu_count() == 1
+
+
+def test_cgroup_cpu_quota_resolves_proc_self_cgroup_v2_and_v1_hierarchies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_cgroup_cpu_quota_count()`` resolves the process's actual cgroup path
+    from ``/proc/self/cgroup`` across private container namespaces, systemd
+    units, nested hierarchies with tighter parent quotas, and cgroup v1
+    controller paths."""
+    import taskq.settings as settings_mod
+
+    proc_cgroup = tmp_path / "proc_self_cgroup"
+    cgroup_root = tmp_path / "cgroup_fs"
+    cgroup_root.mkdir()
+    monkeypatch.setattr(settings_mod, "_PROC_SELF_CGROUP", proc_cgroup)
+    monkeypatch.setattr(settings_mod, "_CGROUP_FS_ROOT", cgroup_root)
+    monkeypatch.setattr(settings_mod, "_CGROUP_V2_CPU_MAX", cgroup_root / "cpu.max")
+    monkeypatch.setattr(settings_mod, "_CGROUP_V1_QUOTA", cgroup_root / "cpu" / "cpu.cfs_quota_us")
+    monkeypatch.setattr(
+        settings_mod, "_CGROUP_V1_PERIOD", cgroup_root / "cpu" / "cpu.cfs_period_us"
+    )
+
+    # 1. Private container cgroup namespace: 0::/
+    proc_cgroup.write_text("0::/\n", encoding="utf-8")
+    (cgroup_root / "cpu.max").write_text("300000 100000\n", encoding="ascii")
+    assert settings_mod._cgroup_cpu_quota_count() == 3
+
+    # 2. Systemd unit under shared cgroup v2 hierarchy: 0::/system.slice/worker.service
+    (cgroup_root / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    unit_dir = cgroup_root / "system.slice" / "worker.service"
+    unit_dir.mkdir(parents=True)
+    (cgroup_root / "system.slice" / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    (unit_dir / "cpu.max").write_text("200000 100000\n", encoding="ascii")
+    proc_cgroup.write_text("0::/system.slice/worker.service\n", encoding="utf-8")
+    assert settings_mod._cgroup_cpu_quota_count() == 2
+
+    # 3. Nested hierarchy where an ancestor enforces a tighter quota than the leaf.
+    (unit_dir / "cpu.max").write_text("600000 100000\n", encoding="ascii")
+    (cgroup_root / "system.slice" / "cpu.max").write_text("200000 100000\n", encoding="ascii")
+    assert settings_mod._cgroup_cpu_quota_count() == 2
+
+    # Fractional ancestor quota (0.5 CPU) floors to 1.
+    (cgroup_root / "system.slice" / "cpu.max").write_text("50000 100000\n", encoding="ascii")
+    assert settings_mod._cgroup_cpu_quota_count() == 1
+
+    # Uncapped at every ancestor returns None.
+    (unit_dir / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    (cgroup_root / "system.slice" / "cpu.max").write_text("max 100000\n", encoding="ascii")
+    assert settings_mod._cgroup_cpu_quota_count() is None
+
+    # 4. cgroup v1 controller path (cpu,cpuacct) with tighter parent slice quota.
+    v1_slice = cgroup_root / "cpu,cpuacct" / "kubepods" / "burstable"
+    v1_pod = v1_slice / "pod-abc"
+    v1_pod.mkdir(parents=True)
+    (cgroup_root / "cpu,cpuacct" / "cpu.cfs_quota_us").write_text("-1\n", encoding="ascii")
+    (cgroup_root / "cpu,cpuacct" / "cpu.cfs_period_us").write_text("100000\n", encoding="ascii")
+    (v1_slice / "cpu.cfs_quota_us").write_text("200000\n", encoding="ascii")
+    (v1_slice / "cpu.cfs_period_us").write_text("100000\n", encoding="ascii")
+    (v1_pod / "cpu.cfs_quota_us").write_text("400000\n", encoding="ascii")
+    (v1_pod / "cpu.cfs_period_us").write_text("100000\n", encoding="ascii")
+    proc_cgroup.write_text(
+        "5:memory:/kubepods/burstable/pod-abc\n4:cpu,cpuacct:/kubepods/burstable/pod-abc\n",
+        encoding="utf-8",
+    )
+    assert settings_mod._cgroup_cpu_quota_count() == 2
+
+    # cgroup v1 mounted at /sys/fs/cgroup/cpu when controller line lists cpu alone.
+    v1_cpu_unit = cgroup_root / "cpu" / "app.slice" / "worker.service"
+    v1_cpu_unit.mkdir(parents=True)
+    (v1_cpu_unit / "cpu.cfs_quota_us").write_text("300000\n", encoding="ascii")
+    (v1_cpu_unit / "cpu.cfs_period_us").write_text("100000\n", encoding="ascii")
+    proc_cgroup.write_text("3:cpu:/app.slice/worker.service\n", encoding="utf-8")
+    assert settings_mod._cgroup_cpu_quota_count() == 3

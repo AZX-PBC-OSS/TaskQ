@@ -25,10 +25,11 @@ import contextlib
 import errno
 import math
 import os
+import random
 import signal
 import sys
 import time
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -63,7 +64,7 @@ from taskq.obs import (
     set_isolate_pool_source,
 )
 from taskq.obs._redact_exc import mask_credentials
-from taskq.retry import RetryKind, RetryOverride
+from taskq.retry import RetryKind, RetryOverride, apply_jitter
 from taskq.worker._isolate_child import (
     FRAME_HEADER_STRUCT,
     MAX_HEADER_FRAME_BYTES,
@@ -83,6 +84,7 @@ __all__ = [
     "IsolatedPoolSaturatedError",
     "IsolatedPoolUnavailableError",
     "IsolatedProcessPool",
+    "_AcquiredSlot",
     "_PreEncodedResult",
     "verify_isolated_actors_resolvable",
 ]
@@ -94,6 +96,7 @@ _STDERR_FLUSH_WAIT_SECS: Final[float] = 0.2
 _PIPE_CLOSE_WAIT_SECS: Final[float] = 0.5
 _RESPAWN_BACKOFF_INITIAL_SECS: Final[float] = 0.1
 _RESPAWN_BACKOFF_MAX_SECS: Final[float] = 5.0
+_RESPAWN_BACKOFF_JITTER: Final[float] = 0.25
 _RESPAWN_ERROR_ESCALATION_THRESHOLD: Final[int] = 3
 _CLOSE_FALLBACK_REAP_TIMEOUT_SECS: Final[float] = 1.0
 _EOF_GRACE_SLICE_SECS: Final[float] = 0.2
@@ -206,7 +209,17 @@ class _WorkerSlot:
     stderr_ring: _BoundedByteRing = field(default_factory=_BoundedByteRing)
     tasks_completed: int = 0
     consecutive_failures: int = 0
+    last_signal_escalated: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass(slots=True)
+class _AcquiredSlot:
+    """Single-use ownership token for a pre-acquired isolated worker slot."""
+
+    slot: _WorkerSlot
+    claimed: bool = False
+    released: bool = False
 
 
 def verify_isolated_actors_resolvable(
@@ -498,9 +511,11 @@ class IsolatedProcessPool:
         *,
         specs: list[IsolatedActorSpec],
         settings: WorkerSettings,
+        rng: random.Random | None = None,
     ) -> None:
         self._specs = list(specs)
         self._settings = settings
+        self._rng = rng
         self._pool_size = settings.resolved_isolate_pool_size
         self._max_tasks_per_child = settings.isolate_max_tasks_per_child
         self._max_memory_mb = settings.isolate_max_memory_mb
@@ -859,6 +874,7 @@ class IsolatedProcessPool:
         proc = slot.proc
         pgid = slot.pgid
         returncode: int | None = None
+        slot.last_signal_escalated = False
         try:
             await _close_slot_pipes(slot)
             if proc is not None:
@@ -866,6 +882,7 @@ class IsolatedProcessPool:
                     returncode = proc.returncode
                     _send_pgid_signal(pgid, signal.SIGKILL)
                 elif effective_grace <= 0.0:
+                    slot.last_signal_escalated = True
                     _send_pgid_signal(pgid, signal.SIGKILL)
                     returncode = await proc.wait()
                 else:
@@ -883,9 +900,11 @@ class IsolatedProcessPool:
                             try:
                                 returncode = await asyncio.wait_for(proc.wait(), timeout=remaining)
                             except TimeoutError:
+                                slot.last_signal_escalated = True
                                 _send_pgid_signal(pgid, signal.SIGKILL)
                                 returncode = await proc.wait()
                         else:
+                            slot.last_signal_escalated = True
                             _send_pgid_signal(pgid, signal.SIGKILL)
                             returncode = await proc.wait()
                     _send_pgid_signal(pgid, signal.SIGKILL)
@@ -918,14 +937,24 @@ class IsolatedProcessPool:
         )
         self._track_background(task)
 
+    def _respawn_delay_seconds(self, consecutive_failures: int) -> float:
+        """Compute bounded jittered exponential backoff for slot respawns."""
+        exponent = min(max(consecutive_failures - 1, 0), 30)
+        raw = min(
+            _RESPAWN_BACKOFF_INITIAL_SECS * (2.0**exponent),
+            _RESPAWN_BACKOFF_MAX_SECS,
+        )
+        return apply_jitter(
+            timedelta(seconds=raw),
+            _RESPAWN_BACKOFF_JITTER,
+            rng=self._rng,
+        ).total_seconds()
+
     async def _respawn_loop(self, slot: _WorkerSlot, *, with_backoff: bool) -> None:
-        """Respawn *slot* with bounded exponential backoff until healthy or closed."""
+        """Respawn *slot* with bounded jittered exponential backoff until healthy or closed."""
         while not self._is_stopping():
             if with_backoff and slot.consecutive_failures > 0:
-                delay = min(
-                    _RESPAWN_BACKOFF_INITIAL_SECS * (2.0 ** (slot.consecutive_failures - 1)),
-                    _RESPAWN_BACKOFF_MAX_SECS,
-                )
+                delay = self._respawn_delay_seconds(slot.consecutive_failures)
                 await asyncio.sleep(delay)
             if self._is_stopping():
                 slot.state = "closed"
@@ -1060,11 +1089,82 @@ class IsolatedProcessPool:
             record_isolate_slot_wait(time.monotonic() - t0)
             return slot
 
-    async def _kill_and_reap_cancelled_slot(self, slot: _WorkerSlot) -> None:
+    async def _kill_and_reap_cancelled_slot(
+        self,
+        slot: _WorkerSlot,
+        *,
+        job_id: UUID | None = None,
+        actor_name: str | None = None,
+        reason: str = "cancelled",
+    ) -> None:
         """Bounded kill-and-reap for a cancelled/timed-out slot, then async respawn."""
         async with slot.lock:
-            await self._terminate_slot_locked(slot, grace=self._kill_grace, eof_first=False)
+            pid_before = slot.proc.pid if slot.proc is not None else None
+            generation_before = slot.generation
+            returncode = await self._terminate_slot_locked(
+                slot,
+                grace=self._kill_grace,
+                eof_first=False,
+                settle_stderr=True,
+            )
+            raw_tail = slot.stderr_ring.tail_text()
+            signal_escalated = slot.last_signal_escalated
+        stderr_tail = mask_credentials(raw_tail) if raw_tail else ""
+        logger.warning(
+            "isolate-slot-killed",
+            slot_id=slot.slot_id,
+            pid=pid_before,
+            generation=generation_before,
+            returncode=returncode,
+            reason=reason,
+            signal_escalated=signal_escalated,
+            job_id=str(job_id) if job_id is not None else None,
+            actor=actor_name,
+            stderr_tail=stderr_tail,
+        )
         self._schedule_respawn(slot, with_backoff=False)
+
+    @contextlib.asynccontextmanager
+    async def acquire_slot_for_execution(
+        self,
+        *,
+        job_id: UUID,
+        actor_name: str,
+    ) -> AsyncGenerator[_AcquiredSlot, None]:
+        """Acquire a ready slot before the caller's ``start_to_close`` timer begins.
+
+        Waits for an idle slot (bounded by ``isolate_startup_timeout``) and
+        recovers a dead idle child before yielding a single-use
+        :class:`_AcquiredSlot` handle. If execution exits or is cancelled before
+        :meth:`execute` claims the handle, the slot is returned to the pool (or
+        scheduled for respawn) deterministically in ``finally``.
+        """
+        slot = await self._acquire_slot()
+        lease = _AcquiredSlot(slot=slot)
+        try:
+            dead_before_send = (
+                slot.proc is None
+                or slot.proc.returncode is not None
+                or slot.writer is None
+                or slot.writer.is_closing()
+            )
+            if dead_before_send:
+                try:
+                    await self._recover_presend_slot_once(
+                        slot,
+                        job_id=job_id,
+                        actor_name=actor_name,
+                        reason="dead_before_send",
+                        send_state=_SendState(),
+                    )
+                except IsolatedPoolUnavailableError:
+                    lease.claimed = True
+                    raise
+            yield lease
+        finally:
+            if not lease.claimed:
+                lease.released = True
+                self._release_unstarted_slot(slot)
 
     def _release_unstarted_slot(self, slot: _WorkerSlot) -> None:
         """Return an untouched live slot to idle, or schedule respawn if unhealthy."""
@@ -1289,6 +1389,7 @@ class IsolatedProcessPool:
         result_max_bytes: int,
         result_adapter: TypeAdapter[Any] | None = None,
         on_reap_task: Callable[[asyncio.Task[object]], None] | None = None,
+        _lease: _AcquiredSlot | None = None,
     ) -> _PreEncodedResult:
         """Run one isolated sync actor invocation on an available worker slot.
 
@@ -1307,7 +1408,13 @@ class IsolatedProcessPool:
         past the slot-acquire deadline, and raises
         :class:`IsolatedPoolUnavailableError` on unrecoverable pre-send failures.
         """
-        slot = await self._acquire_slot()
+        if _lease is not None:
+            if _lease.released or _lease.claimed:
+                raise IsolatedPoolUnavailableError("isolated slot lease is no longer active")
+            _lease.claimed = True
+            slot = _lease.slot
+        else:
+            slot = await self._acquire_slot()
         send_state = _SendState()
         slot_settled = False
         try:
@@ -1346,7 +1453,12 @@ class IsolatedProcessPool:
         except asyncio.CancelledError:
             if send_state.in_flight:
                 reap_task: asyncio.Task[object] = asyncio.create_task(
-                    self._kill_and_reap_cancelled_slot(slot),
+                    self._kill_and_reap_cancelled_slot(
+                        slot,
+                        job_id=job_id,
+                        actor_name=actor_name,
+                        reason="cancelled",
+                    ),
                     name=f"isolate-reap-slot-{slot.slot_id}",
                 )
                 reap_task.add_done_callback(_log_detached_failure)

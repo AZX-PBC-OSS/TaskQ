@@ -15,8 +15,8 @@ direction.
 import asyncio
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
@@ -83,6 +83,7 @@ from taskq.worker._handlers import (
     _handle_generic_exception,  # pyright: ignore[reportPrivateUsage]  # Why: _handle_generic_exception implements the same exception→retry/fail routing as consume_one_job's inner handlers; dispatch_one_job needs it for di-resolution failures that escape consume_one_job's own try/except.
     _log_terminal_write_failed,  # pyright: ignore[reportPrivateUsage]  # Why: same rationale as _TERMINAL_WRITE_INFRA_EXCEPTIONS above.
 )
+from taskq.worker._isolate import _AcquiredSlot
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry is the dispatch layer's designated writer surface (see register_tracked_actor_handle's contract); no cycle: _watchdog imports nothing from the worker consumer side.
     register_tracked_actor_handle,
 )
@@ -809,6 +810,32 @@ async def dispatch_one_job(
                         passthrough_kwargs=passthrough_kwargs,
                         loop_slot_values=actor_loop_slot_values,
                     ) as resolved:
+                        isolated_slot_lease: _AcquiredSlot | None = None
+                        prepare_execution: (
+                            Callable[[], AbstractAsyncContextManager[object]] | None
+                        ) = None
+                        if actor_ref.isolate:
+                            isolated_pool_for_acquire = deps.isolated_pool
+                            if isolated_pool_for_acquire is None:
+                                raise RuntimeError(
+                                    f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                                    "deps.isolated_pool is None"
+                                )
+
+                            @asynccontextmanager
+                            async def _prepare_isolated_slot() -> AsyncGenerator[None, None]:
+                                nonlocal isolated_slot_lease
+                                async with isolated_pool_for_acquire.acquire_slot_for_execution(
+                                    job_id=job.id,
+                                    actor_name=actor_ref.name,
+                                ) as lease:
+                                    isolated_slot_lease = lease
+                                    try:
+                                        yield
+                                    finally:
+                                        isolated_slot_lease = None
+
+                            prepare_execution = _prepare_isolated_slot
 
                         async def run_actor_with_di(
                             job_row: JobRow,
@@ -843,6 +870,7 @@ async def dispatch_one_job(
                                         else None
                                     ),
                                     on_reap_task=_attach_reap,
+                                    _lease=isolated_slot_lease,
                                 )
                             del job_row
                             actor_kwargs: dict[str, object] = {
@@ -908,6 +936,7 @@ async def dispatch_one_job(
                             error_reporter=error_reporter,
                             fallback_result_ttl=actor_ref.result_ttl,
                             job_log=job_log,
+                            prepare_execution=prepare_execution,
                         )
                         outcome = result
 

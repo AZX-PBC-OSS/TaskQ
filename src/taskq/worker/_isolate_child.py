@@ -155,6 +155,25 @@ def _fit_json_string(value: str, max_encoded_extra_bytes: int) -> str:
     return value[:lo] + suffix
 
 
+def _bound_frame_string_field(
+    frame: dict[str, object],
+    *,
+    field_name: str,
+    max_frame_bytes: int = MAX_HEADER_FRAME_BYTES,
+) -> dict[str, object]:
+    """Guarantee that serializing *frame* fits within *max_frame_bytes* by bounding *field_name*."""
+    if len(_json_dumps(frame)) <= max_frame_bytes:
+        return frame
+    raw = frame.get(field_name)
+    if not isinstance(raw, str):
+        return frame
+    bounded = dict(frame)
+    bounded[field_name] = ""
+    available = max(0, max_frame_bytes - len(_json_dumps(bounded)))
+    bounded[field_name] = _fit_json_string(raw, available)
+    return bounded
+
+
 def _bound_error_frame(
     frame: dict[str, object],
     *,
@@ -667,29 +686,35 @@ def _handle_exec(
         )
     except ReservationUnavailable as exc:
         return (
-            {
-                "op": "control",
-                "slot_id": slot_id,
-                "generation": generation,
-                "request_id": request_id,
-                "kind": "reservation_unavailable",
-                "bucket_name": sanitize_surrogates(exc.bucket_name),
-                "retry_after_seconds": exc.retry_after.total_seconds(),
-                "source": exc.source,
-                "rss_bytes": _current_rss_bytes(),
-            },
+            _bound_frame_string_field(
+                {
+                    "op": "control",
+                    "slot_id": slot_id,
+                    "generation": generation,
+                    "request_id": request_id,
+                    "kind": "reservation_unavailable",
+                    "bucket_name": sanitize_surrogates(exc.bucket_name),
+                    "retry_after_seconds": exc.retry_after.total_seconds(),
+                    "source": exc.source,
+                    "rss_bytes": _current_rss_bytes(),
+                },
+                field_name="bucket_name",
+            ),
             None,
         )
     except asyncio.CancelledError as exc:
         return (
-            {
-                "op": "cancelled",
-                "slot_id": slot_id,
-                "generation": generation,
-                "request_id": request_id,
-                "message": sanitize_surrogates(str(exc)) if exc.args else None,
-                "rss_bytes": _current_rss_bytes(),
-            },
+            _bound_frame_string_field(
+                {
+                    "op": "cancelled",
+                    "slot_id": slot_id,
+                    "generation": generation,
+                    "request_id": request_id,
+                    "message": sanitize_surrogates(str(exc)) if exc.args else None,
+                    "rss_bytes": _current_rss_bytes(),
+                },
+                field_name="message",
+            ),
             None,
         )
     except BaseException as exc:

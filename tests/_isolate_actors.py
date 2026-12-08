@@ -41,6 +41,7 @@ class SpinInput(BaseModel):
     duration_seconds: float
     ignore_sigterm: bool = False
     marker_file: str | None = None
+    stderr_message: str | None = None
 
 
 class SpinOutput(BaseModel):
@@ -217,6 +218,9 @@ def compute_isolated(payload: ComputeInput) -> ComputeOutput:
 def spin_gil_isolated(payload: SpinInput) -> SpinOutput:
     if payload.ignore_sigterm:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if payload.stderr_message:
+        sys.stderr.write(f"{payload.stderr_message}\n")
+        sys.stderr.flush()
     if payload.marker_file:
         tmp_path = f"{payload.marker_file}.tmp.{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -419,6 +423,16 @@ def large_error_isolated(payload: LargeErrorInput) -> None:
 @actor(isolate=True)
 def large_system_exit_isolated(payload: LargeErrorInput) -> None:
     raise SystemExit(payload.message)
+
+
+@actor(isolate=True)
+def large_cancelled_isolated(payload: LargeErrorInput) -> None:
+    raise asyncio.CancelledError(payload.message)
+
+
+@actor(isolate=True)
+def large_reservation_isolated(payload: LargeErrorInput) -> None:
+    raise ReservationUnavailable(payload.message, timedelta(seconds=5), source="reservation")
 
 
 @actor(

@@ -535,6 +535,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "migrate-status-invalid-index-check-failed",
         # Isolated sync-actor pool anomalies.
         "isolated-worker-crashed",
+        "isolate-slot-killed",
         "isolated-worker-respawn-failed",
         "isolated-worker-recycle-respawn-failed",
         "isolated-slot-acquire-timeout",

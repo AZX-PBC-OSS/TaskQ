@@ -1515,43 +1515,130 @@ class TaskQSettings(DotEnvConfig):
         return tuple(dsn for dsn in (self.pg_dsn_direct, self.pg_dsn_pooled) if dsn is not None)
 
 
-_CGROUP_V2_CPU_MAX: Final[Path] = Path("/sys/fs/cgroup/cpu.max")
-_CGROUP_V1_QUOTA: Final[Path] = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-_CGROUP_V1_PERIOD: Final[Path] = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+_PROC_SELF_CGROUP: Final[Path] = Path("/proc/self/cgroup")
+_CGROUP_FS_ROOT: Final[Path] = Path("/sys/fs/cgroup")
+_CGROUP_V2_CPU_MAX: Final[Path] = _CGROUP_FS_ROOT / "cpu.max"
+_CGROUP_V1_QUOTA: Final[Path] = _CGROUP_FS_ROOT / "cpu" / "cpu.cfs_quota_us"
+_CGROUP_V1_PERIOD: Final[Path] = _CGROUP_FS_ROOT / "cpu" / "cpu.cfs_period_us"
 
 
-def _cgroup_cpu_quota_count() -> int | None:
-    """Return the floored Linux cgroup CPU quota (``>= 1``), or ``None`` if uncapped/absent.
-
-    Checks cgroup v2 (``/sys/fs/cgroup/cpu.max``) first, then cgroup v1
-    (``cpu.cfs_quota_us`` / ``cpu.cfs_period_us``). Uses ``max(1, quota // period)``
-    so fractional-CPU containers (e.g. 0.5-1.5 vCPU) do not over-provision
-    pre-warmed interpreter pools.
-    """
+def _read_cgroup_v2_cpu_max(cpu_max_path: Path) -> int | None:
+    """Parse a cgroup v2 ``cpu.max`` file into a floored CPU count (``>= 1``), or ``None``."""
     try:
-        v2_parts = _CGROUP_V2_CPU_MAX.read_text(encoding="ascii").strip().split()
+        parts = cpu_max_path.read_text(encoding="ascii").strip().split()
     except OSError:
-        v2_parts = []
-    if len(v2_parts) >= 2:
-        if v2_parts[0] == "max":
-            return None
-        try:
-            quota = int(v2_parts[0])
-            period = int(v2_parts[1])
-        except ValueError:
-            pass
-        else:
-            if quota > 0 and period > 0:
-                return max(1, quota // period)
-
+        return None
+    if len(parts) < 2 or parts[0] == "max":
+        return None
     try:
-        quota = int(_CGROUP_V1_QUOTA.read_text(encoding="ascii").strip())
-        period = int(_CGROUP_V1_PERIOD.read_text(encoding="ascii").strip())
+        quota = int(parts[0])
+        period = int(parts[1])
+    except ValueError:
+        return None
+    if quota > 0 and period > 0:
+        return max(1, quota // period)
+    return None
+
+
+def _read_cgroup_v1_quota(quota_path: Path, period_path: Path) -> int | None:
+    """Parse cgroup v1 ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us`` into ``>= 1``, or ``None``."""
+    try:
+        quota = int(quota_path.read_text(encoding="ascii").strip())
+        period = int(period_path.read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return None
     if quota > 0 and period > 0:
         return max(1, quota // period)
     return None
+
+
+def _cgroup_ancestor_dirs(root: Path, relpath: str) -> list[Path]:
+    """Return directories from ``root / relpath`` up to ``root`` (inclusive)."""
+    parts = [part for part in relpath.strip().split("/") if part and part != "."]
+    if any(part == ".." for part in parts):
+        return [root]
+    dirs: list[Path] = []
+    cur = root.joinpath(*parts) if parts else root
+    while True:
+        dirs.append(cur)
+        if cur == root:
+            break
+        cur = cur.parent
+    return dirs
+
+
+def _cgroup_cpu_quota_count() -> int | None:
+    """Return the tightest floored Linux cgroup CPU quota (``>= 1``), or ``None`` if uncapped/absent.
+
+    Resolves this process's actual cgroup hierarchy path from
+    ``/proc/self/cgroup`` when readable:
+
+    - cgroup v2 unified hierarchy (``0::<relpath>``): walks from
+      ``/sys/fs/cgroup/<relpath>`` up to ``/sys/fs/cgroup`` and returns the
+      minimum finite ``max(1, quota // period)`` across all ancestors.
+    - cgroup v1 ``cpu`` controller (``<id>:<controllers>:<relpath>`` where
+      ``cpu`` is in *controllers*): walks from ``<controller_root>/<relpath>``
+      up to ``<controller_root>`` (``/sys/fs/cgroup/<controllers>``,
+      ``/sys/fs/cgroup/cpu``, or ``/sys/fs/cgroup/cpu,cpuacct``) and returns
+      the minimum finite ``max(1, quota // period)`` across all ancestors.
+
+    Falls back to root cgroup v2 / v1 files when ``/proc/self/cgroup`` is
+    absent or unreadable. Uses ``max(1, quota // period)`` so fractional-CPU
+    containers (e.g. 0.5-1.5 vCPU) do not over-provision pre-warmed
+    interpreter pools.
+    """
+    try:
+        cgroup_text = _PROC_SELF_CGROUP.read_text(encoding="utf-8")
+    except OSError:
+        cgroup_text = None
+
+    if cgroup_text is not None:
+        v2_relpath: str | None = None
+        v1_cpu_entries: list[tuple[str, str]] = []
+        for raw_line in cgroup_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            fields = line.split(":", 2)
+            if len(fields) != 3:
+                continue
+            hier_id, controllers, relpath = fields
+            if hier_id == "0" and controllers == "":
+                v2_relpath = relpath
+            elif "cpu" in controllers.split(","):
+                v1_cpu_entries.append((controllers, relpath))
+
+        best: int | None = None
+        if v2_relpath is not None:
+            for directory in _cgroup_ancestor_dirs(_CGROUP_FS_ROOT, v2_relpath):
+                quota_cpus = _read_cgroup_v2_cpu_max(directory / "cpu.max")
+                if quota_cpus is not None:
+                    best = quota_cpus if best is None else min(best, quota_cpus)
+            if best is not None:
+                return best
+
+        for controllers, relpath in v1_cpu_entries:
+            candidate_roots: list[Path] = []
+            for mount_name in (controllers, "cpu", "cpu,cpuacct"):
+                candidate = _CGROUP_FS_ROOT / mount_name
+                if candidate not in candidate_roots and candidate.is_dir():
+                    candidate_roots.append(candidate)
+            for ctrl_root in candidate_roots:
+                for directory in _cgroup_ancestor_dirs(ctrl_root, relpath):
+                    quota_cpus = _read_cgroup_v1_quota(
+                        directory / "cpu.cfs_quota_us",
+                        directory / "cpu.cfs_period_us",
+                    )
+                    if quota_cpus is not None:
+                        best = quota_cpus if best is None else min(best, quota_cpus)
+                if best is not None:
+                    return best
+        return None
+
+    v2_root = _read_cgroup_v2_cpu_max(_CGROUP_V2_CPU_MAX)
+    if v2_root is not None:
+        return v2_root
+    return _read_cgroup_v1_quota(_CGROUP_V1_QUOTA, _CGROUP_V1_PERIOD)
 
 
 def _available_cpu_count() -> int:
@@ -3419,7 +3506,10 @@ class WorkerSettings(TaskQSettings):
         description=(
             "TASKQ_ISOLATE_STARTUP_TIMEOUT (seconds). Deadline for an isolated "
             "worker child process to spawn, preload actor modules, verify "
-            "declarations, and complete its init/ready handshake."
+            "declarations, and complete its init/ready handshake, and for "
+            "pre-execution slot acquisition when waiting for a busy warm-pool "
+            "slot (running outside start_to_close so saturation releases "
+            "unstarted jobs and refunds attempts instead of timing out)."
         ),
     )
     isolate_kill_grace: float = Field(
@@ -4024,6 +4114,18 @@ class WorkerSettings(TaskQSettings):
             self.worst_case_shutdown_seconds_for(has_isolated_actors=has_isolated_actors)
             <= self.termination_grace_period
         )
+
+    @property
+    def shutdown_budget_is_sufficient(self) -> bool:
+        """Whether ``termination_grace_period`` covers the base (non-isolated) worst case.
+
+        Delegates to :meth:`shutdown_budget_is_sufficient_for` with
+        ``has_isolated_actors=False`` for backward compatibility. Callers whose
+        worker registry includes ``@actor(isolate=True)`` actors should call
+        ``shutdown_budget_is_sufficient_for(has_isolated_actors=True)`` so the
+        isolated process-pool teardown envelope is included.
+        """
+        return self.shutdown_budget_is_sufficient_for(has_isolated_actors=False)
 
 
 #: ``WorkerSettings`` field names excluding the worker-dispatch-only per-queue

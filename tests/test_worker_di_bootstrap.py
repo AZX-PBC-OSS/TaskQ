@@ -48,6 +48,7 @@ from taskq.worker.deps import WorkerDeps
 from taskq.worker.health import HealthTcpBindError
 from taskq.worker.run import _main
 from tests._di_scopes import bootstrap_scopes, make_scopes
+from tests._isolate_helpers import pid_is_gone as _pid_is_gone
 from tests.conftest import _FakePool
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -2247,18 +2248,6 @@ async def test_open_worker_deps_redis_url_without_extra_raises_install_hint(
 
 
 # ── Isolated sync-actor pool bootstrap & cancellation-safe teardown ──
-
-
-def _pid_is_gone(pid: int) -> bool:
-    import os
-
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    return False
 
 
 @contextlib.asynccontextmanager

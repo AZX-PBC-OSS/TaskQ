@@ -1605,10 +1605,12 @@ def _emit_startup_warnings(
     # that fall short or for workers registering @actor(isolate=True) whose
     # concurrent isolated-pool teardown pushes the default model past 90s
     # (91s at the default 2s isolate_kill_grace).
-    worst_case = settings.worst_case_shutdown_seconds_for(
+    if not settings.shutdown_budget_is_sufficient_for(
         has_isolated_actors=has_isolated_actors,
-    )
-    if worst_case > settings.termination_grace_period:
+    ):
+        worst_case = settings.worst_case_shutdown_seconds_for(
+            has_isolated_actors=has_isolated_actors,
+        )
         isolated_close = (
             isolated_pool_close_timeout(settings.isolate_kill_grace) if has_isolated_actors else 0.0
         )

@@ -1252,6 +1252,7 @@ async def consume_one_job(
     error_reporter: ErrorReporter | None = None,
     fallback_result_ttl: timedelta | None = None,
     job_log: structlog.stdlib.BoundLogger | None = None,
+    prepare_execution: Callable[[], contextlib.AbstractAsyncContextManager[object]] | None = None,
 ) -> AttemptOutcome:
     """Run one job's full  try/except sequence.
 
@@ -1589,6 +1590,7 @@ async def consume_one_job(
         # re-raise to the terminal handler below so the traceback is rendered
         # and scrubbed once, not once per sink.
         attempt_text: ExceptionText | None = None
+        pool_release_exc: IsolatedPoolSaturatedError | IsolatedPoolUnavailableError
         try:
             with safe_start_span(
                 f"attempt.{job.attempt}",
@@ -1645,6 +1647,7 @@ async def consume_one_job(
                             settings=_effective_settings,
                             worker_pool=_effective_pool,
                             fallback_result_ttl=fallback_result_ttl,
+                            prepare_execution=prepare_execution,
                         )
                         if _auto_outcome == "succeeded":
                             consumer_span.add_event(
@@ -1653,6 +1656,20 @@ async def consume_one_job(
                             )
                             log_state_change(ctx.log, from_state="running", to_state="succeeded")
                         return _auto_outcome
+                except (IsolatedPoolSaturatedError, IsolatedPoolUnavailableError) as pool_exc:
+                    # Expected pre-start capacity release: the isolated actor
+                    # never started, so record truthful non-ERROR span
+                    # attributes and absorb the exception before exiting
+                    # safe_start_span (which marks escaped exceptions ERROR).
+                    if attempt_span.is_recording():
+                        release_reason = (
+                            "isolate-pool-saturated"
+                            if isinstance(pool_exc, IsolatedPoolSaturatedError)
+                            else "isolate-pool-unavailable"
+                        )
+                        attempt_span.set_attribute("taskq.attempt.outcome", "released")
+                        attempt_span.set_attribute("taskq.release_reason", release_reason)
+                    pool_release_exc = pool_exc
                 except Exception as exc:
                     # Recorded here rather than by safe_start_span's fallback
                     # (which renders afresh) so the handler can share the text.
@@ -1678,6 +1695,59 @@ async def consume_one_job(
                             attempt_text = render_exception(exc)
                         record_exception_text(attempt_span, attempt_text)
                     raise
+
+            # Every normal or error path inside the attempt span returns or
+            # re-raises; reaching here means pool_release_exc was captured above
+            # as an expected pre-start capacity/unavailability release.
+            is_saturated = isinstance(pool_release_exc, IsolatedPoolSaturatedError)
+            event_prefix = "isolate-pool-saturated" if is_saturated else "isolate-pool-unavailable"
+            kind_prefix = event_prefix.replace("-", "_")
+            job_log.warning(
+                f"{event_prefix}-release",
+                kind=f"{kind_prefix}_release",
+                job_id=str(job.id),
+                actor=job.actor,
+                error=str(pool_release_exc),
+            )
+            release_outcome = await shield_until_complete(
+                _release_unstarted_row(
+                    backend,
+                    job,
+                    worker_id,
+                    event_prefix=event_prefix,
+                    snooze_for=timedelta(seconds=5),
+                    metadata_update={"released_reason": event_prefix},
+                    log=job_log,
+                    redis_client=_effective_redis,
+                    settings=_effective_settings,
+                    progress_buffers=_progress_buffers,
+                    disowned_jobs=_disowned_jobs,
+                    release_failed_event=f"{event_prefix}-release-failed",
+                    cancel_failed_event="cancel-fenced-release-failed",
+                    noop_event=f"{event_prefix}-release-noop",
+                    noop_kind=f"{kind_prefix}_release_noop",
+                    released_event=f"{event_prefix}-released",
+                    released_kind=f"{kind_prefix}_released",
+                    outcome="released",
+                )
+            )
+            if release_outcome == "failed":
+                await _report_snooze_deadline_exceeded(
+                    backend=backend,
+                    job=job,
+                    span=consumer_span,
+                    log=job_log,
+                    actor_config=actor_config,
+                    error_reporter=error_reporter,
+                )
+                return "failed"
+            if release_outcome == "cancelled":
+                return "cancelled"
+            if release_outcome == "scheduled":
+                return "scheduled"
+            # "noop" (fenced out) or None (write failed and row disowned):
+            # never report an unlanded release as "scheduled".
+            return "noop"
 
         except asyncio.CancelledError:
             if _completion is _OK:
@@ -1930,61 +2000,6 @@ async def consume_one_job(
             # error as the actor's failure).
             _disown_job(_disowned_jobs, job)
             return "failed"
-
-        except (IsolatedPoolSaturatedError, IsolatedPoolUnavailableError) as pool_exc:
-            # Pre-send pool saturation or infrastructure unavailability: the
-            # isolated actor body never ran, so release the row via the
-            # unstarted release path (refunding the claim's attempt increment
-            # without incrementing snooze_count or rate_limit_blocked_count).
-            is_saturated = isinstance(pool_exc, IsolatedPoolSaturatedError)
-            event_prefix = "isolate-pool-saturated" if is_saturated else "isolate-pool-unavailable"
-            kind_prefix = event_prefix.replace("-", "_")
-            job_log.warning(
-                f"{event_prefix}-release",
-                kind=f"{kind_prefix}_release",
-                job_id=str(job.id),
-                actor=job.actor,
-                error=str(pool_exc),
-            )
-            release_outcome = await shield_until_complete(
-                _release_unstarted_row(
-                    backend,
-                    job,
-                    worker_id,
-                    event_prefix=event_prefix,
-                    snooze_for=timedelta(seconds=5),
-                    metadata_update={"released_reason": event_prefix},
-                    log=job_log,
-                    redis_client=_effective_redis,
-                    settings=_effective_settings,
-                    progress_buffers=_progress_buffers,
-                    disowned_jobs=_disowned_jobs,
-                    release_failed_event=f"{event_prefix}-release-failed",
-                    cancel_failed_event="cancel-fenced-release-failed",
-                    noop_event=f"{event_prefix}-release-noop",
-                    noop_kind=f"{kind_prefix}_release_noop",
-                    released_event=f"{event_prefix}-released",
-                    released_kind=f"{kind_prefix}_released",
-                    outcome="released",
-                )
-            )
-            if release_outcome == "failed":
-                await _report_snooze_deadline_exceeded(
-                    backend=backend,
-                    job=job,
-                    span=consumer_span,
-                    log=job_log,
-                    actor_config=actor_config,
-                    error_reporter=error_reporter,
-                )
-                return "failed"
-            if release_outcome == "cancelled":
-                return "cancelled"
-            if release_outcome == "scheduled":
-                return "scheduled"
-            # "noop" (fenced out) or None (write failed and row disowned): never
-            # report an unlanded release as "scheduled".
-            return "noop"
 
         except (
             TimeoutError,
@@ -2860,6 +2875,7 @@ async def _consume_autonomous(
     settings: WorkerSettings | None = None,
     worker_pool: asyncpg.Pool | None = None,
     fallback_result_ttl: timedelta | None = None,
+    prepare_execution: Callable[[], contextlib.AbstractAsyncContextManager[object]] | None = None,
 ) -> AttemptOutcome:
     """Autonomous success path, no LOOP-scope connection.
 
@@ -2882,7 +2898,11 @@ async def _consume_autonomous(
         worker_pool if worker_pool is not None else (deps.worker_pool if deps is not None else None)
     )
 
-    result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
+    if prepare_execution is not None:
+        async with prepare_execution():
+            result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
+    else:
+        result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
 
     # Why no cancel-phase check between the actor's return and the success
     # write: the actor returned a value, so the attempt's outcome is

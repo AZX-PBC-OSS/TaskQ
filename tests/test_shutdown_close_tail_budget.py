@@ -92,11 +92,13 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
     # ...and covers the base worst case (30 + 10 + 42 + 5 = 87.0) with 3s margin.
     assert s.worst_case_shutdown_seconds == 87.0
+    assert s.shutdown_budget_is_sufficient is True
     assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
     # Declaration-aware isolated worker budget at default 2s kill grace: 87 + 4 = 91.0.
     assert s.worst_case_shutdown_seconds_for(has_isolated_actors=True) == 91.0
     assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
     raised = _settings(TASKQ_TERMINATION_GRACE_PERIOD="91")
+    assert raised.shutdown_budget_is_sufficient is True
     assert raised.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is True
 
 
@@ -471,5 +473,6 @@ def test_worst_case_shutdown_models_cancellation_cleanup_tail() -> None:
         + PUBLISH_DRAIN_TIMEOUT_SECS
     )
     assert s.worst_case_shutdown_seconds >= base_without_cancellation_cleanup + cleanup_budget
+    assert s.shutdown_budget_is_sufficient is True
     assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
     assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
