@@ -25,7 +25,6 @@ from pathlib import Path
 
 import pytest
 from benchmarks.example_image_spec import example_image_spec
-from containerspec import DockerTarget
 
 from taskq.testing._shared_containers import skip_test_without_docker
 
@@ -99,6 +98,8 @@ def test_example_image_spec_runtime_contract() -> None:
     assert docker_bin is not None, "docker CLI not found on PATH"
 
     sweep_stale_e2e_images()
+    from containerspec import DockerTarget
+
     target_repo = example_e2e_image_target(os.getpid())
     built = asyncio.run(example_image_spec(_REPO_ROOT).build(DockerTarget(target_repo)))
     try:
