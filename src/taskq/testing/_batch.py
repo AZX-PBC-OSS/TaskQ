@@ -258,7 +258,6 @@ async def _enqueue_batch_atomic(
     items: Iterable[EnqueueArgs],
     *,
     batch_id: UUID,
-    queue: str,
     batch_row: BatchRow | None,
     finalizer_args: EnqueueArgs | None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -273,9 +272,8 @@ async def _enqueue_batch_atomic(
     in-memory pieces - chunk inserts through the shared bulk tier and the
     ``_create_batch`` row write - plus the compensating rollback the mirror
     uses in place of SQL transaction rollback. *connection* is accepted for
-    protocol parity; the mirror owns no connections. *queue* is too: the
-    batch row is written with its own ``batch_row.queue``, the same column
-    the PG arm reads.
+    protocol parity; the mirror owns no connections and does not simulate
+    caller-transaction rollback joins.
     """
     # The call-wide rollback record every chunk appends to: the atomic
     # contract is the whole call's, not one chunk's.

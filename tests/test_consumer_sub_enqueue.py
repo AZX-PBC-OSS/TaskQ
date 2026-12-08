@@ -130,7 +130,6 @@ class _FakeBackend(FakeBackend):
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         connection: object = None,

@@ -895,6 +895,7 @@ class JobsClient:
             resolved_batch_id,
             parent_id=parent_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
+            item_index_base=0,
         )
 
         queue = items[0].actor_ref.queue
@@ -907,6 +908,7 @@ class JobsClient:
                 finalizer,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=parent_id,
+                item_index=len(items),
             )
 
         # Build BatchRow when failure_policy or finalizer is set (the class law:
@@ -953,22 +955,22 @@ class JobsClient:
                 # ref's own assignment is what the row is written to.
                 self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
         if finalizer is not None:
-            # The finalizer rides the same strict verdict as the items: the
-            # per-item loop above iterates items only, and the finalizer's
-            # args write through the atomic arm below, so without this the
-            # finalizer was the strict bypass — the exact orphan class
-            # strict exists to kill (its row stored on an unregistered
-            # queue, no refusal, no note). The snapshot is warm here — the
-            # awaited cap resolution in the loop spent the one refresh — so
-            # the verdict is a pure snapshot lookup, zero extra I/O.
-            self._capacity_cache.maybe_warn_unserved_queue(
-                finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
-            )
+            # Resolve the finalizer actor's effective cap and unserved-queue
+            # verdict alongside the members so an operator-stored max_pending
+            # override and strict queue checks apply to the finalizer too.
+            fin_ref = finalizer.actor_ref
+            if fin_ref.name not in effective_mp:
+                effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
+                    fin_ref.name, fin_ref.max_pending
+                )
+                self._capacity_cache.maybe_warn_unserved_queue(fin_ref.queue, actor=fin_ref.name)
 
         # Stamp the resolved caps onto the already-built args: build-before-
         # resolve keeps invalid input from paying a backend read, and the one
         # shared helper keeps the mapping rule in a single place.
         args_list = apply_max_pending_overrides(args_list, effective_mp)
+        if finalizer_args is not None:
+            finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
 
         finalizer_row: JobRow | None = None
         if has_batch_extras:
@@ -982,7 +984,6 @@ class JobsClient:
                 all_rows = await self._backend.enqueue_batch_atomic(
                     args_list,
                     batch_id=resolved_batch_id,
-                    queue=queue,
                     batch_row=batch_row,
                     finalizer_args=finalizer_args,
                     connection=connection,
@@ -1080,15 +1081,12 @@ class JobsClient:
         ``idempotency_key``s (a retry deduplicates against the committed
         rows) or by resuming from the point of failure.
 
-        **Failure-policy counting limitation (streaming managed batches):**
-        a streaming managed batch's final size is unknown until the
-        iterable drains, so the ``batches`` row is written after the member
-        chunks (a sized managed batch in :meth:`enqueue_batch` writes it
-        first). A child job that reaches a terminal state before the row
-        exists is not counted toward ``failure_policy``:
-        ``increment_batch_failures`` finds no row and returns
-        ``(0, None, 0)``. This applies to every connection mode of the
-        streaming shape; a sized :meth:`enqueue_batch` is unaffected.
+        **Write order (streaming managed batches):** a streaming managed
+        batch's final size is unknown until the iterable drains, so the
+        ``batches`` row is written after the member chunks (a sized
+        managed batch in :meth:`enqueue_batch` writes it first). Because
+        the entire unit runs inside one atomic transaction, members and
+        the batch row become externally visible together on commit.
 
         **max_pending:** the atomic path (``failure_policy``/``finalizer``)
         resolves each actor's *effective* caps at call entry
@@ -1281,15 +1279,19 @@ class JobsClient:
             )
             self._capacity_cache.maybe_warn_unserved_queue(first_ref.queue, actor=first_ref.name)
             if finalizer is not None:
-                # The finalizer rides the same strict verdict (the
-                # per-item verdicts run inside the sync generator, which
-                # never sees the finalizer — its args ride the atomic
-                # call below). The snapshot is warm here — the awaited
-                # resolution above spent the one refresh — so the verdict
-                # is a pure snapshot lookup, zero extra I/O.
-                self._capacity_cache.maybe_warn_unserved_queue(
-                    finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
-                )
+                # Resolve the finalizer actor's effective cap and unserved-queue
+                # verdict before the atomic transaction starts (the sync
+                # generator never sees the finalizer).
+                fin_ref = finalizer.actor_ref
+                if fin_ref.name not in effective_mp:
+                    effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
+                        fin_ref.name, fin_ref.max_pending
+                    )
+                    self._capacity_cache.maybe_warn_unserved_queue(
+                        fin_ref.queue, actor=fin_ref.name
+                    )
+                if finalizer_args is not None:
+                    finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
             # The guard spans the whole atomic unit: its internal writes share
             # one connection and must not collide. With no connection the
             # guard is a no-op; with a caller's, the backend joins its
@@ -1299,7 +1301,6 @@ class JobsClient:
                 all_rows = await self._backend.enqueue_batch_atomic(
                     _lazy_args(_chain()),
                     batch_id=resolved_batch_id,
-                    queue=queue,
                     batch_row=batch_row,
                     finalizer_args=finalizer_args,
                     chunk_size=chunk_size,
@@ -1569,6 +1570,7 @@ class JobsClient:
             resolved_batch_id,
             parent_id=current_parent_id(),
             idempotency_max_bytes=self._idempotency_max_bytes,
+            item_index_base=0,
         )
 
         # Resolve the effective cap per actor, the same resolution and

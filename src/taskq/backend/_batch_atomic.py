@@ -9,8 +9,8 @@ each backend supplies two callbacks for the parts that genuinely differ
 (SQL statements vs in-memory storage, and their own rollback envelope), so
 the ordering rules cannot drift between the two production paths.
 
-Deliberately imports only the standard library and
-:mod:`taskq.backend._protocol`: importing ``taskq.backend._batch_sql`` here
+Deliberately imports only the standard library, :mod:`taskq.backend._protocol`,
+and :mod:`taskq.constants`: importing ``taskq.backend._batch_sql`` here
 would pull in ``asyncpg`` and break the driver-free testing boundary
 (``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``).
 """

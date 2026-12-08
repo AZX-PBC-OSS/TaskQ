@@ -215,8 +215,10 @@ class TestTU8PayloadValidationFailure:
         bad_item = EnqueueItem(actor_ref=_test_actor, payload=_BadPayload())
         items = [_make_item(0), bad_item, _make_item(2)]
 
-        with pytest.raises(PayloadValidationError):
+        with pytest.raises(PayloadValidationError, match=r"for item 1") as exc_info:
             await client.enqueue_batch_fast(items)
+
+        assert exc_info.value.item_index == 1
 
     async def test_no_rows_inserted_when_batch_fails(self) -> None:
         backend = _make_backend()

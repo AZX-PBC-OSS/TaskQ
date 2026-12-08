@@ -614,15 +614,50 @@ def _pydantic_validation_summary(exc: ValidationError) -> str:
     return "\n".join(lines)
 
 
-def _safe_qualname(cls: type[BaseException]) -> str:
-    """Render *cls*'s qualname safely (a metaclass may raise or return a non-str)."""
+class _SanitizedExceptionView(BaseException):
+    """Input-free exception stand-in handed to ``traceback.TracebackException``.
+
+    Carries a pre-rendered safe message and the original exception's
+    ``__notes__`` without chain links so ``TracebackException`` captures the
+    exact class name, notes, and formatting rules without calling ``str()`` on
+    a raw ``pydantic.ValidationError``.
+    """
+
+    def __init__(self, message: str, notes: object) -> None:
+        super().__init__(message)
+        self._sanitized_message = message
+        if notes is not None:
+            self.__notes__ = notes  # type: ignore[assignment]  # Why: mirrors CPython's untyped __notes__ attribute so TracebackException renders or guards it identically.
+
+    def __str__(self) -> str:
+        return self._sanitized_message
+
+
+def _safe_notes(exc: BaseException) -> object:
+    """Read ``exc.__notes__`` without letting a hostile getter raise."""
     try:
-        name = cls.__qualname__
-    except BaseException:
-        return "<exception type name failed>"
-    if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a metaclass can return a non-str from __qualname__ at runtime; the static type cannot see that.
-        return "<exception type name failed>"
-    return sanitize_surrogates(name)
+        return getattr(exc, "__notes__", None)
+    except BaseException as err:
+        return [f"Ignored error getting __notes__: {safe_repr(err)}"]
+
+
+def _sanitized_validation_message(exc: BaseException) -> str | None:
+    """Return an input-free message for validation errors, or ``None`` otherwise."""
+    from pydantic import ValidationError
+
+    from taskq.exceptions import PayloadValidationError
+
+    if isinstance(exc, ValidationError):
+        return _pydantic_validation_summary(exc)
+    if isinstance(exc, PayloadValidationError):
+        errors = exc.validation_errors
+        if not errors and isinstance(exc.__cause__, ValidationError):
+            errors = exc.__cause__.errors(include_url=False, include_input=False)
+        diag_lines = _validation_diagnostic_lines(errors)
+        if diag_lines:
+            return "\n".join([safe_str(exc), *diag_lines])
+        return safe_str(exc)
+    return None
 
 
 def _chain_reaches_validation_error(exc: BaseException) -> bool:
@@ -630,8 +665,8 @@ def _chain_reaches_validation_error(exc: BaseException) -> bool:
 
     Walks ``__cause__``, ``__context__`` (respecting ``__suppress_context__``)
     and ``BaseExceptionGroup.exceptions`` with cycle detection, so the fast
-    path below is only skipped when the sanitizing walker would actually
-    change anything.
+    path below is only skipped when sanitization would actually change the
+    rendered output.
     """
     from pydantic import ValidationError
 
@@ -655,99 +690,89 @@ def _chain_reaches_validation_error(exc: BaseException) -> bool:
     return False
 
 
-def _append_frames(tb: TracebackType | None, parts: list[str]) -> None:
-    """Append *tb*'s frames, if any, under CPython's traceback header."""
-    if tb is None:
-        return
-    frames = "".join(traceback.format_tb(tb))
-    if frames:
-        parts.append("Traceback (most recent call last):\n")
-        parts.append(frames)
-
-
-def _append_exception_block(
-    cls: type[BaseException],
+def _replace_if_validation_node(
+    te: traceback.TracebackException,
     exc: BaseException,
-    tb: TracebackType | None,
-    parts: list[str],
-    seen: set[int],
-) -> None:
-    """Append one exception's frames and an input-free final line."""
-    from pydantic import ValidationError
+    *,
+    exc_cls: type[BaseException],
+) -> traceback.TracebackException:
+    """Replace *te* with an input-free ``TracebackException`` when *exc* is a validation error.
 
-    from taskq.exceptions import PayloadValidationError
-
-    if isinstance(exc, BaseExceptionGroup):
-        _append_exception_group(cast("BaseExceptionGroup[BaseException]", exc), tb, parts, seen)
-    elif isinstance(exc, ValidationError):
-        _append_frames(tb, parts)
-        parts.append(f"{_safe_qualname(cls)}: {_pydantic_validation_summary(exc)}\n")
-    elif isinstance(exc, PayloadValidationError):
-        _append_frames(tb, parts)
-        parts.append(f"{_safe_qualname(cls)}: {safe_str(exc)}\n")
-        errors = exc.validation_errors
-        if not errors and isinstance(exc.__cause__, ValidationError):
-            errors = exc.__cause__.errors(include_url=False, include_input=False)
-        for line in _validation_diagnostic_lines(errors):
-            parts.append(f"{line}\n")
-    else:
-        parts.append("".join(traceback.format_exception(type(exc), exc, tb, chain=False)))
-
-
-def _append_exception_group(
-    exc: BaseExceptionGroup[BaseException],
-    tb: TracebackType | None,
-    parts: list[str],
-    seen: set[int],
-) -> None:
-    """Render an exception group and each child chain, sanitized.
-
-    ``str(group)`` is its message plus the sub-exception count and never
-    renders a child repr, so the header is safe; the children are walked
-    individually because CPython's own group formatter would print their raw
-    ``str()`` (including a nested validation error's ``input_value``).
+    Uses only public ``traceback.TracebackException`` APIs and chain attributes
+    (``stack``, ``__cause__``, ``__context__``, ``__suppress_context__``,
+    ``exceptions``) so CPython's ``__notes__``, repeated-member handling,
+    ``max_group_width``, and ``max_group_depth`` semantics apply unchanged.
     """
-    _append_frames(tb, parts)
-    parts.append(f"{_safe_qualname(type(exc))}: {safe_str(exc)}\n")
-    for child in exc.exceptions:
-        child_parts: list[str] = []
-        _append_exception_chain(type(child), child, child.__traceback__, child_parts, seen)
-        parts.append("  +---------------- sub-exception ----------------\n")
-        for line in "".join(child_parts).splitlines(keepends=True):
-            parts.append(f"  | {line}")
-    parts.append("  +----------------------------------------------\n")
-
-
-def _append_exception_chain(
-    cls: type[BaseException],
-    exc: BaseException,
-    tb: TracebackType | None,
-    parts: list[str],
-    seen: set[int],
-) -> None:
-    """Render *exc* and its cause/context chain, innermost first, sanitized."""
     from pydantic import ValidationError
 
     from taskq.exceptions import PayloadValidationError
 
-    if id(exc) in seen:
-        return
-    seen.add(id(exc))
+    message = _sanitized_validation_message(exc)
+    if message is None:
+        return te
 
-    inner: BaseException | None = exc.__cause__
-    connector = "\nThe above exception was the direct cause of the following exception:\n\n"
-    if inner is None and exc.__context__ is not None and not exc.__suppress_context__:
-        inner = exc.__context__
-        connector = "\nDuring handling of the above exception, another exception occurred:\n\n"
+    view = _SanitizedExceptionView(message, _safe_notes(exc))
+    sanitized = traceback.TracebackException(exc_cls, view, None, compact=True)
+    sanitized.stack = te.stack
+    sanitized.__cause__ = te.__cause__
+    sanitized.__context__ = te.__context__
+    sanitized.__suppress_context__ = te.__suppress_context__
+    sanitized.exceptions = te.exceptions
+
     # A PayloadValidationError already summarizes its direct pydantic cause in
-    # its own block; descending would print the same failure twice. Any
-    # non-validation cause/context still renders through the recursion.
-    if isinstance(exc, PayloadValidationError) and isinstance(inner, ValidationError):
-        inner = None
-    if inner is not None and id(inner) not in seen:
-        _append_exception_chain(type(inner), inner, inner.__traceback__, parts, seen)
-        parts.append(connector)
-    _append_exception_block(cls, exc, tb, parts, seen)
+    # its own block; suppress that direct cause unless it carries notes or a
+    # deeper chain (intentionally omitting the raw validation call site's
+    # frames to avoid duplicate failure text).
+    if (
+        isinstance(exc, PayloadValidationError)
+        and isinstance(exc.__cause__, ValidationError)
+        and sanitized.__cause__ is not None
+        and sanitized.__cause__.__cause__ is None
+        and sanitized.__cause__.__context__ is None
+        and not _safe_notes(exc.__cause__)
+    ):
+        sanitized.__cause__ = None
+        sanitized.__suppress_context__ = True
+
+    return sanitized
+
+
+def _sanitize_traceback_exception(
+    root_te: traceback.TracebackException,
+    root_exc: BaseException,
+    *,
+    root_cls: type[BaseException],
+) -> traceback.TracebackException:
+    """Walk *root_te* and *root_exc* iteratively, sanitizing every validation node."""
+    sanitized_root = _replace_if_validation_node(root_te, root_exc, exc_cls=root_cls)
+    visited: set[int] = set()
+    stack: list[tuple[traceback.TracebackException, BaseException]] = [(sanitized_root, root_exc)]
+    while stack:
+        te, exc = stack.pop()
+        if id(te) in visited:
+            continue
+        visited.add(id(te))
+        if te.__cause__ is not None and exc.__cause__ is not None:
+            cause_exc = exc.__cause__
+            te.__cause__ = _replace_if_validation_node(
+                te.__cause__, cause_exc, exc_cls=type(cause_exc)
+            )
+            stack.append((te.__cause__, cause_exc))
+        if te.__context__ is not None and exc.__context__ is not None:
+            ctx_exc = exc.__context__
+            te.__context__ = _replace_if_validation_node(
+                te.__context__, ctx_exc, exc_cls=type(ctx_exc)
+            )
+            stack.append((te.__context__, ctx_exc))
+        if te.exceptions is not None and isinstance(exc, BaseExceptionGroup):
+            children = cast("tuple[BaseException, ...]", exc.exceptions)
+            new_children: list[traceback.TracebackException] = []
+            for child_te, child_exc in zip(te.exceptions, children, strict=True):
+                replaced = _replace_if_validation_node(child_te, child_exc, exc_cls=type(child_exc))
+                new_children.append(replaced)
+                stack.append((replaced, child_exc))
+            te.exceptions = new_children
+    return sanitized_root
 
 
 def _format_exception_traceback(
@@ -757,15 +782,16 @@ def _format_exception_traceback(
 
     The fast path (no ``pydantic.ValidationError`` / ``PayloadValidationError``
     reachable) delegates to ``traceback.format_exception(..., chain=True)``, so
-    ordinary exception formatting stays byte-identical. Otherwise a cycle-safe
-    walker renders each node's frames and an input-free final line, because
-    pydantic's repr embeds ``input_value=...`` and its doc URL at every depth.
+    ordinary exception formatting stays byte-identical. Otherwise a
+    ``traceback.TracebackException`` tree is built with CPython's own bounds,
+    notes, and group semantics, and every validation-error node is replaced
+    with an input-free view before rendering.
     """
     if not _chain_reaches_validation_error(exc):
         return "".join(traceback.format_exception(cls, exc, tb, chain=True))
-    parts: list[str] = []
-    _append_exception_chain(cls, exc, tb, parts, set())
-    return "".join(parts)
+    root_te = traceback.TracebackException(cls, exc, tb, compact=True)
+    sanitized_te = _sanitize_traceback_exception(root_te, exc, root_cls=cls)
+    return "".join(sanitized_te.format(chain=True))
 
 
 def safe_traceback_text(exc: BaseException) -> str:

@@ -332,6 +332,7 @@ def _build_run_actor(
         loop_scope_resolved=None,
         worker_pool=autonomous_pool_marker,
         backend=backend,
+        idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
     )
 
     async def run_actor(job_row: JobRow, ctx: JobContext[BaseModel]) -> object:  # pyright: ignore[reportUnusedParameter]  # Why: _build_run_actor receives the production JobContext from consume_one_job but passes a duck-typed _StubContext to the stub; the ctx parameter is unused here.

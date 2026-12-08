@@ -3,8 +3,12 @@
 Connection resolution, in priority order:
 
 1. An explicit ``connection=`` argument to ``enqueue()`` /
-   ``enqueue_batch()``, an immediate write on that connection, outside
-   any transaction lifecycle.
+   ``enqueue_batch()``: when it is the worker's own slot or LOOP-scope
+   transaction connection (including proxy/raw views of the same physical
+   connection), the write joins the transactional lifecycle so ``Snooze``
+   / ``RetryAfter`` replays it after savepoint rollback; a genuinely
+   separate caller connection writes immediately outside the worker's
+   transaction lifecycle.
 2. A constructor-bound ``transaction_conn``, the per-job enqueuer the
    dispatch path constructs around the job's slot transaction
    connection. Writes join that transaction, and the transactional
@@ -68,7 +72,11 @@ from taskq.client._capacity import (
     ActorCapacityCache,
 )
 from taskq.client._handle import JobHandle
-from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
+from taskq.connections import (
+    _guard_caller_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
+    unwrap_physical_conn,
+)
+from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
 from taskq.exceptions import (
     BatchIdExistsError,
     BatchMaxPendingExceededError,
@@ -115,12 +123,13 @@ _parent_job_id_var: contextvars.ContextVar[JobId | None] = contextvars.ContextVa
 
 
 def _missing_schema_errors() -> tuple[type[BaseException], ...]:
-    """The lazy-import discipline (asyncpg may be absent): the exception
-    types this module's schema translations catch (the F5 review fix: the
-    actor-body read reports a missing schema as
-    :class:`SchemaNotMigratedError`, not a raw asyncpg traceback). A tuple
-    so the caller's single ``except`` stays one line; empty when the
-    postgres extra is absent, and an empty except never matches."""
+    """Return the exception types caught for missing-schema translation.
+
+    Imports ``asyncpg`` lazily so this module stays usable when the
+    postgres extra is absent: an empty tuple's ``except`` never matches,
+    and when asyncpg is installed an unmigrated schema surfaces as
+    :class:`SchemaNotMigratedError` instead of a raw driver traceback.
+    """
     try:
         import asyncpg
     except ImportError:  # pragma: no cover - the postgres extra absent
@@ -255,7 +264,6 @@ async def replay_pending_operations(
                 rows = await backend.enqueue_batch_atomic(
                     operation.members,
                     batch_id=operation.batch_row.id,
-                    queue=operation.batch_row.queue,
                     batch_row=operation.batch_row,
                     finalizer_args=operation.finalizer_args,
                 )
@@ -328,6 +336,7 @@ class SubJobEnqueuer:
         queues_strict: bool = False,
         env_queues: Sequence[str] | None = None,
         transaction_conn: ConnLike | None = None,
+        idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     ) -> None:
         self._loop_scope_resolved = loop_scope_resolved
         self._worker_pool = worker_pool
@@ -339,6 +348,7 @@ class SubJobEnqueuer:
             else ActorCapacityCache(backend, queues_strict=queues_strict, env_queues=env_queues)
         )
         self._transaction_conn = transaction_conn
+        self._idempotency_max_bytes = idempotency_max_bytes
         # Two ordered logs, one per transactional lifecycle. A backend
         # either simulates transactions (deferred writes land in
         # ``_pending_buffer``) or not (writes happen immediately inside
@@ -359,6 +369,15 @@ class SubJobEnqueuer:
         of paying its own per-job snapshot refresh.
         """
         return self._capacity_cache
+
+    @property
+    def idempotency_max_bytes(self) -> int:
+        """The configured UTF-8 byte limit on idempotency keys and scopes.
+
+        Exposed read-only so a derived per-job enqueuer inherits the
+        loop-level enqueuer's bound without re-reading settings.
+        """
+        return self._idempotency_max_bytes
 
     async def backpressure(
         self,
@@ -488,6 +507,7 @@ class SubJobEnqueuer:
                 unique_for=unique_for,
                 unique_states=unique_states,
                 max_pending=effective_max_pending,
+                idempotency_max_bytes=self._idempotency_max_bytes,
                 # the fan-out ledger stamp — the ambient parent's
                 # job id when this runs under a parent context, None
                 # otherwise (the builder stays pure, the arm reads the
@@ -550,6 +570,19 @@ class SubJobEnqueuer:
 
         return list(dict.fromkeys((*parent_tags, *tags)))
 
+    def _worker_transaction_conn(self) -> ConnLike | None:
+        """Return the worker's own bound or LOOP-scope transaction connection, if any."""
+        if self._transaction_conn is not None:
+            return self._transaction_conn
+        if self._loop_scope_resolved is not None:
+            import asyncpg as _asyncpg
+
+            loop_conn = self._loop_scope_resolved.get(_asyncpg.Connection)
+            if loop_conn is not None:
+                # Why: cast, loop_conn comes from Mapping[type, object]; the di resolver guarantees it is asyncpg.Connection at runtime
+                return cast(_asyncpg.Connection, loop_conn)
+        return None
+
     def _resolve_connection(
         self,
         connection: ConnLike | None,
@@ -561,23 +594,23 @@ class SubJobEnqueuer:
         write joins a transaction the consumer owns, so the in-memory
         backend buffers it for flush/discard and the enqueuer tracks it
         for re-enqueue on snooze/retry. Resolution order: an explicit
-        per-call connection (never transactional, the caller owns its
-        lifecycle), then the constructor-bound ``transaction_conn``
-        (transactional by construction), then LOOP-scope provenance
-        (transactional by inference), then no connection at all.
+        per-call connection — transactional when it is the worker's own
+        bound or LOOP-scope transaction connection (matching direct
+        identity or the unwrapped physical connection), non-transactional
+        when it is a separate caller-owned connection — then the
+        constructor-bound ``transaction_conn`` (transactional by
+        construction), then LOOP-scope provenance (transactional by
+        inference), then no connection at all.
         """
-        import asyncpg as _asyncpg
-
+        worker_conn = self._worker_transaction_conn()
         if connection is not None:
-            return connection, False
-        if self._transaction_conn is not None:
-            return self._transaction_conn, True
-        if (
-            self._loop_scope_resolved is not None
-            and (loop_conn := self._loop_scope_resolved.get(_asyncpg.Connection)) is not None
-        ):
-            # Why: cast, loop_conn comes from Mapping[type, object]; the di resolver guarantees it is asyncpg.Connection at runtime
-            return cast(_asyncpg.Connection, loop_conn), True
+            is_worker_tx = worker_conn is not None and (
+                connection is worker_conn
+                or unwrap_physical_conn(connection) is unwrap_physical_conn(worker_conn)
+            )
+            return connection, is_worker_tx
+        if worker_conn is not None:
+            return worker_conn, True
         return None, False
 
     def _record_autonomous_enqueues(self, count: int) -> None:
@@ -768,9 +801,22 @@ class SubJobEnqueuer:
         # Build every pure args value first: item and finalizer validation run
         # inside the builders, so a malformed payload refuses before any
         # capacity read or write — and each payload validates once.
-        args_list = build_batch_args(items, resolved_batch_id, parent_id=parent_id)
+        args_list = build_batch_args(
+            items,
+            resolved_batch_id,
+            parent_id=parent_id,
+            idempotency_max_bytes=self._idempotency_max_bytes,
+            item_index_base=0,
+        )
         finalizer_args = (
-            build_finalizer_args(finalizer, parent_id=parent_id) if finalizer is not None else None
+            build_finalizer_args(
+                finalizer,
+                parent_id=parent_id,
+                idempotency_max_bytes=self._idempotency_max_bytes,
+                item_index=len(items),
+            )
+            if finalizer is not None
+            else None
         )
         batch_row = build_extras_batch_row(
             batch_id=resolved_batch_id,
@@ -780,9 +826,12 @@ class SubJobEnqueuer:
             finalizer_args=finalizer_args,
             created_at=self._clock.now(),
         )
-        # Resolve the per-actor effective caps and the finalizer's strict
-        # verdict before the write, then stamp the caps on the built args.
-        args_list = await self._resolve_batch_caps(args_list, items, finalizer=finalizer)
+        # Resolve the per-actor effective caps (including the finalizer's) and
+        # unserved-queue verdicts before the write, then stamp the caps on the
+        # built args.
+        args_list, finalizer_args = await self._resolve_batch_caps(
+            args_list, items, finalizer=finalizer, finalizer_args=finalizer_args
+        )
         pending_batch = _PendingBatch(
             members=tuple(args_list),
             batch_row=batch_row,
@@ -793,7 +842,6 @@ class SubJobEnqueuer:
             rows = await self._backend.enqueue_batch_atomic(
                 args_list,
                 batch_id=resolved_batch_id,
-                queue=batch_row.queue,
                 batch_row=batch_row,
                 finalizer_args=finalizer_args,
             )
@@ -830,7 +878,6 @@ class SubJobEnqueuer:
                 rows = await self._backend.enqueue_batch_atomic(
                     args_list,
                     batch_id=resolved_batch_id,
-                    queue=batch_row.queue,
                     batch_row=batch_row,
                     finalizer_args=finalizer_args,
                     connection=conn,
@@ -872,8 +919,14 @@ class SubJobEnqueuer:
         conn, in_transaction = self._resolve_connection(connection)
 
         if conn is not None:
-            args_list = build_batch_args(items, resolved_batch_id, parent_id=current_parent_id())
-            args_list = await self._resolve_batch_caps(args_list, items)
+            args_list = build_batch_args(
+                items,
+                resolved_batch_id,
+                parent_id=current_parent_id(),
+                idempotency_max_bytes=self._idempotency_max_bytes,
+                item_index_base=0,
+            )
+            args_list, _ = await self._resolve_batch_caps(args_list, items)
 
             if in_transaction and self._backend.supports_transactional_simulation:
                 batch_handle = self._batch_handle_from_rows(
@@ -938,14 +991,20 @@ class SubJobEnqueuer:
         # payload refuses here, before the capacity snapshot's read, and each
         # payload validates once (the single-pass contract the connection
         # arms also keep).
-        args_list = build_batch_args(items, resolved_batch_id, parent_id=current_parent_id())
+        args_list = build_batch_args(
+            items,
+            resolved_batch_id,
+            parent_id=current_parent_id(),
+            idempotency_max_bytes=self._idempotency_max_bytes,
+            item_index_base=0,
+        )
 
         # Resolve the caps and judge every member's queue before the first
         # write: the per-item writer below otherwise discovers an unknown
         # queue only after earlier siblings have committed. This awaited
         # resolution warms the shared snapshot once, matching the other batch
         # arms' preflight, and stamps the effective caps onto the args.
-        args_list = await self._resolve_batch_caps(args_list, items)
+        args_list, _ = await self._resolve_batch_caps(args_list, items)
 
         # The fallback's member writes are single enqueues: no membership
         # lock wraps them, so the bulk arms' terminal-batch refusal never
@@ -987,16 +1046,16 @@ class SubJobEnqueuer:
         items: Sequence[EnqueueItem[Any]],
         *,
         finalizer: EnqueueItem[Any] | None = None,
-    ) -> list[EnqueueArgs]:
+        finalizer_args: EnqueueArgs | None = None,
+    ) -> tuple[list[EnqueueArgs], EnqueueArgs | None]:
         """Resolve the per-actor effective caps and judge the served queues.
 
         Both batch arms build their args first (so payload failures refuse
         before any backend read) and call this next: one awaited resolution
         per actor warms the shared capacity snapshot, the unserved-queue
         verdict runs per actor, and :func:`apply_max_pending_overrides`
-        stamps the resolved caps onto the already-built args. The finalizer's
-        actor gets the same verdict as the items': its args write through the
-        same arms, and the per-item loop never sees them.
+        stamps the resolved caps onto the already-built member and finalizer
+        args.
         """
         effective_mp: dict[str, int | None] = {}
         # Memoized by actor name (verdict per new name only): the
@@ -1013,13 +1072,19 @@ class SubJobEnqueuer:
                 )
                 self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
         if finalizer is not None:
-            # The awaited resolution above warmed the snapshot, so this
-            # verdict is a pure lookup. One verdict covers both write
-            # sites (the atomic arm and the caller-connection arm).
-            self._capacity_cache.maybe_warn_unserved_queue(
-                finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
-            )
-        return apply_max_pending_overrides(args_list, effective_mp)
+            fin_ref = finalizer.actor_ref
+            if fin_ref.name not in effective_mp:
+                effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
+                    fin_ref.name, fin_ref.max_pending
+                )
+                self._capacity_cache.maybe_warn_unserved_queue(fin_ref.queue, actor=fin_ref.name)
+        resolved_args = apply_max_pending_overrides(args_list, effective_mp)
+        resolved_finalizer = (
+            apply_max_pending_overrides([finalizer_args], effective_mp)[0]
+            if finalizer_args is not None
+            else None
+        )
+        return resolved_args, resolved_finalizer
 
     async def _enqueue_built_args[R: BaseModel | None](
         self,

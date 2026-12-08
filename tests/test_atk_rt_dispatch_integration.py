@@ -610,9 +610,9 @@ def _plain_item(actor: str, *, key: str | None = None, nul: bool = False) -> Enq
     )
 
 
-def _batch_row(created_at: datetime) -> BatchRow:
+def _batch_row(created_at: datetime, batch_id: Any) -> BatchRow:
     return BatchRow(
-        id=new_uuid(),
+        id=batch_id,
         queue=_QUEUE,
         status="active",
         expected_size=0,
@@ -645,8 +645,7 @@ async def test_twin_atomic_refusal_leaves_no_rows_and_a_clean_index() -> None:
         await backend.enqueue_batch_atomic(
             [ok1, ok2, poisoned],
             batch_id=batch_id,
-            queue=_QUEUE,
-            batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC)),
+            batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC), batch_id),
             finalizer_args=None,
             chunk_size=2,  # the NUL lands in chunk 2, after chunk 1 inserted
         )
@@ -666,8 +665,7 @@ async def test_twin_atomic_refusal_leaves_no_rows_and_a_clean_index() -> None:
     rows = await backend.enqueue_batch_atomic(
         [ok1, ok2],
         batch_id=batch_id,
-        queue=_QUEUE,
-        batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC)),
+        batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC), batch_id),
         finalizer_args=None,
     )
     assert [r.id for r in rows] == [ok1.id, ok2.id]
@@ -679,8 +677,7 @@ async def test_twin_atomic_refusal_leaves_no_rows_and_a_clean_index() -> None:
     pair_rows = await backend.enqueue_batch_atomic(
         [keyed_a, keyed_b],
         batch_id=pair_batch,
-        queue=_QUEUE,
-        batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC)),
+        batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC), pair_batch),
         finalizer_args=None,
     )
     assert pair_rows[1].id == pair_rows[0].id, "the repeated pair must alias its holder"
@@ -703,8 +700,7 @@ async def test_twin_concurrent_batch_refusals_hammer_is_all_or_nothing() -> None
             rows = await backend.enqueue_batch_atomic(
                 items,
                 batch_id=batch_id,
-                queue=_QUEUE,
-                batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC)),
+                batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC), batch_id),
                 finalizer_args=None,
             )
             return ("ok", items, rows)
@@ -798,8 +794,7 @@ async def test_twin_atomic_refusal_under_injected_interleaving_keeps_the_index_t
         await backend.enqueue_batch_atomic(
             [a, b, poisoned],
             batch_id=batch_id,
-            queue=_QUEUE,
-            batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC)),
+            batch_row=_batch_row(datetime(2026, 1, 1, tzinfo=UTC), batch_id),
             finalizer_args=None,
             chunk_size=2,
         )
@@ -870,7 +865,6 @@ async def _atomic_mid_stream_nul_refusal(side: DiffSide) -> None:
         await side.backend.enqueue_batch_atomic(
             items,
             batch_id=batch_id,
-            queue=_QUEUE,
             batch_row=_side_batch_row(side, batch_id),
             finalizer_args=None,
             chunk_size=2,
@@ -914,7 +908,6 @@ async def _atomic_duplicate_batch_id_refusal(side: DiffSide) -> None:
     await side.backend.enqueue_batch_atomic(
         first,
         batch_id=batch_id,
-        queue=_QUEUE,
         batch_row=_side_batch_row(side, batch_id),
         finalizer_args=None,
     )
@@ -923,7 +916,6 @@ async def _atomic_duplicate_batch_id_refusal(side: DiffSide) -> None:
         await side.backend.enqueue_batch_atomic(
             second,
             batch_id=batch_id,
-            queue=_QUEUE,
             batch_row=_side_batch_row(side, batch_id),
             finalizer_args=None,
         )
@@ -977,7 +969,6 @@ async def _stored_holder_cancel_then_reenqueue(side: DiffSide) -> None:
     rows = await side.backend.enqueue_batch_atomic(
         items,
         batch_id=batch_id,
-        queue=_QUEUE,
         batch_row=_side_batch_row(side, batch_id),
         finalizer_args=None,
     )
@@ -1251,7 +1242,6 @@ async def test_soak_mixed_workload_nothing_lost_or_duplicated(
                 await side.backend.enqueue_batch_atomic(
                     items,
                     batch_id=bid,
-                    queue=_QUEUE,
                     batch_row=_side_batch_row(side, bid),
                     finalizer_args=None,
                 )

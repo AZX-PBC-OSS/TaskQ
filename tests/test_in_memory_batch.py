@@ -523,7 +523,6 @@ class TestInMemoryEnqueueBatchAtomic:
         rows = await backend.enqueue_batch_atomic(
             items,
             batch_id=bid,
-            queue="default",
             batch_row=None,
             finalizer_args=None,
         )
@@ -545,7 +544,6 @@ class TestInMemoryEnqueueBatchAtomic:
         await backend.enqueue_batch_atomic(
             items,
             batch_id=bid,
-            queue="protocol-queue",
             batch_row=batch_row,
             finalizer_args=None,
         )
@@ -553,7 +551,7 @@ class TestInMemoryEnqueueBatchAtomic:
         stored = backend._batches.get(bid)
         assert stored is not None
         assert stored.id == bid
-        assert stored.queue == "batch-queue", "PG reads the row's queue, not the protocol argument"
+        assert stored.queue == "batch-queue"
         assert stored.expected_size == 3
 
     async def test_inserts_finalizer_last(self) -> None:
@@ -569,7 +567,6 @@ class TestInMemoryEnqueueBatchAtomic:
         rows = await backend.enqueue_batch_atomic(
             items,
             batch_id=bid,
-            queue="default",
             batch_row=None,
             finalizer_args=finalizer,
         )
@@ -589,7 +586,6 @@ class TestInMemoryEnqueueBatchAtomic:
         rows = await backend.enqueue_batch_atomic(
             gen(),
             batch_id=bid,
-            queue="default",
             batch_row=None,
             finalizer_args=None,
         )
@@ -611,7 +607,6 @@ class TestInMemoryEnqueueBatchAtomic:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=bid,
-                queue="default",
                 batch_row=batch_row,
                 finalizer_args=None,
             )
@@ -639,7 +634,6 @@ class TestInMemoryEnqueueBatchAtomic:
             await backend.enqueue_batch_atomic(
                 [item_a, item_b],
                 batch_id=bid,
-                queue="default",
                 batch_row=batch_row,
                 finalizer_args=None,
             )
@@ -672,7 +666,6 @@ class TestInMemoryEnqueueBatchAtomic:
             await backend.enqueue_batch_atomic(
                 items,
                 batch_id=bid,
-                queue="default",
                 batch_row=_make_batch_row(id=bid, expected_size=2),
                 finalizer_args=finalizer,
             )
@@ -701,7 +694,6 @@ class TestInMemoryEnqueueBatchAtomic:
             await backend.enqueue_batch_atomic(
                 stream(),
                 batch_id=batch_id,
-                queue="default",
                 batch_row=_make_batch_row(id=batch_row_id, expected_size=1),
                 finalizer_args=None,
             )
@@ -724,7 +716,6 @@ class TestInMemoryEnqueueBatchAtomic:
         rows = await backend.enqueue_batch_atomic(
             [member],
             batch_id=batch_id,
-            queue="default",
             batch_row=_make_batch_row(id=batch_id, expected_size=1),
             finalizer_args=finalizer,
         )
@@ -750,7 +741,6 @@ class TestInMemoryEnqueueBatchAtomic:
         rows = await backend.enqueue_batch_atomic(
             items,
             batch_id=bid,
-            queue="default",
             batch_row=_make_batch_row(id=bid, expected_size=2),
             finalizer_args=finalizer,
         )
@@ -785,7 +775,6 @@ class TestInMemoryEnqueueBatchAtomicAdmissionParity:
         rows = await backend.enqueue_batch_atomic(
             [retry],
             batch_id=new_uuid(),
-            queue="default",
             batch_row=None,
             finalizer_args=None,
         )
@@ -809,7 +798,6 @@ class TestInMemoryEnqueueBatchAtomicAdmissionParity:
         rows = await backend.enqueue_batch_atomic(
             items,
             batch_id=new_uuid(),
-            queue="default",
             batch_row=None,
             finalizer_args=None,
             chunk_size=1,
@@ -837,7 +825,6 @@ class TestInMemoryEnqueueBatchAtomicAdmissionParity:
         rows = await backend.enqueue_batch_atomic(
             [repeat],
             batch_id=new_uuid(),
-            queue="default",
             batch_row=None,
             finalizer_args=None,
         )
@@ -862,7 +849,6 @@ class TestInMemoryEnqueueBatchAtomicAdmissionParity:
             await backend.enqueue_batch_atomic(
                 items,
                 batch_id=new_uuid(),
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
                 chunk_size=2,
@@ -901,7 +887,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=bid,
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
                 chunk_size=1,
@@ -941,7 +926,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
         rows = await backend.enqueue_batch_atomic(
             [keyed, clean],
             batch_id=bid,
-            queue="default",
             batch_row=None,
             finalizer_args=None,
         )
@@ -967,7 +951,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=bid,
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
                 chunk_size=1,
@@ -1003,7 +986,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=new_uuid(),
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
                 chunk_size=1,
@@ -1038,7 +1020,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=new_uuid(),
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
                 chunk_size=1,
@@ -1077,7 +1058,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 iter(items),
                 batch_id=bid,
-                queue="default",
                 batch_row=_make_batch_row(id=bid, expected_size=0),
                 finalizer_args=finalizer,
                 chunk_size=2,
@@ -1108,7 +1088,6 @@ class TestEnqueueBatchAtomicRollbackSparesDedupHits:
             await backend.enqueue_batch_atomic(
                 [item],
                 batch_id=bid,
-                queue="default",
                 batch_row=_make_batch_row(id=bid, expected_size=1),
                 finalizer_args=finalizer,
             )

@@ -285,7 +285,6 @@ async def _atomic_dedup_hit_then_stream_failure(side: DiffSide) -> None:
         rows = await side.backend.enqueue_batch_atomic(
             gen(),
             batch_id=bid,
-            queue="default",
             batch_row=None,
             finalizer_args=None,
             chunk_size=1,

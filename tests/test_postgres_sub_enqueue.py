@@ -876,6 +876,152 @@ async def test_explicit_connection_override_child_persists(
     assert child_count >= 1, "child row should exist in PG (independent commit from explicit conn)"
 
 
+# ── Explicit worker transaction connection replays on Snooze ──
+
+
+async def _run_snoozing_parent_on_slot_conn(
+    jobs_app: JobsApp,
+    scenario: Callable[[JobContext[_ParentPayload], asyncpg.Connection], Awaitable[None]],
+    *,
+    bind_transaction_conn: bool = False,
+) -> UUID:
+    """Run one transactional parent attempt that snoozes after executing *scenario*."""
+    deps = jobs_app.deps
+    backend = jobs_app.backend
+    schema = deps.settings.schema_name
+    worker_id = new_uuid()
+    parent_job = await _enqueue_parent(backend)
+
+    async with deps.worker_pool.acquire() as conn:
+        await create_worker(conn, schema, worker_id)
+        await _dispatch_job(conn, schema, worker_id, parent_job.id)
+
+    job_row = _dc_replace(
+        make_job_row(actor="parent_actor", payload={"name": "parent"}),
+        id=parent_job.id,
+        locked_by_worker=worker_id,
+    )
+    async with deps.worker_pool.acquire() as transaction_conn:
+
+        async def run_actor(_job: JobRow, ctx: JobContext[_ParentPayload]) -> object:
+            await scenario(ctx, transaction_conn)  # type: ignore[arg-type]  # Why: PoolConnectionProxy is asyncpg's runtime Connection wrapper passed to actors.
+            raise Snooze(timedelta(seconds=60))
+
+        enqueuer = (
+            SubJobEnqueuer(
+                loop_scope_resolved=None,
+                worker_pool=deps.worker_pool,
+                backend=backend,
+                transaction_conn=transaction_conn,
+            )
+            if bind_transaction_conn
+            else SubJobEnqueuer(
+                loop_scope_resolved={asyncpg.Connection: transaction_conn},
+                worker_pool=deps.worker_pool,
+                backend=backend,
+            )
+        )
+        with suppress(asyncio.CancelledError):
+            await consume_one_job(
+                backend,
+                job_row,
+                worker_id,
+                run_actor=run_actor,
+                actor_config=default_actor_config(),
+                payload_type=_ParentPayload,
+                clock=SystemClock(),
+                enqueuer=enqueuer,
+                transaction_conn=transaction_conn,
+            )
+    return parent_job.id
+
+
+async def _count_jobs_by_ids(jobs_app: JobsApp, job_ids: list[UUID]) -> int:
+    schema = jobs_app.deps.settings.schema_name
+    async with jobs_app.deps.worker_pool.acquire() as conn:
+        count: int = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',  # noqa: S608  # Why: test-only; schema is a validated identifier and ids are bound.
+            job_ids,
+        )
+    return count
+
+
+async def test_inferred_slot_connection_replays_scalar_child_on_snooze(jobs_app: JobsApp) -> None:
+    """Control: a sub-job enqueued without ``connection=`` replays after ``Snooze``."""
+    child_ids: list[UUID] = []
+
+    async def scenario(ctx: JobContext[_ParentPayload], _conn: asyncpg.Connection) -> None:
+        child_ids.append((await ctx.jobs.enqueue(_CHILD_REF, _ChildPayload())).job_id)
+
+    await _run_snoozing_parent_on_slot_conn(jobs_app, scenario)
+
+    assert await _count_jobs_by_ids(jobs_app, child_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "bind_transaction_conn",
+    [False, True],
+    ids=["loop_scope_conn", "bound_slot_conn"],
+)
+async def test_explicit_worker_transaction_connection_replays_scalar_child_on_snooze(
+    jobs_app: JobsApp,
+    bind_transaction_conn: bool,
+) -> None:
+    """Passing the worker's own transaction connection explicitly still records replay state."""
+    child_ids: list[UUID] = []
+
+    async def scenario(ctx: JobContext[_ParentPayload], conn: asyncpg.Connection) -> None:
+        handle = await ctx.jobs.enqueue(_CHILD_REF, _ChildPayload(), connection=conn)
+        child_ids.append(handle.job_id)
+
+    await _run_snoozing_parent_on_slot_conn(
+        jobs_app, scenario, bind_transaction_conn=bind_transaction_conn
+    )
+
+    assert await _count_jobs_by_ids(jobs_app, child_ids) == 1
+
+
+@pytest.mark.parametrize(
+    "bind_transaction_conn",
+    [False, True],
+    ids=["loop_scope_conn", "bound_slot_conn"],
+)
+async def test_explicit_worker_transaction_connection_replays_managed_batch_on_snooze(
+    jobs_app: JobsApp,
+    bind_transaction_conn: bool,
+) -> None:
+    """Passing the worker's own transaction connection explicitly replays managed batches on ``Snooze``."""
+    batch_ids: list[UUID] = []
+
+    async def scenario(ctx: JobContext[_ParentPayload], conn: asyncpg.Connection) -> None:
+        batch = await ctx.jobs.enqueue_batch(
+            [
+                EnqueueItem(actor_ref=_CHILD_REF, payload=_ChildPayload()),
+                EnqueueItem(actor_ref=_CHILD_REF, payload=_ChildPayload()),
+            ],
+            failure_policy=AbortBatchAfter(2),
+            connection=conn,
+        )
+        batch_ids.append(batch.batch_id)
+
+    await _run_snoozing_parent_on_slot_conn(
+        jobs_app, scenario, bind_transaction_conn=bind_transaction_conn
+    )
+
+    schema = jobs_app.deps.settings.schema_name
+    async with jobs_app.deps.worker_pool.acquire() as check:
+        batch_row = await check.fetchrow(
+            f'SELECT expected_size FROM "{schema}".batches WHERE id = $1',  # noqa: S608  # Why: test-only; schema is a validated identifier and id is bound.
+            batch_ids[0],
+        )
+        members = await check.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs WHERE metadata @> $1::jsonb',  # noqa: S608  # Why: test-only; schema is a validated identifier and filter is bound.
+            f'{{"batch_id": "{batch_ids[0]}"}}',
+        )
+    assert batch_row is not None and batch_row["expected_size"] == 2
+    assert members == 2
+
+
 # ── Startup warning fires when no loop-scope DB connection registered ──
 
 

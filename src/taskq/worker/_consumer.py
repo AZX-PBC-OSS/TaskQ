@@ -66,6 +66,7 @@ from taskq.client._enqueuer import (
 from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RESERVATION_BACKOFF,
+    MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
 )
 from taskq.context import CancelOrigin, JobContext
@@ -1495,6 +1496,13 @@ async def consume_one_job(
                 # source.
                 queues_strict=bool(getattr(_effective_settings, "queues_strict", False)),
                 env_queues=getattr(_effective_settings, "queues", None),
+                idempotency_max_bytes=int(
+                    getattr(
+                        _effective_settings,
+                        "idempotency_key_max_bytes",
+                        MAX_IDEMPOTENCY_KEY_BYTES,
+                    )
+                ),
             )
         )
 

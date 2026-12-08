@@ -53,6 +53,7 @@ from taskq.backend.clock import Clock
 from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
+    MAX_IDEMPOTENCY_KEY_BYTES,
     WF_LOOP_ESCALATION_STEP_KEY,
     require_schema,
 )
@@ -2307,6 +2308,13 @@ async def consumer_loop_stub(
                     loop_scope_resolved=None,
                     worker_pool=None,
                     backend=backend,
+                    idempotency_max_bytes=int(
+                        getattr(
+                            getattr(deps, "settings", None),
+                            "idempotency_key_max_bytes",
+                            MAX_IDEMPOTENCY_KEY_BYTES,
+                        )
+                    ),
                 ),
                 log=bind_job_context(
                     _consumer_log,

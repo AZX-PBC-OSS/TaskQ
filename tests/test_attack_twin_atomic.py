@@ -383,7 +383,6 @@ async def test_atomic_arm_rollback_covers_finalizer_and_batch_row() -> None:
         await backend.enqueue_batch_atomic(
             iter(items),
             batch_id=bid,
-            queue="default",
             batch_row=batch_row,
             finalizer_args=finalizer,
         )

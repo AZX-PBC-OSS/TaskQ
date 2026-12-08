@@ -556,7 +556,6 @@ async def test_atomic_sized_batch_write_order_and_duplicate_rollback(
     rows = await backend_pair.enqueue_batch_atomic(
         [_atomic_args(member, value=1)],
         batch_id=batch_id,
-        queue="default",
         batch_row=_atomic_batch_row(batch_id, expected_size=1, failure_threshold=2),
         finalizer_args=finalizer_args,
     )
@@ -576,7 +575,6 @@ async def test_atomic_sized_batch_write_order_and_duplicate_rollback(
         await backend_pair.enqueue_batch_atomic(
             [_atomic_args(member, value=2), _atomic_args(member, value=3)],
             batch_id=batch_id,
-            queue="default",
             batch_row=_atomic_batch_row(batch_id, expected_size=2, failure_threshold=2),
             finalizer_args=_atomic_args(finalizer, value=98),
         )
@@ -615,7 +613,6 @@ async def test_atomic_streaming_batch_computes_size_and_refuses_terminal_id(
         await backend_pair.enqueue_batch_atomic(
             iter(items),
             batch_id=existing_id,
-            queue="default",
             batch_row=_atomic_batch_row(existing_id, expected_size=0),
             finalizer_args=finalizer_args,
             chunk_size=2,
@@ -631,7 +628,6 @@ async def test_atomic_streaming_batch_computes_size_and_refuses_terminal_id(
     rows = await backend_pair.enqueue_batch_atomic(
         iter([_atomic_args(member, value=i) for i in range(5)]),
         batch_id=batch_id,
-        queue="default",
         batch_row=_atomic_batch_row(batch_id, expected_size=0),
         finalizer_args=finalizer_args,
         chunk_size=2,
@@ -662,7 +658,6 @@ async def test_atomic_finalizer_idempotency_links_the_existing_row(
     rows = await backend_pair.enqueue_batch_atomic(
         iter([_atomic_args(member, value=1)]),
         batch_id=batch_id,
-        queue="default",
         batch_row=_atomic_batch_row(batch_id, expected_size=0 if streaming else 1),
         finalizer_args=finalizer_args,
         chunk_size=1,
@@ -703,7 +698,6 @@ async def test_atomic_cap_refusal_rolls_back_members_and_finalizer(
                 _atomic_args(capped_member, value=2, max_pending=1),
             ],
             batch_id=member_batch,
-            queue="default",
             batch_row=_atomic_batch_row(member_batch, expected_size=2, failure_threshold=2),
             finalizer_args=_atomic_args(healthy, value=99),
         )
@@ -722,7 +716,6 @@ async def test_atomic_cap_refusal_rolls_back_members_and_finalizer(
         await backend_pair.enqueue_batch_atomic(
             iter([_atomic_args(healthy, value=i) for i in range(4)]),
             batch_id=stream_batch,
-            queue="default",
             batch_row=_atomic_batch_row(stream_batch, expected_size=0),
             finalizer_args=_atomic_args(capped_finalizer, value=99, max_pending=1),
             chunk_size=2,

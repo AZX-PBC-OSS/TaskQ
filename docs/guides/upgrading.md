@@ -2379,9 +2379,13 @@ longer become the persisted `error_message` / `error_traceback`.
 `ExceptionGroup`, while appending input-free field diagnostics
 (`loc`/`type`/`msg`). Idempotency-key abuse stays a plain `ValueError` on
 every arm. Migrate payload-validation `except pydantic.ValidationError` /
-`except ValueError` guards to `except taskq.exceptions.PayloadValidationError`;
-keep separate `ValueError` handling for empty/oversized batches and
-idempotency-key abuse.
+`except ValueError` guards to `except taskq.exceptions.PayloadValidationError`,
+and keep your `ValueError` handler alongside it for all remaining
+argument-validation failures (empty or oversized batches, idempotency-key
+validation, naive `scheduled_at` or `schedule_to_close`, non-positive
+`start_to_close` or `heartbeat_timeout`, negative `result_ttl` or retry
+time-budget intervals, out-of-range `priority`, invalid tags, and invalid queue
+names).
 
 ### Caller-connection managed batches are now atomic
 

@@ -281,7 +281,6 @@ class Backend(Protocol):
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = 1000,
@@ -389,10 +388,13 @@ claim-time routing queue (the actor's stored assignment for a re-pended
 defaults to `None`, so an implementation that skips the projection silently
 falls worker admission back to the historical label — the moved-actor
 queue-cap bypass — which is the silent-misbehaviour class the bump rule covers.
-`enqueue_batch_atomic` gained the optional `connection` keyword (see above) as a
-documented no-bump incompatibility: a v2 implementation without the keyword fails
-loudly with `TypeError` on the first connection-carrying call rather than silently
-writing the batch outside the caller's transaction.
+`enqueue_batch_atomic` gained the optional `connection` keyword (see above) and
+dropped the unused `queue` parameter (the batch row's queue comes from
+`batch_row.queue`) as documented no-bump incompatibilities in the unreleased v3
+contract. Because `JobsClient` passes `connection=connection` unconditionally
+(even when `None`), an older third-party backend passes the version-3 assertion
+and fails loudly with `TypeError` on its first managed client batch of any kind;
+`TypeError` is the only runtime signal.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical

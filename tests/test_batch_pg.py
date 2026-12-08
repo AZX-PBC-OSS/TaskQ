@@ -579,7 +579,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
                 rows = await backend.enqueue_batch_atomic(
                     items,
                     batch_id=bid,
-                    queue="default",
                     batch_row=_batch_row_for(bid, expected_size=2),
                     finalizer_args=finalizer,
                     connection=conn,
@@ -613,7 +612,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
             await backend.enqueue_batch_atomic(
                 items,
                 batch_id=bid,
-                queue="default",
                 batch_row=_batch_row_for(bid, expected_size=2),
                 finalizer_args=finalizer,
                 connection=conn,
@@ -672,7 +670,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
                 await backend.enqueue_batch_atomic(
                     items,
                     batch_id=armed_bid,
-                    queue="default",
                     batch_row=_batch_row_for(armed_bid, expected_size=2),
                     finalizer_args=None,
                     connection=conn,
@@ -681,7 +678,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
                 await backend.enqueue_batch_atomic(
                     items,
                     batch_id=bid,
-                    queue="default",
                     batch_row=_batch_row_for(bid, expected_size=2),
                     finalizer_args=None,
                     connection=conn,
@@ -715,7 +711,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
             await backend.enqueue_batch_atomic(
                 items,
                 batch_id=bid,
-                queue="default",
                 batch_row=_batch_row_for(bid, expected_size=1),
                 finalizer_args=None,
                 connection=conn,
@@ -752,7 +747,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
                 rows = await backend.enqueue_batch_atomic(
                     [keyed, fresh],
                     batch_id=bid,
-                    queue="default",
                     batch_row=_batch_row_for(bid, expected_size=2),
                     finalizer_args=None,
                     connection=conn,
@@ -787,7 +781,6 @@ class TestPostgresEnqueueBatchAtomicCallerConnection:
                 await backend.enqueue_batch_atomic(
                     [colliding],
                     batch_id=bid,
-                    queue="default",
                     batch_row=_batch_row_for(bid, expected_size=1),
                     finalizer_args=None,
                     connection=conn,
@@ -821,7 +814,6 @@ class TestPostgresEnqueueBatchAtomicRollback:
             await backend.enqueue_batch_atomic(
                 gen(),
                 batch_id=bid,
-                queue="default",
                 batch_row=None,
                 finalizer_args=None,
             )

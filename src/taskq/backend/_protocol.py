@@ -217,11 +217,14 @@ __all__ = [
 #     projection silently falls worker admission back to the historical
 #     label - the moved-actor queue-cap bypass, the same silent-misbehaviour
 #     class the bump rule covers.
-#     enqueue_batch_atomic gained the optional `connection` keyword: a
-#     documented no-bump incompatibility, a pre-v3 implementation without
-#     the keyword fails loudly with TypeError on the first
-#     connection-carrying call rather than silently writing the batch
-#     outside the caller's transaction.
+#     enqueue_batch_atomic gained the optional `connection` keyword and
+#     dropped the unused `queue` parameter (the batch row's queue comes
+#     from `batch_row.queue`): both are documented no-bump incompatibilities
+#     in the unreleased v3 contract. Because JobsClient passes
+#     `connection=connection` unconditionally (even when `None`), an older
+#     third-party backend passes the version-3 assertion and fails loudly
+#     with TypeError on its first managed client batch of any kind;
+#     TypeError is the only runtime signal.
 #     poll_job_events and latest_event_id added (required), the general
 #     job_events cursor. A pre-v3 implementation lacks both, so a consumer
 #     call raises AttributeError (loud, not silent). latest_event_id gained
@@ -3223,7 +3226,6 @@ class Backend(Protocol):
         items: Iterable[EnqueueArgs],
         *,
         batch_id: UUID,
-        queue: str,
         batch_row: BatchRow | None,
         finalizer_args: EnqueueArgs | None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -3238,6 +3240,8 @@ class Backend(Protocol):
         must open a top-level transaction when the caller's connection is
         bare. Without *connection* the backend owns the scope.
 
+        Each member's queue comes from its ``EnqueueArgs.queue`` and the
+        batch row's queue comes from ``batch_row.queue``.
         ``batch_row.expected_size`` selects the write order. A positive
         value is a sized batch: the finalizer, then the batch row, then the
         members. ``0`` is the streaming sentinel (or there is no batch row):

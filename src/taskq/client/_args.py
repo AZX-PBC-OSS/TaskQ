@@ -431,7 +431,7 @@ def build_batch_args(
     max_pending_by_actor: Mapping[str, int | None] | None = None,
     parent_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
-    item_index_base: int | None = None,
+    item_index_base: int | None = 0,
 ) -> list[EnqueueArgs]:
     """Build EnqueueArgs for every item in a batch, merging ``batch_id`` into metadata.
 
@@ -449,15 +449,15 @@ def build_batch_args(
     :func:`apply_max_pending_overrides` instead. When omitted, each
     actor's literal is used, exactly as before.
 
-    ``idempotency_max_bytes`` forwards the client's configured key bound
+    ``idempotency_max_bytes`` forwards the configured key bound
     (``TASKQ_IDEMPOTENCY_KEY_MAX_BYTES``) into every item's validation, so
     the batch arms enforce the same limit the scalar arm does.
 
-    ``item_index_base`` is the stream-global coordinate of ``items[0]``
-    (the streaming chunked arm's committed prefix). Set it on the
-    streaming path so a payload failure names the item's position in the
-    CALLER's stream; leave it ``None`` for materialized batches, whose
-    historical wording is ``actor '<name>'`` with no index.
+    ``item_index_base`` is the caller-global coordinate of ``items[0]``
+    (``0`` for materialized batches, the committed prefix for streaming
+    chunks), so a payload failure names the failing item's position in
+    the caller's batch or stream. Pass ``None`` only when no item
+    coordinate applies.
 
     ``parent_id`` is the fan-out ledger stamp: the caller read
     the ambient parent context once per call and passed it here, every
@@ -508,8 +508,8 @@ def apply_max_pending_overrides(
     cap (operator-stored override when set, else the ``@actor`` literal) is
     then stamped on in one place here rather than hand-rolled at each call
     site. An entry whose resolved cap is ``None`` or already equal to the
-    args' cap is left untouched, so the common uncapped case allocates
-    nothing.
+    args' cap is left untouched, avoiding per-item ``replace``
+    allocations in the common uncapped case.
     """
     resolved: list[EnqueueArgs] = []
     for args in args_list:
@@ -523,8 +523,10 @@ def apply_max_pending_overrides(
 def build_finalizer_args(
     finalizer: "EnqueueItem[Any]",
     *,
+    max_pending: int | None = None,
     parent_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
+    item_index: int | None = None,
 ) -> EnqueueArgs:
     """Build the args for the finalizer job of a batch that has extras.
 
@@ -543,7 +545,11 @@ def build_finalizer_args(
     raises the sanitized
     :class:`~taskq.exceptions.PayloadValidationError` on every arm —
     pydantic's raw ``ValidationError`` embeds the payload value in its
-    message.
+    message. Pass ``item_index=len(items)`` on sized batches so the
+    finalizer's coordinate matches the backend's ``[*members, finalizer]``
+    layout; streaming batches leave it ``None`` until the stream length is
+    known. ``max_pending`` optionally supplies the resolved effective cap
+    for the finalizer's actor when already known before building.
     """
     return build_enqueue_args(
         finalizer.actor_ref,
@@ -556,9 +562,11 @@ def build_finalizer_args(
         idempotency_scope=finalizer.idempotency_scope,
         metadata=dict(finalizer.metadata),
         start_to_close=finalizer.start_to_close,
+        max_pending=max_pending,
         tags=finalizer.tags,
         idempotency_max_bytes=idempotency_max_bytes,
         parent_id=parent_id,
+        item_index=item_index,
     )
 
 

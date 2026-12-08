@@ -5,7 +5,7 @@ Pure-Python tests against the in-memory backend. No PG required.
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import asyncpg
@@ -28,6 +28,7 @@ from taskq.exceptions import (
 )
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
 
 _SENTINEL_POOL = object()
 
@@ -1370,7 +1371,10 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
     backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
 
     expected_actor = ref.name if invalid == "item" else "batch_finalizer"
-    with pytest.raises(PayloadValidationError, match=f"actor {expected_actor!r}") as exc_info:
+    expected_index = 0 if invalid == "item" else 1
+    with pytest.raises(
+        PayloadValidationError, match=rf"for item {expected_index} \(actor={expected_actor!r}\)"
+    ) as exc_info:
         await enqueuer.enqueue_batch(
             [
                 EnqueueItem(actor_ref=ref, payload=bad_payload)
@@ -1384,6 +1388,8 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
                 else None
             ),
         )
+
+    assert exc_info.value.item_index == expected_index
 
     # The message carries the actor and the model title, never the rejected
     # payload: pydantic's raw ValidationError text embeds the input value,
@@ -1621,3 +1627,202 @@ async def test_enqueue_batch_mixed_actors_preserve_per_item_result_adapters(
     assert await handles[0].wait(timeout=1.0) == _ResultAlpha(alpha="a1")
     assert await handles[1].wait(timeout=1.0) == _ResultBeta(beta="b2")
     assert await handles[2].wait(timeout=1.0) is None
+
+
+# ── Stored finalizer cap override ────────────────────────────────────────
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection"])
+async def test_in_actor_managed_batch_enforces_stored_finalizer_cap(mode: _EnqueuerMode) -> None:
+    """An operator-stored ``max_pending`` override on a literal-less finalizer
+    actor refuses the in-actor managed batch and leaves zero new rows."""
+    backend = _make_backend()
+    member_ref = _make_actor_ref(name="in_actor_stored_cap_member")
+    finalizer_ref = _make_actor_ref(name="in_actor_stored_cap_finalizer")
+    backend.register_actor_config(actor=finalizer_ref.name, max_pending=1)
+    await backend.enqueue(make_enqueue_args(actor=finalizer_ref.name, queue=finalizer_ref.queue))
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member_ref, "m0")],
+            batch_id=batch_id,
+            connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object.
+            finalizer=_item(finalizer_ref, "fin"),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert sum(1 for r in backend._jobs.values() if r.actor == member_ref.name) == 0
+    assert sum(1 for r in backend._jobs.values() if r.actor == finalizer_ref.name) == 1
+
+
+# ── Explicit connection resolution for worker transaction connections ────
+
+
+def test_resolve_connection_classifies_worker_transaction_conn_and_proxies() -> None:
+    """Explicit ``connection=`` matching the worker's transaction connection
+    (directly or via its unwrapped physical connection) stays transactional;
+    a distinct caller connection stays non-transactional."""
+
+    class _PhysicalConn:
+        pass
+
+    class _ProxyConn:
+        def __init__(self, physical: _PhysicalConn) -> None:
+            self._con = physical
+
+    physical = _PhysicalConn()
+    proxy_a = _ProxyConn(physical)
+    proxy_b = _ProxyConn(physical)
+    separate = _ProxyConn(_PhysicalConn())
+
+    backend = _make_backend()
+    bound_enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=None,
+        backend=backend,
+        transaction_conn=proxy_a,  # type: ignore[arg-type]  # Why: minimal stand-in exercising _con unwrapping identity.
+    )
+    assert bound_enqueuer._resolve_connection(proxy_a) == (proxy_a, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(physical) == (physical, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(proxy_b) == (proxy_b, True)  # type: ignore[arg-type]
+    assert bound_enqueuer._resolve_connection(separate) == (separate, False)  # type: ignore[arg-type]
+
+    loop_enqueuer = SubJobEnqueuer(
+        loop_scope_resolved={asyncpg.Connection: proxy_a},
+        worker_pool=None,
+        backend=backend,
+    )
+    assert loop_enqueuer._resolve_connection(proxy_a) == (proxy_a, True)  # type: ignore[arg-type]
+    assert loop_enqueuer._resolve_connection(physical) == (physical, True)  # type: ignore[arg-type]
+    assert loop_enqueuer._resolve_connection(separate) == (separate, False)  # type: ignore[arg-type]
+
+
+# ── Materialized batch payload validation item_index ─────────────────────
+
+
+@pytest.mark.parametrize("mode", ["autonomous", "explicit_connection", "buffered"])
+@pytest.mark.parametrize("managed", [False, True], ids=["plain", "managed"])
+async def test_enqueue_batch_payload_validation_reports_item_index(
+    mode: _EnqueuerMode,
+    managed: bool,
+) -> None:
+    """A malformed item at index 2 in a materialized in-actor batch reports
+    ``item_index == 2`` across plain and managed arms."""
+    backend = _make_backend()
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    enqueuer, conn = _make_enqueuer_for_mode(mode, backend, clock)
+    ref = _make_actor_ref()
+    items = [
+        _item(ref, "ok-0"),
+        _item(ref, "ok-1"),
+        EnqueueItem(actor_ref=ref, payload=_OtherPayload()),
+    ]
+
+    with pytest.raises(PayloadValidationError, match=r"for item 2") as exc_info:
+        await enqueuer.enqueue_batch(
+            items,
+            connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a stub connection object.
+            failure_policy=AbortBatchAfter(2) if managed else None,
+        )
+
+    assert exc_info.value.item_index == 2
+
+
+# ── Configured idempotency_max_bytes parity ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("limit", "key_len", "should_accept"),
+    [
+        (64, 64, True),
+        (64, 100, False),
+        (1200, 1100, True),
+        (1200, 1201, False),
+    ],
+    ids=["lowered_at_limit", "lowered_over_limit", "raised_under_limit", "raised_over_limit"],
+)
+async def test_sub_job_enqueuer_enforces_configured_idempotency_max_bytes(
+    limit: int,
+    key_len: int,
+    should_accept: bool,
+) -> None:
+    """Lowered and raised ``idempotency_max_bytes`` bounds apply identically
+    across scalar, plain-batch, managed-batch item, and finalizer arms."""
+    backend = _make_backend()
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=cast("asyncpg.Pool", object()),
+        backend=backend,
+        idempotency_max_bytes=limit,
+    )
+    ref = _make_actor_ref()
+    fin_ref = _make_actor_ref(name="idem_bound_finalizer")
+
+    def _key(prefix: str) -> str:
+        return prefix + "k" * (key_len - len(prefix))
+
+    if should_accept:
+        await enqueuer.enqueue(ref, _Payload(), idempotency_key=_key("s-"))
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-"))]
+        )
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-"))],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(
+                actor_ref=fin_ref, payload=_Payload(), idempotency_key=_key("f-")
+            ),
+        )
+    else:
+        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+            await enqueuer.enqueue(ref, _Payload(), idempotency_key=_key("s-"))
+        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+            await enqueuer.enqueue_batch(
+                [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("p-"))]
+            )
+        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+            await enqueuer.enqueue_batch(
+                [EnqueueItem(actor_ref=ref, payload=_Payload(), idempotency_key=_key("m-"))],
+                failure_policy=AbortBatchAfter(1),
+            )
+        with pytest.raises(ValueError, match=f"at most {limit} UTF-8 bytes"):
+            await enqueuer.enqueue_batch(
+                [EnqueueItem(actor_ref=ref, payload=_Payload())],
+                finalizer=EnqueueItem(
+                    actor_ref=fin_ref, payload=_Payload(), idempotency_key=_key("f-")
+                ),
+            )
+
+
+async def test_in_memory_runner_propagates_idempotency_max_bytes_to_ctx_jobs() -> None:
+    """``InMemoryBackend(idempotency_max_bytes=...)`` flows into the actor's ``ctx.jobs``."""
+    backend = InMemoryBackend(
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        idempotency_max_bytes=64,
+    )
+    child_ref = _make_actor_ref(name="runner_idem_child")
+    caught: list[str] = []
+
+    async def _parent_stub(_payload: object, ctx: Any) -> None:
+        try:
+            await ctx.jobs.enqueue(child_ref, _Payload(), idempotency_key="x" * 100)
+        except ValueError as exc:
+            caught.append(str(exc))
+
+    backend.register_stub("runner_idem_parent", _parent_stub, payload_type=_Payload)
+    await backend.enqueue(
+        make_enqueue_args(
+            actor="runner_idem_parent",
+            queue="default",
+            payload={"value": "go"},
+            scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
+        )
+    )
+    await backend.run_until_drained()
+
+    assert len(caught) == 1
+    assert "at most 64 UTF-8 bytes" in caught[0]

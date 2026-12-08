@@ -353,8 +353,11 @@ class TestTU8PayloadValidationFailure:
         bad_item = EnqueueItem(actor_ref=_test_actor, payload=_BadPayload())
         items = [_make_item(0), bad_item, _make_item(2)]
 
-        with pytest.raises(PayloadValidationError):
+        with pytest.raises(PayloadValidationError) as exc_info:
             await client.enqueue_batch(items)
+
+        assert exc_info.value.item_index == 1
+        assert "for item 1" in str(exc_info.value)
 
     async def test_no_rows_inserted_when_batch_fails(self) -> None:
         backend = _make_backend()
@@ -389,11 +392,16 @@ class TestFinalizerPayloadValidation:
             actor_ref=_test_actor, payload=_ForeignPayload(name="secret-finalizer-input")
         )
 
-        with pytest.raises(PayloadValidationError, match="actor 'batch_test_actor'") as exc_info:
+        expected_pattern = (
+            "actor 'batch_test_actor'" if streaming else r"for item 2 \(actor='batch_test_actor'\)"
+        )
+        with pytest.raises(PayloadValidationError, match=expected_pattern) as exc_info:
             if streaming:
                 await client.enqueue_batch_streaming(items, batch_id=batch_id, finalizer=finalizer)
             else:
                 await client.enqueue_batch(items, batch_id=batch_id, finalizer=finalizer)
+
+        assert exc_info.value.item_index == (None if streaming else 2)
 
         # The message names the actor, never the rejected payload: the raw
         # pydantic ValidationError text embeds the input value.
@@ -1473,3 +1481,37 @@ class TestStoredCapOverrideOnMaterializedBatch:
         assert type(exc_info.value) is MaxPendingExceededError
         assert await backend.get_batch(batch_id) is None
         assert len(list(await backend.list_jobs(JobFilter(actor=_member.name)))) == 1
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["materialized", "streaming"])
+    async def test_managed_batch_enforces_a_stored_finalizer_cap(self, streaming: bool) -> None:
+        from taskq.backend._protocol import JobFilter
+        from taskq.testing.jobs import make_enqueue_args
+
+        @actor(name="batch_stored_cap_fin_member")
+        async def _member(_payload: _Payload) -> None:
+            pass
+
+        @actor(name="batch_stored_cap_finalizer")
+        async def _finalizer(_payload: _Payload) -> None:
+            pass
+
+        backend = _make_backend()
+        backend.register_actor_config(actor=_finalizer.name, max_pending=1)
+        await backend.enqueue(make_enqueue_args(actor=_finalizer.name, queue=_finalizer.queue))
+        client = _make_client(backend)
+        batch_id = new_uuid()
+        items = [EnqueueItem(actor_ref=_member, payload=_Payload(value=0))]
+        finalizer = EnqueueItem(actor_ref=_finalizer, payload=_Payload(value=99))
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            if streaming:
+                await client.enqueue_batch_streaming(
+                    iter(items), batch_id=batch_id, finalizer=finalizer
+                )
+            else:
+                await client.enqueue_batch(items, batch_id=batch_id, finalizer=finalizer)
+
+        assert type(exc_info.value) is MaxPendingExceededError
+        assert await backend.get_batch(batch_id) is None
+        assert len(list(await backend.list_jobs(JobFilter(actor=_member.name)))) == 0
+        assert len(list(await backend.list_jobs(JobFilter(actor=_finalizer.name)))) == 1

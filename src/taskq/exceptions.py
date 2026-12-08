@@ -1533,11 +1533,12 @@ class ConcurrentConnectionError(TaskQError):
 
 
 class SubEnqueueError(TaskQError):
-    """Raised by flush_buffer() when one or more buffered sub-job enqueues fail after parent commit.
+    """Raised by flush_buffer() when one or more buffered sub-jobs or managed batches fail to enqueue after parent commit.
 
     ``failed_items`` carries each failed ``EnqueueArgs`` and the exception
-    that caused the enqueue to fail.  The parent job has already been
-    marked succeeded, this exception signals that child jobs were lost.
+    that caused the enqueue to fail (a failed managed batch reports each of
+    its members and its finalizer). The parent job has already been marked
+    succeeded; this exception signals that child jobs were lost.
     """
 
     def __init__(

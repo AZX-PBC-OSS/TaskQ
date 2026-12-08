@@ -2548,3 +2548,118 @@ def test_chained_pydantic_validation_error_redacts_input_and_preserves_field_dia
     assert "input_value" not in span_stacktrace
     assert "tenant_id" in span_stacktrace
     assert "int_parsing" in span_stacktrace
+
+
+def test_ordinary_exception_chain_with_note_and_group_is_byte_identical_to_stdlib() -> None:
+    """The ordinary-exception fast path (no validation error reachable) must
+    stay byte-identical to ``traceback.format_exception`` across chained causes,
+    ``add_note(...)``, and ``ExceptionGroup`` members."""
+    import traceback
+
+    from taskq.obs import safe_traceback_text
+
+    try:
+        try:
+            inner = ValueError("leaf detail")
+            inner.add_note("leaf diagnostic note")
+            raise inner
+        except ValueError as leaf:
+            member = RuntimeError("group member failure")
+            member.add_note("member note")
+            group = ExceptionGroup("outer group", [member])
+            group.add_note("group note")
+            raise group from leaf
+    except ExceptionGroup as exc:
+        expected = "".join(traceback.format_exception(exc))
+        assert safe_traceback_text(exc) == expected
+
+
+def test_sanitized_validation_chain_preserves_notes_repeated_members_and_group_bounds() -> None:
+    """When a validation error is reachable, sanitization must preserve
+    ``__notes__``, render a group member that is also ``__context__`` without
+    empty sub-exception blocks, and enforce CPython's ``max_group_width`` (15)
+    and ``max_group_depth`` (10) elision bounds."""
+    from pydantic import BaseModel, ValidationError
+
+    from taskq._validation import validate_actor_payload
+    from taskq.exceptions import PayloadValidationError
+    from taskq.obs import safe_traceback_text
+
+    canary = "canary-secret-redaction-77123"
+
+    class _StrictModel(BaseModel):
+        count: int
+
+    def _make_validation_error(marker: str) -> ValidationError:
+        try:
+            _StrictModel.model_validate({"count": marker})
+        except ValidationError as err:
+            return err
+        raise AssertionError("expected ValidationError")
+
+    # 1. Chained validation error and PayloadValidationError both preserve add_note().
+    ve_noted = _make_validation_error(canary)
+    ve_noted.add_note("validation-cause-note")
+    try:
+        try:
+            raise ve_noted
+        except ValidationError as cause:
+            outer = RuntimeError("wrapper failure")
+            outer.add_note("outer-wrapper-note")
+            raise outer from cause
+    except RuntimeError as chained:
+        rendered_chained = safe_traceback_text(chained)
+        assert "validation-cause-note" in rendered_chained
+        assert "outer-wrapper-note" in rendered_chained
+        assert "count" in rendered_chained
+        assert "int_parsing" in rendered_chained
+        assert canary not in rendered_chained
+        assert "input_value" not in rendered_chained
+
+    try:
+        validate_actor_payload(_StrictModel, {"count": canary}, actor="noted_actor")
+    except PayloadValidationError as pve:
+        pve.add_note("payload-wrapper-note")
+        rendered_pve = safe_traceback_text(pve)
+        assert "payload-wrapper-note" in rendered_pve
+        assert "count" in rendered_pve
+        assert canary not in rendered_pve
+        assert "input_value" not in rendered_pve
+
+    # 2. A group member that is also the group's __context__ renders in both
+    #    places without emitting an empty sub-exception block.
+    shared_ve = _make_validation_error(canary)
+    try:
+        try:
+            raise shared_ve
+        except ValidationError:
+            raise ExceptionGroup("repeated-member-group", [shared_ve])  # noqa: B904  # Why: intentionally creates implicit __context__ equal to a group member.
+    except ExceptionGroup as repeated_group:
+        rendered_repeated = safe_traceback_text(repeated_group)
+        assert canary not in rendered_repeated
+        assert "input_value" not in rendered_repeated
+        assert "+---------------- 1 ----------------" in rendered_repeated
+        # Both the __context__ block and the group's sub-exception block carry
+        # the sanitized validation summary.
+        assert rendered_repeated.count("ValidationError: _StrictModel") == 2
+
+    # 3. A 20-child ExceptionGroup respects CPython's max_group_width (15).
+    wide_children = [_make_validation_error(f"{canary}-{i}") for i in range(20)]
+    wide_group = ExceptionGroup("wide-validation-group", wide_children)
+    rendered_wide = safe_traceback_text(wide_group)
+    assert canary not in rendered_wide
+    assert "input_value" not in rendered_wide
+    assert "+---------------- 15 ----------------" in rendered_wide
+    assert "+---------------- 16 ----------------" not in rendered_wide
+    assert "and 5 more exceptions" in rendered_wide
+
+    # 4. A deeply nested (>10) ExceptionGroup respects CPython's max_group_depth (10)
+    #    instead of degrading to the fallback marker.
+    nested: BaseException = _make_validation_error(canary)
+    for depth in range(15):
+        nested = ExceptionGroup(f"depth-{depth}", [nested])
+    rendered_deep = safe_traceback_text(nested)
+    assert canary not in rendered_deep
+    assert "input_value" not in rendered_deep
+    assert "<exception traceback rendering failed>" not in rendered_deep
+    assert "max_group_depth is 10" in rendered_deep

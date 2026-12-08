@@ -1066,7 +1066,6 @@ async def enqueue_batch_atomic(
     items: Iterable[EnqueueArgs],
     *,
     batch_id: UUID,
-    queue: str,
     batch_row: BatchRow | None,
     finalizer_args: EnqueueArgs | None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -1101,11 +1100,6 @@ async def enqueue_batch_atomic(
     materializes the full list.  On any exception (including generator
     failure mid-stream) the scope is rolled back and the exception
     re-raised.
-
-    Why *queue* is unused here: this implementation takes each job's queue
-    from ``args.queue`` and the batch row's from *batch_row*, so the
-    batch-level queue is already carried by both. It remains in the
-    ``Backend.enqueue_batch_atomic`` protocol signature for compatibility.
     """
     if connection is not None:
         return await _enqueue_batch_atomic_scoped(
