@@ -786,7 +786,7 @@ def register(router: APIRouter) -> None:
                     "kind": kind,
                     "backend": backend,
                     "config_summary": config_summary,
-                    # U5: the reset route can only serve primitives this
+                    # The reset route can only serve primitives this
                     # process's registry knows; a rendered Reset for a
                     # registry-absent bucket is a dead button (it 404s).
                     "in_registry": True,
@@ -908,7 +908,7 @@ def register(router: APIRouter) -> None:
                         "kind": pg_row["kind"],
                         "backend": "postgres",
                         "config_summary": "",
-                        # U5: worker-published state only - the registry
+                        # Worker-published state only - the registry
                         # in this process has no primitive to reset.
                         "in_registry": False,
                         "pg_state": pg_row["state"],
@@ -1021,8 +1021,8 @@ def register(router: APIRouter) -> None:
         except reset_outage_family as exc:
             # The store cannot serve the reset (a replica promoted
             # mid-flight answers readonly, a maxmemory breach answers OOM,
-            # the #421 outage classes; plus the connection/timeout shapes
-            # the same fallback absorbs on the acquire path). No fallback
+            # plus the connection-loss/timeout shapes the same fallback
+            # absorbs on the acquire path). No fallback
             # exists here (see the family's comment above), so the honest
             # answer is the same 503/Retry-After the timeout arm gives:
             # the reset's round trip must reach the operator as a clean

@@ -251,8 +251,9 @@ async def test_job_detail_runs_exactly_one_refresh_transport_per_mode(
 ) -> None:
     """The job detail page's transport is realtime.js in every mode (its own
     script block says so: polling deployments would otherwise have a
-    progress section nothing ever updated). The meta refresh alongside it is
-    the #337 double-fetch on this page: polling mode must never render both.
+    progress section nothing ever updated). The meta refresh alongside it
+    would double-fetch the page in polling mode: polling mode must never
+    render both.
     """
     import taskq.web.admin.jobs as jobs_module
 
@@ -266,7 +267,7 @@ async def test_job_detail_runs_exactly_one_refresh_transport_per_mode(
     assert f"/jobs/{job_id}/cancel" in polling_html, "the job page rendered"
     assert 'http-equiv="refresh"' not in polling_html, (
         "polling mode's job page runs realtime.js's poll - a meta refresh "
-        "alongside it is the double-fetch #337 named"
+        "alongside it would double-fetch the page"
     )
     assert "realtime.js" in polling_html, "realtime.js is the page's transport"
 
@@ -392,7 +393,7 @@ async def test_rate_limit_reset_confirm_never_interpolates_the_bucket_name_into_
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
 
-    # U5: the reset form renders only for buckets this process's registry
+    # The reset form renders only for buckets this process's registry
     # knows, so the hostile name rides a registered primitive (the PG row
     # adds the same name as worker-published state, read-only there - the
     # form is the registry bucket's). The row is a real row: the bucket

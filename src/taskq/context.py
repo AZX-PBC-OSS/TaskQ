@@ -709,7 +709,7 @@ class JobContext[P: BaseModel]:
 
         buffer = self._progress_buffers.get(self.job_id)
         if buffer is None or buffer.attempt != self.attempt:
-            # Epoch-fenced read (the issue-461 class): the buffer at the
+            # Epoch-fenced read: the buffer at the
             # key is per-attempt, and a same-worker re-claim of the job
             # seeds a new buffer at the same key while this stale
             # attempt's context still exists. A stale ctx must neither
