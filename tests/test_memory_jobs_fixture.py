@@ -193,9 +193,10 @@ def test_retention_policy_floor_get_type_hints_resolves_without_asyncpg() -> Non
 def test_template_module_imports_without_the_driver_or_test_stack() -> None:
     """importing taskq.testing.template is lightweight.
 
-    The module defers the asyncpg driver, the migration runner, and every
-    test-only dependency until a database operation actually runs, so a
-    consumer can import the helper in a process that has none of them.
+    The module defers the asyncpg driver, the migration runner, the text
+    toolkit, and every test-only dependency, so a consumer can import the
+    helper without loading them. Fingerprinting loads the migration runner
+    that carries ``Phase``; database operations load the driver.
     """
     result = subprocess.run(
         [
@@ -203,7 +204,7 @@ def test_template_module_imports_without_the_driver_or_test_stack() -> None:
             "-c",
             "import taskq.testing.template; import sys; "
             "leaked = [name for name in "
-            "('asyncpg', 'redis', 'testcontainers', 'pytest', 'filelock') "
+            "('asyncpg', 'taskq.migrate', 'taskq._text', 'redis', 'testcontainers', 'pytest', 'filelock') "
             "if name in sys.modules]; "
             "assert not leaked, leaked",
         ],
@@ -221,7 +222,7 @@ def test_template_module_imports_without_the_driver_or_test_stack() -> None:
 async def test_backend_pair_memory_without_integration_marker(
     backend_pair: object,
 ) -> None:
-    """Regression (findings-1 Warning 1): backend_pair's memory param
+    """Regression: backend_pair's memory param
     works without ``@pytest.mark.integration``. The pg param is
     automatically skipped via ``pytest.skip`` so the unit tier stays
     container-free.

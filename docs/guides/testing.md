@@ -1025,11 +1025,16 @@ requested, seeded, and costs a database copy instead of a migration replay.
 
 The template's name is a fingerprint of everything that determines its
 contents: the migration set with its rendered checksums, the schema name,
-the seeded actor set (when seeding is requested), and an `extra_fingerprint`
-you supply for any additional setup. With the default prefix, the same inputs
-derive the same name in every process and every run, so a cluster that
-already holds the template serves the next run. Changed inputs derive a
-different name, so an existing template can never serve stale contents.
+the seeded actor set (when seeding is requested), an `extra_fingerprint`
+you supply for any additional setup, and any non-default `phase`,
+`base_template`, `owner`, or `migrate_role`. A `migrate_dsn` supplied
+without an explicit `migrate_role` contributes its URI username as the
+effective role, so templates built by different migration roles never share
+a name. With the default prefix, the
+same inputs derive the same name in every process and every run, so a
+cluster that already holds the template serves the next run. Changed inputs
+derive a different name, so an existing template can never serve stale
+contents.
 
 ```python
 from taskq.testing.template import migration_fingerprint, template_db_name
@@ -1038,7 +1043,7 @@ print(migration_fingerprint(schema="taskq", seed_default_actors=True))
 print(template_db_name(schema="taskq", seed_default_actors=True))
 ```
 
-### Downstream conftest recipe
+### Minimal downstream conftest recipe
 
 The published `module_pg_schema` hashes a per-module schema name and calls
 `apply_pending`. A suite that clones a pre-migrated database overrides it with
@@ -1164,6 +1169,389 @@ Read the recipe's pieces separately:
   failure is logged, never raised), so a transient failure cannot leave an
   intact template looking like a crashed partial build.
 
+### Migration phases and sealed template chaining
+
+`phase` restricts which bundled migrations a build applies: `None` (the
+default) applies all of them, `"pre"` and `"post"` apply only that phase.
+A suite that mirrors the rolling-deploy posture can therefore build a
+pre-only template, test against that state, and chain a post template on top
+instead of replaying the whole migration set for each variant.
+
+`base_template` layers the build on an existing sealed template instead of
+the pristine `template0`. Any database marked `IS_TEMPLATE = true` with
+`ALLOW_CONNECTIONS = false` is accepted; the site-mutable `template1` and
+the cluster's own `postgres` database are rejected. A custom base is cloned
+through the same bounded SQLSTATE 55006 retry as a scratch clone, and the
+child holds its own files once sealed: dropping the base leaves a sealed
+child intact and reusable.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.testing.template import ensure_migrated_template_db
+
+pre_template = await ensure_migrated_template_db(admin_dsn, schema="taskq", phase="pre")
+post_template = await ensure_migrated_template_db(
+    admin_dsn,
+    schema="taskq",
+    phase="post",
+    base_template=pre_template,
+    seed_default_actors=True,
+)
+```
+
+Two chaining rules keep a template's name honest about its contents:
+
+* `phase="post"` with the default `base_template="template0"` is refused
+  before any connection opens. A post migration may only run after its
+  same-version pre counterpart, so a post-only template has to be chained
+  onto a base that already carries the pre migrations.
+* A `phase="pre"` build on a custom base is refused when that base's
+  `{schema}.schema_migrations` ledger already records a `:post` migration;
+  the resulting template would contain migrations a pre-phase template must
+  not have.
+
+### Multi-role templates and least-privilege ownership
+
+By default the administrative connection both manages the database lifecycle
+and runs the migrations, so every migrated table, index, and function in the
+template's schema is owned by the administrator. A suite that runs migrations
+as a separate least-privilege role keeps the lifecycle on `admin_dsn` and
+passes a second connection:
+
+* `migrate_dsn` opens the migration session. `apply_pending`, `seed_actors`,
+  and `extra_setup` run on it, so the objects they create are owned by that
+  session's effective role instead of the administrator.
+* `migrate_role` names the effective role the migration session must use. When
+  it is omitted, the role is the DSN's decoded URI username. Either way the
+  build asserts `SELECT current_user` against it before any migration runs; a
+  session whose effective role differs fails closed, and the partial target is
+  removed rather than left looking complete. This checks the role that owns the
+  objects, which can differ from the authenticated user when the session sets
+  `ROLE`. The role name is compared, never interpolated into SQL, and no DSN,
+  password, or decoded userinfo ever appears in an error or a log line.
+* `pre_migrate_setup(conn, schema)` runs under the administrator before the
+  migrations and establishes what a fresh database does not inherit: a
+  `GRANT ... ON DATABASE` the migration role needs, and the
+  `ALTER DEFAULT PRIVILEGES` that decide who may read the tables it creates.
+  With `migrate_dsn` it runs on a short-lived admin connection that closes
+  before the migration connection opens; without one it shares the single
+  admin template connection. `extra_fingerprint` is required whenever
+  `extra_setup` or `pre_migrate_setup` is supplied, because either hook
+  changes the template's contents.
+* `owner` sets the template database's owner. `create_migrated_scratch_db`
+  spells the same input `template_owner`, and its `scratch_owner` sets the
+  clone's owner instead. Owner names are plain unquoted PostgreSQL
+  identifiers (`[A-Za-z_][A-Za-z0-9_]*`, at most 63 bytes), because the build
+  interpolates them into `OWNER` DDL.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def grant_migration_privileges(conn: asyncpg.Connection, _schema: str) -> None:
+    grant = await conn.fetchval(
+        "SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
+        "app_migrate",
+    )
+    await conn.execute(str(grant))
+
+
+template = await ensure_migrated_template_db(
+    admin_dsn,
+    schema="taskq",
+    owner="app_template_owner",
+    migrate_dsn=migrate_dsn,
+    migrate_role="app_migrate",
+    pre_migrate_setup=grant_migration_privileges,
+    extra_fingerprint="app-migrate-role-v1",
+)
+```
+
+### Per-test clones, `scratch_owner`, and `post_clone_setup`
+
+`clone_scratch_db(admin_dsn, db_name, *, template_db, ...)` is the narrow
+entry point for a suite that built its templates once: pass the sealed name
+`ensure_migrated_template_db` returned and nothing else template-related.
+It validates the target name, prefix, source, owner, retry bound, and timeout
+before connecting, requires the source to be sealed, and fails closed on an
+existing target instead of dropping or reusing it. A clone that collides with
+a live session on the template is retried boundedly on SQLSTATE 55006;
+foreign sessions are never terminated.
+
+`owner` sets the scratch database's owner. `post_clone_setup(admin_conn, db_name)`
+runs on the administrative connection once the clone exists, so
+the database-level state PostgreSQL does not copy from a template - a
+`GRANT ... ON DATABASE`, an `ALTER DATABASE ... SET search_path` - is
+re-applied to every clone. If the hook fails or is cancelled, the new
+database is dropped through a fresh bounded connection and the original error
+propagates unchanged. That cleanup is best effort: an ordinary cleanup
+failure or its own timeout is reported once as
+`scratch-db-setup-cleanup-failed` with `database`, `host`, and `error_type`
+only, while external cancellation or a process-control signal during cleanup
+propagates and replaces the earlier error. `create_migrated_scratch_db`
+accepts the same `scratch_owner` and
+`post_clone_setup` for the one-shot path and delegates its cloning to
+`clone_scratch_db`, so both entry points share one clone and cleanup
+contract.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.testing.template import clone_scratch_db
+
+
+async def apply_database_state(conn: asyncpg.Connection, db_name: str) -> None:
+    grant = await conn.fetchval(
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)",
+        db_name,
+        "app_test_reader",
+    )
+    await conn.execute(str(grant))
+    setting = await conn.fetchval(
+        "SELECT format('ALTER DATABASE %I SET search_path = %I, public', $1::text, $2::text)",
+        db_name,
+        "taskq",
+    )
+    await conn.execute(str(setting))
+
+
+scratch_dsn = await clone_scratch_db(
+    admin_dsn,
+    "tq_sc_per_test_0123456789ab",
+    template_db=template,
+    owner="app_scratch_owner",
+    post_clone_setup=apply_database_state,
+)
+```
+
+### Blocked-drop diagnostics
+
+`drop_scratch_db` and `drop_template_db` emit one structured warning when
+`DROP DATABASE` is blocked, so a CI teardown failure names the sessions that
+hold the database instead of arriving as a bare exception. Diagnostics run
+only for the three failures a held-open database produces: SQLSTATE 55006
+(`ObjectInUseError`) reports `reason="in_use"`, while `TimeoutError` and
+`QueryCanceledError` report `reason="timeout"`. Any other failure - a
+permission error, a malformed name - opens no diagnostic connection.
+
+The snapshot uses a fresh connection (the one whose drop failed may be
+aborted or out of time), bounded as a whole by
+`min(2.0, operation_timeout_secs)`, and emits `database-drop-blocked` with
+`operation` (`scratch` or `template`), `reason`, `database`, `host`,
+`sessions`, `session_count`, and `session_limit`. Each session record carries
+`pid`, `usename`, `application_name`, `state`, `wait_event_type`,
+`wait_event`, `backend_type`, `xact_start`, `state_change`, and
+`blocking_pids`. Database-sourced strings are reduced to one 120-character
+line, so a hostile application name cannot forge a multi-line log record; SQL
+query text, query ids, and client addresses are never selected or logged. If
+the snapshot itself fails or runs out of time, a single
+`database-drop-diagnostics-failed` warning names only the exception type and
+the original drop error still propagates; external cancellation or a
+process-control signal during the snapshot propagates instead, because it is
+control flow rather than a diagnostic outcome. Before reporting,
+`drop_template_db` attempts to restore the template's seal; a restoration
+failure is logged without replacing the original drop error.
+
+### Assembled downstream recipe
+
+A real suite that needs every capability composes them once: a session-scoped
+phase chain built with the migration role, per-module and per-test clones of
+the sealed post-phase template, database-level state re-applied by
+`post_clone_setup`, and teardown of every database the session created.
+
+```python no-exec — not executed: a complete conftest.py file, not a fragment
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+from collections.abc import AsyncIterator
+
+import asyncpg
+import pytest
+import pytest_asyncio
+
+from taskq.testing.fixtures import ModulePgSchema, clean_pg_conn  # noqa: F401  # re-exported for test modules
+from taskq.testing.template import (
+    clone_scratch_db,
+    drop_scratch_db,
+    drop_template_db,
+    ensure_migrated_template_db,
+)
+
+ADMIN_DSN = os.environ["TASKQ_TEST_PG_DSN"]
+MIGRATE_DSN = os.environ["TASKQ_TEST_MIGRATE_DSN"]
+MIGRATE_ROLE = os.environ["TASKQ_TEST_MIGRATE_ROLE"]
+TEMPLATE_OWNER = os.environ["TASKQ_TEST_TEMPLATE_OWNER"]
+CHILD_TEMPLATE_OWNER = os.environ["TASKQ_TEST_CHILD_TEMPLATE_OWNER"]
+SCRATCH_OWNER = os.environ["TASKQ_TEST_SCRATCH_OWNER"]
+READER_ROLE = os.environ["TASKQ_TEST_READER_ROLE"]
+
+RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
+TEMPLATE_SCHEMA = "taskq"
+BASE_FINGERPRINT = "downstream-chain-base-v1"
+POST_FINGERPRINT = "downstream-chain-post-v1"
+
+
+@pytest.fixture(scope="session")
+def template_prefix(request: pytest.FixtureRequest) -> str:
+    # Each xdist worker owns a distinct template and scratch namespace, so its
+    # session teardown cannot drop databases another worker is still using.
+    worker_input = getattr(request.config, "workerinput", {})
+    worker_id = worker_input.get("workerid", "master")
+    return f"tq_recipe_{RUN_TOKEN}_{worker_id}_"
+
+
+def _scratch_db_name(kind: str, label: str, template_prefix: str) -> str:
+    digest = hashlib.sha256(f"{template_prefix}:{label}".encode()).hexdigest()[:12]
+    return f"tq_sc_{RUN_TOKEN}_{kind}_{digest}"
+
+
+async def _grant_migration_privileges(conn: asyncpg.Connection, _schema: str) -> None:
+    # Database-level grants a fresh database does not inherit: the migration
+    # role must be able to create the schema, and objects it creates must be
+    # readable by the application role.
+    grant_create = await conn.fetchval(
+        "SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
+        MIGRATE_ROLE,
+    )
+    await conn.execute(str(grant_create))
+    default_select = await conn.fetchval(
+        "SELECT format("
+        "'ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON TABLES TO %I', "
+        "$1::text, $2::text)",
+        MIGRATE_ROLE,
+        READER_ROLE,
+    )
+    await conn.execute(str(default_select))
+
+
+async def _mark_post_phase_template(conn: asyncpg.Connection, schema: str) -> None:
+    # Template-only content: it proves a clone came from the post-phase build.
+    await conn.execute(f'CREATE TABLE "{schema}".chain_marker (label text NOT NULL)')
+    await conn.execute(f'INSERT INTO "{schema}".chain_marker (label) VALUES ($1)', "post")
+
+
+async def _apply_database_state(conn: asyncpg.Connection, db_name: str) -> None:
+    # PostgreSQL copies a template's contents, never its database-level ACLs or
+    # ALTER DATABASE settings, so every clone re-applies them.
+    revoke = await conn.fetchval(
+        "SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', $1::text)", db_name
+    )
+    await conn.execute(str(revoke))
+    grant = await conn.fetchval(
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)",
+        db_name,
+        READER_ROLE,
+    )
+    await conn.execute(str(grant))
+    setting = await conn.fetchval(
+        "SELECT format('ALTER DATABASE %I SET search_path = %I, public', $1::text, $2::text)",
+        db_name,
+        TEMPLATE_SCHEMA,
+    )
+    await conn.execute(str(setting))
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def sealed_template_chain(template_prefix: str) -> AsyncIterator[tuple[str, str]]:
+    base_template = await ensure_migrated_template_db(
+        ADMIN_DSN,
+        schema=TEMPLATE_SCHEMA,
+        prefix=template_prefix,
+        phase="pre",
+        owner=TEMPLATE_OWNER,
+        migrate_dsn=MIGRATE_DSN,
+        migrate_role=MIGRATE_ROLE,
+        pre_migrate_setup=_grant_migration_privileges,
+        extra_fingerprint=BASE_FINGERPRINT,
+    )
+    try:
+        post_template = await ensure_migrated_template_db(
+            ADMIN_DSN,
+            schema=TEMPLATE_SCHEMA,
+            prefix=template_prefix,
+            seed_default_actors=True,
+            phase="post",
+            base_template=base_template,
+            owner=CHILD_TEMPLATE_OWNER,
+            migrate_dsn=MIGRATE_DSN,
+            migrate_role=MIGRATE_ROLE,
+            pre_migrate_setup=_grant_migration_privileges,
+            extra_setup=_mark_post_phase_template,
+            extra_fingerprint=POST_FINGERPRINT,
+        )
+    except BaseException:
+        # A failed session must not strand the pre-phase base it already
+        # built; the child's error is what the session must report.
+        with contextlib.suppress(Exception):
+            await drop_template_db(ADMIN_DSN, base_template, expected_prefix=template_prefix)
+        raise
+    try:
+        yield base_template, post_template
+    finally:
+        try:
+            await drop_template_db(ADMIN_DSN, post_template, expected_prefix=template_prefix)
+        finally:
+            await drop_template_db(ADMIN_DSN, base_template, expected_prefix=template_prefix)
+
+
+@pytest_asyncio.fixture(scope="module")
+async def module_pg_schema(
+    request: pytest.FixtureRequest,
+    template_prefix: str,
+    sealed_template_chain: tuple[str, str],
+) -> AsyncIterator[ModulePgSchema]:
+    _, post_template = sealed_template_chain
+    db_name = _scratch_db_name("module", request.module.__name__, template_prefix)
+    dsn = await clone_scratch_db(
+        ADMIN_DSN,
+        db_name,
+        template_db=post_template,
+        template_prefix=template_prefix,
+        owner=SCRATCH_OWNER,
+        post_clone_setup=_apply_database_state,
+    )
+    try:
+        yield ModulePgSchema(schema_name=TEMPLATE_SCHEMA, pg_dsn=dsn)
+    finally:
+        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
+
+
+@pytest_asyncio.fixture
+async def per_test_scratch_db(
+    request: pytest.FixtureRequest,
+    template_prefix: str,
+    sealed_template_chain: tuple[str, str],
+) -> AsyncIterator[str]:
+    _, post_template = sealed_template_chain
+    db_name = _scratch_db_name("test", request.node.nodeid, template_prefix)
+    dsn = await clone_scratch_db(
+        ADMIN_DSN,
+        db_name,
+        template_db=post_template,
+        template_prefix=template_prefix,
+        owner=SCRATCH_OWNER,
+        post_clone_setup=_apply_database_state,
+    )
+    try:
+        yield dsn
+    finally:
+        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
+```
+
+The session fixture drops the post-phase child before the pre-phase base. The
+child holds its own files after sealing, so either order is safe, but
+removing the dependent name first keeps a crashed teardown's leftovers
+explicable from `pg_database` alone. `tests/test_testing_template_downstream_recipe.py`
+runs this composition as an isolated downstream pytest project in both serial
+and `-n 2` xdist modes, including the teardown assertions; the same module
+runs the minimal recipe above.
+
+Roles and credentials are cluster bootstrap, not fixture work: the recipe
+expects `TASKQ_TEST_PG_DSN` (the administrative URI), `TASKQ_TEST_MIGRATE_DSN`
+(the least-privilege migration role's URI), `TASKQ_TEST_RUN_TOKEN`, and the
+role names `TASKQ_TEST_MIGRATE_ROLE`, `TASKQ_TEST_TEMPLATE_OWNER`,
+`TASKQ_TEST_CHILD_TEMPLATE_OWNER`, `TASKQ_TEST_SCRATCH_OWNER`, and
+`TASKQ_TEST_READER_ROLE` to exist. A suite that creates those roles itself
+must do so on a disposable cluster: roles are cluster-wide, so `CREATE ROLE`
+on the cluster shared by parallel test workers changes state every worker
+sees.
+
 ### `extra_setup` and `extra_fingerprint`
 
 `extra_setup` runs on the template connection after the migrations and
@@ -1179,8 +1567,10 @@ identifiers, or connection-specific state - and must not close or keep the
 connection it is handed. Its inputs belong in `extra_fingerprint`: the helper
 cannot verify contents, so a changed setup without a changed fingerprint
 silently reuses the older template. Bump the fingerprint whenever the setup
-changes. The callback runs as the role in `admin_dsn`, so creating an
-extension needs a role the test cluster allows to do so.
+changes. The callback runs as the role in `admin_dsn` - or as the
+`migrate_dsn` role when a separate migration connection is configured - so
+creating an extension needs a role the test cluster allows to do so.
+`pre_migrate_setup` is held to the same fingerprint rule.
 
 PostgreSQL copies a template's in-database objects and their ACLs, not its
 database-level state:
@@ -1226,11 +1616,11 @@ lock wait, and a caller that wants to fail fast on contention lowers
 
 ### Reuse, pruning, and WAL volume
 
-The recipe above is *invocation-scoped*: the run token qualifies the template
-name, the xdist worker id gives each worker its own template and scratch
-namespace, and each worker's session teardown removes only what that worker
-built. That is the right default for an ephemeral cluster or when several runs
-share one cluster.
+Both recipes above are *invocation-scoped*: the run token qualifies the
+template name, the xdist worker id gives each worker its own template and
+scratch namespace, and each worker's session teardown removes only what that
+worker built. That is the right default for an ephemeral cluster or when
+several runs share one cluster.
 
 A *persistent* deployment instead keeps the default `tq_tpl_` prefix and
 omits the session prune, so every run reuses one sealed template per

@@ -1,42 +1,42 @@
 """Behaviour of the public template-database helper against real PostgreSQL.
 
 The suite drives ``taskq.testing.template`` through its public entry points
-against real engines: a shared PostgreSQL 18 container for the lifecycle,
-fingerprint, concurrency, crash-recovery, DSN and guard contracts; dedicated
-disposable containers for cluster-level role changes and for TimescaleDB.
+against real engines: a shared PostgreSQL 18 container for the fingerprint,
+validation, lifecycle, phase, crash-recovery, DSN and guard contracts, plus a
+disposable container for TimescaleDB compatibility.
 
-Databases created on the shared cluster are registered with the ``templates``
-fixture and dropped at module teardown, so an externally provisioned cluster
-(``TASKQ_TEST_PG_DSN``) does not accumulate them. Their names carry the
-suite's run token, so concurrent invocations and parallel workers sharing one
-cluster can never derive, clone from, or drop each other's databases - and
-never a persistent downstream ``tq_tpl_*`` template.
+Databases created on the shared cluster are registered with the shared
+``templates`` harness (``tests/_template_db_fixtures.py``) and dropped at
+module teardown, so an externally provisioned cluster (``TASKQ_TEST_PG_DSN``)
+does not accumulate them. Their names carry the suite's run token, so
+concurrent invocations and parallel workers sharing one cluster can never
+derive, clone from, or drop each other's databases - and never a persistent
+downstream ``tq_tpl_*`` template.
 
-The role and TimescaleDB tests keep fixed names: each runs against a
-container this module creates and owns, which no other process can reach.
+The TimescaleDB tests keep fixed names: each runs against a container this
+module creates and owns, which no other process can reach.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import os
 import re
 import subprocess
 import sys
 import textwrap
-from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 import asyncpg
 import pytest
-import pytest_asyncio
 import structlog
 
+from taskq.migrate import Phase
 from taskq.testing import pg as testing_pg
 from taskq.testing import template as template_module
 from taskq.testing._shared_containers import (
@@ -47,6 +47,7 @@ from taskq.testing._shared_containers import (
 from taskq.testing.fixtures import RUN_TOKEN_ENV_VAR, run_isolation_token
 from taskq.testing.template import (
     DEFAULT_TEMPLATE_PREFIX,
+    clone_scratch_db,
     create_migrated_scratch_db,
     drop_scratch_db,
     drop_template_db,
@@ -55,12 +56,32 @@ from taskq.testing.template import (
     template_db_name,
 )
 from tests._ns_patch import patch_ns
+from tests._template_db_fixtures import (
+    _bundled_keys,
+    _CancellingConnection,
+    _clone_scratch,
+    _connection_identity,
+    _create_database,
+    _create_database_attempts,
+    _drop_quietly,
+    _drop_template,
+    _DropFailingConnection,
+    _ensure_template,
+    _execute,
+    _fetchval,
+    _install_failing_clone_connection,
+    _migration_keys,
+    _run_token,
+    _scratch_name,
+    _template_prefix,
+    _template_state,
+    _TemplateHarness,
+)
 
 pytestmark = pytest.mark.integration
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
-_POSTGRES_IMAGE = "postgres:18-alpine"
 _TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
@@ -71,25 +92,7 @@ _NEVER_DIALED_DSN = "postgresql://taskq:taskq@127.0.0.1:1/taskq"
 _HEX_64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _PG_IDENTIFIER = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
-#: Hex chars of the run token qualifying every database name built here.
-_RUN_TOKEN_CHARS = 8
-
-
-# ── Run-scoped database names ────────────────────────────────────────────
-
-
-def _run_token() -> str:
-    """Short hex label of this invocation's and xdist worker's namespace.
-
-    ``run_isolation_token`` is the suite's established seam: the invocation's
-    basetemp path, which is distinct per concurrent invocation and per worker.
-    """
-    return hashlib.sha256(run_isolation_token().encode("utf-8")).hexdigest()[:_RUN_TOKEN_CHARS]
-
-
-def _template_prefix() -> str:
-    """Prefix of every template this module builds on a shared cluster."""
-    return f"tq_tmpl_{_run_token()}_"
+# ── Run-scoped template names ────────────────────────────────────────────
 
 
 def _template_name(
@@ -97,6 +100,8 @@ def _template_name(
     schema: str = "taskq",
     seed_default_actors: bool = False,
     extra_fingerprint: str = "",
+    phase: Phase | None = None,
+    base_template: str = "template0",
 ) -> str:
     """Run-scoped name of the template for these inputs."""
     return template_db_name(
@@ -104,77 +109,12 @@ def _template_name(
         seed_default_actors=seed_default_actors,
         prefix=_template_prefix(),
         extra_fingerprint=extra_fingerprint,
+        phase=phase,
+        base_template=base_template,
     )
 
 
-def _scratch_name(label: str) -> str:
-    """Run-scoped scratch database name for *label*."""
-    return f"tq_scratch_{_run_token()}_{label}"
-
-
-async def _ensure_template(admin_dsn: str, **kwargs: Any) -> str:
-    """Ensure this run's template for these inputs, never a persistent one."""
-    return await ensure_migrated_template_db(admin_dsn, prefix=_template_prefix(), **kwargs)
-
-
-async def _clone_scratch(admin_dsn: str, db_name: str, **kwargs: Any) -> str:
-    """Clone this run's template into ``db_name`` and return its DSN."""
-    return await create_migrated_scratch_db(
-        admin_dsn, db_name, template_prefix=_template_prefix(), **kwargs
-    )
-
-
-async def _drop_template(admin_dsn: str, tpl_db: str) -> None:
-    """Drop one of this run's templates, refusing any other prefix."""
-    await drop_template_db(admin_dsn, tpl_db, expected_prefix=_template_prefix())
-
-
-# ── Fixtures and helpers ─────────────────────────────────────────────────
-
-
-@dataclass
-class _TemplateHarness:
-    """Creates template/scratch databases and guarantees their teardown."""
-
-    admin_dsn: str
-    templates: list[str] = field(default_factory=list)
-    scratch: list[str] = field(default_factory=list)
-
-    async def ensure(self, **kwargs: Any) -> str:
-        name = await _ensure_template(self.admin_dsn, **kwargs)
-        if name not in self.templates:
-            self.templates.append(name)
-        return name
-
-    async def clone(self, db_name: str, **kwargs: Any) -> str:
-        # Why: the harness owns this name, so a leftover from a crashed run on
-        # an externally provisioned cluster is cleared before the create; the
-        # helper's fail-closed duplicate refusal stays covered by the test that
-        # creates a target twice through the public API.
-        await drop_scratch_db(self.admin_dsn, db_name)
-        dsn = await _clone_scratch(self.admin_dsn, db_name, **kwargs)
-        self.scratch.append(db_name)
-        return dsn
-
-    async def drop_scratch(self, db_name: str) -> None:
-        await drop_scratch_db(self.admin_dsn, db_name)
-        with contextlib.suppress(ValueError):
-            self.scratch.remove(db_name)
-
-    async def cleanup(self) -> None:
-        for db_name in reversed(self.scratch):
-            await drop_scratch_db(self.admin_dsn, db_name)
-        for tpl_db in reversed(self.templates):
-            await _drop_template(self.admin_dsn, tpl_db)
-
-
-@pytest_asyncio.fixture(scope="module")
-async def templates(pg_dsn: str) -> AsyncIterator[_TemplateHarness]:
-    harness = _TemplateHarness(admin_dsn=pg_dsn)
-    try:
-        yield harness
-    finally:
-        await harness.cleanup()
+# ── Local fixtures and helpers ───────────────────────────────────────────
 
 
 @pytest.fixture
@@ -185,39 +125,6 @@ def forbid_connections(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("validation must fail before a database connection is opened")
 
     monkeypatch.setattr(asyncpg, "connect", _refuse)
-
-
-async def _execute(admin_dsn: str, *statements: str) -> None:
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        for statement in statements:
-            await conn.execute(statement)
-    finally:
-        await conn.close()
-
-
-async def _create_database(admin_dsn: str, db_name: str, *, template: str = "template0") -> None:
-    statement = f'CREATE DATABASE "{db_name}" WITH TEMPLATE "{template}"'
-    await _execute(admin_dsn, statement)
-
-
-async def _fetchval(admin_dsn: str, query: str, *args: object) -> Any:
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        return await conn.fetchval(query, *args)
-    finally:
-        await conn.close()
-
-
-async def _template_state(admin_dsn: str, db_name: str) -> asyncpg.Record | None:
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        return await conn.fetchrow(
-            "SELECT oid, datistemplate, datallowconn FROM pg_database WHERE datname = $1",
-            db_name,
-        )
-    finally:
-        await conn.close()
 
 
 async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
@@ -234,18 +141,6 @@ async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
         await conn.close()
 
 
-def _dsn_for_role(base_dsn: str, role: str, password: str) -> str:
-    parts = urlsplit(base_dsn)
-    host_and_port = parts.netloc.rpartition("@")[2]
-    return parts._replace(netloc=f"{role}:{password}@{host_and_port}").geturl()
-
-
-async def _drop_quietly(admin_dsn: str, db_name: str) -> None:
-    """Best-effort teardown for databases the harness does not own."""
-    with contextlib.suppress(Exception):
-        await drop_scratch_db(admin_dsn, db_name)
-
-
 # ── Fingerprint and name derivation ──────────────────────────────────────
 
 
@@ -253,6 +148,108 @@ def test_migration_fingerprint_is_a_full_sha256_digest() -> None:
     fingerprint = migration_fingerprint()
     assert _HEX_64.match(fingerprint), fingerprint
     assert migration_fingerprint() == fingerprint
+
+
+_GOLDEN_DEFAULT_FINGERPRINT = "ea54b7694517e34331b03fa7336de6dcfbd0c89636471cc927196b7bafd5d2de"
+_GOLDEN_DEFAULT_TEMPLATE_NAME = "tq_tpl_ea54b7694517e34331b03fa7336de6dc"
+
+
+def test_default_fingerprint_and_name_match_the_published_golden_values() -> None:
+    """The default payload is a compatibility contract, not an implementation detail.
+
+    Every downstream suite's persistent template is named from these values,
+    and a template already built on a shared cluster is only reused while its
+    name still matches: a default call must never derive a different one. Both
+    literals are re-pinned in the change that adds a bundled migration, which
+    legitimately changes what the default fingerprint covers.
+    """
+    assert migration_fingerprint() == _GOLDEN_DEFAULT_FINGERPRINT
+    assert template_db_name() == _GOLDEN_DEFAULT_TEMPLATE_NAME
+
+
+def test_owner_and_migrate_role_derive_distinct_fingerprints_and_names() -> None:
+    default = migration_fingerprint()
+    owned = migration_fingerprint(owner="tq_app_owner")
+    migrating = migration_fingerprint(migrate_role="tq_app_migrate")
+    both = migration_fingerprint(owner="tq_app_owner", migrate_role="tq_app_migrate")
+
+    assert len({default, owned, migrating, both}) == 4, (
+        "the database owner and migration role decide who owns the template's objects, "
+        "so neither may share a name with a differently-owned build"
+    )
+    assert migration_fingerprint(owner=None, migrate_role=None) == default
+    assert (
+        template_db_name(owner="tq_app_owner", migrate_role="tq_app_migrate")
+        == f"{DEFAULT_TEMPLATE_PREFIX}{both[:32]}"
+    )
+
+
+def test_migrate_role_accepts_any_postgresql_role_name() -> None:
+    """The role is hashed and compared against current_user, never SQL text."""
+    baseline = migration_fingerprint(migrate_role="tq_app_migrate")
+    for role in ("rôle.migrate", "migrate-role", "Migrate Role"):
+        assert migration_fingerprint(migrate_role=role) != baseline
+
+
+def test_derivation_rejects_invalid_owner_and_migrate_role() -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        template_db_name(owner="owner-name")
+    with pytest.raises(ValueError, match="non-empty PostgreSQL role name"):
+        migration_fingerprint(migrate_role="   ")
+
+
+def test_phase_and_base_template_derive_distinct_fingerprints_and_names() -> None:
+    default = migration_fingerprint()
+    pre = migration_fingerprint(phase="pre")
+    chained = migration_fingerprint(phase="post", base_template="tq_chain_base")
+    rebased = migration_fingerprint(base_template="tq_chain_base")
+
+    assert len({default, pre, chained, rebased}) == 4, (
+        "a non-default phase or base_template must never share a template with another build"
+    )
+    assert template_db_name(phase="pre") == f"{DEFAULT_TEMPLATE_PREFIX}{pre[:32]}"
+    assert (
+        template_db_name(phase="post", base_template="tq_chain_base")
+        == f"{DEFAULT_TEMPLATE_PREFIX}{chained[:32]}"
+    )
+    assert template_db_name(base_template="tq_chain_base") == (
+        f"{DEFAULT_TEMPLATE_PREFIX}{rebased[:32]}"
+    )
+
+
+def test_each_phase_fingerprint_tracks_only_its_own_migrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A phase selector narrows the migration set, it does not just label it."""
+    from taskq import migrate
+
+    pre_baseline = migration_fingerprint(phase="pre")
+    post_baseline = migration_fingerprint(phase="post", base_template="tq_chain_base")
+    bundled = migrate.discover()
+
+    def _changed_sql(migration: migrate.Migration) -> migrate.Migration:
+        return replace(migration, sql_template=migration.sql_template + "\n-- changed\n")
+
+    def _with_changed(phase: str) -> list[migrate.Migration]:
+        return [
+            _changed_sql(migration) if migration.phase == phase else migration
+            for migration in bundled
+        ]
+
+    monkeypatch.setattr(migrate, "discover", lambda: _with_changed("post"))
+    assert migration_fingerprint(phase="pre") == pre_baseline, (
+        "a pre-phase template's contents must not change with a post migration"
+    )
+    assert migration_fingerprint(phase="post", base_template="tq_chain_base") != post_baseline
+
+    monkeypatch.setattr(migrate, "discover", lambda: _with_changed("pre"))
+    assert migration_fingerprint(phase="pre") != pre_baseline
+    assert migration_fingerprint(phase="post", base_template="tq_chain_base") == post_baseline
+
+
+def test_template_db_name_rejects_a_post_phase_template_on_template0() -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        template_db_name(phase="post")
 
 
 @pytest.mark.parametrize(
@@ -372,6 +369,10 @@ async def _rejecting_extra_setup(conn: object, schema: str) -> None:
     raise AssertionError("extra_setup must not run when validation rejects the call")
 
 
+async def _rejecting_pre_migrate_setup(conn: object, schema: str) -> None:
+    raise AssertionError("pre_migrate_setup must not run when validation rejects the call")
+
+
 async def test_extra_setup_requires_an_extra_fingerprint(
     forbid_connections: None,
 ) -> None:
@@ -382,6 +383,230 @@ async def test_extra_setup_requires_an_extra_fingerprint(
                 extra_setup=_rejecting_extra_setup,
                 extra_fingerprint=suffix,
             )
+
+
+async def test_pre_migrate_setup_requires_an_extra_fingerprint(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires a non-empty extra_fingerprint"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, pre_migrate_setup=_rejecting_pre_migrate_setup
+        )
+
+
+@pytest.mark.parametrize(
+    "owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_ensure_rejects_invalid_owners_before_connecting(
+    forbid_connections: None, owner: str
+) -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, owner=owner)
+
+
+async def test_ensure_rejects_a_non_string_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="owner must be a PostgreSQL role name"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, owner=7)
+
+
+async def test_create_rejects_an_invalid_template_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="template_owner must be"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_owner="owner-name"
+        )
+
+
+@pytest.mark.parametrize(
+    "scratch_owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_create_rejects_invalid_scratch_owners_before_connecting(
+    forbid_connections: None, scratch_owner: str
+) -> None:
+    with pytest.raises(ValueError, match="scratch_owner must be"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", scratch_owner=scratch_owner
+        )
+
+
+async def test_create_rejects_a_non_string_scratch_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="scratch_owner must be a PostgreSQL role name"):
+        await create_migrated_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", scratch_owner=7)
+
+
+@pytest.mark.parametrize(
+    "migrate_role",
+    [1, 1.5, ["role"], object()],
+    ids=["int", "float", "list", "object"],
+)
+async def test_ensure_rejects_non_string_migrate_roles_before_connecting(
+    forbid_connections: None, migrate_role: object
+) -> None:
+    with pytest.raises(TypeError, match="migrate_role must be a PostgreSQL role name"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, migrate_dsn=_NEVER_DIALED_DSN, migrate_role=migrate_role
+        )
+
+
+@pytest.mark.parametrize("migrate_role", ["", "   ", "\n\t"])
+async def test_ensure_rejects_blank_migrate_roles_before_connecting(
+    forbid_connections: None, migrate_role: str
+) -> None:
+    with pytest.raises(ValueError, match="non-empty PostgreSQL role name"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN, migrate_dsn=_NEVER_DIALED_DSN, migrate_role=migrate_role
+        )
+
+
+async def test_ensure_rejects_a_migrate_role_without_a_migrate_dsn(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires migrate_dsn"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_role="tq_app_migrate")
+
+
+async def test_create_rejects_a_migrate_role_without_a_migrate_dsn(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="requires migrate_dsn"):
+        await create_migrated_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", migrate_role="tq_app_migrate"
+        )
+
+
+@pytest.mark.parametrize(
+    "migrate_dsn",
+    [
+        "taskq",
+        "postgresql:///taskq",
+        "postgresql://taskq@%2Fvar%2Frun%2Fpostgresql/taskq",
+        "postgresql://taskq@127.0.0.1:5432/taskq?password%3Dx",
+        "postgresql://taskq@127.0.0.1:5432,127.0.0.2:notaport/taskq",
+    ],
+    ids=["not-a-uri", "hostless", "socket-host", "malformed-query", "malformed-port"],
+)
+async def test_ensure_rejects_invalid_migrate_dsns_before_connecting(
+    forbid_connections: None, migrate_dsn: str
+) -> None:
+    with pytest.raises(ValueError, match="migrate_dsn must be a PostgreSQL URI"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=migrate_dsn)
+
+
+async def test_migrate_dsn_is_validated_even_when_the_role_is_explicit(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="migrate_dsn must be a PostgreSQL URI"):
+        await ensure_migrated_template_db(
+            _NEVER_DIALED_DSN,
+            migrate_dsn="postgresql:///taskq",
+            migrate_role="tq_app_migrate",
+        )
+
+
+@pytest.mark.parametrize(
+    ("migrate_dsn", "reason"),
+    [
+        ("postgresql://127.0.0.1:5432/taskq", "requires migrate_role or a username"),
+        ("postgresql://%20@127.0.0.1:5432/taskq", "username is empty"),
+        ("postgresql://%FF@127.0.0.1:5432/taskq", "not valid percent-encoded UTF-8"),
+    ],
+    ids=["missing-username", "blank-username", "undecodable-username"],
+)
+async def test_ensure_rejects_a_migrate_dsn_without_a_usable_role_before_connecting(
+    forbid_connections: None, migrate_dsn: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=reason):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=migrate_dsn)
+
+
+async def test_migrate_dsn_errors_never_echo_their_credentials() -> None:
+    password = "do-not-echo-migrate-password"
+    for dsn in (
+        f"postgresql://app:{password}@%2Fvar%2Frun%2Fpostgresql/taskq",
+        f"postgresql://:{password}@127.0.0.1:5432/taskq",
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            await ensure_migrated_template_db(_NEVER_DIALED_DSN, migrate_dsn=dsn)
+        assert password not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [1, 1.5, ["pre"], object()],
+    ids=["int", "float", "list", "object"],
+)
+async def test_ensure_rejects_non_string_phases_before_connecting(
+    forbid_connections: None, phase: object
+) -> None:
+    with pytest.raises(TypeError, match="phase must be None, 'pre', or 'post'"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase=phase)
+
+
+@pytest.mark.parametrize("phase", ["", "PRE", "pre ", "all", "both"])
+async def test_ensure_rejects_unknown_phases_before_connecting(
+    forbid_connections: None, phase: str
+) -> None:
+    with pytest.raises(ValueError, match="phase must be None, 'pre', or 'post'"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase=phase)
+
+
+@pytest.mark.parametrize(
+    "base_template",
+    ["template1", "postgres"],
+    ids=["site-mutable-template1", "cluster-postgres"],
+)
+async def test_ensure_rejects_builtin_base_templates_before_connecting(
+    forbid_connections: None, base_template: str
+) -> None:
+    with pytest.raises(ValueError, match="built-in"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=base_template)
+
+
+@pytest.mark.parametrize(
+    ("base_template", "reason"),
+    [
+        ("", "a PostgreSQL identifier"),
+        ("not a name", "a PostgreSQL identifier"),
+        ('has"quote', "a PostgreSQL identifier"),
+        ("x" * 64, "at most 63 bytes"),
+    ],
+    ids=["empty", "space", "quote", "overlong"],
+)
+async def test_ensure_rejects_invalid_base_template_names_before_connecting(
+    forbid_connections: None, base_template: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=f"base_template must be {reason}"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=base_template)
+
+
+async def test_ensure_rejects_a_non_string_base_template_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="base_template must be a PostgreSQL database name"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, base_template=7)
+
+
+async def test_post_phase_template_requires_a_chained_base(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        await ensure_migrated_template_db(_NEVER_DIALED_DSN, phase="post")
+
+
+async def test_create_rejects_a_post_phase_template_on_template0(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="already carries the pre-phase"):
+        await create_migrated_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", phase="post")
 
 
 @pytest.mark.parametrize(
@@ -498,6 +723,169 @@ async def test_create_rejects_persistent_template_namespace_names_under_a_custom
             persistent_template,
             template_prefix="tq_recipe_deadbeef_w0_",
         )
+
+
+@pytest.mark.parametrize(
+    "db_name",
+    [
+        "",
+        "1leading_digit",
+        "has space",
+        'has"quote',
+        "has\ttab",
+        "x" * 64,
+        "postgres",
+        "template0",
+        "template1",
+        DEFAULT_TEMPLATE_PREFIX + "0123456789abcdef0123456789abcdef",
+    ],
+    ids=[
+        "empty",
+        "leading-digit",
+        "space",
+        "quote",
+        "tab",
+        "overlong",
+        "postgres",
+        "template0",
+        "template1",
+        "template-prefix",
+    ],
+)
+async def test_clone_rejects_invalid_or_protected_scratch_names(
+    forbid_connections: None, db_name: str
+) -> None:
+    with pytest.raises(ValueError):
+        await clone_scratch_db(_NEVER_DIALED_DSN, db_name, template_db="tq_sealed_template")
+
+
+@pytest.mark.parametrize(
+    "template_db",
+    ["", "not a name", "1leading", "x" * 64, "postgres", "template0", "template1"],
+    ids=[
+        "empty",
+        "space",
+        "leading-digit",
+        "overlong",
+        "postgres",
+        "template0",
+        "template1",
+    ],
+)
+async def test_clone_rejects_invalid_and_builtin_template_databases(
+    forbid_connections: None, template_db: str
+) -> None:
+    with pytest.raises(ValueError, match="template_db"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", template_db=template_db)
+
+
+async def test_clone_rejects_a_non_string_template_database(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="template_db must be a PostgreSQL database name"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_valid_scratch", template_db=7)
+
+
+async def test_clone_refuses_to_clone_onto_its_own_template(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="must not be the scratch database itself"):
+        await clone_scratch_db(_NEVER_DIALED_DSN, "tq_self_clone", template_db="tq_self_clone")
+
+
+@pytest.mark.parametrize(
+    "owner",
+    ["", "1owner", "owner-name", "owner name", 'owner"quote', "x" * 64],
+    ids=["empty", "leading-digit", "hyphen", "space", "quote", "overlong"],
+)
+async def test_clone_rejects_invalid_owners_before_connecting(
+    forbid_connections: None, owner: str
+) -> None:
+    with pytest.raises(ValueError, match="owner must be"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_db="tq_sealed_template", owner=owner
+        )
+
+
+async def test_clone_rejects_a_non_string_owner_before_connecting(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(TypeError, match="owner must be a PostgreSQL role name"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN, "tq_valid_scratch", template_db="tq_sealed_template", owner=7
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -3, True, 1.5, "2", None],
+    ids=["zero", "negative", "bool", "float", "string", "none"],
+)
+async def test_clone_rejects_invalid_clone_attempts(
+    forbid_connections: None, value: object
+) -> None:
+    with pytest.raises(ValueError, match="clone_attempts"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            clone_attempts=value,
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, 0.0, -1.0, float("nan"), float("inf"), True, "1.0", None],
+    ids=["zero", "zero-float", "negative", "nan", "inf", "bool", "string", "none"],
+)
+async def test_clone_rejects_invalid_operation_timeouts(
+    forbid_connections: None, value: object
+) -> None:
+    with pytest.raises(ValueError, match="operation_timeout_secs"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            operation_timeout_secs=value,
+        )
+
+
+async def test_clone_rejects_an_invalid_template_prefix(
+    forbid_connections: None,
+) -> None:
+    with pytest.raises(ValueError, match="template_prefix"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            "tq_valid_scratch",
+            template_db="tq_sealed_template",
+            template_prefix="bad-prefix",
+        )
+
+
+async def test_clone_rejects_scratch_name_in_custom_template_prefix(
+    forbid_connections: None,
+) -> None:
+    prefix = "tq_recipe_deadbeef_w0_"
+    with pytest.raises(ValueError, match="protected template prefix"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            f"{prefix}scratch",
+            template_db="tq_sealed_template",
+            template_prefix=prefix,
+        )
+
+
+async def test_clone_rejects_a_non_uri_admin_dsn_without_echoing_credentials(
+    forbid_connections: None,
+) -> None:
+    secret = "do-not-echo-this-password"
+    dsn = f"host=127.0.0.1 user=taskq password={secret} dbname=taskq"
+
+    with pytest.raises(ValueError) as excinfo:
+        await clone_scratch_db(dsn, "tq_valid_scratch", template_db="tq_sealed_template")
+
+    assert "PostgreSQL URI" in str(excinfo.value)
+    assert secret not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -694,6 +1082,39 @@ async def test_ensure_builds_seals_and_reuses_one_template(
     reused = await _template_state(pg_dsn, tpl_db)
     assert reused is not None
     assert int(reused["oid"]) == oid, "a repeated call must reuse the existing template"
+
+
+async def test_single_dsn_build_runs_both_hooks_on_one_admin_connection(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """The default caller pays no extra connection for its two hooks."""
+    schema = "tq_single_dsn_hooks"
+    identities: dict[str, tuple[str, int]] = {}
+
+    async def _pre_migrate_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        identities["pre_migrate_setup"] = await _connection_identity(conn)
+
+    async def _extra_setup(conn: asyncpg.Connection, _schema: str) -> None:
+        identities["extra_setup"] = await _connection_identity(conn)
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "extra_fingerprint": "single-dsn-hooks",
+        "pre_migrate_setup": _pre_migrate_setup,
+        "extra_setup": _extra_setup,
+    }
+    tpl_db = await templates.ensure(**params)
+
+    admin_role = str(await _fetchval(pg_dsn, "SELECT current_user"))
+    assert identities["pre_migrate_setup"][0] == admin_role
+    assert identities["extra_setup"][0] == admin_role
+    assert identities["pre_migrate_setup"][1] == identities["extra_setup"][1], (
+        "a single-DSN build must run pre_migrate_setup, migrations and extra_setup "
+        "on one connection"
+    )
+    state = await _template_state(pg_dsn, tpl_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is True
 
 
 async def test_concurrent_ensure_tasks_converge_on_one_sealed_template(
@@ -1023,112 +1444,243 @@ async def test_concurrent_clones_from_one_template_succeed(
     assert int(after["oid"]) == int(before["oid"]), "cloning must never rebuild the template"
 
 
-class _CancellingConnection:
-    """Delegating connection that cancels its caller at one database stage."""
-
-    def __init__(self, inner: asyncpg.Connection, *, cancel_on: str) -> None:
-        self._inner = inner
-        self._cancel_on = cancel_on
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
-        normalized = query.lstrip().upper()
-        if (self._cancel_on == "unlock" and normalized.startswith("SELECT PG_ADVISORY_UNLOCK")) or (
-            self._cancel_on == "drop" and normalized.startswith("DROP DATABASE")
-        ):
-            task = asyncio.current_task()
-            assert task is not None
-            task.cancel()
-            await asyncio.sleep(0)
-        return await self._inner.execute(query, *args, **kwargs)
-
-    async def close(self) -> None:
-        if self._cancel_on == "close":
-            task = asyncio.current_task()
-            assert task is not None
-            task.cancel()
-            await asyncio.sleep(0)
-        await self._inner.close()
+# ── Phase-filtered and chained templates ──────────────────────────────
 
 
-class _CreateFailingConnection:
-    """Delegating connection that rejects its first ``failures`` CREATE DATABASE
-    statements with PostgreSQL's object-in-use (55006) error."""
+async def test_phase_pre_template_records_only_pre_migrations(
+    templates: _TemplateHarness,
+) -> None:
+    schema = "tq_phase_pre"
+    tpl_db = await templates.ensure(schema=schema, phase="pre")
+    assert tpl_db == _template_name(schema=schema, phase="pre")
 
-    def __init__(self, inner: asyncpg.Connection, *, failures: int) -> None:
-        self._inner = inner
-        self._remaining = failures
-        self.statements: list[str] = []
+    scratch_name = _scratch_name("phase_pre")
+    scratch_dsn = await templates.clone(scratch_name, schema=schema, phase="pre")
+    recorded = await _migration_keys(scratch_dsn, schema)
+    await templates.drop_scratch(scratch_name)
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
-        self.statements.append(query)
-        if query.lstrip().upper().startswith("CREATE DATABASE") and self._remaining > 0:
-            self._remaining -= 1
-            raise asyncpg.exceptions.ObjectInUseError(
-                "source database is being accessed by other users"
-            )
-        return await self._inner.execute(query, *args, **kwargs)
+    assert recorded == _bundled_keys(phase="pre"), (
+        "a pre-phase template must hold exactly the pre migrations"
+    )
+    assert all(key.endswith(":pre") for key in recorded), (
+        "a pre-phase template must record no post migration at all"
+    )
 
 
-class _DropFailingConnection:
-    """Delegating connection that fails DROP and optionally seal restoration."""
+async def test_phase_post_template_chained_on_a_pre_base_completes_the_set(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_phase_chain"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
 
-    def __init__(
-        self,
-        inner: asyncpg.Connection,
-        *,
-        error: Exception,
-        restore_error: Exception | None = None,
-    ) -> None:
-        self._inner = inner
-        self._error = error
-        self._restore_error = restore_error
-        self._failed = False
+    assert post_db == _template_name(schema=schema, phase="post", base_template=pre_db)
+    assert post_db != pre_db
+    for name in (pre_db, post_db):
+        state = await _template_state(pg_dsn, name)
+        assert state is not None
+        assert bool(state["datistemplate"]) is True
+        assert bool(state["datallowconn"]) is False
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+    scratch_name = _scratch_name("phase_chain")
+    scratch_dsn = await templates.clone(
+        scratch_name, schema=schema, phase="post", base_template=pre_db
+    )
+    recorded = await _migration_keys(scratch_dsn, schema)
+    await templates.drop_scratch(scratch_name)
 
-    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
-        normalized = query.lstrip().upper()
-        if not self._failed and normalized.startswith("DROP DATABASE"):
-            self._failed = True
-            raise self._error
-        if (
-            self._restore_error is not None
-            and normalized.startswith("ALTER DATABASE")
-            and "IS_TEMPLATE = TRUE" in normalized
-        ):
-            raise self._restore_error
-        return await self._inner.execute(query, *args, **kwargs)
+    assert recorded == _bundled_keys(), (
+        "the chained post template must complete the migration set its pre base started"
+    )
 
 
-def _install_failing_clone_connection(
-    monkeypatch: pytest.MonkeyPatch, *, failures: int
-) -> list[_CreateFailingConnection]:
-    created: list[_CreateFailingConnection] = []
-    real_connect = asyncpg.connect
+@pytest.mark.parametrize("phase", [None, "pre"], ids=["all-phases", "pre"])
+async def test_application_setup_layers_on_a_compatible_sealed_base(
+    pg_dsn: str, templates: _TemplateHarness, phase: Phase | None
+) -> None:
+    schema = "tq_application_chain"
+    base_db = await templates.ensure(schema=schema, phase=phase)
 
-    async def _connect(dsn: str, **kwargs: Any) -> Any:
-        inner = await real_connect(dsn, **kwargs)
-        wrapper = _CreateFailingConnection(inner, failures=failures)
-        created.append(wrapper)
-        return wrapper
+    async def _create_application_settings(conn: asyncpg.Connection, schema: str) -> None:
+        await conn.execute(f'CREATE TABLE "{schema}".application_settings (id integer)')
 
-    monkeypatch.setattr(asyncpg, "connect", _connect)
-    return created
+    params: dict[str, Any] = {
+        "schema": schema,
+        "phase": phase,
+        "base_template": base_db,
+        "extra_setup": _create_application_settings,
+        "extra_fingerprint": "application-settings-v1",
+    }
+    child_db = await templates.ensure(**params)
+    assert child_db != base_db
+
+    scratch_name = _scratch_name(f"application_chain_{phase or 'all'}")
+    scratch_dsn = await templates.clone(scratch_name, **params)
+    recorded = await _migration_keys(scratch_dsn, schema)
+    application_table = await _fetchval(
+        scratch_dsn, "SELECT to_regclass($1)", f"{schema}.application_settings"
+    )
+    await templates.drop_scratch(scratch_name)
+
+    assert recorded == _bundled_keys(phase=phase)
+    assert application_table is not None, (
+        "a child template must carry both its base migrations and application setup"
+    )
+    child_state = await _template_state(pg_dsn, child_db)
+    assert child_state is not None
+    assert bool(child_state["datistemplate"]) is True
+    assert bool(child_state["datallowconn"]) is False
 
 
-def _create_database_attempts(connections: list[_CreateFailingConnection]) -> int:
-    return sum(
-        1
+async def test_pre_phase_build_accepts_a_sealed_base_without_a_ledger(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """A custom sealed base need not already contain a TaskQ schema or ledger."""
+    schema = "tq_chain_without_ledger"
+    base_db = f"{_template_prefix()}without_ledger"
+    templates.templates.append(base_db)
+    await _create_database(pg_dsn, base_db)
+    base_conn = await asyncpg.connect(pg_dsn, database=base_db)
+    try:
+        await base_conn.execute("CREATE TABLE public.base_marker (id integer)")
+    finally:
+        await base_conn.close()
+    await _execute(
+        pg_dsn,
+        f'ALTER DATABASE "{base_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false',
+    )
+
+    child_db = await templates.ensure(schema=schema, phase="pre", base_template=base_db)
+    scratch_name = _scratch_name("chain_without_ledger")
+    scratch_dsn = await templates.clone(
+        scratch_name, schema=schema, phase="pre", base_template=base_db
+    )
+
+    assert child_db != base_db
+    assert await _migration_keys(scratch_dsn, schema) == _bundled_keys(phase="pre")
+    assert await _fetchval(scratch_dsn, "SELECT to_regclass('public.base_marker')") is not None
+    await templates.drop_scratch(scratch_name)
+
+
+async def test_pre_phase_on_a_base_that_carries_post_migrations_fails_closed(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_chain_guard"
+    # A base built without a phase restriction has already run the post phase.
+    base_db = await templates.ensure(schema=schema)
+    target = _template_name(schema=schema, phase="pre", base_template=base_db)
+    templates.templates.append(target)
+
+    with pytest.raises(ValueError) as excinfo:
+        await _ensure_template(pg_dsn, schema=schema, phase="pre", base_template=base_db)
+
+    message = str(excinfo.value)
+    assert base_db in message, "the refusal must name the base_template that caused it"
+    assert schema in message, "the refusal must name the schema whose ledger was checked"
+    assert await _template_state(pg_dsn, target) is None, (
+        "a refused pre-phase build must not leave a partial target behind"
+    )
+    base_state = await _template_state(pg_dsn, base_db)
+    assert base_state is not None
+    assert bool(base_state["datistemplate"]) is True, "the base must survive the refusal"
+
+
+@pytest.mark.parametrize(
+    "base_state",
+    ["missing", "ordinary-database", "marked-but-connectable"],
+    ids=["missing", "ordinary-database", "unsealed"],
+)
+async def test_custom_base_must_be_an_existing_sealed_template(
+    pg_dsn: str, templates: _TemplateHarness, base_state: str
+) -> None:
+    label = base_state.replace("-", "_")
+    schema = f"tq_base_guard_{label}"
+    base_name = f"tq_base_{_run_token()}_{label}"
+    target = _template_name(schema=schema, base_template=base_name)
+    templates.templates.append(target)
+    await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{base_name}" WITH (FORCE)')
+    try:
+        if base_state != "missing":
+            await _create_database(pg_dsn, base_name)
+        if base_state == "marked-but-connectable":
+            await _execute(pg_dsn, f'ALTER DATABASE "{base_name}" WITH IS_TEMPLATE = true')
+
+        # A crashed build's debris in the target's place: the base guard runs
+        # before the discard, so this must survive the refusal untouched.
+        await _drop_template(pg_dsn, target)
+        await _create_database(pg_dsn, target)
+        partial = await _template_state(pg_dsn, target)
+        assert partial is not None
+
+        with pytest.raises(ValueError) as excinfo:
+            await _ensure_template(pg_dsn, schema=schema, base_template=base_name)
+
+        assert base_name in str(excinfo.value), "the refusal must name the rejected base"
+        survived = await _template_state(pg_dsn, target)
+        assert survived is not None, (
+            "a rejected base must not cost the caller its existing incomplete target"
+        )
+        assert int(survived["oid"]) == int(partial["oid"])
+    finally:
+        if base_state != "missing":
+            with contextlib.suppress(Exception):
+                await _execute(pg_dsn, f'ALTER DATABASE "{base_name}" WITH IS_TEMPLATE = false')
+            await _execute(pg_dsn, f'DROP DATABASE IF EXISTS "{base_name}" WITH (FORCE)')
+
+
+async def test_custom_base_build_retries_object_in_use(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    schema = "tq_base_retry"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    connections = _install_failing_clone_connection(monkeypatch, failures=2)
+
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+
+    assert post_db == _template_name(schema=schema, phase="post", base_template=pre_db)
+    assert _create_database_attempts(connections) == 3, (
+        "a custom-base build must retry the transient 55006 clone failure"
+    )
+    assert [
+        event["attempt"] for event in structlog_capture if event["event"] == "template-clone-retry"
+    ] == [1, 2]
+    assert not any(
+        "pg_terminate_backend" in statement.lower()
         for connection in connections
         for statement in connection.statements
-        if statement.lstrip().upper().startswith("CREATE DATABASE")
+    ), "a custom-base build must never terminate foreign sessions"
+    state = await _template_state(pg_dsn, post_db)
+    assert state is not None
+    assert bool(state["datistemplate"]) is True
+    assert bool(state["datallowconn"]) is False
+
+
+async def test_sealed_chained_template_survives_its_base_and_is_reused(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    schema = "tq_chain_independent"
+    pre_db = await templates.ensure(schema=schema, phase="pre")
+    post_db = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+    child_before = await _template_state(pg_dsn, post_db)
+    assert child_before is not None
+
+    await _drop_template(pg_dsn, pre_db)
+    templates.templates.remove(pre_db)
+    assert await _template_state(pg_dsn, pre_db) is None
+
+    child_after = await _template_state(pg_dsn, post_db)
+    assert child_after is not None, "dropping a base template must not cascade to a sealed child"
+    assert int(child_after["oid"]) == int(child_before["oid"])
+
+    reused = await templates.ensure(schema=schema, phase="post", base_template=pre_db)
+    assert reused == post_db
+    reused_state = await _template_state(pg_dsn, post_db)
+    assert reused_state is not None
+    assert int(reused_state["oid"]) == int(child_before["oid"]), (
+        "a sealed child must be reused even after its base_template was dropped"
     )
 
 
@@ -1590,6 +2142,104 @@ async def test_drop_template_refuses_the_connection_own_database(pg_dsn: str) ->
         await drop_template_db(pg_dsn, own_database, expected_prefix=own_database)
 
 
+class _TargetedDropFailingConnection:
+    """Delegating connection that fails ``DROP DATABASE`` for specific database names."""
+
+    def __init__(self, inner: asyncpg.Connection, *, errors_by_db: dict[str, Exception]) -> None:
+        self._inner = inner
+        self._errors_by_db = errors_by_db
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        normalized = query.lstrip().upper()
+        if normalized.startswith("DROP DATABASE"):
+            for db_name, error in self._errors_by_db.items():
+                if f'"{db_name}"' in query:
+                    raise error
+        return await self._inner.execute(query, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "fail_template",
+    [pytest.param(False, id="single-failure"), pytest.param(True, id="multiple-failures")],
+)
+async def test_template_harness_cleanup_attempts_every_drop_when_earlier_drops_fail(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_template: bool,
+) -> None:
+    """Shared harness teardown drops every remaining database even after an earlier drop fails."""
+    suffix = "multi" if fail_template else "single"
+    sc_first = _scratch_name(f"harness_cleanup_{suffix}_1")
+    sc_second = _scratch_name(f"harness_cleanup_{suffix}_2")
+    tpl_first = f"{_template_prefix()}harness_cleanup_{suffix}_1"
+    tpl_second = f"{_template_prefix()}harness_cleanup_{suffix}_2"
+
+    scratch_error = asyncpg.exceptions.InsufficientPrivilegeError("injected scratch drop failure")
+    template_error = asyncpg.exceptions.InsufficientPrivilegeError("injected template drop failure")
+    errors_by_db: dict[str, Exception] = {sc_second: scratch_error}
+    if fail_template:
+        errors_by_db[tpl_second] = template_error
+
+    harness = _TemplateHarness(
+        admin_dsn=pg_dsn,
+        templates=[tpl_first, tpl_second],
+        scratch=[sc_first, sc_second],
+    )
+    real_connect = asyncpg.connect
+
+    async def _connect(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _TargetedDropFailingConnection(inner, errors_by_db=errors_by_db)
+
+    try:
+        for db_name in (sc_first, sc_second):
+            await _drop_quietly(pg_dsn, db_name)
+            await _create_database(pg_dsn, db_name)
+        for tpl_db in (tpl_first, tpl_second):
+            await _drop_template(pg_dsn, tpl_db)
+            await _create_database(pg_dsn, tpl_db)
+            await _execute(
+                pg_dsn,
+                f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false',
+            )
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect)
+            if fail_template:
+                with pytest.raises(ExceptionGroup) as group_info:
+                    await harness.cleanup()
+                assert group_info.value.exceptions == (scratch_error, template_error)
+            else:
+                with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError) as exc_info:
+                    await harness.cleanup()
+                assert exc_info.value is scratch_error
+
+        assert await _template_state(pg_dsn, sc_first) is None, (
+            "a failed earlier scratch drop must not skip dropping subsequent scratch databases"
+        )
+        assert await _template_state(pg_dsn, tpl_first) is None, (
+            "a failed earlier drop must not skip dropping owned templates"
+        )
+        if fail_template:
+            assert await _template_state(pg_dsn, tpl_second) is not None
+        else:
+            assert await _template_state(pg_dsn, tpl_second) is None, (
+                "a failed scratch drop must not skip dropping any owned template"
+            )
+        assert await _template_state(pg_dsn, sc_second) is not None, (
+            "positive control: the injected drop failure actually prevented dropping sc_second"
+        )
+    finally:
+        for db_name in (sc_first, sc_second):
+            await _drop_quietly(pg_dsn, db_name)
+        for tpl_db in (tpl_first, tpl_second):
+            with contextlib.suppress(Exception):
+                await _drop_template(pg_dsn, tpl_db)
+
+
 # ── Returned DSN preservation ────────────────────────────────────────────
 
 
@@ -1633,178 +2283,6 @@ async def test_scratch_dsn_preserves_every_uri_component(
     finally:
         await conn.close()
     await templates.drop_scratch(scratch_name)
-
-
-# ── Least-privilege CREATEDB roles ───────────────────────────────────────
-
-_ROLE_PASSWORD = "tplrole"
-
-
-@pytest.fixture(scope="module")
-def role_container() -> Iterator[Any]:
-    from testcontainers.community.postgres import PostgresContainer
-
-    skip_test_without_docker()
-    with with_ephemeral_data(
-        PostgresContainer(
-            image=_POSTGRES_IMAGE,
-            username="taskq",
-            password="taskq",
-            dbname="taskq",
-        ).with_kwargs(labels=creator_labels())
-    ) as container:
-        yield container
-
-
-@pytest.fixture(scope="module")
-def role_admin_dsn(role_container: Any) -> str:
-    return str(role_container.get_connection_url()).replace(
-        "postgresql+psycopg2://", "postgresql://"
-    )
-
-
-@pytest_asyncio.fixture(scope="module")
-async def createdb_role_dsns(role_admin_dsn: str) -> AsyncIterator[dict[str, str]]:
-    roles = {"owner": "tq_template_owner", "peer": "tq_template_peer"}
-    conn = await asyncpg.connect(role_admin_dsn)
-    try:
-        for role in roles.values():
-            statement = await conn.fetchval(
-                "SELECT format('CREATE ROLE %I LOGIN CREATEDB PASSWORD %L', $1::text, $2::text)",
-                role,
-                _ROLE_PASSWORD,
-            )
-            await conn.execute(str(statement))
-    finally:
-        await conn.close()
-    yield {key: _dsn_for_role(role_admin_dsn, role, _ROLE_PASSWORD) for key, role in roles.items()}
-
-
-async def test_template_build_does_not_inherit_template1_contents(
-    role_admin_dsn: str,
-) -> None:
-    template1_conn = await asyncpg.connect(role_admin_dsn, database="template1")
-    try:
-        await template1_conn.execute("CREATE TABLE public.site_mutable_marker (id integer)")
-    finally:
-        await template1_conn.close()
-
-    params: dict[str, Any] = {"schema": "tq_pristine", "extra_fingerprint": "pristine-base"}
-    tpl_db = template_db_name(**params)
-    scratch_name = "tq_pristine_clone"
-    try:
-        await ensure_migrated_template_db(role_admin_dsn, **params)
-        scratch_dsn = await create_migrated_scratch_db(role_admin_dsn, scratch_name, **params)
-        conn = await asyncpg.connect(scratch_dsn)
-        try:
-            assert await conn.fetchval("SELECT to_regclass($1)", "tq_pristine.jobs") is not None
-            assert (
-                await conn.fetchval("SELECT to_regclass($1)", "public.site_mutable_marker") is None
-            ), "a site-mutable template1 object must not leak into the pristine build"
-        finally:
-            await conn.close()
-    finally:
-        await _drop_quietly(role_admin_dsn, scratch_name)
-        await drop_template_db(role_admin_dsn, tpl_db)
-
-
-async def test_createdb_owner_builds_clones_and_drops_its_own_template(
-    createdb_role_dsns: dict[str, str],
-) -> None:
-    owner_dsn = createdb_role_dsns["owner"]
-    params: dict[str, Any] = {"schema": "tq_role_owner", "extra_fingerprint": "owner"}
-    tpl_db = template_db_name(**params)
-    scratch_name = "tq_role_owner_clone"
-
-    name = await ensure_migrated_template_db(owner_dsn, **params)
-    try:
-        assert name == tpl_db
-        state = await _template_state(owner_dsn, tpl_db)
-        assert state is not None
-        assert bool(state["datistemplate"]) is True
-        assert bool(state["datallowconn"]) is False
-
-        scratch_dsn = await create_migrated_scratch_db(owner_dsn, scratch_name, **params)
-        try:
-            conn = await asyncpg.connect(scratch_dsn)
-            try:
-                assert (
-                    await conn.fetchval("SELECT to_regclass($1)", "tq_role_owner.jobs") is not None
-                )
-            finally:
-                await conn.close()
-        finally:
-            await drop_scratch_db(owner_dsn, scratch_name)
-
-        await drop_template_db(owner_dsn, tpl_db)
-        assert await _template_state(owner_dsn, tpl_db) is None
-    finally:
-        await drop_template_db(owner_dsn, tpl_db)
-
-
-async def test_second_createdb_role_clones_a_ready_template(
-    createdb_role_dsns: dict[str, str], role_admin_dsn: str
-) -> None:
-    owner_dsn = createdb_role_dsns["owner"]
-    peer_dsn = createdb_role_dsns["peer"]
-    params: dict[str, Any] = {"schema": "tq_role_peer", "extra_fingerprint": "peer"}
-    tpl_db = template_db_name(**params)
-    scratch_name = "tq_role_peer_clone"
-
-    await ensure_migrated_template_db(owner_dsn, **params)
-    try:
-        scratch_dsn = await create_migrated_scratch_db(peer_dsn, scratch_name, **params)
-        try:
-            # The peer owns the database it created and can connect. The
-            # template's schema and its grants travel with the template as
-            # contents, so the peer reads the migrated tables through the
-            # tenant that owns them (the superuser here) until a template
-            # grants the peer access.
-            peer_conn = await asyncpg.connect(scratch_dsn)
-            try:
-                assert await peer_conn.fetchval("SELECT current_database()") == scratch_name
-            finally:
-                await peer_conn.close()
-            owner_conn = await asyncpg.connect(role_admin_dsn, database=scratch_name)
-            try:
-                assert (
-                    await owner_conn.fetchval("SELECT to_regclass($1)", "tq_role_peer.jobs")
-                    is not None
-                )
-            finally:
-                await owner_conn.close()
-        finally:
-            await drop_scratch_db(peer_dsn, scratch_name)
-    finally:
-        await drop_template_db(owner_dsn, tpl_db)
-
-
-async def test_foreign_owned_incomplete_template_surfaces_a_permission_error(
-    createdb_role_dsns: dict[str, str],
-    role_admin_dsn: str,
-    structlog_capture: list[structlog.types.EventDict],
-) -> None:
-    owner_dsn = createdb_role_dsns["owner"]
-    peer_dsn = createdb_role_dsns["peer"]
-    params: dict[str, Any] = {"schema": "tq_role_foreign", "extra_fingerprint": "foreign"}
-    tpl_db = template_db_name(**params)
-
-    await _create_database(owner_dsn, tpl_db)
-    try:
-        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError) as excinfo:
-            await ensure_migrated_template_db(peer_dsn, **params)
-        message = str(excinfo.value)
-        assert tpl_db in message
-        assert "owner" in message, f"the permission failure must name its cause: {message}"
-
-        state = await _template_state(peer_dsn, tpl_db)
-        assert state is not None, "a permission failure must not delete the foreign database"
-        assert bool(state["datistemplate"]) is False
-        assert not any(
-            event["event"] == "template-db-incomplete-replaced" for event in structlog_capture
-        ), "a failed rebuild must not report that the incomplete template was replaced"
-    finally:
-        await _execute(role_admin_dsn, f'DROP DATABASE IF EXISTS "{tpl_db}" WITH (FORCE)')
 
 
 # ── TimescaleDB compatibility ────────────────────────────────────────────

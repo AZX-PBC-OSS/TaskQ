@@ -144,6 +144,15 @@ from tests._loop_control import (
     _call_owner,  # pyright: ignore[reportPrivateUsage]  # Why: the ownership stamp the drain reads lives with the task factory that writes it.
 )
 
+# The template-database suites share one run-scoped harness plus the
+# disposable container their role tests administer; they register here so each
+# behaviour module asserts against the same harness instead of redefining it.
+from tests._template_db_fixtures import (  # noqa: F401  # Why: fixture registration.
+    role_admin_dsn,  # pyright: ignore[reportUnusedImport]
+    role_container,  # pyright: ignore[reportUnusedImport]
+    templates,  # pyright: ignore[reportUnusedImport]
+)
+
 # Fixture registration: pytest sees fixtures imported into conftest (the
 # web_admin/_fixtures.py pattern — pytest 9.1.1 drops nested-conftest
 # fixtures for non-adjacent argument lists). Only the fixtures register
