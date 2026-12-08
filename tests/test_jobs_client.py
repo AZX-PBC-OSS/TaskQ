@@ -2006,10 +2006,11 @@ class TestStreamingPayloadValidation:
             await client.enqueue_batch_streaming(iter(items), failure_policy=AbortBatchAfter(3))
 
     async def test_streaming_validation_errors_are_sanitized(self) -> None:
-        """validation_errors follows the documented sanitization contract
-        (include_url=False, include_input=False): no hostile caller-controlled
-        field values and no pydantic doc URLs are carried on the exception -
-        it is persisted into job rows / web admin via generic handlers."""
+        """validation_errors and the message follow the documented
+        sanitization contract (include_url=False, include_input=False): no
+        hostile caller-controlled field values and no pydantic doc URLs are
+        carried on the exception - it is persisted into job rows / web admin
+        via generic handlers."""
         _backend, client = _make_client()
         items = [
             EnqueueItem(
@@ -2027,6 +2028,11 @@ class TestStreamingPayloadValidation:
             assert "input" not in err, f"unsanitized payload input leaked: {err}"
             assert "url" not in err, f"pydantic doc URL leaked: {err}"
             assert "hostile caller-controlled-value" not in str(err)
+        # The message too: pydantic's raw ValidationError text embeds the
+        # rejected input, so the wrapped message must not carry that text.
+        assert "hostile caller-controlled-value" not in str(exc_info.value)
+        assert "input_value" not in str(exc_info.value)
+        assert "errors.pydantic.dev" not in str(exc_info.value)
 
     async def test_streaming_payload_dict_is_json_mode_dump(self) -> None:
         """The row payload is the JSON-mode dump of the validated payload -

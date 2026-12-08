@@ -27,6 +27,7 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
+from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
     BatchRow,
@@ -479,7 +480,18 @@ def build_finalizer_args(
     finalizer would count as a member of its own batch, ``wait_for_batch``
     would include it in the completion counts, and an in-actor
     ``wait_for_batch`` would wait on the job that waits for it.
+
+    The finalizer's payload crosses the same fail-at-the-door boundary as
+    the items': validated here through
+    :func:`~taskq._validation.validate_actor_payload`, so an invalid
+    finalizer raises the sanitized
+    :class:`~taskq.exceptions.PayloadValidationError` on every arm —
+    pydantic's raw ``ValidationError`` from the inner
+    ``build_enqueue_args`` embeds the payload value in its message.
     """
+    validate_actor_payload(
+        finalizer.actor_ref.payload_type, finalizer.payload, actor=finalizer.actor_ref.name
+    )
     return build_enqueue_args(
         finalizer.actor_ref,
         finalizer.payload,

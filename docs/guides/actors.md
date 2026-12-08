@@ -1047,8 +1047,8 @@ transactional consume is silently disabled, not enabled.
     activation signal; the slot connections are fresh direct-DSN connections that never
     carried its session state. If your writes depend on session state (`SET ROLE`,
     `search_path`, an RLS-driving GUC) set up on the registered connection, run the
-    transactional actor on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction
-    the actor's injected connection) keep using the registered connection; that is also the
+    transactional actor on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction and
+    the actor's injected connection keep using the registered connection; that is also the
     minimal-connection-budget shape (no `max_concurrency + 1` slot pool). See
     [Jobs & Clients: SubJobEnqueuer](jobs-clients.md#subjobenqueuer).
 

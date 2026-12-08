@@ -753,8 +753,8 @@ dispatched**. If you batch future-scheduled jobs with deadlines, size
 
 - `len(items) == 0` raises `ValueError`.
 - `len(items) > 1000` raises `ValueError`.
-- **All** payloads are validated before any INSERT. A single validation failure raises
-  `PayloadValidationError` and leaves no rows inserted.
+- **All** item and finalizer payloads are validated before any INSERT. A single validation
+  failure raises `PayloadValidationError` and leaves no rows inserted.
 - `max_pending` admission is **partitioned per actor**: the backend counts existing
   `pending + scheduled` per actor in one aggregated query, admits every within-cap
   actor's items, and refuses an over-cap actor's items as a whole group (never
@@ -984,9 +984,10 @@ provided, the entire operation (batch row + all child jobs + finalizer) is
 inserted in a single transaction via `Backend.enqueue_batch_atomic`. If any
 insert fails, no rows are committed.
 
-When a `connection` is provided, the caller controls the transaction boundary;
-the batch row and finalizer are created as the last statements on that
-connection.
+When a `connection` is provided, every write uses that connection and the caller controls
+the transaction boundary. A sized call writes the finalizer, then the batch row, then the members;
+a streaming call writes the finalizer and member chunks before creating the batch row with the
+final member count.
 
 ### Finalizer is NOT stamped with `batch_id`
 
@@ -2143,7 +2144,13 @@ batch row, its members, and the finalizer are inserted as one atomic unit throug
 `Backend.enqueue_batch_atomic` on every connection mode. A `max_pending` cap refusal surfaces as
 the backend's plain `MaxPendingExceededError` with nothing written (not a
 `PartialBatchError`), and any existing batch row for the id — active or terminal — raises
-`BatchIdExistsError`. The finalizer's handle is appended last in `batch.job_handles` and exposed
+`BatchIdExistsError`; on a backend that simulates transactions
+(`supports_transactional_simulation=True`, e.g. `InMemoryBackend`) the managed batch is deferred
+with the rest of the buffer instead, so the call returns a synthetic handle and the refusal
+surfaces when `flush_buffer()` replays the batch after the parent commits — reported as
+`SubEnqueueError` with the batch's members and finalizer in `failed_items` (see
+[Sub-job enqueuing: the deferred flush](actors.md#sub-job-enqueuing)). The finalizer's handle is
+appended last in `batch.job_handles` and exposed
 as `batch.finalizer_handle`, and the finalizer is not stamped with `batch_id` metadata (see
 [Batch finalizer](#batch-finalizer)); `failure_policy` drives the abort-on-consecutive-failures
 semantics ([Batch failure policies](#batch-failure-policies)).

@@ -1,8 +1,11 @@
-"""Regression tests for the release-hardening findings (see task ticket).
+"""Regression tests for the worker and client hardening contracts.
 
-Each test class/section maps to one numbered finding. Tests that need a
-live Postgres are marked ``integration`` and reuse the shared fixtures
-from :mod:`taskq.testing.fixtures` via ``tests/conftest.py``.
+Each section pins one behavioural contract: progress-flush atomicity,
+rate-limit registry idempotence, terminal-write failure propagation, SQL
+template time domains and attempt fencing, sub-job batch id passthrough,
+and token-bucket cold-start admission. Tests that need a live Postgres
+are marked ``integration`` and reuse the shared fixtures from
+:mod:`taskq.testing.fixtures` via ``tests/conftest.py``.
 """
 
 import asyncio
@@ -19,14 +22,13 @@ from taskq.progress._buffer import _ProgressBuffer
 from taskq.progress._flush import _flush_buffer
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.token_bucket import TokenBucket
-from taskq.testing.fixtures import JobsApp, ModulePgSchema, _open_pg_backend
-from taskq.testing.jobs import make_enqueue_args
+from taskq.testing.fixtures import _open_pg_backend
 
 _JOB_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001")
 _WORKER_ID = UUID("11111111-2222-3333-4444-555555555555")
 
 
-# ── Finding 1: progress lost-update race ────────────────────────────────
+# ── Progress flush survives a late update landing mid-flight ────────────
 
 
 def _make_gated_pool(
@@ -119,7 +121,7 @@ async def test_flush_buffer_clean_when_no_late_update() -> None:
     assert buf.dirty is False
 
 
-# ── Finding 4: registry.register() idempotent-by-value ─────────────────
+# ── Rate-limit registry: register() is idempotent by value ─────────────
 
 
 def test_register_identical_token_bucket_is_noop() -> None:
@@ -150,7 +152,7 @@ def test_register_conflicting_token_bucket_raises_naming_both() -> None:
     assert "object at 0x" not in message
 
 
-# ── Finding 6: terminal-write failure must not mislabel the actor error ──
+# ── Terminal-write failure propagates, never mislabels the actor error ──
 
 
 class _RaisingBackend:
@@ -159,8 +161,8 @@ class _RaisingBackend:
     Only the raising behaviour is exercised - the test checks that the
     infra exception propagates out of ``_handle_generic_exception`` (so
     the caller - ``_run_terminal_path`` or ``dispatch.py`` - can catch it
-    consistently), rather than being swallowed internally (which caused a
-    false terminal Redis publish via ``_run_terminal_path``).
+    consistently), rather than being swallowed internally (which would
+    cause a false terminal Redis publish via ``_run_terminal_path``).
     """
 
     def __init__(self, exc: BaseException) -> None:
@@ -174,10 +176,10 @@ class _RaisingBackend:
 
 @pytest.mark.asyncio
 async def test_handle_generic_exception_propagates_infra_write_failure() -> None:
-    """After the fix, _handle_generic_exception propagates infra exceptions
-    from the terminal write so that _run_terminal_path's outer guard (or the
-    dispatch.py direct-call guard) catches them consistently - instead of
-    swallowing them and causing a false terminal Redis publish."""
+    """An infra exception from the terminal write propagates out of
+    _handle_generic_exception, so _run_terminal_path's outer guard (or the
+    dispatch.py direct-call guard) catches it consistently - instead of
+    swallowing it and causing a false terminal Redis publish."""
     import asyncpg
     import structlog
 
@@ -285,7 +287,7 @@ async def test_dispatch_exception_swallows_infra_failure_all_handlers(
     assert outcome in ("failed", "scheduled")
 
 
-# ── Finding 9: every rendered template uses clock_timestamp(), never now() ──
+# ── Rendered templates use clock_timestamp(), never now() ───────────────
 
 
 def test_no_rendered_sql_template_uses_now() -> None:
@@ -407,7 +409,7 @@ def test_worker_fenced_terminal_templates_carry_the_attempt_epoch_conjunct() -> 
         )
 
 
-# ── Finding 12: SubJobEnqueuer.enqueue_batch(batch_id=...) passthrough ──
+# ── SubJobEnqueuer.enqueue_batch passes a supplied batch_id through ─────
 
 
 @pytest.mark.asyncio
@@ -481,7 +483,7 @@ async def test_sub_job_enqueuer_enqueue_batch_uses_supplied_batch_id() -> None:
     assert backend.get_batch_calls == [supplied_batch_id]
 
 
-# ── Finding 3: token-bucket PG cold-start over-admission ────────────────
+# ── Token-bucket PG cold-start admits exactly one of two racers ─────────
 
 
 @pytest.mark.integration
@@ -490,8 +492,8 @@ async def test_pg_token_bucket_cold_start_single_admission(pg_dsn: str) -> None:
     """Two concurrent first acquires on a capacity=1 bucket admit exactly 1.
 
     Regression for the cold-start race: SELECT ... FOR UPDATE cannot lock a
-    row that doesn't exist yet, so before the fix both concurrent first
-    acquires would read `row is None`, each computing tokens=capacity
+    row that doesn't exist yet, so two concurrent first acquires can both
+    read `row is None`, each computing tokens=capacity
     independently and both being admitted.
     """
     from datetime import UTC, datetime
@@ -528,11 +530,6 @@ async def test_pg_token_bucket_cold_start_single_admission(pg_dsn: str) -> None:
         )
     finally:
         await stack.aclose()
-
-
-# ── Finding 5 helper reused by test_dispatch_fairness_pg.py ─────────────
-
-__all__ = ["JobsApp", "ModulePgSchema", "make_enqueue_args"]
 
 
 # ── Traceback regression: format the explicit exception, not the ambient ──

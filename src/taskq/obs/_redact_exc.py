@@ -384,7 +384,9 @@ def render_exception(exc: BaseException) -> ExceptionText:
     A traceback's final line is the exception repr, so the same DETAIL text
     reappears there if it is not stripped. Chained causes are included, so each
     of their messages needs the same treatment -- hence scrubbing the rendered
-    string rather than only the head exception.
+    string rather than only the head exception. ``PayloadValidationError`` is
+    the one exception: its retained pydantic cause embeds rejected input, so
+    ``safe_traceback_text`` omits that cause from the rendered chain.
 
     Caveat: a traceback also quotes the SOURCE LINE of each
     frame. Those come from TaskQ's own source, not from data, so they carry no
@@ -555,6 +557,22 @@ def safe_type_name(exc: BaseException) -> str:
     return _safe_type_attr(exc, "__name__")
 
 
+def _format_exception_traceback(
+    cls: type[BaseException], exc: BaseException, tb: TracebackType | None
+) -> str:
+    """Format one exception without rendering a payload-bearing validation cause."""
+    from taskq.exceptions import PayloadValidationError
+
+    return "".join(
+        traceback.format_exception(
+            cls,
+            exc,
+            tb,
+            chain=not isinstance(exc, PayloadValidationError),
+        )
+    )
+
+
 def safe_traceback_text(exc: BaseException) -> str:
     """``traceback.format_exception`` that cannot raise on a hostile class.
 
@@ -572,7 +590,11 @@ def safe_traceback_text(exc: BaseException) -> str:
     a raising render degrades to a constant marker.
     """
     try:
-        return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        # PayloadValidationError retains pydantic's cause for deliberate
+        # programmatic inspection, but that cause embeds the rejected input.
+        # Keep it out of durable/web-admin tracebacks; the outer exception
+        # already carries sanitized field errors and actor context.
+        return _format_exception_traceback(type(exc), exc, exc.__traceback__)
     except BaseException:
         return "<exception traceback rendering failed>"
 
@@ -596,7 +618,7 @@ def safe_exception_parts(exc_info: _ExcInfoInput) -> dict[str, str] | None:
         return None
     cls, exc, tb = resolved
     try:
-        raw_stacktrace = "".join(traceback.format_exception(cls, exc, tb))
+        raw_stacktrace = _format_exception_traceback(cls, exc, tb)
     except BaseException:
         raw_stacktrace = "<exception traceback rendering failed>"
     return {

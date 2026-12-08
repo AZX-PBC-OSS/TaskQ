@@ -2358,6 +2358,21 @@ arms (`failure_policy=` / `finalizer=`) are all-or-nothing and raise
 arms keep the historical partial-failure (`PartialBatchError`) and active-batch
 append behaviour. See [jobs-clients.md: the in-actor `enqueue_batch()`](jobs-clients.md#enqueue_batch_1).
 
+Batch payload validation raises the wrapped, sanitized
+[`PayloadValidationError`](../api-reference/exceptions.md) everywhere the two
+surfaces meet, instead of pydantic's raw `ValidationError` (a `ValueError`
+subclass whose message embeds the rejected payload). On
+`ctx.jobs.enqueue_batch()` a malformed item or finalizer payload now raises the
+class the client's `enqueue_batch()` documents — non-retryable, naming the
+actor, details on `validation_errors`, no payload value in the message. On the
+client's `enqueue_batch()` / `enqueue_batch_streaming()` an invalid *finalizer*
+payload makes the same move (the raw class escaped there too), and the wrapped
+message no longer embeds pydantic's raw error text. Idempotency-key abuse stays
+a plain `ValueError` on every arm. Migrate payload-validation
+`except pydantic.ValidationError` / `except ValueError` guards to
+`except taskq.exceptions.PayloadValidationError`; keep separate `ValueError` handling for
+empty/oversized batches and idempotency-key abuse.
+
 ---
 
 ## Silent behaviour changes

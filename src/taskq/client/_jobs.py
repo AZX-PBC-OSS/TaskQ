@@ -133,11 +133,14 @@ def _item_payload_error(idx: int, actor_name: str, exc: ValidationError) -> Payl
      follows, because ``validation_errors`` propagates into the persisted
      ``error_message`` / web admin via generic exception handling and payload
      values are attacker-controlled. (The previous inline ``exc.errors()``
-     calls leaked the raw payload input on this path.)
+     calls leaked the raw payload input on this path.) The message carries
+     only the model title for the same reason: ``str(exc)`` embeds the
+     rejected input, and the sanitized ``validation_errors`` carry the
+     details.
     """
     errs: list[dict[str, object]] = exc.errors(include_url=False, include_input=False)  # type: ignore[assignment]  # Why: pydantic v2 ErrorDetails is a TypedDict (subtype of dict[str, Any]); assignment to list[dict[str,object]] is safe at runtime but pyright cannot prove covariance
     return PayloadValidationError(
-        f"Payload validation failed for item {idx} (actor={actor_name!r}): {exc}",
+        f"Payload validation failed for item {idx} (actor={actor_name!r}): {exc.title}",
         actor=actor_name,
         # Enqueue-time validation runs against the actor's currently
         # declared payload_type, so the version in scope is the one being
@@ -876,9 +879,10 @@ class JobsClient:
 
         - ``len(items) == 0`` raises :class:`ValueError`.
         - ``len(items) > MAX_BATCH_SIZE`` raises :class:`ValueError`.
-        - ALL payloads are validated before any INSERT.  A single failure
-          raises :class:`~taskq.exceptions.PayloadValidationError` and
-          leaves no rows inserted.
+        - ALL item and finalizer payloads are validated before any INSERT.
+          A single failure raises
+          :class:`~taskq.exceptions.PayloadValidationError` and leaves no
+          rows inserted.
 
         **max_pending:**
 

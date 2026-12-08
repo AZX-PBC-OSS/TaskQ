@@ -39,6 +39,12 @@ class _Payload(BaseModel):
     value: int = 0
 
 
+class _ForeignPayload(BaseModel):
+    """A payload model none of these actors declare, for the refusal paths."""
+
+    name: str = "foreign"
+
+
 class _ResultA(BaseModel):
     a: int
 
@@ -360,6 +366,41 @@ class TestTU8PayloadValidationFailure:
 
         # No jobs should be stored
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only access to verify zero rows inserted
+
+
+class TestFinalizerPayloadValidation:
+    """An invalid finalizer payload refuses the whole batch with the same
+    sanitized error class an invalid item gets, on both client arms."""
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["sized", "streaming"])
+    async def test_invalid_finalizer_payload_raises_sanitized_error_before_writes(
+        self, streaming: bool
+    ) -> None:
+        backend = _make_backend()
+        client = _make_client(backend)
+        batch_id = new_uuid()
+        items = [_make_item(0), _make_item(1)]
+        finalizer = EnqueueItem(
+            actor_ref=_test_actor, payload=_ForeignPayload(name="secret-finalizer-input")
+        )
+
+        with pytest.raises(PayloadValidationError, match="actor 'batch_test_actor'") as exc_info:
+            if streaming:
+                await client.enqueue_batch_streaming(items, batch_id=batch_id, finalizer=finalizer)
+            else:
+                await client.enqueue_batch(items, batch_id=batch_id, finalizer=finalizer)
+
+        # The message names the actor, never the rejected payload: the raw
+        # pydantic ValidationError text embeds the input value.
+        assert "secret-finalizer-input" not in str(exc_info.value)
+        assert "input_value" not in str(exc_info.value)
+        assert exc_info.value.validation_errors
+        for entry in exc_info.value.validation_errors:
+            assert "input" not in entry
+            assert "url" not in entry
+        # Nothing was written: no member rows, no batch row.
+        assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only access to verify zero rows inserted
+        assert await backend.get_batch(batch_id) is None
 
 
 class TestTU9PerItemMetadataMerged:

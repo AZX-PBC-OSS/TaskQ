@@ -10,7 +10,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
@@ -19,7 +19,7 @@ from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import SubJobEnqueuer, replay_pending_operations
 from taskq.client._handle import JobHandle
-from taskq.exceptions import PartialBatchError, SubEnqueueError
+from taskq.exceptions import PartialBatchError, PayloadValidationError, SubEnqueueError
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -985,6 +985,114 @@ async def test_enqueue_batch_extras_in_a_simulated_transaction_defers_the_unit()
     assert enqueuer.pending_count == 0
 
 
+@pytest.mark.parametrize("deduped_job", ["member", "finalizer"])
+async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
+    deduped_job: Literal["member", "finalizer"],
+) -> None:
+    """A deferred idempotency hit returns the stored job's handle, not a
+    synthetic id that no row will carry after the successful flush."""
+    backend = _make_backend()
+    ref = _make_actor_ref()
+    finalizer_ref = _make_actor_ref(name="batch_finalizer")
+    autonomous = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    holder_ref = ref if deduped_job == "member" else finalizer_ref
+    holder = await autonomous.enqueue(
+        holder_ref, _Payload(value="holder"), idempotency_key="shared"
+    )
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+
+    batch = await enqueuer.enqueue_batch(
+        [
+            EnqueueItem(
+                actor_ref=ref,
+                payload=_Payload(value="retry"),
+                idempotency_key="shared" if deduped_job == "member" else None,
+            )
+        ],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=(
+            EnqueueItem(
+                actor_ref=finalizer_ref,
+                payload=_Payload(value="retry"),
+                idempotency_key="shared",
+            )
+            if deduped_job == "finalizer"
+            else None
+        ),
+    )
+    handle = batch.item_handles[0] if deduped_job == "member" else batch.finalizer_handle
+    assert handle is not None
+
+    await enqueuer.flush_buffer()
+
+    assert handle.job_id == holder.job_id
+    assert handle.was_existing is True
+    assert await backend.get(handle.job_id) is not None
+
+
+@pytest.mark.parametrize("lifecycle", ["flush", "replay"], ids=["flush", "rollback_replay"])
+@pytest.mark.parametrize(
+    "shape",
+    ["scalar", "plain_batch", "managed_batch"],
+    ids=["scalar", "plain_batch", "managed_batch"],
+)
+async def test_deferred_dedup_handles_reference_the_existing_job(
+    lifecycle: Literal["flush", "replay"],
+    shape: Literal["scalar", "plain_batch", "managed_batch"],
+) -> None:
+    """Every deferred write reconciles its returned handle on an idempotency hit.
+
+    A real-transaction replay can dedup onto a producer that commits after the
+    actor savepoint rolls back, not only onto a row that existed at call time.
+    """
+    backend = (
+        _make_backend()
+        if lifecycle == "flush"
+        else _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    )
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    autonomous = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+    holder: JobHandle[_Result] | None = None
+    if lifecycle == "flush":
+        holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+
+    if shape == "scalar":
+        handle = await enqueuer.enqueue(ref, _Payload(value="retry"), idempotency_key="shared")
+    else:
+        batch = await enqueuer.enqueue_batch(
+            [
+                EnqueueItem(
+                    actor_ref=ref,
+                    payload=_Payload(value="retry"),
+                    idempotency_key="shared",
+                )
+            ],
+            failure_policy=AbortBatchAfter(1) if shape == "managed_batch" else None,
+        )
+        handle = batch.item_handles[0]
+
+    if lifecycle == "replay":
+        # Model the actor savepoint rollback, then a competing producer
+        # committing the same key before the consumer replays the log.
+        backend._jobs.clear()
+        backend._batches.clear()
+        backend._idempotency_index.clear()
+        holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+        assert await replay_pending_operations(backend, enqueuer.drain_for_re_enqueue()) == []
+    else:
+        await enqueuer.flush_buffer()
+
+    assert holder is not None
+    assert handle.job_id == holder.job_id
+    assert handle.was_existing is True
+    assert await backend.get(handle.job_id) is not None
+
+
 async def test_enqueue_batch_extras_in_a_real_transaction_commits_without_replaying() -> None:
     """On a backend that does not simulate transactions the unit is written
     inside the parent's transaction, and the parent's commit only clears the
@@ -1087,13 +1195,21 @@ async def test_discard_buffer_clears_scalars_and_managed_batches_together() -> N
 
 
 @pytest.mark.parametrize("mode", ["autonomous", "buffered"])
-@pytest.mark.parametrize("invalid", ["payload", "idempotency"])
+@pytest.mark.parametrize(
+    ("invalid", "expected"),
+    [("payload", PayloadValidationError), ("idempotency", ValueError)],
+    ids=["payload", "idempotency"],
+)
 async def test_enqueue_batch_without_extras_validates_all_items_before_backend_io(
     mode: Literal["autonomous", "buffered"],
     invalid: Literal["payload", "idempotency"],
+    expected: type[Exception],
 ) -> None:
     """The no-extras arms also reject the whole call before capacity or
-    batch-membership reads, rather than writing valid siblings first."""
+    batch-membership reads, rather than writing valid siblings first. A
+    malformed payload raises the sanitized ``PayloadValidationError`` the
+    client's ``enqueue_batch`` documents; an idempotency-key abuse stays
+    a plain ``ValueError``."""
     backend = _make_backend()
     enqueuer = _make_enqueuer(
         loop_scope_resolved=({asyncpg.Connection: _StubConn()} if mode == "buffered" else None),
@@ -1124,7 +1240,7 @@ async def test_enqueue_batch_without_extras_validates_all_items_before_backend_i
     backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
     backend.get_batch = _counting_batch_read  # type: ignore[method-assign]  # Why: the autonomous arm's membership lookup is also backend I/O.
 
-    with pytest.raises(ValueError):
+    with pytest.raises(expected):
         await enqueuer.enqueue_batch([bad_item, _item(ref, "valid sibling")])
 
     assert capacity_reads == 0
@@ -1139,8 +1255,10 @@ async def test_enqueue_batch_without_extras_validates_all_items_before_backend_i
 async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writing(
     invalid: Literal["item", "finalizer"],
 ) -> None:
-    """A refused payload raises before capacity resolution can read the
-    backend, and leaves no buffered or written batch behind."""
+    """A refused payload raises the sanitized ``PayloadValidationError``
+    (the class the client's ``enqueue_batch`` documents, naming the actor)
+    before capacity resolution can read the backend, and leaves no
+    buffered or written batch behind."""
     backend = _make_backend()
     enqueuer = _make_enqueuer(
         loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
@@ -1157,7 +1275,8 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
 
     backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
 
-    with pytest.raises(ValidationError):
+    expected_actor = ref.name if invalid == "item" else "batch_finalizer"
+    with pytest.raises(PayloadValidationError, match=f"actor {expected_actor!r}") as exc_info:
         await enqueuer.enqueue_batch(
             [
                 EnqueueItem(actor_ref=ref, payload=bad_payload)
@@ -1171,6 +1290,15 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
                 else None
             ),
         )
+
+    # The message carries the actor and the model title, never the rejected
+    # payload: pydantic's raw ValidationError text embeds the input value,
+    # which the consumer would persist as the parent's error text.
+    assert "input_value" not in str(exc_info.value)
+    assert exc_info.value.validation_errors, "a payload failure must carry its error details"
+    for entry in exc_info.value.validation_errors:
+        assert "input" not in entry
+        assert "url" not in entry
 
     assert capacity_reads == 0
     assert enqueuer.pending_count == 0

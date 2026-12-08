@@ -160,6 +160,23 @@ class TestDispatchConvertsValidationError:
         assert all(_CANARY not in str(err) for err in exc.validation_errors)
         assert all("12345" not in str(err) for err in exc.validation_errors)
 
+        # The durable/web-admin traceback must not bypass the same boundary
+        # through the chained pydantic error, which embeds its input value.
+        from taskq.obs import render_exception
+
+        rendered = render_exception(exc)
+        assert _CANARY not in rendered.raw_stacktrace
+        assert "12345" not in rendered.raw_stacktrace
+        assert "input_value" not in rendered.raw_stacktrace
+
+        from taskq.obs import safe_exception_parts
+
+        parts = safe_exception_parts(exc)
+        assert parts is not None
+        assert _CANARY not in parts["exception.stacktrace"]
+        assert "12345" not in parts["exception.stacktrace"]
+        assert "input_value" not in parts["exception.stacktrace"]
+
     def test_conversion_preserves_field_context_without_input_values(self) -> None:
         """The sanitized errors stay operator-debuggable: each carries
         loc/type/msg naming the failed field and the failure kind, but

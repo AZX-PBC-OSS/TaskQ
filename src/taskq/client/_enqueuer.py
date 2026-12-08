@@ -35,9 +35,10 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_job_id
+from taskq._validation import validate_actor_payload
 from taskq.backend._protocol import (
     Backend,
     BatchRow,
@@ -190,6 +191,19 @@ def parent_tags(tags: tuple[str, ...], job_id: JobId | None = None) -> Generator
 
 
 @dataclass(frozen=True, slots=True)
+class _PendingEnqueue:
+    """One scalar write and the handle already returned for it.
+
+    Keeping the handle with the replay recipe lets a deferred write reconcile
+    an idempotency hit instead of leaving the caller with a synthetic or
+    rolled-back row id.
+    """
+
+    args: EnqueueArgs
+    handle: JobHandle[Any]
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingBatch:
     """One managed batch (``failure_policy`` / ``finalizer``) in the
     per-job ordered operation log.
@@ -200,17 +214,22 @@ class _PendingBatch:
     replays it only after a ``Snooze`` / ``RetryAfter`` savepoint
     rollback discarded the writes. The batch's own ``batch_row`` carries
     the id, the queue and the failure threshold, so nothing is restated
-    here.
+    here. ``returned_handles`` lets either deferred lifecycle reconcile an
+    idempotency hit on the handles the actor already holds: a simulated write
+    can dedup at flush, and a real transaction's replay can dedup onto a row
+    committed after its original writes rolled back.
     """
 
     members: tuple[EnqueueArgs, ...]
     batch_row: BatchRow
     finalizer_args: EnqueueArgs | None
+    returned_handles: tuple[JobHandle[Any], ...] = ()
 
 
 # One entry in a per-job ordered operation log: a single sub-job write, or a
-# managed batch that writes as one atomic unit.
-type _EnqueueOperation = EnqueueArgs | _PendingBatch
+# managed batch that writes as one atomic unit. Raw EnqueueArgs remain valid for
+# internal callers that append directly; public enqueue paths retain the handle.
+type _EnqueueOperation = EnqueueArgs | _PendingEnqueue | _PendingBatch
 
 
 async def replay_pending_operations(
@@ -234,7 +253,7 @@ async def replay_pending_operations(
     for operation in operations:
         if isinstance(operation, _PendingBatch):
             try:
-                await backend.enqueue_batch_atomic(
+                rows = await backend.enqueue_batch_atomic(
                     operation.members,
                     batch_id=operation.batch_row.id,
                     queue=operation.batch_row.queue,
@@ -243,11 +262,30 @@ async def replay_pending_operations(
                 )
             except Exception as exc:
                 failures.extend((lost, exc) for lost in _lost_batch_args(operation))
+            else:
+                if operation.returned_handles:
+                    # An idempotency hit resolves to the stored holder, not a
+                    # synthetic row or one discarded by the actor's rollback.
+                    for handle, args, row in zip(
+                        operation.returned_handles,
+                        _lost_batch_args(operation),
+                        rows,
+                        strict=True,
+                    ):
+                        handle._observe_deferred_write(  # pyright: ignore[reportPrivateUsage]  # Why: the deferred-write owner reconciles the handle's row and dedup state through its owning internal method.
+                            row, was_existing=row.id != args.id
+                        )
         else:
+            args = operation.args if isinstance(operation, _PendingEnqueue) else operation
             try:
-                await backend.enqueue(operation)
+                row = await backend.enqueue(args)
             except Exception as exc:
-                failures.append((operation, exc))
+                failures.append((args, exc))
+            else:
+                if isinstance(operation, _PendingEnqueue):
+                    operation.handle._observe_deferred_write(  # pyright: ignore[reportPrivateUsage]  # Why: the deferred-write owner reconciles the handle's row and dedup state through its owning internal method.
+                        row, was_existing=row.id != args.id
+                    )
     return failures
 
 
@@ -479,14 +517,7 @@ class SubJobEnqueuer:
                 self._unique_for_warner.maybe_warn(
                     actor=actor_ref.name, queue=actor_ref.queue, unique_for=args.unique_for
                 )
-            row = await self._do_enqueue(args, connection)
-        return JobHandle(
-            row=row,
-            result_adapter=actor_ref.result_adapter,
-            was_existing=(row.id != args.id),
-            backend=self._backend,
-            client=None,
-        )
+            return await self._do_enqueue(args, connection, result_adapter=actor_ref.result_adapter)
 
     def _resolve_tags(
         self,
@@ -560,17 +591,29 @@ class SubJobEnqueuer:
                 autonomous_enqueue_count=self._autonomous_enqueue_count,
             )
 
-    async def _do_enqueue(
+    async def _do_enqueue[R: BaseModel | None](
         self,
         args: EnqueueArgs,
         connection: ConnLike | None,
-    ) -> JobRow:
+        *,
+        result_adapter: TypeAdapter[R],
+    ) -> JobHandle[R]:
         conn, in_transaction = self._resolve_connection(connection)
+
+        def _handle(row: JobRow) -> JobHandle[R]:
+            return JobHandle(
+                row=row,
+                result_adapter=result_adapter,
+                was_existing=(row.id != args.id),
+                backend=self._backend,
+                client=None,
+            )
 
         if conn is not None:
             if in_transaction and self._backend.supports_transactional_simulation:
-                self._pending_buffer.append(args)
-                return self._synthesize_row(args)
+                handle = _handle(self._synthesize_row(args))
+                self._pending_buffer.append(_PendingEnqueue(args, handle))
+                return handle
             # One in-flight write per connection: the slot/transaction
             # connection is shared with the consumer's own writes, and an
             # overlap surfaces as a raw asyncpg InterfaceError that can
@@ -578,16 +621,17 @@ class SubJobEnqueuer:
             # never touches the connection and skips the guard.
             async with _guard_caller_conn(conn, refuse=ConcurrentConnectionError):
                 row = await self._backend.enqueue_with_conn(conn, args)
+            handle = _handle(row)
             if in_transaction:
-                self._loop_enqueue_args.append(args)
-            return row
+                self._loop_enqueue_args.append(_PendingEnqueue(args, handle))
+            return handle
 
         if self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         row = await self._backend.enqueue(args)
         self._record_autonomous_enqueues(1)
-        return row
+        return _handle(row)
 
     async def enqueue_batch[R: BaseModel | None](
         self,
@@ -663,7 +707,14 @@ class SubJobEnqueuer:
         extras arms are all-or-nothing instead and surface the backend's
         plain :class:`~taskq.exceptions.MaxPendingExceededError` with
         nothing written, matching
-        :meth:`~taskq.client.JobsClient.enqueue_batch`. On a LOOP-scope
+        :meth:`~taskq.client.JobsClient.enqueue_batch` — on every arm
+        except a backend with
+        ``supports_transactional_simulation=True``, where the managed
+        batch is deferred with the rest of the buffer: the call returns
+        a synthetic handle and the refusal surfaces when
+        ``flush_buffer()`` replays the batch after the parent commits,
+        reported as :class:`~taskq.exceptions.SubEnqueueError` with the
+        batch's members and finalizer in ``failed_items``. On a LOOP-scope
         connection the inserted items ride the parent's transaction:
         catching the error inside the actor body and returning normally
         commits them; letting it propagate rolls everything back.
@@ -676,12 +727,22 @@ class SubJobEnqueuer:
             )
 
         # Match JobsClient's validate-all phase before either arm can resolve
-        # capacity, read batch membership, buffer, or write.
+        # capacity, read batch membership, buffer, or write — through
+        # validate_actor_payload, so a malformed payload raises the same
+        # sanitized PayloadValidationError the client's batch raises; the
+        # raw pydantic error would carry the payload value into the message
+        # the consumer persists for the failed attempt.
         for item in items:
-            item.actor_ref.payload_type.model_validate(item.payload)
+            validate_actor_payload(
+                item.actor_ref.payload_type, item.payload, actor=item.actor_ref.name
+            )
             validate_idempotency(item.idempotency_key, item.idempotency_scope)
         if finalizer is not None:
-            finalizer.actor_ref.payload_type.model_validate(finalizer.payload)
+            validate_actor_payload(
+                finalizer.actor_ref.payload_type,
+                finalizer.payload,
+                actor=finalizer.actor_ref.name,
+            )
             validate_idempotency(finalizer.idempotency_key, finalizer.idempotency_scope)
 
         resolved_batch_id = batch_id if batch_id is not None else UUID(bytes=new_job_id().bytes)
@@ -749,11 +810,27 @@ class SubJobEnqueuer:
             self._record_autonomous_enqueues(len(rows))
         elif in_transaction and self._backend.supports_transactional_simulation:
             # Deferred: the batch joins the parent's transaction without
-            # touching storage, and lands on the parent's commit.
-            self._pending_buffer.append(pending_batch)
+            # touching storage, and lands on the parent's commit. Keep the
+            # handles with the recipe: a keyed replay can resolve to existing
+            # rows instead of the synthetic ids returned before the flush.
             rows = [self._synthesize_row(args) for args in args_list]
             if finalizer_args is not None:
                 rows.append(self._synthesize_row(finalizer_args))
+            batch_handle = self._batch_handle_from_rows(
+                items,
+                args_list,
+                rows,
+                resolved_batch_id,
+                finalizer=finalizer,
+                finalizer_args=finalizer_args,
+            )
+            self._pending_buffer.append(
+                replace(
+                    pending_batch,
+                    returned_handles=tuple(batch_handle.job_handles),
+                )
+            )
+            return batch_handle
         else:
             # One in-flight write per connection — see _do_enqueue. The
             # batch is written inside the caller's transaction here; on a
@@ -768,10 +845,8 @@ class SubJobEnqueuer:
                     finalizer_args=finalizer_args,
                     connection=conn,
                 )
-            if in_transaction:
-                self._loop_enqueue_args.append(pending_batch)
 
-        return self._batch_handle_from_rows(
+        batch_handle = self._batch_handle_from_rows(
             items,
             args_list,
             rows,
@@ -779,6 +854,14 @@ class SubJobEnqueuer:
             finalizer=finalizer,
             finalizer_args=finalizer_args,
         )
+        if in_transaction:
+            self._loop_enqueue_args.append(
+                replace(
+                    pending_batch,
+                    returned_handles=tuple(batch_handle.job_handles),
+                )
+            )
+        return batch_handle
 
     async def _enqueue_plain_batch[R: BaseModel | None](
         self,
@@ -802,14 +885,17 @@ class SubJobEnqueuer:
             args_list = await self._batch_args_for(items, resolved_batch_id)
 
             if in_transaction and self._backend.supports_transactional_simulation:
-                for args in args_list:
-                    self._pending_buffer.append(args)
-                return self._batch_handle_from_rows(
+                batch_handle = self._batch_handle_from_rows(
                     items,
                     args_list,
                     [self._synthesize_row(args) for args in args_list],
                     resolved_batch_id,
                 )
+                self._pending_buffer.extend(
+                    _PendingEnqueue(args, handle)
+                    for args, handle in zip(args_list, batch_handle.job_handles, strict=True)
+                )
+                return batch_handle
 
             # One in-flight write per connection — see _do_enqueue. The
             # buffered in-memory arm above never touches the connection
@@ -846,9 +932,13 @@ class SubJobEnqueuer:
                         failed_items=failed_items,
                         total=len(items),
                     ) from exc
+            batch_handle = self._batch_handle_from_rows(items, args_list, rows, resolved_batch_id)
             if in_transaction:
-                self._loop_enqueue_args.extend(args_list)
-            return self._batch_handle_from_rows(items, args_list, rows, resolved_batch_id)
+                self._loop_enqueue_args.extend(
+                    _PendingEnqueue(args, handle)
+                    for args, handle in zip(args_list, batch_handle.job_handles, strict=True)
+                )
+            return batch_handle
 
         if self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
@@ -1077,6 +1167,8 @@ class SubJobEnqueuer:
                 flattened.extend(operation.members)
                 if operation.finalizer_args is not None:
                     flattened.append(operation.finalizer_args)
+            elif isinstance(operation, _PendingEnqueue):
+                flattened.append(operation.args)
             else:
                 flattened.append(operation)
         return tuple(flattened)
