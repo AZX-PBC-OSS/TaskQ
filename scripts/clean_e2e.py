@@ -10,10 +10,10 @@ What it removes:
 * stale test containers and pid-suffixed e2e networks (the standard sweep
   from ``taskq.testing._shared_containers`` — the same one every e2e run
   starts with)
-* worker images the e2e tier built: pid-owned ``taskq-e2e-worker-r<pid>``
-  repositories whose owner pid is dead, plus legacy
-  ``taskq-e2e-worker:sha-*`` images from before pid ownership (no owner is
-  recorded in those names, so the automatic session sweep leaves them;
+* images the e2e tier built: pid-owned ``taskq-e2e-worker-r<pid>`` and
+  ``taskq-example-e2e-r<pid>`` repositories whose owner pid is dead, plus
+  legacy ``taskq-e2e-worker:sha-*`` images from before pid ownership (no owner
+  is recorded in those names, so the automatic session sweep leaves them;
   removal here is non-force — any image a container still references is
   refused and reported, never ripped out)
 * cached wheel files under ``dist-e2e-wheels/`` (rebuilt on demand by the

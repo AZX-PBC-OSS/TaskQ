@@ -59,7 +59,7 @@ DRAGONFLY_IMAGE = "docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0"
 DRAGONFLY_RESOURCE_FLAGS = "--proactor_threads 2 --maxmemory 512mb"
 REDIS_DB_POOL_SIZE = 1024
 
-_REPO_OWNED_IMAGE_PREFIXES = ("taskq-e2e-worker",)
+_REPO_OWNED_IMAGE_PREFIXES = ("taskq-e2e-worker", "taskq-example-e2e")
 SWEEP_AGE_LIMIT = timedelta(hours=24)
 _PROTECTED_NAME_PREFIX = "taskq-"
 _E2E_NETWORK_NAME_RE = re.compile(r"^taskq-e2e-net-(\d+)$")

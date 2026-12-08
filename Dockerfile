@@ -6,10 +6,12 @@
 # (Container); CI builds, smoke-tests, and scans this image on every release
 # tag (no push).
 #
-# The image carries the taskq CLI and library only. Applications that use
-# TaskQ extend it (PATH already points at /app/.venv/bin):
+# The image carries the taskq CLI and library only. Build it locally (or in
+# your own registry pipeline) with `docker build -t taskq-worker .` — CI does
+# not publish a prebuilt image — then extend it (PATH already points at
+# /app/.venv/bin):
 #
-#     FROM taskq-worker
+#     FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
 #     COPY myapp/ myapp/
 #     CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
 

@@ -52,9 +52,10 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from containerspec import DockerTarget, ImageSpec
+if TYPE_CHECKING:
+    from containerspec import ImageSpec
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -154,8 +155,9 @@ def prune_staged_contexts(
 ) -> int:
     """Best-effort retention sweep over staged context sibling directories.
 
-    Never raises on filesystem races (e.g. a concurrent run removing or
-    replacing a sibling mid-iteration). Returns the number of pruned dirs.
+    Tolerates concurrent removals (``FileNotFoundError``) and logs real
+    deletion failures to ``sys.stderr`` (keeping stdout reserved for the
+    image tag). Returns the number of directories actually removed.
     """
     if not example_cache_dir.is_dir():
         return 0
@@ -173,11 +175,18 @@ def prune_staged_contexts(
             continue
     removed = 0
     for name in stale_staged_contexts(entries, keep_digest=keep_digest, max_retained=max_retained):
+        stale_dir = example_cache_dir / name
         try:
-            shutil.rmtree(example_cache_dir / name, ignore_errors=True)
-            removed += 1
-        except OSError:
+            shutil.rmtree(stale_dir)
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            print(
+                f"[TaskQ] event=example-context-prune-failed path={stale_dir} error={exc!r}",
+                file=sys.stderr,
+            )
+            continue
+        removed += 1
     return removed
 
 
@@ -202,6 +211,7 @@ def stage_context(repo_root: Path = _REPO_ROOT, cache_root: Path = _CONTEXT_CACH
     # os.replace (a /tmp scratch is cross-device when the cache lives in $home).
     target.parent.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="taskq-example-ctx-", dir=target.parent))
+    last_exc: OSError | None = None
     try:
         ctx = scratch / "ctx"
         for rel, path in _context_entries(repo_root):
@@ -217,12 +227,14 @@ def stage_context(repo_root: Path = _REPO_ROOT, cache_root: Path = _CONTEXT_CACH
         try:
             os.replace(ctx, target)  # atomic on one filesystem
             scratch.rmdir()
-        except OSError:
-            shutil.rmtree(scratch, ignore_errors=True)  # lost a concurrent race
+        except OSError as exc:
+            # Either lost a concurrent race (target now exists) or hit a real
+            # filesystem/permission error (re-raised below with cause chained).
+            last_exc = exc
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if not target.exists():
-        raise RuntimeError(f"staged context missing after staging race: {target}")
+        raise RuntimeError(f"failed to stage build context at {target}") from last_exc
     prune_staged_contexts(target.parent, keep_digest=digest)
     return target
 
@@ -241,6 +253,8 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
     ``user()``/``chown()`` layers instead of ``groupadd --system``), so the two
     builds are functionally equivalent rather than byte-equal.
     """
+    from containerspec import ImageSpec
+
     context = stage_context(repo_root)
     return (
         ImageSpec.from_registry("python:3.14-slim-trixie", pin_digest=False)
@@ -259,6 +273,8 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
 
 def build_example_image(repo_root: Path = _REPO_ROOT) -> str:
     """Build (or reuse by content hash) the examples image; return its tag."""
+    from containerspec import DockerTarget
+
     spec = example_image_spec(repo_root)
     built = asyncio.run(spec.build(DockerTarget(IMAGE_REPOSITORY)))
     return built.tag

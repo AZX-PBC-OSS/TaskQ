@@ -210,12 +210,14 @@ system packages and no base-image rebuild needed.
 > **Container installs**: the production image ships **no pip and no uv**
 > (both are removed at build time — see the Dockerfile's runtime stage), so
 > `pip install taskq-py[saml]` inside a `taskq-worker`-based container fails
-> with `pip: not found`. Extras must be added by your extending Dockerfile.
-> Note the build inherits the image's non-root `USER`, so the install step
-> needs `USER root` and an out-of-`$HOME` uv cache (`/app` is root-owned):
+> with `pip: not found`. Build the base image locally from this repository's
+> root `Dockerfile` (`docker build -t taskq-worker .`; CI does not push it to
+> a registry) and add extras in your extending Dockerfile. Note the build
+> inherits the image's non-root `USER`, so the install step needs `USER root`
+> and an out-of-`$HOME` uv cache (`/app` is root-owned):
 >
 > ```dockerfile
-> FROM taskq-worker        # this repo's Dockerfile, as built by CI
+> FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
 > USER root
 > COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
 > RUN UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /app/.venv/bin/python "taskq-py[saml]"

@@ -490,11 +490,15 @@ def test_owned_non_default_image_is_swept_only_after_its_owner_dies() -> None:
 
 
 def test_managed_taskq_test_images_are_swept_when_exited() -> None:
-    """Managed containers for the shared pair images are swept once stopped."""
+    """Managed containers for the shared pair images and repo-owned e2e images
+    are swept once stopped; operator ``taskq-example`` tags are not."""
     managed = {sc.MANAGED_LABEL: "true"}
     assert _decide(image=_PG_IMAGE, labels=managed, running=False) is True
     assert _decide(image=_DRAGONFLY_IMAGE, labels=managed, running=False) is True
     assert _decide(image="taskq-e2e-worker-r1:sha-abc", running=False) is True
+    assert _decide(image="taskq-example-e2e-r1:sha-abc", running=False) is True
+    assert _decide(image="taskq-example:dev", running=False) is False
+    assert _decide(image="taskq-example:sha-abc", running=False) is False
 
 
 def test_a_near_miss_postgres_tag_is_not_a_sweep_candidate() -> None:

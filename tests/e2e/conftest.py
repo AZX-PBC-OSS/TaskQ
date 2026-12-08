@@ -45,10 +45,10 @@ from taskq.testing._shared_containers import (
 from ._assertions import fresh_worker_ids, poll_until, wait_for_worker_ready
 from ._image_hygiene import (
     WHEEL_CACHE_DIR,
-    remove_worker_image,
+    remove_e2e_image,
+    sweep_stale_e2e_images,
     sweep_stale_wheel_cache_entries,
     sweep_stale_wheel_scratch_dirs,
-    sweep_stale_worker_images,
     worker_image_target,
 )
 
@@ -181,12 +181,12 @@ def e2e_network() -> Iterator[Network]:
     from testcontainers.core.network import Network
 
     cleanup_stale_testcontainers()
-    swept_images = sweep_stale_worker_images()
+    swept_images = sweep_stale_e2e_images()
     swept_scratch = sweep_stale_wheel_scratch_dirs()
     swept_wheels = sweep_stale_wheel_cache_entries()
     print(
         "[TaskQ] event=e2e-strays-swept "
-        f"worker_images={swept_images} wheel_scratch_dirs={swept_scratch} "
+        f"e2e_images={swept_images} wheel_scratch_dirs={swept_scratch} "
         f"wheel_cache_entries={swept_wheels}"
     )
     network = Network()
@@ -419,7 +419,7 @@ def e2e_worker_image() -> Iterator[BuiltImage]:
     # would execute this body inside an already-running loop and raise.
     built: BuiltImage = asyncio.run(spec.build(DockerTarget(worker_image_target(os.getpid()))))
     yield built
-    remove_worker_image(built.tag)
+    remove_e2e_image(built.tag)
 
 
 # ── Module: schema + Dragonfly DB ─────────────────────────────────────────

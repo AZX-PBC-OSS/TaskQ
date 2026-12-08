@@ -13,9 +13,14 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 import pytest
+from pydantic import BaseModel
 
 from taskq.workflows import StepContext
 from taskq.workflows._cache import cache_address
@@ -154,16 +159,29 @@ def test_pin_12_canonical_hash(engine_redlog: RedLog, monkeypatch: pytest.Monkey
     assert content_hash({"a": "1", "b": "2"}) == content_hash({"b": "2", "a": "1"})
 
 
+class _StepCachePriority(StrEnum):
+    HIGH = "high"
+
+
+class _StepCacheInput(BaseModel):
+    request_id: UUID
+    scheduled_at: datetime
+    amount: Decimal
+    priority: _StepCachePriority
+
+
 def test_code_version_and_cache_address_exact_digests() -> None:
     """Exact 64-hex compatibility checks for persisted workflow hashes.
 
     ``compute_code_version`` values are stored on ``jobs.code_version`` and
     ``cache_address`` values key ``wf_step_cache``. A serializer drift in
     ``tors.content_hash`` (escaping, float spelling, large-integer handling,
-    or dict-key folding) or a payload-shape change would silently invalidate
-    existing persisted hashes while relative canonical-ordering checks stayed
-    green. An intentional version tag or payload-shape invalidation requires
-    recomputing and reviewing the expected literals below.
+    or dict-key folding), a Pydantic ``model_dump(mode="json")`` spelling
+    change (UTC datetime, UUID, Decimal, or Enum formatting), or a
+    payload-shape change would silently invalidate existing persisted hashes
+    while relative canonical-ordering checks stayed green. An intentional
+    version tag or payload-shape invalidation requires recomputing and
+    reviewing the expected literals below.
     """
     source = 'def transform(x: int) -> str:\n    return f"café λ:{x + 1}"\n'
     code_version = compute_code_version("demo.steps", "transform", source=source)
@@ -181,6 +199,17 @@ def test_code_version_and_cache_address_exact_digests() -> None:
     ]
     assert cache_address(code_version, payload_a) == expected_cache
     assert cache_address(code_version, payload_b) == expected_cache
+
+    model_input = _StepCacheInput(
+        request_id=UUID("01937c80-0000-7000-8000-000000000001"),
+        scheduled_at=datetime(2026, 9, 1, 12, 30, 45, 123456, tzinfo=UTC),
+        amount=Decimal("12.340"),
+        priority=_StepCachePriority.HIGH,
+    )
+    rehydrated_model = _StepCacheInput.model_validate(model_input.model_dump(mode="json"))
+    expected_model_cache = "2669f8013c4bea3a9c8b36f1d4b3f3e4bbecc8cd2f014279369d6858a768bdd0"
+    assert cache_address(code_version, [model_input]) == expected_model_cache
+    assert cache_address(code_version, [rehydrated_model]) == expected_model_cache
 
 
 # ── Pin 16: body-from-definition (D1) ───────────────────────────────────

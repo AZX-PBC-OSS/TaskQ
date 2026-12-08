@@ -49,7 +49,8 @@ set with `uv sync --locked --no-dev --no-install-project` (dev group excluded,
 `otel` and `redis` extras installed) and then installs the project non-editably
 into that venv with `uv sync --locked --no-dev --no-editable`; a slim runtime
 stage (`python:3.13-slim-trixie`, with `pip` removed and no `uv` or source tree)
-copies only `/app/.venv` from the builder and runs as a non-root `taskq` user. Every release also publishes a CycloneDX bill
+copies only `/app/.venv` from the builder and runs as a non-root `taskq` user.
+Every release also publishes a CycloneDX bill
 of materials (`uv export --format cyclonedx1.5 --locked --all-extras --no-dev`,
 kept as the `release-sbom` workflow artifact for 90 days and attached to the
 GitHub release), and the release is blocked by a Trivy container scan of the
@@ -60,11 +61,17 @@ the TCP health listener, and its `HEALTHCHECK` runs `taskq health ready`
 against the in-container Unix socket, the same exec probe the Kubernetes and
 Compose recipes below use.
 
-Applications that use TaskQ extend the image rather than duplicating it;
-`PATH` already points at the installed venv:
+Applications that use TaskQ build the base image locally from this repository's
+root `Dockerfile` (CI builds and scans it without pushing to a registry) and
+extend it rather than duplicating it; `PATH` already points at the installed
+venv:
+
+```bash
+docker build -t taskq-worker .
+```
 
 ```dockerfile
-FROM taskq-worker        # this repo's Dockerfile, as built by CI
+FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
 COPY myapp/ myapp/
 CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
 ```

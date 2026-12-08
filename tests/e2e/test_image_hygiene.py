@@ -2,9 +2,10 @@
 
 The Docker I/O wrappers in :mod:`tests.e2e._image_hygiene` are exercised by
 every e2e session (the sweeps run at ``e2e_network`` setup, the teardown by
-``e2e_worker_image``); these tests pin the pure keep/remove decisions those
-wrappers rely on - the same split ``tests/test_shared_containers.py`` applies
-to ``taskq.testing._shared_containers``.
+``e2e_worker_image`` and ``test_example_image_spec``); these tests pin the
+pure keep/remove decisions those wrappers rely on - the same split
+``tests/test_shared_containers.py`` applies to
+``taskq.testing._shared_containers``.
 
 This module requests none of the shared infra fixtures, so the autouse
 ``clean_e2e_state`` guard in the e2e conftest early-yields without booting
@@ -16,17 +17,21 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from taskq.testing._shared_containers import SWEEP_AGE_LIMIT
+from taskq.testing._shared_containers import _REPO_OWNED_IMAGE_PREFIXES, SWEEP_AGE_LIMIT
 
 from ._image_hygiene import (
+    E2E_IMAGE_PREFIXES,
+    EXAMPLE_E2E_IMAGE_PREFIX,
     WORKER_IMAGE_PREFIX,
+    example_e2e_image_target,
+    should_sweep_stale_e2e_image,
     should_sweep_stale_wheel_cache_entry,
     should_sweep_stale_wheel_scratch_dir,
-    should_sweep_stale_worker_image,
     worker_image_target,
 )
 
@@ -49,55 +54,66 @@ def _dead_pid() -> int:
     return proc.pid
 
 
-def test_worker_image_target_keeps_the_sweep_prefix() -> None:
-    """The pid-owned repository name MUST keep starting with the shared
-    ``taskq-e2e-worker`` prefix: that prefix is what makes every worker
-    CONTAINER a sweep candidate in ``taskq.testing._shared_containers``
-    (``_SWEEP_IMAGE_PREFIXES`` matches ``Config.Image`` by prefix), and what
-    lets ``make clean-e2e`` recognize this tier's images."""
-    target = worker_image_target(os.getpid())
-    assert target.startswith(WORKER_IMAGE_PREFIX)
-    assert target.endswith(f"-r{os.getpid()}")
-    # The name is a valid Docker repository: no tag colon, no path separators.
-    assert "/" not in target and ":" not in target
+def test_e2e_image_targets_keep_the_shared_sweep_prefixes() -> None:
+    """Both pid-owned repository shapes MUST start with a prefix registered in
+    ``taskq.testing._shared_containers._REPO_OWNED_IMAGE_PREFIXES`` so leftover
+    containers stay sweepable alongside the image sweep and ``make clean-e2e``."""
+    pid = os.getpid()
+    assert set(E2E_IMAGE_PREFIXES) <= set(_REPO_OWNED_IMAGE_PREFIXES)
+    for target, prefix in (
+        (worker_image_target(pid), WORKER_IMAGE_PREFIX),
+        (example_e2e_image_target(pid), EXAMPLE_E2E_IMAGE_PREFIX),
+    ):
+        assert target.startswith(prefix)
+        assert target.startswith(_REPO_OWNED_IMAGE_PREFIXES)
+        assert target.endswith(f"-r{pid}")
+        # Valid Docker repository: no tag colon, no path separators.
+        assert "/" not in target and ":" not in target
 
 
-def test_pid_owned_image_sweeps_iff_owner_dead() -> None:
-    """Dead owner pid → remove; live owner pid → keep. The pid suffix is the
+@pytest.mark.parametrize("target_fn", [worker_image_target, example_e2e_image_target])
+def test_pid_owned_image_sweeps_iff_owner_dead(target_fn: Callable[[int], str]) -> None:
+    """Dead owner pid -> remove; live owner pid -> keep. The pid suffix is the
     whole owner identity (the image twin of the stale-network sweep rule)."""
-    dead = worker_image_target(_dead_pid())
-    live = worker_image_target(os.getpid())
-    assert should_sweep_stale_worker_image(repository=dead, created=_NOW - _FRESH, now=_NOW) is True
-    assert (
-        should_sweep_stale_worker_image(repository=live, created=_NOW - _FRESH, now=_NOW) is False
-    )
+    dead = target_fn(_dead_pid())
+    live = target_fn(os.getpid())
+    assert should_sweep_stale_e2e_image(repository=dead, created=_NOW - _FRESH, now=_NOW) is True
+    assert should_sweep_stale_e2e_image(repository=live, created=_NOW - _FRESH, now=_NOW) is False
 
 
-def test_pid_owned_image_age_backstop_beats_recycled_pid() -> None:
+@pytest.mark.parametrize("target_fn", [worker_image_target, example_e2e_image_target])
+def test_pid_owned_image_age_backstop_beats_recycled_pid(
+    target_fn: Callable[[int], str],
+) -> None:
     """Over the 24 h age limit a pid-owned image is swept even if its pid
     number now belongs to an unrelated live process - pid recycling must not
     shield a stray forever (same backstop the container sweep carries)."""
-    live_owner = worker_image_target(os.getpid())
+    live_owner = target_fn(os.getpid())
     assert (
-        should_sweep_stale_worker_image(repository=live_owner, created=_NOW - _PAST_LIMIT, now=_NOW)
+        should_sweep_stale_e2e_image(repository=live_owner, created=_NOW - _PAST_LIMIT, now=_NOW)
         is True
     )
 
 
 def test_legacy_and_foreign_repositories_are_never_auto_swept() -> None:
-    """The automatic sweep never touches legacy exact-name images (a
+    """The automatic sweep never touches legacy exact-name worker images (a
     concurrent checkout running pre-ownership code can still build into that
-    name - ``make clean-e2e`` owns them) or any unrecognized name shape."""
+    name - ``make clean-e2e`` owns them), operator ``taskq-example`` tags, or
+    any unrecognized name shape."""
     repositories = [
         WORKER_IMAGE_PREFIX,  # legacy, pre-pid-ownership
+        EXAMPLE_E2E_IMAGE_PREFIX,  # missing pid suffix
         f"{WORKER_IMAGE_PREFIX}-r12x",  # suffix is not a pid
+        f"{EXAMPLE_E2E_IMAGE_PREFIX}-r12x",  # suffix is not a pid
         f"{WORKER_IMAGE_PREFIX}-worker",  # other shape, still prefixed
+        "taskq-example",  # operator compose image, never e2e-owned
+        f"taskq-example-r{_dead_pid()}",  # missing -e2e segment
         "postgres",
         "",
     ]
     for repository in repositories:
         assert (
-            should_sweep_stale_worker_image(
+            should_sweep_stale_e2e_image(
                 repository=repository, created=_NOW - _PAST_LIMIT, now=_NOW
             )
             is False

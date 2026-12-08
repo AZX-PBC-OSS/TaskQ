@@ -3,8 +3,10 @@
 .git
 .github
 .shipwright
+.worktrees
 .venv
 venv
+vendor
 .env
 .env.*
 __pycache__
@@ -14,8 +16,13 @@ __pycache__
 .ruff_cache
 .hypothesis
 .measurements
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
 site
 dist
+dist-e2e-*
 build
 docs
 tests
