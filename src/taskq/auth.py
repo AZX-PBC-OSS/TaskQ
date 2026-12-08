@@ -1814,9 +1814,7 @@ def build_worker_connections(
         conns.redis_client_factory = make_redis_client_factory(
             resolved_redis,
             redis_provider,
-            # settings.redis_protocol stays int | None for dotenvmodel env
-            # coercion; the public door takes the validated closed set.
-            protocol=validate_redis_protocol(settings.redis_protocol),
+            protocol=settings.redis_protocol,
         )
 
     return conns

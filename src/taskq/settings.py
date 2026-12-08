@@ -20,7 +20,7 @@ from collections.abc import Generator, Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
-from typing import Final, Self, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Final, Self, Union, get_args, get_origin
 from uuid import UUID
 
 from dotenvmodel import (
@@ -41,7 +41,7 @@ from taskq._close import (
     worst_case_teardown_tail,
 )
 from taskq._json import check_no_nul_str
-from taskq._redis_client import validate_redis_protocol
+from taskq._redis_client import RedisProtocol, validate_redis_protocol
 from taskq.backend._protocol import (
     # Cycle-safe by import direction: nothing in _protocol's own chain
     # imports taskq.settings, and taskq/__init__ always finishes loading
@@ -88,6 +88,19 @@ from taskq.queue_capacity import (
     QueueCapacityValidationError,
     parse_queue_int_mapping,
 )
+
+# dotenvmodel 1.1.0's literal coercion matches the raw environment string
+# against the field's runtime annotation, which must stay ``int | None`` for
+# ``"2"``/``"3"``/``""`` to coerce; the validator below still enforces the
+# closed ``{2, 3, None}`` set at runtime, so type-checked consumers see the
+# narrowed alias and every consumer can pass ``settings.redis_protocol``
+# straight into the typed Redis doors.
+if TYPE_CHECKING:
+    from typing import TypeAlias
+
+    _RedisProtocolField: TypeAlias = RedisProtocol | None  # noqa: UP040  # Why: PEP 695 `type` yields a TypeAliasType, not the plain ``int | None`` union the runtime branch below must hand dotenvmodel's coercion.
+else:
+    _RedisProtocolField = int | None
 
 __all__ = [
     "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
@@ -312,13 +325,12 @@ def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float |
     return _finite_float(value, ctx)
 
 
-def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> int | None:
+def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> RedisProtocol | None:
     """Validate ``redis_protocol`` against the supported RESP versions (2 or 3).
 
-    Declared on an ``int | None`` field rather than ``Literal[2, 3] | None``
-    because dotenvmodel coerces environment strings (including ``""`` ->
-    ``None``) for ``int | None`` and always executes validator hooks under
-    both ``validate=True`` and ``validate=False``.
+    The hook always runs, under both ``validate=True`` and ``validate=False``,
+    so it is the runtime enforcement of the closed set ``_RedisProtocolField``
+    promises statically (see the alias above for why the two differ).
     """
     if value is None:
         return None
@@ -553,7 +565,7 @@ class TaskQSettings(DotEnvConfig):
         default=None,
         description="Optional Redis URL. Required for real-time progress fanout.",
     )
-    redis_protocol: int | None = Field(
+    redis_protocol: _RedisProtocolField = Field(
         default=None,
         validator=_redis_protocol_validator,
         description="TASKQ_REDIS_PROTOCOL. Optional Redis wire protocol version "

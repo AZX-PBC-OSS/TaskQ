@@ -30,9 +30,9 @@ false``, which would mute exactly the violations the probes assert (the
 claim-door hole this config exists to fix).
 
 The positive ``StepContext`` probe (``_positive_ctx_probe.py``) runs under
-Pyright and must produce zero errors; the public-API consumer probe
-(``public_api_consumer_types.py``) runs under both Pyright and ``ty`` and
-must be clean on both. Together they complement the negative corpus.
+Pyright and must produce zero errors. The public-API consumer checks
+(``public_api_consumer_types.py``) run under both Pyright and ``ty``: unmarked
+consumer usage must be clean, while marked invalid usage must red on both.
 
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
 ``type-probes`` job's single step).
@@ -129,8 +129,11 @@ _CORPUS: tuple[str, ...] = (
     # Promoted public API exports (JobRow, retention_policy_floor,
     # clear_timescaledb_availability_cache, ExcInfoSafeBoundLogger,
     # events_level_filter, install_events_level_filter, safe_exception_parts,
-    # configure_logging): pure positive consumer surface checked clean on both
-    # pyright and ty.
+    # configure_logging, worker_main/_async): consumer imports and valid calls
+    # stay clean on both pyright and ty; the narrowed
+    # ``settings.redis_protocol`` field assigns directly into the
+    # ``make_redis_client_factory`` and ``TaskQ`` Redis doors and rejects an
+    # arbitrary integer assignment on both checkers.
     "public_api_consumer_types.py",
     # ``JobsClient.enqueue`` and ``TaskQ.enqueue`` transactional ``connection=``
     # typing: valid ``asyncpg.Connection`` and ``None`` preserve ``JobHandle[R]``,

@@ -1200,6 +1200,29 @@ def test_ui_serve_static_pg_and_real_redis_provider_stay_independent(
     assert captured["providers"] == [PROVIDER]
 
 
+async def test_ui_serve_redis_provider_uses_configured_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI-built credential factory preserves TASKQ_REDIS_PROTOCOL."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr("taskq.cli._ui_serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "2")
+
+    result = runner.invoke(
+        app,
+        ["ui", "serve", "--redis-credential-provider", f"{_MODULE}:PROVIDER"],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    factory = captured["redis_factory"]
+    assert factory is not None
+    client = await factory()
+    try:
+        assert client.connection_pool.make_connection().protocol == 2
+    finally:
+        await client.aclose()
+
+
 def test_ui_serve_closes_providers_when_redis_factory_construction_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

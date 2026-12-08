@@ -2793,6 +2793,9 @@ def test_redis_protocol_defaults_none_and_loads_from_env(
     assert TaskQSettings.load().redis_protocol == 2
 
 
+@pytest.mark.parametrize(
+    "settings_cls", [TaskQSettings, WorkerSettings], ids=["TaskQSettings", "WorkerSettings"]
+)
 @pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
 @pytest.mark.parametrize(
     ("raw", "expected"),
@@ -2807,6 +2810,7 @@ def test_redis_protocol_defaults_none_and_loads_from_env(
     ids=["none", "empty_str", "str_2", "str_3", "int_2", "int_3"],
 )
 def test_redis_protocol_accepts_valid_values(
+    settings_cls: type[TaskQSettings],
     validate: bool,
     raw: object,
     expected: int | None,
@@ -2814,10 +2818,13 @@ def test_redis_protocol_accepts_valid_values(
     data: dict[str, object] = {"TASKQ_PG_DSN": _DSN}
     if raw is not None:
         data["TASKQ_REDIS_PROTOCOL"] = raw
-    settings = TaskQSettings.load_from_dict(data, validate=validate)
+    settings = settings_cls.load_from_dict(data, validate=validate)
     assert settings.redis_protocol == expected
 
 
+@pytest.mark.parametrize(
+    "settings_cls", [TaskQSettings, WorkerSettings], ids=["TaskQSettings", "WorkerSettings"]
+)
 @pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
 @pytest.mark.parametrize(
     "raw",
@@ -2837,9 +2844,11 @@ def test_redis_protocol_accepts_valid_values(
         "float_2_0",
     ],
 )
-def test_redis_protocol_rejects_invalid_values(validate: bool, raw: object) -> None:
-    with pytest.raises((ConstraintViolationError, TypeCoercionError, DotEnvModelError)):
-        TaskQSettings.load_from_dict(
+def test_redis_protocol_rejects_invalid_values(
+    settings_cls: type[TaskQSettings], validate: bool, raw: object
+) -> None:
+    with pytest.raises((ConstraintViolationError, TypeCoercionError), match="redis_protocol"):
+        settings_cls.load_from_dict(
             {"TASKQ_PG_DSN": _DSN, "TASKQ_REDIS_PROTOCOL": raw},
             validate=validate,
         )

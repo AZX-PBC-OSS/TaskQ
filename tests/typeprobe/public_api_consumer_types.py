@@ -1,9 +1,10 @@
-"""Positive consumer type check for promoted backend, TimescaleDB, observability,
-and worker logging public exports.
+"""Consumer type checks for promoted backend, TimescaleDB, observability,
+worker logging, and Redis-protocol public exports.
 
 Executed under both pinned ``pyright`` (strict mode) and ``ty`` by
-``tests/typeprobe/_gate.py``: every documented consumer import path and call
-shape below must produce zero diagnostics on both checkers.
+``tests/typeprobe/_gate.py``: documented consumer import paths and call shapes
+must produce zero diagnostics, and the marked invalid Redis-protocol assignment
+must fail on both checkers.
 """
 
 from __future__ import annotations
@@ -13,7 +14,8 @@ from datetime import datetime
 import asyncpg
 import structlog
 
-from taskq import JobRow, WorkerSettings, retention_policy_floor
+from taskq import JobRow, TaskQ, WorkerSettings, retention_policy_floor
+from taskq.auth import RedisCredentialProvider, make_redis_client_factory
 from taskq.backend import (
     JobRow as BackendJobRow,
 )
@@ -23,6 +25,7 @@ from taskq.backend import (
 from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
+from taskq.connections import RedisFactory
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -32,6 +35,7 @@ from taskq.obs import (
     safe_exception_parts,
     set_events_level,
 )
+from taskq.settings import TaskQSettings
 from taskq.timescale import (
     clear_timescaledb_availability_cache as timescale_clear_cache,
 )
@@ -114,3 +118,32 @@ async def run_worker_async_without_clobbering_logging(
     rc_pkg: int = await worker_main_async(settings, configure_logging=False)
     rc_run: int = await run_worker_main_async(settings, configure_logging=True)
     return rc_pkg, rc_run
+
+
+def redis_protocol_assigns_into_typed_redis_doors(
+    settings: TaskQSettings,
+    provider: RedisCredentialProvider,
+) -> tuple[RedisFactory, TaskQ]:
+    """``settings.redis_protocol`` assigns directly into both typed Redis doors.
+
+    The settings field narrows to ``Literal[2, 3] | None`` statically (its
+    validator enforces that closed set at runtime), so consumers pass it into
+    ``make_redis_client_factory`` and ``TaskQ`` without re-validating or
+    casting.
+    """
+    factory: RedisFactory = make_redis_client_factory(
+        "redis://localhost:6379",
+        provider,
+        protocol=settings.redis_protocol,
+    )
+    client = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="redis://localhost:6379",
+        redis_protocol=settings.redis_protocol,
+    )
+    return factory, client
+
+
+def redis_protocol_field_rejects_unvalidated_integers(settings: TaskQSettings) -> None:
+    """The settings field exposes only the validated RESP versions statically."""
+    settings.redis_protocol = 4  # MUST_ERROR(reportAttributeAccessIssue, invalid-assignment): an arbitrary integer is outside Literal[2, 3] | None
