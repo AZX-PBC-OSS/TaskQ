@@ -34,7 +34,6 @@ import asyncpg
 import structlog
 import typer
 from asyncpg.exceptions import InvalidPasswordError
-from dotenvmodel import DotEnvModelError
 
 # Why: typer >=0.27 vendors click under typer._click and its group classes
 # raise/annotate against the vendored module, not any site-packages click.
@@ -145,7 +144,6 @@ from taskq.insights import (
     fetch_wait_distribution,
 )
 from taskq.obs import OtelExporterConfigurationError, configure_exporters, setup_logging
-from taskq.queue_capacity import QueueCapacityPolicy, parse_queue_int_mapping
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.timescale import (
     TimescaleDBUnavailableError,
@@ -167,6 +165,19 @@ from taskq.worker.queue_ops import (
 from taskq.worker.run import worker_main as _worker_main
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.cli")
+
+#: Worker-dispatch-only fields excluded when non-worker CLI commands
+#: (``doctor``, ``migrate up``/``disable-hypertables``, ``health``) load
+#: ``WorkerSettings``. A deployment may supply
+#: ``TASKQ_QUEUE_CONCURRENCY_RESERVED`` or ``TASKQ_QUEUE_CONCURRENCY_WEIGHTS``
+#: in its shared environment for queues passed only via ``taskq worker
+#: --queues``; those worker-only maps must not block commands that never run a
+#: worker.
+_NON_WORKER_SETTINGS_FIELDS: Final[tuple[str, ...]] = tuple(
+    name
+    for name in WorkerSettings.get_fields()
+    if name not in {"queue_concurrency_reserved", "queue_concurrency_weights"}
+)
 
 # ── UI first-use bounds (client/CLI processes arm no watchdogs) ────────
 #
@@ -657,44 +668,13 @@ def worker(
     if queue_concurrency_weights is not None:
         cli_overrides["queue_concurrency_weights"] = queue_concurrency_weights
 
-    try:
-        settings = load_cli_settings(
-            WorkerSettings,
-            pg_provider_ref=pg_credential_provider,
-            overrides=cli_overrides or None,
-        )
-    except DotEnvModelError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
+    settings = load_cli_settings(
+        WorkerSettings,
+        pg_provider_ref=pg_credential_provider,
+        overrides=cli_overrides or None,
+    )
     if force_update_actor_config:
         settings.force_update_actor_config = True
-    if queues is not None:
-        settings.queues = queues
-    if max_concurrency is not None:
-        settings.max_concurrency = max_concurrency
-    if queue_concurrency_reserved is not None:
-        try:
-            settings.queue_concurrency_reserved = parse_queue_int_mapping(
-                queue_concurrency_reserved,
-                field_name="queue_concurrency_reserved",
-            )
-        except ValueError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=1) from None
-    if queue_concurrency_weights is not None:
-        try:
-            settings.queue_concurrency_weights = parse_queue_int_mapping(
-                queue_concurrency_weights,
-                field_name="queue_concurrency_weights",
-            )
-        except ValueError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=1) from None
-    try:
-        QueueCapacityPolicy.from_settings(settings)
-    except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
     if poll_interval is not None:
         settings.poll_interval = poll_interval
     if worker_group is not None:
@@ -988,7 +968,11 @@ async def _up(
                     await enable_hypertables(
                         conn,
                         schema=settings.schema_name,
-                        settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                        settings=load_cli_settings(
+                            WorkerSettings,
+                            pg_provider_ref=pg_provider_ref,
+                            field_names=_NON_WORKER_SETTINGS_FIELDS,
+                        ),
                     )
         except TimescaleDBUnavailableError as exc:
             # A capability refusal, not a migration failure: _report_up_failure
@@ -1086,7 +1070,11 @@ async def _disable_hypertables(
                 report = await disable_hypertables(
                     conn,
                     schema=settings.schema_name,
-                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                    settings=load_cli_settings(
+                        WorkerSettings,
+                        pg_provider_ref=pg_provider_ref,
+                        field_names=_NON_WORKER_SETTINGS_FIELDS,
+                    ),
                     _pg_capabilities=capabilities,
                 )
         except TimescaleDBUnavailableError as exc:
@@ -1818,7 +1806,11 @@ def doctor(
     drift is `taskq actor-config diff`, which exits non-zero by design.
     """
     registry = _load_actor_registry(actors)
-    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
+    settings = load_cli_settings(
+        WorkerSettings,
+        pg_provider_ref=pg_credential_provider,
+        field_names=_NON_WORKER_SETTINGS_FIELDS,
+    )
     pg_ref = resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
         load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
@@ -1937,7 +1929,7 @@ async def _health_request(settings: WorkerSettings, path: str) -> int:
 
 @health_app.command("live")
 def health_live() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides({}, field_names=_NON_WORKER_SETTINGS_FIELDS)
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/live"))
     raise typer.Exit(code=code)
@@ -1945,7 +1937,7 @@ def health_live() -> None:
 
 @health_app.command("ready")
 def health_ready() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides({}, field_names=_NON_WORKER_SETTINGS_FIELDS)
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/ready"))
     raise typer.Exit(code=code)
@@ -1953,7 +1945,7 @@ def health_ready() -> None:
 
 @health_app.command("metrics")
 def health_metrics() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides({}, field_names=_NON_WORKER_SETTINGS_FIELDS)
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/metrics"))
     raise typer.Exit(code=code)

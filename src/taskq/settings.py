@@ -3531,15 +3531,6 @@ class WorkerSettings(TaskQSettings):
                     else None,
                 )
             )
-        except ValueError as exc:
-            errors.append(
-                ValidationError(
-                    field_name="queue_concurrency_reserved",
-                    value=self.queue_concurrency_reserved,
-                    error_msg=str(exc),
-                    env_var_name=_env_var_name(self, "queue_concurrency_reserved"),
-                )
-            )
 
         return errors or None
 

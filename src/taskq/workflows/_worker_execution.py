@@ -57,7 +57,7 @@ from uuid import UUID
 import asyncpg
 
 from taskq._shield import shield_with_retrieval
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import UNSET, ActorConfig
 from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, resolve_priority_stamp
 from taskq.context import CancelOrigin
@@ -291,7 +291,9 @@ class _CapacityTerms(NamedTuple):
     at the wiring): "operator" (the default) seeds the row and leaves
     the stored capacity operator-owned; "code" projects into the
     ``ActorConfig`` the config sync consumes, whose upsert rewrites the
-    cohort's max_concurrent/result_ttl from the literal on every boot.
+    cohort's ``max_concurrent`` and ``result_ttl`` from the literal on every boot
+    while projecting ``max_pending=UNSET`` so any operator-set stored
+    ``max_pending`` is preserved untouched.
     The route arms declare their own owner (``RouteArm.capacity_owner``,
     default "operator"): an overriding arm's declaration threads
     per-arm onto the arm's effective cohort, and its owner participates
@@ -948,10 +950,10 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
             ActorConfig(
                 actor=actor,
                 max_concurrent=terms.max_concurrent,
-                # max_pending is not on the wf surface (the engine's
-                # inserts bypass the enqueue admission; the knob was dead):
-                # the row seeds the estate's field unset.
-                max_pending=None,
+                # max_pending is not on the workflow surface: project UNSET so
+                # initial insert seeds SQL NULL while code-owned boots preserve
+                # any operator-set stored max_pending instead of clearing it.
+                max_pending=UNSET,
                 result_ttl=terms.result_ttl,
                 queue=queue,
                 metadata=dict(_PROJECTION_METADATA),

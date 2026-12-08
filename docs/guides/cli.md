@@ -244,6 +244,8 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--actors` | `str` | *required* | n/a | `module:attr` reference to the actor registry |
 | `--queues` | `list[str]` | `None` | `TASKQ_QUEUES` | Queue names to consume; repeat the flag once per queue name |
 | `--max-concurrency` | `int` | `None` | `TASKQ_MAX_CONCURRENCY` | Upper bound on concurrent jobs |
+| `--queue-concurrency-reserved` | `str` | `None` | `TASKQ_QUEUE_CONCURRENCY_RESERVED` | JSON object mapping subscribed queue names to non-borrowable reserved slot counts (positive integers `>= 1`, duplicate keys rejected, sum `<= max_concurrency`). Applied before validation and overrides `TASKQ_QUEUE_CONCURRENCY_RESERVED`. Pass `'{}'` to clear an ambient env map. |
+| `--queue-concurrency-weights` | `str` | `None` | `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` | JSON object mapping subscribed queue names to elastic-pool DRR weights (positive integers `>= 1`, duplicate keys rejected, must be empty when elastic pool is `0`). Applied before validation and overrides `TASKQ_QUEUE_CONCURRENCY_WEIGHTS`. Pass `'{}'` to clear an ambient env map. |
 | `--poll-interval` | `float` | `None` | `TASKQ_POLL_INTERVAL` | Producer loop fallback polling cadence (seconds) |
 | `--worker-group` | `str` | `None` | `TASKQ_WORKER_GROUP` | Consumer group name for observability spans |
 | `--worker-label` | `str` | `None` | `TASKQ_WORKER_LABEL` | Human-readable label stored in the workers table |
@@ -257,7 +259,7 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
 | `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
-All other worker settings are read from environment variables. See [workers.md](workers.md#workersettings-reference) for the full list.
+All remaining worker settings not listed in the table above are read from environment variables (and workgroup supervisors always forward explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags, including `'{}'`, so ambient environment variables cannot inject an unvalidated capacity policy). See [workers.md](workers.md#workersettings-reference) for the full list.
 
 ### `--actors` format
 
@@ -335,7 +337,7 @@ ActorConfigDriftList: ...
 Re-run with --force-update-actor-config to overwrite, or set TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true.
 ```
 
-`max_concurrent`, `max_pending`, `result_ttl`, and `queue` never appear in this error: they are operator-owned once a stored row exists (the `@actor(...)` literal only seeds them the first time) and can never drift into a refusal. A differing `queue` literal logs `actor-config-queue-override` at WARNING and the boot adopts the stored assignment (the rolling-deploy window of `taskq actor-config move-queue`); a differing capacity literal logs `actor-config-capacity-override` at info. Use `taskq actor-config set` to change capacity, `taskq actor-config move-queue` to move an actor's queue; see [ActorConfig sync](workers.md#actorconfig-sync).
+`max_concurrent`, `max_pending`, `result_ttl`, and `queue` never appear in this error. `queue` is always operator-owned once a stored row exists: a differing `queue` literal logs `actor-config-queue-override` at WARNING and the boot adopts the stored assignment (the rolling-deploy window of `taskq actor-config move-queue`). Under the default `capacity_owner="operator"`, `max_concurrent`, `max_pending`, and `result_ttl` are also operator-owned (the `@actor(...)` literal only seeds them on initial insert; a differing explicit literal logs `actor-config-capacity-override` at info, while omitting `max_pending` logs nothing). Under `capacity_owner="code"`, `max_concurrent` and `result_ttl` converge from the code literal on every boot, explicit `max_pending=N` converges to `N`, explicit `max_pending=None` clears to SQL `NULL`, and omitting `max_pending` preserves whatever cap is currently stored without drift logs (converging changes log `actor-config-capacity-code-change` at WARNING). Use `taskq actor-config set` to tune capacity live and `taskq actor-config move-queue` to move an actor's queue; see [ActorConfig sync](workers.md#actorconfig-sync).
 
 Use this flag on the first new pod of a rolling deploy when an actor's `metadata` has changed. Remove it for subsequent pods; it is not safe to run permanently as it allows silent metadata drift. See [workers.md](workers.md#actorconfig-sync) for the full drift protocol.
 

@@ -9,14 +9,16 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
+import structlog
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobRow
 from taskq.exceptions import BudgetedDispatchError
+from taskq.obs import set_otel_enabled
 from taskq.queue_capacity import (
     BudgetedDispatchState,
     QueueCapacityBudgets,
@@ -29,6 +31,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
+from taskq.testing.otel import counter_data_points, setup_meter
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import JobDmlWindow
@@ -299,17 +302,12 @@ async def test_pause_resume_skips_paused_queue_and_redistributes_elastic() -> No
 @pytest.mark.asyncio
 async def test_two_pass_shortfall_redistribution_and_followup_flag() -> None:
     backend = _make_backend()
-    # 3 queues, C=6, E=6, equal weights (1:1:1).
-    # Pass 1 targets: a=2, b=2, c=2.
-    # a has 0 rows (short by 2), b has 3 rows (fills Pass 1 with 2, has only 1 left),
-    # c has 10 rows (fills Pass 1 with 2, has 8 left).
-    # Pass 2 redistributes unused_elastic=2 -> extra targets: b=1, c=1 (or b=2 if cursor).
-    # Construct a case where Pass 2 itself returns short while c still has backlog:
-    # C=6, weights a=1, b=2, c=1. Pass 1: a=1, b=3, c=2 -> wait:
-    # With a=0 rows, b=4 rows, c=10 rows and weights a=2, b=2, c=1, C=10:
-    # Pass 1 targets: a=4, b=4, c=2 -> a claims 0 (unused=4), b claims 4, c claims 2.
-    # Pass 2 distributes 4 across [b, c] (weights 2:1): b gets 3 (0 left -> short by 3!), c gets 1 (claims 1).
-    # Pass 2 had unused=3, remaining_capacity=3, and c was NOT short -> state.needs_followup=True!
+    # C=10, weights a=2, b=2, c=1; queue 'a' is empty, 'b' has 4 jobs, 'c' has 10.
+    # Pass 1 targets a=4, b=4, c=2: 'a' returns short by 4 (unused_elastic=4),
+    # 'b' claims 4 (now empty), and 'c' claims 2 (8 remain).
+    # Pass 2 distributes 4 across [b, c] (weights 2:1): 'b' targets 3 and returns
+    # short by 3, 'c' claims 1, leaving unused elastic capacity and backlogged 'c' ->
+    # state.needs_followup is set for an immediate follow-up round.
     backend.register_actor_config(actor="a_actor", queue="a")
     await _seed_jobs(backend, actor="b_actor", queue="b", count=4)
     await _seed_jobs(backend, actor="c_actor", queue="c", count=10)
@@ -324,19 +322,63 @@ async def test_two_pass_shortfall_redistribution_and_followup_flag() -> None:
     state = BudgetedDispatchState()
     budgets = QueueCapacityBudgets.from_occupancy(policy, {})
 
-    # Use candidate_queues=["a", "b", "c"] to skip the prefilter and exercise
-    # Pass 1 short on 'a' -> Pass 2 short on 'b' -> needs_followup for 'c'.
     claimed = await backend.dispatch_budgeted(
         new_uuid(),
         capacity=10,
         budgets=budgets,
         state=state,
-        candidate_queues=["a", "b", "c"],
+        candidate_queues=None,
         lock_lease=_LEASE,
     )
     assert sum(1 for r in claimed if r.queue == "b") == 4
     assert sum(1 for r in claimed if r.queue == "c") == 3
     assert state.needs_followup is True
+
+
+@pytest.mark.asyncio
+async def test_in_memory_dispatch_budgeted_emits_reserved_and_elastic_claim_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_otel_enabled(True)
+    reader = setup_meter(monkeypatch)
+    backend = _make_backend()
+    await _seed_jobs(backend, actor="crit_actor", queue="critical", count=5)
+    backend.register_actor_config(actor="short_actor", queue="short_q")
+    await _seed_jobs(backend, actor="bulk_actor", queue="bulk", count=5)
+
+    # C=6, R=2 (critical=2), E=4 split 1:1:1 across [critical, short_q, bulk].
+    # Pass 1: critical targets 2 reserved + 2 elastic (claims 4), short_q targets
+    # 1 elastic (claims 0, short by 1), bulk targets 1 elastic (claims 1).
+    # Pass 2 redistributes the 1 unused elastic slot across [critical, bulk].
+    policy = QueueCapacityPolicy.from_values(
+        queues=["critical", "short_q", "bulk"],
+        max_concurrency=6,
+        reserved={"critical": 2},
+        weights={"critical": 1, "short_q": 1, "bulk": 1},
+    )
+    assert policy is not None
+    claimed = await backend.dispatch_budgeted(
+        new_uuid(),
+        capacity=6,
+        budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+        state=BudgetedDispatchState(),
+        candidate_queues=None,
+        lock_lease=_LEASE,
+    )
+    assert len(claimed) == 6
+
+    points = {
+        (str((p.attributes or {}).get("queue")), str((p.attributes or {}).get("tranche"))): int(
+            p.value
+        )
+        for p in counter_data_points(reader, "taskq.worker.queue_claims")
+    }
+    assert points.get(("critical", "reserved")) == 2
+    assert ("bulk", "reserved") not in points
+    assert ("short_q", "reserved") not in points
+    assert points.get(("critical", "elastic"), 0) + points.get(("bulk", "elastic"), 0) == 4
+    assert points.get(("critical", "elastic"), 0) >= 2
+    assert points.get(("bulk", "elastic"), 0) >= 1
 
 
 # ── producer_loop wiring: unconfigured untouched, BudgetedDispatchError, cancellation ──
@@ -539,7 +581,14 @@ async def test_producer_loop_forwards_targeted_wake_queues_to_dispatch_budgeted(
     local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
     shutdown = asyncio.Event()
     stop = asyncio.Event()
-    wake_signal = QueueWakeSignal()
+    wait_entered = asyncio.Event()
+
+    class _BarrierWakeSignal(QueueWakeSignal):
+        async def wait(self) -> Literal[True]:
+            wait_entered.set()
+            return await super().wait()
+
+    wake_signal = _BarrierWakeSignal()
     seen_candidates: list[list[str] | None] = []
     first_round_done = asyncio.Event()
 
@@ -577,11 +626,161 @@ async def test_producer_loop_forwards_targeted_wake_queues_to_dispatch_budgeted(
             worker_id=new_uuid(),
         )
     )
-    await first_round_done.wait()
-    # Allow producer to enter wait, then fire targeted wake for 'b'.
-    await asyncio.sleep(0.06)
+    await asyncio.wait_for(first_round_done.wait(), timeout=2.0)
+    await asyncio.wait_for(wait_entered.wait(), timeout=2.0)
     wake_signal.notify_queue("b")
     await asyncio.wait_for(task, timeout=2.0)
 
     # First round is full poll (None); second round is targeted wake (['b']).
     assert seen_candidates == [None, ["b"]]
+
+
+@pytest.mark.asyncio
+async def test_producer_loop_sizes_budgeted_claims_from_live_occupancy_through_in_memory_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real producer_loop -> QueueCapacityBudgets.from_occupancy -> InMemoryBackend.dispatch_budgeted.
+
+    Preloads active_jobs so the shared elastic pool is already full ('bulk' holds
+    all 3 elastic slots) while 'critical' still has 2 free reserved slots.
+    producer_loop must claim strictly 2 'critical' jobs and 0 'bulk' jobs, and
+    must never call dispatch_batch.
+    """
+    backend = _make_backend()
+    await _seed_jobs(backend, actor="crit_actor", queue="critical", count=6)
+    await _seed_jobs(backend, actor="bulk_actor", queue="bulk", count=6)
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,bulk",
+            "TASKQ_MAX_CONCURRENCY": "6",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 3}',
+            "TASKQ_QUEUE_CONCURRENCY_WEIGHTS": '{"critical": 1, "bulk": 1}',
+            "TASKQ_NOTIFY_ENABLED": "false",
+            "TASKQ_POLL_INTERVAL": "0.05",
+        }
+    )
+    deps = _make_producer_deps(settings)
+    # Preload live occupancy: 1 critical (leaving 2 reserved free) + 3 bulk (filling all 3 elastic slots).
+    deps.active_jobs.mark_claimed(new_job_id(), claim_epoch=1, routing_queue="critical")
+    for _ in range(3):
+        deps.active_jobs.mark_claimed(new_job_id(), claim_epoch=1, routing_queue="bulk")
+
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
+    shutdown = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def _forbid_dispatch_batch(*_args: Any, **_kwargs: Any) -> list[JobRow]:
+        raise AssertionError("budgeted producer_loop must bypass dispatch_batch")
+
+    real_dispatch_budgeted = backend.dispatch_budgeted
+
+    async def _one_round_dispatch_budgeted(*args: Any, **kwargs: Any) -> list[JobRow]:
+        rows = await real_dispatch_budgeted(*args, **kwargs)
+        shutdown.set()
+        return rows
+
+    monkeypatch.setattr(backend, "dispatch_batch", _forbid_dispatch_batch)
+    monkeypatch.setattr(backend, "dispatch_budgeted", _one_round_dispatch_budgeted)
+
+    await producer_loop(
+        deps,
+        local_queue,
+        shutdown,
+        stop,
+        backend=backend,
+        worker_id=new_uuid(),
+    )
+
+    claimed: list[JobRow] = []
+    while not local_queue.empty():
+        claimed.append(local_queue.get_nowait())
+    assert len(claimed) == 2
+    assert all(job.queue == "critical" for job in claimed)
+    assert deps.active_jobs.occupancy_by_queue() == {"critical": 3, "bulk": 3}
+
+
+@pytest.mark.asyncio
+async def test_producer_loop_budgeted_partial_failure_after_stop_skips_enqueue_and_runs_single_handback(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """When producer_stop_event is set before a partial BudgetedDispatchError,
+    already-committed rows are not enqueued locally, the skip count is logged,
+    and producer_exit hand-back runs exactly once."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "a,b",
+            "TASKQ_MAX_CONCURRENCY": "4",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"a": 2}',
+            "TASKQ_NOTIFY_ENABLED": "false",
+            "TASKQ_POLL_INTERVAL": "0.02",
+        }
+    )
+    deps = _make_producer_deps(settings)
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=settings.max_concurrency)
+    shutdown = asyncio.Event()
+    stop = asyncio.Event()
+
+    committed_rows = [
+        JobRow(
+            id=new_job_id(),
+            actor="a_actor",
+            queue="a",
+            payload={},
+            payload_schema_ver=1,
+            status="running",
+            priority=0,
+            attempt=1,
+            max_attempts=3,
+            retry_kind="transient",
+            created_at=_START,
+            scheduled_at=_START,
+            claim_epoch=1,
+            claimed_routing_queue="a",
+        )
+        for _ in range(2)
+    ]
+
+    handback_calls: list[str] = []
+
+    async def fake_handback(_deps: Any, _worker_id: UUID, *, call_site: str = "") -> int:
+        handback_calls.append(call_site)
+        return len(committed_rows)
+
+    monkeypatch.setattr("taskq.worker.run.drain_local_queue_to_pending", fake_handback)
+
+    class _StopThenPartialFailBackend:
+        async def dispatch_budgeted(
+            self,
+            worker_id: UUID,
+            *,
+            capacity: int,
+            budgets: QueueCapacityBudgets,
+            state: BudgetedDispatchState,
+            candidate_queues: Sequence[str] | None,
+            lock_lease: timedelta,
+        ) -> list[JobRow]:
+            del worker_id, capacity, budgets, state, candidate_queues, lock_lease
+            stop.set()
+            raise BudgetedDispatchError(
+                committed_rows,
+                "b",
+                TimeoutError("transient timeout on queue b"),
+            )
+
+    await producer_loop(
+        deps,
+        local_queue,
+        shutdown,
+        stop,
+        backend=_StopThenPartialFailBackend(),  # type: ignore[arg-type]
+        worker_id=new_uuid(),
+    )
+
+    assert local_queue.qsize() == 0
+    assert dict(deps.active_jobs.occupancy_by_queue()) == {}
+    assert handback_calls == ["producer_exit"]
+    skipped = [e for e in structlog_capture if e["event"] == "producer-post-stop-round-skipped"]
+    assert len(skipped) == 1
+    assert skipped[0]["rows_skipped"] == 2

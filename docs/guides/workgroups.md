@@ -64,7 +64,7 @@ queue_concurrency_reserved = { email = 2 }
 queue_concurrency_weights = { email = 2, report = 2, cleanup = 1 }
 ```
 
-`queue_concurrency_reserved` and `queue_concurrency_weights` are supported on both `[defaults]` and `[[workers]]` tables. A worker-level table replaces the `[defaults]` map wholesale (no implicit per-key merge). The supervisor validates the resolved policy at `taskq workgroup validate` and startup, and always passes explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags (including `'{}'`) to each child so ambient environment variables cannot inject an unvalidated policy.
+`queue_concurrency_reserved` and `queue_concurrency_weights` are supported on both `[defaults]` and `[[workers]]` tables. A worker-level table replaces the `[defaults]` map wholesale (no implicit per-key merge). If a worker overrides `queues` while inheriting `[defaults]` capacity maps whose keys are not in that worker's `queues`, validation fails — override the map or clear it explicitly with `{}` on that worker. The supervisor validates the resolved policy at `taskq workgroup validate` and startup, and always passes explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags (including `'{}'`) to each child so ambient environment variables cannot inject an unvalidated policy.
 
 ### `[supervisor]` options
 

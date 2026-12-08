@@ -632,13 +632,10 @@ async def _dispatch_budgeted(
     * **Zero-checkout fast paths:** returns immediately with no pool checkout
       when ``capacity <= 0``, no candidate queue can claim any slot, or all
       candidate queues are cached-paused.
-    * **Adaptive prefilter:** skips ``DISPATCHABLE_QUEUES_SQL`` when
-      ``len(claimable_queues) <= 2`` or on targeted wakes
-      (``candidate_queues is not None``); runs one lightweight index-backed
-      prefilter when ``candidate_queues is None`` and
-      ``len(claimable_queues) >= 3``.
     * **Pass 1:** upfront pure-Python reserved + DRR elastic allocation
-      followed by one autocommit claim per non-zero target queue.
+      followed by bounded per-queue autocommit claims via ``_claim_on_conn``
+      (each queue executes its claim and up to three bounded window-expansion
+      probes if contended).
     * **Pass 2:** at most one bounded shortfall redistribution pass on the
       same checkout when ``unused_elastic > 0`` and eligible queues remain.
     * **Partial-claim preservation:** if a later queue claim raises after
@@ -756,30 +753,12 @@ async def _dispatch_budgeted(
             if budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
                 return []
 
-            # Adaptive prefilter: skip for <= 2 queues or targeted wakes; run
-            # ONE lightweight index-backed prefilter on fallback poll /
-            # wake_all / slot_freed when >= 3 queues are claimable.
-            if candidate_queues is None and len(claimable_queues) >= 3:
-                stage = "prefilter"
-                prefilter_rows = await conn.fetch(sql.dispatchable_queues, claimable_queues)
-                dispatchable_set = {cast("str", r["queue"]) for r in prefilter_rows}
-                active_queues: list[str] = []
-                for q in claimable_queues:
-                    if q in dispatchable_set:
-                        active_queues.append(q)
-                    else:
-                        state.reset_queue(q, policy.queues)
-                if not active_queues:
-                    return []
-            else:
-                active_queues = claimable_queues
-
             # Upfront pure-Python Pass-1 allocation (zero SQL).
-            plan = plan_pass1(policy, budgets, state, active_queues, capacity=capacity)
+            plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
             if not plan.ordered_queues:
                 return []
 
-            # Pass 1 SQL: <= |active_queues| independent autocommit claims.
+            # Pass 1 SQL: bounded per-queue autocommit claims via _claim_on_conn.
             stage = "pass1"
             unused_elastic = 0
             short_queues: set[str] = set()
@@ -815,7 +794,7 @@ async def _dispatch_budgeted(
 
             # Pass 2 SQL: at most ONE bounded shortfall redistribution pass on
             # the same checkout for queues that did not come back short.
-            eligible_pass2 = [q for q in active_queues if q not in short_queues]
+            eligible_pass2 = [q for q in claimable_queues if q not in short_queues]
             remaining_capacity = capacity - len(claimed_rows)
             pass2_elastic = min(unused_elastic, remaining_capacity)
             if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:
@@ -1035,16 +1014,19 @@ async def set_queue_max_concurrent(
     Returns the stored row (``name, mode, max_concurrent, paused_at``, plus
     ``seeded`` when ``if_unset=True``).
 
-    When ``if_unset=True`` (create-only seeding):
+    When ``if_unset=True`` (seed when absent or currently ``NULL``):
 
     * ``max_concurrent=None`` is rejected with :class:`ValueError`.
     * Uses a single-transaction PostgreSQL 18 ``INSERT ... ON CONFLICT (name)
       DO UPDATE SET max_concurrent = COALESCE(queues.max_concurrent,
       EXCLUDED.max_concurrent) ... RETURNING ..., (OLD.name IS NULL OR
       OLD.max_concurrent IS NULL) AS seeded``.
+    * Preserves any existing **non-``NULL``** cap; an absent row or an existing
+      row whose ``max_concurrent`` is currently ``NULL`` (including one
+      explicitly cleared to unlimited) is seeded with *max_concurrent*.
     * Runs ``sync_slots_with_conn`` against the **actual stored cap** when
-      ``seeded`` is ``True``; when ``not seeded`` and the stored cap differs
-      from the seeded default, emits structured WARNING
+      ``seeded`` is ``True``; when ``not seeded`` and the stored non-``NULL``
+      cap differs from the seeded default, emits structured WARNING
       ``queue-max-concurrent-drift`` without overwriting the operator's cap.
     """
     _validate_queue_name(name)

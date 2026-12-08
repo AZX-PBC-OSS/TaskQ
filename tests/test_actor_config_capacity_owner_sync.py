@@ -421,10 +421,12 @@ def test_the_projection_carries_the_code_owner() -> None:
     rows = {c.actor: c for c in project_workflow_actor_configs()}
     assert rows["wf-code"].capacity_owner == "code"
     assert rows["wf-code"].max_concurrent == 4
+    assert rows["wf-code"].max_pending is UNSET
     assert rows["wf-code"].result_ttl == 120.0
     assert rows["wf-bare"].capacity_owner == "operator", (
         "a cohort with no owner declaration projects the default — the operator-owns law, unchanged"
     )
+    assert rows["wf-bare"].max_pending is UNSET
 
 
 def test_the_code_owner_participates_in_the_one_cap_law() -> None:

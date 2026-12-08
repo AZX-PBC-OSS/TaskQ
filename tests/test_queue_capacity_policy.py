@@ -4,6 +4,7 @@ routing-queue occupancy, wake signals, boot diagnostics, and OTel metrics."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -15,10 +16,11 @@ from dotenvmodel import DotEnvModelError
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from taskq._cli_common import load_cli_settings
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.actor_config_ops import ActorConfigRow
-from taskq.cli import app
+from taskq.cli import _NON_WORKER_SETTINGS_FIELDS, app
 from taskq.context import JobContext
 from taskq.obs import _otel as otel_mod
 from taskq.obs import (
@@ -37,6 +39,7 @@ from taskq.queue_capacity import (
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.otel import counter_data_points, histogram_points, setup_meter
+from taskq.worker._bootstrap import _bootstrap_guards_and_registries, _main
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.queue_ops import QueueRow
 from taskq.worker.run import _emit_resolved_capacity_startup_lines
@@ -355,7 +358,9 @@ def test_cli_worker_flags_override_ambient_env_and_validate(monkeypatch: Any) ->
         ],
     )
     assert bad_result.exit_code == 1
-    assert "exceeds max_concurrency" in plain_cli_output(bad_result.stderr)
+    assert "exceeds max_concurrency" in (
+        plain_cli_output(bad_result.stderr) + str(bad_result.exception)
+    )
 
 
 # ── ActiveJobRegistry claim-time routing-queue occupancy ───────────────────
@@ -450,17 +455,9 @@ def test_queue_wake_signal_targeted_vs_broadcast_and_atomic_consume() -> None:
 # ── Boot-time zero-extra-query capacity diagnostics ────────────────────────
 
 
-def test_boot_diagnostics_warn_on_reserved_exceeding_fleet_cap_and_starvation_risk(
+def test_boot_diagnostics_warn_only_when_configured_reserved_exceeds_fleet_cap(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_QUEUES": "critical,bulk",
-            "TASKQ_MAX_CONCURRENCY": "8",
-            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 5}',
-        }
-    )
-
     @actor(name="crit_actor", queue="critical")
     async def _crit(payload: _Payload) -> None:
         del payload
@@ -469,22 +466,39 @@ def test_boot_diagnostics_warn_on_reserved_exceeding_fleet_cap_and_starvation_ri
     async def _bulk(payload: _Payload) -> None:
         del payload
 
+    @actor(name="report_actor", queue="report")
+    async def _report(payload: _Payload) -> None:
+        del payload
+
+    @actor(name="cleanup_actor", queue="cleanup")
+    async def _cleanup(payload: _Payload) -> None:
+        del payload
+
     now = datetime.now(UTC).isoformat()
     stored_rows = {
         "crit_actor": ActorConfigRow("crit_actor", None, None, "critical", None, {}, now),
         "bulk_actor": ActorConfigRow("bulk_actor", None, None, "bulk", None, {}, now),
+        "report_actor": ActorConfigRow("report_actor", None, None, "report", None, {}, now),
+        "cleanup_actor": ActorConfigRow("cleanup_actor", None, None, "cleanup", None, {}, now),
     }
-    # critical has fleet cap 3 (< reserved 5), bulk has no fleet cap and no reservation.
-    # For bulk: peer critical has cap 3 -> local floor = 8 - 3 = 5 > 0 (no starvation warning).
-    queue_rows = {
+
+    # 1. Configured reserved (5) exceeds fleet-wide queues.max_concurrent (3) -> warns.
+    settings_exceeds = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,bulk",
+            "TASKQ_MAX_CONCURRENCY": "8",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 5}',
+        }
+    )
+    queue_rows_capped = {
         "critical": QueueRow("critical", "strict_fifo", 3, None),
         "bulk": QueueRow("bulk", "strict_fifo", None, None),
     }
     _emit_resolved_capacity_startup_lines(
-        settings,
+        settings_exceeds,
         {"crit_actor": _crit, "bulk_actor": _bulk},
         stored_rows=stored_rows,
-        queue_rows=queue_rows,
+        queue_rows=queue_rows_capped,
         log=structlog.get_logger("test.startup"),
     )
 
@@ -495,30 +509,254 @@ def test_boot_diagnostics_warn_on_reserved_exceeding_fleet_cap_and_starvation_ri
     assert exceeds[0]["queue"] == "critical"
     assert exceeds[0]["reserved"] == 5
     assert exceeds[0]["fleet_cap"] == 3
-    assert not [
-        e for e in structlog_capture if e["event"] == "worker-queue-capacity-starvation-risk"
-    ]
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == exceeds
 
-    # Now critical is uncapped: bulk is unreserved and peer critical can take all 8 slots ->
-    # local floor = 8 - 8 = 0 <= 0 -> starvation warning fires for bulk (not for reserved critical).
+    # 2. Default unconfigured multi-queue worker -> zero capacity warnings.
     structlog_capture.clear()
+    settings_default = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,bulk",
+            "TASKQ_MAX_CONCURRENCY": "8",
+        }
+    )
     queue_rows_uncapped = {
         "critical": QueueRow("critical", "strict_fifo", None, None),
         "bulk": QueueRow("bulk", "strict_fifo", None, None),
+        "report": QueueRow("report", "strict_fifo", None, None),
+        "cleanup": QueueRow("cleanup", "strict_fifo", None, None),
     }
     _emit_resolved_capacity_startup_lines(
-        settings,
+        settings_default,
         {"crit_actor": _crit, "bulk_actor": _bulk},
         stored_rows=stored_rows,
         queue_rows=queue_rows_uncapped,
         log=structlog.get_logger("test.startup"),
     )
-    starvation = [
-        e for e in structlog_capture if e["event"] == "worker-queue-capacity-starvation-risk"
-    ]
-    assert len(starvation) == 1
-    assert starvation[0]["queue"] == "bulk"
-    assert starvation[0]["local_floor"] == 0
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
+
+    # 3. Healthy DRR-budgeted multi-queue worker with unreserved peers -> zero warnings.
+    structlog_capture.clear()
+    settings_drr = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,report,cleanup",
+            "TASKQ_MAX_CONCURRENCY": "6",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 2}',
+            "TASKQ_QUEUE_CONCURRENCY_WEIGHTS": '{"critical": 2, "report": 2, "cleanup": 1}',
+        }
+    )
+    _emit_resolved_capacity_startup_lines(
+        settings_drr,
+        {"crit_actor": _crit, "report_actor": _report, "cleanup_actor": _cleanup},
+        stored_rows=stored_rows,
+        queue_rows=queue_rows_uncapped,
+        log=structlog.get_logger("test.startup"),
+    )
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
+
+
+# ── Worker boot guard & non-worker CLI isolation ───────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_worker_boot_guard_rejects_mutated_invalid_policy_before_opening_deps_and_logs_configured(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    # 1. Valid settings mutated post-load into an invalid capacity policy must be
+    #    refused before open_worker_deps opens any pool or registers a worker row.
+    mutated = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,default",
+            "TASKQ_MAX_CONCURRENCY": "6",
+        }
+    )
+    mutated.queue_concurrency_reserved = {"unsubscribed_queue": 2}
+
+    open_deps_called = False
+
+    def _forbid_open_worker_deps(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal open_deps_called
+        open_deps_called = True
+        raise AssertionError("open_worker_deps must not run when capacity policy is invalid")
+
+    monkeypatch.setattr("taskq.worker._bootstrap.open_worker_deps", _forbid_open_worker_deps)
+
+    with pytest.raises(QueueCapacityValidationError, match="unsubscribed"):
+        await _main(mutated, actor_registry=dict(_REGISTRY))
+    assert not open_deps_called
+
+    # 2. Valid configured policy emits worker-queue-capacity-configured with C, R, E.
+    structlog_capture.clear()
+    valid = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,default",
+            "TASKQ_MAX_CONCURRENCY": "8",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 3}',
+            "TASKQ_QUEUE_CONCURRENCY_WEIGHTS": '{"critical": 2, "default": 1}',
+        }
+    )
+    _bootstrap_guards_and_registries(valid, dict(_REGISTRY), None, None, None)
+
+    configured = [e for e in structlog_capture if e["event"] == "worker-queue-capacity-configured"]
+    assert len(configured) == 1
+    assert configured[0]["max_concurrency"] == 8
+    assert configured[0]["reserved_slots"] == 3
+    assert configured[0]["elastic_slots"] == 5
+    assert configured[0]["reserved"] == {"critical": 3, "default": 0}
+    assert configured[0]["weights"] == {"critical": 2, "default": 1}
+
+
+def test_non_worker_commands_ignore_worker_only_queue_capacity_maps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Deployment shares TASKQ_QUEUE_CONCURRENCY_RESERVED for a queue supplied only
+    # via `taskq worker --queues critical`, while default TASKQ_QUEUES is "default".
+    monkeypatch.delenv("TASKQ_QUEUES", raising=False)
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_RESERVED", '{"critical": 2}')
+    monkeypatch.setenv("TASKQ_QUEUE_CONCURRENCY_WEIGHTS", '{"critical": 3}')
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "true")
+
+    # Worker settings load still fails closed when TASKQ_QUEUES excludes 'critical'.
+    with pytest.raises(DotEnvModelError, match="unsubscribed"):
+        WorkerSettings.load()
+
+    # Non-worker migration settings load ignores worker-only capacity maps while
+    # preserving non-worker settings such as timescaledb_hypertables.
+    migrate_settings = load_cli_settings(
+        WorkerSettings,
+        field_names=_NON_WORKER_SETTINGS_FIELDS,
+    )
+    assert migrate_settings.queue_concurrency_reserved == {}
+    assert migrate_settings.queue_concurrency_weights == {}
+    assert migrate_settings.timescaledb_hypertables is True
+
+    # `taskq doctor` succeeds and receives clean empty capacity maps.
+    captured_doctor_settings: list[WorkerSettings] = []
+
+    async def _fake_doctor_run(
+        settings: WorkerSettings,
+        _registry: Any,
+        _platform_grace: float | None,
+        *,
+        pg_provider: Any = None,
+    ) -> None:
+        del pg_provider
+        captured_doctor_settings.append(settings)
+
+    monkeypatch.setattr("taskq.cli.doctor_mod.run", _fake_doctor_run)
+
+    result = runner.invoke(app, ["doctor", "--actors", _REGISTRY_PATH])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert len(captured_doctor_settings) == 1
+    assert captured_doctor_settings[0].queue_concurrency_reserved == {}
+    assert captured_doctor_settings[0].queue_concurrency_weights == {}
+
+
+# ── Concurrent cross-thread occupancy scrapes & gauge error visibility ─────
+
+
+def test_occupancy_gauges_survive_concurrent_scrape_threads() -> None:
+    reg = ActiveJobRegistry()
+    policy = QueueCapacityPolicy.from_values(
+        queues=["critical", "default"],
+        max_concurrency=32,
+        reserved={"critical": 16},
+        weights={"critical": 1, "default": 1},
+    )
+    assert policy is not None
+    ids = [new_job_id() for _ in range(16)]
+    for job_id in ids:
+        reg.mark_enqueued(job_id, claim_epoch=1, routing_queue="critical")
+
+    stop = threading.Event()
+    registry_errors: list[BaseException] = []
+    callback_errors: list[BaseException] = []
+    empty_reserved_scrapes = 0
+    empty_elastic_scrapes = 0
+    scrape_count = 0
+
+    def _scrape_registry() -> None:
+        try:
+            while not stop.is_set():
+                snapshot = reg.occupancy_by_queue()
+                for _q, _count in snapshot.items():
+                    pass
+        except BaseException as exc:
+            registry_errors.append(exc)
+
+    def _scrape_gauges() -> None:
+        nonlocal empty_reserved_scrapes, empty_elastic_scrapes, scrape_count
+        try:
+            while not stop.is_set():
+                if not list(otel_mod._observe_worker_queue_reserved_slots(None)):  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
+                    empty_reserved_scrapes += 1
+                if not list(otel_mod._observe_worker_queue_elastic_occupancy(None)):  # pyright: ignore[reportPrivateUsage]  # Why: exercises the OTel reader-thread callback directly under concurrent mutation.
+                    empty_elastic_scrapes += 1
+                scrape_count += 1
+        except BaseException as exc:
+            callback_errors.append(exc)
+
+    def _mutate() -> None:
+        # Single writer matching the worker's event loop across 1,500 full cycles.
+        for _ in range(1500):
+            for job_id in ids:
+                reg.mark_enqueued(job_id, claim_epoch=1, routing_queue="critical")
+                token = reg.mark_claimed(job_id, claim_epoch=1, routing_queue="critical")
+                reg.resolve_claim(job_id, token)
+
+    set_worker_queue_capacity_source(reg, policy)
+    try:
+        reader_threads = [
+            threading.Thread(target=_scrape_registry),
+            threading.Thread(target=_scrape_gauges),
+        ]
+        writer = threading.Thread(target=_mutate)
+        for thread in reader_threads:
+            thread.start()
+        writer.start()
+        writer.join(timeout=15)
+        assert not writer.is_alive(), "writer thread did not finish in time"
+        stop.set()
+        for thread in reader_threads:
+            thread.join(timeout=10)
+    finally:
+        set_worker_queue_capacity_source(None, None)
+
+    assert not callback_errors, f"gauge callback raised: {callback_errors[:3]}"
+    assert not registry_errors, f"occupancy_by_queue raised: {registry_errors[:3]}"
+    assert scrape_count > 0
+    assert empty_reserved_scrapes == 0
+    assert empty_elastic_scrapes == 0
+
+
+def test_occupancy_gauge_callbacks_log_source_failure_instead_of_swallowing(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    policy = QueueCapacityPolicy.from_values(
+        queues=["critical", "default"],
+        max_concurrency=4,
+        reserved={"critical": 2},
+        weights={"critical": 1, "default": 1},
+    )
+    assert policy is not None
+
+    class _BrokenOccupancySource:
+        def occupancy_by_queue(self) -> dict[str, int]:
+            raise RuntimeError("broken occupancy source")
+
+    set_worker_queue_capacity_source(_BrokenOccupancySource(), policy)
+    try:
+        assert list(otel_mod._observe_worker_queue_reserved_slots(None)) == []  # pyright: ignore[reportPrivateUsage]  # Why: verifies failure visibility on the observable gauge callback.
+        assert list(otel_mod._observe_worker_queue_elastic_occupancy(None)) == []  # pyright: ignore[reportPrivateUsage]  # Why: verifies failure visibility on the observable gauge callback.
+    finally:
+        set_worker_queue_capacity_source(None, None)
+
+    failures = [e for e in structlog_capture if e["event"] == "otel-gauge-observe-failed"]
+    assert {e["instrument_name"] for e in failures} == {
+        "taskq.worker.queue_reserved_slots",
+        "taskq.worker.queue_elastic_occupancy",
+    }
+    assert all(e["error_type"] == "RuntimeError" for e in failures)
 
 
 # ── Bounded queue-labeled OTel metrics ─────────────────────────────────────

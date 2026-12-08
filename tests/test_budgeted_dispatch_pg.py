@@ -95,7 +95,7 @@ async def _count_slots(conn: asyncpg.Connection, schema: str, queue: str) -> int
     return int(val or 0)
 
 
-# ── Single checkout, zero checkout on paused/empty, and adaptive prefilter ─
+# ── Single checkout and zero checkout on paused/empty ─────────────────────
 
 
 @pytest.mark.asyncio
@@ -147,7 +147,7 @@ async def test_single_pool_checkout_per_round_and_zero_checkout_when_all_paused(
                 candidate_queues=None,
                 lock_lease=_LEASE,
             )
-            # Exactly ONE checkout for resolve + prefilter + Pass 1 + Pass 2.
+            # Exactly ONE checkout for resolve + Pass 1 + Pass 2.
             assert counting_pool.acquire_calls == 1
             # q1 got 1 (1 idle reserved slot NOT borrowed!), q3 got all 4 elastic slots.
             assert sum(1 for r in claimed if r.queue == "q1") == 1
@@ -334,10 +334,10 @@ async def test_partial_claim_preservation_and_failure_metrics_on_real_pg(
 
 
 @pytest.mark.asyncio
-async def test_prefilter_discovers_assignment_routed_repended_rows(
+async def test_budgeted_dispatch_discovers_assignment_routed_repended_rows(
     pg_dsn: str,
 ) -> None:
-    """With >= 3 claimable queues, DISPATCHABLE_QUEUES_SQL prefilter finds a
+    """With >= 3 claimable queues, budgeted dispatch discovers and claims a
     re-pended row whose historical label is a retired queue but whose actor
     moved to one of this worker's queues."""
     schema = f"tbd_{new_base62()}".lower()
@@ -656,8 +656,8 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
     pg_conn: asyncpg.Connection,
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
-    """Verify both boot-time capacity warnings fire cleanly when driven by real
-    PostgreSQL ``actor_config`` and ``queues`` rows."""
+    """Verify boot-time capacity diagnostics when driven by real PostgreSQL
+    ``actor_config`` and ``queues`` rows."""
     schema = await _fresh_schema(pg_conn)
     await sync_actor_config(
         pg_conn,
@@ -688,6 +688,7 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
     }
 
     # Case 1: worker reserves 4 on 'critical' while PG fleet cap is 2, and leaves 'bulk' unreserved.
+    structlog_capture.clear()
     settings = WorkerSettings.load_from_dict(
         {
             "TASKQ_QUEUES": "critical,bulk",
@@ -711,18 +712,11 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
     assert exceeded[0]["queue"] == "critical"
     assert exceeded[0]["reserved"] == 4
     assert exceeded[0]["fleet_cap"] == 2
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == exceeded
 
-    starvation = [
-        e for e in structlog_capture if e["event"] == "worker-queue-capacity-starvation-risk"
-    ]
-    # 'critical' has reserved=4 so it is protected; 'bulk' is unreserved and peer cap
-    # on critical (2) leaves local_floor = 6 - 2 = 4 > 0, so no starvation on bulk yet.
-    assert starvation == []
-
-    # Case 2: unreserved multi-queue worker where 'bulk' is uncapped -> 'critical'
-    # faces local_floor = 6 - 6 = 0 -> starvation warning fires for 'critical'.
+    # Case 2: default unconfigured multi-queue worker emits zero capacity warnings.
     structlog_capture.clear()
-    unreserved_settings = WorkerSettings.load_from_dict(
+    unconfigured_settings = WorkerSettings.load_from_dict(
         {
             "TASKQ_QUEUES": "critical,bulk",
             "TASKQ_MAX_CONCURRENCY": "6",
@@ -731,14 +725,29 @@ async def test_boot_capacity_diagnostics_from_real_pg_tables(
         }
     )
     _emit_resolved_capacity_startup_lines(
-        unreserved_settings,
+        unconfigured_settings,
         registry,
         stored_rows=stored_rows,
         queue_rows=queue_rows,
         log=structlog.get_logger("test.boot.pg"),
     )
-    starvation2 = [
-        e for e in structlog_capture if e["event"] == "worker-queue-capacity-starvation-risk"
-    ]
-    assert [e["queue"] for e in starvation2] == ["critical"]
-    assert starvation2[0]["local_floor"] == 0
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == []
+
+    # Case 3: healthy DRR-budgeted multi-queue worker (reserved <= fleet cap) emits zero warnings.
+    structlog_capture.clear()
+    healthy_budgeted_settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_QUEUES": "critical,bulk",
+            "TASKQ_MAX_CONCURRENCY": "6",
+            "TASKQ_QUEUE_CONCURRENCY_RESERVED": '{"critical": 2}',
+            "TASKQ_QUEUE_CONCURRENCY_WEIGHTS": '{"critical": 2, "bulk": 1}',
+        }
+    )
+    _emit_resolved_capacity_startup_lines(
+        healthy_budgeted_settings,
+        registry,
+        stored_rows=stored_rows,
+        queue_rows=queue_rows,
+        log=structlog.get_logger("test.boot.pg"),
+    )
+    assert [e for e in structlog_capture if e["log_level"] == "warning"] == []

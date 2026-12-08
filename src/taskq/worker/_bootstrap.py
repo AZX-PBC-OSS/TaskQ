@@ -2541,6 +2541,7 @@ async def _main(
                         stored_rows=stored_rows,
                         queue_rows=queue_rows,
                         log=_startup_log,
+                        capacity_policy=queue_capacity_policy,
                     )
 
         # deliberately outside the actor_registry gate. every reservation this

@@ -274,20 +274,40 @@ async def producer_loop(
 
     On each iteration the producer:
 
-    1. Waits for a wake signal (NOTIFY-driven ``asyncio.Event``) or the
+    1. Waits for a wake signal (NOTIFY-driven ``asyncio.Event`` /
+       :class:`~taskq.queue_capacity.QueueWakeSignal`) or the
        ``poll_interval`` fallback timer, whichever fires first.
-    2. Calls ``backend.dispatch_batch()`` to atomically claim up to the
-       worker's genuinely free slots, ``local_queue.maxsize -
-       local_queue.qsize() - active_jobs.count() -
-       active_jobs.intent_count()`` pending jobs
-       (pending → running) using ``FOR UPDATE SKIP LOCKED``.
+    2. Claims up to the worker's genuinely free slots,
+       ``local_queue.maxsize - local_queue.qsize() - active_jobs.count() -
+       active_jobs.intent_count()`` pending jobs (pending → running) using
+       ``FOR UPDATE SKIP LOCKED``:
+
+       - **Unbudgeted mode** (default, when both
+         ``queue_concurrency_reserved`` and ``queue_concurrency_weights`` are
+         empty): calls ``backend.dispatch_batch()`` to atomically claim across
+         all subscribed queues in one statement.
+       - **Budgeted mode** (when a :class:`~taskq.queue_capacity.QueueCapacityPolicy`
+         is configured): derives per-queue reserved and elastic budgets from
+         ``active_jobs.occupancy_by_queue()`` and calls
+         ``backend.dispatch_budgeted()``, which executes independent
+         autocommit per-queue claims (Pass 1 plus at most one Pass-2 elastic
+         redistribution) on a single pool checkout. If a later queue raises
+         after earlier queues committed, :class:`BudgetedDispatchError` hands
+         back the already-committed rows for local enqueueing (or exit
+         hand-back if ``producer_stop_event`` is set).
     3. Puts each returned :class:`JobRow` onto ``local_queue`` for the
        consumer tasks.
 
-    A round that returns fewer rows than it asked for arms a short
-    jittered cooldown (:data:`_CLAIM_COOLDOWN_SECONDS`) before the next
-    round, so a burst of wakes or freed slots costs one round rather than
-    one per trigger; a full round re-claims immediately.
+    Round cadence has three branches:
+
+    - A full round re-claims immediately.
+    - A budgeted round that leaves ``budget_state.needs_followup`` set
+      (Pass 2 returned short while untried backlogged queues and free
+      capacity remain) also re-claims immediately, bypassing both cooldown
+      and polling.
+    - Otherwise, a short round arms a short jittered cooldown
+      (:data:`_CLAIM_COOLDOWN_SECONDS`) before the next round, so a burst of
+      wakes or freed slots costs one round rather than one per trigger.
 
     Slot accounting: a worker with ``max_concurrency`` slots may
     hold at most that many rows locked at once, the claim sizes by the
@@ -3149,6 +3169,7 @@ def _emit_resolved_capacity_startup_lines(
     stored_rows: Mapping[str, ActorConfigRow],
     queue_rows: Mapping[str, QueueRow],
     log: structlog.stdlib.BoundLogger,
+    capacity_policy: QueueCapacityPolicy | None = None,
 ) -> None:
     """Publish the concurrency each registered actor actually resolves to.
 
@@ -3283,64 +3304,36 @@ def _emit_resolved_capacity_startup_lines(
             )
 
     # Zero-extra-query per-queue boot-time capacity diagnostics using the
-    # already-fetched stored_rows and queue_rows snapshots.
+    # already-fetched queue_rows snapshot and validated capacity policy.
+    resolved_policy = (
+        capacity_policy
+        if capacity_policy is not None
+        else QueueCapacityPolicy.from_settings(settings)
+    )
     _emit_queue_capacity_boot_diagnostics(
-        settings,
-        stored_rows=stored_rows,
+        resolved_policy,
         queue_rows=queue_rows,
         log=log,
     )
 
 
-def _peer_queue_effective_cap(
-    queue: str,
-    *,
-    stored_rows: Mapping[str, ActorConfigRow],
-    queue_rows: Mapping[str, QueueRow],
-) -> int | None:
-    """Upper bound on concurrent slots *queue* can occupy, or ``None`` if uncapped."""
-    q_row = queue_rows.get(queue)
-    q_cap = q_row.max_concurrent if q_row is not None else None
-    actors_on_queue = [row for row in stored_rows.values() if row.queue == queue]
-    actor_sum: int | None = None
-    if actors_on_queue and all(row.max_concurrent is not None for row in actors_on_queue):
-        actor_sum = sum(
-            row.max_concurrent for row in actors_on_queue if row.max_concurrent is not None
-        )
-    if q_cap is None:
-        return actor_sum
-    if actor_sum is None:
-        return q_cap
-    return min(q_cap, actor_sum)
-
-
 def _emit_queue_capacity_boot_diagnostics(
-    settings: WorkerSettings,
+    capacity_policy: QueueCapacityPolicy | None,
     *,
-    stored_rows: Mapping[str, ActorConfigRow],
     queue_rows: Mapping[str, QueueRow],
     log: structlog.stdlib.BoundLogger,
 ) -> None:
-    """Emit zero-extra-query boot-time warnings for per-queue capacity misconfigurations.
+    """Emit zero-extra-query boot-time warning for configured per-queue capacity budgets.
 
-    1. ``worker-queue-reserved-exceeds-fleet-cap``: a subscribed queue's
-       worker-local reserved slots exceed its fleet-wide ``queues.max_concurrent``
-       cap (the excess reserved slots are non-borrowable and sit permanently idle).
-    2. ``worker-queue-capacity-starvation-risk``: on multi-queue workers, an
-       unreserved subscribed queue whose computed local floor
-       ``max_concurrency - sum(min(max_concurrency, peer_cap))`` is ``<= 0`` can
-       be starved when peer queues saturate the worker.
+    ``worker-queue-reserved-exceeds-fleet-cap``: a subscribed queue's
+    worker-local reserved slots exceed its fleet-wide ``queues.max_concurrent``
+    cap (the excess reserved slots are non-borrowable and sit permanently idle).
     """
-    unique_queues = list(dict.fromkeys(settings.queues))
-    raw_reserved = cast(
-        "Mapping[str, int]",
-        getattr(settings, "queue_concurrency_reserved", None) or {},
-    )
-    reserved: dict[str, int] = dict(raw_reserved)
-    max_concurrency = settings.max_concurrency
+    if capacity_policy is None:
+        return
 
-    for queue in unique_queues:
-        res = reserved.get(queue, 0)
+    for queue in capacity_policy.queues:
+        res = capacity_policy.reserved.get(queue, 0)
         if res <= 0:
             continue
         q_row = queue_rows.get(queue)
@@ -3351,42 +3344,12 @@ def _emit_queue_capacity_boot_diagnostics(
                 queue=queue,
                 reserved=res,
                 fleet_cap=fleet_cap,
-                max_concurrency=max_concurrency,
+                max_concurrency=capacity_policy.max_concurrency,
                 remedy=(
                     f"queue {queue!r} reserves {res} worker slot(s), which exceeds "
                     f"its fleet-wide queues.max_concurrent cap ({fleet_cap}); because "
                     "reserved slots are non-borrowable, the surplus slot(s) sit "
                     "permanently idle. Lower queue_concurrency_reserved or raise "
                     "queues.max_concurrent."
-                ),
-            )
-
-    if len(unique_queues) < 2:
-        return
-
-    peer_caps: dict[str, int] = {}
-    for queue in unique_queues:
-        eff = _peer_queue_effective_cap(queue, stored_rows=stored_rows, queue_rows=queue_rows)
-        peer_caps[queue] = max_concurrency if eff is None else min(max_concurrency, eff)
-
-    for queue in unique_queues:
-        if reserved.get(queue, 0) > 0:
-            continue
-        peer_demand = sum(peer_caps[peer] for peer in unique_queues if peer != queue)
-        local_floor = max_concurrency - peer_demand
-        if local_floor <= 0:
-            log.warning(
-                "worker-queue-capacity-starvation-risk",
-                queue=queue,
-                max_concurrency=max_concurrency,
-                peer_demand=peer_demand,
-                local_floor=local_floor,
-                peer_queues=[p for p in unique_queues if p != queue],
-                remedy=(
-                    f"queue {queue!r} has no reserved slots and its computed local floor "
-                    f"(max_concurrency - sum(min(max_concurrency, peer_cap)) = "
-                    f"{local_floor}) is <= 0; peer queues can saturate all worker slots "
-                    f"and starve {queue!r}. Reserve slots via "
-                    "TASKQ_QUEUE_CONCURRENCY_RESERVED or cap peer queues."
                 ),
             )

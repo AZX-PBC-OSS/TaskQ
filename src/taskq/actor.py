@@ -515,22 +515,22 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             Negative values raise ``ValueError`` at decoration time.
 
         capacity_owner: Who owns the stored capacity once an
-            ``actor_config`` row exists. ``"operator"`` (the default)
-            is the estate's own law: the literal seeds the row on first
-            creation, and the STORED value wins every conflict after —
-            a changed literal is the expected operator-override log,
-            never a write. ``"code"`` hands ``max_concurrent`` and
-            ``result_ttl`` to the declaration: the startup upsert
-            rewrites them from the literal on every boot (the retry
-            contract's own law, on the capacity axes), so a changed
-            literal deploys by code instead of silently doing nothing
-            after first boot. The queue assignment and ``max_pending``
-            stay operator-owned for both owners: the queue is moved by
-            ``taskq actor-config move-queue`` (a code literal must not
-            undo a rolling operator move), and ``max_pending`` is
-            enforced by the producer-side enqueue admission reading the
-            stored row. Anything but the two owner names raises
-            ``ValueError`` at decoration time.
+            ``actor_config`` row exists. ``"operator"`` (the default):
+            the literal seeds the row on first creation, and the stored
+            value wins every conflict after — a changed explicit literal
+            logs ``actor-config-capacity-override`` without writing, while
+            omitting ``max_pending`` preserves the stored value with no
+            drift log. ``"code"``: the startup upsert rewrites
+            ``max_concurrent`` and ``result_ttl`` from the literal on every
+            boot, and converges ``max_pending`` whenever explicitly
+            declared (``max_pending=N`` writes ``N``, ``max_pending=None``
+            clears the stored cap to SQL ``NULL``), while omitting
+            ``max_pending`` preserves whatever cap is currently stored
+            without emitting drift logs. The queue assignment stays
+            operator-owned for both owners (moved by
+            ``taskq actor-config move-queue``). Anything other than
+            ``"operator"`` or ``"code"`` raises ``ValueError`` at
+            decoration time.
 
         singleton: Enforce at most one active job of this actor across the
             fleet (``False`` by default). When ``True``, the enqueue path

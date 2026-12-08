@@ -570,33 +570,6 @@ async def _dispatch_batch(
         oversample = _DISPATCH_OVERSAMPLE * (2**expansions)
 
 
-def _dispatchable_queues_in_memory(
-    self: "InMemoryBackend",
-    claimable_queues: Sequence[str],
-) -> set[str]:
-    """In-memory mirror of ``DISPATCHABLE_QUEUES_SQL`` (label + assignment routed)."""
-    now = self._clock.now()
-    claimable_set = set(claimable_queues)
-    dispatchable: set[str] = set()
-    for row in self._jobs.values():
-        if row.status != "pending":
-            continue
-        if row.scheduled_at > now:
-            continue
-        if row.schedule_to_close is not None and row.schedule_to_close <= now:
-            continue
-        if not row.assignment_routed:
-            if row.queue in claimable_set:
-                dispatchable.add(row.queue)
-        else:
-            cfg = self._actor_configs_meta.get(row.actor)
-            if cfg is not None and cfg.queue in claimable_set:
-                dispatchable.add(cfg.queue)
-        if len(dispatchable) == len(claimable_set):
-            break
-    return dispatchable
-
-
 async def _dispatch_budgeted(
     self: "InMemoryBackend",
     worker_id: UUID,
@@ -639,20 +612,7 @@ async def _dispatch_budgeted(
     if not claimable_queues or budgets.max_claimable_for(claimable_queues, capacity=capacity) <= 0:
         return []
 
-    if candidate_queues is None and len(claimable_queues) >= 3:
-        dispatchable_set = _dispatchable_queues_in_memory(self, claimable_queues)
-        active_queues: list[str] = []
-        for q in claimable_queues:
-            if q in dispatchable_set:
-                active_queues.append(q)
-            else:
-                state.reset_queue(q, policy.queues)
-        if not active_queues:
-            return []
-    else:
-        active_queues = claimable_queues
-
-    plan = plan_pass1(policy, budgets, state, active_queues, capacity=capacity)
+    plan = plan_pass1(policy, budgets, state, claimable_queues, capacity=capacity)
     if not plan.ordered_queues:
         return []
 
@@ -675,7 +635,7 @@ async def _dispatch_budgeted(
             state.reset_queue(q, policy.queues)
             short_queues.add(q)
 
-    eligible_pass2 = [q for q in active_queues if q not in short_queues]
+    eligible_pass2 = [q for q in claimable_queues if q not in short_queues]
     remaining_capacity = capacity - len(claimed_rows)
     pass2_elastic = min(unused_elastic, remaining_capacity)
     if pass2_elastic > 0 and eligible_pass2 and policy.elastic_slots > 0:

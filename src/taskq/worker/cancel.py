@@ -42,7 +42,9 @@ Key correctness invariants ():
 
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
 from uuid import UUID
 
@@ -1291,6 +1293,37 @@ class ActiveJobRegistry:
         # the exclusions name.
         self._queued: dict[JobId, _QueuedEntry] = {}
         self._released = 0
+        # Event-loop-owned per-routing-queue counts and their atomically
+        # replaced immutable view for lock-free cross-thread OTel scrapes.
+        self._occupancy_counts: dict[str, int] = {}
+        self._occupancy_snapshot: MappingProxyType[str, int] = MappingProxyType({})
+
+    def _apply_occupancy_deltas(
+        self,
+        *,
+        removed: tuple[str, ...] = (),
+        added: tuple[str, ...] = (),
+    ) -> None:
+        """Apply routing-queue occupancy deltas and publish an immutable snapshot."""
+        net: dict[str, int] = {}
+        for queue in removed:
+            if queue:
+                net[queue] = net.get(queue, 0) - 1
+        for queue in added:
+            if queue:
+                net[queue] = net.get(queue, 0) + 1
+        changed = False
+        for queue, delta in net.items():
+            if delta == 0:
+                continue
+            changed = True
+            updated = self._occupancy_counts.get(queue, 0) + delta
+            if updated > 0:
+                self._occupancy_counts[queue] = updated
+            else:
+                self._occupancy_counts.pop(queue, None)
+        if changed:
+            self._occupancy_snapshot = MappingProxyType(dict(self._occupancy_counts))
 
     def mark_enqueued(
         self,
@@ -1304,7 +1337,12 @@ class ActiveJobRegistry:
         first await after the claim's return, and the mark must precede
         any await a hand-back pass could interleave at).
         """
+        prev = self._queued.get(job_id)
         self._queued[job_id] = _QueuedEntry(claim_epoch=claim_epoch, routing_queue=routing_queue)
+        self._apply_occupancy_deltas(
+            removed=(prev.routing_queue,) if prev is not None else (),
+            added=(routing_queue,),
+        )
 
     def queued_ids(self) -> list[JobId]:
         """Snapshot of the rows parked in local_queue, not yet taken."""
@@ -1343,14 +1381,21 @@ class ActiveJobRegistry:
             effective_queue = queued.routing_queue
         token = ClaimIntent(claim_epoch=claim_epoch, routing_queue=effective_queue)
         current = self._claim_intents.get(job_id)
+        removed: list[str] = []
+        added: list[str] = []
         # The post-get waiter cleanup can yield, so a consumer holding a
         # stale local copy can record its take after the newer re-claim's
         # consumer. Replacing a newer intent or removing a newer queued entry
         # would leave the current DB claim outside the hand-back exclusions.
         if current is None or current.claim_epoch <= claim_epoch:
+            if current is not None:
+                removed.append(current.routing_queue)
             self._claim_intents[job_id] = token
+            added.append(token.routing_queue)
         if queued is not None and queued.claim_epoch <= claim_epoch:
+            removed.append(queued.routing_queue)
             del self._queued[job_id]
+        self._apply_occupancy_deltas(removed=tuple(removed), added=tuple(added))
         return token
 
     def resolve_claim(self, job_id: JobId, token: ClaimIntent) -> None:
@@ -1365,6 +1410,7 @@ class ActiveJobRegistry:
         if self._claim_intents.get(job_id) is token:
             del self._claim_intents[job_id]
             self._released += 1
+            self._apply_occupancy_deltas(removed=(token.routing_queue,))
 
     def held_ids(self) -> list[JobId]:
         """Snapshot of every held row's bare id: the projection of ``held_claims()``.
@@ -1444,8 +1490,10 @@ class ActiveJobRegistry:
             # while its consumer is still pre-registration.
             intent = self._claim_intents.get(job_id)
             inherited_queue = ""
+            removed: list[str] = []
             if intent is not None and intent.claim_epoch == ctx.claim_epoch:
                 inherited_queue = intent.routing_queue
+                removed.append(intent.routing_queue)
                 del self._claim_intents[job_id]
             effective_queue = routing_queue if routing_queue is not None else inherited_queue
             entry = _ActiveJob(
@@ -1457,8 +1505,13 @@ class ActiveJobRegistry:
                 routing_queue=effective_queue,
             )
             current = self._by_id.get(job_id)
+            added: list[str] = []
             if current is None or current.ctx.claim_epoch <= ctx.claim_epoch:
+                if current is not None:
+                    removed.append(current.routing_queue)
                 self._by_id[job_id] = entry
+                added.append(entry.routing_queue)
+            self._apply_occupancy_deltas(removed=tuple(removed), added=tuple(added))
         return entry
 
     async def deregister(self, job_id: JobId, entry: _ActiveJob) -> None:
@@ -1480,6 +1533,7 @@ class ActiveJobRegistry:
                 return
             del self._by_id[job_id]
             self._released += 1
+            self._apply_occupancy_deltas(removed=(entry.routing_queue,))
 
     def get(self, job_id: JobId) -> _ActiveJob | None:
         """Return the registry entry for ``job_id``, or ``None`` if absent.
@@ -1549,27 +1603,18 @@ class ActiveJobRegistry:
         """
         return len(self._claim_intents)
 
-    def occupancy_by_queue(self) -> dict[str, int]:
+    def occupancy_by_queue(self) -> Mapping[str, int]:
         """Conservative per-routing-queue slot occupancy across all three stages.
 
-        Sums queued claims (``_queued``), standing claim intents
-        (``_claim_intents``), and registered active jobs (``_by_id``) keyed by
-        each entry's claim-time ``routing_queue`` (never ``JobContext.queue``).
-        Synchronous and lock-free (no ``await``), consistent with
-        ``producer_loop``'s global availability formula
-        ``local_queue.maxsize - local_queue.qsize() - count() - intent_count()``.
+        Returns an immutable snapshot maintained across queued claims
+        (``_queued``), standing claim intents (``_claim_intents``), and
+        registered active jobs (``_by_id``) keyed by each entry's claim-time
+        ``routing_queue`` (never ``JobContext.queue``). Because the snapshot
+        is replaced atomically on every state change, it is safe to read
+        lock-free from both the event-loop thread and the OTel collection
+        thread.
         """
-        counts: dict[str, int] = {}
-        for queued_entry in self._queued.values():
-            if queued_entry.routing_queue:
-                counts[queued_entry.routing_queue] = counts.get(queued_entry.routing_queue, 0) + 1
-        for intent in self._claim_intents.values():
-            if intent.routing_queue:
-                counts[intent.routing_queue] = counts.get(intent.routing_queue, 0) + 1
-        for active in self._by_id.values():
-            if active.routing_queue:
-                counts[active.routing_queue] = counts.get(active.routing_queue, 0) + 1
-        return counts
+        return self._occupancy_snapshot
 
     def __len__(self) -> int:
         return len(self._by_id)

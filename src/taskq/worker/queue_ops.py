@@ -195,11 +195,13 @@ async def set_queue_max_concurrent(
     it, so the backend helper rejects ``0`` before the table's CHECK would
     answer with a raw asyncpg ``CheckViolationError``.
 
-    Pass ``if_unset=True`` for race-free create-only seeding: inserts or
-    populates ``max_concurrent`` only when the row is absent or currently
-    ``NULL`` (uncapped), syncing slots against the actual stored cap when
-    seeded and warning on drift when an operator-set cap already exists.
-    ``if_unset=True`` with ``max_concurrent=None`` raises :class:`ValueError`.
+    Pass ``if_unset=True`` for race-free seeding when absent or currently
+    ``NULL``: inserts or populates ``max_concurrent`` whenever the row is
+    absent or currently ``NULL`` (including a previously cleared unlimited
+    row), while preserving any existing non-``NULL`` cap. Syncs slots against
+    the actual stored cap when seeded and warns on drift when an existing
+    non-``NULL`` cap differs. ``if_unset=True`` with ``max_concurrent=None``
+    raises :class:`ValueError`.
 
     The backend helper owns the whole write
     (``taskq.backend._dispatch.set_queue_max_concurrent``): the ``queues``

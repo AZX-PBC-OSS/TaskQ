@@ -27,9 +27,9 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 
 # ── The upserts' shared body ────────────────────────────────────────────
 # ONE INSERT…SELECT…unnest statement (the 12-position bind list included)
-# with a ``{capacity_set}`` slot for the ``do UPDATE set`` clause's
-# capacity assignments — the two faces below render the same body, so
-# their bind lists cannot drift. The slot is filled by token replacement
+# with a ``{capacity_set}`` slot for the ``DO UPDATE SET`` clause's
+# capacity assignments — the three rendered statements below share this body,
+# so their bind lists cannot drift. The slot is filled by token replacement
 # (the house convention, never ``.format``): the body keeps ``{schema}``
 # for the caller's ``.format(schema=schema)`` at the boot-time call.
 #
@@ -91,11 +91,13 @@ RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
 # edit; the code literal is the declaration of record and must win, and
 # ``actor-config-retry-contract-change`` (emitted by `sync_actor_config`
 # below) is what makes the win visible instead of silent.
-#: The two faces' ``{capacity_set}`` slot fills: the operator face
-#: assigns nothing beyond the shared body's own set clause; the
-#: code-owned face adds exactly the two capacity assignments (the
-#: module's own render inputs — the smoke guard's ``_render_extra``
-#: resolves the slot from here, never a copy).
+#: The three rendered ``{capacity_set}`` slot fills: the operator face assigns
+#: no capacity columns; the code-owned face with omitted ``max_pending``
+#: (``UNSET``) assigns ``max_concurrent`` and ``result_ttl`` while preserving
+#: stored ``max_pending``; the code-owned face with explicit ``max_pending``
+#: (numeric or explicit ``None``) assigns all three capacity columns (the
+#: module's own render inputs — the smoke guard's ``_render_extra`` resolves
+#: the slot from here, never a copy).
 _OPERATOR_CAPACITY_SET: Final[str] = ""
 _CODE_OWNED_CAPACITY_SET: Final[str] = (
     "    max_concurrent = EXCLUDED.max_concurrent,\n    result_ttl     = EXCLUDED.result_ttl,\n"
@@ -187,11 +189,13 @@ async def sync_actor_config(
          registered value to the stored value field by field:
 
          - **Capacity fields** (``max_concurrent``, ``max_pending``,
-           ``result_ttl``) are operator-owned once a row exists. A
-           differing registered literal is logged at
-           ``actor-config-capacity-override`` (info level, this is an
-           expected operator override, not a bug) and never raises. The
-           stored value is left untouched by the UPSERT below.
+           ``result_ttl``) under the default ``capacity_owner="operator"``
+           are operator-owned once a row exists. A differing registered
+           literal is logged at ``actor-config-capacity-override`` (info
+           level, this is an expected operator override, not a bug) and never
+           raises; an omitted ``max_pending`` (``UNSET``) never diverges and
+           emits no override log. The stored values are left untouched by the
+           operator UPSERT below.
          - **The queue assignment** is likewise operator-owned once a row
            exists (moved by `taskq actor-config move-queue`): a differing
            literal is logged at ``actor-config-queue-override`` (warning
@@ -215,32 +219,34 @@ async def sync_actor_config(
            ``EnqueueArgs`` from the stored row), so the declaration of
            record must win on every boot, and no operator surface can
            write them.
-         - **A ``capacity_owner="code"`` actor's** ``max_concurrent`` and
-           ``result_ttl`` join the retry contract's family (the
-           ``capacity_owner="code"`` opt-in): a differing registered literal is logged at
-           ``actor-config-capacity-code-change`` (warning level) and the
-           UPSERT overwrites the stored pair with the registered value —
-           a changed literal deploys by code on every boot instead of
-           silently doing nothing after first boot. The queue and
-           ``max_pending`` stay operator-owned for both owners (the
-           move-queue law; the producer-side enqueue admission reads the
-           stored row).
-      3. Upsert all registered rows via ``INSERT ... ON CONFLICT (actor)
-         DO UPDATE SET metadata = EXCLUDED.metadata, max_attempts =
-         EXCLUDED.max_attempts, retry_kind = EXCLUDED.retry_kind,
-         updated_at = clock_timestamp()``: the capacity columns and the
-         queue assignment are omitted from the ``SET`` clause so an
-         existing row's ``max_concurrent`` / ``max_pending`` /
-         ``result_ttl`` / ``queue`` survive unchanged; they are populated
-         by the ``INSERT`` list only when the row is first created. The
-         retry contract columns are in the ``SET`` clause so a changed
-         ``@actor`` literal reaches the next server-side fire. Actors
-         that declared ``capacity_owner="code"`` ride a SECOND statement
-         (same transaction, disjoint actors) whose ``SET`` clause adds
-         ``max_concurrent = EXCLUDED.max_concurrent, result_ttl =
-         EXCLUDED.result_ttl`` — the code-owned opt-in; with no code-owned
-         actors the operator statement alone runs, byte-identical to the
-         pre-opt-in shape.
+         - **A ``capacity_owner="code"`` actor's** declared capacity joins
+           the retry contract's family: ``max_concurrent`` and
+           ``result_ttl`` always converge on boot, and ``max_pending``
+           converges whenever explicitly declared (numeric ``N`` writes
+           ``N``; explicit ``None`` clears the stored column to SQL
+           ``NULL``), while an omitted ``max_pending`` (``UNSET``) preserves
+           whatever cap is currently stored without emitting a drift log.
+           Each converging mismatch is logged at
+           ``actor-config-capacity-code-change`` (warning level). The queue
+           assignment stays operator-owned for both owners.
+      3. Upsert registered rows in up to three disjoint statements inside the
+         same transaction:
+
+         - **Operator-owned actors** run ``_UPSERT_ACTOR_CONFIG_SQL`` (omits
+           ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue``
+           from ``DO UPDATE SET`` so existing capacity and queue values
+           survive untouched; ``UNSET`` ``max_pending`` binds SQL ``NULL`` on
+           initial insert).
+         - **Code-owned actors with omitted ``max_pending`` (``UNSET``)** run
+           ``_UPSERT_CODE_OWNED_CAPACITY_SQL``, adding ``max_concurrent`` and
+           ``result_ttl`` to ``DO UPDATE SET`` while leaving stored
+           ``max_pending`` untouched.
+         - **Code-owned actors with explicit ``max_pending`` (numeric or
+           ``None``)** run ``_UPSERT_CODE_OWNED_CAPACITY_WITH_MAX_PENDING_SQL``,
+           adding ``max_concurrent``, ``max_pending``, and ``result_ttl`` to
+           ``DO UPDATE SET``.
+
+         With no code-owned actors, only the operator statement runs.
 
     The upserts report their own outcome: ``RETURNING (OLD.actor IS
     NULL) AS created`` projects PG 18's pre-update row beside the row it

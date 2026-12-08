@@ -866,7 +866,7 @@ def record_dispatch_failure(queue: str, error_type: str | None = None) -> None:
 type QueueClaimTranche = Literal["reserved", "elastic"]
 """Which capacity tranche a budgeted claim filled."""
 
-type BudgetedDispatchStage = Literal["acquire", "resolve_state", "prefilter", "pass1", "pass2"]
+type BudgetedDispatchStage = Literal["acquire", "resolve_state", "pass1", "pass2"]
 """Which stage of a budgeted dispatch round raised."""
 
 _worker_queue_claims = get_meter().create_counter(
@@ -889,8 +889,9 @@ def record_worker_queue_claims(queue: str, *, tranche: QueueClaimTranche, count:
 _budgeted_round_duration = get_meter().create_histogram(
     "taskq.dispatch.budgeted_round_duration",
     description=(
-        "Total wall-clock duration of a budgeted dispatch round (single checkout "
-        "through Pass 1 / Pass 2 completion or failure)."
+        "Total wall-clock duration of a budgeted dispatch round (including pool "
+        "acquisition wait, queue-state resolution, Pass 1, and Pass 2 through "
+        "completion or failure)."
     ),
     unit="s",
     explicit_bucket_boundaries_advisory=(
@@ -921,7 +922,7 @@ _budgeted_round_failures = get_meter().create_counter(
     "taskq.dispatch.budgeted_round_failures",
     description=(
         "Budgeted dispatch rounds that failed, labeled by stage "
-        "('acquire' | 'resolve_state' | 'prefilter' | 'pass1' | 'pass2')."
+        "('acquire' | 'resolve_state' | 'pass1' | 'pass2')."
     ),
     unit="1",
 )
@@ -1608,7 +1609,7 @@ get_meter().create_observable_gauge(
 class _QueueOccupancySource(Protocol):
     """Structural slice of ``ActiveJobRegistry`` for per-queue occupancy gauges."""
 
-    def occupancy_by_queue(self) -> dict[str, int]: ...
+    def occupancy_by_queue(self) -> Mapping[str, int]: ...
 
 
 class _QueueCapacityPolicySource(Protocol):
@@ -1649,7 +1650,13 @@ def _observe_worker_queue_reserved_slots(options: CallbackOptions) -> Iterable[O
     active_jobs, policy = source
     try:
         occupancy = active_jobs.occupancy_by_queue()
-    except Exception:
+    except Exception as exc:
+        _log.warning(
+            "otel-gauge-observe-failed",
+            instrument_name="taskq.worker.queue_reserved_slots",
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
         return
     used_by_label: dict[str, int] = {}
     free_by_label: dict[str, int] = {}
@@ -1674,7 +1681,13 @@ def _observe_worker_queue_elastic_occupancy(options: CallbackOptions) -> Iterabl
     active_jobs, policy = source
     try:
         occupancy = active_jobs.occupancy_by_queue()
-    except Exception:
+    except Exception as exc:
+        _log.warning(
+            "otel-gauge-observe-failed",
+            instrument_name="taskq.worker.queue_elastic_occupancy",
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
         return
     elastic_by_label: dict[str, int] = {}
     seen_queues = set(policy.queues) | set(occupancy)

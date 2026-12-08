@@ -30,7 +30,7 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import UNSET, ActorConfig
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.workflows import (
@@ -404,17 +404,15 @@ def test_projection_rows_carry_the_declared_caps() -> None:
 
     row = next(c for c in project_workflow_actor_configs() if c.actor == "wf-cap")
     assert row.max_concurrent == 2
-    assert row.max_pending is None  # the: the dead knob is off the surface — the row seeds it unset
+    assert row.max_pending is UNSET
     assert row.result_ttl == 60.0
     assert row.queue == "gpu"
     assert row.metadata == {"workflow_actor": True}
 
 
 def test_projection_rows_default_the_unset_caps() -> None:
-    """A cohort whose nodes declare no terms projects the all-None row —
-    the seed-only undeclared shape (the positional-read regression's
-    twin: a cap-less actor must never reach for a terms entry that is
-    not there)."""
+    """A cohort whose nodes declare no terms projects the undeclared defaults —
+    None for max_concurrent/result_ttl and UNSET for max_pending."""
     app = WorkflowApp()
 
     @app.workflow("plain-flow")
@@ -423,7 +421,7 @@ def test_projection_rows_default_the_unset_caps() -> None:
 
     row = next(c for c in project_workflow_actor_configs() if c.actor == "wf-plain")
     assert row.max_concurrent is None
-    assert row.max_pending is None
+    assert row.max_pending is UNSET
     assert row.result_ttl is None
 
 
