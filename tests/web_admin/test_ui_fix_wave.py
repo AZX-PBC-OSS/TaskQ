@@ -224,31 +224,9 @@ async def test_enabled_actions_post_still_requires_csrf(
     assert "CSRF" in resp.text
 
 
-# ── the shipped example deployments pass a backend ────────────────────────
-
-
-_EXAMPLES = (
-    ("examples/app.py", "the embedded-shape trigger app"),
-    ("examples/admin_app.py", "the sidecar-shape admin app"),
-)
-
-
-@pytest.mark.parametrize(("path", "role"), _EXAMPLES)
-def test_example_deployments_pass_a_backend(path: str, role: str) -> None:
-    """Wiring half of the backend-button pin: both shipped example deployments hand the admin
-    router a Backend, so their action buttons WORK (the compose-stack e2e
-    drives a live cancel through them)."""
-    import inspect
-
-    import examples.admin_app
-    import examples.app
-
-    module = examples.admin_app if path == "examples/admin_app.py" else examples.app
-    source = inspect.getsource(module)
-    assert re.search(r"create_router\([^)]*backend=", source, re.DOTALL), (
-        f"{role} ({path}) mounts the admin router without backend=: every "
-        "backend-mediated action button on that deployment posts to a 503"
-    )
+# The shipped examples' backend wiring is exercised through their real apps:
+# the embedded trigger's lifespan smoke asserts its live Backend, and the
+# compose stack cancels a job through the sidecar's admin route.
 
 
 # ── the live progress nodes carry the server template's classes ──────────

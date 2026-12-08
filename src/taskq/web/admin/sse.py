@@ -1,8 +1,10 @@
 """SSE endpoint for the admin UI.
 
 Wires PG LISTEN/NOTIFY to SSE so the admin UI receives real-time
-state_change events. Falls back to keepalive-only when no PG pool
-or schema is available. Total concurrent admin SSE connections are
+state_change events. The route fails closed (503 ``postgres_unavailable``)
+when the admin's primary pool is not live, and a running feed ends on the same
+condition; the generators themselves fall back to keepalive-only when handed no
+PG pool or schema. Total concurrent admin SSE connections are
 bounded globally by ``settings.admin_max_sse_connections`` (and
 dedicated PG LISTEN connections are further bounded by pool capacity)
 returning HTTP 503 with ``Retry-After`` when exhausted.
@@ -35,6 +37,7 @@ from taskq.web._sse_limit import (
 )
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
+    get_pg_pool,
     get_realtime_ctx,
     get_schema,
     get_session_verifier,
@@ -62,14 +65,55 @@ _SSE_HEADERS: dict[str, str] = {
 }
 
 
+def _admin_readiness(request: Request) -> Callable[[], bool]:
+    """Whether the admin's primary pool is still live, for a running stream.
+
+    A dedicated ``stream_pool`` isolates LISTEN capacity, not the admin's
+    lifecycle: when the host's ``TaskQ`` client closes, every admin request
+    fails closed, so a stream on the isolated pool must end rather than keep
+    delivering frames a page can no longer fetch. Resolving the primary pool is
+    a lifecycle check (no query, no checkout).
+    """
+
+    def _ready() -> bool:
+        try:
+            get_pg_pool(request)
+        except AdminPoolUnavailableError:
+            return False
+        return True
+
+    return _ready
+
+
+def _admin_unavailable(
+    admin_ready: Callable[[], bool] | None, *, topic: str, schema: str | None
+) -> bool:
+    """Whether a running stream should end because the admin's pool is gone."""
+    if admin_ready is None or admin_ready():
+        return False
+    logger.warning(
+        "admin-sse-client-unavailable",
+        topic=topic,
+        schema=schema,
+        stream_phase="streaming",
+    )
+    return True
+
+
 async def _sse_generator(
     semaphore: asyncio.Semaphore | SlotLease,
     resolve_pool: Callable[[], asyncpg.Pool | None],
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     topic: str = "",
+    admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream admin state_change events (or keepalives) as SSE strings.
+
+    ``admin_ready`` is the admin's primary-pool liveness check, re-run every
+    loop iteration: a closed ``TaskQ`` client (or an unbound deferred wiring)
+    ends the stream at the next keepalive or event even when the LISTEN
+    transport rides a host-owned ``stream_pool``.
 
     ``session_verifier`` is the request-scoped re-check for post-revocation
     auth : it runs before the first frame and once per loop iteration --
@@ -136,6 +180,8 @@ async def _sse_generator(
             )
             try:
                 async for payload in feed:
+                    if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                        return
                     # Once per iteration: bounds post-revocation staleness at one
                     # keepalive interval (payload None) and gates every event.
                     if not await _session_still_valid():
@@ -214,6 +260,8 @@ async def _sse_generator(
                     )
         else:
             while True:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
                         "admin-sse-session-revoked",
@@ -240,6 +288,7 @@ async def _holds_generator(
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     topic: str = "holds",
+    admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream the HITL broadcast as SSE ``hold`` frames — the
     TYPED listener's events (``HoldCreated`` / ``HoldResolved`` /
@@ -293,6 +342,8 @@ async def _holds_generator(
             # own shape — a page that rendered degraded upgrades on
             # reload).
             while True:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
                         "admin-sse-session-revoked",
@@ -322,6 +373,8 @@ async def _holds_generator(
         try:
             await listener.start()
             async for frame in frames:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
                         "admin-sse-session-revoked",
@@ -422,6 +475,11 @@ def register(router: APIRouter) -> None:
         _valid_topics = frozenset({"queues", "jobs", "workers", "history", "holds"})
         if topic not in _valid_topics:
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")
+        # The primary pool is authoritative for the whole admin surface: a
+        # dedicated stream_pool isolates LISTEN capacity, not the client
+        # lifecycle. A closed client refuses a new stream before it takes any
+        # permit, exactly as it refuses the pages.
+        get_pg_pool(request)
         # Every permit below is a SlotLease released exactly once: by this
         # handler's except-arm on the exits that never returned a response,
         # or by the managed response's finalizer once ASGI owns it (the
@@ -474,6 +532,7 @@ def register(router: APIRouter) -> None:
                     schema,
                     _session_verifier,
                     topic=topic,
+                    admin_ready=_admin_readiness(request),
                 )
             else:
                 gen = _sse_generator(
@@ -482,6 +541,7 @@ def register(router: APIRouter) -> None:
                     schema,
                     _session_verifier,
                     topic=topic,
+                    admin_ready=_admin_readiness(request),
                 )
             return ManagedStreamingResponse(
                 content=gen,

@@ -20,6 +20,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.web.admin._state import (
+    AdminPoolUnavailableError,
     is_namespaced_admin_state,
     resolve_live_pg_pool,
     resolve_state_optional,
@@ -256,7 +257,7 @@ class _SamlReplayStore(Protocol):
         ...
 
     async def record_answered(self, request_id: str, ttl: int, *, now: float) -> None:
-        """Record *request_id* as answered for *ttl* seconds from *now*."""
+        """Claim *request_id* as answered; a second live claim raises."""
         ...
 
 
@@ -289,6 +290,8 @@ class _InProcessSamlReplayStore:
         return self._answered.contains(request_id, now=now)
 
     async def record_answered(self, request_id: str, ttl: int, *, now: float) -> None:
+        if self._answered.contains(request_id, now=now):
+            raise ValueError("SAML AuthnRequest already answered")
         self._answered.add(request_id, now + ttl, now=now)
 
 
@@ -384,7 +387,8 @@ class _PostgresSamlReplayStore:
         return answered is not None
 
     async def record_answered(self, request_id: str, ttl: int, *, now: float) -> None:
-        await self._claim(_ANSWERED_REQUEST_KIND, request_id, now + ttl, now=now)
+        if not await self._claim(_ANSWERED_REQUEST_KIND, request_id, now + ttl, now=now):
+            raise ValueError("SAML AuthnRequest already answered")
 
 
 def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlReplayStore:
@@ -394,15 +398,15 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
     ``app.state.taskq_schema`` via ``setup_admin_state`` (falling back to
     legacy ``pg_pool`` / ``schema`` attributes when absent), so every SAML
     callback served through it shares one store. Bare apps carry neither key
-    and keep the bundle's in-process store, as does a half-wired app whose
-    pool names no schema (assuming one would be guessing which table to
+    and keep the bundle's in-process store, as does a legacy half-wired app
+    whose pool names no schema (assuming one would be guessing which table to
     share).
 
     A TaskQ-wired app must never fall back to process-local replay state: its
     siblings share the Postgres rows, so a local store would silently accept
-    a replay on that replica. When the wiring is TaskQ's and the pool is not
-    resolvable (a deferred binding that was never completed, a closed
-    ``TaskQ`` client) this raises
+    a replay on that replica. When the wiring is TaskQ's and the pool or schema
+    is not resolvable (a deferred binding that was never completed, a closed
+    ``TaskQ`` client, or an incomplete manual wiring) this raises
     :class:`~taskq.web.admin._state.AdminPoolUnavailableError`, which
     the callback's error path turns into a refused login - fail closed, never
     a session minted on weaker state.
@@ -410,8 +414,15 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
     state = request.app.state
     if is_namespaced_admin_state(state):
         pool = resolve_live_pg_pool(state)
-    else:
-        pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
+        schema = resolve_state_optional(state, "taskq_schema", "schema", None)
+        if not isinstance(schema, str):
+            raise AdminPoolUnavailableError(
+                "the TaskQ-wired admin app has no schema for its shared SAML "
+                "replay store; refusing to fall back to process-local state"
+            )
+        return _PostgresSamlReplayStore(pool, schema)
+
+    pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
     schema = resolve_state_optional(state, "taskq_schema", "schema", None)
     if pool is not None and isinstance(schema, str):
         return _PostgresSamlReplayStore(pool, schema)

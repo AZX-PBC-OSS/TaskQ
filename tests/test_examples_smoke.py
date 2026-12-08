@@ -229,6 +229,9 @@ def test_trigger_app_enqueue(
         # flag a run-now fire stamps when this app's operator uses it.
         from taskq import ActorFirePolicy
 
+        assert app.state.taskq_backend is app.state.tq.backend, (
+            "the embedded admin must serve mutations through the client's live Backend"
+        )
         policies = app.state.taskq_actor_fire_policies
         assert policies is not None, "the lifespan never populated the fire policies"
         assert set(policies) == set(trigger_app.ACTORS), (

@@ -283,6 +283,7 @@ async def _event_generator(
     heartbeat_secs: float,
     sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
+    pool_readiness: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
 
@@ -298,6 +299,10 @@ async def _event_generator(
     releases the SSE slot and unsubscribes/closes the Redis subscription. Any
     exception out of the verifier is treated as revocation (fail closed); the
     browser's EventSource reconnects and is refused at the door.
+
+    ``pool_readiness`` is the host admin's cheap live-primary-pool check. It
+    runs at the same cadence so closing the client ends even a stream whose
+    ongoing transport is a caller-owned Redis client rather than Postgres.
     """
 
     _session_still_valid = session_gate(
@@ -306,6 +311,17 @@ async def _event_generator(
         timeout_warning="sse-session-recheck-timeout",
         timeout_fields={"job_id": str(job_id), "channel": channel},
     )
+
+    def _pool_still_ready() -> bool:
+        if pool_readiness is None or pool_readiness():
+            return True
+        logger.warning(
+            "sse-pool-unavailable",
+            job_id=str(job_id),
+            channel=channel,
+            stream_phase="streaming",
+        )
+        return False
 
     try:
         if not await _session_still_valid():
@@ -354,6 +370,8 @@ async def _event_generator(
                 last_emitted_seq = max(0, resolved_last_event_id)
 
         while True:
+            if not _pool_still_ready():
+                return
             try:
                 raw_msg = await asyncio.wait_for(
                     pubsub.get_message(
@@ -375,6 +393,9 @@ async def _event_generator(
                     read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
                 )
                 raise
+
+            if not _pool_still_ready():
+                return
 
             # Session re-check : once per streaming-loop iteration --
             # this point is both the keepalive tick and "before each yielded
@@ -519,6 +540,7 @@ def create_router(
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
     max_sse_connections: int | None = None,
     resolve_pg_pool: Callable[[Request], asyncpg.Pool | None] | None = None,
+    pool_readiness: Callable[[Request], bool] | None = None,
     resolve_redis_client: Callable[[Request], Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     include_in_schema: bool = False,
@@ -572,6 +594,10 @@ def create_router(
         that reports no pool (``None``, or the admin state's
         ``AdminPoolUnavailableError`` for a closed client) answers the same
         ``503 postgres_unavailable`` the database outage does.
+    pool_readiness:
+        Optional cheap, synchronous liveness check for an already-started
+        stream. The embedded admin checks its live primary pool so closing its
+        client ends the Redis-backed stream at the next keepalive.
     session_verifier:
         Optional async re-check for long-lived SSE streams
         : ``Callable[[Request], Awaitable[bool]]`` returning whether the
@@ -745,6 +771,19 @@ def create_router(
         if pool is None:
             raise _postgres_unavailable()
         return BoundedPool(pool, acquire_timeout=_acquire_timeout, role="progress")
+
+    def _stream_pool_readiness(request: Request) -> Callable[[], bool] | None:
+        readiness = pool_readiness
+        if readiness is None:
+            return None
+
+        def _ready() -> bool:
+            try:
+                return readiness(request)
+            except AdminPoolUnavailableError:
+                return False
+
+        return _ready
 
     _get_redis: Callable[..., Any] = (
         resolve_redis_client if resolve_redis_client is not None else _constructed_redis
@@ -960,6 +999,7 @@ def create_router(
                     sse_slot_semaphore=slot_lease,
                     heartbeat_secs=_effective_heartbeat_secs,
                     session_verifier=_session_verifier,
+                    pool_readiness=_stream_pool_readiness(request),
                 ),
                 leases=(slot_lease,),
                 on_close=_release_pubsub,

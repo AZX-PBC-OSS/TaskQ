@@ -48,6 +48,7 @@ from taskq.web.admin._error_handling import (
 )
 from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
 from taskq.web.admin._state import (
+    AdminPoolUnavailableError,
     resolve_live_backend,
     resolve_live_pg_pool,
     resolve_live_redis_client,
@@ -269,6 +270,15 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
     bounded.
     """
     return resolve_live_pg_pool(request.app.state)
+
+
+def _is_admin_pool_ready(request: Request) -> bool:
+    """Whether the admin's live primary pool can still back a running stream."""
+    try:
+        get_pg_pool(request)
+    except AdminPoolUnavailableError:
+        return False
+    return True
 
 
 def get_settings(request: Request) -> TaskQSettings:
@@ -1599,6 +1609,7 @@ def create_router(
         schema=resolved_schema,
         auth_dependency=auth_dependency,
         resolve_pg_pool=get_pg_pool,
+        pool_readiness=_is_admin_pool_ready,
         resolve_redis_client=get_redis_client,
         session_verifier=session_verifier,
         include_in_schema=include_in_schema,

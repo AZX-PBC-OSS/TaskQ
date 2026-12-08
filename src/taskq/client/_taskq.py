@@ -1026,16 +1026,20 @@ class TaskQ:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reload_task
             self._reload_task = None
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
-            self._actors_client = None
-            self._deps = None
-        if self._owns_pool and self._pool is not None:
-            # Why bounded: an enqueue in flight at close time can stall
-            # Pool.close() indefinitely against a dead PG.
-            await close_pool_bounded(self._pool, "client", CLOSE_TIMEOUT_SECS)
-            self._pool = None
+        # An explicit reload is not the scheduled task cancelled above. Share
+        # its lock so close cannot clear the client while a rebuild is halfway
+        # through publishing its replacement pool.
+        async with self._reload_lock:
+            if self._client is not None:
+                await self._client.close()
+                self._client = None
+                self._actors_client = None
+                self._deps = None
+            if self._owns_pool and self._pool is not None:
+                # Why bounded: an enqueue in flight at close time can stall
+                # Pool.close() indefinitely against a dead PG.
+                await close_pool_bounded(self._pool, "client", CLOSE_TIMEOUT_SECS)
+                self._pool = None
         if self._pool_drain_tasks:
             # A cancelled reload leaves its old-pool close running by design.
             # Join those bounded closes before declaring the client closed.
@@ -1073,15 +1077,18 @@ class TaskQ:
         token-endpoint outage, or a failover target the schema migrations
         cannot run on, must not turn into a client outage.
         """
-        if self._client is None or self._deps is None:
-            raise _ClientNotOpenError("TaskQ is not open, call open() before reload_credentials()")
-        if self._pool_factory is None:
-            raise RuntimeError(
-                "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
-                "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
-            )
-
         async with self._reload_lock:
+            # close() may have won the lock while this call waited. Do not build
+            # a replacement for a client that is no longer open.
+            if self._client is None or self._deps is None:
+                raise _ClientNotOpenError(
+                    "TaskQ is not open, call open() before reload_credentials()"
+                )
+            if self._pool_factory is None:
+                raise RuntimeError(
+                    "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
+                    "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
+                )
             old_pool = self._pool
             # Built before anything is swapped, so a factory failure leaves the
             # live pool in place, see the docstring. Why bounded: a hung token

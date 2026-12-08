@@ -231,6 +231,61 @@ def test_a_fresh_assertion_answering_an_answered_request_is_refused_on_the_sibli
     assert "taskq_session=" not in replayed.headers.get("set-cookie", "")
 
 
+@pytest.mark.integration
+def test_answered_request_claim_allows_only_one_concurrent_winner(
+    migrated_dsn: str, saml_schema: str
+) -> None:
+    """Two distinct assertions can race past the answered-request read; the
+    atomic write must still refuse the loser rather than minting two sessions."""
+
+    async def _run() -> None:
+        from taskq._ids import new_uuid
+        from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the shared store's atomic admission contract is the subject.
+            _PostgresSamlReplayStore,
+        )
+
+        pool = await asyncpg.create_pool(migrated_dsn, min_size=2, max_size=2)
+        assert pool is not None
+        try:
+            store = _PostgresSamlReplayStore(pool, saml_schema)
+            request_id = str(new_uuid())
+            now = time.time()
+
+            outcomes = await asyncio.gather(
+                store.record_answered(request_id, ttl=300, now=now),
+                store.record_answered(request_id, ttl=300, now=now),
+                return_exceptions=True,
+            )
+
+            assert sum(isinstance(outcome, ValueError) for outcome in outcomes) == 1, (
+                f"both concurrent answers were recorded: {outcomes!r}"
+            )
+            assert await store.already_answered(request_id, now=now + 1)
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
+
+
+def test_in_process_answered_request_claim_rejects_a_second_live_claim() -> None:
+    """The bare-app fallback enforces the same first-wins answered contract."""
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the fallback's half of the shared store contract.
+        _InProcessSamlReplayStore,
+    )
+
+    async def _run() -> None:
+        store = _InProcessSamlReplayStore()
+        now = time.time()
+        await store.record_answered("request-live", ttl=300, now=now)
+        with pytest.raises(ValueError, match="already answered"):
+            await store.record_answered("request-live", ttl=300, now=now + 1)
+
+        await store.record_answered("request-expired", ttl=1, now=now)
+        await store.record_answered("request-expired", ttl=300, now=now + 2)
+
+    asyncio.run(_run())
+
+
 # ── Flood eviction is structurally impossible on the shared store ─────────
 
 
@@ -364,9 +419,10 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     request, so every SAML callback served through it shares the Postgres
     store. Bare apps -- embedders mounting the router on their own app, and
     the bare test fixtures -- carry neither key and keep the bundle-local
-    in-process store. A pool without a schema does not half-share: it stays
-    in-process rather than guessing a schema. The legacy un-namespaced
-    keys still select the shared store (the fallback keeps hand-assembled
+    in-process store. A legacy pool without a schema does not half-share: it
+    stays in-process rather than guessing a schema. Namespaced wiring instead
+    fails closed when either half is absent. The legacy un-namespaced keys
+    still select the shared store (the fallback keeps hand-assembled
     ``app.state`` setups working), and when both sets exist the namespaced
     keys win.
 
@@ -374,6 +430,7 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     a process-local fallback would silently accept a replay on this replica.
     No resolvable live pool there refuses the store instead of falling back.
     """
+    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the readiness refusal under test; a private leaf, not a public surface.
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; these are not public API.
         _InProcessSamlReplayStore,
         _PostgresSamlReplayStore,
@@ -412,10 +469,9 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     )
     assert selected._schema == saml_schema  # pyright: ignore[reportPrivateUsage]  # Why: the schema half of the same precedence contract.
 
-    half_wired = _request_with_state(taskq_pg_pool=object())
-    assert isinstance(_replay_store_for(half_wired, fallback), _InProcessSamlReplayStore), (
-        "a pool without a schema must not half-share; the store needs both keys"
-    )
+    namespaced_without_schema = _request_with_state(taskq_pg_pool=object())
+    with pytest.raises(AdminPoolUnavailableError, match="schema"):
+        _replay_store_for(namespaced_without_schema, fallback)
 
     legacy_without_schema = _request_with_state(pg_pool=object())
     assert isinstance(

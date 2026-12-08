@@ -422,10 +422,10 @@ router on a bare app of your own (no `taskq_pg_pool`/`taskq_schema` in
 `app.state` — the legacy un-namespaced keys work too) falls back to
 per-process records with exactly the old limits. An app the admin UI wired (any
 of `taskq_client`, `taskq_schema`, or `taskq_pg_pool` present) does **not** fall
-back: when its pool is not live — a deferred binding that never completed, a
-closed `TaskQ` client — the callback is
-refused, because a per-process record on a replica whose siblings share the
-shared store would accept a replay there. Over HTTPS a
+back: when its pool is not live or its schema is absent — a deferred binding
+that never completed, a closed `TaskQ` client, or incomplete manual wiring —
+the callback is refused, because a per-process record on a replica whose
+siblings share the shared store would accept a replay there. Over HTTPS a
 captured POST still implies a compromised client, a MITM, or a TLS break,
 each of which already yields session theft directly.
 

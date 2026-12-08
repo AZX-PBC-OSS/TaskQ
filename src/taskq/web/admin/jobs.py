@@ -65,6 +65,7 @@ from taskq.web.admin._factory import (
     get_backend,
     get_base_path,
     get_csrf_token,
+    get_pg_pool,
     get_principal,
     get_realtime_ctx,
     get_schema,
@@ -1210,6 +1211,11 @@ def register(router: APIRouter) -> None:
             cursor = last_event_id
 
         wsql = render_workflow_sql(schema)
+
+        # The admin's primary pool is authoritative for this stream's read side:
+        # a closed client refuses it before any permit is taken, exactly as it
+        # refuses the pages, instead of opening a 200 stream that ends at once.
+        get_pg_pool(request)
 
         # All admin SSE routes share one global concurrency budget so concurrent
         # streams cannot multiply across endpoints. Every permit below is a

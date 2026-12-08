@@ -149,6 +149,91 @@ async def test_scheduled_and_explicit_reloads_are_serialized() -> None:
             assert not live.closed.is_set()
 
 
+async def test_close_finishes_the_old_pool_drain_when_cancelling_a_scheduled_reload() -> None:
+    """Shutdown can cancel the scheduled rotator while its replaced pool is
+    draining; cancellation must not strand that old pool open."""
+    close_started = asyncio.Event()
+    close_cancelled = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class _BlockingClosePool(_FakePool):
+        async def close(self) -> None:
+            close_started.set()
+            try:
+                await finish_close.wait()
+            except asyncio.CancelledError:
+                close_cancelled.set()
+                raise
+            self.closed.set()
+
+    built: list[_FakePool] = []
+
+    async def pool_factory() -> _FakePool:
+        pool = _BlockingClosePool() if not built else _FakePool()
+        built.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq", reload_interval=0.01)
+    await tq.open()
+    close_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
+        reload_task = tq._reload_task  # pyright: ignore[reportPrivateUsage]
+        assert reload_task is not None
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(asyncio.gather(reload_task, return_exceptions=True), timeout=5.0)
+        assert not close_cancelled.is_set()
+        assert not close_task.done()
+        finish_close.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+
+        assert len(built) == 2
+        assert all(pool.closed.is_set() for pool in built)
+    finally:
+        finish_close.set()
+        if close_task is not None:
+            await asyncio.gather(close_task, return_exceptions=True)
+        await tq.close()
+
+
+async def test_close_waits_for_an_in_flight_reload_and_closes_the_replacement() -> None:
+    """An explicit rebuild racing client shutdown must not publish a fresh pool
+    after close has disposed of the old one."""
+    built: list[_FakePool] = []
+    rebuild_started = asyncio.Event()
+    finish_rebuild = asyncio.Event()
+
+    async def pool_factory() -> _FakePool:
+        pool = _FakePool()
+        built.append(pool)
+        if len(built) == 2:
+            rebuild_started.set()
+            await finish_rebuild.wait()
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq")
+    await tq.open()
+    reload_task = asyncio.create_task(tq.reload_credentials())
+    close_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(rebuild_started.wait(), timeout=5.0)
+        close_task = asyncio.create_task(tq.close())
+        finish_rebuild.set()
+
+        await asyncio.gather(reload_task, close_task)
+
+        assert len(built) == 2
+        assert all(pool.closed.is_set() for pool in built)
+        with pytest.raises(_ClientNotOpenError):
+            _ = tq.pg_pool
+    finally:
+        finish_rebuild.set()
+        await asyncio.gather(reload_task, return_exceptions=True)
+        if close_task is not None:
+            await asyncio.gather(close_task, return_exceptions=True)
+        await tq.close()
+
+
 def test_reload_interval_requires_a_factory() -> None:
     with pytest.raises(ValueError, match="reload_interval"):
         TaskQ(dsn="postgresql://u:p@h/db", schema="taskq", reload_interval=60)

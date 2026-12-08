@@ -402,8 +402,8 @@ class JobsClient:
 
         Whichever producer produced it: a caller-supplied client
         forwarded by :class:`TaskQ`, or the one :meth:`_open_redis`
-        built from ``redis_url``. Read-only view; :meth:`close`
-        releases it.
+        built from ``redis_url``. Read-only view; :meth:`close` drops the
+        reference, and TaskQ closes only the URL-created handle it owns.
         """
         return self._redis_client
 

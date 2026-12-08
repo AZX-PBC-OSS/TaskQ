@@ -937,6 +937,17 @@ dedicated/shared mode unchanged while streams are live; a host resizing a pool
 or changing modes must drain the old streams first, because the old and new
 LISTEN budgets can otherwise overlap until those streams close.
 
+The admin surface's lifecycle is authoritative for its streams. When a
+`TaskQ` client is closed (or a deferred binding was never satisfied), a new
+stream is refused with the same `503 postgres_unavailable` outage as the pages,
+and a running admin or holds feed ends at its next keepalive or event,
+returning its SSE and `LISTEN` permits. That holds even when the stream's
+`LISTEN` transport rides a host-owned `stream_pool`, which TaskQ never closes;
+streams that read the primary pool directly (the flow progress and workflow
+run streams) end through those reads as soon as the pool is gone. The nested
+per-job progress stream checks the same primary-pool readiness at its Redis
+keepalive cadence, including when the Redis client itself is caller-owned.
+
 The per-job progress stream (`GET /admin/jobs/api/job/{job_id}/progress/stream`)
 releases its Postgres connection immediately after the initial snapshot read
 and streams over Redis pub/sub, capped independently by

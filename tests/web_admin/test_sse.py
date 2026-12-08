@@ -25,7 +25,15 @@ from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY, SlotLease
 from taskq.web.admin import create_router
 from taskq.web.admin._state import AdminPoolUnavailableError
 from taskq.web.admin.sse import _sse_generator
-from tests._sse_asgi import settled_sse_shutdown_watcher
+from tests._sse_asgi import (
+    abort_before_first_chunk as _abort_before_first_chunk,
+)
+from tests._sse_asgi import (
+    open_sse_stream as _open_stream_status,
+)
+from tests._sse_asgi import (
+    settled_sse_shutdown_watcher,
+)
 
 from . import _StubPool, bounded
 
@@ -40,6 +48,7 @@ async def _finite_sse_generator(
     schema: str | None,
     session_verifier: Callable[[], object] | None = None,
     topic: str = "",
+    admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncIterator[str]:
     try:
         sentinel_data = '{"status": "awaiting_progress_backend"}'
@@ -286,6 +295,7 @@ async def test_global_sse_budget_caps_across_topics_and_releases_on_disconnect(
         schema: str | None,
         session_verifier: Callable[[], object] | None = None,
         topic: str = "",
+        admin_ready: Callable[[], bool] | None = None,
     ) -> AsyncIterator[str]:
         nonlocal opened_count
         try:
@@ -419,6 +429,7 @@ async def test_pool_aware_listen_budget_reserves_capacity_for_page_renders(
         schema: str | None,
         session_verifier: Callable[[], object] | None = None,
         topic: str = "",
+        admin_ready: Callable[[], bool] | None = None,
     ) -> AsyncIterator[str]:
         nonlocal active
         try:
@@ -626,91 +637,6 @@ async def test_wf_run_stream_terminates_cleanly_on_a_bounded_pool_timeout(
 
 
 # ── Pre-first-chunk ASGI disconnect, HEAD, and pool rotation budget ─────
-
-
-def _asgi_http_scope(path: str, *, method: str = "GET") -> dict[str, Any]:
-    """Minimal ASGI 2.3 HTTP scope matching uvicorn's advertised spec version."""
-    return {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": method,
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("ascii"),
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"host", b"test")],
-        "client": ("127.0.0.1", 1234),
-        "server": ("test", 80),
-    }
-
-
-async def _abort_before_first_chunk(app: Any, path: str) -> None:
-    """Drive an ASGI GET whose client disconnects before the first body chunk."""
-    first_receive = True
-
-    async def receive() -> dict[str, Any]:
-        nonlocal first_receive
-        if first_receive:
-            first_receive = False
-            return {"type": "http.request", "body": b"", "more_body": False}
-        return {"type": "http.disconnect"}
-
-    async def send(message: dict[str, Any]) -> None:
-        raise OSError("client disconnected")
-
-    with pytest.raises(BaseException):  # noqa: B017  # Why: Starlette/anyio may surface OSError or ClientDisconnect; release on any abort is what is tested.
-        async with settled_sse_shutdown_watcher():
-            await app(_asgi_http_scope(path), receive, send)
-
-
-async def _open_stream_status(
-    app: Any,
-    path: str,
-    *,
-    hold_until: asyncio.Event | None = None,
-    opened: asyncio.Event | None = None,
-) -> int:
-    """Drive an ASGI GET on an SSE route, returning its HTTP status code.
-
-    When *hold_until* is provided, holds the stream open after receiving the
-    first body chunk until *hold_until* is set, then delivers ``http.disconnect``
-    so the response tears down cleanly. Otherwise disconnects immediately after
-    the first body chunk (or returns the non-200 status immediately).
-    """
-    status_code = 0
-    first_receive = True
-    ready_to_disconnect = hold_until if hold_until is not None else asyncio.Event()
-
-    async def receive() -> dict[str, Any]:
-        nonlocal first_receive
-        if first_receive:
-            first_receive = False
-            return {"type": "http.request", "body": b"", "more_body": False}
-        await ready_to_disconnect.wait()
-        return {"type": "http.disconnect"}
-
-    async def send(message: dict[str, Any]) -> None:
-        nonlocal status_code
-        if message["type"] == "http.response.start":
-            status_code = int(message["status"])
-            if status_code != 200:
-                if opened is not None:
-                    opened.set()
-                if hold_until is None:
-                    ready_to_disconnect.set()
-        elif message["type"] == "http.response.body" and status_code == 200:
-            if opened is not None:
-                opened.set()
-            if hold_until is None:
-                ready_to_disconnect.set()
-            else:
-                await hold_until.wait()
-
-    async with settled_sse_shutdown_watcher():
-        await app(_asgi_http_scope(path), receive, send)
-    return status_code
 
 
 async def test_pre_first_chunk_disconnect_releases_sse_and_listen_slots(
@@ -1130,6 +1056,7 @@ def _hold_open_generators(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Even
         schema: str | None,
         session_verifier: Callable[[], object] | None = None,
         topic: str = "",
+        admin_ready: Callable[[], bool] | None = None,
     ) -> AsyncIterator[str]:
         nonlocal active
         try:

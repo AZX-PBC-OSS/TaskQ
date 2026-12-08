@@ -201,6 +201,7 @@ def test_sse_returns_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
         schema: object,
         session_verifier: object | None = None,
         topic: str = "",
+        admin_ready: object | None = None,
     ) -> AsyncIterator[str]:
         try:
             from taskq import _json
@@ -295,6 +296,7 @@ async def test_sse_503_on_concurrency_exhaustion(monkeypatch: pytest.MonkeyPatch
         schema: object,
         session_verifier: object | None = None,
         topic: str = "",
+        admin_ready: object | None = None,
     ) -> AsyncIterator[str]:
         try:
             from taskq import _json
