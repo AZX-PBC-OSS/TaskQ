@@ -216,8 +216,8 @@
 {% endif %}
 {% elif list_refresh_unavailable %}
 <div class="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3 text-sm text-yellow-700 dark:text-yellow-300 mb-4" role="status">
-    <p class="font-medium">The dead-letter list could not be refreshed because the admin database pool is temporarily saturated. The bulk action summary above reflects the completed work.</p>
-    <p class="mt-1">Re-check the list before retrying: <a href="{{ refresh_list_url or (base_path ~ '/dead-letters') }}" class="text-blue-600 dark:text-blue-400 hover:underline">Reload dead letters</a>.</p>
+    <p class="font-medium">The dead-letter list could not be refreshed because the admin database pool is temporarily unavailable. The bulk action summary above reflects the completed work.</p>
+    <p class="mt-1">Re-check the list before retrying: <a href="{{ refresh_list_url }}" class="text-blue-600 dark:text-blue-400 hover:underline">Reload dead letters</a>.</p>
 </div>
 {% else %}
 <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">

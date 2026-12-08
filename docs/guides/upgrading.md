@@ -4674,16 +4674,16 @@ contract changed at this boot; it is informational, never an error, and no
 `force` flag is involved. To make a hand edit durable, change the
 `@actor(...)` literal in code to match instead.
 
-### Admin UI checkouts are bounded across backend mutations, PostgreSQL reads, and SAML replay
+### Admin UI checkouts are bounded across backend mutations, workflow actions, PostgreSQL reads, and SAML replay
 
 > **Unreleased.** Behaviour change for embedded hosts supplying a concrete
-> `PostgresBackend` (or `client=`) to `create_router()` / `setup_admin_state()`.
+> `PostgresBackend` (or `client=`) to `create_router()` / `setup_admin_state()`,
+> and for admin workflow-action routes.
 
-Admin UI backend-mediated mutations, PostgreSQL read-adapter queries, and
-shared SAML replay-store checkouts now enforce `TASKQ_ADMIN_ACQUIRE_TIMEOUT`
-(default `5.0` s) rather than waiting indefinitely on a saturated pool.
-Workflow-action HITL library checkouts (hold resolve, abandon, and deliver)
-are unchanged:
+All admin UI routes — including backend-mediated mutations, workflow actions,
+PostgreSQL read-adapter queries, and shared SAML replay-store checkouts — now
+enforce `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` s) rather than waiting
+indefinitely on a saturated pool:
 
 - **Backend-mediated mutations** (`POST /jobs/{id}/cancel`, `/jobs/{id}/retry`,
   `/schedules/{id}/run`, and `/dead-letters/...` redrive/discard) wrap concrete
@@ -4691,17 +4691,23 @@ are unchanged:
   checkout bounds to `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (answering `503` with
   `Retry-After: 2` and logging `pool-acquire-timeout` with
   `role="admin-mutation"`) without mutating the caller's backend.
-- **Concrete `PostgresBackend` read routing**: read pages (including
-  `/dead-letters` and bulk-mutation re-renders) now read through the shared
-  bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's
-  `schema` (`role="admin-read"`) instead of directly through the supplied
-  backend's worker pool (non-PostgreSQL backends such as `InMemoryBackend`
-  still pass through verbatim). If a post-commit bulk DLQ list refresh hits
-  pool saturation after the mutation succeeds, the response still renders the
-  completed summary with a notice to re-check the list rather than returning a
-  generic `503`. If your admin `pg_pool` connects with a different role or
-  endpoint than `backend`, confirm it targets the **same database and same
-  schema** with read access to the bundle schema.
+- **Workflow actions** (`POST /api/runs/{run_id}/resolve`, `/abandon`,
+  `/deliver`, `/cancel`, `/nodes/{node_key}/retry`, and `/rerun`) pass the
+  request's `BoundedPool` directly into `HitlClient`, `cancel_workflow_run`,
+  and `retry_workflow_node` so every checkout bounds to
+  `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (answering `503` with `Retry-After: 2` and
+  logging `pool-acquire-timeout` with `role="admin"`).
+- **Concrete `PostgresBackend` read routing**: the dead-letter read pages
+  (`/dead-letters`, detail, and bulk-mutation re-renders) now read through the
+  shared bounded PostgreSQL read adapter over the admin `pg_pool` under the
+  bundle's `schema` (`role="admin-read"`) instead of directly through the
+  supplied backend's worker pool (non-PostgreSQL backends such as
+  `InMemoryBackend` still pass through verbatim). If a post-commit bulk DLQ
+  list refresh hits pool saturation after the mutation succeeds, the response
+  still renders the completed summary with a notice to re-check the list rather
+  than returning a generic `503`. If your admin `pg_pool` connects with a
+  different role or endpoint than `backend`, confirm it targets the **same
+  database and same schema** with read access to the bundle schema.
 - **Schema-mismatch refusal at startup**: passing a concrete `PostgresBackend`
   whose `backend.schema != schema` now raises `ValueError` at `create_router()`
   construction or `setup_admin_state()` readiness so reads and mutations cannot

@@ -393,7 +393,7 @@ async def _read_list_post_commit(
     *,
     limit: int,
     base_path: str,
-    action: str,
+    action: Literal["redrive", "discard"],
 ) -> _ListView:
     """Re-read the list after a committed bulk mutation, degrading cleanly on 503.
 
@@ -434,6 +434,8 @@ def _render_list(
     backend_configured: bool,
     refresh_list_url: str | None = None,
 ) -> HTMLResponse:
+    if view.refresh_unavailable and not refresh_list_url:
+        raise ValueError("refresh_list_url is required when rendering a degraded dead-letter list")
     realtime_mode, mode_label = realtime_ctx
     html = tmpl.get_template("dead_letters.html").render(
         entries=view.entries,

@@ -1,11 +1,43 @@
 """Behavioural coverage for bounded admin pool checkouts.
 
 A handler or backend mutation that awaits ``pool.acquire()`` without a bound
-hangs for as long as the pool has no connection to hand out. These tests
-verify :class:`taskq.web._pool.BoundedPool` and the admin UI's direct query,
-read-adapter, and backend-mutation paths answer ``503`` with ``Retry-After``
-and attribute the saturated pool role once ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``
-expires.
+hangs for as long as the pool has no connection to hand out. These tests own
+the cross-cutting bounded-pool seams: :class:`taskq.web._pool.BoundedPool`,
+settings/timeout resolution in :mod:`taskq.web.admin._state`, the cached read
+adapter's live timeout updates, direct route saturation, backend-mediated
+mutations (:class:`taskq.backend.postgres.PostgresMutationView`), and workflow
+action routes. Base route contracts remain owned by their route suites
+(``test_jobs.py``, ``test_ops_mutations.py``, ``test_dead_letters.py``,
+``test_backend_delegation.py``, ``test_wf_admin_lifecycle.py``,
+``test_wf_admin_abandon.py``, and ``tests/test_saml_shared_replay_store.py``).
+
+Repeatable raw-checkout audit
+-----------------------------
+Run the following ``rg`` audit across ``src/taskq/web`` whenever adding or
+modifying web handlers to verify no new route acquires a raw ``asyncpg.Pool``,
+injects ``get_pg_pool`` directly, or unwraps ``BoundedPool.pool`` into an
+unbounded helper::
+
+    rg -n '\\.acquire\\(|Depends\\(get_pg_pool\\)|Depends\\(get_stream_pool\\)|\\bget_(pg|stream)_pool\\(|\\.pool\\b' src/taskq/web
+
+Every match must fall into one of these accepted categories:
+
+* ``BoundedPool`` checkouts (``pool.acquire()``, ``current.acquire()``,
+  ``pg_pool.acquire()``, ``self._bounded_pool.acquire()``) on a
+  :class:`~taskq.web._pool.BoundedPool` instance.
+* :class:`~taskq.web._pool.BoundedPool` itself (``src/taskq/web/_pool.py``) and
+  :func:`~taskq.web.admin._factory.get_admin_pool` (which wraps
+  ``Depends(get_pg_pool)`` in ``BoundedPool``).
+* Long-lived SSE ``LISTEN`` handlers (``src/taskq/web/admin/sse.py`` and
+  ``src/taskq/web/admin/jobs.py``) that take ``get_stream_pool`` /
+  ``get_pg_pool`` to manage their own bounded ``LISTEN`` connection lifecycle.
+* Identity-only ``pool.pool`` reads for cache/rotation keying
+  (``src/taskq/web/admin/history.py`` and
+  ``src/taskq/web/admin/_wf_actions.py``); never passed to queries.
+* Rate-limit and reservation helpers in ``src/taskq/web/admin/ops.py``
+  (``peek_all``, ``reset``, ``sync_slots``) that unwrap ``pool.pool`` and
+  explicitly pass ``timeout=settings.admin_acquire_timeout``.
+* Non-database semaphore acquisition in ``src/taskq/web/_sse_limit.py``.
 """
 
 from __future__ import annotations
@@ -487,3 +519,160 @@ async def test_admin_mutation_view_never_mutates_caller_postgres_backend(
         )
     with pytest.raises(TypeError, match="redrive_dead_letters"):
         await cast("Any", original).redrive_dead_letters(object(), unknown_option=True)
+
+
+# ── Workflow actions ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path_template", "form_data", "needs_workflow_app"),
+    [
+        pytest.param(
+            "/api/runs/{run_id}/cancel",
+            {"reason": "operator stop"},
+            False,
+            id="cancel",
+        ),
+        pytest.param(
+            "/api/runs/{run_id}/resolve",
+            {"hold_id": "{hold_id}", "decision": '{"verdict": "ok"}'},
+            True,
+            id="resolve",
+        ),
+        pytest.param(
+            "/api/runs/{run_id}/abandon",
+            {"hold_id": "{hold_id}", "reason": "stale hold"},
+            False,
+            id="abandon",
+        ),
+        pytest.param(
+            "/api/runs/{run_id}/deliver",
+            {"node": "review", "payload": '{"verdict": "ok"}'},
+            True,
+            id="deliver",
+        ),
+    ],
+)
+async def test_workflow_actions_bound_pool_checkouts_when_saturated(
+    path_template: str,
+    form_data: dict[str, str],
+    needs_workflow_app: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow action routes pass ``BoundedPool`` into ``HitlClient`` and
+    ``cancel_workflow_run`` so a saturated admin pool returns 503 with
+    ``Retry-After`` and logs ``pool-acquire-timeout`` instead of hanging."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    exhausted = AlwaysExhaustedPool()
+    wf_app = SimpleNamespace() if needs_workflow_app else None
+    app = admin_app(exhausted, "taskq", workflow_app=wf_app)
+
+    run_id = new_uuid()
+    hold_id = new_uuid()
+    csrf_token = "a" * 64
+    path = path_template.format(run_id=run_id)
+    payload = {
+        "csrf_token": csrf_token,
+        **{k: v.replace("{hold_id}", str(hold_id)) for k, v in form_data.items()},
+    }
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", csrf_token)
+            resp = await client.post(path, data=payload)
+
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert exhausted.timeouts == [0.25]
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin"
+        and e.get("acquire_timeout") == 0.25
+        for e in logs
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "path_template",
+    [
+        pytest.param("/api/runs/{run_id}/nodes/extract/retry", id="node-retry"),
+        pytest.param("/api/runs/{run_id}/rerun", id="run-rerun"),
+    ],
+)
+async def test_workflow_retry_and_rerun_bound_retry_workflow_node_after_preflight(
+    path_template: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``node_retry`` and ``run_rerun`` bound the ``retry_workflow_node``
+    checkout after their initial run-lookup checkout succeeds."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    run_id = new_uuid()
+    node_id = new_uuid()
+    flow_meta = f'{{"flow_id": "{run_id}", "workflow": "demo"}}'
+
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs '  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+        "(id, actor, queue, status, retry_kind, step_key, fairness_key, metadata, payload, attempt, max_attempts) "
+        "VALUES ($1, 'wf', 'default', 'failed', 'transient', '__flow__', NULL, $2::jsonb, '{}'::jsonb, 1, 1), "
+        "($3, 'demo.extract', 'default', 'failed', 'transient', 'extract', $4, $2::jsonb, '{}'::jsonb, 1, 1)",
+        run_id,
+        flow_meta,
+        node_id,
+        str(run_id),
+    )
+
+    # Checkout #1: preflight existence check / fetch_run_view; checkout #2: retry_workflow_node.
+    flaky_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(flaky_pool, schema)
+    path = path_template.format(run_id=run_id)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(path, data={"csrf_token": token, "reason": "retry failed"})
+
+    assert resp.status_code == 503, resp.text
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert flaky_pool.timeouts == [0.3, 0.3]
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin"
+        and e.get("acquire_timeout") == 0.3
+        for e in logs
+    )
+
+
+async def test_deliver_settled_terminal_intents_degrades_on_saturated_bounded_pool() -> None:
+    """Post-commit best-effort terminal-hook delivery treats a ``BoundedPool``
+    checkout timeout (503) as a logged degradation rather than surfacing a
+    failure over an already-committed workflow cancel or retry."""
+    from taskq.workflows._effects import deliver_settled_terminal_intents
+    from taskq.workflows.engine import render_workflow_sql
+
+    exhausted = AlwaysExhaustedPool()
+    bounded = BoundedPool(
+        cast("asyncpg.Pool", exhausted),
+        acquire_timeout=0.25,
+        role="admin",
+    )
+    wsql = render_workflow_sql("taskq")
+
+    with structlog.testing.capture_logs() as logs:
+        await deliver_settled_terminal_intents(bounded, wsql)
+
+    assert exhausted.timeouts == [0.25]
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin"
+        and e.get("acquire_timeout") == 0.25
+        for e in logs
+    )
+    assert any(e.get("event") == "wf-terminal-hook-delivery-failed" for e in logs)

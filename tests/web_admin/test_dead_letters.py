@@ -200,6 +200,40 @@ def _form_hidden_inputs(body: str, action: str) -> dict[str, str]:
     return parser.hidden_inputs
 
 
+class _LinkHrefFinder(HTMLParser):
+    """Collect ``href`` attributes of ``<a>`` elements whose text matches *target_text*."""
+
+    def __init__(self, target_text: str) -> None:
+        super().__init__()
+        self._target_text = target_text
+        self._current_href: str | None = None
+        self._chunks: list[str] = []
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._current_href = dict(attrs).get("href")
+            self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._current_href is not None:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._current_href is not None:
+            if "".join(self._chunks).strip() == self._target_text:
+                self.hrefs.append(self._current_href)
+            self._current_href = None
+            self._chunks = []
+
+
+def _link_href_by_text(body: str, text: str) -> str:
+    parser = _LinkHrefFinder(text)
+    parser.feed(body)
+    assert len(parser.hrefs) == 1, f"expected 1 link named {text!r}, found {parser.hrefs!r}"
+    return parser.hrefs[0]
+
+
 # ── audit vocabulary ────────────────────────────────────────────────────
 
 
@@ -2292,28 +2326,43 @@ async def test_bulk_dlq_post_rerender_uses_bounded_read_backend_on_saturated_adm
     """After a bulk DLQ mutation commits against a healthy backend pool, a
     saturated admin read pool bounds its checkout to ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``
     and degrades the re-render into a truthful completed summary with a
-    reload prompt rather than returning a misleading 503."""
+    filter-preserving reload link rather than returning a misleading 503."""
     _enable_redrive(monkeypatch)
     monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
     schema = module_pg_schema.schema_name
     backend = clean_jobs_app.backend
-    await _seed_failed_episode(backend)
+    entry = await _seed_failed_episode(backend)
+    async with module_pg_pool.acquire() as conn:
+        unrelated_id = await _insert_entry(conn, schema, actor="unrelated-actor")
 
     token = await admin_csrf_token(module_pg_pool, schema)
-    app = admin_app(module_pg_pool, schema, backend=backend)
+    app = admin_app(module_pg_pool, schema, backend=backend, base_path="/admin")
+    # Force the clock-offset probe to be stale so the assertion below proves
+    # the degraded branch skipped refresh_admin_clock_offset altogether.
+    app.state.taskq_db_clock_offset.expires_at = 0.0
     exhausted_admin_pool = AlwaysExhaustedPool()
     app.state.taskq_pg_pool = exhausted_admin_pool
 
     with structlog.testing.capture_logs() as logs:
-        resp = await _post(app, url, {"confirm_all_open": "on", **extra_data}, token=token)
+        resp = await _post(
+            app,
+            f"/admin{url}",
+            {"actor": entry.actor, "limit": "5", **extra_data},
+            token=token,
+        )
 
     assert resp.status_code == 200
     assert expected_summary in resp.text
-    assert "could not be refreshed" in resp.text
+    assert "could not be refreshed because the admin database pool is temporarily unavailable" in (
+        resp.text
+    )
     assert "Re-check the list before retrying" in resp.text
     assert "No open dead letters match." not in resp.text
-    # The mutation itself succeeded on the healthy backend pool.
-    assert await _open_entries(backend) == []
+    reload_href = _link_href_by_text(resp.text, "Reload dead letters")
+    assert reload_href == f"/admin/dead-letters?actor={entry.actor}&limit=5"
+
+    # Only the targeted actor's episode closed; the unrelated episode remains open.
+    assert [e.dead_letter_id for e in await _open_entries(backend)] == [unrelated_id]
     assert exhausted_admin_pool.timeouts
     assert set(exhausted_admin_pool.timeouts) == {0.25}
     assert any(
@@ -2323,6 +2372,49 @@ async def test_bulk_dlq_post_rerender_uses_bounded_read_backend_on_saturated_adm
         for e in logs
     )
     assert any(e.get("event") == "admin-dlq-post-mutation-list-unavailable" for e in logs)
+    assert not any(e.get("event") == "admin-clock-offset-probe-failed" for e in logs)
+
+    # Once the admin pool recovers, following the reload link stays scoped to
+    # the operator's filters, page limit, and mounted base path.
+    app.state.taskq_pg_pool = module_pg_pool
+    reloaded = await _get(app, reload_href)
+    assert reloaded.status_code == 200
+    assert f'name="actor" type="text" value="{entry.actor}"' in reloaded.text
+    assert 'name="limit" type="number" min="1" max="200" value="5"' in reloaded.text
+    assert "No open dead letters match." in reloaded.text
+    assert str(unrelated_id) not in reloaded.text
+
+
+def test_degraded_dead_letters_render_requires_refresh_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendering a degraded dead-letter list without ``refresh_list_url`` fails
+    loudly instead of falling back to an unfiltered queue URL."""
+    from taskq.settings import TaskQSettings
+    from taskq.web.admin.dead_letters import _ListView, _render_list
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    settings = TaskQSettings.load(read_dotfiles=False)
+    app = admin_app(AlwaysExhaustedPool(), "taskq")
+    tmpl = app.state.taskq_templates
+    degraded_view = _ListView(
+        entries=[], next_page_url=None, installed=True, refresh_unavailable=True
+    )
+
+    with pytest.raises(ValueError, match="refresh_list_url"):
+        _render_list(
+            tmpl,
+            view=degraded_view,
+            filter_values={"actor": "billing"},
+            limit=5,
+            bulk_limit=100,
+            summary=None,
+            realtime_ctx=("polling", "polling mode"),
+            csrf_token="a" * 64,
+            settings=settings,
+            backend_configured=True,
+            refresh_list_url=None,
+        )
 
 
 async def test_bulk_post_refreshes_only_its_own_apps_clock_offset(
