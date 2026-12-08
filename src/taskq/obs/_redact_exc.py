@@ -69,9 +69,10 @@ from __future__ import annotations
 
 import sys
 import traceback
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from opentelemetry.trace import StatusCode
 from tors import SECRET_RULES_DEFAULT, CompiledRedactor, Rule, scrub_log_text, scrub_secrets
@@ -80,6 +81,7 @@ from taskq._json import sanitize_nul_str, sanitize_surrogates
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+    from pydantic import ValidationError
     from tors import LogRuleName, SecretRuleName
 
 __all__ = [
@@ -360,16 +362,22 @@ class ExceptionText:
     does each once and the sinks are handed this value rather than the
     exception.
 
-    ``raw_stacktrace`` is unscrubbed: the durable row lives inside the trust
-    boundary and keeps the DETAIL row values the operator needs; only the
-    telemetry-bound text is scrubbed.
+    ``raw_stacktrace`` keeps Postgres DETAIL row values (the durable row lives
+    inside the trust boundary and the operator needs them) but never keeps a
+    validation error's rejected input: ``pydantic.ValidationError`` input
+    values are stripped at any depth in the exception chain and replaced with
+    input-free field diagnostics. Only the telemetry-bound text is scrubbed
+    beyond that.
     """
 
     type_name: str
     """``__qualname__`` of the exception class, as OTel's ``exception.type``."""
 
     raw_stacktrace: str
-    """``traceback.format_exception`` output, verbatim."""
+    """Rendered traceback: ``traceback.format_exception`` output for ordinary
+    exceptions, with ``pydantic.ValidationError`` input values redacted across
+    the whole chain and input-free field diagnostics (``loc``/``type``/``msg``)
+    appended for validation failures."""
 
     message: ScrubbedText
     """``str(exc)`` scrubbed and length-bounded -- see :func:`safe_exception_message`."""
@@ -384,9 +392,10 @@ def render_exception(exc: BaseException) -> ExceptionText:
     A traceback's final line is the exception repr, so the same DETAIL text
     reappears there if it is not stripped. Chained causes are included, so each
     of their messages needs the same treatment -- hence scrubbing the rendered
-    string rather than only the head exception. ``PayloadValidationError`` is
-    the one exception: its retained pydantic cause embeds rejected input, so
-    ``safe_traceback_text`` omits that cause from the rendered chain.
+    string rather than only the head exception. ``pydantic.ValidationError`` is
+    the one class whose repr carries rejected input: ``safe_traceback_text``
+    renders it (and any ``PayloadValidationError``) input-free at every chain
+    depth, keeping the field diagnostics.
 
     Caveat: a traceback also quotes the SOURCE LINE of each
     frame. Those come from TaskQ's own source, not from data, so they carry no
@@ -435,9 +444,13 @@ def safe_str(exc: BaseException) -> str:
     or broken ``__str__`` (an actor's exception class is the attacker's
     code) must degrade to a constant marker instead of raising a fresh
     exception inside a caller's ``except`` block and escaping the
-    classification that was running. Unlike :func:`safe_exception_message`
-    this is the RAW text (no scrub, no bound) - call sites that derive
-    stored/log fields from it apply their own guards
+    classification that was running. A ``pydantic.ValidationError`` renders
+    through an input-free summary (model title plus sanitized field
+    diagnostics) rather than its repr, which embeds ``input_value=...`` and
+    the errors.pydantic.dev URL; this closes the message channel the same way
+    the traceback channel is closed. Unlike :func:`safe_exception_message`
+    this is otherwise the RAW text (no scrub, no bound) - call sites that
+    derive stored/log fields from it apply their own guards
     (``sanitize_nul_str``), and the render-once invariant
     (``render_exception`` is the single scrub) is not paid twice. The
     fallback marker mirrors CPython's own traceback rendering for the same
@@ -451,6 +464,10 @@ def safe_str(exc: BaseException) -> str:
     suspension it could strand.
     """
     try:
+        from pydantic import ValidationError
+
+        if isinstance(exc, ValidationError):
+            return _pydantic_validation_summary(exc)
         return str(exc)
     # Why BaseException: cpython's traceback._safe_string idiom - a hostile
     # __str__ may raise any BaseException subclass, and this helper is a
@@ -557,29 +574,210 @@ def safe_type_name(exc: BaseException) -> str:
     return _safe_type_attr(exc, "__name__")
 
 
+def _validation_diagnostic_lines(errors: Sequence[Mapping[str, object]]) -> list[str]:
+    """Render input-free field diagnostics (``loc``, ``msg``, ``type``), indented.
+
+    Reads only those three keys: a ``PayloadValidationError`` accepts a
+    caller-populated ``validation_errors`` list, so a stray ``input``/``url``
+    entry must never reach a sink even though pydantic's own
+    ``errors(include_url=False, include_input=False)`` already excludes them.
+    ``str(exc)`` cannot be used instead: it renders ``input_value=...`` and
+    the doc URL for every failure.
+    """
+    lines: list[str] = []
+    for error in errors:
+        loc = error.get("loc")
+        if isinstance(loc, (tuple, list)):
+            field = ".".join(str(part) for part in cast("Sequence[object]", loc))
+        elif loc is None:
+            field = ""
+        else:
+            field = str(loc)
+        message = str(error.get("msg", "") or "")
+        kind = str(error.get("type", "") or "")
+        rendered = f"    {field}: {message}" if field else f"    {message}"
+        if kind:
+            rendered = f"{rendered} [type={kind}]"
+        lines.append(rendered)
+    return lines
+
+
+def _pydantic_validation_summary(exc: ValidationError) -> str:
+    """Input-free summary of a raw pydantic ``ValidationError``.
+
+    ``str(exc)`` renders every failure's ``input_value=...`` and the
+    errors.pydantic.dev URL, so it must never reach a sink. The model title
+    plus sanitized field diagnostics stays actionable without the value.
+    """
+    lines = [exc.title]
+    lines.extend(_validation_diagnostic_lines(exc.errors(include_url=False, include_input=False)))
+    return "\n".join(lines)
+
+
+def _safe_qualname(cls: type[BaseException]) -> str:
+    """Render *cls*'s qualname safely (a metaclass may raise or return a non-str)."""
+    try:
+        name = cls.__qualname__
+    except BaseException:
+        return "<exception type name failed>"
+    if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a metaclass can return a non-str from __qualname__ at runtime; the static type cannot see that.
+        return "<exception type name failed>"
+    return sanitize_surrogates(name)
+
+
+def _chain_reaches_validation_error(exc: BaseException) -> bool:
+    """True when any exception reachable from *exc* is a validation error.
+
+    Walks ``__cause__``, ``__context__`` (respecting ``__suppress_context__``)
+    and ``BaseExceptionGroup.exceptions`` with cycle detection, so the fast
+    path below is only skipped when the sanitizing walker would actually
+    change anything.
+    """
+    from pydantic import ValidationError
+
+    from taskq.exceptions import PayloadValidationError
+
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (ValidationError, PayloadValidationError)):
+            return True
+        if node.__cause__ is not None:
+            stack.append(node.__cause__)
+        if not node.__suppress_context__ and node.__context__ is not None:
+            stack.append(node.__context__)
+        if isinstance(node, BaseExceptionGroup):
+            stack.extend(cast("tuple[BaseException, ...]", node.exceptions))
+    return False
+
+
+def _append_frames(tb: TracebackType | None, parts: list[str]) -> None:
+    """Append *tb*'s frames, if any, under CPython's traceback header."""
+    if tb is None:
+        return
+    frames = "".join(traceback.format_tb(tb))
+    if frames:
+        parts.append("Traceback (most recent call last):\n")
+        parts.append(frames)
+
+
+def _append_exception_block(
+    cls: type[BaseException],
+    exc: BaseException,
+    tb: TracebackType | None,
+    parts: list[str],
+    seen: set[int],
+) -> None:
+    """Append one exception's frames and an input-free final line."""
+    from pydantic import ValidationError
+
+    from taskq.exceptions import PayloadValidationError
+
+    if isinstance(exc, BaseExceptionGroup):
+        _append_exception_group(cast("BaseExceptionGroup[BaseException]", exc), tb, parts, seen)
+    elif isinstance(exc, ValidationError):
+        _append_frames(tb, parts)
+        parts.append(f"{_safe_qualname(cls)}: {_pydantic_validation_summary(exc)}\n")
+    elif isinstance(exc, PayloadValidationError):
+        _append_frames(tb, parts)
+        parts.append(f"{_safe_qualname(cls)}: {safe_str(exc)}\n")
+        errors = exc.validation_errors
+        if not errors and isinstance(exc.__cause__, ValidationError):
+            errors = exc.__cause__.errors(include_url=False, include_input=False)
+        for line in _validation_diagnostic_lines(errors):
+            parts.append(f"{line}\n")
+    else:
+        parts.append("".join(traceback.format_exception(type(exc), exc, tb, chain=False)))
+
+
+def _append_exception_group(
+    exc: BaseExceptionGroup[BaseException],
+    tb: TracebackType | None,
+    parts: list[str],
+    seen: set[int],
+) -> None:
+    """Render an exception group and each child chain, sanitized.
+
+    ``str(group)`` is its message plus the sub-exception count and never
+    renders a child repr, so the header is safe; the children are walked
+    individually because CPython's own group formatter would print their raw
+    ``str()`` (including a nested validation error's ``input_value``).
+    """
+    _append_frames(tb, parts)
+    parts.append(f"{_safe_qualname(type(exc))}: {safe_str(exc)}\n")
+    for child in exc.exceptions:
+        child_parts: list[str] = []
+        _append_exception_chain(type(child), child, child.__traceback__, child_parts, seen)
+        parts.append("  +---------------- sub-exception ----------------\n")
+        for line in "".join(child_parts).splitlines(keepends=True):
+            parts.append(f"  | {line}")
+    parts.append("  +----------------------------------------------\n")
+
+
+def _append_exception_chain(
+    cls: type[BaseException],
+    exc: BaseException,
+    tb: TracebackType | None,
+    parts: list[str],
+    seen: set[int],
+) -> None:
+    """Render *exc* and its cause/context chain, innermost first, sanitized."""
+    from pydantic import ValidationError
+
+    from taskq.exceptions import PayloadValidationError
+
+    if id(exc) in seen:
+        return
+    seen.add(id(exc))
+
+    inner: BaseException | None = exc.__cause__
+    connector = "\nThe above exception was the direct cause of the following exception:\n\n"
+    if inner is None and exc.__context__ is not None and not exc.__suppress_context__:
+        inner = exc.__context__
+        connector = "\nDuring handling of the above exception, another exception occurred:\n\n"
+    # A PayloadValidationError already summarizes its direct pydantic cause in
+    # its own block; descending would print the same failure twice. Any
+    # non-validation cause/context still renders through the recursion.
+    if isinstance(exc, PayloadValidationError) and isinstance(inner, ValidationError):
+        inner = None
+    if inner is not None and id(inner) not in seen:
+        _append_exception_chain(type(inner), inner, inner.__traceback__, parts, seen)
+        parts.append(connector)
+    _append_exception_block(cls, exc, tb, parts, seen)
+
+
 def _format_exception_traceback(
     cls: type[BaseException], exc: BaseException, tb: TracebackType | None
 ) -> str:
-    """Format one exception without rendering a payload-bearing validation cause."""
-    from taskq.exceptions import PayloadValidationError
+    """Format one exception, sanitizing validation errors anywhere in its chain.
 
-    return "".join(
-        traceback.format_exception(
-            cls,
-            exc,
-            tb,
-            chain=not isinstance(exc, PayloadValidationError),
-        )
-    )
+    The fast path (no ``pydantic.ValidationError`` / ``PayloadValidationError``
+    reachable) delegates to ``traceback.format_exception(..., chain=True)``, so
+    ordinary exception formatting stays byte-identical. Otherwise a cycle-safe
+    walker renders each node's frames and an input-free final line, because
+    pydantic's repr embeds ``input_value=...`` and its doc URL at every depth.
+    """
+    if not _chain_reaches_validation_error(exc):
+        return "".join(traceback.format_exception(cls, exc, tb, chain=True))
+    parts: list[str] = []
+    _append_exception_chain(cls, exc, tb, parts, set())
+    return "".join(parts)
 
 
 def safe_traceback_text(exc: BaseException) -> str:
     """``traceback.format_exception`` that cannot raise on a hostile class.
 
-    The returned traceback is deliberately **unscrubbed** for TaskQ's durable
-    error rows inside the trust boundary. For log or telemetry channels, use
-    the scrubbed ``message`` / ``stacktrace`` fields from
-    :func:`render_exception` (never its ``raw_stacktrace``), or
+    The returned traceback keeps Postgres DETAIL row values for TaskQ's
+    durable error rows inside the trust boundary, but it is **not** verbatim
+    for validation errors: a ``pydantic.ValidationError`` at any chain depth
+    is rendered input-free (field diagnostics kept), and a
+    ``PayloadValidationError``'s rejected-input carry is never printed. For
+    log or telemetry channels, use the scrubbed ``message`` / ``stacktrace``
+    fields from :func:`render_exception` (never its ``raw_stacktrace``), or
     :func:`safe_exception_parts`.
 
     The formatter reads the exception's identity attributes itself (the
@@ -590,10 +788,6 @@ def safe_traceback_text(exc: BaseException) -> str:
     a raising render degrades to a constant marker.
     """
     try:
-        # PayloadValidationError retains pydantic's cause for deliberate
-        # programmatic inspection, but that cause embeds the rejected input.
-        # Keep it out of durable/web-admin tracebacks; the outer exception
-        # already carries sanitized field errors and actor context.
         return _format_exception_traceback(type(exc), exc, exc.__traceback__)
     except BaseException:
         return "<exception traceback rendering failed>"

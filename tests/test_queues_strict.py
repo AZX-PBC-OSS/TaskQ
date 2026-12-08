@@ -545,9 +545,9 @@ async def test_batch_finalizer_refuses_unknown_queue_atomic() -> None:
 
 
 async def test_batch_finalizer_refuses_unknown_queue_caller_connection() -> None:
-    """The caller-connection write site of enqueue_batch's finalizer (the
-    enqueue_with_conn arm) refuses through the same verdict — one seam
-    covers both write sites, pinned drivable."""
+    """A caller-connection managed batch runs the unified atomic arm over the
+    caller's connection; the finalizer's strict verdict refuses before any
+    write, so a typo'd finalizer queue cannot strand an orphan row."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     client = JobsClient(backend, settings=_strict_settings())
     served = _make_ref(queue="email")
@@ -596,10 +596,9 @@ async def test_streaming_finalizer_refuses_unknown_queue_atomic() -> None:
 
 
 async def test_streaming_finalizer_refuses_unknown_queue_caller_connection() -> None:
-    """The streaming arm's chunked (caller-connection) path writes the
-    finalizer first, before any chunk loop refresh — the distinct seam:
-    the verdict warms the snapshot itself (the single-refresh budget),
-    then refuses before the insert."""
+    """The streaming arm's caller-connection managed batch runs the unified
+    atomic arm: its call-entry warm-up resolves the snapshot, the finalizer's
+    strict verdict refuses, and nothing lands on the caller's connection."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     client = JobsClient(backend, settings=_strict_settings())
     served = _make_ref(queue="email")

@@ -14,28 +14,28 @@ column it shares a name with
 ``src/taskq/migrations/01.00.00_01_pre_initial.sql:78,347``) is real,
 threaded, and stored on every row.
 
-There are exactly four call sites across the whole source tree that
+There are exactly three call sites across the whole source tree that
 construct ``PayloadValidationError`` (``grep -rn
-"raise PayloadValidationError("`` over ``src/taskq``, plus the two
-construct-without-raise helpers the batch paths return from):
+"raise PayloadValidationError("`` over ``src/taskq``, plus the
+construct-without-raise helper the batch paths return from):
 
     1. taskq/_validation.py            (validate_actor_payload --
-       the shared helper both dispatch paths call)
+       the shared helper both dispatch paths call, and the enqueue-time
+       builder's one validation boundary, with an optional
+       ``item_index`` for the batch/streaming arms)
     2. taskq/backend/_records.py       (_nul_item_payload_error --
        per-item NUL-byte rejection in batch jsonb serialization)
     3. taskq/ratelimit/registry.py     (inside _resolve_key_fn_arg --
        KeyedRateLimitRef / KeyedReservationRef cross-model payload
        re-validation)
-    4. taskq/client/_jobs.py           (_item_payload_error --
-       streaming/chunked batch enqueue validation)
 
 What each site passes, and why (all pinned below):
 
-    * Sites 1, 3 and 4 have no older row in scope -- they validate
-      against the actor's CURRENTLY declared payload_type, so they pass
-      the version being validated against
-      (``str(CURRENT_PAYLOAD_SCHEMA_VER)``), which is also the version
-      an enqueue-time row is about to be stamped with.
+    * Sites 1 and 3 have no older row in scope -- they validate against
+      the actor's CURRENTLY declared payload_type, so they pass the
+      version being validated against
+      (``str(CURRENT_PAYLOAD_SCHEMA_VER)``), which is also the version an
+      enqueue-time row is about to be stamped with.
     * Site 2 fires before any row exists (a pre-INSERT jsonb-encoding
       guard), so None is correct there -- pinned as a passing test so a
       future maintainer does not mistake the legitimate None for the
@@ -73,14 +73,11 @@ for.
 from __future__ import annotations
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from taskq._validation import validate_actor_payload
 from taskq.backend._records import (
     _nul_item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: pinning the internal raise site directly by design -- this is a whitebox test of every PayloadValidationError constructor call, not a behavioral/blackbox test.
-)
-from taskq.client._jobs import (
-    _item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: same whitebox rationale as above.
 )
 from taskq.exceptions import PayloadValidationError
 from taskq.ratelimit.refs import KeyedRateLimitRef
@@ -118,27 +115,24 @@ def test_validate_actor_payload_populates_schema_ver() -> None:
     )
 
 
-def test_item_payload_error_populates_schema_ver() -> None:
-    """Call site 4: taskq/client/_jobs.py:121 -- _item_payload_error,
-    the streaming/chunked batch enqueue path's per-item annotation.
-    This runs at enqueue time against the actor's currently-declared
-    payload_type, so the schema version being validated against is
-    known at the call site and should be threaded into the exception.
+def test_indexed_validation_error_annotates_schema_ver() -> None:
+    """The unified ``validate_actor_payload(..., item_index=...)`` construction
+    the streaming/batch arms use. It runs at enqueue time against the actor's
+    currently-declared payload_type, so the schema version being validated
+    against is known and populated, alongside the item's caller-global index.
     """
-    try:
-        _Payload.model_validate({"value": "not-an-int"})
-        pytest.fail("expected ValidationError from the deliberately bad payload")
-    except ValidationError as pyd_exc:
-        exc = _item_payload_error(0, "some_actor", pyd_exc)
+    with pytest.raises(PayloadValidationError) as exc_info:
+        validate_actor_payload(_Payload, {"value": "not-an-int"}, "some_actor", item_index=0)
 
-    assert isinstance(exc, PayloadValidationError)
+    exc = exc_info.value
     assert exc.payload_schema_ver is not None, (
-        "_item_payload_error's PayloadValidationError leaves "
-        "payload_schema_ver=None even though the batch enqueue path "
-        "knows which actor and payload_type it validated against. "
-        "Thread it through so batch callers get the same diagnostic "
-        "the docs promise for single-item enqueue."
+        "the indexed validate_actor_payload raise leaves payload_schema_ver=None "
+        "even though the batch enqueue path knows which actor and payload_type "
+        "it validated against. Thread it through so batch callers get the same "
+        "diagnostic the docs promise for single-item enqueue."
     )
+    assert exc.item_index == 0
+    assert "for item 0" in str(exc)
 
 
 def test_keyed_ref_cross_model_revalidation_populates_schema_ver() -> None:

@@ -376,8 +376,8 @@ async def test_enqueue_accepts_clean_tags() -> None:
 # The batch build loops serialize every item before any SQL runs, so a NUL
 # in any item raised a bare ValueError(NUL_JSONB_ERROR) that named neither
 # the item nor the field. Pydantic validation failures get per-item
-# annotation via _item_payload_error in the client layer
-# (taskq.client._jobs); the NUL ValueError bypassed that contract. The
+# annotation via validate_actor_payload(..., item_index=...) in the shared
+# args builder; the NUL ValueError bypassed that contract. The
 # batch still refuses atomically (attribution, not partial admission):
 # these tests prove the rejection fires before any connection is acquired.
 
@@ -397,7 +397,7 @@ class _ForbiddenPool:
 async def test_enqueue_batch_nul_payload_names_item_and_field() -> None:
     """A NUL in item 2's payload rejects the whole batch with a
     PayloadValidationError naming item 2, the actor, and the payload
-    field -- the _item_payload_error annotation contract."""
+    field -- the shared per-item annotation contract."""
     args_list = [_make_args() for _ in range(5)]
     args_list[2] = replace(args_list[2], payload={"value": "bad\x00value"})
 

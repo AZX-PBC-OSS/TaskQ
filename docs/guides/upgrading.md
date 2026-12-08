@@ -2367,11 +2367,49 @@ class the client's `enqueue_batch()` documents — non-retryable, naming the
 actor, details on `validation_errors`, no payload value in the message. On the
 client's `enqueue_batch()` / `enqueue_batch_streaming()` an invalid *finalizer*
 payload makes the same move (the raw class escaped there too), and the wrapped
-message no longer embeds pydantic's raw error text. Idempotency-key abuse stays
-a plain `ValueError` on every arm. Migrate payload-validation
-`except pydantic.ValidationError` / `except ValueError` guards to
-`except taskq.exceptions.PayloadValidationError`; keep separate `ValueError` handling for
-empty/oversized batches and idempotency-key abuse.
+message no longer embeds pydantic's raw error text.
+
+Scalar `enqueue()` now makes the same move on every surface
+(`JobsClient.enqueue`, `TaskQ.enqueue`, `SubJobEnqueuer.enqueue`): a payload
+that fails `ref.payload_type` raises the sanitized `PayloadValidationError`
+instead of pydantic's raw `ValidationError`, so the rejected value can no
+longer become the persisted `error_message` / `error_traceback`.
+`render_exception` / `safe_str` also strip `input_value` from any
+`ValidationError` reachable through a cause/context chain or an
+`ExceptionGroup`, while appending input-free field diagnostics
+(`loc`/`type`/`msg`). Idempotency-key abuse stays a plain `ValueError` on
+every arm. Migrate payload-validation `except pydantic.ValidationError` /
+`except ValueError` guards to `except taskq.exceptions.PayloadValidationError`;
+keep separate `ValueError` handling for empty/oversized batches and
+idempotency-key abuse.
+
+### Caller-connection managed batches are now atomic
+
+> **Unreleased.** Breaking for callers that matched
+> `BatchMaxPendingExceededError` or read its partial-admission fields.
+
+`JobsClient.enqueue_batch()` / `enqueue_batch_streaming()` with
+`failure_policy=` or `finalizer=` and a caller-owned `connection=` now write the
+whole unit inside `Backend.enqueue_batch_atomic`, the same atomic scope the
+no-connection path already used. On PostgreSQL the writes join the caller's
+transaction as a nested `SAVEPOINT`; `InMemoryBackend` applies its compensating
+rollback. Two contract changes follow:
+
+- A cap refusal on a caller-connection managed batch raises the plain
+  `MaxPendingExceededError` with nothing committed, not
+  `BatchMaxPendingExceededError`. The partition error's `refusals`,
+  `refused_indices` and `admitted_count` fields are gone from this path (they
+  remain for plain batches). Migrate `except BatchMaxPendingExceededError`
+  handlers on managed batches to `except MaxPendingExceededError` and retry the
+  whole batch after shedding capacity, or give the items `idempotency_key`s.
+- The atomic arm resolves each actor's `max_pending` limit once at call entry
+  from the capacity snapshot rather than re-reading it per chunk. Live
+  `pending + scheduled` counts are still enforced per chunk by the backend;
+  plain streams without extras keep per-chunk limit resolution.
+
+The previous behaviour wrote the finalizer and `batches` row as separate
+statements before the member insert, so a refusal stranded both on the caller's
+connection. Nothing is left behind now.
 
 ---
 

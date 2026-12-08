@@ -2461,3 +2461,90 @@ def test_aws_secret_access_key_is_masked_without_a_query_anchor(raw: str, expect
     out = safe_exception_message(RuntimeError(raw))
 
     assert out == expected
+
+
+def test_chained_pydantic_validation_error_redacts_input_and_preserves_field_diagnostics() -> None:
+    """A raw pydantic ``ValidationError`` chained at any depth (explicit cause,
+    implicit context, exception group, or workflow telemetry via
+    ``record_step_laddered``) must never render ``input_value`` or the rejected
+    value, while keeping safe field-level diagnostics (loc, type, msg)."""
+    from pydantic import BaseModel, ValidationError
+
+    from taskq.obs import render_exception, safe_traceback_text
+    from taskq.ratelimit.refs import KeyedRateLimitRef
+    from taskq.workflows._obs import record_step_laddered
+    from taskq.workflows.api._graph import WorkflowBuildError, _keyed_key_fn_arg
+
+    canary = "canary-chained-pii-918273"
+
+    class _TenantPayload(BaseModel):
+        tenant_id: int
+
+    class _RecordingStepSpan:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, object]]] = []
+            self.status: tuple[object, str | None] | None = None
+
+        def is_recording(self) -> bool:
+            return True
+
+        def set_status(self, status: object, description: str | None = None) -> None:
+            self.status = (status, description)
+
+        def add_event(self, name: str, attributes: dict[str, object]) -> None:
+            self.events.append((name, attributes))
+
+    ref = KeyedRateLimitRef(
+        base_name="tenant-api",
+        key_fn=lambda p: str(p.tenant_id),  # type: ignore[attr-defined]  # Why: KeyedRateLimitRef key_fn takes BaseModel statically and _TenantPayload at runtime
+        payload_type=_TenantPayload,
+        capacity=10.0,
+        refill_per_second=1.0,
+    )
+
+    with pytest.raises(WorkflowBuildError) as build_exc_info:
+        _keyed_key_fn_arg(ref, [{"tenant_id": canary}], what="child_step")
+
+    wf_exc = build_exc_info.value
+    assert isinstance(wf_exc.__cause__, ValidationError)
+
+    # Implicit context and ExceptionGroup wrapping shapes
+    with pytest.raises(RuntimeError) as ctx_exc_info:
+        try:
+            _TenantPayload.model_validate({"tenant_id": canary})
+        except ValidationError:
+            raise RuntimeError("implicit context wrapper")  # noqa: B904  # Why: intentionally exercises implicit __context__ chaining
+    implicit_ctx_exc = ctx_exc_info.value
+
+    group_exc = ExceptionGroup("step failures", [wf_exc])
+
+    for exc in (wf_exc, implicit_ctx_exc, group_exc):
+        rendered = render_exception(exc)
+        parts = safe_exception_parts(exc)
+        tb_text = safe_traceback_text(exc)
+        assert parts is not None
+
+        for text in (
+            rendered.raw_stacktrace,
+            rendered.stacktrace,
+            rendered.message,
+            parts["exception.stacktrace"],
+            tb_text,
+        ):
+            assert canary not in text
+            assert "input_value" not in text
+            assert "errors.pydantic.dev" not in text
+
+        for text in (rendered.raw_stacktrace, rendered.stacktrace, parts["exception.stacktrace"]):
+            assert "tenant_id" in text
+            assert "int_parsing" in text
+
+    span = _RecordingStepSpan()
+    record_step_laddered(span, wf_exc, retried=False)  # type: ignore[arg-type]  # Why: minimal recording span stand-in for telemetry boundary test
+    exc_events = [attrs for name, attrs in span.events if name == "exception"]
+    assert len(exc_events) == 1
+    span_stacktrace = str(exc_events[0]["exception.stacktrace"])
+    assert canary not in span_stacktrace
+    assert "input_value" not in span_stacktrace
+    assert "tenant_id" in span_stacktrace
+    assert "int_parsing" in span_stacktrace

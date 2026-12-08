@@ -298,9 +298,9 @@ async def test_chunked_arm_nul_remap_populates_item_index() -> None:
 
 
 async def test_chunked_arm_pydantic_remap_populates_item_index() -> None:
-    """The chunked arm's pydantic remap re-annotates through the
-    client's ``_item_payload_error`` at ``chunk_offset + position`` -
-    the field must ride along there too."""
+    """The chunked arm's args build passes the committed prefix as
+    ``item_index_base``, so the raised ``PayloadValidationError`` carries the
+    stream-global position - ``item_index`` must ride along there too."""
     backend = _make_backend()
     client = _make_client(backend)
 

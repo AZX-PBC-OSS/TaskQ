@@ -177,6 +177,29 @@ class TestDispatchConvertsValidationError:
         assert "12345" not in parts["exception.stacktrace"]
         assert "input_value" not in parts["exception.stacktrace"]
 
+    def test_rendered_traceback_includes_sanitized_field_diagnostics(self) -> None:
+        """Persisted and telemetry tracebacks for ``PayloadValidationError`` must
+        include safe field-level diagnostics (field location and error type) so
+        operators can identify what failed without exposing rejected values."""
+        from taskq.obs import render_exception, safe_exception_parts
+
+        bad_payload = {"run_id": 12345, "batch_id": {"secret": _CANARY}}
+        with pytest.raises(PayloadValidationError) as exc_info:
+            validate_actor_payload(_test_actor.payload_type, bad_payload, _test_actor.name)
+
+        exc = exc_info.value
+        rendered = render_exception(exc)
+        parts = safe_exception_parts(exc)
+        assert parts is not None
+
+        for text in (rendered.raw_stacktrace, rendered.stacktrace, parts["exception.stacktrace"]):
+            assert _CANARY not in text
+            assert "12345" not in text
+            assert "input_value" not in text
+            assert "run_id" in text
+            assert "batch_id" in text
+            assert "string_type" in text
+
     def test_conversion_preserves_field_context_without_input_values(self) -> None:
         """The sanitized errors stay operator-debuggable: each carries
         loc/type/msg naming the failed field and the failure kind, but
@@ -317,3 +340,38 @@ class TestConsumerThreadsStoredSchemaVer:
             "pre-migration row apart from caller garbage needs the row's "
             "own version on the worker path"
         )
+
+
+async def test_in_memory_runner_persists_sanitized_payload_validation_traceback() -> None:
+    """``InMemoryBackend.run_until_drained`` uses the sanitized exception
+    renderer when persisting ``PayloadValidationError`` so stored
+    ``ErrorInfo.error_traceback`` never leaks rejected payload values while
+    retaining field-level diagnostics."""
+    from taskq.testing.in_memory import InMemoryBackend
+    from taskq.testing.jobs import make_enqueue_args
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_stub(_test_actor, lambda _payload, _ctx: None)
+    enqueued = await backend.enqueue(
+        make_enqueue_args(
+            actor=_test_actor.name,
+            queue=_test_actor.queue,
+            payload={"run_id": 12345, "batch_id": {"secret": _CANARY}},
+            scheduled_at=_START,
+        )
+    )
+
+    await backend.run_until_drained()
+
+    stored = await backend.get(enqueued.id)
+    assert stored is not None
+    assert stored.status == "failed"
+    assert stored.error_class == "PayloadValidationError"
+    assert stored.error_message is not None
+    assert stored.error_traceback is not None
+    assert _CANARY not in stored.error_message
+    assert _CANARY not in stored.error_traceback
+    assert "12345" not in stored.error_traceback
+    assert "input_value" not in stored.error_traceback
+    assert "run_id" in stored.error_traceback
+    assert "batch_id" in stored.error_traceback

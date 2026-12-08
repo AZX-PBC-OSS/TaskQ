@@ -1906,7 +1906,17 @@ class JobPage:
 
 @dataclass(frozen=True, slots=True)
 class BatchRow:
-    """Read-model of a ``taskq.batches`` row."""
+    """Read-model of a ``taskq.batches`` row.
+
+    ``expected_size`` is the batch's member count. A positive value is
+    authoritative: a sized batch states the count up front, which is what
+    lets :meth:`Backend.enqueue_batch_atomic` write the batch row (and its
+    finalizer) before the members. ``0`` is the STREAMING SENTINEL on the
+    input to that method: the member count is unknown until the iterable
+    drains, so the backend consumes the members first and writes the row with
+    the real count. A stored row normally carries the final count; an
+    intentionally-empty batch may legitimately store ``0``.
+    """
 
     id: UUID
     queue: str
@@ -3227,6 +3237,15 @@ class Backend(Protocol):
         must leave the caller's transaction usable after a refusal, and
         must open a top-level transaction when the caller's connection is
         bare. Without *connection* the backend owns the scope.
+
+        ``batch_row.expected_size`` selects the write order. A positive
+        value is a sized batch: the finalizer, then the batch row, then the
+        members. ``0`` is the streaming sentinel (or there is no batch row):
+        the members are drained first and the row is written with the real
+        count. ``batch_row.finalizer_job_id`` records the finalizer row that
+        actually landed (an idempotency collision can return a different id
+        than the requested one). The finalizer is never stamped with
+        ``batch_id`` metadata.
         """
         ...
 

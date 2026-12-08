@@ -8,10 +8,10 @@ module pattern (``_enqueue.py``, ``_terminal.py``, etc.).
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime
-from itertools import islice
 from typing import TYPE_CHECKING, get_args
 from uuid import UUID
 
+from taskq.backend._batch_atomic import run_atomic_batch_plan
 from taskq.backend._cursor import decode_batch_cursor
 from taskq.backend._protocol import (
     BatchCounts,
@@ -267,94 +267,51 @@ async def _enqueue_batch_atomic(
     """Enqueue every item plus the optional batch row and finalizer as one
     all-or-nothing unit, returning ``[*members, finalizer]``.
 
-    Write order follows what the batch row already knows, exactly as the PG
-    arm orders it: a sized batch (``expected_size > 0``) writes the
-    finalizer, then the batch row, then the member chunks, so a duplicate
-    ``batch_id`` refuses before any member admission or insert work; a
-    streaming batch (``expected_size == 0``, or no batch row) drains the
-    members first because its final size is only known once the iterable is
-    exhausted.
-
-    Every chunk goes through the shared bulk tier (``_enqueue_batch``) with
-    ``refuse_whole_batch_on_cap``, so the aggregate cap kernel and the
-    whole-call preflights are the ones ``enqueue_batch`` uses, cap admission
-    stays all-or-nothing, and ``unique_for`` is ignored for bulk writes as
-    PG's bulk tiers ignore it. *connection* is accepted for protocol parity;
-    the mirror owns no connections. *queue* is too: the batch row is written
-    with its own ``batch_row.queue``, the same column the PG arm reads.
+    The sized/streaming write order, chunk coordinates and finalizer linkage
+    are the shared driver-free plan in :mod:`taskq.backend._batch_atomic`
+    (the same plan PostgreSQL runs). This function supplies the two
+    in-memory pieces - chunk inserts through the shared bulk tier and the
+    ``_create_batch`` row write - plus the compensating rollback the mirror
+    uses in place of SQL transaction rollback. *connection* is accepted for
+    protocol parity; the mirror owns no connections. *queue* is too: the
+    batch row is written with its own ``batch_row.queue``, the same column
+    the PG arm reads.
     """
-    batch_id_str = str(batch_id)
-    sized_batch_row = batch_row if batch_row is not None and batch_row.expected_size > 0 else None
-    member_rows: list[JobRow] = []
-    finalizer_row: JobRow | None = None
     # The call-wide rollback record every chunk appends to: the atomic
     # contract is the whole call's, not one chunk's.
     journal: list[_InsertedRow] = []
-    created_batch_id: UUID | None = None
+    # Batch rows this call created, so the rollback removes only those: a
+    # duplicate-id failure must never delete the pre-existing row.
+    created_batch_ids: list[UUID] = []
+
+    async def _write_chunk(chunk: list[EnqueueArgs], index_base: int) -> list[JobRow]:
+        return await _enqueue_atomic_chunk(backend, chunk, index_base=index_base, journal=journal)
+
+    async def _write_batch_row(
+        row: BatchRow, expected_size: int, finalizer_job_id: UUID | None
+    ) -> None:
+        # Record the id only after _create_batch succeeds, so a duplicate-id
+        # failure leaves the pre-existing batch intact.
+        _create_atomic_batch_row(
+            backend, row, expected_size=expected_size, finalizer_job_id=finalizer_job_id
+        )
+        created_batch_ids.append(row.id)
 
     try:
-        if sized_batch_row is not None:
-            finalizer_row = await _enqueue_atomic_finalizer(
-                backend, finalizer_args, index_base=sized_batch_row.expected_size, journal=journal
-            )
-            _create_atomic_batch_row(
-                backend,
-                sized_batch_row,
-                expected_size=sized_batch_row.expected_size,
-                finalizer_row=finalizer_row,
-            )
-            created_batch_id = sized_batch_row.id
-
-        # PG-tier parity for the chunked consumption + per-item failure
-        # coordinates: the PG atomic arm re-chunks the stream inside the
-        # backend and each chunk crosses the bulk build loop, whose
-        # per-item jsonb NUL guard annotates at index_base + the chunk
-        # position, i.e. stream-global indices, before the chunk's
-        # INSERT. The mirror consumes the same chunks (same islice, same
-        # chunk_size) and preflights each stamped chunk through the same
-        # shared guards at the same base, so a NUL-bearing item surfaces
-        # as the same annotated PayloadValidationError naming the same
-        # caller-global index on both backends.
-        item_count = 0
-        it = iter(items)
-        while True:
-            chunk_raw = list(islice(it, chunk_size))
-            if not chunk_raw:
-                break
-            chunk_base = item_count
-            item_count += len(chunk_raw)
-            chunk = [
-                replace(
-                    args,
-                    metadata={**args.metadata, "batch_id": batch_id_str},
-                )
-                for args in chunk_raw
-            ]
-            member_rows.extend(
-                await _enqueue_atomic_chunk(backend, chunk, index_base=chunk_base, journal=journal)
-            )
-
-        if sized_batch_row is None:
-            finalizer_row = await _enqueue_atomic_finalizer(
-                backend, finalizer_args, index_base=item_count, journal=journal
-            )
-            if batch_row is not None:
-                _create_atomic_batch_row(
-                    backend,
-                    batch_row,
-                    expected_size=item_count,
-                    finalizer_row=finalizer_row,
-                )
-                created_batch_id = batch_row.id
+        return await run_atomic_batch_plan(
+            items,
+            batch_id=batch_id,
+            batch_row=batch_row,
+            finalizer_args=finalizer_args,
+            chunk_size=chunk_size,
+            enqueue_chunk=_write_chunk,
+            create_batch_row=_write_batch_row,
+        )
     except BaseException:
         _rollback_inserted_rows(backend, journal)
-        if created_batch_id is not None:
+        for created_batch_id in created_batch_ids:
             backend._batches.pop(created_batch_id, None)
         raise
-
-    if finalizer_row is None:
-        return member_rows
-    return [*member_rows, finalizer_row]
 
 
 async def _enqueue_atomic_chunk(
@@ -380,39 +337,18 @@ async def _enqueue_atomic_chunk(
     )
 
 
-async def _enqueue_atomic_finalizer(
-    backend: "InMemoryBackend",
-    finalizer_args: EnqueueArgs | None,
-    *,
-    index_base: int,
-    journal: list[_InsertedRow],
-) -> JobRow | None:
-    """Enqueue the atomic batch's finalizer, or ``None`` when there is none.
-
-    *index_base* is the finalizer's caller-global coordinate: one past the
-    last member (``expected_size`` on a sized batch, the consumed count on a
-    streaming one); 0 would falsely accuse an innocent member.
-    """
-    if finalizer_args is None:
-        return None
-    rows = await _enqueue_atomic_chunk(
-        backend, [finalizer_args], index_base=index_base, journal=journal
-    )
-    return rows[0]
-
-
 def _create_atomic_batch_row(
     backend: "InMemoryBackend",
     batch_row: BatchRow,
     *,
     expected_size: int,
-    finalizer_row: JobRow | None,
+    finalizer_job_id: UUID | None,
 ) -> None:
     """Write the atomic call's batch row.
 
-    The row names the finalizer row that actually landed: an idempotency
+    *finalizer_job_id* names the row that actually landed: an idempotency
     collision returns the stored holder's id, not the never-inserted
-    ``finalizer_args.id``.
+    ``finalizer_args.id`` (the shared plan resolves it).
     """
     _create_batch(
         backend,
@@ -420,7 +356,7 @@ def _create_atomic_batch_row(
         batch_row.queue,
         expected_size,
         batch_row.failure_threshold,
-        finalizer_row.id if finalizer_row is not None else batch_row.finalizer_job_id,
+        finalizer_job_id,
         batch_row.originating_actor,
     )
 

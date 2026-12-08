@@ -1,7 +1,7 @@
 # ruff: noqa: S608  # Why: schema is a fixed test identifier, not user input; every value is $-bound.
 """Client-facing observables of the atomic batch path.
 
-Five observables of ``JobsClient.enqueue_batch`` / ``enqueue_batch_streaming``
+Six observables of ``JobsClient.enqueue_batch`` / ``enqueue_batch_streaming``
 on the single-transaction arm (``Backend.enqueue_batch_atomic``,
 src/taskq/backend/_batch_sql.py::enqueue_batch_atomic) that no other test
 drives end-to-end through the CLIENT:
@@ -50,7 +50,13 @@ drives end-to-end through the CLIENT:
    members were written before the finalizer's cap check, so this is the
    post-insert rollback the sized order cannot reach.
 
-All five are expected GREEN (documented behavior); any RED here is a
+6. **A caller-connection managed batch runs the same unit as a nested
+   SAVEPOINT.** A cap refusal rolls back only this call's rows, raises
+   plain ``MaxPendingExceededError``, leaves no orphan finalizer/batch
+   row, and leaves the caller's outer transaction usable and committable -
+   the parity the unified client arm promises.
+
+All six are expected GREEN (documented behavior); any RED here is a
 real defect in the atomic arm. PG tier because each observable turns on
 real SQL semantics - one transaction's rollback, ON CONFLICT idempotency
 dedup, and the cap admission count. Every wait is bounded.
@@ -77,7 +83,11 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._jobs import JobsClient
-from taskq.exceptions import BatchIdExistsError, MaxPendingExceededError
+from taskq.exceptions import (
+    BatchIdExistsError,
+    BatchMaxPendingExceededError,
+    MaxPendingExceededError,
+)
 from taskq.testing.fixtures import (
     _open_pg_backend,  # pyright: ignore[reportPrivateUsage]  # Why: deliberate test seam - the canonical drop+apply_pending+pools+backend sequence under a caller-chosen schema; no public equivalent.
 )
@@ -205,9 +215,9 @@ async def test_duplicate_batch_id_rolls_back_the_whole_second_call(tcs_app: _Tcs
     )
     assert plain_jobs == 1, (
         f"CONTRACT: the rolled-back call must leave no finalizer row either - "
-        f"the finalizer ('rt_cs_plain_member') was the last statement before "
-        f"create_batch; found {plain_jobs} jobs for the actor, expected 1 "
-        f"(the first call's member only)"
+        f"on a sized atomic batch the finalizer is written before create_batch, "
+        f"so the BatchIdExistsError rollback must discard it; found {plain_jobs} "
+        f"jobs for the actor, expected 1 (the first call's member only)"
     )
 
     batch_row = await asyncio.wait_for(app.backend.get_batch(batch_id), timeout=_CALL_BOUND)
@@ -235,8 +245,6 @@ async def test_capped_finalizer_actor_refuses_the_whole_atomic_batch(tcs_app: _T
         timeout=_CALL_BOUND,
     )
     batch_id = new_uuid()
-
-    from taskq.exceptions import BatchMaxPendingExceededError
 
     with pytest.raises(MaxPendingExceededError) as excinfo:
         await asyncio.wait_for(
@@ -304,8 +312,6 @@ async def test_streaming_capped_finalizer_rolls_back_the_member_prefix(
         # finalizer's cap check runs.
         for value in range(4):
             yield _member(value)
-
-    from taskq.exceptions import BatchMaxPendingExceededError
 
     with pytest.raises(MaxPendingExceededError) as excinfo:
         await asyncio.wait_for(
@@ -457,3 +463,77 @@ async def test_finalizer_idempotency_collision_records_the_existing_row(tcs_app:
         "batch_id metadata - stamping it would make wait_for_batch count the "
         "finalizer as its own child"
     )
+
+
+async def test_caller_connection_managed_batch_cap_refusal_rolls_back_savepoint(
+    tcs_app: _TcsApp,
+) -> None:
+    """PIN: a caller-connection managed batch runs the atomic unit inside a
+    SAVEPOINT of the caller's transaction.
+
+    A cap refusal rolls back only this call's rows: it raises plain
+    ``MaxPendingExceededError`` (never the partial-admission partition
+    error), leaves zero orphan finalizer or batch rows, and leaves the
+    caller's outer transaction usable and committable. Before unification the
+    client wrote the finalizer and batch row as separate statements on the
+    caller's connection, so this refusal stranded both.
+    """
+    app = tcs_app
+    batch_id = new_uuid()
+
+    async with app.deps.worker_pool.acquire() as conn, conn.transaction():
+        # Fill the capped member actor's max_pending=1 budget inside the
+        # caller's transaction, so the batch below refuses.
+        await asyncio.wait_for(
+            app.client.enqueue(_capped_member, _Payload(), connection=conn),
+            timeout=_CALL_BOUND,
+        )
+
+        with pytest.raises(MaxPendingExceededError) as excinfo:
+            await asyncio.wait_for(
+                app.client.enqueue_batch(
+                    [
+                        EnqueueItem(actor_ref=_capped_member, payload=_Payload(value=1)),
+                        EnqueueItem(actor_ref=_capped_member, payload=_Payload(value=2)),
+                    ],
+                    batch_id=batch_id,
+                    connection=conn,
+                    failure_policy=AbortBatchAfter(2),
+                    finalizer=_member(3),
+                ),
+                timeout=_CALL_BOUND,
+            )
+        assert not isinstance(excinfo.value, BatchMaxPendingExceededError), (
+            "the caller-connection managed batch must raise the PLAIN "
+            "MaxPendingExceededError (all-or-nothing refusal), got "
+            f"{type(excinfo.value).__name__}"
+        )
+
+        # Inside the outer transaction, after the savepoint rollback:
+        # the refused unit left nothing, and the caller connection is
+        # still usable for the next write.
+        assert await app._count_jobs(conn, {"batch_id": str(batch_id)}) == 0, (
+            "CONTRACT: the refused managed batch must leave no orphan "
+            "finalizer (the batch_id count includes only members, so the "
+            "finalizer check below covers the unstamped row)"
+        )
+        assert await app.count_actor_jobs(conn, "rt_cs_plain_member") == 0, (
+            "CONTRACT: the refused managed batch must leave no orphan finalizer"
+        )
+        assert await app.count_actor_jobs(conn, "atomic_capped_member") == 1, (
+            "the capped actor must hold exactly its one occupying job"
+        )
+        await asyncio.wait_for(
+            app.client.enqueue(_plain_member, _Payload(value=9), connection=conn),
+            timeout=_CALL_BOUND,
+        )
+    # The outer transaction commits here; the post-refusal write rides it.
+
+    assert await asyncio.wait_for(app.backend.get_batch(batch_id), timeout=_CALL_BOUND) is None, (
+        "no batches row may survive the refused savepoint"
+    )
+    async with app.deps.worker_pool.acquire() as conn:
+        assert await app.count_actor_jobs(conn, "rt_cs_plain_member") == 1, (
+            "the post-refusal write must have committed with the outer transaction"
+        )
+        assert await app.count_actor_jobs(conn, "atomic_capped_member") == 1

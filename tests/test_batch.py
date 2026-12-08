@@ -21,10 +21,15 @@ from pydantic import BaseModel, ValidationError
 from taskq import actor
 from taskq._ids import new_uuid
 from taskq.batch import BatchCompletionStatus, BatchHandle, EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
 from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
-from taskq.exceptions import BackpressureError, PayloadValidationError
+from taskq.exceptions import (
+    BackpressureError,
+    MaxPendingExceededError,
+    PayloadValidationError,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -1340,3 +1345,131 @@ class TestTU5IdempotencyKeyCollisionWithinBatch:
         handle = await client.enqueue_batch(items)
 
         assert handle.job_handles[1].was_existing is True
+
+
+class TestCallerConnectionManagedBatchAtomicity:
+    """Caller-connection managed batches (``failure_policy`` or ``finalizer``)
+    delegate to ``enqueue_batch_atomic`` so a cap refusal rolls back the entire
+    unit and raises plain ``MaxPendingExceededError`` with zero orphan rows."""
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["sized", "streaming"])
+    async def test_caller_connection_managed_batch_cap_refusal_is_atomic(
+        self, streaming: bool
+    ) -> None:
+        from taskq.backend._protocol import JobFilter
+        from taskq.testing.jobs import make_enqueue_args
+
+        @actor(name="batch_caller_conn_capped_member", max_pending=1)
+        async def _capped_member(_payload: _Payload) -> None:
+            pass
+
+        @actor(name="batch_caller_conn_finalizer")
+        async def _batch_finalizer(_payload: _Payload) -> None:
+            pass
+
+        backend = _make_backend()
+        await backend.enqueue(
+            make_enqueue_args(actor=_capped_member.name, queue=_capped_member.queue)
+        )
+        client = _make_client(backend)
+        batch_id = new_uuid()
+        items = [EnqueueItem(actor_ref=_capped_member, payload=_Payload(value=i)) for i in range(2)]
+        finalizer = EnqueueItem(actor_ref=_batch_finalizer, payload=_Payload(value=99))
+        conn = object()
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            if streaming:
+                await client.enqueue_batch_streaming(
+                    iter(items),
+                    batch_id=batch_id,
+                    connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a caller-connection stand-in
+                    failure_policy=AbortBatchAfter(1),
+                    finalizer=finalizer,
+                )
+            else:
+                await client.enqueue_batch(
+                    items,
+                    batch_id=batch_id,
+                    connection=conn,  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a caller-connection stand-in
+                    failure_policy=AbortBatchAfter(1),
+                    finalizer=finalizer,
+                )
+
+        assert type(exc_info.value) is MaxPendingExceededError
+        assert await backend.get_batch(batch_id) is None
+        assert list(await backend.list_jobs(JobFilter(actor=_batch_finalizer.name))) == []
+        assert len(list(await backend.list_jobs(JobFilter(actor=_capped_member.name)))) == 1
+
+    async def test_caller_connection_managed_stream_enforces_a_stored_cap_override(
+        self,
+    ) -> None:
+        """A stored operator ``max_pending`` override on a LITERAL-less member
+        actor is enforced on the caller-connection managed stream.
+
+        The atomic arm resolves the effective cap at call entry and stamps it
+        onto the already-built args, so the backend's cap groups (which skip
+        actors carrying no cap) see the override and the call refuses
+        atomically. Before the args were stamped, a literal-less actor was
+        invisible to backpressure and the managed batch silently over-admitted.
+        """
+        from taskq.backend._protocol import JobFilter
+        from taskq.testing.jobs import make_enqueue_args
+
+        @actor(name="batch_caller_conn_stored_cap_member")
+        async def _member(_payload: _Payload) -> None:
+            pass
+
+        backend = _make_backend()
+        backend.register_actor_config(actor=_member.name, max_pending=1)
+        # Fill the actor's single pending slot; the actor declares no literal
+        # cap, so only the stored override can refuse the next two items.
+        await backend.enqueue(make_enqueue_args(actor=_member.name, queue=_member.queue))
+        client = _make_client(backend)
+        batch_id = new_uuid()
+        items = [EnqueueItem(actor_ref=_member, payload=_Payload(value=i)) for i in range(2)]
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_streaming(
+                iter(items),
+                batch_id=batch_id,
+                connection=object(),  # type: ignore[arg-type]  # Why: InMemoryBackend accepts a caller-connection stand-in
+                failure_policy=AbortBatchAfter(1),
+            )
+
+        assert type(exc_info.value) is MaxPendingExceededError
+        assert await backend.get_batch(batch_id) is None
+        assert len(list(await backend.list_jobs(JobFilter(actor=_member.name)))) == 1
+
+
+class TestStoredCapOverrideOnMaterializedBatch:
+    """A stored operator ``max_pending`` override on a LITERAL-less member
+    actor is enforced by the materialized (sized) atomic batch too.
+
+    The batch arms build args before resolving capacity, then stamp the
+    resolved cap with ``apply_max_pending_overrides``. Without that stamp the
+    backend's cap groups skip an actor carrying no cap and the managed batch
+    silently over-admits."""
+
+    async def test_materialized_batch_enforces_a_stored_member_cap(self) -> None:
+        from taskq.backend._protocol import JobFilter
+        from taskq.testing.jobs import make_enqueue_args
+
+        @actor(name="batch_stored_cap_member")
+        async def _member(_payload: _Payload) -> None:
+            pass
+
+        backend = _make_backend()
+        backend.register_actor_config(actor=_member.name, max_pending=1)
+        # Fill the actor's single pending slot; no literal cap is declared, so
+        # only the stored override can refuse the next two items.
+        await backend.enqueue(make_enqueue_args(actor=_member.name, queue=_member.queue))
+        client = _make_client(backend)
+        batch_id = new_uuid()
+        items = [EnqueueItem(actor_ref=_member, payload=_Payload(value=i)) for i in range(2)]
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await client.enqueue_batch(items, batch_id=batch_id, failure_policy=AbortBatchAfter(1))
+
+        assert type(exc_info.value) is MaxPendingExceededError
+        assert await backend.get_batch(batch_id) is None
+        assert len(list(await backend.list_jobs(JobFilter(actor=_member.name)))) == 1

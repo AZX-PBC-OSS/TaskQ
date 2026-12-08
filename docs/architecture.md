@@ -2448,11 +2448,16 @@ fields relevant to batch queries: `queue`, `active` (status terminality),
 
 Accepts an `Iterable[EnqueueItem[R]]` (including generators) and inserts in
 chunks of `chunk_size` (1-1000). All items share the same `batch_id`. When
-`failure_policy` or `finalizer` is set and no caller-owned `connection` is
-provided, the entire operation is delegated to
-`Backend.enqueue_batch_atomic` for single-transaction atomicity. Otherwise,
-chunks are inserted via `Backend.enqueue_batch` on the caller-owned
-connection, with the batch row and finalizer created as the last statements.
+`failure_policy` or `finalizer` is set, the entire operation is delegated to
+`Backend.enqueue_batch_atomic` on every connection mode: with no connection the
+backend owns one transaction; with a caller-owned `connection` the writes join
+the caller's transaction as a nested `SAVEPOINT`, so a refusal rolls back only
+this call's rows and leaves the caller's outer transaction usable. A sized
+managed batch writes the finalizer, then the batch row, then the members; a
+streaming managed batch (`expected_size == 0`) writes the members first and the
+batch row last, once the final count is known. Plain batches (no
+`failure_policy`/`finalizer`) are inserted chunk by chunk via
+`Backend.enqueue_batch`.
 
 ### Security
 

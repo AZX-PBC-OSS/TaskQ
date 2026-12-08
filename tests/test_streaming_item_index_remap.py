@@ -118,7 +118,13 @@ async def test_nul_payload_on_later_chunk_names_stream_global_index() -> None:
 async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> None:
     """A payload that fails pydantic validation at stream position 4
     raises ``PayloadValidationError`` naming item 4, with the committed
-    prefix (items 0-3) durable - the pydantic arm of the same boundary."""
+    prefix (items 0-3) durable - the pydantic arm of the same boundary.
+
+    The class boundary is part of the contract: the raw
+    ``pydantic.ValidationError`` never escapes the chunked arm, because
+    payload validation now happens inside ``build_enqueue_args`` and raises
+    the sanitized, index-annotated error directly.
+    """
     backend = _make_backend()
     client = _make_client(backend)
 
@@ -127,9 +133,14 @@ async def test_pydantic_failure_on_later_chunk_names_stream_global_index() -> No
             payload: BaseModel = _ForeignPayload() if i == 4 else _TextPayload(text=f"value-{i}")
             yield EnqueueItem(actor_ref=_nul_target, payload=payload)  # type: ignore[arg-type]  # Why: the wrong-model instance is the defect under test - build_enqueue_args must reject it
 
-    with pytest.raises(PayloadValidationError, match=r"for item 4"):
+    with pytest.raises(PayloadValidationError, match=r"for item 4") as exc_info:
         await client.enqueue_batch_streaming(_stream(), chunk_size=2)
 
+    assert not isinstance(exc_info.value, ValidationError), (
+        "a raw pydantic ValidationError escaped the streaming boundary; it "
+        "embeds the rejected payload value in its message"
+    )
+    assert exc_info.value.item_index == 4
     assert _stored_for(backend, _nul_target.name) == 4
 
 
@@ -178,12 +189,15 @@ def test_boundary_registry_is_the_single_exhaustive_source() -> None:
     The membership is pinned exhaustively: adding a remappable per-item
     error type without registering it (the defect class this file guards
     - it would silently inherit chunk-local indices) or removing an
-    entry must change this assertion consciously.
+    entry must change this assertion consciously. Payload validation is
+    the deliberate absence: it raises the already-indexed
+    ``PayloadValidationError`` from the args build, so a raw
+    ``ValidationError`` must never reach this boundary (pinned
+    behaviourally above).
     """
     from taskq.client._jobs import _ITEM_ERROR_REMAPS, _REMAPPABLE_ITEM_ERROR_TYPES
 
     assert set(_ITEM_ERROR_REMAPS) == {
-        ValidationError,
         PayloadValidationError,
         BatchMaxPendingExceededError,
     }, "the registry must be the exhaustive list of remapped per-item error types"

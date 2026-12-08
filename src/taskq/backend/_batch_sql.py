@@ -14,9 +14,8 @@ formatting (defence-in-depth).
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
-from itertools import islice
 from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
@@ -29,6 +28,7 @@ from taskq._advisory import (
     _LOCK_TIMEOUT_SET_SQL,  # pyright: ignore[reportPrivateUsage]
 )
 from taskq._json import dumps_str
+from taskq.backend._batch_atomic import run_atomic_batch_plan
 from taskq.backend._cancel_bulk import (
     _UUID_MIN,  # pyright: ignore[reportPrivateUsage]  # Why: the keyset-cursor sentinel the bulk-cancel drain defines; a local copy would let the two drains' cursors drift.
 )
@@ -1153,77 +1153,33 @@ async def _enqueue_batch_atomic_scoped(
     *conn* is the caller's connection or a pool checkout, and the
     transaction scope entered here is the whole call's atomic unit. *pool*
     only feeds the chunk inserts' own pool fallback; every statement of
-    this call runs on *conn*.
+    this call runs on *conn*. The sized/streaming write order, chunk
+    coordinates and finalizer linkage are the shared driver-free plan in
+    :mod:`taskq.backend._batch_atomic`; this function supplies the two
+    PostgreSQL pieces: committed chunks on *conn* and the SQL batch-row
+    insert with its unique-violation translation.
     """
-    batch_id_str = str(batch_id)
-    # A positive expected_size is the caller stating the member count up
-    # front, which is what lets the batch row and finalizer be written
-    # before the stream is touched. 0 is the streaming sentinel (and a
-    # missing batch row has no size at all): those drain first.
-    sized_batch_row = batch_row if batch_row is not None and batch_row.expected_size > 0 else None
-    member_rows: list[JobRow] = []
-    finalizer_row: JobRow | None = None
+
+    async def _write_chunk(chunk: list[EnqueueArgs], index_base: int) -> list[JobRow]:
+        return await _enqueue_atomic_chunk(pool, conn, sql, schema, chunk, index_base=index_base)
+
+    async def _write_batch_row(
+        row: BatchRow, expected_size: int, finalizer_job_id: UUID | None
+    ) -> None:
+        await _create_atomic_batch_row(
+            conn, batch_sql, row, expected_size=expected_size, finalizer_job_id=finalizer_job_id
+        )
 
     async with conn.transaction():
-        if sized_batch_row is not None:
-            finalizer_row = await _enqueue_atomic_finalizer(
-                pool, conn, sql, schema, finalizer_args, index_base=sized_batch_row.expected_size
-            )
-            await _create_atomic_batch_row(
-                conn,
-                batch_sql,
-                sized_batch_row,
-                expected_size=sized_batch_row.expected_size,
-                finalizer_row=finalizer_row,
-            )
-
-        item_count = 0
-        it = iter(items)
-        while True:
-            chunk_raw = list(islice(it, chunk_size))
-            if not chunk_raw:
-                break
-            # The chunk's base in the caller's coordinate space: the
-            # consumed prefix before this chunk. Captured before the count
-            # bump so the bulk core's per-item annotations (the jsonb NUL
-            # guard) name stream-global indices, a chunk-local index from
-            # inside this loop is unfixable at the client layer, which
-            # cannot know the backend's chunk base (the streaming
-            # boundary's registry can only shift errors it sees cross its
-            # own per-chunk call, and this re-chunk happens entirely below
-            # that boundary).
-            chunk_base = item_count
-            item_count += len(chunk_raw)
-            chunk = [
-                replace(
-                    args,
-                    metadata={**args.metadata, "batch_id": batch_id_str},
-                )
-                for args in chunk_raw
-            ]
-            member_rows.extend(
-                await _enqueue_atomic_chunk(pool, conn, sql, schema, chunk, index_base=chunk_base)
-            )
-
-        if sized_batch_row is None:
-            # The finalizer's caller-global coordinate is one past the last
-            # member this call enqueued; 0 would falsely accuse an innocent
-            # stream item.
-            finalizer_row = await _enqueue_atomic_finalizer(
-                pool, conn, sql, schema, finalizer_args, index_base=item_count
-            )
-            if batch_row is not None:
-                await _create_atomic_batch_row(
-                    conn,
-                    batch_sql,
-                    batch_row,
-                    expected_size=item_count,
-                    finalizer_row=finalizer_row,
-                )
-
-    if finalizer_row is None:
-        return member_rows
-    return [*member_rows, finalizer_row]
+        return await run_atomic_batch_plan(
+            items,
+            batch_id=batch_id,
+            batch_row=batch_row,
+            finalizer_args=finalizer_args,
+            chunk_size=chunk_size,
+            enqueue_chunk=_write_chunk,
+            create_batch_row=_write_batch_row,
+        )
 
 
 async def _enqueue_atomic_chunk(
@@ -1264,37 +1220,19 @@ async def _enqueue_atomic_chunk(
     )
 
 
-async def _enqueue_atomic_finalizer(
-    pool: "asyncpg.Pool",
-    conn: ConnLike,
-    sql: SqlTemplates,
-    schema: str,
-    finalizer_args: EnqueueArgs | None,
-    *,
-    index_base: int,
-) -> JobRow | None:
-    """Enqueue the atomic batch's finalizer, or ``None`` when there is none."""
-    if finalizer_args is None:
-        return None
-    rows = await _enqueue_atomic_chunk(
-        pool, conn, sql, schema, [finalizer_args], index_base=index_base
-    )
-    return rows[0]
-
-
 async def _create_atomic_batch_row(
     conn: ConnLike,
     batch_sql: BatchSql,
     batch_row: BatchRow,
     *,
     expected_size: int,
-    finalizer_row: JobRow | None,
+    finalizer_job_id: UUID | None,
 ) -> None:
     """Write the atomic call's ``batches`` row.
 
-    The row names the finalizer row that actually landed: an idempotency
+    *finalizer_job_id* names the row that actually landed: an idempotency
     collision returns the stored holder's id, not the never-inserted
-    ``finalizer_args.id``.
+    ``finalizer_args.id`` (the shared plan resolves it).
     """
     try:
         await conn.execute(
@@ -1303,7 +1241,7 @@ async def _create_atomic_batch_row(
             batch_row.queue,
             expected_size,
             batch_row.failure_threshold,
-            finalizer_row.id if finalizer_row is not None else batch_row.finalizer_job_id,
+            finalizer_job_id,
             batch_row.originating_actor,
         )
     except UniqueViolationError as exc:

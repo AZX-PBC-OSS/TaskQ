@@ -1725,8 +1725,9 @@ async def _enqueue_batch(
     # item before any SQL runs, so the first NUL-bearing item aborts the
     # whole batch with nothing written. item_jsonb_param /
     # item_tags_jsonb_param attach the per-item annotation (index, actor,
-    # field) at that raise, the same contract the client layer's
-    # _item_payload_error gives pydantic failures, instead of the bare
+    # field) at that raise, the same sanitized, index-annotated contract the
+    # shared ``validate_actor_payload(..., item_index=...)`` boundary gives
+    # pydantic failures, instead of the bare
     # ValueError(NUL_JSONB_ERROR) that named nothing. Admission semantics
     # ride the partition below: a defective item rejects the whole call
     # (all-or-nothing, caller-space index) before the cap check or INSERT

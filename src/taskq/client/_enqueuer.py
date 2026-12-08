@@ -38,7 +38,6 @@ import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_job_id
-from taskq._validation import validate_actor_payload
 from taskq.backend._protocol import (
     Backend,
     BatchRow,
@@ -56,12 +55,12 @@ from taskq.batch import MAX_BATCH_SIZE, BatchHandle, EnqueueItem
 from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._args import (
     UniqueForNoIdentityWarner,
+    apply_max_pending_overrides,
     build_batch_args,
     build_enqueue_args,
     build_extras_batch_row,
     build_finalizer_args,
     enqueue_span,
-    validate_idempotency,
 )
 from taskq.client._backpressure import read_backpressure
 from taskq.client._capacity import (
@@ -726,27 +725,13 @@ class SubJobEnqueuer:
                 f"items must contain at most {MAX_BATCH_SIZE} entries, got {len(items)}"
             )
 
-        # Match JobsClient's validate-all phase before either arm can resolve
-        # capacity, read batch membership, buffer, or write — through
-        # validate_actor_payload, so a malformed payload raises the same
-        # sanitized PayloadValidationError the client's batch raises; the
-        # raw pydantic error would carry the payload value into the message
-        # the consumer persists for the failed attempt.
-        for item in items:
-            validate_actor_payload(
-                item.actor_ref.payload_type, item.payload, actor=item.actor_ref.name
-            )
-            validate_idempotency(item.idempotency_key, item.idempotency_scope)
-        if finalizer is not None:
-            validate_actor_payload(
-                finalizer.actor_ref.payload_type,
-                finalizer.payload,
-                actor=finalizer.actor_ref.name,
-            )
-            validate_idempotency(finalizer.idempotency_key, finalizer.idempotency_scope)
-
         resolved_batch_id = batch_id if batch_id is not None else UUID(bytes=new_job_id().bytes)
 
+        # Payload and idempotency validation run inside the args build
+        # (build_batch_args / build_finalizer_args -> build_enqueue_args,
+        # which raises the sanitized PayloadValidationError). Each arm builds
+        # BEFORE any capacity or batch-membership read, so invalid input is
+        # refused with zero backend I/O and each payload validates once.
         if failure_policy is not None or finalizer is not None:
             return await self._enqueue_extras_batch(
                 items,
@@ -779,11 +764,13 @@ class SubJobEnqueuer:
         if conn is None and self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
-        args_list = await self._batch_args_for(items, resolved_batch_id, finalizer=finalizer)
+        parent_id = current_parent_id()
+        # Build every pure args value first: item and finalizer validation run
+        # inside the builders, so a malformed payload refuses before any
+        # capacity read or write — and each payload validates once.
+        args_list = build_batch_args(items, resolved_batch_id, parent_id=parent_id)
         finalizer_args = (
-            build_finalizer_args(finalizer, parent_id=current_parent_id())
-            if finalizer is not None
-            else None
+            build_finalizer_args(finalizer, parent_id=parent_id) if finalizer is not None else None
         )
         batch_row = build_extras_batch_row(
             batch_id=resolved_batch_id,
@@ -793,6 +780,9 @@ class SubJobEnqueuer:
             finalizer_args=finalizer_args,
             created_at=self._clock.now(),
         )
+        # Resolve the per-actor effective caps and the finalizer's strict
+        # verdict before the write, then stamp the caps on the built args.
+        args_list = await self._resolve_batch_caps(args_list, items, finalizer=finalizer)
         pending_batch = _PendingBatch(
             members=tuple(args_list),
             batch_row=batch_row,
@@ -882,7 +872,8 @@ class SubJobEnqueuer:
         conn, in_transaction = self._resolve_connection(connection)
 
         if conn is not None:
-            args_list = await self._batch_args_for(items, resolved_batch_id)
+            args_list = build_batch_args(items, resolved_batch_id, parent_id=current_parent_id())
+            args_list = await self._resolve_batch_caps(args_list, items)
 
             if in_transaction and self._backend.supports_transactional_simulation:
                 batch_handle = self._batch_handle_from_rows(
@@ -943,14 +934,18 @@ class SubJobEnqueuer:
         if self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
-        # The per-item writer below otherwise discovers an unknown queue only
-        # after earlier siblings have committed. Warm the shared snapshot and
-        # judge every member first, matching the other batch arms' preflight.
-        await self._capacity_cache.refresh()
-        for item in items:
-            self._capacity_cache.maybe_warn_unserved_queue(
-                item.actor_ref.queue, actor=item.actor_ref.name
-            )
+        # Build every pure args value before any backend read: a malformed
+        # payload refuses here, before the capacity snapshot's read, and each
+        # payload validates once (the single-pass contract the connection
+        # arms also keep).
+        args_list = build_batch_args(items, resolved_batch_id, parent_id=current_parent_id())
+
+        # Resolve the caps and judge every member's queue before the first
+        # write: the per-item writer below otherwise discovers an unknown
+        # queue only after earlier siblings have committed. This awaited
+        # resolution warms the shared snapshot once, matching the other batch
+        # arms' preflight, and stamps the effective caps onto the args.
+        args_list = await self._resolve_batch_caps(args_list, items)
 
         # The fallback's member writes are single enqueues: no membership
         # lock wraps them, so the bulk arms' terminal-batch refusal never
@@ -963,23 +958,10 @@ class SubJobEnqueuer:
 
         autonomous_handles: list[JobHandle[R]] = []
         failed_items: list[tuple[int, Exception]] = []
-        batch_id_str = str(resolved_batch_id)
-        for i, item in enumerate(items):
+        for i, (item, args) in enumerate(zip(items, args_list, strict=True)):
             try:
-                handle = await self.enqueue(
-                    item.actor_ref,
-                    item.payload,
-                    scheduled_at=item.scheduled_at,
-                    priority=item.priority,
-                    fairness_key=item.fairness_key,
-                    metadata=dict(item.metadata),
-                    idempotency_key=item.idempotency_key,
-                    idempotency_scope=item.idempotency_scope,
-                    identity_key=item.identity_key,
-                    _batch_id=batch_id_str,
-                    tags=list(item.tags) if item.tags else None,
-                    inherit_tags=False,
-                    start_to_close=item.start_to_close,
+                handle = await self._enqueue_built_args(
+                    args, result_adapter=item.actor_ref.result_adapter
                 )
                 autonomous_handles.append(handle)
             except Exception as exc:
@@ -999,20 +981,22 @@ class SubJobEnqueuer:
             finalizer_handle=None,
         )
 
-    async def _batch_args_for(
+    async def _resolve_batch_caps(
         self,
+        args_list: list[EnqueueArgs],
         items: Sequence[EnqueueItem[Any]],
-        resolved_batch_id: UUID,
         *,
         finalizer: EnqueueItem[Any] | None = None,
     ) -> list[EnqueueArgs]:
-        """Resolve the per-actor caps and build every item's args.
+        """Resolve the per-actor effective caps and judge the served queues.
 
-        The one path both batch arms take, so payload and idempotency
-        validation and the unserved-queue verdict cannot diverge between
-        them. The finalizer's actor gets the same verdict as the items':
-        its args write through the same arms, and the per-item loop never
-        sees them.
+        Both batch arms build their args first (so payload failures refuse
+        before any backend read) and call this next: one awaited resolution
+        per actor warms the shared capacity snapshot, the unserved-queue
+        verdict runs per actor, and :func:`apply_max_pending_overrides`
+        stamps the resolved caps onto the already-built args. The finalizer's
+        actor gets the same verdict as the items': its args write through the
+        same arms, and the per-item loop never sees them.
         """
         effective_mp: dict[str, int | None] = {}
         # Memoized by actor name (verdict per new name only): the
@@ -1035,11 +1019,48 @@ class SubJobEnqueuer:
             self._capacity_cache.maybe_warn_unserved_queue(
                 finalizer.actor_ref.queue, actor=finalizer.actor_ref.name
             )
-        return build_batch_args(
-            items,
-            resolved_batch_id,
-            max_pending_by_actor=effective_mp,
-            parent_id=current_parent_id(),
+        return apply_max_pending_overrides(args_list, effective_mp)
+
+    async def _enqueue_built_args[R: BaseModel | None](
+        self,
+        args: EnqueueArgs,
+        *,
+        result_adapter: TypeAdapter[R],
+    ) -> JobHandle[R]:
+        """Write one already-built member of an autonomous plain batch.
+
+        The plain-batch fallback builds every member's args once (the single
+        validation pass) and then writes each here. This is the per-member
+        work ``enqueue`` does — the producer span, its trace/span ids stamped
+        onto the args, the warn-once ``unique_for`` note, and the autonomous
+        write accounting — without a second build (and its second payload
+        validation).
+        """
+        with enqueue_span(
+            args.actor,
+            args.queue,
+            identity_key=args.identity_key if args.identity_key is not None else "",
+        ) as (span, extracted_trace_id, extracted_span_id):
+            args = replace(args, trace_id=extracted_trace_id, span_id=extracted_span_id)
+            if span.is_recording():
+                # Why the guard: on a non-recording span (no SDK, sampling)
+                # set_attribute discards the value, so the str() of the job
+                # id is paid per enqueue for nothing. Skipped, the exported
+                # spans are unchanged: a recording span still gets exactly
+                # this attribute.
+                span.set_attribute("messaging.message.id", str(args.id))
+            if args.unique_for is not None and args.identity_key is None:
+                self._unique_for_warner.maybe_warn(
+                    actor=args.actor, queue=args.queue, unique_for=args.unique_for
+                )
+            row = await self._backend.enqueue(args)
+            self._record_autonomous_enqueues(1)
+        return JobHandle(
+            row=row,
+            result_adapter=result_adapter,
+            was_existing=(row.id != args.id),
+            backend=self._backend,
+            client=None,
         )
 
     def _batch_handle_from_rows[R: BaseModel | None](

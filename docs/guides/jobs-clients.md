@@ -763,8 +763,9 @@ dispatched**. If you batch future-scheduled jobs with deadlines, size
   it names each refused actor, the refused item indices into `items`, and the
   admitted count. Retry only the refused items, or give items `idempotency_key`s
   so a whole-batch retry deduplicates. The atomic path (`failure_policy`/`finalizer`
-  set, no `connection`) keeps all-or-nothing: a cap violation rolls back the entire
-  single transaction and raises plain `MaxPendingExceededError` with nothing committed.
+  set, with or without a caller-owned `connection`) keeps all-or-nothing: a cap
+  violation rolls back the whole unit and raises plain `MaxPendingExceededError`
+  with nothing committed.
 - Idempotency-key collisions return the existing `JobHandle` with `was_existing=True`,
   same as single-item `enqueue()`.
 
@@ -979,15 +980,17 @@ batch = await client.enqueue_batch(
 
 ### Transactional enqueue
 
-When `failure_policy` or `finalizer` is set and no caller-owned `connection` is
-provided, the entire operation (batch row + all child jobs + finalizer) is
-inserted in a single transaction via `Backend.enqueue_batch_atomic`. If any
-insert fails, no rows are committed.
+When `failure_policy` or `finalizer` is set, the entire operation (batch row +
+all child jobs + finalizer) is inserted in a single atomic unit via
+`Backend.enqueue_batch_atomic`, on every connection mode. With no `connection`
+the backend owns the transaction; with a caller-owned `connection` the unit
+joins that transaction as a nested `SAVEPOINT` (PostgreSQL), so a refusal rolls
+back only this call's rows and leaves the caller's outer transaction usable. If
+any insert fails, none of this call's rows are committed.
 
-When a `connection` is provided, every write uses that connection and the caller controls
-the transaction boundary. A sized call writes the finalizer, then the batch row, then the members;
-a streaming call writes the finalizer and member chunks before creating the batch row with the
-final member count.
+A sized call writes the finalizer, then the batch row, then the members; a
+streaming call writes the member chunks, then the finalizer, then the batch row
+with the final member count (see [`enqueue_batch_streaming()`](#enqueue_batch_streaming)).
 
 ### Finalizer is NOT stamped with `batch_id`
 
@@ -1085,19 +1088,29 @@ async def enqueue_from_generator(client: JobsClient, doc_ids: Iterable[str]) -> 
 | `items` | `Iterable[EnqueueItem[R]]` | required | Lazy iterable of items. Must not be empty. |
 | `batch_id` | `UUID \| None` | auto-generated UUIDv7 | Shared identifier for all jobs. |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned connection (raw or pool-acquired) for transactional enqueue. |
-| `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
-| `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it (with no `connection`) flips the call to the atomic path**: the whole stream commits in one transaction, nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
+| `failure_policy` | `BatchFailurePolicy \| None` | `None` | Failure policy for the batch. **Setting it flips the call to the atomic path on every connection mode**: the whole stream commits in one unit (a nested `SAVEPOINT` on a caller-owned connection), nothing lands until the iterable drains — chunk-by-chunk incremental commits are gone. |
+| `finalizer` | `EnqueueItem[Any] \| None` | `None` | Finalizer job to enqueue alongside the batch. **Setting it flips the call to the atomic path on every connection mode**: the whole stream commits in one unit (a nested `SAVEPOINT` on a caller-owned connection), nothing lands until the iterable drains — the eager handoff the streaming API was chosen for is silently undone. |
 | `chunk_size` | `int` | `1000` | Items per INSERT (1-1000). |
 
-When `failure_policy` or `finalizer` is set and `connection` is `None`, the
-entire operation is delegated to `Backend.enqueue_batch_atomic` for
-single-transaction atomicity. Otherwise, chunks are inserted via
-`Backend.enqueue_batch`: with a caller-supplied connection all chunks share
-that connection's open transaction (one transaction aggregate; the caller
-owns the boundary); with **no connection each chunk is its own pool
-transaction**, so progress commits incrementally, chunk by chunk.
+When `failure_policy` or `finalizer` is set, the entire operation is delegated
+to `Backend.enqueue_batch_atomic` on every connection mode: with no connection
+the backend owns the transaction, and with a caller-owned connection the writes
+join it as a nested `SAVEPOINT`, so a refusal rolls back only this call's rows.
+The atomic arm resolves each actor's `max_pending` limit once at call entry from
+the capacity snapshot (live `pending + scheduled` counts are still enforced per
+chunk by the backend); plain streams without extras keep per-chunk limit
+resolution. Otherwise, chunks are inserted via `Backend.enqueue_batch`: with a
+caller-supplied connection all chunks share that connection's open transaction
+(one transaction aggregate; the caller owns the boundary); with **no connection
+each chunk is its own pool transaction**, so progress commits incrementally,
+chunk by chunk.
 
-**No-connection failure surface:** when chunk *N* fails (cap refusal,
+A streaming managed batch writes its `batches` row last (its final size is only
+known once the iterable drains), so a member that reaches a terminal state
+before the row exists is not counted toward `failure_policy`. A sized
+`enqueue_batch()` writes the row first and is unaffected.
+
+**Plain-batch no-connection failure surface:** when chunk *N* fails (cap refusal,
 payload validation, a driver error), chunks `1..N-1` (plus the refusing
 chunk's within-cap actors, under the per-actor `max_pending` partition)
 are already durably committed, nothing is returned (the `BatchHandle` is

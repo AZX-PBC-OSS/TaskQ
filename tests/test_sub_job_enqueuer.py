@@ -3,6 +3,7 @@
 Pure-Python tests against the in-memory backend. No PG required.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -19,7 +20,12 @@ from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import SubJobEnqueuer, replay_pending_operations
 from taskq.client._handle import JobHandle
-from taskq.exceptions import PartialBatchError, PayloadValidationError, SubEnqueueError
+from taskq.exceptions import (
+    MaxPendingExceededError,
+    PartialBatchError,
+    PayloadValidationError,
+    SubEnqueueError,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -858,6 +864,18 @@ def _written_ids(batch: BatchHandle[_Result]) -> set[object]:
     return {handle.job_id for handle in batch.job_handles}
 
 
+def _force_terminal(backend: InMemoryBackend, job_id: object) -> None:
+    """Whitebox: move a stored row to a successful terminal state.
+
+    Lets a deferred dedup hit land on a TERMINAL holder, the distinction
+    ``JobHandle.deduplicated_onto_terminal`` reports after flush/replay.
+    """
+    row = backend._jobs[job_id]  # pyright: ignore[reportPrivateUsage]  # Why: test-only forced terminal transition; the runner's own terminal write requires a claimed attempt.
+    backend._jobs[job_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same forced transition.
+        row, status="succeeded", finished_at=backend._clock.now()
+    )
+
+
 async def test_enqueue_batch_extras_autonomous_writes_row_members_and_finalizer() -> None:
     """The autonomous arm writes the batch row, its members and the
     finalizer as one unit and returns them as a ``BatchHandle``."""
@@ -956,6 +974,65 @@ async def test_enqueue_batch_extras_on_a_caller_connection_writes_the_whole_unit
     assert enqueuer.drain_for_re_enqueue() == []
 
 
+async def test_enqueue_batch_caller_connection_cap_refusal_is_atomic() -> None:
+    """A caller-connection managed batch refuses as one atomic unit: a cap
+    violation raises plain ``MaxPendingExceededError`` with zero residue (no
+    orphan finalizer, no ``batches`` row, no member past the seed), matching
+    the client's managed-batch contract on the same backend and connection."""
+    from taskq.backend._protocol import JobFilter
+    from taskq.testing.jobs import make_enqueue_args
+
+    backend = _make_backend()
+    member = _make_actor_ref(name="caller_conn_capped_member", max_pending=1)
+    finalizer = _make_actor_ref(name="caller_conn_finalizer")
+    # Fill the member actor's single pending slot.
+    await backend.enqueue(make_enqueue_args(actor=member.name, queue=member.queue))
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member, "a"), _item(member, "b")],
+            batch_id=batch_id,
+            connection=_StubConn(),  # type: ignore[arg-type]  # Why: the in-memory backend takes any connection stand-in
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(actor_ref=finalizer, payload=_Payload(value="fin")),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert list(await backend.list_jobs(JobFilter(actor=finalizer.name))) == []
+    assert len(list(await backend.list_jobs(JobFilter(actor=member.name)))) == 1
+
+
+async def test_enqueue_batch_enforces_a_stored_member_cap_override() -> None:
+    """A stored operator ``max_pending`` on a LITERAL-less member actor is
+    resolved by ``_resolve_batch_caps`` and stamped onto the built args, so
+    the managed sub-job batch enforces it instead of silently over-admitting
+    (the backend's cap groups skip actors carrying no cap)."""
+    from taskq.backend._protocol import JobFilter
+    from taskq.testing.jobs import make_enqueue_args
+
+    backend = _make_backend()
+    member = _make_actor_ref(name="subjob_stored_cap_member")  # no literal cap
+    backend.register_actor_config(actor=member.name, max_pending=1)
+    # Fill the actor's single pending slot.
+    await backend.enqueue(make_enqueue_args(actor=member.name, queue=member.queue))
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    batch_id = new_uuid()
+
+    with pytest.raises(MaxPendingExceededError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(member, "a"), _item(member, "b")],
+            batch_id=batch_id,
+            failure_policy=AbortBatchAfter(1),
+        )
+
+    assert type(exc_info.value) is MaxPendingExceededError
+    assert await backend.get_batch(batch_id) is None
+    assert len(list(await backend.list_jobs(JobFilter(actor=member.name)))) == 1
+
+
 async def test_enqueue_batch_extras_in_a_simulated_transaction_defers_the_unit() -> None:
     """On a transaction-simulating backend the batch is buffered, not
     written, and the handles the actor receives are the ids it will write."""
@@ -985,12 +1062,16 @@ async def test_enqueue_batch_extras_in_a_simulated_transaction_defers_the_unit()
     assert enqueuer.pending_count == 0
 
 
+@pytest.mark.parametrize("holder_status", ["pending", "succeeded"])
 @pytest.mark.parametrize("deduped_job", ["member", "finalizer"])
 async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
     deduped_job: Literal["member", "finalizer"],
+    holder_status: Literal["pending", "succeeded"],
 ) -> None:
     """A deferred idempotency hit returns the stored job's handle, not a
-    synthetic id that no row will carry after the successful flush."""
+    synthetic id that no row will carry after the successful flush, and the
+    handle reports whether the hit landed on a TERMINAL holder
+    (``deduplicated_onto_terminal``)."""
     backend = _make_backend()
     ref = _make_actor_ref()
     finalizer_ref = _make_actor_ref(name="batch_finalizer")
@@ -999,6 +1080,8 @@ async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
     holder = await autonomous.enqueue(
         holder_ref, _Payload(value="holder"), idempotency_key="shared"
     )
+    if holder_status == "succeeded":
+        _force_terminal(backend, holder.job_id)
     enqueuer = _make_enqueuer(
         loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
     )
@@ -1029,9 +1112,11 @@ async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
 
     assert handle.job_id == holder.job_id
     assert handle.was_existing is True
+    assert handle.deduplicated_onto_terminal is (holder_status == "succeeded")
     assert await backend.get(handle.job_id) is not None
 
 
+@pytest.mark.parametrize("holder_status", ["pending", "succeeded"])
 @pytest.mark.parametrize("lifecycle", ["flush", "replay"], ids=["flush", "rollback_replay"])
 @pytest.mark.parametrize(
     "shape",
@@ -1041,11 +1126,15 @@ async def test_buffered_managed_batch_dedup_handles_reference_the_existing_job(
 async def test_deferred_dedup_handles_reference_the_existing_job(
     lifecycle: Literal["flush", "replay"],
     shape: Literal["scalar", "plain_batch", "managed_batch"],
+    holder_status: Literal["pending", "succeeded"],
 ) -> None:
     """Every deferred write reconciles its returned handle on an idempotency hit.
 
     A real-transaction replay can dedup onto a producer that commits after the
     actor savepoint rolls back, not only onto a row that existed at call time.
+    When the holder is already terminal, the handle reports
+    ``deduplicated_onto_terminal`` so the caller can tell "already done" from
+    "deduped while still pending".
     """
     backend = (
         _make_backend()
@@ -1060,6 +1149,8 @@ async def test_deferred_dedup_handles_reference_the_existing_job(
     holder: JobHandle[_Result] | None = None
     if lifecycle == "flush":
         holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+        if holder_status == "succeeded":
+            _force_terminal(backend, holder.job_id)
 
     if shape == "scalar":
         handle = await enqueuer.enqueue(ref, _Payload(value="retry"), idempotency_key="shared")
@@ -1083,6 +1174,8 @@ async def test_deferred_dedup_handles_reference_the_existing_job(
         backend._batches.clear()
         backend._idempotency_index.clear()
         holder = await autonomous.enqueue(ref, _Payload(value="holder"), idempotency_key="shared")
+        if holder_status == "succeeded":
+            _force_terminal(backend, holder.job_id)
         assert await replay_pending_operations(backend, enqueuer.drain_for_re_enqueue()) == []
     else:
         await enqueuer.flush_buffer()
@@ -1090,6 +1183,7 @@ async def test_deferred_dedup_handles_reference_the_existing_job(
     assert holder is not None
     assert handle.job_id == holder.job_id
     assert handle.was_existing is True
+    assert handle.deduplicated_onto_terminal is (holder_status == "succeeded")
     assert await backend.get(handle.job_id) is not None
 
 
@@ -1304,6 +1398,32 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
     assert enqueuer.pending_count == 0
     assert backend._jobs == {}
     assert backend._batches == {}
+
+
+async def test_scalar_enqueue_rejects_invalid_payload_with_sanitized_error() -> None:
+    """Scalar ``SubJobEnqueuer.enqueue`` raises sanitized ``PayloadValidationError``
+    rather than raw pydantic ``ValidationError``, keeping rejected input values out
+    of error messages persisted by the worker."""
+
+    class _ForeignSecretPayload(BaseModel):
+        secret: str
+
+    canary = "canary-scalar-subjob-secret"
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with pytest.raises(PayloadValidationError, match=f"actor {ref.name!r}") as exc_info:
+        await enqueuer.enqueue(ref, _ForeignSecretPayload(secret=canary))  # type: ignore[arg-type]  # Why: mismatched payload model exercises the validation boundary
+
+    assert canary not in str(exc_info.value)
+    assert "input_value" not in str(exc_info.value)
+    assert exc_info.value.validation_errors
+    for entry in exc_info.value.validation_errors:
+        assert "input" not in entry
+        assert "url" not in entry
+        assert canary not in str(entry)
+    assert backend._jobs == {}
 
 
 @pytest.mark.parametrize(

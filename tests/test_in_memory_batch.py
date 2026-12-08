@@ -816,7 +816,9 @@ class TestInMemoryEnqueueBatchAtomicAdmissionParity:
         )
 
         assert len(rows) == 3
-        assert len({row.id for row in rows}) == 1, "one row per item, all aliasing the writer"
+        assert len({row.id for row in rows}) == 1, (
+            "one stored row id shared by every returned row (all dedup hits alias the writer)"
+        )
         assert len(backend._jobs) == 1
 
     async def test_unique_for_item_still_writes(self) -> None:
