@@ -396,6 +396,8 @@ ORDER BY state_change;
 SELECT pg_terminate_backend(<holder_pid>);
 ```
 
+- **Expected PostgreSQL `WARNING: you don't own a lock of type ExclusiveLock` on advisory unlock:** TaskQ releases session-level advisory locks (migrations and the leader `prune` / `archive_expiry` sweeps) by draining reentrant holds until `pg_advisory_unlock(...)` returns `false`, proving the session's hold count reached zero. Because PostgreSQL emits server-side `WARNING: you don't own a lock of type ExclusiveLock` whenever `pg_advisory_unlock` returns `false`, this server log line is expected on every clean release and is **not** a lock fault. Alert on TaskQ's structured failure events (`migration-advisory-unlock-failed`, `advisory-unlock-unconfirmed`, `advisory-unlock-drain-exhausted`) rather than on that PostgreSQL warning.
+
 ---
 
 ## 7. Heartbeat failures

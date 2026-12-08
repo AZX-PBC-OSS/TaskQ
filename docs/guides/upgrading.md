@@ -198,10 +198,9 @@ protections:
   index on the target table is logged (`migration-dropping-invalid-index`) and
   dropped before rebuilding, and a same-named index on a different table or
   non-index relation fails loudly before dropping anything. After the build
-  completes, the runner acquires `SHARE UPDATE EXCLUSIVE` on the target table,
-  verifies `indisvalid AND indisready AND indislive` (raising
-  `InvalidIndexAfterMigrationError` if not), and records `schema_migrations`
-  atomically in the same transaction. Operators can monitor long builds via
+  completes, the runner verifies `indisvalid AND indisready AND indislive` in a
+  fresh catalog read (raising `InvalidIndexAfterMigrationError` if not) and
+  records `schema_migrations` in the same transaction. Operators can monitor long builds via
   `pg_stat_progress_create_index` alongside the runner's structured log events
   (`taskq migrate up` configures structured logging on stderr at
   `TASKQ_LOG_LEVEL`, default `INFO`, emitting

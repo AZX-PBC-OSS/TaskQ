@@ -97,6 +97,57 @@ import structlog
 
 from taskq._advisory import release_session_advisory_lock_bounded
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+from taskq._migrate_concurrent import (
+    ConcurrentBlockReason as _ConcurrentBlockReason,
+)
+from taskq._migrate_concurrent import (
+    ConcurrentIndexCreate as _ConcurrentIndexCreate,
+)
+from taskq._migrate_concurrent import (
+    HypertableConcurrentIndexError,
+    InvalidIndexAfterMigrationError,
+    MigrationLockTimeoutError,
+    split_statements,
+)
+from taskq._migrate_concurrent import (
+    attach_failure_context as _attach_failure_context,
+)
+from taskq._migrate_concurrent import (
+    conn_backend_pid as _conn_backend_pid,
+)
+from taskq._migrate_concurrent import (
+    detect_index_parent_concurrent_block_reason as _detect_index_parent_concurrent_block_reason,
+)
+from taskq._migrate_concurrent import (
+    detect_table_concurrent_block_reason as _detect_table_concurrent_block_reason,
+)
+from taskq._migrate_concurrent import (
+    execute_concurrent_statement as _execute_concurrent_statement,
+)
+from taskq._migrate_concurrent import (
+    get_failure_context as _get_failure_context,
+)
+from taskq._migrate_concurrent import (
+    lock_bounded_transaction as _lock_bounded_transaction,
+)
+from taskq._migrate_concurrent import (
+    parse_concurrent_index_statement as _parse_concurrent_index_statement,
+)
+from taskq._migrate_concurrent import (
+    preflight_concurrent_index_create as _preflight_concurrent_index_create,
+)
+from taskq._migrate_concurrent import (
+    reject_transaction_control as _reject_transaction_control,
+)
+from taskq._migrate_concurrent import (
+    strip_concurrently as _strip_concurrently,
+)
+from taskq._migrate_concurrent import (
+    validate_no_transaction_index_statements as _validate_no_transaction_index_statements,
+)
+from taskq._migrate_concurrent import (
+    verify_index_valid_in_transaction as _verify_index_valid_in_transaction,
+)
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
     probe_pg_capabilities,
@@ -159,10 +210,6 @@ _NO_TRANSACTION_DIRECTIVE_RE = re.compile(r"--\s*taskq:no-transaction\b", re.IGN
 _HYPERTABLE_FALLBACK_BLOCKING_RE = re.compile(
     r"--\s*taskq:hypertable-fallback=blocking\b", re.IGNORECASE
 )
-
-_DOLLAR_TAG_RE = re.compile(
-    r"\$[^\W\d][\w]*\$|\$\$"
-)  # tags follow identifier rules (Unicode-aware, no digits first)
 
 
 def _parse_header_directives(sql_template: str, filename: str) -> tuple[bool, bool]:
@@ -257,136 +304,6 @@ class Migration:
 #: build) is never interrupted by ``lock_timeout``. Override per call with
 #: ``apply_pending(..., ddl_lock_timeout=...)``; ``0`` waits indefinitely.
 DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT: float = 30.0
-
-
-class MigrationLockTimeoutError(RuntimeError):
-    """A migration run's DDL waited ``ddl_lock_timeout`` for a table lock and
-    gave up.
-
-    ``migration`` is the migration whose DDL timed out, or ``None`` when the
-    wait was the runner's own upgrade of the ``schema_migrations`` ledger.
-    ``rolled_back`` is ``True`` for transactional migrations, downgraded
-    transactional blocking fallbacks, and the ledger upgrade, and ``False``
-    for autocommit ``-- taskq:no-transaction`` statements (prior statements or
-    an ``INVALID`` index may remain, and re-running is safe and self-healing).
-    ``prior_preflight_drop_committed`` is ``True`` only when a downgraded
-    transactional fallback rolled back after an earlier preflight transaction
-    had already committed dropping pre-existing ``INVALID`` index debris.
-    Raised in place of the driver's ``LockNotAvailableError`` (kept as the
-    cause) so the report names what waited, the bound that expired, and the
-    remedy rather than the bare ``canceling statement due to lock timeout``.
-    """
-
-    def __init__(
-        self,
-        migration: Migration | None,
-        timeout: float,
-        *,
-        rolled_back: bool = True,
-        prior_preflight_drop_committed: bool = False,
-    ) -> None:
-        self.migration = migration
-        self.timeout = timeout
-        self.rolled_back = rolled_back
-        self.prior_preflight_drop_committed = prior_preflight_drop_committed
-        if migration is not None:
-            subject = f"migration {migration.filename}"
-            what = "a lock on a table it alters"
-            if rolled_back and prior_preflight_drop_committed:
-                outcome = (
-                    "The downgraded transactional build rolled back and the migration was "
-                    "NOT recorded in the ledger, though an earlier preflight transaction "
-                    "already dropped the pre-existing INVALID index debris. Re-running is "
-                    "safe and self-healing."
-                )
-            elif rolled_back:
-                outcome = "The migration rolled back and nothing was applied."
-            else:
-                outcome = (
-                    "It ran WITHOUT a transaction (-- taskq:no-transaction), so it did "
-                    "NOT roll back: prior statements or an INVALID index may remain, "
-                    "and the migration was NOT recorded in the ledger. Re-running is "
-                    "safe and self-healing."
-                )
-        else:
-            subject = "the schema_migrations ledger upgrade"
-            what = "a lock on the ledger table"
-            outcome = "It rolled back; no migration was applied or recorded."
-        super().__init__(
-            f"{subject} waited {timeout}s for {what} and gave up (ddl_lock_timeout): "
-            "another session holds a conflicting lock on it, a long-running or "
-            "idle-in-transaction connection, pg_dump, or an admin query. "
-            f"{outcome} Find the holder in pg_stat_activity / pg_locks and end it or "
-            "wait for it, then re-run; to wait longer, raise ddl_lock_timeout "
-            "(apply_pending / apply_pending_locked), 0 waits indefinitely, at the cost "
-            "of parking every statement on the table behind the queued DDL."
-        )
-
-
-class InvalidIndexAfterMigrationError(RuntimeError):
-    """A concurrent index migration completed its SQL statements, but the
-    target index was missing or not valid/ready/live in ``pg_index`` during
-    atomic post-flight verification.
-
-    The ledger transaction rolls back so the migration is NOT recorded in
-    ``schema_migrations``; re-running drops the invalid debris and rebuilds.
-    """
-
-    def __init__(self, migration: Migration, *, schema: str, index_name: str) -> None:
-        self.migration = migration
-        self.schema = schema
-        self.index_name = index_name
-        super().__init__(
-            f"migration {migration.filename} finished without leaving a valid index "
-            f'"{schema}"."{index_name}" (pg_index requires indisvalid, indisready, '
-            "and indislive). The migration was NOT recorded in schema_migrations; "
-            "re-running will drop any invalid index debris and rebuild it."
-        )
-
-
-class HypertableConcurrentIndexError(RuntimeError):
-    """A non-transactional ``CONCURRENTLY`` index migration targeted a
-    TimescaleDB hypertable or native PostgreSQL partitioned table without
-    opting into the blocking fallback directive.
-
-    PostgreSQL and TimescaleDB reject ``CREATE/DROP INDEX CONCURRENTLY`` on
-    partitioned tables and hypertables. Add
-    ``-- taskq:hypertable-fallback=blocking`` in the migration's leading
-    comment block to allow a lock-bounded transactional fallback on those
-    tables while preserving true ``CONCURRENTLY`` on regular tables.
-    """
-
-    def __init__(
-        self,
-        migration: Migration,
-        *,
-        schema: str,
-        table_name: str,
-        index_name: str,
-        reason: str,
-    ) -> None:
-        self.migration = migration
-        self.schema = schema
-        self.table_name = table_name
-        self.index_name = index_name
-        self.reason = reason
-        self.__dict__["taskq_guard_rejection"] = True
-        self.__dict__["taskq_guard_action"] = (
-            "Action: add `-- taskq:hypertable-fallback=blocking` to the migration "
-            "file's leading comment block and re-run `taskq migrate up`."
-        )
-        table_kind = (
-            "TimescaleDB hypertable" if reason == "timescaledb_hypertable" else "partitioned table"
-        )
-        super().__init__(
-            f"migration {migration.filename} cannot run CONCURRENTLY index DDL "
-            f'for "{schema}"."{index_name}" on {table_kind} "{schema}"."{table_name}": '
-            "PostgreSQL and TimescaleDB forbid CONCURRENTLY on hypertables and "
-            "partitioned tables. Add `-- taskq:hypertable-fallback=blocking` to the "
-            "migration's leading comment block to allow a lock-bounded plain index "
-            "fallback on hypertables/partitioned tables while keeping CONCURRENTLY "
-            "on regular tables."
-        )
 
 
 class MigrationConnectionError(RuntimeError):
@@ -497,25 +414,6 @@ def _validate_timeout_bound(value: float, name: str) -> None:
         )
 
 
-@contextlib.asynccontextmanager
-async def _lock_bounded_transaction(
-    conn: asyncpg.Connection, ddl_lock_timeout: float
-) -> AsyncGenerator[None]:
-    """One transaction whose lock waits are bounded by ``ddl_lock_timeout``.
-
-    ``SET LOCAL`` scopes the bound to this transaction, so the session's
-    own ``lock_timeout`` (reset to unlimited by
-    :func:`migration_advisory_lock` for the no-transaction files) is
-    untouched. ``0`` is stated explicitly (``SET LOCAL lock_timeout = 0``):
-    skipping the SET would let a session-level ``lock_timeout`` (a role
-    default, a DSN options clause) bound the wait after all, silently
-    inverting 0's documented "wait indefinitely".
-    """
-    async with conn.transaction():
-        await conn.execute(f"SET LOCAL lock_timeout = {int(ddl_lock_timeout * 1000)}")
-        yield
-
-
 def _refuse_duplicate_ledger_keys(migrations: list[Migration]) -> None:
     """Refuse a bundled set in which two files map to one ledger identity.
 
@@ -597,663 +495,6 @@ def render(template: str, schema: str) -> str:
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
     return template.format(schema=schema)
-
-
-def split_statements(sql: str) -> list[str]:
-    """Split a SQL script into individual statements, without their ``;``.
-
-    Non-transactional migrations are executed statement by statement: a
-    multi-statement string sent through Postgres' simple query protocol runs
-    as one implicit transaction, which would defeat the point (``CREATE
-    INDEX CONCURRENTLY`` would still be "inside a transaction block").
-
-    Splitting understands single-quoted strings (including ``E'...'``
-    backslash escapes and ``''`` doubling), ``"..."``-quoted identifiers,
-    ``--`` line comments, nested ``/* ... */`` block comments, and
-    dollar-quoted bodies (``$$...$$`` / ``$tag$...$tag$``). Leading comments
-    stay attached to the statement that follows them; comment-only chunks
-    are dropped. Unterminated constructs yield one trailing chunk, leaving
-    the syntax error to Postgres, same as executing the file whole.
-    """
-    statements: list[str] = []
-    buf: list[str] = []
-    has_content = False  # any non-comment, non-whitespace char in the chunk
-    i = 0
-    n = len(sql)
-    state = "normal"
-    backslash_escapes = False  # inside E'...' strings only
-    block_depth = 0
-    dollar_tag = ""
-
-    def flush() -> None:
-        nonlocal buf, has_content
-        chunk = "".join(buf).strip()
-        if has_content:
-            statements.append(chunk)
-        buf = []
-        has_content = False
-
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-
-        if state == "normal":
-            if ch == "'":
-                # E'...' (E directly before the quote, not part of a longer
-                # identifier) uses backslash escapes; plain '...' does not
-                # (standard_conforming_strings=on).
-                backslash_escapes = buf[-1:] in (["e"], ["E"]) and (
-                    len(buf) < 2 or not (buf[-2].isalnum() or buf[-2] in "_$")
-                )
-                state = "squote"
-                has_content = True
-                buf.append(ch)
-                i += 1
-            elif ch == '"':
-                state = "dquote"
-                has_content = True
-                buf.append(ch)
-                i += 1
-            elif ch == "-" and nxt == "-":
-                state = "line_comment"
-                buf.append(ch)
-                buf.append(nxt)
-                i += 2
-            elif ch == "/" and nxt == "*":
-                state = "block_comment"
-                block_depth = 1
-                buf.append(ch)
-                buf.append(nxt)
-                i += 2
-            elif (
-                ch == "$"
-                # A dollar-quote tag cannot immediately follow an identifier
-                # char, ``a$b$c`` is a legal identifier, not a quoted body
-                # (same rule as the E'...' detection above). buf holds
-                # everything since the last flush; empty buf (right after a
-                # ``;``) means no previous char, so the branch stays allowed.
-                # Why: isalnum() approximates PG's identifier-char rule (any
-                # char >= 0x80 counts as an identifier char there), close
-                # enough for a splitter, and consistent with the E'...' gate.
-                and not (buf and (buf[-1].isalnum() or buf[-1] in "_$"))
-                and (m := _DOLLAR_TAG_RE.match(sql, i)) is not None
-            ):
-                state = "dollar"
-                dollar_tag = m.group(0)
-                has_content = True
-                buf.append(dollar_tag)
-                i = m.end()
-            elif ch == ";":
-                flush()
-                i += 1
-            else:
-                if not ch.isspace():
-                    has_content = True
-                buf.append(ch)
-                i += 1
-        elif state == "squote":
-            buf.append(ch)
-            if backslash_escapes and ch == "\\" and i + 1 < n:
-                buf.append(sql[i + 1])
-                i += 2
-            elif ch == "'":
-                if nxt == "'":  # '' escape inside the string
-                    buf.append(nxt)
-                    i += 2
-                else:
-                    state = "normal"
-                    i += 1
-            else:
-                i += 1
-        elif state == "dquote":
-            buf.append(ch)
-            if ch == '"':
-                if nxt == '"':  # "" escape inside the identifier
-                    buf.append(nxt)
-                    i += 2
-                else:
-                    state = "normal"
-                    i += 1
-            else:
-                i += 1
-        elif state == "line_comment":
-            buf.append(ch)
-            if ch == "\n" or ch == "\r":  # Postgres ends -- comments at cr too (cr-only files)
-                state = "normal"
-            i += 1
-        elif state == "block_comment":
-            if ch == "/" and nxt == "*":
-                block_depth += 1
-                buf.append(ch)
-                buf.append(nxt)
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                buf.append(ch)
-                buf.append(nxt)
-                i += 2
-                if block_depth == 0:
-                    state = "normal"
-            else:
-                buf.append(ch)
-                i += 1
-        else:  # dollar-quoted body: verbatim until the matching closing tag
-            if ch == "$" and sql.startswith(dollar_tag, i):
-                buf.append(dollar_tag)
-                i += len(dollar_tag)
-                state = "normal"
-            else:
-                buf.append(ch)
-                i += 1
-
-    flush()
-    return statements
-
-
-def _skip_sql_trivia(sql: str, i: int) -> int:
-    """Advance past whitespace and comments (``--`` line, nested ``/* */``).
-
-    Comments are valid trivia here because Postgres treats them as
-    whitespace when scanning keywords, ``SET /* x */ LOCAL`` is the same
-    statement to the server as ``SET LOCAL``, and block comments NEST, which
-    no single regex can skip. The guard must therefore skip exactly what the
-    server skips, or comment-wrapped forms slide past as silent no-ops.
-    """
-    n = len(sql)
-    while i < n:
-        if sql[i].isspace():
-            i += 1
-        elif sql.startswith("--", i):
-            # Postgres ends -- comments at cr too (cr-only files).
-            end = i + 2
-            while end < n and sql[end] not in "\r\n":
-                end += 1
-            i = end
-        elif sql.startswith("/*", i):
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if sql.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif sql.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            # An unterminated block comment consumes the rest of the
-            # statement; the word read after it finds nothing and the guard
-            # defers to Postgres' own syntax error, same as split_statements.
-        else:
-            break
-    return i
-
-
-def _quote_ident(ident: str) -> str:
-    """Double-quote a PostgreSQL identifier, escaping embedded double quotes."""
-    return '"' + ident.replace('"', '""') + '"'
-
-
-def _read_sql_word(sql: str, i: int) -> tuple[str, int]:
-    """Read one keyword-shaped word (identifier chars) starting at ``i``,
-    lowercased, plus the index just past it."""
-    start = i
-    n = len(sql)
-    while i < n and (sql[i].isalnum() or sql[i] in "_$"):
-        i += 1
-    return sql[start:i].lower(), i
-
-
-def _read_sql_ident(sql: str, i: int) -> tuple[str | None, int]:
-    """Read one PostgreSQL identifier starting at ``i``.
-
-    Double-quoted identifiers preserve case and unescape ``""`` to ``"``;
-    unquoted identifiers fold to lowercase to match PostgreSQL's catalog
-    representation. Returns ``(None, i)`` when no valid identifier starts at
-    ``i`` (or when a quoted identifier is empty or unterminated).
-    """
-    n = len(sql)
-    if i >= n:
-        return None, i
-    if sql[i] == '"':
-        chars: list[str] = []
-        j = i + 1
-        while j < n:
-            ch = sql[j]
-            if ch == '"':
-                if j + 1 < n and sql[j + 1] == '"':
-                    chars.append('"')
-                    j += 2
-                    continue
-                ident = "".join(chars)
-                if not ident:
-                    return None, i
-                return ident, j + 1
-            chars.append(ch)
-            j += 1
-        return None, i
-    if not (sql[i].isalpha() or sql[i] == "_"):
-        return None, i
-    j = i + 1
-    while j < n and (sql[j].isalnum() or sql[j] in "_$"):
-        j += 1
-    return sql[i:j].lower(), j
-
-
-def _read_qualified_ident(sql: str, i: int) -> tuple[str | None, str | None, int]:
-    """Read an unqualified (``name``) or schema-qualified (``schema.name``)
-    PostgreSQL identifier starting at ``i``.
-
-    Returns ``(schema, name, next_index)`` where ``schema`` is ``None`` for an
-    unqualified name, or ``(None, None, i)`` when parsing fails.
-    """
-    first, j = _read_sql_ident(sql, i)
-    if first is None:
-        return None, None, i
-    k = _skip_sql_trivia(sql, j)
-    if k < len(sql) and sql[k] == ".":
-        k = _skip_sql_trivia(sql, k + 1)
-        second, m = _read_sql_ident(sql, k)
-        if second is None:
-            return None, None, i
-        return first, second, m
-    return None, first, j
-
-
-def _strip_concurrently(statement: str) -> str:
-    """Remove ``CONCURRENTLY`` from a leading ``CREATE [UNIQUE] INDEX`` or
-    ``DROP INDEX`` statement, leaving comments and string literals intact.
-
-    Used by transactional scratch rebuilds (``disable_hypertables``), private
-    empty template builds (``_plain_concurrent_indexes``), and opted-in
-    hypertable/partitioned blocking fallbacks. Non-index statements are
-    returned unchanged.
-    """
-    i = _skip_sql_trivia(statement, 0)
-    first, j = _read_sql_word(statement, i)
-    if first == "create":
-        k = _skip_sql_trivia(statement, j)
-        word, k2 = _read_sql_word(statement, k)
-        if word == "unique":
-            k = _skip_sql_trivia(statement, k2)
-            word, k2 = _read_sql_word(statement, k)
-        if word != "index":
-            return statement
-        after_index = k2
-    elif first == "drop":
-        k = _skip_sql_trivia(statement, j)
-        word, k2 = _read_sql_word(statement, k)
-        if word != "index":
-            return statement
-        after_index = k2
-    else:
-        return statement
-
-    conc_start = _skip_sql_trivia(statement, after_index)
-    conc_word, conc_end = _read_sql_word(statement, conc_start)
-    if conc_word != "concurrently":
-        return statement
-    if after_index < conc_start and statement[after_index:conc_start].isspace():
-        return statement[:after_index] + statement[conc_end:]
-    return statement[:conc_start] + statement[conc_end:]
-
-
-@dataclass(frozen=True, slots=True)
-class _ConcurrentIndexCreate:
-    """Parsed header of a ``CREATE [UNIQUE] INDEX CONCURRENTLY`` statement."""
-
-    index_name: str
-    table_schema: str
-    table_name: str
-
-
-@dataclass(frozen=True, slots=True)
-class _ConcurrentIndexDrop:
-    """Parsed header of a ``DROP INDEX CONCURRENTLY`` statement."""
-
-    targets: tuple[tuple[str, str], ...]
-    has_if_exists: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _NoTransactionIndexPlan:
-    """Validated concurrent-index execution plan for one no-transaction migration."""
-
-    create: _ConcurrentIndexCreate | None
-    drops: tuple[_ConcurrentIndexDrop, ...]
-    has_concurrently: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _PreflightResult:
-    """Outcome of :func:`_preflight_concurrent_index_create`."""
-
-    dropped_invalid: bool = False
-
-
-def _guard_error(message: str, *, action: str | None = None) -> ValueError:
-    """Build a pre-execution guard rejection tagged for failure diagnosis."""
-    exc = ValueError(message)
-    exc.__dict__["taskq_guard_rejection"] = True
-    if action is not None:
-        exc.__dict__["taskq_guard_action"] = action
-    return exc
-
-
-def _preflight_guard_error(message: str) -> RuntimeError:
-    """Build a pre-execution preflight refusal tagged for failure diagnosis."""
-    exc = RuntimeError(message)
-    exc.__dict__["taskq_guard_rejection"] = True
-    exc.__dict__["taskq_guard_action"] = (
-        "Action: resolve the conflicting schema object or update the migration file "
-        "and re-run `taskq migrate up`."
-    )
-    return exc
-
-
-def _parse_concurrent_index_statement(
-    migration: Migration,
-    statement: str,
-    *,
-    schema: str,
-) -> _ConcurrentIndexCreate | _ConcurrentIndexDrop | None:
-    """Parse and validate a leading ``CREATE/DROP INDEX CONCURRENTLY`` statement.
-
-    Returns the parsed target descriptor when the statement is a concurrent
-    index create or drop, ``None`` for any other statement, and raises a
-    guard-tagged ``ValueError`` when a concurrent index statement violates the
-    runner's safety grammar.
-    """
-    i = _skip_sql_trivia(statement, 0)
-    first, j = _read_sql_word(statement, i)
-    if first == "create":
-        k = _skip_sql_trivia(statement, j)
-        word, k2 = _read_sql_word(statement, k)
-        if word == "unique":
-            k = _skip_sql_trivia(statement, k2)
-            word, k2 = _read_sql_word(statement, k)
-        if word != "index":
-            return None
-        k = _skip_sql_trivia(statement, k2)
-        conc_word, k2 = _read_sql_word(statement, k)
-        if conc_word != "concurrently":
-            return None
-
-        pos = _skip_sql_trivia(statement, k2)
-        has_if_not_exists = False
-        if pos < len(statement) and statement[pos] != '"':
-            maybe_if, after_if = _read_sql_word(statement, pos)
-            if maybe_if == "if":
-                pos_not = _skip_sql_trivia(statement, after_if)
-                w_not, after_not = _read_sql_word(statement, pos_not)
-                pos_exists = _skip_sql_trivia(statement, after_not)
-                w_exists, after_exists = _read_sql_word(statement, pos_exists)
-                if w_not != "not" or w_exists != "exists":
-                    raise _guard_error(
-                        f"migration {migration.filename!r} contains malformed "
-                        "CREATE INDEX CONCURRENTLY IF clause; expected IF NOT EXISTS"
-                    )
-                has_if_not_exists = True
-                pos = _skip_sql_trivia(statement, after_exists)
-
-        if pos < len(statement) and statement[pos] != '"':
-            maybe_on, _ = _read_sql_word(statement, pos)
-            if maybe_on == "on":
-                raise _guard_error(
-                    f"migration {migration.filename!r} contains an unnamed "
-                    "CREATE INDEX CONCURRENTLY statement; an explicit index name "
-                    "is required for INVALID-index recovery and post-flight validation"
-                )
-
-        index_name, after_index_name = _read_sql_ident(statement, pos)
-        if index_name is None:
-            raise _guard_error(
-                f"migration {migration.filename!r} contains a CREATE INDEX CONCURRENTLY "
-                "statement with an unparseable index name"
-            )
-
-        if not has_if_not_exists:
-            raise _guard_error(
-                f"migration {migration.filename!r} contains CREATE INDEX CONCURRENTLY "
-                f"{index_name!r} without IF NOT EXISTS; IF NOT EXISTS is required so "
-                "re-runs and pre-built valid indexes converge safely"
-            )
-
-        pos = _skip_sql_trivia(statement, after_index_name)
-        if pos < len(statement) and statement[pos] == ".":
-            raise _guard_error(
-                f"migration {migration.filename!r} schema-qualified the index name in "
-                "CREATE INDEX CONCURRENTLY; qualify only the table after ON"
-            )
-        if pos >= len(statement) or statement[pos] == '"':
-            raise _guard_error(
-                f"migration {migration.filename!r} contains malformed "
-                f"CREATE INDEX CONCURRENTLY {index_name!r}; expected ON <schema>.<table>"
-            )
-        on_word, after_on = _read_sql_word(statement, pos)
-        if on_word != "on":
-            raise _guard_error(
-                f"migration {migration.filename!r} contains malformed "
-                f"CREATE INDEX CONCURRENTLY {index_name!r}; expected ON, got {on_word!r}"
-            )
-
-        pos = _skip_sql_trivia(statement, after_on)
-        if pos < len(statement) and statement[pos] != '"':
-            maybe_only, _ = _read_sql_word(statement, pos)
-            if maybe_only == "only":
-                raise _guard_error(
-                    f"migration {migration.filename!r} uses ON ONLY in "
-                    f"CREATE INDEX CONCURRENTLY {index_name!r}; ONLY is forbidden "
-                    "because it can leave an invalid partitioned parent index"
-                )
-
-        table_schema, table_name, _ = _read_qualified_ident(statement, pos)
-        if table_name is None:
-            raise _guard_error(
-                f"migration {migration.filename!r} contains CREATE INDEX CONCURRENTLY "
-                f"{index_name!r} with an unparseable target table"
-            )
-        if table_schema is None or table_schema != schema:
-            raise _guard_error(
-                f"migration {migration.filename!r} targets table schema {table_schema!r} "
-                f"in CREATE INDEX CONCURRENTLY {index_name!r}, expected {schema!r}"
-            )
-        return _ConcurrentIndexCreate(
-            index_name=index_name,
-            table_schema=table_schema,
-            table_name=table_name,
-        )
-
-    if first == "drop":
-        k = _skip_sql_trivia(statement, j)
-        word, k2 = _read_sql_word(statement, k)
-        if word != "index":
-            return None
-        k = _skip_sql_trivia(statement, k2)
-        conc_word, k2 = _read_sql_word(statement, k)
-        if conc_word != "concurrently":
-            return None
-
-        pos = _skip_sql_trivia(statement, k2)
-        has_if_exists = False
-        if pos < len(statement) and statement[pos] != '"':
-            maybe_if, after_if = _read_sql_word(statement, pos)
-            if maybe_if == "if":
-                pos_exists = _skip_sql_trivia(statement, after_if)
-                w_exists, after_exists = _read_sql_word(statement, pos_exists)
-                if w_exists != "exists":
-                    raise _guard_error(
-                        f"migration {migration.filename!r} contains malformed "
-                        "DROP INDEX CONCURRENTLY IF clause; expected IF EXISTS"
-                    )
-                has_if_exists = True
-                pos = _skip_sql_trivia(statement, after_exists)
-
-        targets: list[tuple[str, str]] = []
-        while True:
-            target_schema, target_name, next_pos = _read_qualified_ident(statement, pos)
-            if target_name is None:
-                raise _guard_error(
-                    f"migration {migration.filename!r} contains DROP INDEX CONCURRENTLY "
-                    "with an unparseable target index"
-                )
-            if target_schema is None or target_schema != schema:
-                raise _guard_error(
-                    f"migration {migration.filename!r} targets index schema "
-                    f"{target_schema!r} in DROP INDEX CONCURRENTLY {target_name!r}, "
-                    f"expected {schema!r}"
-                )
-            targets.append((target_schema, target_name))
-            pos = _skip_sql_trivia(statement, next_pos)
-            if pos < len(statement) and statement[pos] == ",":
-                pos = _skip_sql_trivia(statement, pos + 1)
-                continue
-            break
-        return _ConcurrentIndexDrop(targets=tuple(targets), has_if_exists=has_if_exists)
-
-    return None
-
-
-def _validate_no_transaction_index_statements(
-    migration: Migration,
-    statements: list[str],
-    *,
-    schema: str,
-) -> _NoTransactionIndexPlan:
-    """Validate concurrent index statements in a ``-- taskq:no-transaction`` file.
-
-    Enforces:
-    * Every ``CREATE [UNIQUE] INDEX CONCURRENTLY`` is named, carries
-      ``IF NOT EXISTS``, omits ``ONLY``, and targets ``schema``.
-    * Every ``DROP INDEX CONCURRENTLY`` carries ``IF EXISTS`` and targets
-      ``schema``.
-    * At most one ``CREATE [UNIQUE] INDEX CONCURRENTLY`` per file, with no
-      unrelated statements alongside it (a preceding legacy
-      ``DROP INDEX CONCURRENTLY IF EXISTS`` of the exact same index remains
-      accepted).
-    * Multiple ``DROP INDEX CONCURRENTLY IF EXISTS`` statements remain
-      supported when no concurrent create is present (e.g. retiring several
-      indexes in one file).
-    """
-    creates: list[tuple[int, _ConcurrentIndexCreate]] = []
-    drops: list[tuple[int, _ConcurrentIndexDrop]] = []
-    other_indices: list[int] = []
-
-    for idx, statement in enumerate(statements):
-        parsed = _parse_concurrent_index_statement(migration, statement, schema=schema)
-        if isinstance(parsed, _ConcurrentIndexCreate):
-            creates.append((idx, parsed))
-        elif isinstance(parsed, _ConcurrentIndexDrop):
-            drops.append((idx, parsed))
-        else:
-            other_indices.append(idx)
-
-    for _, drop in drops:
-        if not drop.has_if_exists:
-            targets = ", ".join(f'"{s}"."{n}"' for s, n in drop.targets)
-            raise _guard_error(
-                f"migration {migration.filename!r} contains DROP INDEX CONCURRENTLY "
-                f"({targets}) without IF EXISTS; IF EXISTS is required so re-runs "
-                "converge safely after a partial failure"
-            )
-
-    if len(creates) > 1:
-        names = ", ".join(c.index_name for _, c in creates)
-        raise _guard_error(
-            f"migration {migration.filename!r} contains {len(creates)} "
-            f"CREATE INDEX CONCURRENTLY statements ({names}); at most one "
-            "CREATE INDEX CONCURRENTLY target is allowed per -- taskq:no-transaction "
-            "migration file"
-        )
-
-    if len(creates) == 1:
-        create_idx, create = creates[0]
-        if other_indices:
-            raise _guard_error(
-                f"migration {migration.filename!r} mixes CREATE INDEX CONCURRENTLY "
-                f"{create.index_name!r} with unrelated statements; keep each "
-                "concurrent index build in its own -- taskq:no-transaction file"
-            )
-        for drop_idx, drop in drops:
-            if (
-                drop_idx >= create_idx
-                or not drop.has_if_exists
-                or drop.targets != ((schema, create.index_name),)
-            ):
-                raise _guard_error(
-                    f"migration {migration.filename!r} combines CREATE INDEX CONCURRENTLY "
-                    f"{create.index_name!r} with an incompatible DROP INDEX CONCURRENTLY "
-                    "statement; only a preceding DROP INDEX CONCURRENTLY IF EXISTS of "
-                    "the same index is permitted"
-                )
-        return _NoTransactionIndexPlan(
-            create=create,
-            drops=tuple(drop for _, drop in drops),
-            has_concurrently=True,
-        )
-
-    return _NoTransactionIndexPlan(
-        create=None,
-        drops=tuple(drop for _, drop in drops),
-        has_concurrently=bool(drops),
-    )
-
-
-_TXN_CONTROL_WORDS = frozenset(
-    {"begin", "commit", "rollback", "end", "abort", "start", "savepoint", "release"}
-)
-
-
-def _transaction_control_word(statement: str) -> str | None:
-    """Uppercase transaction-control keyword the statement opens with
-    (``'SET LOCAL'`` / ``'SET TRANSACTION'`` for the two-word forms), or
-    ``None`` when the statement is allowed.
-
-    Beyond BEGIN/COMMIT and friends this covers SAVEPOINT/RELEASE (only
-    valid inside a transaction) and SET LOCAL / SET TRANSACTION (silent
-    no-ops outside one, the author believes a setting applied when it did
-    not). Plain SET / SET SESSION stays allowed: it is session-scoped and
-    behaves identically either way.
-    """
-    i = _skip_sql_trivia(statement, 0)
-    word, i = _read_sql_word(statement, i)
-    if word in _TXN_CONTROL_WORDS:
-        return word.upper()
-    if word == "set":
-        second, _ = _read_sql_word(statement, _skip_sql_trivia(statement, i))
-        if second in ("local", "transaction"):
-            return f"SET {second.upper()}"
-    return None
-
-
-def _reject_transaction_control(migration: Migration, statements: list[str]) -> None:
-    """Forbid transaction-control statements in a non-transactional migration.
-
-    ``BEGIN``/``COMMIT`` and friends would silently re-open an explicit
-    transaction (defeating ``CREATE INDEX CONCURRENTLY``) and, on failure,
-    leave the caller's connection in an aborted transaction. ``SET LOCAL`` /
-    ``SET TRANSACTION`` are rejected for the opposite reason: outside a
-    transaction they are SILENT no-ops (server WARNING only), so an author
-    could believe e.g. ``statement_timeout`` was disabled for a long index
-    build when it was not. ``SAVEPOINT``/``RELEASE`` would fail loudly at
-    execution time, but the guard's value is rejecting the whole file before
-    any statement executes, a rejected file applies nothing.
-
-    A rejection raises ``ValueError`` tagged ``taskq_guard_rejection`` so the
-    failure report can distinguish it from a mid-file execution failure: a
-    rejected file executes zero statements and does not heal on re-run
-    until the statement is removed.
-    """
-    for statement in statements:
-        word = _transaction_control_word(statement)
-        if word is not None:
-            exc = ValueError(
-                f"migration {migration.filename!r} is marked no-transaction but contains "
-                f"transaction-control statement {word!r}; remove it, "
-                "the runner manages transactions"
-            )
-            exc.__dict__["taskq_guard_rejection"] = True
-            raise exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -1488,312 +729,6 @@ async def list_invalid_indexes(conn: asyncpg.Connection, schema: str) -> list[st
     return [r["relname"] for r in rows]
 
 
-_ConcurrentBlockReason: TypeAlias = Literal["partitioned_table", "timescaledb_hypertable"]  # noqa: UP040  # Why: consistent with Phase TypeAlias style in this module.
-
-
-def _conn_backend_pid(conn: object) -> int | None:
-    """Return the PostgreSQL backend server PID for *conn*, or ``None`` when unavailable."""
-    getter = getattr(conn, "get_server_pid", None)
-    if not callable(getter):
-        return None
-    try:
-        pid = getter()
-    except Exception:
-        return None
-    return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
-
-
-async def _execute_concurrent_statement(
-    conn: asyncpg.Connection,
-    statement: str,
-    *,
-    migration: Migration,
-    ddl_lock_timeout: float,
-    prior_preflight_drop_committed: bool = False,
-) -> None:
-    """Execute one ``CONCURRENTLY`` DDL statement outside a transaction with a
-    scoped session ``lock_timeout``.
-
-    Captures the connection's prior session ``lock_timeout`` before overriding
-    it and restores that exact prior value in ``finally``.
-    ``ddl_lock_timeout == 0`` explicitly sets ``SET lock_timeout = 0`` before
-    the DDL so an ambient role or session ``lock_timeout`` cannot override the
-    documented unlimited-wait opt-out; under :func:`apply_pending_locked` the
-    prior value is already ``'0'``, while direct :func:`apply_pending` callers
-    preserve their ambient session ``lock_timeout`` after return.
-    """
-    prior_lock_timeout = await conn.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
-    applied_lock_timeout_ms = int(ddl_lock_timeout * 1000)
-    await conn.execute(f"SET lock_timeout = {applied_lock_timeout_ms}")
-    try:
-        await conn.execute(statement)
-    except asyncpg.LockNotAvailableError as exc:
-        raise MigrationLockTimeoutError(
-            migration,
-            ddl_lock_timeout,
-            rolled_back=False,
-            prior_preflight_drop_committed=prior_preflight_drop_committed,
-        ) from exc
-    finally:
-        is_closed_fn = getattr(conn, "is_closed", None)
-        if not (callable(is_closed_fn) and bool(is_closed_fn())):
-            target_lock_timeout = str(prior_lock_timeout) if prior_lock_timeout is not None else "0"
-            try:
-                if prior_lock_timeout is not None:
-                    await conn.execute(
-                        "SELECT pg_catalog.set_config('lock_timeout', $1, false)",
-                        target_lock_timeout,
-                    )
-                else:
-                    await conn.execute("SET lock_timeout = 0")
-            except Exception as reset_exc:
-                logger.warning(
-                    "migration-lock-timeout-reset-failed",
-                    operation="restore_prior_lock_timeout",
-                    target_lock_timeout=target_lock_timeout,
-                    residual_lock_timeout=f"{applied_lock_timeout_ms}ms",
-                    backend_pid=_conn_backend_pid(conn),
-                    error_type=type(reset_exc).__name__,
-                    error=safe_exception_message(reset_exc) or type(reset_exc).__name__,
-                )
-
-
-async def _classify_table_concurrent_block_reason(
-    conn: asyncpg.Connection,
-    schema: str,
-    table_name: str,
-    table_relkind: str,
-    is_timescaledb_installed: Callable[[], Awaitable[bool]],
-) -> _ConcurrentBlockReason | None:
-    """Return why ``CONCURRENTLY`` cannot run on ``schema.table_name``, or ``None``."""
-    if table_relkind == "p":
-        return "partitioned_table"
-    if await is_timescaledb_installed():
-        is_hypertable = bool(
-            await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM _timescaledb_catalog.hypertable
-                    WHERE schema_name = $1 AND table_name = $2
-                )
-                """,
-                schema,
-                table_name,
-            )
-        )
-        if is_hypertable:
-            return "timescaledb_hypertable"
-    return None
-
-
-async def _detect_table_concurrent_block_reason(
-    conn: asyncpg.Connection,
-    schema: str,
-    table_name: str,
-    is_timescaledb_installed: Callable[[], Awaitable[bool]],
-) -> _ConcurrentBlockReason | None:
-    """Return why ``CONCURRENTLY`` cannot run on ``schema.table_name``, or ``None``."""
-    relkind = await conn.fetchval(
-        """
-        SELECT c.relkind::text
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1 AND c.relname = $2
-        """,
-        schema,
-        table_name,
-    )
-    if relkind is None:
-        return None
-    return await _classify_table_concurrent_block_reason(
-        conn, schema, table_name, str(relkind), is_timescaledb_installed
-    )
-
-
-async def _detect_index_parent_concurrent_block_reason(
-    conn: asyncpg.Connection,
-    schema: str,
-    index_name: str,
-    is_timescaledb_installed: Callable[[], Awaitable[bool]],
-) -> tuple[str, _ConcurrentBlockReason] | None:
-    """Return ``(table_name, reason)`` if ``schema.index_name`` belongs to a
-    partitioned table or TimescaleDB hypertable, else ``None``."""
-    row = await conn.fetchrow(
-        """
-        SELECT
-            tbl.relname AS table_name,
-            tbl.relkind::text AS table_relkind
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-        JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
-        WHERE n.nspname = $1 AND c.relname = $2
-        """,
-        schema,
-        index_name,
-    )
-    if row is None:
-        return None
-    table_name = str(row["table_name"])
-    reason = await _classify_table_concurrent_block_reason(
-        conn, schema, table_name, str(row["table_relkind"]), is_timescaledb_installed
-    )
-    if reason is not None:
-        return table_name, reason
-    return None
-
-
-async def _preflight_concurrent_index_create(
-    conn: asyncpg.Connection,
-    *,
-    migration: Migration,
-    schema: str,
-    create: _ConcurrentIndexCreate,
-    downgrade_reason: _ConcurrentBlockReason | None,
-    ddl_lock_timeout: float,
-    has_preceding_drop: bool = False,
-) -> _PreflightResult:
-    """Inspect ``pg_class``/``pg_index`` before running ``CREATE INDEX CONCURRENTLY``.
-
-    * Absent: ready to build (``dropped_invalid=False``).
-    * Non-index relation or index on a different table: refuse loudly before
-      dropping anything (tagged as a pre-execution guard rejection).
-    * Valid, ready, and live on the target table:
-      - Single-statement ``CREATE INDEX CONCURRENTLY IF NOT EXISTS``: preserve
-        untouched (``dropped_invalid=False``).
-      - Combined ``DROP INDEX CONCURRENTLY IF EXISTS; CREATE INDEX CONCURRENTLY
-        IF NOT EXISTS`` pair: fail closed before executing any DDL with a
-        guard-tagged ``ValueError``, because a combined drop/create pair cannot
-        safely distinguish preserving a pre-built index from redefining it.
-    * Invalid / incomplete debris on the target table: warn and drop first so
-      ``IF NOT EXISTS`` rebuilds cleanly (``dropped_invalid=True``).
-    """
-    row = await conn.fetchrow(
-        """
-        SELECT
-            c.relkind::text AS relkind,
-            tbl.relname AS table_name,
-            tbl_ns.nspname AS table_schema,
-            ix.indisvalid AS indisvalid,
-            ix.indisready AS indisready,
-            ix.indislive AS indislive
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-        LEFT JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
-        LEFT JOIN pg_catalog.pg_namespace tbl_ns ON tbl_ns.oid = tbl.relnamespace
-        WHERE n.nspname = $1 AND c.relname = $2
-        """,
-        schema,
-        create.index_name,
-    )
-    if row is None:
-        return _PreflightResult()
-
-    relkind = str(row["relkind"])
-    if relkind not in ("i", "I"):
-        raise _preflight_guard_error(
-            f"migration {migration.filename} cannot create index "
-            f'"{schema}"."{create.index_name}": a non-index relation '
-            f"(relkind={relkind!r}) already occupies that name; refusing to drop it"
-        )
-    actual_table_schema = row["table_schema"]
-    actual_table_name = row["table_name"]
-    if actual_table_schema != schema or actual_table_name != create.table_name:
-        raise _preflight_guard_error(
-            f"migration {migration.filename} cannot create index "
-            f'"{schema}"."{create.index_name}" on "{schema}"."{create.table_name}": '
-            f"an index with that name already exists on a different table "
-            f'("{actual_table_schema}"."{actual_table_name}"); refusing to drop an '
-            "unrelated index"
-        )
-    if bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"]):
-        if has_preceding_drop:
-            raise _guard_error(
-                f"migration {migration.filename} combines DROP INDEX CONCURRENTLY IF EXISTS "
-                f'with CREATE INDEX CONCURRENTLY IF NOT EXISTS for "{schema}"."{create.index_name}", '
-                f'which already exists as a valid index on "{schema}"."{create.table_name}": '
-                "a combined DROP; CREATE pair cannot safely distinguish preserving a "
-                "pre-built index from redefining it",
-                action=(
-                    "Action: use a single-statement CREATE INDEX CONCURRENTLY IF NOT EXISTS "
-                    "migration to preserve pre-built valid indexes, or replace an index "
-                    "definition via separate migrations or a new index name."
-                ),
-            )
-        return _PreflightResult()
-
-    logger.warning(
-        "migration-dropping-invalid-index",
-        migration=migration.key,
-        schema=schema,
-        table=create.table_name,
-        index=create.index_name,
-    )
-    qualified_index = f"{_quote_ident(schema)}.{_quote_ident(create.index_name)}"
-    if downgrade_reason is not None:
-        try:
-            async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                await conn.execute(f"DROP INDEX IF EXISTS {qualified_index}")
-        except asyncpg.LockNotAvailableError as exc:
-            err = MigrationLockTimeoutError(migration, ddl_lock_timeout, rolled_back=True)
-            err.__dict__["taskq_ran_in_transaction"] = True
-            raise err from exc
-        except Exception as exc:
-            exc.__dict__["taskq_ran_in_transaction"] = True
-            raise
-    else:
-        await _execute_concurrent_statement(
-            conn,
-            f"DROP INDEX CONCURRENTLY IF EXISTS {qualified_index}",
-            migration=migration,
-            ddl_lock_timeout=ddl_lock_timeout,
-        )
-    return _PreflightResult(dropped_invalid=True)
-
-
-async def _verify_index_valid_in_transaction(
-    conn: asyncpg.Connection,
-    *,
-    migration: Migration,
-    schema: str,
-    create: _ConcurrentIndexCreate,
-) -> None:
-    """Acquire ``SHARE UPDATE EXCLUSIVE`` on the target table and verify that
-    the created index is valid, ready, and live inside the caller's transaction."""
-    await conn.execute(
-        f"LOCK TABLE {_quote_ident(schema)}.{_quote_ident(create.table_name)} "
-        "IN SHARE UPDATE EXCLUSIVE MODE"
-    )
-    row = await conn.fetchrow(
-        """
-        SELECT
-            ix.indisvalid AS indisvalid,
-            ix.indisready AS indisready,
-            ix.indislive AS indislive
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-        JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
-        JOIN pg_catalog.pg_namespace tbl_ns ON tbl_ns.oid = tbl.relnamespace
-        WHERE n.nspname = $1
-          AND c.relname = $2
-          AND tbl_ns.nspname = $1
-          AND tbl.relname = $3
-        """,
-        schema,
-        create.index_name,
-        create.table_name,
-    )
-    if row is None or not (
-        bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"])
-    ):
-        raise InvalidIndexAfterMigrationError(
-            migration, schema=schema, index_name=create.index_name
-        )
-
-
 async def _run_in_bounded_transaction_and_record(
     conn: asyncpg.Connection,
     *,
@@ -1821,22 +756,18 @@ async def _run_in_bounded_transaction_and_record(
                 await _ensure_ledger_use_transaction_column(conn, schema)
             await _record_applied(conn, schema, migration)
     except asyncpg.LockNotAvailableError as exc:
-        err = MigrationLockTimeoutError(
+        raise MigrationLockTimeoutError(
             migration,
             ddl_lock_timeout,
             rolled_back=rolled_back,
             prior_preflight_drop_committed=prior_preflight_drop_committed,
-        )
-        if rolled_back:
-            err.__dict__["taskq_ran_in_transaction"] = True
-        if prior_preflight_drop_committed:
-            err.__dict__["taskq_preflight_drop_committed"] = True
-        raise err from exc
+        ) from exc
     except Exception as exc:
-        if rolled_back:
-            exc.__dict__["taskq_ran_in_transaction"] = True
-        if prior_preflight_drop_committed:
-            exc.__dict__["taskq_preflight_drop_committed"] = True
+        _attach_failure_context(
+            exc,
+            ran_in_transaction=True if rolled_back else None,
+            preflight_drop_committed=True if prior_preflight_drop_committed else None,
+        )
         raise
     return True
 
@@ -2092,13 +1023,11 @@ async def apply_pending(
                     f"counterpart {pre_key}. Run `taskq migrate up --phase pre` "
                     f"(or a plain `taskq migrate up`) first."
                 )
-                # Why tag: this raises before the per-migration loop, so the
-                # loop's except-clause tagging never runs and the diagnosis
-                # would fall back to the first-unrecorded heuristic, which
-                # blames an unrelated, earlier-version file under --phase.
-                # Same mechanism the loop uses (tag, not wrap) so the
-                # caller-visible exception type is unchanged.
-                exc.__dict__["taskq_failed_migration"] = m
+                # Attach typed failure context before raising so diagnosis
+                # attributes this pre-loop refusal to the offending migration
+                # instead of the first-unrecorded heuristic, without wrapping
+                # the caller-visible ValueError type.
+                _attach_failure_context(exc, failed_migration=m)
                 raise exc
         eligible_keys.add(m.key)
 
@@ -2295,7 +1224,7 @@ async def apply_pending(
                                         )
                                 except Exception as exc:
                                     if preflight.dropped_invalid:
-                                        exc.__dict__["taskq_preflight_drop_committed"] = True
+                                        _attach_failure_context(exc, preflight_drop_committed=True)
                                     raise
 
                                 async def _verify_concurrent_create(
@@ -2439,13 +1368,11 @@ async def apply_pending(
                         ledger_ready=ledger_ready,
                     )
             except Exception as exc:
-                # Why tag and re-raise: diagnose_apply_failure's first-unrecorded
-                # heuristic misattributes the failure under --phase (an
-                # earlier-version pending migration of the other phase sorts
-                # first in discover() order). The exception object itself is the
-                # reliable channel to the diagnosis, tagging, not wrapping, so
-                # the caller-visible exception type is unchanged.
-                exc.__dict__["taskq_failed_migration"] = migration
+                # Attach the failing migration to typed failure metadata before
+                # re-raising (merging with any branch metadata already attached)
+                # so diagnose_apply_failure stays accurate under --phase without
+                # changing the caller-visible exception type.
+                _attach_failure_context(exc, failed_migration=migration)
                 raise
             applied_now.append(migration)
     finally:
@@ -2583,7 +1510,7 @@ class ApplyFailureDiagnosis:
 
     failed_filename: str | None
     """Filename of the migration that failed, taken from the exception's
-    ``taskq_failed_migration`` tag when :func:`apply_pending` attached one,
+    attached typed failure context when :func:`apply_pending` recorded one,
     else the first unrecorded migration in ``discover()`` order (a heuristic
     that misattributes under ``--phase``); ``None`` when it could not be
     determined."""
@@ -2664,15 +1591,14 @@ async def diagnose_apply_failure(
     (``failed_filename=None``).
     """
     headline = _exception_headline(exc)
+    ctx = _get_failure_context(exc)
 
-    failed: Migration | None = None
-    # apply_pending tags the exception with the migration that failed before
-    # re-raising, trust the tag over any heuristic. The isinstance guard
-    # keeps an exotic/mocked attribute from steering the report.
-    tagged = getattr(exc, "taskq_failed_migration", None)
-    if isinstance(tagged, Migration):
-        failed = tagged
-    else:
+    failed: Migration | None = (
+        ctx.failed_migration
+        if ctx is not None and isinstance(ctx.failed_migration, Migration)
+        else None
+    )
+    if failed is None:
         applied: set[str] | None = None
         with contextlib.suppress(Exception):
             applied = await list_applied(conn, schema)
@@ -2681,30 +1607,23 @@ async def diagnose_apply_failure(
             # ensure): apply_pending applies in discover() order and stops
             # at the first failure, so the first unrecorded migration is the
             # one that failed. Best-effort only, this misattributes under
-            # --phase, which is exactly why the loop tags.
+            # --phase, which is exactly why the loop attaches failure context.
             with contextlib.suppress(Exception):
                 failed = next((m for m in discover() if m.key not in applied), None)
 
-    # Guard rejections carry their own tag (or typed class such as
-    # HypertableConcurrentIndexError), preserved by the loop's re-raise of
-    # the same object; `is True` keeps an exotic/mocked attribute from
-    # steering the report, mirroring the Migration tag guard above.
-    guard_rejected = (
-        isinstance(exc, HypertableConcurrentIndexError)
-        or getattr(exc, "taskq_guard_rejection", False) is True
+    guard_rejected = isinstance(exc, HypertableConcurrentIndexError) or (
+        ctx is not None and ctx.is_guard_error
     )
-    raw_guard_action = getattr(exc, "taskq_guard_action", None)
-    guard_action = raw_guard_action if isinstance(raw_guard_action, str) else None
+    guard_action = ctx.guard_action if ctx is not None else None
 
-    ran_in_tx_tag = getattr(exc, "taskq_ran_in_transaction", None)
-    if isinstance(ran_in_tx_tag, bool):
-        ran_in_transaction: bool | None = ran_in_tx_tag
+    if ctx is not None and ctx.ran_in_transaction is not None:
+        ran_in_transaction: bool | None = ctx.ran_in_transaction
     elif isinstance(exc, MigrationLockTimeoutError) and exc.migration is not None:
         ran_in_transaction = exc.rolled_back
     else:
         ran_in_transaction = failed.use_transaction if failed is not None else None
 
-    preflight_drop_committed = getattr(exc, "taskq_preflight_drop_committed", False) is True or (
+    preflight_drop_committed = (ctx is not None and ctx.preflight_drop_committed) or (
         isinstance(exc, MigrationLockTimeoutError) and exc.prior_preflight_drop_committed
     )
 

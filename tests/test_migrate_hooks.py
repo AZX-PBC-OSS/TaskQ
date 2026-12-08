@@ -16,6 +16,7 @@ import pytest
 from asyncpg.serverversion import split_server_version_string
 
 from taskq.migrate import apply_pending_locked
+from tests._advisory_fake import AdvisoryLockState
 
 
 class _FakeConn:
@@ -24,7 +25,7 @@ class _FakeConn:
     def __init__(self) -> None:
         self.closed = False
         self.executed: list[tuple[str, tuple[object, ...]]] = []
-        self._lock_holds = 0
+        self._advisory = AdvisoryLockState()
 
     def get_server_version(self) -> object:
         return split_server_version_string("18.6")
@@ -41,15 +42,12 @@ class _FakeConn:
 
     async def fetchval(self, sql: str, *args: object) -> bool:
         self.executed.append((sql, args))
-        if "pg_try_advisory_lock" in sql:
-            self._lock_holds += 1
-            return True
-        if "pg_advisory_unlock" in sql:
-            if self._lock_holds > 0:
-                self._lock_holds -= 1
-                return True
+        verdict = self._advisory.handle_fetchval(sql)
+        if verdict is not None:
+            return verdict
+        if "information_schema.tables" in sql:
             return False
-        return False
+        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
 
     def transaction(self) -> contextlib.AbstractAsyncContextManager[None]:
         @contextlib.asynccontextmanager
@@ -127,7 +125,7 @@ async def test_caller_owned_conn_not_closed() -> None:
     unlock_sqls = [sql for sql, _ in conn.executed if "pg_advisory_unlock" in sql]
     assert len(lock_sqls) == 1
     assert len(unlock_sqls) >= 1
-    assert conn._lock_holds == 0
+    assert conn._advisory.holds == 0
     # not closed (caller-owned)
     assert not conn.closed
 
@@ -196,7 +194,7 @@ async def test_advisory_lock_released_on_failure() -> None:
 
     unlock_sqls = [sql for sql, _ in conn.executed if "pg_advisory_unlock" in sql]
     assert len(unlock_sqls) >= 1
-    assert conn._lock_holds == 0
+    assert conn._advisory.holds == 0
     # Factory conn still closed despite failure
     assert conn.closed
 

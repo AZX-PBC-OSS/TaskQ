@@ -409,23 +409,60 @@ def test_configure_cli_logging_if_unconfigured_preserves_capture_host_and_handle
     assert structlog.get_config()["processors"] is host_processors
     assert obs_mod.is_logging_configured() is False
 
-    # 3. Host-installed stdlib root handler: preserved untouched.
+    # 3. ANY pre-existing stdlib root handler is preserved untouched (no
+    # library-internal reflection exemptions).
     structlog.reset_defaults()
     host_handler = logging.StreamHandler(io.StringIO())
-    logging.root.addHandler(host_handler)
+    saved_root_handlers = list(logging.root.handlers)
     try:
+        logging.root.handlers = [host_handler]
         assert structlog_mod.configure_cli_logging_if_unconfigured() is False
         assert obs_mod.is_logging_configured() is False
-    finally:
-        logging.root.removeHandler(host_handler)
+        assert logging.root.handlers == [host_handler]
 
-    # 4. TaskQ import-time default chain with no host root handlers: configures cleanly.
-    structlog.reset_defaults()
-    structlog_mod._install_default_chain()
-    assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
-    assert obs_mod.is_logging_configured() is True
-    # Subsequent call is a no-op.
-    assert structlog_mod.configure_cli_logging_if_unconfigured(level="DEBUG") is False
+        # 4. TaskQ import-time default chain with an empty root logger configures cleanly.
+        logging.root.handlers = []
+        structlog.reset_defaults()
+        structlog_mod._install_default_chain()
+        assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
+        assert obs_mod.is_logging_configured() is True
+        assert any(isinstance(h, structlog_mod._StderrStreamHandler) for h in logging.root.handlers)
+        # Subsequent call is a no-op.
+        assert structlog_mod.configure_cli_logging_if_unconfigured(level="DEBUG") is False
+    finally:
+        logging.root.handlers = saved_root_handlers
+
+
+def test_configure_cli_logging_if_unconfigured_installs_stderr_handler_in_clean_process() -> None:
+    """In a clean unconfigured Python process, ``configure_cli_logging_if_unconfigured``
+    installs ``_StderrStreamHandler`` and emits structured INFO logs to stderr."""
+    script = """
+import json
+import logging
+import taskq.obs as obs_mod
+import taskq.obs._structlog as structlog_mod
+
+assert logging.root.handlers == [], logging.root.handlers
+assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
+assert obs_mod.is_logging_configured() is True
+assert any(isinstance(h, structlog_mod._StderrStreamHandler) for h in logging.root.handlers)
+obs_mod.get_logger("taskq.migrate").info("cli-stderr-event", step="ok")
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+    records = [
+        json.loads(line) for line in proc.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    assert any(
+        r.get("event") == "cli-stderr-event" and r.get("level") == "info" and r.get("step") == "ok"
+        for r in records
+    ), records
 
 
 # ── get_logger returns structlog.stdlib.BoundLogger ───────────────────────

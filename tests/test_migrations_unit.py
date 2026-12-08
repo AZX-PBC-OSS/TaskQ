@@ -985,7 +985,7 @@ async def test_diagnose_apply_failure_prefers_tagged_migration(
     monkeypatch.setattr(migrate, "discover", lambda: [earlier_pending_post, later_failing_pre])
     monkeypatch.setattr(migrate, "list_applied", AsyncMock(return_value=set()))
     exc = RuntimeError("boom")
-    exc.__dict__["taskq_failed_migration"] = later_failing_pre
+    migrate._attach_failure_context(exc, failed_migration=later_failing_pre)  # pyright: ignore[reportPrivateUsage]
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: the tagged path never touches the conn (transactional tag), so a stand-in suffices.
 
@@ -1025,7 +1025,7 @@ async def test_diagnose_apply_failure_tagged_no_transaction_gathers_invalid_inde
     )
     monkeypatch.setattr(migrate, "list_invalid_indexes", AsyncMock(return_value=["jobs_queue_idx"]))
     exc = RuntimeError("boom")
-    exc.__dict__["taskq_failed_migration"] = tagged
+    migrate._attach_failure_context(exc, failed_migration=tagged)  # pyright: ignore[reportPrivateUsage]
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: list_invalid_indexes is monkeypatched, so the conn stand-in is never used.
 
@@ -1236,7 +1236,8 @@ def test_validate_no_transaction_index_statements_rejects_unsafe_forms(
 ) -> None:
     with pytest.raises(ValueError, match=match) as exc_info:
         _validate_no_transaction_index_statements(_nt_migration(), statements, schema="taskq")
-    assert getattr(exc_info.value, "taskq_guard_rejection", False) is True
+    ctx = migrate._get_failure_context(exc_info.value)  # pyright: ignore[reportPrivateUsage]
+    assert ctx is not None and ctx.is_guard_error is True
 
 
 def test_migration_lock_timeout_error_rolled_back_wording() -> None:
@@ -1343,7 +1344,6 @@ async def test_diagnose_and_render_hypertable_concurrent_refusals(
         index_name=index_name,
         reason=reason,
     )
-    exc.__dict__["taskq_failed_migration"] = m
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: guard rejection skips connection reads.
     assert d.guard_rejected is True
@@ -1416,7 +1416,7 @@ async def test_diagnose_and_render_preflight_conflict_refusals(
             ddl_lock_timeout=5.0,
         )
     exc = exc_info.value
-    exc.__dict__["taskq_failed_migration"] = m
+    migrate._attach_failure_context(exc, failed_migration=m)  # pyright: ignore[reportPrivateUsage]
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: guard rejection skips connection reads.
     assert d.guard_rejected is True
@@ -1437,8 +1437,6 @@ async def test_diagnose_and_render_downgraded_transactional_fallback_rollback_st
     m = _nt_migration()
 
     clean_rb = migrate.MigrationLockTimeoutError(m, 5.0, rolled_back=True)
-    clean_rb.__dict__["taskq_failed_migration"] = m
-    clean_rb.__dict__["taskq_ran_in_transaction"] = True
     d_clean = await migrate.diagnose_apply_failure(object(), "taskq", clean_rb)  # type: ignore[arg-type]  # Why: transactional tag skips invalid-index scan.
     assert d_clean.ran_in_transaction is True
     assert d_clean.preflight_drop_committed is False
@@ -1452,9 +1450,6 @@ async def test_diagnose_and_render_downgraded_transactional_fallback_rollback_st
     partial_rb = migrate.MigrationLockTimeoutError(
         m, 5.0, rolled_back=True, prior_preflight_drop_committed=True
     )
-    partial_rb.__dict__["taskq_failed_migration"] = m
-    partial_rb.__dict__["taskq_ran_in_transaction"] = True
-    partial_rb.__dict__["taskq_preflight_drop_committed"] = True
     assert partial_rb.rolled_back is True
     assert partial_rb.prior_preflight_drop_committed is True
     assert "The migration rolled back and nothing was applied." not in str(partial_rb)

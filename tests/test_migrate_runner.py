@@ -22,6 +22,7 @@ import structlog.testing
 
 from taskq import migrate as migrate_mod
 from taskq.migrate import Migration
+from tests._advisory_fake import AdvisoryLockState
 
 
 class _FakeTx:
@@ -44,7 +45,7 @@ class _FakeMigrateConn:
         self._applied = applied
         self._server_version_num = server_version_num
         self.executed: list[str] = []
-        self._lock_holds = 0
+        self._advisory = AdvisoryLockState()
         self._backend_pid = 4242
 
     def is_in_transaction(self) -> bool:
@@ -57,16 +58,10 @@ class _FakeMigrateConn:
         return self._backend_pid
 
     async def fetchval(self, sql: str, *args: object) -> object:
-        if "pg_try_advisory_lock" in sql:
+        verdict = self._advisory.handle_fetchval(sql)
+        if verdict is not None:
             self.executed.append(sql)
-            self._lock_holds += 1
-            return True
-        if "pg_advisory_unlock" in sql:
-            self.executed.append(sql)
-            if self._lock_holds > 0:
-                self._lock_holds -= 1
-                return True
-            return False
+            return verdict
         if "server_version_num" in sql:
             # The probe's fallback: this stand-in models a connection whose
             # version metadata is unusable (a pooler shape), so the version
@@ -262,7 +257,8 @@ async def test_apply_pending_tags_exception_with_failing_transactional_migration
     with pytest.raises(RuntimeError, match="synthetic apply failure") as excinfo:
         await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
 
-    assert getattr(excinfo.value, "taskq_failed_migration", None) is failing
+    ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+    assert ctx is not None and ctx.failed_migration is failing
 
 
 async def test_apply_pending_tags_exception_from_no_transaction_statement(
@@ -278,7 +274,8 @@ async def test_apply_pending_tags_exception_from_no_transaction_statement(
     with pytest.raises(RuntimeError, match="synthetic apply failure") as excinfo:
         await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
 
-    assert getattr(excinfo.value, "taskq_failed_migration", None) is failing
+    ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+    assert ctx is not None and ctx.failed_migration is failing
 
 
 # ── phase-ordering guard: failure-report attribution ────────────────────
@@ -935,13 +932,13 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
     assert cap_closed == []
 
 
-# ── list_invalid_indexes excludes in-flight builds ───────────────────────
+# ── list_invalid_indexes schema-parameter binding ────────────────────────
 
 
-async def test_list_invalid_indexes_excludes_in_flight_builds_in_query() -> None:
-    """``list_invalid_indexes`` excludes indexes present in
-    ``pg_stat_progress_create_index`` so live concurrent builds are not
-    misreported as orphaned INVALID debris."""
+async def test_list_invalid_indexes_binds_schema_parameter_and_returns_names() -> None:
+    """``list_invalid_indexes`` binds the validated schema as ``$1`` and returns
+    the catalog ``relname`` values (real-PG catalog semantics are verified in
+    ``tests/test_migrate_no_transaction.py``)."""
     recorded_queries: list[tuple[str, tuple[object, ...]]] = []
 
     class _CatalogConn:
@@ -952,10 +949,135 @@ async def test_list_invalid_indexes_excludes_in_flight_builds_in_query() -> None
     result = await migrate_mod.list_invalid_indexes(_CatalogConn(), "taskq")  # type: ignore[arg-type]
     assert result == ["orphaned_a_idx", "orphaned_b_idx"]
     assert len(recorded_queries) == 1
-    sql, args = recorded_queries[0]
+    _, args = recorded_queries[0]
     assert args == ("taskq",)
-    assert "pg_stat_progress_create_index" in sql
-    assert "index_relid = i.indexrelid" in sql
+
+
+# ── downgraded blocking fallback diagnosis contract ──────────────────────
+
+
+async def test_diagnose_apply_failure_on_downgraded_no_transaction_file_reports_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a ``use_transaction=False`` concurrent-index migration is downgraded
+    to a blocking transaction (e.g. partitioned table with
+    ``-- taskq:hypertable-fallback=blocking``) and fails mid-transaction,
+    ``diagnose_apply_failure`` reads the typed failure context and reports
+    transactional rollback without scanning or claiming non-transactional
+    debris."""
+
+    class _DowngradedFailureConn(_FakeMigrateConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_catalog.pg_class" in sql and "relkind" in sql:
+                return "p"  # native partitioned table -> blocking fallback
+            return await super().fetchval(sql, *args)
+
+        async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
+            if "LEFT JOIN pg_catalog.pg_index" in sql:
+                return None  # preflight: absent before build
+            raise AssertionError(f"unexpected fetchrow: {sql}")
+
+        async def execute(self, sql: str, *args: object) -> str:
+            if "CREATE INDEX IF NOT EXISTS jobs_part_idx" in sql:
+                raise RuntimeError("disk full during transactional build")
+            return await super().execute(sql, *args)
+
+    migration = Migration(
+        version="90.65.00_01",
+        phase="pre",
+        description="downgraded_tx_fail",
+        filename="90.65.00_01_pre_downgraded_tx_fail.sql",
+        sql_template=(
+            "-- taskq:no-transaction\n"
+            "-- taskq:hypertable-fallback=blocking\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_part_idx ON "{schema}".jobs (queue);\n'
+        ),
+        use_transaction=False,
+        hypertable_fallback_blocking=True,
+    )
+    _patch_discover(monkeypatch, [migration])
+    conn = _DowngradedFailureConn(applied=set())
+
+    with pytest.raises(RuntimeError, match="disk full during transactional build") as exc_info:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    # Even if unrelated INVALID indexes existed, diagnosis must NOT query or
+    # report non-transactional debris for a branch that rolled back.
+    async def _fail_if_called(*_args: object, **_kwargs: object) -> list[str]:
+        raise AssertionError("list_invalid_indexes must not be called for rolled-back branches")
+
+    monkeypatch.setattr(migrate_mod, "list_invalid_indexes", _fail_if_called)
+
+    diagnosis = await migrate_mod.diagnose_apply_failure(conn, "taskq", exc_info.value)  # type: ignore[arg-type]
+    assert diagnosis.failed_filename == migration.filename
+    assert diagnosis.use_transaction is False
+    assert diagnosis.ran_in_transaction is True
+    assert diagnosis.preflight_drop_committed is False
+    assert diagnosis.invalid_indexes == ()
+    report = "\n".join(migrate_mod.render_apply_failure_lines(diagnosis))
+    assert (
+        "It ran in a transaction and rolled back: nothing from the migration was applied." in report
+    )
+    assert "WITHOUT a transaction" not in report
+    assert "INVALID index" not in report
+
+
+# ── unified SQL lexical scanner agreement ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_index", "expected_table"),
+    [
+        pytest.param(
+            "-- header; with; semicolons\r"
+            "/* outer /* nested ; comment */ still comment */\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx;name"\n'
+            'ON "taskq"."jobs;tbl" ((payload->>\'a;b\'))\n'
+            "WHERE note <> E'it\\';s;ok' AND tag <> $tag$body;here$tag$;\n"
+            "-- trailing ; comment only\n",
+            "idx;name",
+            "jobs;tbl",
+            id="comments-quotes-escapes-dollar-quoted-semicolons",
+        ),
+        pytest.param(
+            "CREATE /* a /* b */ c */ UNIQUE INDEX CONCURRENTLY\n"
+            'IF NOT EXISTS "Mixed""Semi;Idx" ON "taskq".jobs (id)\n'
+            "WHERE label = $$semi;colon$$;",
+            'Mixed"Semi;Idx',
+            "jobs",
+            id="nested-block-comments-escaped-dquote-dollar-predicate",
+        ),
+    ],
+)
+def test_split_statements_and_concurrent_index_parser_lexical_agreement(
+    script: str,
+    expected_index: str,
+    expected_table: str,
+) -> None:
+    """``split_statements`` and ``_validate_no_transaction_index_statements``
+    share one SQL lexical scanner and agree on nested block comments, CR line
+    comments, quoted identifiers with semicolons/escaped quotes, ``E'...'``
+    escape strings, and dollar-quoted bodies."""
+    statements = migrate_mod.split_statements(script)
+    assert len(statements) == 1
+    migration = Migration(
+        version="90.66.00_01",
+        phase="pre",
+        description="lexical_agreement",
+        filename="90.66.00_01_pre_lexical_agreement.sql",
+        sql_template=script,
+        use_transaction=False,
+    )
+    plan = migrate_mod._validate_no_transaction_index_statements(  # pyright: ignore[reportPrivateUsage]
+        migration, statements, schema="taskq"
+    )
+    assert plan.create is not None
+    assert plan.create.index_name == expected_index
+    assert plan.create.table_schema == "taskq"
+    assert plan.create.table_name == expected_table
+    stripped = migrate_mod._strip_concurrently(statements[0])  # pyright: ignore[reportPrivateUsage]
+    assert "CONCURRENTLY" not in stripped.split("ON")[0].upper()
+    assert "$tag$body;here$tag$" in stripped or "$$semi;colon$$" in stripped
 
 
 # ── _plain_concurrent_indexes inside caller transaction ──────────────────

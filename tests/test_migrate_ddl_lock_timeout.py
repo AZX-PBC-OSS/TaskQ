@@ -228,10 +228,14 @@ class _AdvisoryConn:
     optionally refuses the first N ``pg_try_advisory_lock`` probes."""
 
     def __init__(self, *, fail_first_probes: int = 0) -> None:
+        from tests._advisory_fake import AdvisoryLockState
+
         self.executed: list[str] = []
-        self._remaining_failures = fail_first_probes
-        self.try_lock_probes = 0
-        self._lock_holds = 0
+        self._advisory = AdvisoryLockState(fail_first_attempts=fail_first_probes)
+
+    @property
+    def try_lock_probes(self) -> int:
+        return self._advisory.try_attempts
 
     def get_server_version(self) -> object:
         return split_server_version_string("18.6")
@@ -241,19 +245,10 @@ class _AdvisoryConn:
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.executed.append(sql)
-        if "pg_try_advisory_lock" in sql:
-            self.try_lock_probes += 1
-            if self._remaining_failures > 0:
-                self._remaining_failures -= 1
-                return False
-            self._lock_holds += 1
-            return True
-        if "pg_advisory_unlock" in sql:
-            if self._lock_holds > 0:
-                self._lock_holds -= 1
-                return True
-            return False
-        return None
+        verdict = self._advisory.handle_fetchval(sql)
+        if verdict is not None:
+            return verdict
+        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append(sql)
@@ -585,7 +580,9 @@ async def test_held_table_lock_fails_the_migration_within_the_bound(
         assert "1.0s" in message
         assert "ddl_lock_timeout" in message
         assert isinstance(excinfo.value.__cause__, asyncpg.LockNotAvailableError)
-        assert getattr(excinfo.value, "taskq_failed_migration", None) is synthetic
+        assert excinfo.value.migration is synthetic
+        ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+        assert ctx is not None and ctx.failed_migration is synthetic
 
         # Nothing recorded, nothing applied, and the queue behind the DDL
         # drained: a jobs read completes now instead of parking behind it.

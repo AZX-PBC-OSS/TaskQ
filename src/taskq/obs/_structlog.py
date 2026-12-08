@@ -225,7 +225,8 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``migration-lock-timeout-reset-failed``,
 ``migration-dropping-invalid-index``,
 ``migration-concurrently-downgraded``,
-``migration-concurrent-index-completed``
+``migration-concurrent-index-completed``,
+``migrate-status-invalid-index-check-failed``
 ``loop-lag``                           DEBUG_ONLY  The loop scheduler-lag
 ``poll-cadence``                                   trace and the producer's
                                                    poll-cadence detail: new
@@ -517,6 +518,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "migration-dropping-invalid-index",
         "migration-concurrently-downgraded",
         "migration-concurrent-index-completed",
+        "migrate-status-invalid-index-check-failed",
     }
 )
 
@@ -981,17 +983,24 @@ class _StderrStreamHandler(logging.StreamHandler[TextIO]):
         self._initial_stream: object = self.stream
 
     def emit(self, record: logging.LogRecord) -> None:
-        if self.stream is self._initial_stream or getattr(self.stream, "closed", False):
-            self.stream = sys.stderr
-            self._initial_stream = self.stream
-        super().emit(record)
+        self.acquire()
+        try:
+            if self.stream is self._initial_stream or getattr(self.stream, "closed", False):
+                target = sys.stderr
+                if self.stream is not target:
+                    if getattr(self.stream, "closed", False):
+                        self.stream = target
+                    else:
+                        self.setStream(target)
+                self._initial_stream = self.stream
+            super().emit(record)
+        finally:
+            self.release()
 
 
 def _has_external_root_handlers() -> bool:
-    """Return whether ``logging.root`` has any non-pytest handlers installed."""
-    return any(
-        not type(handler).__module__.startswith("_pytest.") for handler in logging.root.handlers
-    )
+    """Return whether ``logging.root`` already has any handlers installed."""
+    return bool(logging.root.handlers)
 
 
 def _is_structlog_unconfigured_or_taskq_default() -> bool:

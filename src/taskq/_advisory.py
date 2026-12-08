@@ -268,6 +268,12 @@ async def release_session_advisory_lock_bounded(
     boolean verdicts until the server confirms zero holds (``False``) or
     *max_drain_rounds* is reached.
 
+    By design, the terminal confirm-zero ``pg_advisory_unlock`` call runs after
+    the last hold has been released, returning ``False`` and causing PostgreSQL
+    to emit server-side ``WARNING: you don't own a lock of type ExclusiveLock``.
+    That server warning confirms the session hold count reached zero rather
+    than indicating a lock fault.
+
     When *transient_errors* is supplied, non-transient exceptions propagate
     unchanged (preserving leader-sweep loud-crash semantics); when ``None``,
     all ``Exception`` failures are classified into the returned result so
@@ -334,6 +340,9 @@ async def release_session_advisory_lock_bounded(
                         error=exc,
                     )
 
+                # Confirm-zero verdict: PostgreSQL returns False and emits
+                # server-side "WARNING: you don't own a lock of type ExclusiveLock"
+                # once all reentrant holds on this session are released.
                 if verdict is False:
                     if use_initial_execute or released_count > 0:
                         return AdvisoryUnlockResult(

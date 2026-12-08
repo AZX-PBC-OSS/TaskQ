@@ -74,6 +74,8 @@ _ANOMALY_REPRESENTATIVES = (
     "worker-watchdog-trip",
     "cron-tick-failed",
     "sweep-expired-locks-failed",
+    "migration-concurrent-index-completed",
+    "migrate-status-invalid-index-check-failed",
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 
@@ -271,6 +273,13 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
         log = obs_mod.get_logger("taskq.test")
         log.warning("isolate-self-complete")
     assert len(cap) == 1
+    # Dual-level migration completion event: INFO outcome="ok" drops at off,
+    # while WARNING outcome="failed" survives so failures stay visible.
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.migrate")
+        log.info("migration-concurrent-index-completed", outcome="ok")
+        log.warning("migration-concurrent-index-completed", outcome="failed")
+    assert [e.get("log_level") for e in cap] == ["warning"]
     # Real unclassified info events in the codebase today fail open at
     # off (they pass): the contract is per-event-name, not just per the
     # test's synthetic name.
@@ -397,6 +406,7 @@ def test_classification_table_pins() -> None:
         "migration-dropping-invalid-index",
         "migration-concurrently-downgraded",
         "migration-concurrent-index-completed",
+        "migrate-status-invalid-index-check-failed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

@@ -1,23 +1,21 @@
-"""The flow-history retention migration's pins (h-b5, h-b6) — the
-01.00.35 index round's shape, structurally and on real PG.
+"""Regression contracts for the 01.00.35 flow-history retention index migration,
+structurally and on real PG.
 
-the (the boot-time SHARE locks → the historical boot-race deadlock): the file
-ORIGINALLY shipped in the runner's no-transaction +
-``CREATE INDEX CONCURRENTLY`` shape and was REVERTED to the plain
-transactional shape (under the older blocking ``pg_advisory_lock`` protocol,
-a replica's blocking advisory wait held an open transaction that CIC's blocker
-scan waited on, deadlocking the boot race). The shipped file remains
-byte-identical for ledger checksum stability, and these pins hold it to that
-transactional shape: no no-transaction directive (``use_transaction is True``
-— the ledger records the file's declared mode), no CONCURRENTLY
-statement anywhere, the re-run clean, and the by-hand CONCURRENTLY note
-for too-large deployments present (the maintenance-window escape that
-keeps the huge-table SHARE-lock window off the boot).
+Transactional shape (historical boot-race deadlock): the file originally shipped
+in the runner's no-transaction + ``CREATE INDEX CONCURRENTLY`` shape and was
+reverted to the plain transactional shape (under the older blocking
+``pg_advisory_lock`` protocol, a replica's blocking advisory wait held an open
+transaction that CIC's blocker scan waited on, deadlocking the boot race). The
+shipped file remains byte-identical for ledger checksum stability, and these
+checks hold it to that transactional shape: no no-transaction directive
+(``use_transaction is True`` — the ledger records the file's declared mode), no
+CONCURRENTLY statement anywhere, clean re-runs, and the by-hand CONCURRENTLY
+note for too-large deployments present.
 
-the (the redundant index): ``wf_step_ledger_flow_idx`` is pure write
+Redundant index avoidance: ``wf_step_ledger_flow_idx`` is pure write
 amplification on the family's hottest table — the claim arbiter
 (``flow_id, step_key, COALESCE(map_index,-1), attempt``) already leads
-with the flow probe. The file ships exactly TWO indexes (the edge and
+with the flow probe. The file ships exactly two indexes (the edge and
 join_fire flow indexes — the tables that had no flow_id-led index at
 all), and the ledger's flow probe rides the arbiter's leading column.
 """

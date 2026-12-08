@@ -1335,8 +1335,9 @@ async def test_legacy_drop_and_create_pair_fails_closed_when_valid_index_exists(
             await migrate_mod.apply_pending(conn, schema=schema)
 
         exc = exc_info.value
-        assert getattr(exc, "taskq_guard_rejection", False) is True
-        action = getattr(exc, "taskq_guard_action", None)
+        ctx = migrate_mod._get_failure_context(exc)  # pyright: ignore[reportPrivateUsage]
+        assert ctx is not None and ctx.is_guard_error is True
+        action = ctx.guard_action
         assert isinstance(action, str)
         assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in action
         assert "separate migrations" in action
@@ -1676,6 +1677,96 @@ async def test_partitioned_table_concurrent_drop_requires_fallback_and_rolls_bac
             with_opt_in.key,
         )
         assert stored_checksum == with_opt_in.checksum(schema)
+    finally:
+        await close_conn_bounded(locker, "migrate-locker", 5.0)
+        await _drop_schema(conn, schema)
+        await close_conn_bounded(conn, "migrate-no-tx", 5.0)
+
+
+@pytest.mark.parametrize(
+    ("include_preceding_drop", "index_name"),
+    [
+        pytest.param(False, "jobs_sue_single_idx", id="single-statement-create"),
+        pytest.param(True, "jobs_sue_pair_idx", id="legacy-drop-create-pair"),
+    ],
+)
+async def test_concurrent_index_postflight_verification_succeeds_under_share_update_exclusive(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    include_preceding_drop: bool,
+    index_name: str,
+) -> None:
+    """After ``CREATE INDEX CONCURRENTLY`` commits, post-flight verification
+    reads ``pg_index`` without acquiring ``SHARE UPDATE EXCLUSIVE`` on the
+    target table, so a concurrent session holding ``SHARE UPDATE EXCLUSIVE``
+    (e.g. autovacuum, ``ANALYZE``, or concurrent DDL) cannot cause a post-flight
+    lock timeout or roll back the ledger insert — for both single-statement
+    creates and legacy ``DROP; CREATE`` pairs."""
+    schema = f"mig_nt_sue_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    locker = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        real = await _bootstrap(conn, schema)
+        drop_line = (
+            f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".{index_name};\n'
+            if include_preceding_drop
+            else ""
+        )
+        m = _fake_migration(
+            "90.33.00_01",
+            "pre",
+            "-- taskq:no-transaction\n"
+            f"{drop_line}"
+            f'CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} ON "{schema}".jobs (queue);\n',
+            use_transaction=False,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m])
+
+        locker_tx = locker.transaction()
+        lock_acquired = False
+
+        class _HoldShareUpdateExclusiveAfterBuildProxy:
+            """Delegate every call to real PG; immediately after the committed
+            ``CREATE INDEX CONCURRENTLY`` returns and before post-flight
+            verification starts, hold ``SHARE UPDATE EXCLUSIVE`` on the target
+            table from a second session."""
+
+            def __init__(self, inner: asyncpg.Connection) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+            async def execute(self, sql: str, *args: object) -> str:
+                nonlocal lock_acquired
+                result = await self._inner.execute(sql, *args)
+                if (
+                    not lock_acquired
+                    and f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name}" in sql
+                ):
+                    await locker_tx.start()
+                    await locker.execute(
+                        f'LOCK TABLE "{schema}".jobs IN SHARE UPDATE EXCLUSIVE MODE'
+                    )
+                    lock_acquired = True
+                return result
+
+        try:
+            async with asyncio.timeout(15):
+                applied = await migrate_mod.apply_pending(
+                    _HoldShareUpdateExclusiveAfterBuildProxy(conn),  # type: ignore[arg-type]
+                    schema=schema,
+                    ddl_lock_timeout=0.3,
+                )
+        finally:
+            if lock_acquired:
+                await locker_tx.rollback()
+
+        assert lock_acquired is True
+        assert [x.key for x in applied] == [m.key]
+        assert await _index_validity(conn, schema, index_name) is True
+        assert m.key in await migrate_mod.list_applied(conn, schema)
     finally:
         await close_conn_bounded(locker, "migrate-locker", 5.0)
         await _drop_schema(conn, schema)

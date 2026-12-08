@@ -421,3 +421,174 @@ async def test_retry_rung_no_earlier_than_the_fire_is_the_scheduled_fire() -> No
         "a rung strictly earlier than the fire must be reported as a retry so "
         "the failure sequence continues from its current rung"
     )
+
+
+# ── _release_session_lock behavioral coverage & transient_errors ─────────
+
+
+@pytest.mark.parametrize(
+    ("where", "exc_factory"),
+    [
+        pytest.param(
+            "execute", lambda: ValueError("caller programming error"), id="execute-value-error"
+        ),
+        pytest.param(
+            "execute", lambda: asyncpg.DataError("invalid input syntax"), id="execute-data-error"
+        ),
+        pytest.param(
+            "fetchval", lambda: ValueError("unexpected driver bug"), id="fetchval-value-error"
+        ),
+        pytest.param("fetchval", lambda: asyncpg.DataError("bad cast"), id="fetchval-data-error"),
+    ],
+)
+async def test_release_session_lock_propagates_non_transient_errors(
+    where: str,
+    exc_factory: object,
+) -> None:
+    """Non-transient errors on either the initial ``execute`` or the verdict
+    ``fetchval`` drain must propagate unchanged rather than being swallowed into
+    a warning or error log."""
+    import structlog.testing
+
+    assert callable(exc_factory)
+    err = exc_factory()
+    assert isinstance(err, Exception)
+
+    class _NonTransientConn(_FakeConn):
+        async def execute(self, sql: str, *args: object) -> str:
+            if where == "execute":
+                raise err
+            return "SELECT 1"
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if where == "fetchval":
+                raise err
+            return False
+
+    with structlog.testing.capture_logs() as captured, pytest.raises(type(err), match=str(err)):
+        await _release_session_lock(_NonTransientConn(), "taskq:prune:s", kind="prune")
+
+    assert captured == []
+
+
+async def test_release_session_lock_classifies_transient_initial_failure_and_recovers() -> None:
+    """A transient PG error on the initial ``execute`` emits
+    ``advisory-unlock-attempt-failed``, drains remaining stacked holds via
+    ``fetchval`` verdicts, and emits one ``advisory-unlock-recovered`` per
+    recovered hold without logging unconfirmed."""
+    import structlog.testing
+
+    class _TransientRecoverConn(_FakeConn):
+        def __init__(self) -> None:
+            self._verdicts = iter([True, True, False])
+
+        async def execute(self, sql: str, *args: object) -> str:
+            raise asyncpg.QueryCanceledError("statement timeout during unlock")
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            return next(self._verdicts)
+
+    with structlog.testing.capture_logs() as captured:
+        await _release_session_lock(_TransientRecoverConn(), "taskq:prune:s", kind="prune")
+
+    attempt_failed = [e for e in captured if e.get("event") == "advisory-unlock-attempt-failed"]
+    recovered = [e for e in captured if e.get("event") == "advisory-unlock-recovered"]
+    assert len(attempt_failed) == 1
+    assert attempt_failed[0]["kind"] == "prune"
+    assert attempt_failed[0]["lock"] == "taskq:prune:s"
+    assert "QueryCanceledError" in str(attempt_failed[0]["error"])
+    assert len(recovered) == 2
+    assert all(e.get("released_by_retry") is True and e.get("kind") == "prune" for e in recovered)
+    assert not any(
+        e.get("event")
+        in (
+            "advisory-unlock-session-gone",
+            "advisory-unlock-drain-exhausted",
+            "advisory-unlock-unconfirmed",
+        )
+        for e in captured
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("already_closed", id="already-closed"),
+        pytest.param("conn_error_on_fetchval", id="postgres-connection-error"),
+    ],
+)
+async def test_release_session_lock_logs_session_gone(mode: str) -> None:
+    """Closed or dropped sessions emit ``advisory-unlock-session-gone``."""
+    import structlog.testing
+
+    class _SessionGoneConn(_FakeConn):
+        def is_closed(self) -> bool:
+            return mode == "already_closed"
+
+        async def execute(self, sql: str, *args: object) -> str:
+            return "SELECT 1"
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            raise asyncpg.PostgresConnectionError("connection reset by peer")
+
+    with structlog.testing.capture_logs() as captured:
+        await _release_session_lock(
+            _SessionGoneConn(), "taskq:archive_expiry:s", kind="archive_expiry"
+        )
+
+    gone = [e for e in captured if e.get("event") == "advisory-unlock-session-gone"]
+    assert len(gone) == 1
+    assert gone[0]["kind"] == "archive_expiry"
+    assert gone[0]["lock"] == "taskq:archive_expiry:s"
+
+
+async def test_release_session_lock_logs_drain_exhausted() -> None:
+    """When ``pg_advisory_unlock`` keeps returning ``True`` past the bounded
+    drain cap, ``advisory-unlock-drain-exhausted`` is logged at ERROR."""
+    import structlog.testing
+
+    from taskq._advisory import DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS
+
+    class _InfiniteHoldConn(_FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            return True
+
+    with structlog.testing.capture_logs() as captured:
+        await _release_session_lock(_InfiniteHoldConn(), "taskq:prune:s", kind="prune")
+
+    exhausted = [e for e in captured if e.get("event") == "advisory-unlock-drain-exhausted"]
+    recovered = [e for e in captured if e.get("event") == "advisory-unlock-recovered"]
+    assert len(exhausted) == 1
+    assert exhausted[0]["rounds"] == DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS
+    assert exhausted[0]["log_level"] == "error"
+    assert len(recovered) == DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS
+
+
+@pytest.mark.parametrize(
+    ("behavior", "expected_error_fragment"),
+    [
+        pytest.param("non_bool_verdict", "no verdict", id="non-boolean-verdict"),
+        pytest.param("transient_fetchval_error", "QueryCanceledError", id="transient-retry-error"),
+    ],
+)
+async def test_release_session_lock_logs_unconfirmed(
+    behavior: str,
+    expected_error_fragment: str,
+) -> None:
+    """A non-boolean unlock verdict or transient retry failure logs
+    ``advisory-unlock-unconfirmed`` at ERROR."""
+    import structlog.testing
+
+    class _UnconfirmedConn(_FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if behavior == "non_bool_verdict":
+                return None
+            raise asyncpg.QueryCanceledError("retry canceled")
+
+    with structlog.testing.capture_logs() as captured:
+        await _release_session_lock(_UnconfirmedConn(), "taskq:prune:s", kind="prune")
+
+    unconfirmed = [e for e in captured if e.get("event") == "advisory-unlock-unconfirmed"]
+    assert len(unconfirmed) == 1
+    assert unconfirmed[0]["log_level"] == "error"
+    assert expected_error_fragment in str(unconfirmed[0]["error"])
