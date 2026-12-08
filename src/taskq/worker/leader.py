@@ -838,6 +838,9 @@ class MaintenanceLeader:
         # lease this process no longer holds, and a frozen one masks the
         # failover the gauge exists to make visible.
         _otel.clear_leader_lease_expires_in_seconds()
+        # Reset the leader-sampled disabled-schedules gauge so a demoted pod
+        # never keeps alerting after the new leader recovers the table.
+        _otel.update_disabled_schedules_count(0)
 
     async def _close_leader_owned_conns(self, *, mid_run: bool = True) -> None:
         """Demote, then close the leader-owned dedicated conns, bounded.

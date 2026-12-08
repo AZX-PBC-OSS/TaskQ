@@ -54,14 +54,23 @@ class _DerivedTransactionTimeoutError(RuntimeError):
     """Attached as ``__cause__`` when an idle dead-socket abort outlives the armed transaction bound."""
 
 
-def _capture_and_bound_sql(*, bounds_transaction: bool, force_custom_plan: bool) -> str:
+def _capture_and_bound_sql(
+    *,
+    bounds_transaction: bool,
+    force_custom_plan: bool,
+    bounds_lock: bool = False,
+) -> str:
     """Single-statement GUC capture + ``SET LOCAL`` apply via MATERIALIZED CTE (read-before-write)."""
     plan_capture = (
         ",\n           current_setting('plan_cache_mode') AS prev_plan_cache_mode"
         if force_custom_plan
         else ""
     )
+    lock_capture = (
+        ",\n           current_setting('lock_timeout') AS prev_lock_timeout" if bounds_lock else ""
+    )
     plan_select = "\n       a.prev_plan_cache_mode," if force_custom_plan else ""
+    lock_select = "\n       a.prev_lock_timeout," if bounds_lock else ""
     plan_set = (
         ",\n       set_config('plan_cache_mode', 'force_custom_plan', true)"
         " AS plan_cache_mode_applied"
@@ -73,12 +82,18 @@ def _capture_and_bound_sql(*, bounds_transaction: bool, force_custom_plan: bool)
         if bounds_transaction
         else ""
     )
+    lock_param = "$3" if bounds_transaction else "$2"
+    lock_set = (
+        f",\n       set_config('lock_timeout', {lock_param}, true) AS lock_timeout_applied"
+        if bounds_lock
+        else ""
+    )
     scaffold = """
 WITH p AS MATERIALIZED (
     SELECT current_setting('statement_timeout') AS prev_statement_timeout,
            current_setting('transaction_timeout') AS prev_transaction_timeout,
            round(extract(epoch FROM current_setting('transaction_timeout')::interval) * 1000)::bigint
-               AS prev_transaction_timeout_ms__PLAN_CAPTURE__
+               AS prev_transaction_timeout_ms__PLAN_CAPTURE____LOCK_CAPTURE__
 ),
 a AS (
     SELECT p.*,
@@ -93,16 +108,19 @@ a AS (
 SELECT a.prev_statement_timeout,
        a.prev_transaction_timeout,
        a.prev_transaction_timeout_ms,
-       a.applied_statement_timeout_ms,__PLAN_SELECT__
+       a.applied_statement_timeout_ms,__PLAN_SELECT____LOCK_SELECT__
        set_config('statement_timeout', a.applied_statement_timeout_ms::text, true)
-           AS statement_timeout_applied__PLAN_SET____TRANSACTION__
+           AS statement_timeout_applied__PLAN_SET____TRANSACTION____LOCK_SET__
 FROM a
 """
     return (
         scaffold.replace("__PLAN_CAPTURE__", plan_capture)
+        .replace("__LOCK_CAPTURE__", lock_capture)
         .replace("__PLAN_SELECT__", plan_select)
+        .replace("__LOCK_SELECT__", lock_select)
         .replace("__PLAN_SET__", plan_set)
         .replace("__TRANSACTION__", transaction)
+        .replace("__LOCK_SET__", lock_set)
     )
 
 
@@ -121,6 +139,7 @@ class _CapturedBounds:
     existing_transaction_timeout: str
     existing_transaction_timeout_ms: int
     prev_plan_cache_mode: str | None = None
+    prev_lock_timeout: str | None = None
 
 
 def _derive_transaction_timeout_ms(statement_timeout_ms: int, statement_count: int) -> int:
@@ -163,14 +182,21 @@ async def _capture_and_bound(
     transaction_timeout_ms: int | None,
     *,
     force_custom_plan: bool,
+    lock_timeout_ms: int | None = None,
 ) -> _CapturedBounds:
+    extra_params: list[str] = []
+    if transaction_timeout_ms is not None:
+        extra_params.append(str(transaction_timeout_ms))
+    if lock_timeout_ms is not None:
+        extra_params.append(str(lock_timeout_ms))
     rows = await conn.fetch(
         _capture_and_bound_sql(
             bounds_transaction=transaction_timeout_ms is not None,
             force_custom_plan=force_custom_plan,
+            bounds_lock=lock_timeout_ms is not None,
         ),
         statement_timeout_ms,
-        *([str(transaction_timeout_ms)] if transaction_timeout_ms is not None else []),
+        *extra_params,
     )
     if not rows:
         raise RuntimeError("current_setting('statement_timeout') returned no value")
@@ -215,23 +241,22 @@ async def _capture_and_bound(
         existing_transaction_timeout=existing,
         existing_transaction_timeout_ms=existing_ms,
         prev_plan_cache_mode=(str(row["prev_plan_cache_mode"]) if force_custom_plan else None),
+        prev_lock_timeout=(str(row["prev_lock_timeout"]) if lock_timeout_ms is not None else None),
     )
 
 
 async def _restore_nested_gucs(conn: ConnLike, captured: _CapturedBounds) -> None:
     if _socket_is_gone(conn):
         return
-    if captured.prev_plan_cache_mode is None:
-        await conn.execute(
-            "SELECT set_config('statement_timeout', $1, true)",
-            captured.prev_statement_timeout,
-        )
-        return
-    await conn.execute(
-        "SELECT set_config('statement_timeout', $1, true), set_config('plan_cache_mode', $2, true)",
-        captured.prev_statement_timeout,
-        captured.prev_plan_cache_mode,
-    )
+    calls = ["set_config('statement_timeout', $1, true)"]
+    params: list[str] = [captured.prev_statement_timeout]
+    if captured.prev_plan_cache_mode is not None:
+        params.append(captured.prev_plan_cache_mode)
+        calls.append(f"set_config('plan_cache_mode', ${len(params)}, true)")
+    if captured.prev_lock_timeout is not None:
+        params.append(captured.prev_lock_timeout)
+        calls.append(f"set_config('lock_timeout', ${len(params)}, true)")
+    await conn.execute(f"SELECT {', '.join(calls)}", *params)
 
 
 async def _end_transaction(conn: ConnLike, txn: Transaction, *, commit: bool) -> None:
@@ -325,10 +350,13 @@ async def bounded_batch_gucs(
     statement_timeout_ms: int,
     statement_count: int,
     force_custom_plan: bool = False,
+    lock_timeout_ms: int | None = None,
 ) -> AsyncGenerator[BatchGucScope, None]:
     """Open a bounded maintenance batch transaction with ``statement_timeout`` and cumulative ``transaction_timeout``."""
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     validate_positive("statement_count", statement_count)
+    if lock_timeout_ms is not None:
+        validate_positive("lock_timeout_ms", lock_timeout_ms)
     bounds_transaction = not conn.is_in_transaction()
     transaction_timeout_ms = (
         _derive_transaction_timeout_ms(statement_timeout_ms, statement_count)
@@ -350,6 +378,7 @@ async def bounded_batch_gucs(
             statement_timeout_ms,
             transaction_timeout_ms,
             force_custom_plan=force_custom_plan,
+            lock_timeout_ms=lock_timeout_ms,
         )
         derived_bound_armed = captured.derived_bound_armed
         applied_statement_timeout_ms = captured.statement_timeout_ms

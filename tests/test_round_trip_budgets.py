@@ -354,10 +354,11 @@ async def test_a_batch_enqueue_is_one_insert_inside_its_transaction() -> None:
 # ── cron tick ─────────────────────────────────────────────────────────────
 
 
-async def test_an_idle_cron_tick_is_two_statements() -> None:
-    """The tick's advisory try-lock and its due read are two statements:
-    the probe's statement reads nothing else, and the due read runs only
-    after the lock is held.
+async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
+    """The tick's advisory try-lock and its due read are two statements when
+    telemetry is off (three with telemetry on, adding only the lightweight
+    disabled-schedules count): the probe's statement reads nothing else, and
+    the due read runs only after the lock is held.
 
     The fold these two statements replace was the bug: under READ
     COMMITTED a folded statement's snapshot predates its own lock probe,
@@ -366,31 +367,55 @@ async def test_an_idle_cron_tick_is_two_statements() -> None:
     as 3 + 3 for a 3-schedule due set). One extra round trip on the
     once-a-second idle tick buys the due read a snapshot that postdates
     the lock."""
+    import taskq.obs._otel as otel_mod
     from taskq.settings import WorkerSettings
     from taskq.testing.actor import FakeBackend, as_backend
     from taskq.worker.cron_loop import tick_cron
 
-    conn = _RecordingConn(
+    monkeypatch.setattr(otel_mod, "_otel_enabled", False)
+    conn_off = _RecordingConn(
         {
             "pg_try_advisory_xact_lock": [_Record({"got": True})],
             "cron_schedules": [],
         }
     )
     fired = await tick_cron(
-        conn,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
+        conn_off,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
         WorkerSettings(),
         as_backend(FakeBackend()),
         _SCHEMA_LABEL,
         new_uuid(),
     )
     assert fired == 0
-    assert len(conn.wire) == 2, _shape(conn.wire)
-    assert "pg_try_advisory_xact_lock" in conn.wire[0]
-    assert "cron_schedules" not in conn.wire[0], (
+    assert len(conn_off.wire) == 2, _shape(conn_off.wire)
+    assert "pg_try_advisory_xact_lock" in conn_off.wire[0]
+    assert "cron_schedules" not in conn_off.wire[0], (
         "the probe's statement must read no schedules: a due read that shares "
         "the probe's statement runs on that statement's pre-lock snapshot"
     )
-    assert "cron_schedules" in conn.wire[1]
+    assert "cron_schedules" in conn_off.wire[1]
+
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    conn_on = _RecordingConn(
+        {
+            "pg_try_advisory_xact_lock": [_Record({"got": True})],
+            "COUNT(*)": [_Record({"count": 0})],
+            "cron_schedules": [],
+        }
+    )
+    fired_on = await tick_cron(
+        conn_on,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
+        WorkerSettings(),
+        as_backend(FakeBackend()),
+        _SCHEMA_LABEL,
+        new_uuid(),
+    )
+    assert fired_on == 0
+    assert len(conn_on.wire) == 3, _shape(conn_on.wire)
+    assert "pg_try_advisory_xact_lock" in conn_on.wire[0]
+    assert "cron_schedules" not in conn_on.wire[0]
+    assert "next_fire_at" in conn_on.wire[1]
+    assert "enabled = false" in conn_on.wire[2]
 
 
 async def test_a_contended_cron_tick_issues_no_due_read() -> None:

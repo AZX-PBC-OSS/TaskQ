@@ -2327,7 +2327,9 @@ class JobsClient:
 
         To explicitly clear ``payload_factory`` (set the column to NULL),
         pass ``clear_payload_factory=True``; ``None`` for ``payload_factory``
-        means "don't change this field."
+        means "don't change this field." Passing *static_payload* replaces the
+        stored ``metadata`` map, whereas :meth:`converge_schedule` merges only
+        ``metadata['static_payload']`` and preserves unrelated metadata keys.
 
         When any of *cron_expr*, *timezone*, or *dst_strategy* is provided,
         the backend locks the schedule row atomically and recomputes
@@ -2369,7 +2371,9 @@ class JobsClient:
     ) -> int:
         """Disable all currently-enabled schedules for *actors* with ``disabled_by='auto'``.
 
-        Preserves schedules already disabled (including ``disabled_by='operator'``).
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves schedules already disabled (including ``disabled_by='operator'``).
         Writing ``'auto'`` is intentional for feature-flagged or disabled
         integration lanes: when the lane is later re-enabled and deployed with
         a code-owned declaration (``owner="code", enabled=True``), worker

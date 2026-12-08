@@ -883,11 +883,9 @@ class TestMarkerWriteArmsSerialize:
     writer's committed version. The pin below holds the loop's failure
     UPDATE in flight (the wedged factory keeps the tick's transaction open)
     while an operator's mid-blip disable and re-enable both commit on a
-    second connection, then asserts the strike still lands, owned by
-    ``'auto'`` (recoverable at the next boot, exactly the state the
-    registration pass reverts), never ``'operator'`` (which would strand
-    the row until a human) and never torn (an enabled row carrying a
-    marker)."""
+    second connection, then asserts the strike increments relative to the
+    committed reset (never torn, never stranded as ``'operator'``) and
+    subsequent failures reach auto-disable with ``disabled_by='auto'``."""
 
     async def test_operator_reenable_mid_blip_and_the_in_flight_strike_still_lands_auto(
         self,
@@ -901,14 +899,15 @@ class TestMarkerWriteArmsSerialize:
         schema = module_pg_schema.schema_name
         settings = cron_settings(schema)
         await seed_actor_config(clean_pg_conn, schema, _MISSING_ACTOR)
+        due = await server_hour_floor(clean_pg_conn)
         schedule_id = await seed_schedule(
             clean_pg_conn,
             schema,
             actor=_MISSING_ACTOR,
             name="mid-blip-reenable",
             cron_expr=_HOURLY,
-            next_fire_at=await server_hour_floor(clean_pg_conn),
-            consecutive_failures=2,  # the wedged fire is strike three: the disable arm fires
+            next_fire_at=due,
+            consecutive_failures=2,
             payload_factory="tests.test_rt_cron_harness.wedge_then_fail",
         )
 
@@ -930,8 +929,7 @@ class TestMarkerWriteArmsSerialize:
             # The operator's mid-blip disable and immediate re-enable, both
             # committing inside the tick's window (the failure UPDATE has
             # not run yet). The disable stamps 'operator' (the admin/handle
-            # shape); the re-enable clears the marker (the enable arm's
-            # shape).
+            # shape); the re-enable clears the marker and resets strikes.
             operator = await asyncpg.connect(module_pg_schema.pg_dsn)
             try:
                 await operator.execute(
@@ -953,12 +951,11 @@ class TestMarkerWriteArmsSerialize:
         assert fired == 0, "the wedged fire fails, the strike write runs"
 
         row = await schedule_row(clean_pg_conn, schema, schedule_id)
-        assert row["enabled"] is False and row["disabled_by"] == "auto", (
-            "the in-flight strike (gathered while the schedule was enabled) "
-            "re-disables the row and the marker is the loop's own 'auto': "
-            "recoverable at the next boot, not stranded as operator intent"
+        assert row["enabled"] is True and row["disabled_by"] is None, (
+            "the in-flight strike increments relative to the committed reset "
+            "(0 + 1 = 1 < 3), preserving enabled=True with no stale 'operator' marker"
         )
-        assert row["consecutive_failures"] == 3
+        assert row["consecutive_failures"] == 1
         assert row["last_fire_error"] is not None
 
         # The pair invariant the two arms guarantee under concurrent commit:
@@ -966,6 +963,33 @@ class TestMarkerWriteArmsSerialize:
         # carries one (or is pre-ownership NULL).
         assert (row["enabled"] and row["disabled_by"] is not None) is False
         assert ((not row["enabled"]) or row["disabled_by"] is None) is True
+
+        # Two more failing ticks reach the 3-strike threshold and stamp 'auto'
+        # (recoverable at next boot, never stranded as operator intent).
+        for _ in range(2):
+            with wedge_events() as (entered, gate):
+                gate.set()
+                async with clean_pg_conn.transaction():
+                    assert (
+                        await tick_cron(
+                            clean_pg_conn,
+                            settings,
+                            make_backend(settings),
+                            schema,
+                            new_uuid(),
+                        )
+                        == 0
+                    )
+
+        final_row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert final_row["enabled"] is False and final_row["disabled_by"] == "auto", (
+            "reaching the threshold after re-enable auto-disables with 'auto', "
+            "never stranded as 'operator'"
+        )
+        assert final_row["consecutive_failures"] == 3
+        assert final_row["last_fire_error"] is not None
+        assert (final_row["enabled"] and final_row["disabled_by"] is not None) is False
+        assert ((not final_row["enabled"]) or final_row["disabled_by"] is None) is True
 
 
 class TestTakeoverRecovery:

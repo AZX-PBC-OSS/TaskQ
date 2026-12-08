@@ -2103,10 +2103,20 @@ class PostgresBackend:
     # ── Schedule crud ────────────────────────────────────────────────────
 
     async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
-        return await _create_schedule(self._worker_pool, self._schedule_sql, args)
+        return await _create_schedule(
+            self._worker_pool,
+            self._schedule_sql,
+            args,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
 
     async def converge_schedule(self, args: ScheduleCreateArgs) -> ScheduleConvergenceResult:
-        return await _converge_schedule(self._worker_pool, self._schedule_sql, args)
+        return await _converge_schedule(
+            self._worker_pool,
+            self._schedule_sql,
+            args,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
 
     async def list_schedules(
         self,

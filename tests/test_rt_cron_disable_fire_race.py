@@ -41,6 +41,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import ScheduleCreateArgs, ScheduleUpdateArgs
 from taskq.cron import compute_next_fire_after
 from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.otel import setup_tracer
 from taskq.worker import cron_loop
 from taskq.worker.cron_loop import tick_cron
 
@@ -808,3 +809,97 @@ class TestMidTickTimingUpdate:
         assert len(deferred_events) == 1
         assert deferred_events[0]["next_fire_at"] == target_next_fire_at.isoformat()
         assert deferred_events[0].get("next_fire_at_preserved") is True
+
+
+class TestMidTickFailureReset:
+    """A concurrent reset (``update_schedule(enabled=True)``) commits while a
+    failing tick is in flight."""
+
+    async def test_tick_failure_write_does_not_resurrect_concurrent_reset(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A schedule at 2 strikes (threshold 3) fails mid-tick while an
+        operator re-enables it on another connection (resetting
+        ``consecutive_failures = 0``). The batched failure UPDATE increments
+        relative to the committed row so the schedule lands at 1 strike and
+        stays enabled, and post-commit logs and spans report the committed
+        count without claiming auto-disable."""
+        _, exporter = setup_tracer(monkeypatch)
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        actor = "mid_tick_failure_reset"
+        await seed_actor_config(clean_pg_conn, schema, actor)
+        due = await server_hour_floor(clean_pg_conn)
+        schedule_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=actor,
+            name="stale-strikes",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            payload_factory="tests.test_rt_cron_harness.wedge_then_fail",
+            consecutive_failures=2,
+        )
+
+        with wedge_events() as (entered, gate), structlog.testing.capture_logs() as logs:
+
+            async def _tick() -> int:
+                async with clean_pg_conn.transaction():
+                    return await tick_cron(
+                        clean_pg_conn,
+                        settings,
+                        make_backend(settings),
+                        schema,
+                        new_uuid(),
+                    )
+
+            task = asyncio.create_task(_tick())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5.0)
+                updater = pool_backend(settings, module_pg_pool)
+                reset = await updater.update_schedule(
+                    schedule_id,
+                    ScheduleUpdateArgs(enabled=True),
+                )
+                assert reset.consecutive_failures == 0
+                assert reset.enabled is True
+
+                gate.set()
+                fired = await task
+                assert fired == 0
+            finally:
+                gate.set()
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+
+        row = await schedule_row(clean_pg_conn, schema, schedule_id)
+        assert row["consecutive_failures"] == 1
+        assert row["enabled"] is True
+        assert row["disabled_by"] is None
+        assert row["last_fire_error"] is not None
+
+        failed_events = [
+            e
+            for e in logs
+            if e.get("event") == "cron fire failed" and e.get("schedule_id") == str(schedule_id)
+        ]
+        assert len(failed_events) == 1
+        assert failed_events[0]["consecutive_failures"] == 1
+        assert not any(
+            e.get("event") == "cron schedule auto-disabled"
+            and e.get("schedule_id") == str(schedule_id)
+            for e in logs
+        )
+        auto_disable_events = [
+            ev
+            for span in exporter.spans_named("cron fire")
+            for ev in span.events
+            if ev.name == "cron.auto_disabled"
+        ]
+        assert auto_disable_events == []

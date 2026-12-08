@@ -30,6 +30,7 @@ observable behaviour:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import asyncpg
 import pytest
@@ -457,7 +458,7 @@ class TestFailuresUpdateGuard:
         assert counting.matching("COUNT") == 0, (
             "no auto-disable ran, so the disabled-schedules count must not be re-read"
         )
-        failure_updates = counting.matching("consecutive_failures = f.consecutive")
+        failure_updates = counting.matching("consecutive_failures = s.consecutive_failures + 1")
         assert failure_updates == 1, "exactly one batched failure UPDATE may run"
 
 
@@ -581,14 +582,21 @@ class TestCallerDeadlineMidTick:
         backend = GatedEnqueueBackend(settings, gate=gate, entered=entered)
 
         async def _leader_shaped_tick() -> int:
-            async with asyncio.timeout(0.1):
+            async with asyncio.timeout(0.5):
                 async with clean_pg_conn.transaction():
                     return await tick_cron(clean_pg_conn, settings, backend, schema, new_uuid())
 
         task = asyncio.create_task(_leader_shaped_tick())
-        await entered.wait()  # the tick is wedged inside its enqueue, past begin
-        with pytest.raises(TimeoutError):
-            await task  # the deadline fires; the gate is never opened
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            with pytest.raises(TimeoutError):
+                await task  # the deadline fires; the gate is never opened
+        finally:
+            gate.set()
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
 
         jobs: int = await clean_pg_conn.fetchval(
             f'SELECT count(*) FROM "{schema}".jobs'  # noqa: S608  # Why: schema is a test-fixture identifier.

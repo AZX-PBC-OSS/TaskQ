@@ -13,6 +13,7 @@ import time
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Final
 from uuid import UUID
 
@@ -37,6 +38,8 @@ from taskq.backend._txn_gucs import (
 )
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
+    _RetryGuard,  # pyright: ignore[reportPrivateUsage] # Why: the annotation seam for _with_fresh_connection_retry's op parameter.
+    _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage] # Why: the shared dead-on-acquire retry; a local copy would drift from the discipline it documents.
 )
 from taskq.constants import (
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
@@ -64,6 +67,7 @@ __all__ = [
 
 _ZERO_UUID: Final[UUID] = UUID(int=0)
 _SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS: Final[int] = 3
+_INT4_MAX_MS: Final[int] = 2_147_483_647
 
 
 def _validate_acquire_timeout(acquire_timeout: float) -> None:
@@ -75,6 +79,18 @@ def _validate_acquire_timeout(acquire_timeout: float) -> None:
         raise ValueError(
             f"acquire_timeout must be a positive finite number, got {acquire_timeout!r}"
         )
+
+
+def _update_timeout_bounds_ms(acquire_timeout: float) -> tuple[int, int]:
+    """Derive ``(lock_timeout_ms, statement_timeout_ms)`` for ``update_schedule``.
+
+    Keeping ``statement_timeout_ms`` strictly above ``lock_timeout_ms`` ensures
+    row-lock contention surfaces deterministically as SQLSTATE ``55P03``
+    (``LockNotAvailableError``) rather than racing with ``57014``.
+    """
+    lock_ms = min(max(1, round(acquire_timeout * 1000)), _INT4_MAX_MS)
+    stmt_ms = min(max(lock_ms + 500, lock_ms * 2), _INT4_MAX_MS)
+    return lock_ms, stmt_ms
 
 
 # Schedule SQL templates.  ``{schema}`` is interpolated via ``.format`` at
@@ -189,7 +205,9 @@ WITH batch AS MATERIALIZED (
 disabled AS (
     UPDATE "{schema}".cron_schedules AS s
     SET enabled = false,
-        disabled_by = 'auto'
+        disabled_by = 'auto',
+        consecutive_failures = 0,
+        last_fire_error = NULL
     WHERE s.id IN (SELECT id FROM batch)
       AND s.enabled
     RETURNING s.id
@@ -280,6 +298,8 @@ async def create_schedule(
     pool: "asyncpg.Pool",
     sql: ScheduleSql,
     args: ScheduleCreateArgs,
+    *,
+    acquire_timeout: float | None = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> ScheduleRecord:
     """Insert a row into ``cron_schedules`` and return it.
 
@@ -294,10 +314,12 @@ async def create_schedule(
     """
     from taskq._ids import new_uuid
 
+    if acquire_timeout is not None:
+        _validate_acquire_timeout(acquire_timeout)
     sid = new_uuid()
     metadata_json = jsonb_param(args.metadata) or "{}"
     disabled_by = initial_schedule_disabled_by(args)
-    async with _bounded_checkout(pool, "create_schedule") as conn:
+    async with _bounded_checkout(pool, "create_schedule", acquire_timeout=acquire_timeout) as conn:
         row = await conn.fetchrow(
             sql.create,
             sid,
@@ -321,6 +343,8 @@ async def converge_schedule(
     pool: "asyncpg.Pool",
     sql: ScheduleSql,
     args: ScheduleCreateArgs,
+    *,
+    acquire_timeout: float | None = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> ScheduleConvergenceResult:
     """Atomically insert or converge a ``cron_schedules`` definition by ``(actor, name)``.
 
@@ -333,10 +357,14 @@ async def converge_schedule(
     """
     from taskq._ids import new_uuid
 
+    if acquire_timeout is not None:
+        _validate_acquire_timeout(acquire_timeout)
     sid = new_uuid()
     metadata_json = jsonb_param(args.metadata) or "{}"
     disabled_by = initial_schedule_disabled_by(args)
-    async with _bounded_checkout(pool, "converge_schedule") as conn:
+    async with _bounded_checkout(
+        pool, "converge_schedule", acquire_timeout=acquire_timeout
+    ) as conn:
         row = await conn.fetchrow(
             sql.converge,
             sid,
@@ -453,6 +481,9 @@ async def update_schedule(
     When ``enabled=True``: the UPDATE also sets ``consecutive_failures = 0``,
     ``last_fire_error = NULL`` and ``disabled_by = NULL``.
     When ``enabled=False``: the UPDATE also sets ``disabled_by = 'operator'``.
+    Supplying ``args.metadata`` replaces the stored ``metadata`` map outright,
+    whereas :func:`converge_schedule` merges only ``metadata['static_payload']``
+    while preserving unrelated metadata keys.
 
     When ``args.next_fire_at`` is ``None`` and at least one of ``cron_expr``,
     ``timezone``, or ``dst_strategy`` is supplied, locks the target row in a
@@ -460,17 +491,25 @@ async def update_schedule(
     ``next_fire_at`` only when the effective ``(cron_expr, timezone,
     dst_strategy)`` tuple actually changed. Supplying ``args.next_fire_at``
     directly writes it in one ``UPDATE``. Every pool checkout is bounded by
-    *acquire_timeout* so an exhausted pool surfaces ``TimeoutError`` instead
-    of parking indefinitely.
+    *acquire_timeout* and every mutating transaction arms ``SET LOCAL
+    lock_timeout`` and ``SET LOCAL statement_timeout`` via
+    :func:`bounded_batch_gucs` so an exhausted pool or contended row lock
+    surfaces a bounded error instead of parking indefinitely.
     """
     _validate_acquire_timeout(acquire_timeout)
+    lock_timeout_ms, statement_timeout_ms = _update_timeout_bounds_ms(acquire_timeout)
     needs_timing_lock = args.next_fire_at is None and (
         args.cron_expr is not None or args.timezone is not None or args.dst_strategy is not None
     )
     if needs_timing_lock:
         async with (
             _bounded_checkout(pool, "update_schedule", acquire_timeout=acquire_timeout) as conn,
-            conn.transaction(),
+            bounded_batch_gucs(
+                conn,
+                statement_timeout_ms=statement_timeout_ms,
+                statement_count=2,
+                lock_timeout_ms=lock_timeout_ms,
+            ),
         ):
             locked = await conn.fetchrow(sql.select_for_update, schedule_id)
             if locked is None:
@@ -509,7 +548,15 @@ async def update_schedule(
         return schedule_record_from_record(row)
 
     final_sql = f"{sql.update} {', '.join(sets)} WHERE id = $1 RETURNING *"
-    async with _bounded_checkout(pool, "update_schedule", acquire_timeout=acquire_timeout) as conn:
+    async with (
+        _bounded_checkout(pool, "update_schedule", acquire_timeout=acquire_timeout) as conn,
+        bounded_batch_gucs(
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=1,
+            lock_timeout_ms=lock_timeout_ms,
+        ),
+    ):
         row = await conn.fetchrow(final_sql, schedule_id, *params)
     if row is None:
         raise KeyError(f"schedule {schedule_id} not found")
@@ -558,14 +605,15 @@ async def _drain_schedule_batch(
       cursor semantics, retry loops, and ``job_events`` audit writes.
 
     Instead, each batch here is bounded by its CTE ``LIMIT``, per-batch pool
-    checkout *acquire_timeout*, and :func:`bounded_batch_gucs` (``SET LOCAL
-    statement_timeout``), committing independently before the next starts.
-    Transient PostgreSQL deadlocks (SQLSTATE ``40P01`` — e.g. against
-    ``tick_cron`` locking rows in ``(next_fire_at, id)`` order) are retried up
-    to 3 times per batch with jittered exponential backoff while preserving
-    ``cursor`` and accumulating ``committed_affected`` only after commit. On
-    mid-drain failure, deadlock exhaustion, or cancellation, earlier batches
-    remain committed; this helper records timeout telemetry on
+    checkout *acquire_timeout*, :func:`_with_fresh_connection_retry`, and
+    :func:`bounded_batch_gucs` (``SET LOCAL statement_timeout`` with
+    ``force_custom_plan=True``), committing independently before the next
+    starts. Transient PostgreSQL deadlocks (SQLSTATE ``40P01`` — e.g. against
+    ``tick_cron`` locking rows in ``(next_fire_at, id)`` order) are given up to
+    3 attempts (2 retries) per batch with jittered exponential backoff while
+    preserving ``cursor`` and accumulating ``committed_affected`` only after
+    commit. On mid-drain failure, deadlock exhaustion, or cancellation, earlier
+    batches remain committed; this helper records timeout telemetry on
     ``taskq.schedule.bulk_drain_timeouts`` when a deadline expires, emits a
     structured ``schedule-bulk-drain-aborted`` warning with committed progress
     and exception detail, and re-raises so callers can re-run idempotently to
@@ -574,6 +622,27 @@ async def _drain_schedule_batch(
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
     _validate_acquire_timeout(acquire_timeout)
+
+    async def _one_batch(guard: _RetryGuard, batch_cursor: UUID) -> asyncpg.Record | None:
+        async with (
+            guard.checkout() as conn,
+            bounded_batch_gucs(
+                conn,
+                statement_timeout_ms=statement_timeout_ms,
+                statement_count=1,
+                force_custom_plan=True,
+            ),
+        ):
+            batch_row = await conn.fetchrow(
+                batch_sql,
+                actors,
+                batch_cursor,
+                batch_size,
+                *extra_params,
+            )
+        guard.mark_wrote()
+        return batch_row
+
     cursor = _ZERO_UUID
     total_started = time.monotonic()
     batch_started = total_started
@@ -585,21 +654,12 @@ async def _drain_schedule_batch(
             row: asyncpg.Record | None = None
             for attempt in range(_SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS):
                 try:
-                    async with (
-                        _bounded_checkout(pool, operation, acquire_timeout=acquire_timeout) as conn,
-                        bounded_batch_gucs(
-                            conn,
-                            statement_timeout_ms=statement_timeout_ms,
-                            statement_count=1,
-                        ),
-                    ):
-                        row = await conn.fetchrow(
-                            batch_sql,
-                            actors,
-                            cursor,
-                            batch_size,
-                            *extra_params,
-                        )
+                    row = await _with_fresh_connection_retry(
+                        pool,
+                        partial(_one_batch, batch_cursor=cursor),
+                        operation=operation,
+                        acquire_timeout=acquire_timeout,
+                    )
                     break
                 except asyncpg.DeadlockDetectedError:
                     if attempt == _SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS - 1:
@@ -662,6 +722,9 @@ async def disable_schedules_for_actors(
 ) -> int:
     """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
 
+    Clears ``consecutive_failures = 0`` and ``last_fire_error = NULL`` on every
+    flipped row so bulk lane teardowns stay cleanly distinguishable from
+    failure-count auto-disables (which carry non-NULL ``last_fire_error``).
     Preserves rows already disabled (including ``disabled_by = 'operator'``).
     Writing ``'auto'`` is intentional for feature-flagged or disabled
     integration lanes: when the lane is later re-enabled and deployed with a

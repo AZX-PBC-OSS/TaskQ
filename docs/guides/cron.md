@@ -529,7 +529,9 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   `bool`) caps rows per committed transaction; bare `str`/`bytes` or non-string
   collection items raise `TypeError` and NUL bytes raise `ValueError`.
   `disable_schedules_for_actors` flips currently-enabled
-  schedules for the given actors to `enabled=False, disabled_by='auto'` without
+  schedules for the given actors to `enabled=False, disabled_by='auto',
+  consecutive_failures=0, last_fire_error=NULL` (keeping bulk teardowns cleanly
+  distinguishable from failure-count auto-disables) without
   overwriting existing `disabled_by='operator'` rows. Writing `'auto'` is
   **intentional for feature-flagged / disabled integration lanes**: when the
   lane is later re-enabled and deployed with a code-owned declaration
@@ -619,7 +621,10 @@ and the value returns to zero once no schedule is failing. Per-schedule attribut
 on the `cron fired`, `cron fire failed`, `cron schedule auto-disabled` and
 `cron-fire-budget-deferred` log lines and
 the `taskq.cron_schedule_id` attribute of the `cron fire` span. The
-`taskq.cron.disabled_schedules` observable gauge tracks the count of disabled schedules.
+`taskq.cron.disabled_schedules` observable gauge tracks the count of all disabled
+schedules (`enabled = false`, including failure-count auto-disables, bulk lane
+teardowns, operator pauses, and disabled-at-birth rows) and refreshes on both due
+and idle leader cron ticks.
 
 Failure telemetry is emitted only once the tick's transaction commits, so a strike the
 database rolled back leaves no log line, span or metric delta behind, and a connection's
@@ -634,7 +639,10 @@ the metric reconciles to match on the next tick with due work, not immediately.
 ## Schedule ownership
 
 `cron_schedules.disabled_by` records **who disabled a schedule** (migration
-`01.00.19_02_pre_cron_disabled_by`), because the two ways a schedule ends up
+`01.00.19_02_pre_cron_disabled_by`; the historical `COMMENT ON COLUMN` from that
+migration predates `disable_schedules_for_actors`, while `'auto'` now covers both
+failure-count auto-disables and bulk lane teardown without requiring a schema
+migration), because the two ways a schedule ends up
 disabled need opposite treatment at worker restart:
 
 | `disabled_by` | Meaning | At the next worker restart |

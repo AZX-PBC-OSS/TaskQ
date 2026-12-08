@@ -443,7 +443,9 @@ async def test_runaway_fan_out_shape_fires_survive_and_are_counted(
     # The budget-deferral / auto-disable machinery did not engage: nothing
     # failed, nothing was suppressed — the runaway here is pure lag, and
     # its only trace is the skip telemetry above.
-    assert not any("consecutive_failures = f.consecutive" in sql for sql, _ in conn.execute_calls)
+    assert not any(
+        "consecutive_failures = s.consecutive_failures + 1" in sql for sql, _ in conn.fetch_calls
+    )
     assert not any("SET next_fire_at = f.next_fire" in sql for sql, _ in conn.fetch_calls)
 
 

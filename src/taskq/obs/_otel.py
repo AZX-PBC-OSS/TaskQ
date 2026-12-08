@@ -3188,10 +3188,11 @@ def disabled_schedules_count() -> int:
 def update_disabled_schedules_count(count: int) -> None:
     """Update the module-level disabled-schedules count.
 
-    Refreshed on committed ``tick_cron`` ticks whenever a schedule auto-disables
-    or the database's ``enabled = false`` count changes, so the gauge settles on
-    what every process has left behind (failure-count auto-disables, bulk
-    ``disable_schedules_for_actors`` teardowns, operator pauses, and recoveries).
+    Refreshed on both due and idle leader ``tick_cron`` ticks from the
+    database's ``enabled = false`` count, so the gauge settles on what every
+    process has left behind (failure-count auto-disables, bulk
+    ``disable_schedules_for_actors`` teardowns, operator pauses,
+    disabled-at-birth rows, and recoveries) and clears to 0 on leader demotion.
     """
     global _disabled_schedules_count
     _disabled_schedules_count = count
@@ -3206,7 +3207,8 @@ _disabled_schedules_gauge = get_meter().create_observable_gauge(
     description=(
         "Currently disabled cron schedules (enabled = false), including "
         "failure-count auto-disables, bulk disable_schedules_for_actors "
-        "teardowns, and operator disables. Refreshed on committed cron ticks."
+        "teardowns, operator pauses, and disabled-at-birth rows. Refreshed on "
+        "both due and idle leader cron ticks."
     ),
     unit="1",
     callbacks=[_observe_disabled_schedules],

@@ -181,7 +181,8 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``cron-schedule-disabled-unowned``,
 ``cron-schedule-auto-disable-*``,
 ``cron-*-recovery-failed``,
-``schedule-bulk-drain-aborted``
+``schedule-bulk-drain-aborted``,
+``schedule-bulk-drain-deadlock-retry``
 ``sweep-*-failed``,                    ANOMALY     Sweep/infra failures.
 ``cleanup-stale-workers-failed``,
 ``stale-batches-sweep-failed``,
@@ -441,6 +442,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-takeover-recovery-failed",
         "cron-takeover-recovery-failed",
         "schedule-bulk-drain-aborted",
+        "schedule-bulk-drain-deadlock-retry",
         "sweep-expired-locks-failed",
         "sweep-deadline-exceeded-failed",
         "sweep-leaked-slots-failed",

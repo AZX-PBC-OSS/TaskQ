@@ -374,6 +374,7 @@ def test_classification_table_pins() -> None:
         "worker-watchdog-trip",
         "cron-schedule-disabled-unowned",
         "schedule-bulk-drain-aborted",
+        "schedule-bulk-drain-deadlock-retry",
         "health-request-error",
         "health-request-rejected",
         "workgroup-health-http-bind-failed",

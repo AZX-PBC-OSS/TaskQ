@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
@@ -434,6 +435,123 @@ class TestClientBoundaryValidationNoDbWork:
         assert abort["sqlstate"] == "40P01"
         assert abort["timeout"] is False
 
+    async def test_bulk_drain_retries_stale_connection_once_with_force_custom_plan(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stale pooled connection raising ``InternalClientError`` on the
+        first statement of a batch triggers a single fresh-connection retry via
+        ``_with_fresh_connection_retry``, passes ``force_custom_plan=True`` to
+        ``bounded_batch_gucs``, preserves committed progress from earlier
+        batches, and propagates if the retry itself fails."""
+        from taskq.backend import _schedules as schedules_mod
+
+        first_last_id = new_uuid()
+        second_last_id = new_uuid()
+        force_custom_flags: list[bool] = []
+        acquire_count = 0
+
+        @contextlib.asynccontextmanager
+        async def _recording_gucs(
+            _conn: Any,
+            *,
+            statement_timeout_ms: int,
+            statement_count: int,
+            force_custom_plan: bool = False,
+        ) -> AsyncGenerator[None]:
+            assert statement_timeout_ms > 0
+            assert statement_count == 1
+            force_custom_flags.append(force_custom_plan)
+            yield
+
+        monkeypatch.setattr(schedules_mod, "bounded_batch_gucs", _recording_gucs)
+
+        class _ScriptedConn:
+            def __init__(self, call_no: int) -> None:
+                self._call_no = call_no
+
+            async def fetchrow(
+                self,
+                _sql: str,
+                _actors: list[str],
+                cursor: UUID,
+                _batch_size: int,
+                *_extra: Any,
+            ) -> dict[str, Any]:
+                if self._call_no == 1:
+                    assert cursor == UUID(int=0)
+                    return {"matched_count": 2, "last_id": first_last_id, "affected_count": 2}
+                if self._call_no == 2:
+                    assert cursor == first_last_id
+                    raise asyncpg.exceptions.InternalClientError("protocol desync on stale conn")
+                assert cursor == first_last_id
+                return {"matched_count": 1, "last_id": second_last_id, "affected_count": 1}
+
+        class _ScriptedPool:
+            def acquire(
+                self, *, timeout: float | None = None
+            ) -> contextlib.AbstractAsyncContextManager[_ScriptedConn]:
+                nonlocal acquire_count
+                assert timeout is not None and timeout > 0
+                acquire_count += 1
+                call_no = acquire_count
+
+                @contextlib.asynccontextmanager
+                async def _checkout() -> AsyncGenerator[_ScriptedConn]:
+                    yield _ScriptedConn(call_no)
+
+                return _checkout()
+
+        with structlog.testing.capture_logs() as logs:
+            affected = await _drain_schedule_batch(
+                _ScriptedPool(),  # type: ignore[arg-type]  # Why: narrow scripted pool exercising dead-on-acquire retry
+                "SELECT 1",
+                "disable_schedules_for_actors",
+                ["actor_a"],
+                batch_size=2,
+            )
+
+        assert affected == 3
+        assert acquire_count == 3
+        assert force_custom_flags == [True, True, True]
+        assert any(e.get("event") == "pool-conn-dead-on-acquire" for e in logs)
+        assert not any(e.get("event") == "schedule-bulk-drain-aborted" for e in logs)
+
+        # A second consecutive InternalClientError on the retry propagates and aborts.
+        class _AlwaysStaleConn:
+            async def fetchrow(self, *_args: Any) -> dict[str, Any]:
+                raise asyncpg.exceptions.InternalClientError("persistent driver state fault")
+
+        class _AlwaysStalePool:
+            def __init__(self) -> None:
+                self.acquires = 0
+
+            def acquire(
+                self, *, timeout: float | None = None
+            ) -> contextlib.AbstractAsyncContextManager[_AlwaysStaleConn]:
+                self.acquires += 1
+
+                @contextlib.asynccontextmanager
+                async def _checkout() -> AsyncGenerator[_AlwaysStaleConn]:
+                    yield _AlwaysStaleConn()
+
+                return _checkout()
+
+        failing_pool = _AlwaysStalePool()
+        with (
+            structlog.testing.capture_logs() as abort_logs,
+            pytest.raises(asyncpg.exceptions.InternalClientError, match="persistent"),
+        ):
+            await _drain_schedule_batch(
+                failing_pool,  # type: ignore[arg-type]  # Why: narrow scripted pool verifying bounded single retry
+                "SELECT 1",
+                "disable_schedules_for_actors",
+                ["actor_a"],
+                batch_size=2,
+            )
+        assert failing_pool.acquires == 2
+        assert any(e.get("event") == "schedule-bulk-drain-aborted" for e in abort_logs)
+
     async def test_pool_backed_create_and_converge_validate_before_pool_acquire_or_clock_read(
         self,
     ) -> None:
@@ -553,6 +671,16 @@ def _now_for_backend(backend: Backend) -> datetime:
     return datetime.now(UTC)
 
 
+async def _authoritative_now(backend: Backend) -> datetime:
+    if isinstance(backend, InMemoryBackend):
+        return backend._clock.now()
+    assert isinstance(backend, PostgresBackend)
+    async with backend._worker_pool.acquire() as conn:
+        now = await conn.fetchval("SELECT clock_timestamp()")
+    assert isinstance(now, datetime)
+    return now
+
+
 async def _seed_last_fired_at(backend: Backend, schedule_id: UUID, ts: datetime) -> None:
     if isinstance(backend, InMemoryBackend):
         backend._schedules[schedule_id] = backend._schedules[schedule_id].model_copy(
@@ -622,14 +750,34 @@ class TestScheduleUpdateParity:
         ny_fire = cron_updated.next_fire_at.astimezone(ZoneInfo("America/New_York"))
         assert (ny_fire.hour, ny_fire.minute) == (14, 30)
 
-        # DST-only update changes dst_strategy and recomputes next_fire_at.
+        # DST-only update changes dst_strategy and recomputes next_fire_at from
+        # the backend's authoritative clock (seed a deliberately stale next_fire_at
+        # first so removing dst_strategy from the recompute trigger fails this test
+        # on both InMemory and PostgreSQL).
+        stale_dst_fire = _now_for_backend(parity_backend) + timedelta(days=10, minutes=19)
+        seeded_stale = await parity_backend.update_schedule(
+            handle.schedule_id,
+            ScheduleUpdateArgs(next_fire_at=stale_dst_fire),
+        )
+        assert seeded_stale.next_fire_at == stale_dst_fire
+
+        before_dst = await _authoritative_now(parity_backend)
         dst_updated = await client.update_schedule(
             handle.schedule_id,
             dst_strategy="firstof",
         )
+        after_dst = await _authoritative_now(parity_backend)
+        expected_lo = compute_next_fire_after(
+            "30 14 * * *", "America/New_York", before_dst, dst_strategy="firstof"
+        )[0]
+        expected_hi = compute_next_fire_after(
+            "30 14 * * *", "America/New_York", after_dst, dst_strategy="firstof"
+        )[0]
         assert dst_updated.dst_strategy == "firstof"
         assert dst_updated.timezone == "America/New_York"
         assert dst_updated.cron_expr == "30 14 * * *"
+        assert dst_updated.next_fire_at != stale_dst_fire
+        assert expected_lo <= dst_updated.next_fire_at <= expected_hi
 
         # Combined update applies all three atomically.
         combined = await client.update_schedule(
@@ -815,6 +963,66 @@ class TestConvergenceParity:
         assert fourth.schedule.disabled_by == "operator"
         assert fourth.schedule.consecutive_failures == 4
 
+    async def test_converge_dst_only_change_updates_strategy_and_recomputes_next_fire_at(
+        self, parity_backend: Backend
+    ) -> None:
+        """Changing only ``dst_strategy`` in ``converge_schedule`` (with
+        identical ``cron_expr``, ``timezone``, and ``static_payload``) updates
+        ``dst_strategy`` and applies the recomputed ``next_fire_at`` on both
+        InMemory and PostgreSQL."""
+        base_fire = _now_for_backend(parity_backend) + timedelta(hours=2)
+        recomputed_fire = base_fire + timedelta(hours=6)
+        third_fire = base_fire + timedelta(hours=12)
+
+        first = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_dst_only_actor",
+                name="dst-only",
+                cron_expr="0 3 * * *",
+                timezone="America/New_York",
+                dst_strategy="skip",
+                next_fire_at=base_fire,
+                metadata={"static_payload": {"v": 1}},
+            )
+        )
+        assert first.created is True
+        assert first.schedule.dst_strategy == "skip"
+        assert first.schedule.next_fire_at == base_fire
+
+        second = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_dst_only_actor",
+                name="dst-only",
+                cron_expr="0 3 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=recomputed_fire,
+                metadata={"static_payload": {"v": 1}},
+            )
+        )
+        assert second.created is False
+        assert second.schedule.id == first.schedule.id
+        assert second.schedule.cron_expr == "0 3 * * *"
+        assert second.schedule.timezone == "America/New_York"
+        assert second.schedule.dst_strategy == "allof"
+        assert second.schedule.metadata == {"static_payload": {"v": 1}}
+        assert second.schedule.next_fire_at == recomputed_fire
+
+        # Subsequent converge with unchanged dst_strategy keeps recomputed_fire.
+        third = await parity_backend.converge_schedule(
+            ScheduleCreateArgs(
+                actor="conv_dst_only_actor",
+                name="dst-only",
+                cron_expr="0 3 * * *",
+                timezone="America/New_York",
+                dst_strategy="allof",
+                next_fire_at=third_fire,
+                metadata={"static_payload": {"v": 1}},
+            )
+        )
+        assert third.created is False
+        assert third.schedule.next_fire_at == recomputed_fire
+
 
 class TestBulkDisableAndRecoverParity:
     """disable_schedules_for_actors & recover_auto_disabled_schedules parity."""
@@ -946,6 +1154,64 @@ class TestBulkDisableAndRecoverParity:
         assert s_op.id == r_op_final.id
         assert s_null.id == r_null_final.id
         assert s_other.id == r_other.id
+
+    async def test_bulk_disable_clears_mid_streak_failure_state(
+        self, parity_backend: Backend
+    ) -> None:
+        """Bulk-disabling a schedule mid-failure-streak clears
+        ``consecutive_failures`` and ``last_fire_error`` so bulk lane teardowns
+        never leave behind a hybrid row indistinguishable from a failure-count
+        auto-disable."""
+        base_fire = _now_for_backend(parity_backend) + timedelta(hours=3)
+        mid_streak = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="streak_lane",
+                name="mid-streak",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+            )
+        )
+        await parity_backend.update_schedule(
+            mid_streak.id,
+            ScheduleUpdateArgs(
+                consecutive_failures=2,
+                last_fire_error="transient factory boom",
+            ),
+        )
+        already_paused = await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="streak_lane",
+                name="already-paused",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=base_fire,
+                enabled=False,
+                owner="operator",
+            )
+        )
+        await parity_backend.update_schedule(
+            already_paused.id,
+            ScheduleUpdateArgs(
+                consecutive_failures=1,
+                last_fire_error="prior error before operator pause",
+            ),
+        )
+
+        assert await parity_backend.disable_schedules_for_actors(["streak_lane"]) == 1
+
+        disabled_row = await _fetch_schedule(parity_backend, "streak_lane", "mid-streak")
+        assert disabled_row.enabled is False
+        assert disabled_row.disabled_by == "auto"
+        assert disabled_row.consecutive_failures == 0
+        assert disabled_row.last_fire_error is None
+
+        # Already-disabled row was not touched by the bulk disable.
+        paused_row = await _fetch_schedule(parity_backend, "streak_lane", "already-paused")
+        assert paused_row.enabled is False
+        assert paused_row.disabled_by == "operator"
+        assert paused_row.consecutive_failures == 1
+        assert paused_row.last_fire_error == "prior error before operator pause"
 
 
 # ── Real PostgreSQL: Concurrency, Multi-Batch, Locking & TaskQ Wiring ──────
@@ -2060,6 +2326,28 @@ class TestPostgresConcurrencyAndWiring:
             monkeypatch.setattr(otel_mod, "_otel_enabled", True)
 
             async with pool.acquire():
+                # create_schedule and converge_schedule also bound pool acquire.
+                with pytest.raises(TimeoutError):
+                    await backend.create_schedule(
+                        ScheduleCreateArgs(
+                            actor="pool_timeout_actor",
+                            name="new-create",
+                            cron_expr="0 * * * *",
+                            timezone="UTC",
+                            next_fire_at=fire,
+                        )
+                    )
+                with pytest.raises(TimeoutError):
+                    await backend.converge_schedule(
+                        ScheduleCreateArgs(
+                            actor="pool_timeout_actor",
+                            name="target",
+                            cron_expr="*/10 * * * *",
+                            timezone="UTC",
+                            next_fire_at=fire,
+                        )
+                    )
+
                 # All three update_schedule checkout branches (timing lock, direct write, no-op read).
                 for update_args in (
                     ScheduleUpdateArgs(cron_expr="*/15 * * * *"),
@@ -2098,6 +2386,56 @@ class TestPostgresConcurrencyAndWiring:
             ({"operation": "disable_schedules_for_actors"}, 1),
             ({"operation": "recover_auto_disabled_schedules"}, 1),
         ]
+
+    async def test_update_schedule_fails_bounded_on_contended_row_lock(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Both mutating ``update_schedule`` branches (timing-lock ``FOR UPDATE``
+        and plain ``UPDATE``) fail in bounded time with ``LockNotAvailableError``
+        when another transaction holds a row lock on the target schedule."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        monkeypatch.setattr(clean_jobs_app.deps.settings, "dispatcher_command_timeout", 0.2)
+
+        created = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="lock_bound_actor",
+                name="contended",
+                cron_expr="0 3 * * *",
+                timezone="UTC",
+                next_fire_at=datetime.now(UTC) + timedelta(hours=2),
+            )
+        )
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            async with holder.transaction():
+                await holder.fetchrow(
+                    f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier; id is $-bound
+                    created.id,
+                )
+                for args in (
+                    ScheduleUpdateArgs(timezone="America/New_York"),
+                    ScheduleUpdateArgs(enabled=False),
+                ):
+                    started = time.monotonic()
+                    with pytest.raises(asyncpg.LockNotAvailableError):
+                        await backend.update_schedule(created.id, args)
+                    elapsed = time.monotonic() - started
+                    assert elapsed < 2.0, f"update_schedule waited too long on row lock: {elapsed}s"
+        finally:
+            await holder.close()
+
+        # Once the lock is released, update_schedule succeeds cleanly.
+        updated = await backend.update_schedule(
+            created.id,
+            ScheduleUpdateArgs(timezone="America/New_York"),
+        )
+        assert updated.timezone == "America/New_York"
 
     async def test_disabled_schedules_gauge_refreshes_on_tick_after_bulk_disable_and_recovery(
         self,
@@ -2153,4 +2491,60 @@ class TestPostgresConcurrencyAndWiring:
                 clean_pg_conn, settings, make_backend(settings), schema, new_uuid()
             )
         assert fired_after == 1
+        assert disabled_schedules_count() == 0
+
+    async def test_disabled_schedules_gauge_refreshes_on_idle_ticks_when_all_disabled_and_cleared(
+        self,
+        clean_jobs_app: JobsApp,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Idle ``tick_cron`` ticks (zero due schedules) still reconcile
+        ``taskq.cron.disabled_schedules`` so disabling the only schedule moves
+        the gauge to 1 and recovering or deleting it moves the gauge back to 0."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+        future = await server_hour_floor(clean_pg_conn) + timedelta(hours=4)
+        only = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="idle_gauge_actor",
+                name="only-schedule",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=future,
+            )
+        )
+
+        async def _idle_tick() -> int:
+            async with clean_pg_conn.transaction():
+                return await tick_cron(
+                    clean_pg_conn, settings, make_backend(settings), schema, new_uuid()
+                )
+
+        # Baseline: enabled future schedule, zero due, zero disabled.
+        assert await _idle_tick() == 0
+        assert disabled_schedules_count() == 0
+
+        # 1. Disable the only schedule -> zero due schedules remain, idle tick sees 1.
+        assert await backend.disable_schedules_for_actors(["idle_gauge_actor"]) == 1
+        assert await _idle_tick() == 0
+        assert disabled_schedules_count() == 1
+
+        # 2a. Recover that last disabled schedule (still future/not due) -> idle tick sees 0.
+        assert await backend.recover_auto_disabled_schedules(["idle_gauge_actor"]) == 1
+        assert await _idle_tick() == 0
+        assert disabled_schedules_count() == 0
+
+        # 2b. Disable again, then delete the last disabled schedule (empty table) -> idle tick sees 0.
+        await backend.update_schedule(only.id, ScheduleUpdateArgs(enabled=False))
+        assert await _idle_tick() == 0
+        assert disabled_schedules_count() == 1
+
+        await backend.delete_schedule(only.id)
+        assert await _idle_tick() == 0
         assert disabled_schedules_count() == 0

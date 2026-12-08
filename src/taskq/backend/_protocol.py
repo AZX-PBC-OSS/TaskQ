@@ -3411,7 +3411,11 @@ class Backend(Protocol):
         self,
         schedule_id: UUID,
         args: ScheduleUpdateArgs,
-    ) -> ScheduleRecord: ...
+    ) -> ScheduleRecord:
+        """Update a cron schedule row; supplying ``args.metadata`` replaces the
+        metadata map, whereas :meth:`converge_schedule` merges only
+        ``metadata['static_payload']``."""
+        ...
 
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
 
@@ -3423,8 +3427,10 @@ class Backend(Protocol):
     ) -> int:
         """Disable currently-enabled schedules for *actors* with ``disabled_by='auto'``.
 
-        Preserves rows that are already disabled (including
-        ``disabled_by='operator'``). Writing ``'auto'`` is intentional for
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves rows that are already disabled
+        (including ``disabled_by='operator'``). Writing ``'auto'`` is intentional for
         feature-flagged or disabled integration lanes: when the lane is later
         re-enabled and deployed with a code-owned declaration
         (``owner="code", enabled=True``), worker startup

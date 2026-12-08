@@ -1783,7 +1783,9 @@ class TaskQ:
     ) -> int:
         """Disable enabled cron schedules for *actors* with ``disabled_by='auto'``.
 
-        Preserves schedules already disabled (including
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves schedules already disabled (including
         ``disabled_by='operator'``). The ``'auto'`` marker is intentional for
         feature-flagged or disabled integration lanes: when the lane is later
         re-enabled and deployed with a code-owned declaration

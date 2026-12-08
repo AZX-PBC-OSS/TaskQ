@@ -1609,7 +1609,10 @@ class InMemoryBackend:
     ) -> int:
         """Disable enabled schedules for *actors* with ``disabled_by='auto'``.
 
-        Preserves rows already disabled (including ``disabled_by='operator'``).
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves rows already disabled (including
+        ``disabled_by='operator'``).
         The ``'auto'`` marker is intentional for feature-flagged or disabled
         integration lanes: when the lane is later re-enabled and deployed with
         a code-owned declaration (``owner="code", enabled=True``), worker
@@ -1635,7 +1638,12 @@ class InMemoryBackend:
         for sid, rec in list(self._schedules.items()):
             if rec.actor in actor_set and rec.enabled:
                 self._schedules[sid] = rec.model_copy(
-                    update={"enabled": False, "disabled_by": "auto"}
+                    update={
+                        "enabled": False,
+                        "disabled_by": "auto",
+                        "consecutive_failures": 0,
+                        "last_fire_error": None,
+                    }
                 )
                 disabled += 1
         return disabled

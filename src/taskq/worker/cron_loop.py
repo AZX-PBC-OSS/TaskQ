@@ -33,7 +33,6 @@ from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
 from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey
-from taskq.backend._records import parse_rowcount
 from taskq.connections import unwrap_physical_conn
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -1372,6 +1371,13 @@ async def tick_cron(
 
     tick_rows: list[asyncpg.Record] = await conn.fetch(cron_due_sql(schema), limit)
     if not tick_rows:
+        if otel_enabled():
+            raw_disabled = await conn.fetchval(
+                f'SELECT COUNT(*) FROM "{schema}".cron_schedules WHERE enabled = false'
+            )
+            disabled_count = int(raw_disabled) if raw_disabled is not None else 0
+            if disabled_count != disabled_schedules_count():
+                update_disabled_schedules_count(disabled_count)
         return 0
 
     server_now: datetime = tick_rows[0]["server_now"]
@@ -1625,45 +1631,48 @@ async def tick_cron(
                 bool(rec["next_fire_advanced"]),
             )
 
-    any_auto_disable = any(failure.auto_disable for failure in failures)
+    committed_failures: dict[UUID, tuple[int, bool]] = {}
     if failures:
-        # One statement for both failure flavours.  The case, not
-        # ``enabled = not f.disable``, is essential: a plain not would
-        # re-enable a schedule someone re-enabled between read and write.
-        # ``and s.enabled = true`` keeps the pre-batching guard, so a
-        # schedule disabled by anyone else mid-tick is left alone and shows
-        # up as the rowcount shortfall below.
-        #
-        # ``disabled_by = 'auto'`` rides the disabling arm only: it is the
-        # provenance the worker's registration pass reads at the next boot
-        # to tell a stale auto-disable (code re-declares the schedule, the
-        # boot reverts it) from operator intent (never reverted). Strikes
-        # short of the threshold leave it alone.
-        tag: str = await conn.execute(
+        # Increment relative to the committed row's consecutive_failures so a
+        # concurrent reset (update_schedule(enabled=True) or recovery) is never
+        # overwritten with a stale pre-reset strike count, and derive the
+        # auto-disable decision from that committed count against the threshold.
+        # ``AND s.enabled = true`` skips rows already disabled or deleted
+        # concurrently; RETURNING feeds truthful committed counts and decisions
+        # into post-commit logs, spans, and any_auto_disable.
+        failure_rows: list[asyncpg.Record] = await conn.fetch(
             f'UPDATE "{schema}".cron_schedules s '
-            f"SET last_fire_error = f.err, consecutive_failures = f.consecutive, "
-            f"enabled = CASE WHEN f.disable THEN false ELSE s.enabled END, "
-            f"disabled_by = CASE WHEN f.disable THEN 'auto' ELSE s.disabled_by END "
-            f"FROM unnest($1::uuid[], $2::text[], $3::int[], $4::bool[]) "
-            f"AS f(id, err, consecutive, disable) "
-            f"WHERE s.id = f.id AND s.enabled = true",
+            f"SET last_fire_error = f.err, "
+            f"consecutive_failures = s.consecutive_failures + 1, "
+            f"enabled = CASE WHEN s.consecutive_failures + 1 >= f.threshold "
+            f"THEN false ELSE s.enabled END, "
+            f"disabled_by = CASE WHEN s.consecutive_failures + 1 >= f.threshold "
+            f"THEN 'auto' ELSE s.disabled_by END "
+            f"FROM unnest($1::uuid[], $2::text[], $3::int[]) "
+            f"AS f(id, err, threshold) "
+            f"WHERE s.id = f.id AND s.enabled = true "
+            f"RETURNING s.id, s.consecutive_failures, s.enabled, "
+            f"(NOT s.enabled AND s.disabled_by = 'auto') AS auto_disabled",
             [failure.schedule_id for failure in failures],
             [failure.error_text for failure in failures],
-            [failure.consecutive for failure in failures],
-            [failure.auto_disable for failure in failures],
+            [settings.cron_auto_disable_threshold] * len(failures),
         )
-        updated = parse_rowcount(tag)
+        for rec in failure_rows:
+            committed_failures[rec["id"]] = (
+                int(rec["consecutive_failures"]),
+                bool(rec["auto_disabled"]),
+            )
+        updated = len(failure_rows)
         if updated < len(failures):
-            # The per-row ``UPDATE 0`` race of the pre-batching code,
-            # preserved at batch grain: a schedule that was re-enabled and
-            # disabled again, or disabled by an operator mid-tick, is not
-            # touched by the statement above.
+            # A schedule disabled or deleted mid-tick is skipped by the
+            # ``s.enabled = true`` predicate above.
             log.warning(
                 "cron error UPDATE skipped; schedule no longer enabled",
                 kind="cron_fire",
                 worker_id=str(worker_id),
                 skipped=len(failures) - updated,
             )
+    any_auto_disable = any(auto_disabled for _, auto_disabled in committed_failures.values())
 
     # Read whole-table failure totals and disabled-schedule count in one query
     # inside this transaction so out-of-process disables
@@ -1756,6 +1765,14 @@ async def tick_cron(
             record_published_message(plan.actor, plan.queue)
 
         for entry in failure_telemetry:
+            committed_fail = committed_failures.get(entry.failure.schedule_id)
+            if committed_fail is None:
+                continue
+            failure = replace(
+                entry.failure,
+                consecutive=committed_fail[0],
+                auto_disable=committed_fail[1],
+            )
             # Span shape matches the strike-time export (producer kind, the
             # link captured at failure time, the cron_schedule_name /
             # worker_id / cron_schedule_id attributes), only the emission
@@ -1764,17 +1781,16 @@ async def tick_cron(
                 "cron fire",
                 kind=SpanKind.PRODUCER,
                 attributes={
-                    "cron_schedule_name": entry.failure.row["actor"],
+                    "cron_schedule_name": failure.row["actor"],
                     "taskq.worker_id": str(entry.worker_id),
                     # Why: same per-schedule attribution as the planning-loop
                     # span above -- the metric lost this label on purpose.
-                    "taskq.cron_schedule_id": str(entry.failure.schedule_id),
+                    "taskq.cron_schedule_id": str(failure.schedule_id),
                 },
                 links=entry.links,
                 new_root=True,
             ) as span:
-                _mark_failure_span(span, entry.failure, entry.exc)
-            failure = entry.failure
+                _mark_failure_span(span, failure, entry.exc)
             log.error(
                 "cron schedule auto-disabled" if failure.auto_disable else "cron fire failed",
                 kind="cron_fire",
