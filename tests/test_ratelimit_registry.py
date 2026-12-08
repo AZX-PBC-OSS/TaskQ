@@ -96,34 +96,46 @@ async def test_properties_are_read_only() -> None:
 
 
 async def test_duplicate_rate_limit_identical_is_noop() -> None:
-    """Re-registering an identical rate-limit config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original bucket; conflict does too."""
     reg = RateLimitRegistry()
+    original = _token_bucket("dup")
+    reg.register(original)
+
     reg.register(_token_bucket("dup"))
-    reg.register(_token_bucket("dup"))  # identical - no-op
+
+    assert reg.get_rate_limit("dup") is original
     with pytest.raises(ValueError, match="rate-limit name already registered"):
         reg.register(_token_bucket("dup", capacity=99.0))
+    assert reg.get_rate_limit("dup") is original
 
 
 async def test_duplicate_reservation_identical_is_noop() -> None:
-    """Re-registering an identical reservation config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original reservation; conflict does too."""
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
+    original = _reservation("dup", clock=clock)
+    reg.register(original)
+
     reg.register(_reservation("dup", clock=clock))
-    reg.register(_reservation("dup", clock=clock))  # identical - no-op
+
+    assert reg.get_reservation("dup") is original
     with pytest.raises(ValueError, match="reservation name already registered"):
         reg.register(_reservation("dup", slots=99, clock=clock))
+    assert reg.get_reservation("dup") is original
 
 
 async def test_duplicate_sliding_window_identical_is_noop() -> None:
-    """Re-registering an identical SlidingWindow config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original window; conflict does too."""
     reg = RateLimitRegistry()
+    original = _sliding_window("dup")
+    reg.register(original)
+
     reg.register(_sliding_window("dup"))
-    reg.register(_sliding_window("dup"))  # identical - no-op
+
+    assert reg.get_rate_limit("dup") is original
     with pytest.raises(ValueError, match="rate-limit name already registered"):
         reg.register(_sliding_window("dup", limit=99))
+    assert reg.get_rate_limit("dup") is original
 
 
 # ── Cross-dict name collision is allowed ────────────────────────

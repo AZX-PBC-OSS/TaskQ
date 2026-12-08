@@ -9,7 +9,9 @@ must fail on both checkers.
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from datetime import datetime
+from typing import Any
 
 import asyncpg
 import structlog
@@ -42,7 +44,12 @@ from taskq.timescale import (
 from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
-from taskq.worker import worker_main, worker_main_async
+from taskq.worker import (
+    run_worker_to_exit,
+    worker_main,
+    worker_main_async,
+)
+from taskq.worker.health import check_live
 from taskq.worker.run import (
     worker_main as run_worker_main,
 )
@@ -118,6 +125,17 @@ async def run_worker_async_without_clobbering_logging(
     rc_pkg: int = await worker_main_async(settings, configure_logging=False)
     rc_run: int = await run_worker_main_async(settings, configure_logging=True)
     return rc_pkg, rc_run
+
+
+async def probe_event_loop_liveness() -> tuple[bool, str]:
+    """The promoted ``check_live`` accepts its validated keyword-only timeout."""
+    ok, reason = await check_live(timeout=5.0)
+    return ok, reason
+
+
+def exit_via_lazy_worker_reexport(coro: Coroutine[Any, Any, int]) -> int:
+    """The lazy ``taskq.worker.run_worker_to_exit`` re-export has the run-module callable's shape."""
+    return run_worker_to_exit(coro)
 
 
 def redis_protocol_assigns_into_typed_redis_doors(

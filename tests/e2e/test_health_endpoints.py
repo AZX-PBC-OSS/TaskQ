@@ -146,7 +146,7 @@ async def test_health_live_endpoint(
     worker's bootstrap (``_bootstrap.py:572-575``). The test execs a
     Python one-liner inside the container that connects to the socket
     and issues a raw HTTP GET. The event-loop liveness probe schedules
-    a ``call_later(0.01)`` callback and waits up to 1 s for it to fire
+    a ``call_later`` callback and waits up to 1 s for it to fire
     (``worker/health.py:check_live``); a healthy worker returns
     ``{"status":"ok"}`` with HTTP 200.
     """

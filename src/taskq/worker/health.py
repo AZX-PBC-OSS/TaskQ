@@ -24,6 +24,7 @@ pass against a worker that is silently down.
 import asyncio
 import contextlib
 import errno
+import math
 import os
 import socket
 import time
@@ -45,6 +46,30 @@ from taskq.worker.deps import POOL_INFRA_EXCEPTIONS, WorkerDeps
 from taskq.worker.shutdown import ShutdownPhase
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+__all__ = [
+    "CHECK_LIVE_TIMEOUT_SECS",
+    "HealthReport",
+    "HealthServer",
+    "HealthTcpBindError",
+    "HealthUnixBindCollisionError",
+    "MaintenanceHealth",
+    "ParsedHttpRequest",
+    "ReadinessCheck",
+    "UnixHealthProbeResult",
+    "build_ready_body",
+    "check_live",
+    "compute_health",
+    "default_worker_health_socket_path",
+    "maintenance_health",
+    "probe_unix_health_socket",
+    "read_http_request",
+    "read_http_request_outcome",
+    "register_readiness_check",
+    "serve_http_health_connection",
+    "unregister_readiness_check",
+    "write_http_response",
+]
 
 
 def default_worker_health_socket_path(pid: int | None = None) -> str:
@@ -185,28 +210,66 @@ class HealthReport:
 
 
 CHECK_LIVE_TIMEOUT_SECS: Final[float] = 1.0
-"""Maximum time :func:`check_live` waits for its event-loop callback to fire."""
+"""Default maximum time :func:`check_live` waits for its event-loop callback to fire."""
 
 
-async def check_live() -> tuple[bool, str]:
+async def check_live(
+    *, timeout: float = CHECK_LIVE_TIMEOUT_SECS
+) -> tuple[bool, str]:  # noqa: ASYNC109  # Why: timeout is the public per-call deadline, validated and consumed by asyncio.wait_for inside.
     """Probe event-loop responsiveness via a scheduled callback.
 
-    Schedules ``loop.call_later(0.01, ...)`` and waits up to
-    :data:`CHECK_LIVE_TIMEOUT_SECS` (1.0 s) for the callback to fire.
-    Returns ``(True, "ok")`` if the loop is responsive.
+    Schedules a timer callback on the running loop and requires it to run
+    within *timeout* seconds (default :data:`CHECK_LIVE_TIMEOUT_SECS`, 1.0 s).
+    Returns ``(True, "ok")`` when it does; ``(False, <reason>)`` — the reason
+    naming the timeout — otherwise, the signature of a loop wedged by a
+    synchronous callback that never yields to the timer wheel.
+
+    The verdict reads the callback's actual fire time, not just the wait's
+    outcome: a loop that stalls past *timeout* and then unblocks resolves
+    the wait (the probe callback and the wait's timeout callback land in
+    the same timer batch, the probe's earlier deadline first), so a bare
+    wait result would report a stalled loop as live.
+
+    *timeout* must be a finite, positive number of seconds; ``bool``, non-positive
+    values, ``nan`` and ``inf`` raise ``ValueError``.
+
+    The timer handle is cancelled on every exit path (success, timeout,
+    cancellation), so a probe never leaves a stale callback scheduled on the
+    loop.
     """
+    if isinstance(timeout, bool):
+        raise ValueError(f"timeout must be a number of seconds, got bool: {timeout!r}")
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be finite and positive, got {timeout!r}")
+
     loop = asyncio.get_running_loop()
     responded = asyncio.Event()
+    started = loop.time()
+    # The probe's own timer must come due strictly before the wait_for timeout
+    # (an idle loop can only report responsive); cap the delay at half the
+    # timeout so sub-centisecond timeouts still give the loop a chance to run
+    # the callback instead of answering a structurally-guaranteed False.
+    probe_delay = min(0.01, timeout / 2)
+    fired_at: float | None = None
 
-    def _on_fired() -> None:
+    def on_fired() -> None:
+        nonlocal fired_at
+        fired_at = loop.time()
         responded.set()
 
-    loop.call_later(0.01, _on_fired)
+    timer_handle = loop.call_later(probe_delay, on_fired)
     try:
-        await asyncio.wait_for(responded.wait(), timeout=CHECK_LIVE_TIMEOUT_SECS)
-        return True, "ok"
+        await asyncio.wait_for(responded.wait(), timeout=timeout)
+        responsive = fired_at is not None and fired_at <= started + timeout
     except TimeoutError:
-        return False, f"event loop unresponsive (timeout after {CHECK_LIVE_TIMEOUT_SECS}s)"
+        responsive = False
+    finally:
+        timer_handle.cancel()
+
+    if not responsive:
+        return False, f"event loop unresponsive (timeout after {timeout}s)"
+    return True, "ok"
 
 
 async def _ping_slot_pool_once(deps: WorkerDeps) -> tuple[bool, str | None]:
