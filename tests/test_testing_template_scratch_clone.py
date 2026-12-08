@@ -38,6 +38,21 @@ from tests._template_db_fixtures import (
 pytestmark = pytest.mark.integration
 
 
+class _HangingDropConnection:
+    """Delegating connection whose ``DROP DATABASE`` never completes."""
+
+    def __init__(self, inner: asyncpg.Connection) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        if query.lstrip().upper().startswith("DROP DATABASE"):
+            await asyncio.Future()
+        return await self._inner.execute(query, *args, **kwargs)
+
+
 async def test_clone_scratch_db_clones_a_sealed_template_directly(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:
@@ -254,59 +269,81 @@ async def test_failed_post_clone_setup_cleans_up_after_closing_the_admin_connect
         await _drop_quietly(pg_dsn, scratch_name)
 
 
-async def test_cancelled_cleanup_keeps_the_post_clone_setup_error_and_closes_sessions(
+@pytest.mark.parametrize(
+    "signal_case",
+    [
+        pytest.param("cancelled", id="cancelled"),
+        pytest.param("keyboard-interrupt", id="keyboard-interrupt"),
+    ],
+)
+async def test_cancelled_cleanup_propagates_signal_and_closes_sessions(
     pg_dsn: str,
     templates: _TemplateHarness,
     monkeypatch: pytest.MonkeyPatch,
     structlog_capture: list[structlog.types.EventDict],
+    signal_case: str,
 ) -> None:
     params: dict[str, Any] = {
         "schema": "tq_post_setup_cleanup_cancel",
         "extra_fingerprint": "post-setup-cleanup-cancel",
     }
     tpl_db = await templates.ensure(**params)
-    scratch_name = _scratch_name("post_setup_cleanup_cancel")
-    failure = RuntimeError("post-clone setup failed before cleanup was cancelled")
+    scratch_name = _scratch_name(f"post_setup_cleanup_{signal_case.replace('-', '_')}")
+    failure = RuntimeError("post-clone setup failed before cleanup was interrupted")
     real_connect = asyncpg.connect
     connections: list[asyncpg.Connection] = []
+    setup_failed = False
 
-    async def _connect_cancelling_drop(dsn: str, **kwargs: Any) -> Any:
+    async def _connect_interrupting_cleanup(dsn: str, **kwargs: Any) -> Any:
+        if setup_failed and signal_case == "keyboard-interrupt":
+            raise KeyboardInterrupt("operator interrupted setup cleanup")
         inner = await real_connect(dsn, **kwargs)
         connections.append(inner)
         return _CancellingConnection(inner, cancel_on="drop")
 
     async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        nonlocal setup_failed
+        setup_failed = True
         raise failure
 
+    expected_signal: type[BaseException] = (
+        asyncio.CancelledError if signal_case == "cancelled" else KeyboardInterrupt
+    )
+    baseline = await _session_count(pg_dsn)
     try:
         with monkeypatch.context() as scoped:
-            scoped.setattr(asyncpg, "connect", _connect_cancelling_drop)
-            clone = asyncio.create_task(
-                clone_scratch_db(
-                    pg_dsn,
-                    scratch_name,
-                    template_db=tpl_db,
-                    template_prefix=_template_prefix(),
-                    post_clone_setup=_failing_setup,
+            scoped.setattr(asyncpg, "connect", _connect_interrupting_cleanup)
+            if signal_case == "cancelled":
+                clone = asyncio.create_task(
+                    clone_scratch_db(
+                        pg_dsn,
+                        scratch_name,
+                        template_db=tpl_db,
+                        template_prefix=_template_prefix(),
+                        post_clone_setup=_failing_setup,
+                    )
                 )
-            )
-            with pytest.raises(RuntimeError) as excinfo:
-                await clone
+                with pytest.raises(expected_signal):
+                    await clone
+                assert clone.cancelled(), "the clone task must finish in the cancelled state"
+            else:
+                with pytest.raises(expected_signal):
+                    await clone_scratch_db(
+                        pg_dsn,
+                        scratch_name,
+                        template_db=tpl_db,
+                        template_prefix=_template_prefix(),
+                        post_clone_setup=_failing_setup,
+                    )
 
-        assert excinfo.value is failure, (
-            "cancelling cleanup must not replace the original post_clone_setup failure"
+        assert len(connections) == (2 if signal_case == "cancelled" else 1)
+        assert all(conn.is_closed() for conn in connections), (
+            "both the clone session and any opened cleanup session must close deterministically"
         )
-        assert connections and all(conn.is_closed() for conn in connections), (
-            "both the clone session and the cancelled cleanup session must be closed"
-        )
-        events = [
-            event
-            for event in structlog_capture
-            if event["event"] == "scratch-db-setup-cleanup-failed"
-        ]
-        assert len(events) == 1
-        assert events[0]["database"] == scratch_name
-        assert events[0]["error_type"] == "CancelledError"
+        assert await _session_count(pg_dsn) == baseline
+        assert not any(
+            event["event"] == "scratch-db-setup-cleanup-failed" for event in structlog_capture
+        ), "external cancellation or interrupt must not be logged as a cleanup failure"
     finally:
         for conn in connections:
             await conn.close()
@@ -365,6 +402,69 @@ async def test_failed_cleanup_keeps_the_post_clone_setup_error_and_reports_it(
         if password:
             assert password not in repr(events), "cleanup logging must never echo the DSN password"
     finally:
+        await _drop_quietly(pg_dsn, scratch_name)
+
+
+async def test_cleanup_timeout_keeps_the_setup_error_and_closes_sessions(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A wedged cleanup is bounded without replacing the setup failure."""
+    params: dict[str, Any] = {
+        "schema": "tq_post_setup_cleanup_timeout",
+        "extra_fingerprint": "post-setup-cleanup-timeout",
+    }
+    tpl_db = await templates.ensure(**params)
+    scratch_name = _scratch_name("post_setup_cleanup_timeout")
+    setup_failure = RuntimeError("post-clone setup failed before cleanup hung")
+    real_connect = asyncpg.connect
+    connections: list[asyncpg.Connection] = []
+
+    async def _connect_hanging_drop(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        connections.append(inner)
+        return _HangingDropConnection(inner)
+
+    async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
+        raise setup_failure
+
+    baseline = await _session_count(pg_dsn)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect_hanging_drop)
+            with pytest.raises(RuntimeError) as excinfo:
+                await asyncio.wait_for(
+                    clone_scratch_db(
+                        pg_dsn,
+                        scratch_name,
+                        template_db=tpl_db,
+                        template_prefix=_template_prefix(),
+                        post_clone_setup=_failing_setup,
+                        operation_timeout_secs=0.5,
+                    ),
+                    timeout=3,
+                )
+
+        assert excinfo.value is setup_failure
+        events = [
+            event
+            for event in structlog_capture
+            if event["event"] == "scratch-db-setup-cleanup-failed"
+        ]
+        assert len(events) == 1
+        assert events[0]["database"] == scratch_name
+        assert events[0]["error_type"] == "TimeoutError"
+        assert len(connections) == 2
+        assert all(conn.is_closed() for conn in connections)
+        assert await _session_count(pg_dsn) == baseline
+        assert await _template_state(pg_dsn, scratch_name) is not None, (
+            "positive control: the interrupted cleanup did not drop the scratch database"
+        )
+    finally:
+        for conn in connections:
+            conn.terminate()
         await _drop_quietly(pg_dsn, scratch_name)
 
 

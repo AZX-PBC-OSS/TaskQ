@@ -160,10 +160,24 @@ class _TemplateHarness:
             self.scratch.remove(db_name)
 
     async def cleanup(self) -> None:
+        # Why Exception per drop: every owned database must be attempted even
+        # when an earlier drop fails, while external cancellation still
+        # interrupts teardown immediately.
+        errors: list[Exception] = []
         for db_name in reversed(self.scratch):
-            await drop_scratch_db(self.admin_dsn, db_name)
+            try:
+                await drop_scratch_db(self.admin_dsn, db_name)
+            except Exception as exc:
+                errors.append(exc)
         for tpl_db in reversed(self.templates):
-            await _drop_template(self.admin_dsn, tpl_db)
+            try:
+                await _drop_template(self.admin_dsn, tpl_db)
+            except Exception as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("template harness cleanup failed", errors)
 
 
 @pytest_asyncio.fixture(scope="module")

@@ -26,6 +26,7 @@ import structlog
 from taskq.testing.template import drop_scratch_db
 from tests._template_db_fixtures import (
     _ROLE_PASSWORD,
+    _CancellingConnection,
     _create_database,
     _drop_quietly,
     _drop_template,
@@ -184,6 +185,22 @@ class _ReadFailingConnection:
         raise asyncpg.exceptions.InsufficientPrivilegeError(
             "permission denied for table pg_stat_activity"
         )
+
+
+class _FetchCancellingConnection:
+    """Delegating connection whose ``pg_stat_activity`` read cancels its caller."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await asyncio.sleep(0)
 
 
 class _HangingReadConnection:
@@ -507,7 +524,6 @@ async def test_template_unseal_timeout_does_not_report_a_blocked_drop(
     ("diagnostic_failure", "error_type"),
     [
         pytest.param("connection-refused", "ConnectionRefusedError", id="connection-refused"),
-        pytest.param("cancelled", "CancelledError", id="cancelled"),
         pytest.param("query-failed", "InsufficientPrivilegeError", id="query-failed"),
     ],
 )
@@ -521,9 +537,9 @@ async def test_failed_diagnostics_keep_the_drop_error_and_the_template_seal(
 ) -> None:
     """A diagnostic that fails is reported by type only and changes nothing else.
 
-    A snapshot that cannot open its connection, is cancelled, or reaches the
-    catalog and is refused there all report the same way - and the last of
-    those must still close the session it did open.
+    A snapshot that cannot open its connection or reaches the catalog and is
+    refused there both report the same way - and the latter must still close
+    the session it did open.
     """
     params: dict[str, Any] = {"schema": "tq_diag_failed", "extra_fingerprint": "diag-failed"}
     tpl_db = await templates.ensure(**params)
@@ -535,11 +551,6 @@ async def test_failed_diagnostics_keep_the_drop_error_and_the_template_seal(
     async def _connect(dsn: str, **kwargs: Any) -> Any:
         if drop_failed and diagnostic_failure == "connection-refused":
             raise ConnectionRefusedError("the diagnostic connection was refused")
-        if drop_failed and diagnostic_failure == "cancelled":
-            task = asyncio.current_task()
-            assert task is not None
-            task.cancel()
-            await asyncio.sleep(0)
         inner = await real_connect(dsn, **kwargs)
         opened.append(inner)
         conn = _DropFailingConnection(
@@ -583,6 +594,88 @@ async def test_failed_diagnostics_keep_the_drop_error_and_the_template_seal(
     assert await _session_count(pg_dsn) == baseline
 
 
+@pytest.mark.parametrize(
+    ("signal_case", "expected_signal"),
+    [
+        pytest.param("connect-cancelled", asyncio.CancelledError, id="connect-cancelled"),
+        pytest.param("fetch-cancelled", asyncio.CancelledError, id="fetch-cancelled"),
+        pytest.param("close-cancelled", asyncio.CancelledError, id="close-cancelled"),
+        pytest.param("connect-keyboard-interrupt", KeyboardInterrupt, id="keyboard-interrupt"),
+    ],
+)
+async def test_cancelled_diagnostics_propagate_signal_and_preserve_seal_and_close_sessions(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+    signal_case: str,
+    expected_signal: type[BaseException],
+) -> None:
+    """External cancellation or process interrupt during diagnostics must propagate.
+
+    The diagnostic side channel must never swallow ``asyncio.CancelledError``
+    or ``KeyboardInterrupt`` and replace it with the earlier drop error; every
+    opened session must still close deterministically and the restored template
+    seal must remain intact.
+    """
+    params: dict[str, Any] = {"schema": "tq_diag_cancel", "extra_fingerprint": "diag-cancel"}
+    tpl_db = await templates.ensure(**params)
+    drop_error = _drop_error("in-use")
+    drop_failed: list[bool] = []
+    opened: list[asyncpg.Connection] = []
+    real_connect = asyncpg.connect
+
+    async def _connect(dsn: str, **kwargs: Any) -> Any:
+        if drop_failed and signal_case == "connect-cancelled":
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+        if drop_failed and signal_case == "connect-keyboard-interrupt":
+            raise KeyboardInterrupt("operator interrupted drop diagnostics")
+        inner = await real_connect(dsn, **kwargs)
+        opened.append(inner)
+        conn = _DropFailingConnection(
+            inner, error=drop_error, on_drop_failure=lambda: drop_failed.append(True)
+        )
+        if not drop_failed:
+            return conn
+        if signal_case == "fetch-cancelled":
+            return _FetchCancellingConnection(conn)
+        if signal_case == "close-cancelled":
+            return _CancellingConnection(conn, cancel_on="close")
+        return conn
+
+    baseline = await _session_count(pg_dsn)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect)
+            if expected_signal is asyncio.CancelledError:
+                drop = asyncio.create_task(_drop_template(pg_dsn, tpl_db))
+                with pytest.raises(asyncio.CancelledError):
+                    await drop
+                assert drop.cancelled(), "the drop task must finish in the cancelled state"
+            else:
+                with pytest.raises(expected_signal):
+                    await _drop_template(pg_dsn, tpl_db)
+
+        assert not any(
+            event["event"].startswith("database-drop-") for event in structlog_capture
+        ), "external cancellation or interrupt must not be logged as a diagnostic outcome"
+        state = await _template_state(pg_dsn, tpl_db)
+        assert state is not None
+        assert bool(state["datistemplate"]) is True, "the template seal must remain restored"
+        assert bool(state["datallowconn"]) is False
+        assert len(opened) == (2 if signal_case in {"fetch-cancelled", "close-cancelled"} else 1)
+        assert all(conn.is_closed() for conn in opened), (
+            "every session opened before cancellation must close deterministically"
+        )
+        assert await _session_count(pg_dsn) == baseline
+    finally:
+        for conn in opened:
+            conn.terminate()
+
+
 @pytest.mark.parametrize("hang_close", [False, True], ids=["read", "close-after-read-timeout"])
 async def test_hanging_diagnostic_read_times_out_and_closes_its_connection(
     pg_dsn: str,
@@ -614,8 +707,10 @@ async def test_hanging_diagnostic_read_times_out_and_closes_its_connection(
     monkeypatch.setattr(asyncpg, "connect", _connect)
     try:
         with pytest.raises(asyncpg.exceptions.ObjectInUseError) as excinfo:
-            # The outer bound is only a test safeguard. If the diagnostic's own
-            # bound disappears, its cancellation is reported as CancelledError.
+            # The outer bound is only a test safeguard. If the diagnostic's
+            # own bound disappears, the outer cancellation is not a
+            # diagnostic fault and propagates, surfacing here as TimeoutError
+            # instead of the drop error and failing the test.
             await asyncio.wait_for(
                 drop_scratch_db(pg_dsn, db_name, operation_timeout_secs=0.2), timeout=3
             )

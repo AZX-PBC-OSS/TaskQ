@@ -28,8 +28,9 @@ administrator.
 database grants and default privileges PostgreSQL does not inherit into a
 fresh database: with ``migrate_dsn`` it runs on a temporary admin connection
 before the migration connection opens; without one it shares the single admin
-template connection. The identity ``migrate_dsn`` authenticates as is asserted
-against ``migrate_role`` (or its URI username) before any migration runs.
+template connection. The effective role (``current_user``) used by
+``migrate_dsn`` is asserted against ``migrate_role`` (or its URI username)
+before any migration runs.
 
 The template's name is derived from a SHA-256 fingerprint of the inputs that
 determine its contents (migration set and rendered checksums, schema name,
@@ -81,8 +82,10 @@ exception. Both drop functions then take one bounded snapshot of
 ``database-drop-blocked`` warning naming the sessions that hold the database:
 pid, role, application, state, wait event, timings and blocking pids, never
 SQL text, query ids or client addresses. The snapshot is best effort; when it
-fails or is cancelled, ``database-drop-diagnostics-failed`` reports that by
-exception type alone and the drop error still propagates.
+fails or runs out of time, ``database-drop-diagnostics-failed`` reports that
+by exception type alone and the drop error still propagates, while external
+cancellation or a process-control signal during the snapshot propagates
+instead of being logged and swallowed.
 
 This module is importable without the ``asyncpg`` driver: the driver and the
 migration runner are imported lazily inside the functions that need them, so
@@ -225,7 +228,7 @@ type DropBlockReason = Literal["timeout", "in_use"]
 
 @dataclass(frozen=True, slots=True)
 class _MigrateIdentity:
-    """A separate migration connection paired with the role it must authenticate as."""
+    """A separate migration connection paired with its required effective role."""
 
     dsn: str
     role: str
@@ -251,6 +254,8 @@ def migration_fingerprint(
     actors when requested, the caller's ``extra_fingerprint``, and the
     non-default ``phase`` / ``base_template`` / ``owner`` / ``migrate_role``.
     It never contains a DSN, a credential, or invocation-specific randomness.
+    ``owner``, like ``base_template``, must be a plain unquoted PostgreSQL
+    identifier (``[A-Za-z_][A-Za-z0-9_]*``, at most 63 bytes).
     """
     require_schema(schema)
     resolved_phase = _require_phase(phase)
@@ -301,10 +306,11 @@ def template_db_name(
 ) -> str:
     """Return the database name for the template of these inputs.
 
-    Raises :class:`ValueError` when the prefix is not a PostgreSQL identifier
-    or the resulting name exceeds PostgreSQL's 63-byte identifier limit. An
-    over-long name is rejected loudly rather than truncated: truncation would
-    let two inputs silently share one template.
+    Raises :class:`ValueError` when the prefix or ``owner`` is not a plain
+    unquoted PostgreSQL identifier (``[A-Za-z_][A-Za-z0-9_]*``, at most 63
+    bytes) or the resulting name exceeds PostgreSQL's 63-byte identifier
+    limit. An over-long name is rejected loudly rather than truncated:
+    truncation would let two inputs silently share one template.
     """
     _require_pg_identifier(prefix, what="prefix")
     digest = migration_fingerprint(
@@ -353,23 +359,29 @@ async def ensure_migrated_template_db(
     layers it on an existing sealed template instead of ``template0``. A
     sealed template of these inputs is returned as-is even if its
     ``base_template`` has since been dropped: the child holds its own files,
-    so the base only matters while the child is being built. The lock wait is
-    bounded by ``lock_timeout_secs`` and every connection and statement by
+    so the base only matters while the child is being built. A build layered
+    on a custom base retries the base's clone contention with the module's
+    fixed default attempt bound. The lock wait is bounded by
+    ``lock_timeout_secs`` and every connection and statement by
     ``operation_timeout_secs``.
 
-    ``owner`` becomes the template database's owner. With ``migrate_dsn``, the
-    database lifecycle stays on ``admin_dsn`` while ``apply_pending``,
-    ``seed_actors`` and ``extra_setup`` run as the role the DSN authenticates
-    as - ``migrate_role`` when given, otherwise the DSN's URI username - so
-    the migrated objects are owned by that role rather than the administrator.
-    With a separate migration connection, ``pre_migrate_setup`` runs on a
-    temporary admin connection first; a single-DSN build runs it on the same
-    admin connection as the migrations. It establishes the database grants and
-    default privileges a fresh database does not inherit.
-    A ``migrate_dsn`` that authenticates as a role other than ``migrate_role``
-    (or its own URI username when ``migrate_role`` is omitted) fails the build
-    rather than leaving objects owned by a role the template's name does not
-    claim.
+    ``owner`` becomes the template database's owner; it must be a plain
+    unquoted PostgreSQL identifier (``[A-Za-z_][A-Za-z0-9_]*``, at most 63
+    bytes), because the build interpolates it into ``OWNER`` DDL. With
+    ``migrate_dsn``, the database lifecycle stays on ``admin_dsn`` while
+    ``apply_pending``, ``seed_actors`` and ``extra_setup`` run with the
+    session's effective role - ``migrate_role`` when given, otherwise the
+    DSN's URI username - so the migrated objects are owned by that role rather than
+    the administrator. With a separate migration connection,
+    ``pre_migrate_setup`` runs on a temporary admin connection first; a
+    single-DSN build runs it on the same admin connection as the migrations.
+    It establishes the database grants and default privileges a fresh database
+    does not inherit.
+
+    A ``migrate_dsn`` session whose ``current_user`` differs from
+    ``migrate_role`` (or its own URI username when ``migrate_role`` is omitted)
+    fails the build rather than leaving objects owned by a role the template's
+    name does not claim.
     """
     _require_fingerprinted_hooks(extra_setup, pre_migrate_setup, extra_fingerprint)
     resolved_phase = _require_phase(phase)
@@ -482,16 +494,23 @@ async def clone_scratch_db(
     (``IS_TEMPLATE = true``, ``ALLOW_CONNECTIONS = false``), which is what
     guarantees the clone is never a partial build. Fails closed: an existing
     ``db_name`` is never dropped or reused, so a stale target surfaces as
-    PostgreSQL's duplicate-database error.
+    PostgreSQL's duplicate-database error. ``template_prefix`` plays the role
+    ``drop_scratch_db`` gives ``protected_prefixes``: a ``db_name`` starting
+    with it or the persistent default prefix is refused, so a scratch
+    database can never occupy the caller's template namespace.
 
-    ``owner`` becomes the scratch database's owner. ``post_clone_setup`` runs
-    on the administrative connection once the clone exists, so the
-    database-level state PostgreSQL does not copy from a template - a
-    ``GRANT ... ON DATABASE``, an ``ALTER DATABASE ... SET`` - is re-applied
-    to each clone. If it fails or is cancelled, the new scratch database is
-    dropped through a fresh bounded connection and the original error
-    propagates; that cleanup is best effort, and its own failure is logged
-    rather than raised in place of the cause.
+    ``owner`` becomes the scratch database's owner; it must be a plain
+    unquoted PostgreSQL identifier (``[A-Za-z_][A-Za-z0-9_]*``, at most 63
+    bytes), because the clone interpolates it into ``OWNER`` DDL.
+    ``post_clone_setup`` runs on the administrative connection once the clone
+    exists, so the database-level state PostgreSQL does not copy from a
+    template - a ``GRANT ... ON DATABASE``, an ``ALTER DATABASE ... SET`` - is
+    re-applied to each clone. If the hook fails or is cancelled, the new
+    scratch database is dropped through a fresh bounded connection and the
+    original error propagates. That cleanup is best effort: an ordinary
+    cleanup failure or its own timeout is logged by type rather than raised in
+    place of the cause, while external cancellation or a process-control
+    signal during cleanup propagates and replaces the earlier error.
 
     Every connection and statement is bounded by ``operation_timeout_secs``.
     Concurrent clones are retried only on SQLSTATE 55006 (``object_in_use``,
@@ -571,7 +590,10 @@ async def create_migrated_scratch_db(
     through unchanged. ``scratch_owner`` and ``post_clone_setup`` describe
     the clone: the resulting database's owner, and a hook that runs on the
     administrative connection after the clone exists for the database-level
-    state PostgreSQL does not copy from a template.
+    state PostgreSQL does not copy from a template. ``template_owner`` and
+    ``scratch_owner`` must be plain unquoted PostgreSQL identifiers
+    (``[A-Za-z_][A-Za-z0-9_]*``, at most 63 bytes), because the build and the
+    clone interpolate them into ``OWNER`` DDL.
 
     Fails closed like :func:`clone_scratch_db`: an existing ``db_name`` is
     never dropped or reused, and concurrent clones retry only transient
@@ -580,8 +602,10 @@ async def create_migrated_scratch_db(
     Every scratch argument is validated before the template is built or any
     connection is opened; cloning, ``post_clone_setup`` and its failure
     cleanup then delegate to :func:`clone_scratch_db`, so both entry points
-    share one clone contract. The template build's lock wait is bounded by
-    ``lock_timeout_secs`` and every connection and statement by
+    share one clone contract. ``clone_attempts`` bounds only the final
+    scratch clone; a chained base-template build retries contention with the
+    module's fixed default bound. The template build's lock wait is bounded
+    by ``lock_timeout_secs`` and every connection and statement by
     ``operation_timeout_secs``.
     """
     _require_pg_identifier(template_prefix, what="template_prefix")
@@ -643,8 +667,9 @@ async def drop_scratch_db(
 
     A drop that PostgreSQL refuses because sessions still hold the database,
     or that exhausts its statement timeout, is reported with one bounded
-    ``database-drop-blocked`` snapshot of those sessions before the original
-    error propagates.
+    ``database-drop-blocked`` snapshot of those sessions. An ordinary
+    diagnostic failure preserves the original drop error; external
+    cancellation or a process-control signal during diagnostics propagates.
     """
     if isinstance(protected_prefixes, (str, bytes)):
         raise TypeError(
@@ -708,10 +733,11 @@ async def drop_template_db(
     statement fails, a database that was sealed is re-sealed best effort (a
     restore failure is logged, never raised), so the original drop error
     propagates unchanged and an intact template is not left looking like a
-    crashed partial build. Before that error propagates, a drop blocked by
-    sessions holding the database - or one that exhausts its statement
-    timeout - is reported with one bounded ``database-drop-blocked`` snapshot
-    of those sessions.
+    crashed partial build. A drop blocked by sessions holding the database -
+    or one that exhausts its statement timeout - is reported with one bounded
+    ``database-drop-blocked`` snapshot of those sessions. An ordinary
+    diagnostic failure preserves the original drop error; external
+    cancellation or a process-control signal during diagnostics propagates.
     """
     _require_pg_identifier(tpl_db, what="tpl_db")
     _require_pg_identifier(expected_prefix, what="expected_prefix")
@@ -785,9 +811,10 @@ async def _blocked_drop_diagnostics(
     """Report the sessions holding *db_name* when the enclosed drop is blocked.
 
     Wraps exactly the drop step, so only the failures a blocked ``DROP
-    DATABASE`` produces open a diagnostic connection; the original exception
-    always propagates unchanged, and a diagnostic that fails or is cancelled
-    is reported rather than replacing it.
+    DATABASE`` produces open a diagnostic connection. A diagnostic that fails
+    or runs out of time is reported rather than replacing the drop error,
+    while external cancellation or a process-control signal during the
+    diagnostic propagates instead.
     """
     try:
         yield
@@ -871,10 +898,12 @@ async def _report_blocked_drop(
             session_count=len(sessions),
             session_limit=_DROP_DIAGNOSTIC_SESSION_LIMIT,
         )
-    except BaseException as exc:
+    except Exception as exc:
         # Why swallowed and reported by type only: diagnostics are a bounded
-        # side channel, so a failed or cancelled snapshot is reported with its
+        # side channel, so a failed or timed-out snapshot is reported with its
         # exception type and never with its message, which can carry a DSN.
+        # External cancellation and process-control signals are control flow,
+        # not diagnostic faults, so they propagate to the caller.
         logger.warning(
             "database-drop-diagnostics-failed",
             operation=operation,
@@ -1038,7 +1067,7 @@ async def _apply_template_migrations(
 
 
 async def _require_migrate_identity(conn: asyncpg.Connection, migrate_role: str) -> None:
-    """Fail the build when ``migrate_dsn`` authenticated as another role.
+    """Fail the build when the migration session uses another effective role.
 
     The role name is compared against the server's ``current_user``, never
     interpolated into SQL, so any PostgreSQL role name is valid - and neither
@@ -1048,7 +1077,7 @@ async def _require_migrate_identity(conn: asyncpg.Connection, migrate_role: str)
     current_user = await conn.fetchval("SELECT current_user")
     if current_user != migrate_role:
         raise ValueError(
-            "migrate_dsn authenticated as a different role than the template's migrations "
+            "migrate_dsn is running as a different effective role than the template's migrations "
             "are configured to run as: the template's objects would be owned by a role "
             "its name does not claim"
         )
@@ -1173,9 +1202,12 @@ async def _drop_setup_failed_clone(
 
     A fresh bounded connection is used on purpose: the caller's ``admin_conn``
     may be aborted or broken by the very failure being handled, and teardown
-    must not depend on it. Any cleanup failure is reported and swallowed - the
-    caller's primary exception is what it must see - and the fields name only
-    non-sensitive values.
+    must not depend on it. An ordinary cleanup failure or the helper's own
+    timeout is reported by type only and swallowed - the caller's primary
+    exception is what it must see - and the fields name only non-sensitive
+    values. External cancellation and process-control signals during cleanup
+    are control flow rather than cleanup faults, so they propagate and
+    replace that earlier exception.
     """
     cleanup_timeout = min(_SETUP_CLEANUP_TIMEOUT_SECS, operation_timeout_secs)
     try:
@@ -1186,7 +1218,7 @@ async def _drop_setup_failed_clone(
                 protected_prefixes=(template_prefix,),
                 operation_timeout_secs=cleanup_timeout,
             )
-    except BaseException as exc:
+    except Exception as exc:
         logger.warning(
             "scratch-db-setup-cleanup-failed",
             database=db_name,
@@ -1428,7 +1460,7 @@ def _require_migrate_role_value(migrate_role: object) -> str:
 def _resolve_migrate_identity(
     migrate_dsn: str | None, migrate_role: str | None
 ) -> _MigrateIdentity | None:
-    """Resolve the migration connection and the role it must authenticate as.
+    """Resolve the migration connection and its required effective role.
 
     Explicit ``migrate_role`` wins; otherwise the role is the DSN's decoded
     URI username. Both the DSN and the role are validated before any

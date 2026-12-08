@@ -862,6 +862,19 @@ async def test_clone_rejects_an_invalid_template_prefix(
         )
 
 
+async def test_clone_rejects_scratch_name_in_custom_template_prefix(
+    forbid_connections: None,
+) -> None:
+    prefix = "tq_recipe_deadbeef_w0_"
+    with pytest.raises(ValueError, match="protected template prefix"):
+        await clone_scratch_db(
+            _NEVER_DIALED_DSN,
+            f"{prefix}scratch",
+            template_db="tq_sealed_template",
+            template_prefix=prefix,
+        )
+
+
 async def test_clone_rejects_a_non_uri_admin_dsn_without_echoing_credentials(
     forbid_connections: None,
 ) -> None:
@@ -2127,6 +2140,104 @@ async def test_drop_template_refuses_the_connection_own_database(pg_dsn: str) ->
     own_database = str(await _fetchval(pg_dsn, "SELECT current_database()"))
     with pytest.raises(ValueError, match="own database"):
         await drop_template_db(pg_dsn, own_database, expected_prefix=own_database)
+
+
+class _TargetedDropFailingConnection:
+    """Delegating connection that fails ``DROP DATABASE`` for specific database names."""
+
+    def __init__(self, inner: asyncpg.Connection, *, errors_by_db: dict[str, Exception]) -> None:
+        self._inner = inner
+        self._errors_by_db = errors_by_db
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        normalized = query.lstrip().upper()
+        if normalized.startswith("DROP DATABASE"):
+            for db_name, error in self._errors_by_db.items():
+                if f'"{db_name}"' in query:
+                    raise error
+        return await self._inner.execute(query, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "fail_template",
+    [pytest.param(False, id="single-failure"), pytest.param(True, id="multiple-failures")],
+)
+async def test_template_harness_cleanup_attempts_every_drop_when_earlier_drops_fail(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_template: bool,
+) -> None:
+    """Shared harness teardown drops every remaining database even after an earlier drop fails."""
+    suffix = "multi" if fail_template else "single"
+    sc_first = _scratch_name(f"harness_cleanup_{suffix}_1")
+    sc_second = _scratch_name(f"harness_cleanup_{suffix}_2")
+    tpl_first = f"{_template_prefix()}harness_cleanup_{suffix}_1"
+    tpl_second = f"{_template_prefix()}harness_cleanup_{suffix}_2"
+
+    scratch_error = asyncpg.exceptions.InsufficientPrivilegeError("injected scratch drop failure")
+    template_error = asyncpg.exceptions.InsufficientPrivilegeError("injected template drop failure")
+    errors_by_db: dict[str, Exception] = {sc_second: scratch_error}
+    if fail_template:
+        errors_by_db[tpl_second] = template_error
+
+    harness = _TemplateHarness(
+        admin_dsn=pg_dsn,
+        templates=[tpl_first, tpl_second],
+        scratch=[sc_first, sc_second],
+    )
+    real_connect = asyncpg.connect
+
+    async def _connect(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        return _TargetedDropFailingConnection(inner, errors_by_db=errors_by_db)
+
+    try:
+        for db_name in (sc_first, sc_second):
+            await _drop_quietly(pg_dsn, db_name)
+            await _create_database(pg_dsn, db_name)
+        for tpl_db in (tpl_first, tpl_second):
+            await _drop_template(pg_dsn, tpl_db)
+            await _create_database(pg_dsn, tpl_db)
+            await _execute(
+                pg_dsn,
+                f'ALTER DATABASE "{tpl_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false',
+            )
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(asyncpg, "connect", _connect)
+            if fail_template:
+                with pytest.raises(ExceptionGroup) as group_info:
+                    await harness.cleanup()
+                assert group_info.value.exceptions == (scratch_error, template_error)
+            else:
+                with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError) as exc_info:
+                    await harness.cleanup()
+                assert exc_info.value is scratch_error
+
+        assert await _template_state(pg_dsn, sc_first) is None, (
+            "a failed earlier scratch drop must not skip dropping subsequent scratch databases"
+        )
+        assert await _template_state(pg_dsn, tpl_first) is None, (
+            "a failed earlier drop must not skip dropping owned templates"
+        )
+        if fail_template:
+            assert await _template_state(pg_dsn, tpl_second) is not None
+        else:
+            assert await _template_state(pg_dsn, tpl_second) is None, (
+                "a failed scratch drop must not skip dropping any owned template"
+            )
+        assert await _template_state(pg_dsn, sc_second) is not None, (
+            "positive control: the injected drop failure actually prevented dropping sc_second"
+        )
+    finally:
+        for db_name in (sc_first, sc_second):
+            await _drop_quietly(pg_dsn, db_name)
+        for tpl_db in (tpl_first, tpl_second):
+            with contextlib.suppress(Exception):
+                await _drop_template(pg_dsn, tpl_db)
 
 
 # ── Returned DSN preservation ────────────────────────────────────────────

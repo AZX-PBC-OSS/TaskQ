@@ -9,6 +9,12 @@ builds a sealed template chain once per session (a ``phase="pre"`` base and a
 chain per module and per test with ``clone_scratch_db``, applies database-level
 state with ``post_clone_setup``, and tears every database down.
 
+Both ``conftest.py`` bodies are extracted verbatim from the guide's published
+fences, so these tests execute exactly the recipes the documentation ships
+rather than a private copy that can drift: a guide edit reaches the next
+session, and a reworded fence header fails the extraction loudly instead of
+silently selecting nothing.
+
 This module proves both compositions from the outside: it writes each small
 downstream pytest project into ``tmp_path`` and runs it in its own pytest
 process with ``--confcutdir`` rooted there, so TaskQ's repo-private
@@ -61,6 +67,7 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 from taskq.testing.template import drop_scratch_db, drop_template_db, template_db_name
+from tests._docs_examples import iter_examples
 
 pytestmark = pytest.mark.integration
 
@@ -80,91 +87,6 @@ _DOWNSTREAM_PYTEST_INI = """\
 asyncio_mode = auto
 asyncio_default_fixture_loop_scope = module
 asyncio_default_test_loop_scope = module
-"""
-
-#: The minimal documented downstream ``conftest.py`` composition: a
-#: module-scoped clone of the pre-migrated template (valued as the published
-#: ``ModulePgSchema``), a re-exported ``clean_pg_conn`` for the per-test reset,
-#: and teardown through ``drop_scratch_db`` plus a session-scoped prune of the
-#: template this worker built. Keep it in step with the guide's minimal
-#: downstream-conftest recipe in ``docs/guides/testing.md``.
-_MINIMAL_CONFTEST = """\
-from __future__ import annotations
-
-import hashlib
-import os
-from collections.abc import AsyncIterator
-
-import asyncpg
-import pytest
-import pytest_asyncio
-
-from taskq.testing.fixtures import ModulePgSchema, clean_pg_conn  # noqa: F401  # re-exported for test modules
-from taskq.testing.template import (
-    create_migrated_scratch_db,
-    drop_scratch_db,
-    drop_template_db,
-    template_db_name,
-)
-
-ADMIN_DSN = os.environ["TASKQ_TEST_PG_DSN"]
-# Hash the arbitrary per-run token into a bounded identifier component. Each
-# xdist worker owns a distinct template and scratch namespace, so its session
-# teardown cannot drop databases another worker is still using.
-RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
-TEMPLATE_SCHEMA = "taskq"
-EXTRA_FINGERPRINT = "downstream-recipe-pg-trgm-v1"
-
-
-@pytest.fixture(scope="session")
-def template_prefix(request: pytest.FixtureRequest) -> str:
-    worker_input = getattr(request.config, "workerinput", {})
-    worker_id = worker_input.get("workerid", "master")
-    return f"tq_recipe_{RUN_TOKEN}_{worker_id}_"
-
-
-def _scratch_db_name(module_name: str, template_prefix: str) -> str:
-    module_digest = hashlib.sha256(f"{template_prefix}:{module_name}".encode()).hexdigest()[:12]
-    return f"tq_sc_{RUN_TOKEN}_{module_digest}"
-
-
-async def _install_pg_trgm(conn: asyncpg.Connection, schema: str) -> None:
-    await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-
-
-@pytest_asyncio.fixture(scope="module")
-async def module_pg_schema(
-    request: pytest.FixtureRequest, template_prefix: str
-) -> AsyncIterator[ModulePgSchema]:
-    db_name = _scratch_db_name(request.module.__name__, template_prefix)
-    dsn = await create_migrated_scratch_db(
-        ADMIN_DSN,
-        db_name,
-        schema=TEMPLATE_SCHEMA,
-        seed_default_actors=True,
-        template_prefix=template_prefix,
-        extra_setup=_install_pg_trgm,
-        extra_fingerprint=EXTRA_FINGERPRINT,
-    )
-    try:
-        yield ModulePgSchema(schema_name=TEMPLATE_SCHEMA, pg_dsn=dsn)
-    finally:
-        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
-
-
-@pytest_asyncio.fixture(scope="session", autouse=True, loop_scope="session")
-async def prune_invocation_template(template_prefix: str) -> AsyncIterator[None]:
-    yield
-    await drop_template_db(
-        ADMIN_DSN,
-        template_db_name(
-            schema=TEMPLATE_SCHEMA,
-            seed_default_actors=True,
-            prefix=template_prefix,
-            extra_fingerprint=EXTRA_FINGERPRINT,
-        ),
-        expected_prefix=template_prefix,
-    )
 """
 
 #: The minimal suite's assertions. They read the database the recipe produced,
@@ -221,193 +143,6 @@ async def test_each_test_starts_with_an_empty_job_table(
     for _ in range(rows):
         await create_pending_job(conn, module_pg_schema.schema_name)
     assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == rows
-"""
-
-#: The assembled documented downstream ``conftest.py``: a session-scoped sealed
-#: template chain built with least-privilege migration roles, a module-scoped
-#: clone of the chain, and a per-test clone, each with ``post_clone_setup``
-#: re-applying the database-level state PostgreSQL does not copy from a
-#: template. Keep it in step with the guide's assembled recipe in
-#: ``docs/guides/testing.md``.
-_ASSEMBLED_CONFTEST = """\
-from __future__ import annotations
-
-import contextlib
-import hashlib
-import os
-from collections.abc import AsyncIterator
-
-import asyncpg
-import pytest
-import pytest_asyncio
-
-from taskq.testing.fixtures import ModulePgSchema, clean_pg_conn  # noqa: F401  # re-exported for test modules
-from taskq.testing.template import (
-    clone_scratch_db,
-    drop_scratch_db,
-    drop_template_db,
-    ensure_migrated_template_db,
-)
-
-ADMIN_DSN = os.environ["TASKQ_TEST_PG_DSN"]
-MIGRATE_DSN = os.environ["TASKQ_TEST_MIGRATE_DSN"]
-MIGRATE_ROLE = os.environ["TASKQ_TEST_MIGRATE_ROLE"]
-TEMPLATE_OWNER = os.environ["TASKQ_TEST_TEMPLATE_OWNER"]
-CHILD_TEMPLATE_OWNER = os.environ["TASKQ_TEST_CHILD_TEMPLATE_OWNER"]
-SCRATCH_OWNER = os.environ["TASKQ_TEST_SCRATCH_OWNER"]
-READER_ROLE = os.environ["TASKQ_TEST_READER_ROLE"]
-
-RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
-TEMPLATE_SCHEMA = "taskq"
-BASE_FINGERPRINT = "downstream-chain-base-v1"
-POST_FINGERPRINT = "downstream-chain-post-v1"
-
-
-@pytest.fixture(scope="session")
-def template_prefix(request: pytest.FixtureRequest) -> str:
-    # Each xdist worker owns a distinct template and scratch namespace, so its
-    # session teardown cannot drop databases another worker is still using.
-    worker_input = getattr(request.config, "workerinput", {})
-    worker_id = worker_input.get("workerid", "master")
-    return f"tq_recipe_{RUN_TOKEN}_{worker_id}_"
-
-
-def _scratch_db_name(kind: str, label: str, template_prefix: str) -> str:
-    digest = hashlib.sha256(f"{template_prefix}:{label}".encode()).hexdigest()[:12]
-    return f"tq_sc_{RUN_TOKEN}_{kind}_{digest}"
-
-
-async def _grant_migration_privileges(conn: asyncpg.Connection, _schema: str) -> None:
-    # Database-level grants a fresh database does not inherit: the migration
-    # role must be able to create the schema, and objects it creates must be
-    # readable by the application role.
-    grant_create = await conn.fetchval(
-        "SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
-        MIGRATE_ROLE,
-    )
-    await conn.execute(str(grant_create))
-    default_select = await conn.fetchval(
-        "SELECT format("
-        "'ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON TABLES TO %I', "
-        "$1::text, $2::text)",
-        MIGRATE_ROLE,
-        READER_ROLE,
-    )
-    await conn.execute(str(default_select))
-
-
-async def _mark_post_phase_template(conn: asyncpg.Connection, schema: str) -> None:
-    # Template-only content: it proves a clone came from the post-phase build.
-    await conn.execute(f'CREATE TABLE "{schema}".chain_marker (label text NOT NULL)')
-    await conn.execute(f'INSERT INTO "{schema}".chain_marker (label) VALUES ($1)', "post")
-
-
-async def _apply_database_state(conn: asyncpg.Connection, db_name: str) -> None:
-    # PostgreSQL copies a template's contents, never its database-level ACLs or
-    # ALTER DATABASE settings, so every clone re-applies them.
-    revoke = await conn.fetchval(
-        "SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', $1::text)", db_name
-    )
-    await conn.execute(str(revoke))
-    grant = await conn.fetchval(
-        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)",
-        db_name,
-        READER_ROLE,
-    )
-    await conn.execute(str(grant))
-    setting = await conn.fetchval(
-        "SELECT format('ALTER DATABASE %I SET search_path = %I, public', $1::text, $2::text)",
-        db_name,
-        TEMPLATE_SCHEMA,
-    )
-    await conn.execute(str(setting))
-
-
-@pytest_asyncio.fixture(scope="session", loop_scope="session")
-async def sealed_template_chain(template_prefix: str) -> AsyncIterator[tuple[str, str]]:
-    base_template = await ensure_migrated_template_db(
-        ADMIN_DSN,
-        schema=TEMPLATE_SCHEMA,
-        prefix=template_prefix,
-        phase="pre",
-        owner=TEMPLATE_OWNER,
-        migrate_dsn=MIGRATE_DSN,
-        migrate_role=MIGRATE_ROLE,
-        pre_migrate_setup=_grant_migration_privileges,
-        extra_fingerprint=BASE_FINGERPRINT,
-    )
-    try:
-        post_template = await ensure_migrated_template_db(
-            ADMIN_DSN,
-            schema=TEMPLATE_SCHEMA,
-            prefix=template_prefix,
-            seed_default_actors=True,
-            phase="post",
-            base_template=base_template,
-            owner=CHILD_TEMPLATE_OWNER,
-            migrate_dsn=MIGRATE_DSN,
-            migrate_role=MIGRATE_ROLE,
-            pre_migrate_setup=_grant_migration_privileges,
-            extra_setup=_mark_post_phase_template,
-            extra_fingerprint=POST_FINGERPRINT,
-        )
-    except BaseException:
-        # A failed session must not strand the pre-phase base it already
-        # built; the child's error is what the session must report.
-        with contextlib.suppress(Exception):
-            await drop_template_db(ADMIN_DSN, base_template, expected_prefix=template_prefix)
-        raise
-    try:
-        yield base_template, post_template
-    finally:
-        try:
-            await drop_template_db(ADMIN_DSN, post_template, expected_prefix=template_prefix)
-        finally:
-            await drop_template_db(ADMIN_DSN, base_template, expected_prefix=template_prefix)
-
-
-@pytest_asyncio.fixture(scope="module")
-async def module_pg_schema(
-    request: pytest.FixtureRequest,
-    template_prefix: str,
-    sealed_template_chain: tuple[str, str],
-) -> AsyncIterator[ModulePgSchema]:
-    _, post_template = sealed_template_chain
-    db_name = _scratch_db_name("module", request.module.__name__, template_prefix)
-    dsn = await clone_scratch_db(
-        ADMIN_DSN,
-        db_name,
-        template_db=post_template,
-        template_prefix=template_prefix,
-        owner=SCRATCH_OWNER,
-        post_clone_setup=_apply_database_state,
-    )
-    try:
-        yield ModulePgSchema(schema_name=TEMPLATE_SCHEMA, pg_dsn=dsn)
-    finally:
-        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
-
-
-@pytest_asyncio.fixture
-async def per_test_scratch_db(
-    request: pytest.FixtureRequest,
-    template_prefix: str,
-    sealed_template_chain: tuple[str, str],
-) -> AsyncIterator[str]:
-    _, post_template = sealed_template_chain
-    db_name = _scratch_db_name("test", request.node.nodeid, template_prefix)
-    dsn = await clone_scratch_db(
-        ADMIN_DSN,
-        db_name,
-        template_db=post_template,
-        template_prefix=template_prefix,
-        owner=SCRATCH_OWNER,
-        post_clone_setup=_apply_database_state,
-    )
-    try:
-        yield dsn
-    finally:
-        await drop_scratch_db(ADMIN_DSN, db_name, protected_prefixes=(template_prefix,))
 """
 
 #: The assembled suite's content module. It reads what the chained template,
@@ -622,18 +357,37 @@ async def test_pre_migrate_grants_reach_the_reader_and_post_clone_setup_limits_c
     ) is False
 """
 
-_MINIMAL_PROJECT: Mapping[str, str] = {
-    "pytest.ini": _DOWNSTREAM_PYTEST_INI,
-    "conftest.py": _MINIMAL_CONFTEST,
-    "test_template_clone.py": _MINIMAL_TESTS,
-}
 
-_ASSEMBLED_PROJECT: Mapping[str, str] = {
-    "pytest.ini": _DOWNSTREAM_PYTEST_INI,
-    "conftest.py": _ASSEMBLED_CONFTEST,
-    "test_template_chain.py": _ASSEMBLED_TESTS,
-    "test_template_chain_grants.py": _ASSEMBLED_GRANT_TESTS,
-}
+def _minimal_project(conftest: str) -> Mapping[str, str]:
+    """The minimal downstream project: the published conftest plus its tests."""
+    return {
+        "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+        "conftest.py": conftest,
+        "test_template_clone.py": _MINIMAL_TESTS,
+    }
+
+
+def _assembled_project(conftest: str) -> Mapping[str, str]:
+    """The assembled downstream project: the published conftest plus its tests."""
+    return {
+        "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+        "conftest.py": conftest,
+        "test_template_chain.py": _ASSEMBLED_TESTS,
+        "test_template_chain_grants.py": _ASSEMBLED_GRANT_TESTS,
+    }
+
+
+def _replace_first(source: str, old: str, new: str) -> str:
+    """Replace *old* once, failing loudly when the published recipe moved on.
+
+    A silent no-op replacement would turn a failure-injection test into a
+    plain happy-path run, so every mutation of the extracted conftest asserts
+    it actually matched.
+    """
+    replaced = source.replace(old, new, 1)
+    assert replaced != source, f"the published conftest no longer contains {old!r}"
+    return replaced
+
 
 _MIGRATE_ROLE = "tq_recipe_migrate"
 _TEMPLATE_OWNER = "tq_recipe_template_owner"
@@ -796,6 +550,35 @@ def _role_dsn(base_dsn: str, role: str) -> str:
     return parts._replace(netloc=f"{role}:{_ROLE_PASSWORD}@{host_and_port}").geturl()
 
 
+@pytest.fixture(scope="session")
+def published_conftests() -> tuple[str, str]:
+    """The guide's two complete ``conftest.py`` recipes, verbatim.
+
+    The downstream projects run exactly what the documentation publishes, so
+    the bodies are extracted from its ``no-exec`` fences instead of copied
+    into a private constant that can drift. The guards fail loudly when the
+    fences are reordered, renamed, or expanded.
+    """
+    fences = [
+        example
+        for example in iter_examples()
+        if example.path == "docs/guides/testing.md"
+        and "a complete conftest.py file" in example.info
+    ]
+    assert len(fences) == 2, (
+        "expected exactly the minimal and assembled conftest fences in "
+        f"docs/guides/testing.md, found {len(fences)}"
+    )
+    minimal, assembled = fences
+    assert "create_migrated_scratch_db" in minimal.code and "sealed_template_chain" not in (
+        minimal.code
+    ), "the first complete-conftest fence must be the minimal recipe"
+    assert "sealed_template_chain" in assembled.code and "create_migrated_scratch_db" not in (
+        assembled.code
+    ), "the second complete-conftest fence must be the assembled recipe"
+    return minimal.code + "\n", assembled.code + "\n"
+
+
 @pytest.fixture(scope="module")
 def assembled_container() -> Iterator[Any]:
     """A disposable PostgreSQL container for the assembled recipe's roles.
@@ -858,14 +641,18 @@ async def assembled_migrate_dsn(assembled_admin_dsn: str) -> AsyncIterator[str]:
     [pytest.param((), id="serial"), pytest.param(("-n", "2"), id="xdist")],
 )
 async def test_downstream_conftest_recipe_clones_and_cleans_up(
-    pg_dsn: str, tmp_path: Path, pytest_args: tuple[str, ...]
+    pg_dsn: str,
+    tmp_path: Path,
+    pytest_args: tuple[str, ...],
+    published_conftests: tuple[str, str],
 ) -> None:
     # The established run-token contract permits arbitrary path-like strings;
     # the recipe must turn one into a bounded PostgreSQL identifier component.
     run_token = str(tmp_path)
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
-    _write_downstream_project(root, _MINIMAL_PROJECT)
+    minimal_conftest, _ = published_conftests
+    _write_downstream_project(root, _minimal_project(minimal_conftest))
 
     try:
         _assert_downstream_session(
@@ -893,11 +680,13 @@ async def test_downstream_assembled_recipe_chains_roles_and_cleans_up(
     assembled_migrate_dsn: str,
     tmp_path: Path,
     pytest_args: tuple[str, ...],
+    published_conftests: tuple[str, str],
 ) -> None:
     run_token = str(tmp_path)
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
-    _write_downstream_project(root, _ASSEMBLED_PROJECT)
+    _, assembled_conftest = published_conftests
+    _write_downstream_project(root, _assembled_project(assembled_conftest))
 
     try:
         _assert_downstream_session(
@@ -920,15 +709,17 @@ async def test_downstream_assembled_recipe_attempts_base_when_child_teardown_fai
     assembled_admin_dsn: str,
     assembled_migrate_dsn: str,
     tmp_path: Path,
+    published_conftests: tuple[str, str],
 ) -> None:
     """A child teardown failure must not prevent the base teardown attempt."""
     run_token = str(tmp_path)
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
-    conftest = _ASSEMBLED_CONFTEST.replace(
+    _, assembled_conftest = published_conftests
+    conftest = _replace_first(
+        assembled_conftest,
         "        await drop_template_db(ADMIN_DSN, post_template, expected_prefix=template_prefix)\n",
         '        raise RuntimeError("post-phase template teardown failed")\n',
-        1,
     )
     _write_downstream_project(
         root,
@@ -979,25 +770,28 @@ async def test_downstream_assembled_recipe_removes_base_when_child_build_fails(
     assembled_admin_dsn: str,
     assembled_migrate_dsn: str,
     tmp_path: Path,
+    published_conftests: tuple[str, str],
 ) -> None:
     """A failed post-phase build must not strand its completed base template."""
     run_token = str(tmp_path)
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
+    _, assembled_conftest = published_conftests
     failing_hook = """\
 async def _fail_post_phase_template(conn: asyncpg.Connection, schema: str) -> None:
     raise RuntimeError("post-phase application setup failed")
 
 
 """
-    conftest = _ASSEMBLED_CONFTEST.replace(
+    conftest = _replace_first(
+        assembled_conftest,
         '@pytest_asyncio.fixture(scope="session", loop_scope="session")',
         f'{failing_hook}@pytest_asyncio.fixture(scope="session", loop_scope="session")',
-        1,
-    ).replace(
+    )
+    conftest = _replace_first(
+        conftest,
         "extra_setup=_mark_post_phase_template,",
         "extra_setup=_fail_post_phase_template,",
-        1,
     )
     _write_downstream_project(
         root,

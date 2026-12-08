@@ -1217,16 +1217,17 @@ template's schema is owned by the administrator. A suite that runs migrations
 as a separate least-privilege role keeps the lifecycle on `admin_dsn` and
 passes a second connection:
 
-* `migrate_dsn` authenticates as the migration role. `apply_pending`,
-  `seed_actors`, and `extra_setup` run on it, so the objects they create are
-owned by that role instead of the administrator.
-* `migrate_role` names the role the migration DSN must authenticate as. When
+* `migrate_dsn` opens the migration session. `apply_pending`, `seed_actors`,
+  and `extra_setup` run on it, so the objects they create are owned by that
+  session's effective role instead of the administrator.
+* `migrate_role` names the effective role the migration session must use. When
   it is omitted, the role is the DSN's decoded URI username. Either way the
   build asserts `SELECT current_user` against it before any migration runs; a
-  DSN that authenticates as another role fails closed, and the partial target
-  is removed rather than left looking complete. The role name is compared,
-  never interpolated into SQL, and no DSN, password, or decoded userinfo ever
-  appears in an error or a log line.
+  session whose effective role differs fails closed, and the partial target is
+  removed rather than left looking complete. This checks the role that owns the
+  objects, which can differ from the authenticated user when the session sets
+  `ROLE`. The role name is compared, never interpolated into SQL, and no DSN,
+  password, or decoded userinfo ever appears in an error or a log line.
 * `pre_migrate_setup(conn, schema)` runs under the administrator before the
   migrations and establishes what a fresh database does not inherit: a
   `GRANT ... ON DATABASE` the migration role needs, and the
@@ -1238,7 +1239,9 @@ owned by that role instead of the administrator.
   changes the template's contents.
 * `owner` sets the template database's owner. `create_migrated_scratch_db`
   spells the same input `template_owner`, and its `scratch_owner` sets the
-  clone's owner instead.
+  clone's owner instead. Owner names are plain unquoted PostgreSQL
+  identifiers (`[A-Za-z_][A-Za-z0-9_]*`, at most 63 bytes), because the build
+  interpolates them into `OWNER` DDL.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 async def grant_migration_privileges(conn: asyncpg.Connection, _schema: str) -> None:
@@ -1276,10 +1279,13 @@ runs on the administrative connection once the clone exists, so
 the database-level state PostgreSQL does not copy from a template - a
 `GRANT ... ON DATABASE`, an `ALTER DATABASE ... SET search_path` - is
 re-applied to every clone. If the hook fails or is cancelled, the new
-database is dropped through a fresh bounded connection, the original error
-propagates unchanged, and a cleanup failure is reported once as
+database is dropped through a fresh bounded connection and the original error
+propagates unchanged. That cleanup is best effort: an ordinary cleanup
+failure or its own timeout is reported once as
 `scratch-db-setup-cleanup-failed` with `database`, `host`, and `error_type`
-only. `create_migrated_scratch_db` accepts the same `scratch_owner` and
+only, while external cancellation or a process-control signal during cleanup
+propagates and replaces the earlier error. `create_migrated_scratch_db`
+accepts the same `scratch_owner` and
 `post_clone_setup` for the one-shot path and delegates its cloning to
 `clone_scratch_db`, so both entry points share one clone and cleanup
 contract.
@@ -1332,9 +1338,11 @@ aborted or out of time), bounded as a whole by
 `blocking_pids`. Database-sourced strings are reduced to one 120-character
 line, so a hostile application name cannot forge a multi-line log record; SQL
 query text, query ids, and client addresses are never selected or logged. If
-the snapshot itself fails or is cancelled, a single
+the snapshot itself fails or runs out of time, a single
 `database-drop-diagnostics-failed` warning names only the exception type and
-the original drop error still propagates. Before reporting,
+the original drop error still propagates; external cancellation or a
+process-control signal during the snapshot propagates instead, because it is
+control flow rather than a diagnostic outcome. Before reporting,
 `drop_template_db` attempts to restore the template's seal; a restoration
 failure is logged without replacing the original drop error.
 

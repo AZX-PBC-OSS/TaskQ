@@ -350,7 +350,7 @@ async def test_mismatched_migrate_role_fails_closed_and_removes_the_partial_temp
         extra_fingerprint="mismatch",
     )
     try:
-        with pytest.raises(ValueError, match="different role"):
+        with pytest.raises(ValueError, match="different effective role"):
             await ensure_migrated_template_db(role_admin_dsn, **params)
         assert await _template_state(role_admin_dsn, tpl_db) is None, (
             "a failed identity assertion must remove the partial template"
