@@ -20,16 +20,17 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 def token_auth(expected_token: str) -> Callable[..., Any]:
     """Build a FastAPI dependency that validates a bearer token.
 
-    Raises :class:`ValueError` if *expected_token* is empty, an empty token
-    would accept any request, which is a fail-open misconfiguration.
+    Raises :class:`ValueError` if *expected_token* is empty or contains
+    non-ASCII characters: an empty token would fail open, and non-ASCII
+    tokens cannot pass constant-time ASCII bearer comparison.
 
     The returned callable carries a ``session_verifier`` attribute -- the
     re-check long-lived SSE streams re-invoke  -- so a router built with
     this dependency re-validates the live request's bearer token at every
     keepalive tick and before every streamed event.
     """
-    if not expected_token:
-        raise ValueError("expected_token must be a non-empty string")
+    if not expected_token or not expected_token.isascii():
+        raise ValueError("expected_token must be a non-empty ASCII string")
 
     async def _dependency(
         credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),

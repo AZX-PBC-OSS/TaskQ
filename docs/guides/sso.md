@@ -574,8 +574,8 @@ app.include_router(
 
 The dependency uses `hmac.compare_digest` for timing-safe comparison and
 raises `HTTPException(401)` on missing or mismatched tokens. Passing an empty
-string to `token_auth()` raises `ValueError`; an empty token is never
-accepted.
+string or a token containing non-ASCII characters to `token_auth()` raises
+`ValueError`; only non-empty ASCII tokens are accepted.
 
 When using `taskq ui serve`, set `TASKQ_HEALTH_TOKEN` instead of wiring
 `token_auth` manually; the CLI applies it to health and metrics routes

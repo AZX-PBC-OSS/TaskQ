@@ -29,28 +29,9 @@ from tests._sse_asgi import (
     settled_sse_shutdown_watcher,
 )
 
-from . import _StubPool, bounded
+from . import _SizedPool, _StubPool, bounded
 
 pytestmark = [pytest.mark.fastapi]
-
-
-class _SizedPool(_StubPool):
-    """Pool duck-type exposing asyncpg's get_max_size / get_size / get_idle_size."""
-
-    def __init__(self, *, max_size: int, size: int = 1, idle: int = 1) -> None:
-        super().__init__()
-        self._max_size = max_size
-        self._size = size
-        self._idle = idle
-
-    def get_max_size(self) -> int:
-        return self._max_size
-
-    def get_size(self) -> int:
-        return self._size
-
-    def get_idle_size(self) -> int:
-        return self._idle
 
 
 class _StubWorkflowReadDatabase:
@@ -579,6 +560,7 @@ async def test_flow_progress_stream_releases_listen_slot_and_keeps_polling_when_
     ``ProgressListener`` stops mid-stream, the route immediately releases its
     LISTEN lease (so a concurrent stream acquires it without degradation) while
     the first stream continues emitting progress frames over polling."""
+    import taskq.web.admin.jobs as jobs_mod
     import taskq.workflows._progress_read as progress_read_mod
     import taskq.workflows.api._progress_listen as progress_listen_mod
     from taskq._ids import new_uuid
@@ -635,13 +617,18 @@ async def test_flow_progress_stream_releases_listen_slot_and_keeps_polling_when_
         kwargs["poll_s"] = 0.01
         return orig_gen(*args, **kwargs)
 
-    degradations: list[str] = []
+    degradations: list[tuple[str, str]] = []
     monkeypatch.setattr(progress_listen_mod, "ProgressListener", _ExhaustingOnceListener)
     monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _fast_poll_gen)
     monkeypatch.setattr(
         _sse_limit_mod,
         "record_sse_listen_degraded",
-        lambda topic, *, reason: degradations.append(reason),
+        lambda topic, *, reason: degradations.append((topic, reason)),
+    )
+    monkeypatch.setattr(
+        jobs_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append((topic, reason)),
     )
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
@@ -661,11 +648,14 @@ async def test_flow_progress_stream_releases_listen_slot_and_keeps_polling_when_
 
         # The sole LISTEN permit on dedicated (max_size=1) was released as soon
         # as the dead listener dropped: a second stream acquires it with zero
-        # degradation while the first stream stays open and keeps polling.
+        # pool-side degradation while the first stream records listener_stopped
+        # and keeps emitting progress frames over polling.
         second_status = await _open_stream_status(app, path, timeout=5.0)
         assert second_status == 200
         assert listener_created == 2, "second stream should have acquired the released LISTEN slot"
-        assert degradations == [], f"unexpected degradation after lease release: {degradations}"
+        assert degradations == [("flow-progress-stream", "listener_stopped")], (
+            f"expected only listener_stopped degradation, got {degradations}"
+        )
 
         primary._events.append(  # pyright: ignore[reportPrivateUsage]  # Why: test injects a post-degradation progress row.
             {
@@ -842,14 +832,24 @@ async def test_the_flow_progress_stream_splits_its_listen_transport_from_its_rea
 
 
 @pytest.mark.parametrize(
-    "exc_type",
+    ("exc_type", "expected_event"),
     [
-        pytest.param(asyncpg.exceptions.InterfaceError, id="closed-pool"),
-        pytest.param(AdminPoolUnavailableError, id="closed-client"),
+        pytest.param(
+            asyncpg.exceptions.InterfaceError,
+            "flow-progress-stream-degraded",
+            id="closed-pool",
+        ),
+        pytest.param(
+            AdminPoolUnavailableError,
+            "flow-progress-stream-no-pool",
+            id="closed-client",
+        ),
     ],
 )
 async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away(
-    monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]
+    monkeypatch: pytest.MonkeyPatch,
+    exc_type: type[Exception],
+    expected_event: str,
 ) -> None:
     """A database that disappears under a started flow progress stream ends it
     cleanly — no frames, no exception escaping into ASGI after the headers —
@@ -896,10 +896,9 @@ async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away
                 f"the ended stream leaked its SSE permit; follow-up got {admitted.status_code}"
             )
 
-    assert any(
-        e["event"] in {"flow-progress-stream-no-pool", "flow-progress-stream-degraded"}
-        for e in logs
-    ), "the clean termination must be visible to the operator, never silent"
+    assert any(e["event"] == expected_event for e in logs), (
+        f"expected operator event {expected_event!r}, got {[e['event'] for e in logs]!r}"
+    )
 
 
 # ── Workflow run stream: degradation, rotation, and clean termination ────

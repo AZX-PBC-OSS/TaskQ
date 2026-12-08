@@ -57,8 +57,13 @@ def test_wrong_token_returns_401() -> None:
 
 
 def test_empty_expected_token_raises_value_error() -> None:
-    with pytest.raises(ValueError, match="non-empty"):
+    with pytest.raises(ValueError, match="non-empty ASCII"):
         token_auth("")
+
+
+def test_non_ascii_expected_token_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="non-empty ASCII"):
+        token_auth("pässwörd")
 
 
 async def test_non_ascii_bearer_token_returns_401_not_500() -> None:
@@ -92,7 +97,7 @@ async def test_non_ascii_bearer_token_returns_401_not_500() -> None:
     assert statuses == [401]
 
 
-# ── Session re-check exposed for long-lived SSE streams (#316) ────────────
+# ── Session re-check exposed for long-lived SSE streams ──────────────────
 
 
 def _request_with_bearer(token: str | None) -> Request:

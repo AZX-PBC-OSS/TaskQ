@@ -27,7 +27,7 @@ from taskq.backend._sql_fragments import (
     workflow_retry_excluded_row,
 )
 from taskq.exceptions import WorkflowCancellationRequiredError
-from taskq.obs import record_sse_connection_closed
+from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._sse_limit import (
@@ -823,8 +823,8 @@ def register(router: APIRouter) -> None:
         prev_cursor_at: str = ""
         prev_cursor_id: str = ""
         if display_rows:
-            # Use the active sort column as the cursor key
-            cursor_col = (sortable.get(sort) or next(iter(sortable.values()))).name
+            # Derive the cursor column directly from the validated ordering.
+            cursor_col = page.ordering.columns[0].name
             last = display_rows[-1]
             next_cursor_at = _cursor_field(last.get(cursor_col))
             next_cursor_id = str(last["id"])
@@ -1307,6 +1307,9 @@ def register(router: APIRouter) -> None:
                     finally:
                         if listen_lease is not None:
                             listen_lease.release()
+                        record_sse_listen_degraded(
+                            "flow-progress-stream", reason="listener_stopped"
+                        )
 
                 try:
                     if listen_lease is not None:

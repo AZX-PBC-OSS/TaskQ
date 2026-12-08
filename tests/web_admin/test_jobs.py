@@ -729,8 +729,8 @@ def test_jobs_route_rejects_unknown_filter_params(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
     """A query param the page does not declare is a clean 400, not a
-    200-unfiltered render (issue #337: FastAPI drops undeclared params, so
-    a mistyped filter read as "show me everything" without a word)."""
+    200-unfiltered render: FastAPI drops undeclared params, so a mistyped
+    filter would otherwise read as "show me everything" without a word."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = make_app()
     response = client.get("/jobs?actr=send_email")
@@ -1331,7 +1331,7 @@ def test_started_at_sort_header_links_to_the_column(stub_pool: _StubPool) -> Non
 
 # ── Archived job detail: the event timeline reads the ledger ─────────────
 #
-# Issue #337: the detail route's archive arm renders events from the
+# The detail route's archive arm renders events from the
 # ledger read -- ``job_events`` is the one place the timeline lives (there
 # is no job_events_archive), so the arm must read it exactly as the live
 # arm does. The production-reachable state for an archived job is an empty

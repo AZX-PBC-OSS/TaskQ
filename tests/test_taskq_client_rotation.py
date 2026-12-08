@@ -11,6 +11,7 @@ and is never rebuilt automatically.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -364,6 +365,112 @@ async def test_reload_waiting_behind_close_raises_client_not_open_without_rebuil
             if task is not None:
                 await asyncio.gather(task, return_exceptions=True)
         await tq.close()
+
+
+async def test_close_finishes_teardown_when_caller_has_prior_suppressed_cancellation() -> None:
+    """A host task that suppressed an earlier cancellation retains a positive
+    ``cancelling()`` count; ``close()`` must still reap the scheduled rotator
+    and release the owned pool instead of aborting teardown."""
+    built: list[_FakePool] = []
+
+    async def factory() -> Any:
+        pool = _FakePool()
+        built.append(pool)
+        return cast(Any, pool)
+
+    async def host() -> tuple[int, bool]:
+        me = asyncio.current_task()
+        assert me is not None
+        me.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        stale_count = me.cancelling()
+
+        tq = TaskQ(pool_factory=factory, schema="taskq", reload_interval=0.01)
+        await tq.open()
+        await tq.close()
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+        return stale_count, all(pool.closed.is_set() for pool in built)
+
+    stale_count, pools_closed = await asyncio.create_task(host())
+    assert stale_count == 1
+    assert pools_closed is True
+
+
+async def test_close_finishes_teardown_inside_cancellation_cleanup_handler() -> None:
+    """Calling ``close()`` from an ``except asyncio.CancelledError`` cleanup
+    block must finish releasing the owned pool and detach the client."""
+    built: list[_FakePool] = []
+
+    async def factory() -> Any:
+        pool = _FakePool()
+        built.append(pool)
+        return cast(Any, pool)
+
+    tq = TaskQ(pool_factory=factory, schema="taskq", reload_interval=0.01)
+    await tq.open()
+    cancelling_in_handler = 0
+    close_completed = False
+    parked = asyncio.Event()
+
+    async def host() -> None:
+        nonlocal cancelling_in_handler, close_completed
+        try:
+            parked.set()
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            me = asyncio.current_task()
+            assert me is not None
+            cancelling_in_handler = me.cancelling()
+            await tq.close()
+            close_completed = True
+            raise
+
+    host_task = asyncio.create_task(host())
+    await asyncio.wait_for(parked.wait(), timeout=2.0)
+    host_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(host_task, timeout=2.0)
+
+    assert cancelling_in_handler == 1
+    assert close_completed is True
+    assert all(pool.closed.is_set() for pool in built)
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.pg_pool
+
+
+async def test_async_with_taskq_unwinds_and_closes_rotating_pool_on_cancellation() -> None:
+    """Cancelling a task inside ``async with TaskQ(...)`` must run ``__aexit__``
+    to completion, closing the rotating pool and allowing a clean reopen."""
+    built: list[_FakePool] = []
+
+    async def factory() -> Any:
+        pool = _FakePool()
+        built.append(pool)
+        return cast(Any, pool)
+
+    tq = TaskQ(pool_factory=factory, schema="taskq", reload_interval=0.01)
+    parked = asyncio.Event()
+
+    async def host() -> None:
+        async with tq:
+            parked.set()
+            await asyncio.sleep(3600)
+
+    host_task = asyncio.create_task(host())
+    await asyncio.wait_for(parked.wait(), timeout=2.0)
+    host_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(host_task, timeout=2.0)
+
+    assert built and all(pool.closed.is_set() for pool in built)
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.pg_pool
+    # Detachment was complete: the client can open cleanly again.
+    await tq.open()
+    await tq.close()
+    assert all(pool.closed.is_set() for pool in built)
 
 
 def test_reload_interval_requires_a_factory() -> None:

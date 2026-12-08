@@ -523,12 +523,15 @@ def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
         _replay_store_for(closed, fallback)
 
 
-def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool() -> None:
-    """The fail-closed selection reaches the served callback: a namespaced app
-    with no resolvable pool answers the error redirect and mints no session.
-
-    A bare app keeps the in-process store and proceeds to its normal
-    validation, which is the behaviour the fallback exists for.
+@pytest.mark.integration
+def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool(
+    migrated_dsn: str,
+    saml_schema: str,
+) -> None:
+    """The fail-closed selection reaches the served callback: driving a valid,
+    signed SAML response against a TaskQ-wired app with no live pool refuses
+    the login with the error redirect and mints no session, while the same
+    signed login flow succeeds against both a live-pool replica and a bare app.
     """
     from taskq.web.admin.auth._session import SESSION_COOKIE_NAME  # pyright: ignore[reportPrivateUsage]  # Why: the cookie whose absence proves no session was minted.
 
@@ -538,21 +541,37 @@ def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool() -> None
         for key, value in state.items():
             setattr(app.state, key, value)
         app.include_router(bundle.router, prefix="/admin")
-        return TestClient(app, raise_server_exceptions=False)
+        return TestClient(app, base_url=_TEST_BASE_URL, raise_server_exceptions=False)
 
-    wired = _callback_client(taskq_pg_pool=None, taskq_schema="taskq")
-    refused = wired.post(
-        "/admin/callback", data={"SAMLResponse": "not-a-response"}, follow_redirects=False
-    )
+    # Control 1: a TaskQ-wired replica with a live pool accepts a valid signed response.
+    with TestClient(
+        _replica(_config(), migrated_dsn, saml_schema), base_url=_TEST_BASE_URL
+    ) as live_client:
+        live_request_id = _do_login(live_client)
+        live_response = build_saml_response(nameid="user-saml-1", in_response_to=live_request_id)
+        accepted = _post_response(live_client, live_response)
+    assert accepted.status_code == 302
+    assert accepted.headers.get("location") == "/admin"
+    assert f"{SESSION_COOKIE_NAME}=" in accepted.headers.get("set-cookie", "")
+
+    # Control 2: a bare app (no TaskQ wiring) accepts via its in-process fallback.
+    with _callback_client() as bare_client:
+        bare_request_id = _do_login(bare_client)
+        bare_response = build_saml_response(nameid="user-saml-1", in_response_to=bare_request_id)
+        bare_accepted = _post_response(bare_client, bare_response)
+    assert bare_accepted.status_code == 302
+    assert bare_accepted.headers.get("location") == "/admin"
+    assert f"{SESSION_COOKIE_NAME}=" in bare_accepted.headers.get("set-cookie", "")
+
+    # Subject: namespaced TaskQ wiring with no live pool fails closed even for
+    # an otherwise valid, properly signed SAML response.
+    with _callback_client(taskq_pg_pool=None, taskq_schema=saml_schema) as wired_client:
+        wired_request_id = _do_login(wired_client)
+        wired_response = build_saml_response(nameid="user-saml-1", in_response_to=wired_request_id)
+        refused = _post_response(wired_client, wired_response)
     assert refused.status_code == 302, refused.text[:200]
-    assert refused.headers["location"].startswith("/admin?error="), (
+    assert "error=authentication+failed" in refused.headers.get("location", ""), (
         "a TaskQ-wired app with no live pool must land on the auth-failure redirect"
     )
+    assert f"{SESSION_COOKIE_NAME}=" not in refused.headers.get("set-cookie", "")
     assert SESSION_COOKIE_NAME not in refused.cookies, "no session may be minted"
-
-    bare = _callback_client()
-    bare_resp = bare.post(
-        "/admin/callback", data={"SAMLResponse": "not-a-response"}, follow_redirects=False
-    )
-    assert bare_resp.status_code == 302
-    assert SESSION_COOKIE_NAME not in bare_resp.cookies

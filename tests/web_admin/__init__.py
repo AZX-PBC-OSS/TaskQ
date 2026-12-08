@@ -25,6 +25,7 @@ from taskq.dlq import (
 )
 
 __all__ = [
+    "SizedPool",
     "StubAcquireContext",
     "StubBackend",
     "StubConnection",
@@ -278,6 +279,28 @@ class StubPool:
 
 
 _StubPool = StubPool  # backward-compatible alias used by test modules
+
+
+class SizedPool(StubPool):
+    """Pool duck-type exposing asyncpg's get_max_size / get_size / get_idle_size."""
+
+    def __init__(self, *, max_size: int, size: int = 1, idle: int = 1) -> None:
+        super().__init__()
+        self._max_size = max_size
+        self._size = size
+        self._idle = idle
+
+    def get_max_size(self) -> int:
+        return self._max_size
+
+    def get_size(self) -> int:
+        return self._size
+
+    def get_idle_size(self) -> int:
+        return self._idle
+
+
+_SizedPool = SizedPool  # alias matching _StubPool convention
 
 
 def _stub_job_row(

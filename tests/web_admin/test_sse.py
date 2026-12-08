@@ -29,7 +29,7 @@ from tests._sse_asgi import (
     open_sse_stream as _open_stream_status,
 )
 
-from . import _StubPool
+from . import _SizedPool, _StubPool
 
 # Signature mirrors taskq.web.admin.sse._sse_generator exactly - a double that
 # outlives the real signature stops standing in for anything.
@@ -370,25 +370,6 @@ async def test_global_sse_budget_is_shared_with_workflow_and_flow_streams(
     finally:
         sem.release()
         _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
-
-
-class _SizedPool(_StubPool):
-    """Pool duck-type exposing asyncpg's get_max_size / get_size / get_idle_size."""
-
-    def __init__(self, *, max_size: int, size: int = 1, idle: int = 1) -> None:
-        super().__init__()
-        self._max_size = max_size
-        self._size = size
-        self._idle = idle
-
-    def get_max_size(self) -> int:
-        return self._max_size
-
-    def get_size(self) -> int:
-        return self._size
-
-    def get_idle_size(self) -> int:
-        return self._idle
 
 
 async def test_pool_aware_listen_budget_reserves_capacity_for_page_renders(
@@ -1003,7 +984,9 @@ async def test_the_admin_feeds_end_cleanly_when_no_pool_is_live(
             frames.append(frame)
 
     assert len(frames) == expected_frames
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: no public API reads a semaphore's permit count; the release pin needs it.
+    # Verify permit release behaviorally: acquiring the sole permit succeeds immediately.
+    await asyncio.wait_for(sem.acquire(), timeout=0.1)
+    sem.release()
 
 
 @pytest.mark.parametrize("topic", ["queues", "holds"])

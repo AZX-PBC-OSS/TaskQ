@@ -29,8 +29,8 @@ from taskq.web.admin._audit import (
     record_admin_action,
 )
 from taskq.web.admin._constants import (
+    parse_cursor_timestamp,
     parse_text_filter,
-    parse_time_filter,
     reject_unknown_query_params,
 )
 from taskq.web.admin._factory import (
@@ -646,19 +646,7 @@ def register(router: APIRouter) -> None:
                     status_code=400,
                     detail="both cursor_at and cursor_id must be provided together",
                 )
-            # The family's shared parser (history.py's cursor_at), which
-            # binds naive timestamps as UTC so the keyset seam cannot shift
-            # with the serving process's local zone. It reads blank/
-            # whitespace as "absent" - the filters' blank-normalization
-            # convention - but a cursor is never absent here (the pairing
-            # check above just saw it), so a None result is a clean 400,
-            # never a silent page-1 reset.
-            parsed_at = parse_time_filter(cursor_at, "cursor_at")
-            if parsed_at is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
-                )
+            parsed_at = parse_cursor_timestamp(cursor_at, "cursor_at")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

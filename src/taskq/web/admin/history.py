@@ -22,9 +22,9 @@ from taskq.web.admin._constants import (
     _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    parse_cursor_timestamp,
     parse_job_statuses,
     parse_text_filter,
-    parse_time_filter,
     reject_unknown_query_params,
 )
 from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
@@ -477,23 +477,8 @@ def register(router: APIRouter) -> None:
             if cursor_at == _CURSOR_NULL_SENTINEL:
                 parsed_at = _CURSOR_FAR_FUTURE
             else:
-                parsed_at = parse_time_filter(cursor_at, "cursor_at")
-            parsed_created = parse_time_filter(cursor_created, "cursor_created")
-            # parse_time_filter reads blank/whitespace as "absent" (the
-            # filters' blank-normalization convention); a cursor here is
-            # present - the pairing check above just saw it - so a None
-            # result must be a clean 400, never a silent page-1 reset
-            # (queues.py's cursor branch carries the same guard).
-            if parsed_at is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
-                )
-            if parsed_created is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"cursor_created is not a valid ISO 8601 timestamp: {cursor_created!r}",
-                )
+                parsed_at = parse_cursor_timestamp(cursor_at, "cursor_at")
+            parsed_created = parse_cursor_timestamp(cursor_created, "cursor_created")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

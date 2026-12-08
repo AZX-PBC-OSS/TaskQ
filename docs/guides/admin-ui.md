@@ -475,13 +475,17 @@ The header's "Showing 1–N of M results" counts the filtered set: `M` is the se
 
 | Parameter | Default | Description |
 |---|---|---|
-| `tab` | `live` | `live` (jobs table) or `archived` (jobs_archive table). |
-| `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. |
+| `tab` | `live` | Closed set: `live` (jobs table) or `archived` (jobs_archive table). Blank or unknown values return `400`. |
+| `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. Values outside the eight job statuses return `400`. |
 | `actor` | n/a | Substring match on actor name (ILIKE). |
 | `queue` | n/a | Exact match on queue name. |
 | `error_class` | n/a | Exact match on the job's `error_class` (ignores rows with no class). Blank means no filter; over 128 characters is `422`. |
-| `sort` / `order` | `created_at` / `desc` | Sort column and direction. |
-| `cursor_at` / `cursor_id` | n/a | Keyset pagination cursor (both required together). |
+| `time_range` | n/a | Named lookback window (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`, `30d`). Blank or omitted means no named range; any other value returns `400`. Explicit `time_from` / `time_to` (ISO 8601 UTC; malformed values return `400`) override `time_range`. |
+| `sort` | `created_at` (live) / `finished_at` (archived) | Closed set per tab: `created_at`, `started_at`, `actor`, `queue`, `status`, `attempt` on `live` (plus `finished_at` on `archived`). Blank selects the tab's default column; any unknown column name returns `400`. |
+| `order` | `desc` | Closed set: `asc` or `desc`. Blank or unknown values return `400`. |
+| `cursor_at` / `cursor_id` / `cursor_dir` | n/a / n/a / `next` | Keyset pagination cursor. Unlike `/admin/history` and `/admin/queues/{queue}` (which return `400` on partial or malformed cursors), `/admin/jobs` resets to unpaged page 1 (`200`) when `cursor_id` is absent/empty (including a lone `cursor_at`) or when a paired cursor is malformed or out of column range. On nullable sort columns (`started_at`, `finished_at`), an empty `cursor_at` paired with a valid `cursor_id` pages within the `NULLS LAST` tail. |
+
+Returns `400` on unknown `tab`, `status`, `sort`, `order`, or `time_range` values (including blank `tab` or `order`, whereas blank `sort` and `time_range` select their defaults), malformed `time_from`/`time_to`, NUL bytes in text/tag filters, oversized tag items, or any undeclared query parameter.
 
 ### `GET /admin/jobs/{job_id}`
 
@@ -517,9 +521,11 @@ route always sees the number the jobs page's header shows. The page itself
 does not poll this route: the header's "Showing 1–N of M results" reads the
 filtered total the server already computed for the table fragment it renders
 (the `data-total` attribute on `#job-table-container`), refreshed on every
-swap and poll from that same fragment. Like the page, the route refuses any
-parameter it does not count with (`400`) — the jobs page's table-only live
-toggle is not a filter and is refused here.
+swap and poll from that same fragment. Like the page, the route enforces the same closed-set `400` validation (`tab`,
+`status`, `time_range`, `time_from`/`time_to`, NUL text/tag filters, and blank
+`tab` rejection, with blank `time_range` still meaning no range) and refuses any
+parameter it does not count with (`400`) — the jobs page's pagination, sort, and
+table-only live toggle parameters are not filters and are refused here.
 
 ### `GET /admin/api/history/stats`
 

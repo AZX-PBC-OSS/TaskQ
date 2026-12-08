@@ -120,25 +120,16 @@ def parse_text_filter(raw: str | None, what: str) -> str | None:
 
 
 def parse_time_filter(raw: str | None, what: str) -> datetime | None:
-    """Parse an absolute ISO-8601 timestamp filter; raises HTTPException on garbage.
+    """Parse an optional absolute ISO-8601 timestamp filter into a UTC datetime.
 
-     The admin jobs list binds ``time_from``/``time_to`` against
-     ``$n::timestamptz`` parameters, and asyncpg's timestamptz encoder
-     accepts only ``datetime`` instances, handing it the raw query
-     STRING is rejected client-side with a DataError that surfaces as an
-     opaque 500. The family's own convention for caller-supplied
-     timestamps (history.py's ``cursor_at``) parses with
-     ``datetime.fromisoformat`` and 400s on garbage; the absolute time
-     filters take the same path: a well-formed window binds as
-     datetimes, a malformed one is a clean 400 input error. An empty
-     value means no filter (the family's blank-normalization convention
-    , a submitted-but-empty form field is not garbage). The result is
-     always a timezone-aware UTC datetime: a timestamp without an offset
-     is read as UTC (asyncpg binds a naive datetime in the client
-     process's local zone, so an implicit-local read would shift the
-     window by whatever machine happens to serve the page), and an
-     offset-bearing one is converted to UTC so every bind in the family
-     carries the same zone regardless of how the caller spelled it.
+    The admin jobs list binds ``time_from``/``time_to`` against
+    ``$n::timestamptz`` parameters, and asyncpg's timestamptz encoder accepts
+    only ``datetime`` instances; binding the raw query string would surface as
+    an opaque 500 DataError. This helper delegates to :func:`parse_iso_utc` and
+    raises HTTP 400 on malformed values. ``None`` or blank/whitespace-only
+    values return ``None`` (a submitted-but-empty form field clears the filter).
+    The result is always timezone-aware UTC so every bind uses the same zone
+    regardless of the server's local timezone.
     """
     if raw is None or not raw.strip():
         return None
@@ -148,6 +139,28 @@ def parse_time_filter(raw: str | None, what: str) -> datetime | None:
         raise HTTPException(
             status_code=400,
             detail=f"{what} is not a valid ISO 8601 timestamp: {raw!r}",
+        ) from exc
+
+
+def parse_cursor_timestamp(raw: str, name: str) -> datetime:
+    """Parse a required ISO-8601 cursor timestamp into a UTC datetime.
+
+    Unlike :func:`parse_time_filter`, a cursor component has already passed
+    presence and pairing checks and must never normalize blank or
+    whitespace-only strings to ``None`` (which would silently reset pagination
+    to page 1). Raises HTTP 400 on blank, whitespace-only, or malformed values.
+    """
+    if not raw.strip():
+        raise HTTPException(
+            status_code=400,
+            detail=f"{name} is not a valid ISO 8601 timestamp: {raw!r}",
+        )
+    try:
+        return parse_iso_utc(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{name} is not a valid ISO 8601 timestamp: {raw!r}",
         ) from exc
 
 

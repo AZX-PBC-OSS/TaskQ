@@ -1,15 +1,11 @@
-"""Attack: the admin jobs list's pagination/filter edges, against real PG.
+"""Admin jobs list pagination and filter edge contracts against real PostgreSQL.
 
-The list page's contract for hostile query strings is documented on
-:func:`taskq.web.admin.jobs._cursor_values`: "A malformed cursor -- hand-edited
-URL, stale bookmark ... returns None so the caller falls back to the unpaged
-first page rather than surfacing a driver error". Every junk parameter the
-page accepts must therefore land on a 4xx (the family's clean 400) or a
-rendered first page -- never a 500.
-
-Also pins the row-vanishing race: rows swept/pruned between two page turns of
-a live poll sequence must not 500 or re-serve a stale page, and the duration
-cell's edge states (zero-length span, running row, archived row).
+Verifies the list page's handling of malformed cursors, closed-set query
+parameters, NUL bytes, row vanishing between page turns, and duration cell
+edge states. As documented on :func:`taskq.web.admin.jobs._cursor_values`,
+malformed cursors fall back to the unpaged first page (200) rather than
+surfacing driver errors, while unknown closed-set filter values and NUL bytes
+fail closed with 400 — never 500.
 """
 
 import re
@@ -42,8 +38,8 @@ class _Payload(BaseModel):
     value: int = 1
 
 
-@actor(name="_atk_list_edges_actor")
-async def _atk_list_edges_actor(payload: _Payload) -> None:
+@actor(name="_list_filter_edges_actor")
+async def _list_filter_edges_actor(payload: _Payload) -> None:
     pass
 
 
@@ -66,7 +62,7 @@ def _admin_client(
     setup_admin_state(app, bundle)
     app.include_router(bundle.router)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)  # type: ignore[arg-type]  # Why: ASGITransport takes the ASGI app; FastAPI satisfies it, pyright's protocol view disagrees.
-    return httpx.AsyncClient(transport=transport, base_url="http://atkweb.local")
+    return httpx.AsyncClient(transport=transport, base_url="http://admin.local")
 
 
 _JUNK_LIST_EXPECTATIONS: list[tuple[str, str, int]] = [
@@ -276,7 +272,7 @@ async def test_rows_vanishing_between_page_turns_do_not_500_or_replay_the_page(
     handle_ids: list[str] = []
     job_client = JobsClient(backend)
     for _ in range(55):
-        handle = await job_client.enqueue(_atk_list_edges_actor, _Payload())
+        handle = await job_client.enqueue(_list_filter_edges_actor, _Payload())
         handle_ids.append(str(handle.job_id))
     schema = deps.settings.schema_name
     base = dt(2026, 1, 1, tzinfo=UTC)
@@ -323,7 +319,7 @@ def _admin_env() -> Any:
     env.filters["iso_attr"] = _iso_attr
     env.globals["base_path"] = ""
     env.globals["sso_logout_token"] = lambda: None
-    # The status colors' single source (D2): the factory registers these as
+    # The status colors' single source: the factory registers these as
     # globals; this hand-built env mirrors that so the macro renders.
     from taskq.web.admin._constants import (
         BADGE_CHIP_BASE,
