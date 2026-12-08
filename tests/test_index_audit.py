@@ -986,7 +986,7 @@ async def test_cron_due_tick_is_index_bounded_without_sort(audit_schema: Any, pg
             "cron_schedules_next_fire_idx",
             "(next_fire_at <= statement_timestamp())",
         )
-        assert "Presorted Key: next_fire_at" in plan, (
+        assert re.search(r"Presorted Key:\s+(?:s\.)?next_fire_at\b", plan), (
             f"the index's key order must still carry the first ORDER BY key:\n{plan}"
         )
         plain_sort = re.search(r"(?m)^\s*(?:->\s*)?Sort(?! Key)", plan)

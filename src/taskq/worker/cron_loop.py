@@ -301,13 +301,23 @@ advance the previous leader committed.
 """
 
 CRON_DUE_SQL_TEMPLATE: Final = (
-    "SELECT statement_timestamp() AS server_now, s.id, s.actor, s.cron_expr, "
-    "s.timezone, s.dst_strategy, s.payload_factory, s.metadata, s.last_fired_at, "
+    "SELECT statement_timestamp() AS server_now, ds.disabled_count, "
+    "d.id, d.actor, d.cron_expr, d.timezone, d.dst_strategy, "
+    "d.payload_factory, d.metadata, d.last_fired_at, "
+    "d.consecutive_failures, d.next_fire_at, d.identity_key "
+    "FROM ("
+    'SELECT COUNT(*)::int AS disabled_count FROM "{schema}".cron_schedules '
+    "WHERE enabled = false"
+    ") ds "
+    "LEFT JOIN ("
+    "SELECT s.id, s.actor, s.cron_expr, s.timezone, s.dst_strategy, "
+    "s.payload_factory, s.metadata, s.last_fired_at, "
     "s.consecutive_failures, s.next_fire_at, s.identity_key "
     'FROM "{schema}".cron_schedules s '
     "WHERE s.enabled = true AND s.next_fire_at <= statement_timestamp() "
     "ORDER BY s.next_fire_at, s.id "
     "LIMIT $1"
+    ") d ON true"
 )
 """The tick's second statement: the planning clock and the due read
 ($1 = the batch limit), issued only after the lock is held.
@@ -1370,19 +1380,20 @@ async def tick_cron(
         return 0
 
     tick_rows: list[asyncpg.Record] = await conn.fetch(cron_due_sql(schema), limit)
-    if not tick_rows:
-        if otel_enabled():
-            raw_disabled = await conn.fetchval(
-                f'SELECT COUNT(*) FROM "{schema}".cron_schedules WHERE enabled = false'
-            )
-            disabled_count = int(raw_disabled) if raw_disabled is not None else 0
-            if disabled_count != disabled_schedules_count():
-                update_disabled_schedules_count(disabled_count)
+    rows: list[asyncpg.Record] = [r for r in tick_rows if r["id"] is not None]
+    if not rows:
+        if otel_enabled() and tick_rows:
+            try:
+                raw_disabled = tick_rows[0]["disabled_count"]
+            except KeyError:
+                raw_disabled = None
+            if raw_disabled is not None:
+                disabled_count = int(raw_disabled)
+                if disabled_count != disabled_schedules_count():
+                    update_disabled_schedules_count(disabled_count)
         return 0
 
-    server_now: datetime = tick_rows[0]["server_now"]
-    # A due row always has an id; the clock reading rides every row.
-    rows = tick_rows
+    server_now: datetime = rows[0]["server_now"]
 
     # One round trip for every distinct actor in the batch.  A missing actor
     # is not an error here, the planning loop turns each affected schedule
