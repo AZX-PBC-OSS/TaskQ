@@ -1746,3 +1746,90 @@ def test_omitted_database_dsn_fails_closed_toward_pooler() -> None:
         "postgresql://app:pw@bouncer:6432",
         "postgresql://app:pw@bouncer:6432/app",
     )
+
+
+def test_taskq_settings_pooler_topology_and_statement_cache_across_split_modes() -> None:
+    """TaskQSettings itself derives pooler topology, cache kwargs, and direct-TLS checks."""
+    # Split direct+pooled without base DSN keeps direct role cache warm.
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/db",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+        }
+    )
+    assert split.has_separate_direct_dsn is True
+    assert role_reaches_pooler(split, direct_role=True) is False
+    assert role_reaches_pooler(split, direct_role=False) is True
+    assert statement_cache_kwargs(split, direct_role=True)["statement_cache_size"] == 512
+    assert statement_cache_kwargs(split, direct_role=False)["statement_cache_size"] == 0
+
+    # Identical endpoints fail closed toward pooler.
+    identical = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@bouncer:6432/db",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+        }
+    )
+    assert identical.has_separate_direct_dsn is False
+    assert role_reaches_pooler(identical, direct_role=True) is True
+    assert statement_cache_kwargs(identical, direct_role=True)["statement_cache_size"] == 0
+
+    # Unparseable/ambiguous endpoint (omitted database) fails closed toward pooler.
+    ambiguous = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+        }
+    )
+    assert ambiguous.has_separate_direct_dsn is False
+    assert role_reaches_pooler(ambiguous, direct_role=True) is True
+
+    # Direct-only has no separate split; under TASKQ_PG_IS_POOLED every role is pooled.
+    direct_only = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@only:5432/db",
+        }
+    )
+    assert direct_only.has_separate_direct_dsn is False
+    assert role_reaches_pooler(direct_only, direct_role=True) is True
+
+    # Pooled-only likewise reports has_separate_direct_dsn=False and reaches pooler.
+    pooled_only = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+        }
+    )
+    assert pooled_only.has_separate_direct_dsn is False
+    assert role_reaches_pooler(pooled_only, direct_role=True) is True
+    assert role_reaches_pooler(pooled_only, direct_role=False) is True
+
+    # Direct-TLS validation on TaskQSettings checks only dialled role DSNs.
+    direct_tls_split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DIRECT_TLS": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/db?sslmode=require",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db?sslmode=verify-full",
+        }
+    )
+    assert str(direct_tls_split.resolved_pg_dsn_direct).endswith("sslmode=require")
+
+    direct_tls_pooled_only = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DIRECT_TLS": "true",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db?sslmode=require",
+        }
+    )
+    assert str(direct_tls_pooled_only.resolved_pg_dsn_pooled).endswith("sslmode=require")
+
+    with pytest.raises(ValidationError, match="TASKQ_PG_DIRECT_TLS"):
+        TaskQSettings.load_from_dict(
+            {
+                "TASKQ_PG_DIRECT_TLS": "true",
+                "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+            }
+        )

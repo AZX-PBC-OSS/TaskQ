@@ -20,7 +20,9 @@ These variables are read by all commands via `TaskQSettings.load()` or `WorkerSe
 
 | Variable | Default | Description |
 |---|---|---|
-| `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Postgres connection string used by migrate and health commands |
+| `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Base Postgres connection string; fallback when split role variables are unset |
+| `TASKQ_PG_DSN_DIRECT` | `None` | Direct (non-PgBouncer) Postgres DSN for session-scoped and DDL commands (`migrate up`, `migrate disable-hypertables`, `ui serve`, `doctor`, `flows`, worker direct roles) |
+| `TASKQ_PG_DSN_POOLED` | `None` | Pooled Postgres DSN (may route through PgBouncer transaction mode) for `worker_pool`, `taskq dlq *`, and `taskq job cancel/retry/cancel-where`, plus pooled-only fallback for non-session read/config commands |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema for all TaskQ tables |
 
 Worker-specific variables (pool sizes, heartbeat timing, cancellation grace periods, etc.) are documented in [workers.md](workers.md#workersettings-reference).
@@ -116,7 +118,7 @@ Shows which migrations have been applied and which are pending.
 taskq migrate status
 ```
 
-Connects to `TASKQ_PG_DSN`, queries `{schema}.schema_migrations`, and prints one line per discovered migration file.
+Connects to the resolved Postgres DSN (`TASKQ_PG_DSN_DIRECT`, then `TASKQ_PG_DSN`, falling back to `TASKQ_PG_DSN_POOLED` in pooled-only pods), queries `{schema}.schema_migrations`, and prints one line per discovered migration file.
 
 **Example output:**
 
@@ -1567,7 +1569,7 @@ taskq ui serve [OPTIONS]
 
 | Option | Type | Env var fallback | Default | Description |
 |---|---|---|---|---|
-| `--pg-dsn` | `str` | `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Postgres DSN for the admin UI pool |
+| `--pg-dsn` | `str` | `TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Postgres DSN for the admin UI pool (overrides `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, and `TASKQ_PG_DSN_POOLED`) |
 | `--schema` | `str` | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema |
 | `--redis-url` | `str` | `TASKQ_REDIS_URL` | `None` | Redis URL for real-time SSE progress |
 | `--host` | `str` | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address |

@@ -1491,3 +1491,52 @@ async def test_cli_client_closes_the_pool_when_the_backend_fails(
             await tq.list_dead_letters()
     finally:
         await _execute_ddl(pg_dsn, f'DROP SCHEMA IF EXISTS "{unmigrated}" CASCADE')
+
+
+# ── Split-DSN resolution on pooled CLI client surface ──────────────────
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("direct_mode", "pooled_mode"),
+    [
+        ("unreachable", "real"),
+        ("unset", "real"),
+        ("real", "unset"),
+    ],
+    ids=["split_dials_pooled", "pooled_only", "direct_only_fallback"],
+)
+async def test_dlq_list_uses_resolved_pooled_dsn_across_split_topologies(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+    direct_mode: str,
+    pooled_mode: str,
+) -> None:
+    """``taskq dlq list`` dials TASKQ_PG_DSN_POOLED when split (never the unreachable direct
+    port or localhost default), works in pooled-only pods, and falls back to DIRECT when
+    only TASKQ_PG_DSN_DIRECT is configured."""
+    backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(backend, worker_id)
+    _, entry = await _failed_episode(backend, worker_id)
+
+    unreachable = "postgresql://taskq:taskq@127.0.0.1:1/unreachable"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
+
+    if direct_mode == "real":
+        monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", module_pg_schema.pg_dsn)
+    elif direct_mode == "unreachable":
+        monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", unreachable)
+
+    if pooled_mode == "real":
+        monkeypatch.setenv("TASKQ_PG_DSN_POOLED", module_pg_schema.pg_dsn)
+
+    result = await _run("list", "--json")
+
+    assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    entries = _document(result)["entries"]
+    assert [item["dead_letter_id"] for item in entries] == [str(entry.dead_letter_id)]

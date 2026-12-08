@@ -46,7 +46,9 @@ from taskq.settings import TaskQSettings
 __all__ = [
     "PgCredentialProviderOption",
     "cli_client",
+    "cli_direct_dsn",
     "cli_pg_connection",
+    "cli_pg_dsn",
     "cli_pg_provider",
     "cli_principal",
     "duration_flag",
@@ -83,6 +85,34 @@ commands, declared once so the flag, its help, and its env-var precedence
 cannot drift between command groups."""
 
 
+def cli_pg_dsn(settings: TaskQSettings, *, allow_pooled_fallback: bool = False) -> str:
+    """Resolve a CLI command's Postgres DSN.
+
+    Always prefers ``resolved_pg_dsn_direct`` whenever available
+    (``TASKQ_PG_DSN_DIRECT`` over ``TASKQ_PG_DSN``). When *allow_pooled_fallback*
+    is ``True`` and only ``TASKQ_PG_DSN_POOLED`` is configured (no direct or
+    base DSN), falls back to ``resolved_pg_dsn_pooled``; otherwise converts the
+    refusal to a clean stderr message and ``typer.Exit(code=1)`` before any
+    provider fetch or socket open.
+    """
+    try:
+        return str(settings.resolved_pg_dsn_direct)
+    except ValueError as exc:
+        if allow_pooled_fallback:
+            return str(settings.resolved_pg_dsn_pooled)
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+
+
+def cli_direct_dsn(settings: TaskQSettings) -> str:
+    """Resolve the direct Postgres DSN for a session/DDL CLI command.
+
+    Converts a pooled-only configuration refusal into a clean stderr error and
+    ``typer.Exit(code=1)`` before any credential provider fetch or socket open.
+    """
+    return cli_pg_dsn(settings, allow_pooled_fallback=False)
+
+
 @contextlib.asynccontextmanager
 async def cli_pg_connection(
     settings: TaskQSettings,
@@ -90,14 +120,19 @@ async def cli_pg_connection(
     close_label: str,
     dsn: str | None = None,
     pg_provider_ref: str | None = None,
+    allow_pooled_fallback: bool = False,
 ) -> AsyncGenerator[asyncpg.Connection, None]:
     """Open one command's Postgres connection, close it and its provider after.
 
-    The read commands' whole connection lifecycle. *pg_provider_ref* is the
+    The read/DDL commands' whole connection lifecycle. *pg_provider_ref* is the
     leaf command's ``--pg-credential-provider`` value, falling back to
     ``TASKQ_PG_CREDENTIAL_PROVIDER`` when omitted; a ref resolving to
     ``taskq.auth:USE_STATIC_CREDENTIALS`` (deliberately) or no ref at all
     keeps the static DSN path.
+
+    When *dsn* is omitted, resolves via :func:`cli_pg_dsn` (defaulting to
+    strict direct resolution; non-session commands pass
+    ``allow_pooled_fallback=True`` so pooled-only pods can still run them).
 
     Neither path carries a per-query ``command_timeout``: migration DDL may
     legitimately outlast any short query budget, and switching authentication
@@ -118,7 +153,11 @@ async def cli_pg_connection(
     budget the TCP/TLS handshake gets. Without it a hung token endpoint
     parks the command for as long as the endpoint takes to answer.
     """
-    target = dsn if dsn is not None else str(settings.pg_dsn)
+    target = (
+        dsn
+        if dsn is not None
+        else cli_pg_dsn(settings, allow_pooled_fallback=allow_pooled_fallback)
+    )
     provider = cli_pg_provider(settings, pg_provider_ref)
     async with AsyncExitStack() as stack:
         # Pushed first, so it unwinds last: everything built through the
@@ -179,7 +218,11 @@ async def cli_client(
             stack.push_async_callback(
                 close_provider_bounded, provider, "cli-client", CLOSE_TIMEOUT_SECS
             )
-        tq = TaskQ(dsn=str(settings.pg_dsn), schema=settings.schema_name, pg_provider=provider)
+        tq = TaskQ(
+            dsn=str(settings.resolved_pg_dsn_pooled),
+            schema=settings.schema_name,
+            pg_provider=provider,
+        )
         stack.push_async_callback(tq.close)
         if provider is None:
             await tq.open()
@@ -193,7 +236,7 @@ def load_cli_settings[SettingsT: TaskQSettings](
     *,
     pg_provider_ref: str | None = None,
     pg_dsn: str | None = None,
-    overrides: Mapping[str, str] | None = None,
+    overrides: Mapping[str, str | None] | None = None,
     field_names: Iterable[str] | None = None,
 ) -> SettingsT:
     """Load settings with explicit CLI values applied before validation.
@@ -206,14 +249,21 @@ def load_cli_settings[SettingsT: TaskQSettings](
     values replace their corresponding entries, exactly as the adapter later
     resolves the provider flag.
 
+    When *pg_dsn* is passed (``--pg-dsn``), it replaces ``pg_dsn`` and clears
+    any ambient ``pg_dsn_direct`` / ``pg_dsn_pooled`` entries from the overlay
+    so the CLI flag unambiguously defeats split-DSN environment variables
+    before direct-TLS and role validation run.
+
     Pass *field_names* to narrow the cascade to the subset of fields this
     command consumes so worker-only settings do not block non-worker commands.
     """
-    merged_overrides: dict[str, str] = dict(overrides) if overrides is not None else {}
+    merged_overrides: dict[str, str | None] = dict(overrides) if overrides is not None else {}
     if pg_provider_ref is not None:
         merged_overrides["pg_credential_provider"] = pg_provider_ref
     if pg_dsn is not None:
         merged_overrides["pg_dsn"] = pg_dsn
+        merged_overrides["pg_dsn_direct"] = None
+        merged_overrides["pg_dsn_pooled"] = None
     return settings_type.load_with_overrides(merged_overrides, field_names=field_names)
 
 

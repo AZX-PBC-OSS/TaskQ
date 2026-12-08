@@ -787,3 +787,68 @@ def test_queues_depth_empty_table_says_nothing_to_report(
 
     assert result.exit_code == 0, f"stderr: {result.stderr}"
     assert "nothing to report" in plain_cli_output(result.output)
+
+
+# ── Split-DSN resolution on real PostgreSQL for job cancel ─────────────
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("direct_mode", "pooled_mode"),
+    [
+        ("unreachable", "real"),
+        ("unset", "real"),
+        ("real", "unset"),
+    ],
+    ids=["split_dials_pooled", "pooled_only", "direct_only_fallback"],
+)
+async def test_job_cancel_uses_resolved_pooled_dsn_across_split_topologies(
+    clean_jobs_app: Any,
+    module_pg_schema: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    direct_mode: str,
+    pooled_mode: str,
+) -> None:
+    """``taskq job cancel`` dials TASKQ_PG_DSN_POOLED when split, works in pooled-only
+    pods, and falls back to TASKQ_PG_DSN_DIRECT in direct-only pods."""
+    import asyncio
+
+    from taskq.backend._protocol import EnqueueArgs, JobId
+
+    row_in = await clean_jobs_app.backend.enqueue(
+        EnqueueArgs(
+            id=JobId(new_uuid()),
+            actor="demo.actor",
+            queue="default",
+            payload={"ok": True},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=None,
+            metadata={},
+        )
+    )
+    job_id = row_in.id
+    unreachable = "postgresql://taskq:taskq@127.0.0.1:1/unreachable"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
+
+    if direct_mode == "real":
+        monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", module_pg_schema.pg_dsn)
+    elif direct_mode == "unreachable":
+        monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", unreachable)
+
+    if pooled_mode == "real":
+        monkeypatch.setenv("TASKQ_PG_DSN_POOLED", module_pg_schema.pg_dsn)
+
+    result = await asyncio.to_thread(
+        runner.invoke,
+        app,
+        ["job", "cancel", str(job_id), "--reason", "split-dsn-check"],
+    )
+
+    assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    row = await clean_jobs_app.backend.get(job_id)
+    assert row is not None
+    assert row.status == "cancelled"

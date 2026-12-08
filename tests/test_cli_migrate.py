@@ -973,3 +973,218 @@ def test_migrate_up_checksum_drift_flag_end_to_end(pg_dsn: str, monkeypatch: Any
                 await conn.close()
 
         asyncio.run(_cleanup())
+
+
+# ── Split-DSN resolution for migrate up, status, and disable-hypertables ──
+
+
+@pytest.mark.integration
+def test_migrate_up_and_status_use_split_direct_dsn_without_base_dsn(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ONLY TASKQ_PG_DSN_DIRECT (real PG) and TASKQ_PG_DSN_POOLED (unreachable port),
+    ``migrate up`` and ``migrate status`` dial the direct DSN and never touch localhost or pooled."""
+    from taskq._ids import new_base62
+
+    schema = f"cli_split_{new_base62()}".lower()
+    unreachable_pooled = "postgresql://taskq:taskq@127.0.0.1:1/unreachable_pooled"
+
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", pg_dsn)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", unreachable_pooled)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+
+    try:
+        up_result = runner.invoke(app, ["migrate", "up"])
+        assert up_result.exit_code == 0, (
+            f"stdout: {up_result.stdout!r}\nstderr: {up_result.stderr!r}"
+        )
+        assert "applied " in plain_cli_output(up_result.stdout)
+
+        status_result = runner.invoke(app, ["migrate", "status"])
+        assert status_result.exit_code == 0, (
+            f"stdout: {status_result.stdout!r}\nstderr: {status_result.stderr!r}"
+        )
+        assert f"schema: {schema}" in plain_cli_output(status_result.stdout)
+    finally:
+
+        async def _cleanup() -> None:
+            conn = await asyncpg.connect(pg_dsn)
+            try:
+                await conn.execute(
+                    f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'
+                )  # Why: schema is a test-generated identifier, not user input.
+            finally:
+                await conn.close()
+
+        asyncio.run(_cleanup())
+
+
+def test_migrate_up_and_disable_hypertables_pass_prefer_sql_false_on_split_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Split direct+pooled under TASKQ_PG_IS_POOLED=true passes ``prefer_sql=False`` on direct DDL."""
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager
+
+    from taskq.backend._pg_capabilities import PgCapabilities
+    from taskq.timescale import HypertableReport
+
+    seen_prefer_sql: list[bool] = []
+    seen_dsns: list[str] = []
+    fake_conn = _FakeConn()
+
+    async def _fake_connect(dsn: str, **_kwargs: object) -> _FakeConn:
+        seen_dsns.append(dsn)
+        return fake_conn
+
+    @asynccontextmanager
+    async def _fake_lock(
+        _conn: object, *, schema: str, prefer_sql: bool = False
+    ) -> AsyncGenerator[PgCapabilities, None]:
+        del schema
+        seen_prefer_sql.append(prefer_sql)
+        yield PgCapabilities.from_server_version_num(180006)
+
+    async def _fake_apply(*_args: object, **_kwargs: object) -> list[object]:
+        return []
+
+    async def _fake_disable(*_args: object, **_kwargs: object) -> HypertableReport:
+        return HypertableReport()
+
+    monkeypatch.setattr(cli_common_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.setattr(
+        cli_mod.migrate_mod, "_migration_advisory_lock_with_capabilities", _fake_lock
+    )
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", _fake_apply)
+    monkeypatch.setattr(cli_mod, "disable_hypertables", _fake_disable)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:p@direct-host:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@pooler-host:6432/taskq")
+
+    up_result = runner.invoke(app, ["migrate", "up"])
+    assert up_result.exit_code == 0, up_result.stderr
+
+    disable_result = runner.invoke(app, ["migrate", "disable-hypertables"])
+    assert disable_result.exit_code == 0, disable_result.stderr
+
+    assert seen_dsns == [
+        "postgresql://u:p@direct-host:5432/taskq",
+        "postgresql://u:p@direct-host:5432/taskq",
+    ]
+    assert seen_prefer_sql == [False, False]
+
+
+def test_migrate_pooled_only_refuses_ddl_before_provider_and_allows_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a pooled-only pod, ``migrate up`` and ``migrate disable-hypertables`` exit 1 before
+    resolving any provider or socket, while read-only ``migrate status`` falls back to pooled."""
+    provider_called = False
+    connect_dsns: list[str] = []
+    fake_conn = _FakeConn()
+
+    def _fail_provider(*_args: object, **_kwargs: object) -> object:
+        nonlocal provider_called
+        provider_called = True
+        raise AssertionError("provider must not be loaded when direct DSN is absent")
+
+    async def _fake_connect(dsn: str, **_kwargs: object) -> _FakeConn:
+        connect_dsns.append(dsn)
+        return fake_conn
+
+    monkeypatch.setattr(cli_common_mod, "cli_pg_provider", _fail_provider)
+    monkeypatch.setattr(cli_common_mod.asyncpg, "connect", _fake_connect)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://svc:secret-pw@pooler:6432/taskq")
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", "myapp.auth:make_provider")
+
+    for subcmd in (["migrate", "up"], ["migrate", "disable-hypertables"]):
+        result = runner.invoke(app, subcmd)
+        assert result.exit_code == 1
+        assert not provider_called
+        assert connect_dsns == []
+        stderr = plain_cli_output(result.stderr)
+        assert "TASKQ_PG_DSN_DIRECT" in stderr
+        assert "secret-pw" not in stderr
+
+    # Non-session read-only ``migrate status`` falls back to pooled.
+    monkeypatch.delenv("TASKQ_PG_CREDENTIAL_PROVIDER", raising=False)
+    monkeypatch.setattr(cli_common_mod, "cli_pg_provider", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value={}))
+    monkeypatch.setattr(cli_mod.migrate_mod, "checksum_drifts", AsyncMock(return_value={}))
+    status_result = runner.invoke(app, ["migrate", "status"])
+    assert status_result.exit_code == 0, status_result.stderr
+    assert connect_dsns == ["postgresql://svc:secret-pw@pooler:6432/taskq"]
+
+
+async def test_timescale_disable_hypertables_uses_role_reaches_pooler_for_scratch_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``timescale.disable_hypertables`` passes ``prefer_sql=False`` when direct bypasses pooler."""
+    import taskq.timescale as timescale_mod
+    from taskq.settings import WorkerSettings
+    from taskq.timescale import StorageMode, TimescaleCapability
+
+    seen_prefer_sql: list[bool] = []
+
+    class _ScratchConn:
+        def is_in_transaction(self) -> bool:
+            return False
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "OK"
+
+    async def _fake_probe(_conn: object) -> TimescaleCapability:
+        return TimescaleCapability(available=True, installed=True, preloaded=True, license="apache")
+
+    async def _fake_apply(
+        _conn: object, *, prefer_sql: bool = False, **_kwargs: object
+    ) -> list[object]:
+        seen_prefer_sql.append(prefer_sql)
+        return []
+
+    monkeypatch.setattr(timescale_mod, "probe_timescale_capability", _fake_probe)
+    monkeypatch.setattr(
+        timescale_mod,
+        "_classify_storage_mode",
+        AsyncMock(return_value=StorageMode.TIMESCALE_APACHE),
+    )
+    monkeypatch.setattr(
+        timescale_mod, "_remove_registered_policies", AsyncMock(return_value=((), ()))
+    )
+    monkeypatch.setattr(timescale_mod, "_converge_crashed_swaps", AsyncMock(return_value=()))
+    monkeypatch.setattr(timescale_mod, "apply_pending", _fake_apply)
+    monkeypatch.setattr(timescale_mod, "_restore_vanilla_table", AsyncMock(return_value=False))
+    monkeypatch.setattr(timescale_mod, "_restore_vanilla_behaviors", AsyncMock(return_value=None))
+
+    split_settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler:6432/taskq",
+            "TASKQ_TIMESCALEDB_HYPERTABLES": "false",
+        }
+    )
+    await timescale_mod.disable_hypertables(
+        _ScratchConn(),  # type: ignore[arg-type]  # Why: narrow asyncpg stub for scratch apply_pending seam.
+        schema="taskq",
+        settings=split_settings,
+    )
+
+    shared_pooled = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_DSN": "postgresql://u:p@pooler:6432/taskq",
+            "TASKQ_TIMESCALEDB_HYPERTABLES": "false",
+        }
+    )
+    await timescale_mod.disable_hypertables(
+        _ScratchConn(),  # type: ignore[arg-type]  # Why: narrow asyncpg stub for scratch apply_pending seam.
+        schema="taskq",
+        settings=shared_pooled,
+    )
+
+    assert seen_prefer_sql == [False, True]

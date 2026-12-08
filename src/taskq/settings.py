@@ -413,10 +413,57 @@ class TaskQSettings(DotEnvConfig):
 
     env_prefix = "TASKQ_"
 
+    # Not Fields: split-DSN resolution and explicit-provenance markers set
+    # during loading and post_load (reset cleanly on reload).
+    _split_dsns: bool = False
+    _dsn_resolved: bool = False
+    _pg_dsn_explicit: bool = False
+    _pg_dsn_direct_explicit: bool = False
+    _pg_dsn_pooled_explicit: bool = False
+
     pg_dsn: PostgresDsn = Field(
         default=PostgresDsn("postgresql://taskq:taskq@localhost:5432/taskq"),
         description="Direct (non-PgBouncer) DSN. LISTEN/NOTIFY and advisory locks need a session.",
     )
+    pg_dsn_direct: PostgresDsn | None = Field(
+        default=None,
+        description="TASKQ_PG_DSN_DIRECT. Direct (non-PgBouncer) Postgres DSN for "
+        "session-scoped roles: worker dispatcher_pool, heartbeat_pool, slot pool, "
+        "notify_conn, and leader_conn, plus migrations, admin UI, doctor, and "
+        "workflow flows commands. Falls back to pg_dsn when unset (unless only "
+        "TASKQ_PG_DSN_POOLED was configured without a base TASKQ_PG_DSN).",
+    )
+    pg_dsn_pooled: PostgresDsn | None = Field(
+        default=None,
+        description="TASKQ_PG_DSN_POOLED. Pooled Postgres DSN (may route through "
+        "transaction-mode PgBouncer) for short transactional roles: worker_pool "
+        "and CLI client commands (`taskq dlq *`, `taskq job cancel/retry/cancel-where`). "
+        "Falls back to pg_dsn when explicitly set, else pg_dsn_direct.",
+    )
+
+    @field_validator("pg_dsn", mode="before")
+    def _mark_pg_dsn_explicit(self, value: str, _ctx: ValidatorContext) -> str:
+        # Runs only when an external value was supplied (never on the field
+        # default); non-blank input records explicit base-DSN provenance so
+        # resolution distinguishes explicit localhost from the shipped default.
+        if value.strip():
+            self._pg_dsn_explicit = True
+        return value
+
+    @field_validator("pg_dsn_direct")
+    def _mark_pg_dsn_direct_explicit(
+        self, value: PostgresDsn, _ctx: ValidatorContext
+    ) -> PostgresDsn:
+        self._pg_dsn_direct_explicit = True
+        return value
+
+    @field_validator("pg_dsn_pooled")
+    def _mark_pg_dsn_pooled_explicit(
+        self, value: PostgresDsn, _ctx: ValidatorContext
+    ) -> PostgresDsn:
+        self._pg_dsn_pooled_explicit = True
+        return value
+
     pg_is_pooled: bool = Field(
         default=False,
         description="TASKQ_PG_IS_POOLED. Declare that the DSN(s) TaskQ builds pools "
@@ -1059,22 +1106,77 @@ class TaskQSettings(DotEnvConfig):
         finally:
             dotenv_logger.removeFilter(no_env_files)
 
+    def reload(
+        self,
+        env: str | None = None,
+        *,
+        override: bool | None = None,
+        env_dir: Path | str | None = None,
+        read_dotfiles: bool | None = None,
+        read_environ: bool | None = None,
+        load_local: bool | None = None,
+    ) -> Self:
+        """Reload settings while resetting DSN provenance and resolution state.
+
+        Clears explicit-DSN provenance flags before delegating so unsetting a
+        previously configured variable cannot leave stale provenance behind,
+        and restores the prior provenance snapshot if the reload raises.
+        """
+        previous_state = (
+            self._pg_dsn_explicit,
+            self._pg_dsn_direct_explicit,
+            self._pg_dsn_pooled_explicit,
+            self._dsn_resolved,
+            self._split_dsns,
+        )
+        self._pg_dsn_explicit = False
+        self._pg_dsn_direct_explicit = False
+        self._pg_dsn_pooled_explicit = False
+        self._dsn_resolved = False
+        self._split_dsns = False
+        dotenv_logger = logging.getLogger("dotenvmodel")
+        no_env_files = _NoEnvFilesWarningFilter()
+        dotenv_logger.addFilter(no_env_files)
+        try:
+            return super().reload(
+                env=env,
+                override=override,
+                env_dir=env_dir,
+                read_dotfiles=read_dotfiles,
+                read_environ=read_environ,
+                load_local=load_local,
+            )
+        except Exception:
+            (
+                self._pg_dsn_explicit,
+                self._pg_dsn_direct_explicit,
+                self._pg_dsn_pooled_explicit,
+                self._dsn_resolved,
+                self._split_dsns,
+            ) = previous_state
+            raise
+        finally:
+            dotenv_logger.removeFilter(no_env_files)
+
     @classmethod
     def load_with_overrides(
         cls,
-        overrides: Mapping[str, str],
+        overrides: Mapping[str, str | None],
         *,
         field_names: Iterable[str] | None = None,
     ) -> Self:
         """Load settings with explicit field values applied before validation.
 
         *overrides* maps settings **field names** (``pg_dsn``) to raw string
-        values. Each is applied under the env-var spelling :meth:`load`
-        itself derives for that field, so a renamed alias or env prefix
-        cannot silently drop it - dotenvmodel's ``load_from_dict`` ignores
-        unknown keys, which is exactly how a mis-derived override would
-        vanish. Unknown field names, in *overrides* or *field_names*, raise
-        :class:`ValueError` naming them for the same reason.
+        values, or ``None`` to remove that field's env key from the resolved
+        overlay before loading (so a CLI flag such as ``--pg-dsn`` can unset
+        ambient split-DSN env vars before validation runs). Each key is
+        applied under the env-var spelling :meth:`load` itself derives for
+        that field, so a renamed alias or env prefix cannot silently drop it -
+        dotenvmodel's ``load_from_dict`` ignores unknown keys, which is
+        exactly how a mis-derived override would vanish. Unknown field names,
+        in *overrides* or *field_names*, raise :class:`ValueError` naming them
+        for the same reason.
 
         *field_names* narrows the env/``.env`` cascade resolution to the
         listed fields (all of ``cls``'s fields when omitted). A caller that
@@ -1101,7 +1203,10 @@ class TaskQSettings(DotEnvConfig):
         overlay = cls.resolve_cascade_values(env_names)
         for field_name, value in overrides.items():
             env_name = get_env_var_name(field_name, fields[field_name][1].alias, cls.env_prefix)
-            overlay[env_name] = value
+            if value is None:
+                overlay.pop(env_name, None)
+            else:
+                overlay[env_name] = value
         return cls.load_from_dict(overlay)
 
     @classmethod
@@ -1235,19 +1340,117 @@ class TaskQSettings(DotEnvConfig):
         """
         return self.environment in {"dev", "development"}
 
+    def is_dsn_configured(self) -> bool:
+        """Whether any Postgres DSN setting was explicitly configured.
+
+        Returns ``True`` when at least one of ``pg_dsn``, ``pg_dsn_direct``,
+        or ``pg_dsn_pooled`` was explicitly supplied via the environment,
+        ``.env`` files, or dict/override loading (including an explicit
+        localhost URL matching the default). Returns ``False`` when only the
+        shipped default applies, before :meth:`load` has run, or when only
+        ``pg_credential_provider`` is set without a DSN.
+        """
+        return self._pg_dsn_explicit or self._pg_dsn_direct_explicit or self._pg_dsn_pooled_explicit
+
+    @property
+    def resolved_pg_dsn_direct(self) -> PostgresDsn:
+        """Direct Postgres DSN resolved by :meth:`post_load`.
+
+        Raises :class:`RuntimeError` if accessed before :meth:`post_load` ran
+        (the instance was not constructed via :meth:`load` /
+        :meth:`load_from_dict`). Raises :class:`ValueError` when only
+        ``TASKQ_PG_DSN_POOLED`` was configured without ``TASKQ_PG_DSN_DIRECT``
+        or ``TASKQ_PG_DSN``, so direct/session-scoped operations never silently
+        dial the localhost default or a transaction-mode pooler.
+        """
+        if not self._dsn_resolved:
+            raise RuntimeError(
+                "pg_dsn_direct accessed before post_load(); "
+                f"construct {type(self).__name__} via load()/load_from_dict()",
+            )
+        if self.pg_dsn_direct is None:
+            direct_var = _env_var_name(self, "pg_dsn_direct")
+            base_var = _env_var_name(self, "pg_dsn")
+            pooled_var = _env_var_name(self, "pg_dsn_pooled")
+            raise ValueError(
+                f"This operation requires a direct Postgres DSN, but only {pooled_var} is "
+                f"configured. Set {direct_var} (or {base_var}) to a direct, non-pooled "
+                "Postgres endpoint."
+            )
+        return self.pg_dsn_direct
+
+    @property
+    def resolved_pg_dsn_pooled(self) -> PostgresDsn:
+        """Pooled Postgres DSN guaranteed non-``None`` after :meth:`post_load`.
+
+        Raises :class:`RuntimeError` if accessed before :meth:`post_load` ran.
+        """
+        if not self._dsn_resolved or self.pg_dsn_pooled is None:
+            raise RuntimeError(
+                "pg_dsn_pooled accessed before post_load(); "
+                f"construct {type(self).__name__} via load()/load_from_dict()",
+            )
+        return self.pg_dsn_pooled
+
+    @property
+    def has_separate_direct_dsn(self) -> bool:
+        """Whether the direct and pooled roles resolve to different endpoints.
+
+        The split is an endpoint question, never a "was the field set"
+        question: two role variables naming the same endpoint (or an
+        unparseable DSN, which fails closed) are not a split, so every role
+        still reaches the pooler ``TASKQ_PG_IS_POOLED`` declared. A
+        pooled-only configuration (no direct DSN) likewise returns ``False``.
+        """
+        return self._split_dsns
+
+    def _resolve_pg_dsns(self) -> None:
+        """Resolve the direct and pooled role DSNs while keeping raw ``pg_dsn`` intact.
+
+        Two-role resolution rules:
+        - Explicit ``pg_dsn_direct`` / ``pg_dsn_pooled`` always win for their roles.
+        - Missing ``pg_dsn_direct`` falls back to ``pg_dsn`` whenever ``pg_dsn`` was
+          explicitly set or neither split role was set; when ONLY ``pg_dsn_pooled``
+          was set, ``pg_dsn_direct`` remains ``None`` so direct operations fail
+          closed instead of dialling localhost or a transaction pooler.
+        - Missing ``pg_dsn_pooled`` falls back to explicit ``pg_dsn`` if set,
+          otherwise to ``pg_dsn_direct``.
+        """
+        if self.pg_dsn_direct is None and (
+            self._pg_dsn_explicit or not self._pg_dsn_pooled_explicit
+        ):
+            self.pg_dsn_direct = self.pg_dsn
+        if self.pg_dsn_pooled is None:
+            if self._pg_dsn_explicit:
+                self.pg_dsn_pooled = self.pg_dsn
+            elif self.pg_dsn_direct is not None:
+                self.pg_dsn_pooled = self.pg_dsn_direct
+            else:
+                self.pg_dsn_pooled = self.pg_dsn
+
+        # The split topology is an ENDPOINT question, not a "was the field
+        # set" question: an operator who templates the same PgBouncer URL into
+        # both role variables has declared a pooled deployment, and treating
+        # the pair as a split would hand the direct roles a statement cache
+        # and a session GUC across a pooler that remaps server connections.
+        # `same_pg_endpoint` answers it canonically and fails closed toward
+        # the pooler on an unparseable DSN.
+        self._split_dsns = self.pg_dsn_direct is not None and not same_pg_endpoint(
+            self.pg_dsn_direct, self.pg_dsn_pooled
+        )
+        self._dsn_resolved = True
+
     def post_load(self) -> list[ValidationError] | None:
-        """Validate the cross-field invariants every load must satisfy.
+        """Resolve role DSNs and validate cross-field invariants after loading.
 
         The invariant set every model shares runs first (:meth:`_validate_load_invariants`),
-        then the direct-TLS rule, against the DSNs this model's builders
-        actually dial (see :meth:`_dialled_dsns`): the client's pool and
-        LISTEN connection are built from ``pg_dsn``, so a bare (or
-        ``sslmode=disable``) DSN fails here, naming the setting and the
-        remedy, instead of from whichever builder happens to dial first.
+        then :meth:`_resolve_pg_dsns`, then the direct-TLS rule against the DSNs
+        this model's builders actually dial (see :meth:`_dialled_dsns`).
         """
         errors = self._validate_load_invariants()
         if errors:
             return errors
+        self._resolve_pg_dsns()
         errors.extend(_validate_direct_tls_dsns(self))
         return errors or None
 
@@ -1272,16 +1475,15 @@ class TaskQSettings(DotEnvConfig):
         return errors
 
     def _dialled_dsns(self) -> tuple[object, ...]:
-        """The DSNs this model's TaskQ-built connections will dial.
+        """The resolved role DSNs this model's TaskQ-built connections will dial.
 
         The direct-TLS rule is checked against exactly this set, so an
         endpoint the process never dials is never rejected for a mode it
-        never negotiates. ``WorkerSettings`` overrides it with the resolved
-        role pair, which is how its split-DSN carve-out is expressed: an
-        explicit direct+pooled pair leaves the unused base ``pg_dsn`` out of
-        the set, while a role that falls back to it puts it back in.
+        never negotiates: a complete explicit direct+pooled pair leaves the
+        unused base ``pg_dsn`` out of the set, a direct-only config checks
+        ``(D, D)``, and a pooled-only config checks ``(P,)``.
         """
-        return (self.pg_dsn,)
+        return tuple(dsn for dsn in (self.pg_dsn_direct, self.pg_dsn_pooled) if dsn is not None)
 
 
 def _parse_groups(raw: str) -> frozenset[str]:
@@ -1646,36 +1848,18 @@ class CallerOwnedPoolSettings(TaskQSettings):
 
 
 class WorkerSettings(TaskQSettings):
-    """Worker-specific configuration with three-pool sizing and dual-DSN support.
+    """Worker-specific configuration with three-pool sizing and liveness invariants.
 
-    Extends :class:`TaskQSettings` with pool-size knobs, dual-DSN fields, and
-    the validated ``lock_lease >= max(heartbeat_interval,
-    heartbeat_command_timeout) + (max_heartbeat_failures + 1) *
-    (heartbeat_interval + heartbeat_command_timeout)`` invariant: the
-    lease must outlive the worst coherent failed-beat cascade to the
-    heartbeat's isolate decision - the last good beat's tail plus the
-    failed cycles - with the per-tick command budget (shared by each
-    failed beat's sequence and teardown) making the cycle bound true
-    by enforcement.
+    Extends :class:`TaskQSettings` (inheriting its split-DSN fields and
+    resolution) with pool-size knobs and the validated
+    ``lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) +
+    (max_heartbeat_failures + 1) * (heartbeat_interval +
+    heartbeat_command_timeout)`` invariant: the lease must outlive the worst
+    coherent failed-beat cascade to the heartbeat's isolate decision - the
+    last good beat's tail plus the failed cycles - with the per-tick command
+    budget (shared by each failed beat's sequence and teardown) making the
+    cycle bound true by enforcement.
     """
-
-    # Not a Field: the split-topology marker post_load sets from the
-    # resolved role endpoints (see has_separate_direct_dsn).
-    _split_dsns = False
-
-    # -- DSNs -----------------------------------------------------------
-    pg_dsn_direct: PostgresDsn | None = Field(
-        default=None,
-        description="TASKQ_PG_DSN_DIRECT; falls back to pg_dsn when absent. "
-        "Bypasses PgBouncer - used by dispatcher_pool, heartbeat_pool, "
-        "notify_conn, and leader_conn.",
-    )
-    pg_dsn_pooled: PostgresDsn | None = Field(
-        default=None,
-        description="TASKQ_PG_DSN_POOLED; falls back to pg_dsn when absent. "
-        "May route through PgBouncer transaction mode - used by "
-        "worker_pool only.",
-    )
 
     # -- Pool sizes -----------------------------------------------------
     dispatcher_pool_size: int = Field(
@@ -3136,72 +3320,8 @@ class WorkerSettings(TaskQSettings):
         """
         return max(self.leader_lease, 4 * self.heartbeat_interval)
 
-    @property
-    def resolved_pg_dsn_direct(self) -> PostgresDsn:
-        """Direct DSN guaranteed non-``None`` after :meth:`post_load`.
-
-        Why a property: ``pg_dsn_direct: PostgresDsn | None`` carries the
-        environment-shape that distinguishes "user did not set
-        ``TASKQ_PG_DSN_DIRECT``" (``None``, fallback to ``pg_dsn``) from
-        "user set it explicitly". Once :meth:`post_load` has applied the
-        fallback, the field is always non-``None`` - but pyright cannot
-        prove that across method boundaries. This property re-asserts the
-        invariant at every call site, eliminating the need for ``assert``
-        or ``cast`` at call sites that read the DSN.
-
-        Raises :class:`RuntimeError` if accessed before :meth:`post_load`
-        ran (signals a programming error: ``WorkerSettings()`` constructor
-        must always go through :meth:`load` / :meth:`load_from_dict`).
-        """
-        if self.pg_dsn_direct is None:
-            raise RuntimeError(
-                "pg_dsn_direct accessed before post_load(); "
-                "construct WorkerSettings via load()/load_from_dict()",
-            )
-        return self.pg_dsn_direct
-
-    @property
-    def has_separate_direct_dsn(self) -> bool:
-        """Whether the direct and pooled roles resolve to different endpoints.
-
-        ``pg_dsn_direct`` is always populated after :meth:`post_load` (it
-        falls back to ``pg_dsn``), so the field can no longer say whether a
-        direct endpoint exists, and neither can "was it configured": the
-        resolved endpoints are what the pools actually dial. A direct-only
-        override is one split shape; naming only ``TASKQ_PG_DSN_POOLED`` is
-        the other, with the base DSN remaining the direct endpoint. In either
-        shape the dispatcher, heartbeat and per-slot pools bypass the pooler,
-        and :func:`taskq.connections.role_reaches_pooler` keeps their caches.
-        Two role variables naming the same endpoint are not a split: every
-        role still reaches the pooler ``TASKQ_PG_IS_POOLED`` declared.
-        """
-        return self._split_dsns
-
-    @property
-    def resolved_pg_dsn_pooled(self) -> PostgresDsn:
-        """Pooled DSN guaranteed non-``None`` after :meth:`post_load`.
-
-        See :attr:`resolved_pg_dsn_direct` for the rationale.
-        """
-        if self.pg_dsn_pooled is None:
-            raise RuntimeError(
-                "pg_dsn_pooled accessed before post_load(); "
-                "construct WorkerSettings via load()/load_from_dict()",
-            )
-        return self.pg_dsn_pooled
-
-    def _dialled_dsns(self) -> tuple[object, ...]:
-        """The direct/pooled pair the worker's pools are built from.
-
-        Read after :meth:`post_load`'s fallback, so a role that did not name
-        its own endpoint contributes the base ``pg_dsn`` and a complete
-        explicit pair leaves it out entirely - the split-DSN carve-out, in
-        the same place the DSNs are chosen.
-        """
-        return (self.pg_dsn_direct, self.pg_dsn_pooled)
-
     def post_load(self) -> list[ValidationError] | None:
-        """Apply DSN fallback and validate cross-field invariants after loading.
+        """Apply DSN resolution and validate cross-field invariants after loading.
 
         Runs automatically on every load path (``load()``,
         ``load_from_dict()``, ``reload()``, and nested config loading),
@@ -3224,28 +3344,28 @@ class WorkerSettings(TaskQSettings):
         errors: list[ValidationError] = []
 
         # The invariant set every model shares (empty-env guard first, then the
-        # pool-topology contradictions), then this model's own additions.
+        # pool-topology contradictions), then DSN resolution and worker-only checks.
         errors.extend(self._validate_load_invariants())
         if errors:
             return errors
-        errors.extend(_validate_pool_floor_ceilings(self))
-
-        # DSN fallback: if split DSNs were not provided, resolve to pg_dsn.
-        # After this, pg_dsn_direct and pg_dsn_pooled are always non-None.
+        self._resolve_pg_dsns()
         if self.pg_dsn_direct is None:
-            self.pg_dsn_direct = self.pg_dsn
-        if self.pg_dsn_pooled is None:
-            self.pg_dsn_pooled = self.pg_dsn
-
-        # The split topology is an ENDPOINT question, not a "was the field
-        # set" question: an operator who templates the same PgBouncer URL into
-        # both role variables has declared a pooled deployment, and treating
-        # the pair as a split would hand the direct roles a statement cache
-        # and a session GUC across a pooler that remaps server connections.
-        # `same_pg_endpoint` answers it canonically and fails closed toward
-        # the pooler on an unparseable DSN. This runs after the fallback so a
-        # role that inherited pg_dsn compares equal to it.
-        self._split_dsns = not same_pg_endpoint(self.pg_dsn_direct, self.pg_dsn_pooled)
+            direct_var = _env_var_name(self, "pg_dsn_direct")
+            base_var = _env_var_name(self, "pg_dsn")
+            pooled_var = _env_var_name(self, "pg_dsn_pooled")
+            errors.append(
+                ValidationError(
+                    field_name="pg_dsn_direct",
+                    value=None,
+                    error_msg=(
+                        f"WorkerSettings requires a direct Postgres DSN for session-scoped "
+                        f"roles, but only {pooled_var} is configured. Set {direct_var} "
+                        f"(or {base_var}) to a direct, non-pooled Postgres endpoint."
+                    ),
+                    env_var_name=direct_var,
+                )
+            )
+        errors.extend(_validate_pool_floor_ceilings(self))
 
         # The role DSNs may be distinct from pg_dsn, so the pair the pools will
         # actually dial is what the direct-TLS rule is checked against (see

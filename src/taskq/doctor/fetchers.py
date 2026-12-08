@@ -159,17 +159,13 @@ SELECT current_user::text AS role,
 
 
 def _doctor_dsn(settings: TaskQSettings) -> object:
-    """The endpoint doctor dials: the direct role when the model has one.
+    """The endpoint doctor dials: always the resolved direct role.
 
-    ``TaskQSettings`` (the client-side model) carries only ``pg_dsn``;
-    ``WorkerSettings`` carries the resolved direct/pooled pair, and doctor is a
-    worker/deployment diagnostic, so it asks the direct endpoint. Dialing
-    ``pg_dsn`` instead would, on a split topology whose base DSN is the
-    pooler, describe the pooler's engine state as if it were the server's.
+    Doctor reports on the Postgres server itself, never a transaction-mode
+    pooler, so it resolves ``resolved_pg_dsn_direct`` on :class:`TaskQSettings`
+    (inherited by :class:`WorkerSettings`).
     """
-    if isinstance(settings, WorkerSettings):
-        return settings.resolved_pg_dsn_direct
-    return settings.pg_dsn
+    return settings.resolved_pg_dsn_direct
 
 
 async def collect(
@@ -256,12 +252,11 @@ async def _collect_reads(conn: asyncpg.Connection, settings: TaskQSettings) -> D
     )
     require_supported_pg(capabilities)
     schema = settings.schema_name
-    # The same WorkerSettings narrowing _doctor_dsn applies: doctor loads
-    # WorkerSettings, but the module's floor-check and policy-denied tests
-    # hand SimpleNamespace fakes, and a least-privilege role with
-    # workflows disabled must not run fetch_stranded_jobs' wf_signals
-    # join (it defaults to workflows_enabled=True and would fail on a
-    # role with no wf_* grants).
+    # Doctor loads WorkerSettings, but callers passing TaskQSettings or test
+    # doubles may not expose workflows_enabled, and a least-privilege role with
+    # workflows disabled must not run fetch_stranded_jobs' wf_signals join (it
+    # defaults to workflows_enabled=True and would fail on a role with no wf_*
+    # grants).
     workflows_enabled = settings.workflows_enabled if isinstance(settings, WorkerSettings) else True
     actor_rows = await list_actor_configs(conn, schema=schema)
     queues = await list_queues(conn, schema=schema)

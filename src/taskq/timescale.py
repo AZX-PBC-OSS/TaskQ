@@ -157,6 +157,7 @@ from taskq.backend._retention_floor import (
     clear_timescaledb_availability_cache,
     retention_policy_floor,
 )
+from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
@@ -1958,7 +1959,7 @@ async def disable_hypertables(
     await apply_pending(
         conn,
         schema=staging,
-        prefer_sql=settings.pg_is_pooled,
+        prefer_sql=role_reaches_pooler(settings, direct_role=True),
         _pg_capabilities=_pg_capabilities,
         # Inside a caller-owned transaction the CONCURRENTLY index drops cannot
         # run; the scratch schema is private and empty, so the plain form is

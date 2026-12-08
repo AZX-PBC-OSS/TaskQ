@@ -14,7 +14,8 @@ Two lifecycle patterns are supported:
 
 **Explicit open/close** (FastAPI lifespan, long-lived processes)::
 
-    tq = TaskQ(dsn=settings.pg_dsn)
+    settings = TaskQSettings.load()
+    tq = TaskQ(dsn=str(settings.resolved_pg_dsn_pooled))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

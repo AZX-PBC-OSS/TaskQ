@@ -753,13 +753,12 @@ async def test_an_unexpected_chunk_query_error_is_not_degraded_as_a_visibility_g
 
 
 def _one_shot_settings() -> TaskQSettings:
-    return cast(
-        "TaskQSettings",
-        SimpleNamespace(
-            pg_dsn="postgresql://taskq:taskq@localhost/taskq",
-            pg_direct_tls=False,
-            pg_connect_timeout=10.0,
-        ),
+    return TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost/taskq",
+            "TASKQ_PG_DIRECT_TLS": "false",
+            "TASKQ_PG_CONNECT_TIMEOUT": "10.0",
+        }
     )
 
 
@@ -967,16 +966,52 @@ async def test_collect_forwards_the_direct_tls_mode_to_the_driver(
     monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", fake_connect)
     monkeypatch.setattr("taskq.doctor.fetchers._collect_reads", fake_reads)
 
-    settings = cast(
-        "TaskQSettings",
-        SimpleNamespace(
-            pg_dsn="postgresql://taskq:taskq@localhost/taskq?sslmode=verify-full",
-            pg_direct_tls=True,
-            pg_connect_timeout=10.0,
-        ),
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost/taskq?sslmode=verify-full",
+            "TASKQ_PG_DIRECT_TLS": "true",
+            "TASKQ_PG_CONNECT_TIMEOUT": "10.0",
+        }
     )
     assert await collect(settings) is expected
     assert seen["direct_tls"] is True
+
+
+async def test_collect_dials_split_direct_dsn_on_taskq_settings_and_refuses_pooled_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``fetchers.collect`` uses ``resolved_pg_dsn_direct`` on ``TaskQSettings``."""
+    expected = cast("DoctorReads", object())
+    seen: list[str] = []
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+    async def fake_connect(dsn: str, **_kwargs: object) -> _Conn:
+        seen.append(dsn)
+        return _Conn()
+
+    async def fake_reads(_conn: object, _settings: object) -> DoctorReads:
+        return expected
+
+    monkeypatch.setattr("taskq.doctor.fetchers.asyncpg.connect", fake_connect)
+    monkeypatch.setattr("taskq.doctor.fetchers._collect_reads", fake_reads)
+
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct-host:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq",
+        }
+    )
+    assert await collect(split) is expected
+    assert seen == ["postgresql://u:p@direct-host:5432/taskq"]
+
+    pooled_only = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler-host:6432/taskq"}
+    )
+    with pytest.raises(ValueError, match="TASKQ_PG_DSN_DIRECT"):
+        await collect(pooled_only)
+    assert seen == ["postgresql://u:p@direct-host:5432/taskq"]
 
 
 @pytest.mark.parametrize(

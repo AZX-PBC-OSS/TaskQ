@@ -258,8 +258,8 @@ def role_reaches_pooler(settings: TaskQSettings, *, direct_role: bool) -> bool:
         return False
     if not direct_role:
         return True
-    # A TaskQSettings-only client has no direct endpoint concept at all and
-    # passes direct_role=False; only WorkerSettings records the split.
+    # TaskQSettings (inherited by WorkerSettings) owns has_separate_direct_dsn,
+    # so CLI/UI/DDL direct surfaces and worker direct pools share one topology check.
     return not getattr(settings, "has_separate_direct_dsn", False)
 
 

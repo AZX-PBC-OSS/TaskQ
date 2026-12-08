@@ -1667,3 +1667,153 @@ def test_ui_serve_saml_bundle_leaves_the_cookieless_fallback_off_when_unset(
     assert config.allow_cookieless_fallback is False, (
         "the cookie-less fallback is opt-in: with the env var unset it must stay off end to end"
     )
+
+
+# ── Split-DSN resolution & CLI --pg-dsn override precedence ──────────────
+
+
+def test_ui_serve_split_only_env_dials_direct_preserves_cache_and_migrate_prefer_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With split DSNs and no TASKQ_PG_DSN, ``ui serve --migrate`` dials the direct endpoint,
+    keeps its prepared-statement cache under TASKQ_PG_IS_POOLED=true, and passes
+    ``prefer_sql=False`` to pre-phase migrations."""
+    from unittest.mock import AsyncMock
+
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import taskq.cli as cli_mod
+
+    direct_dsn = "postgresql://u:direct-pw@direct-pg:5432/taskq"
+    pooled_dsn = "postgresql://u:pooled-pw@pgbouncer:6432/taskq"
+    pool_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(dsn: str, **kwargs: Any) -> _FakePool:
+        pool_calls.append((dsn, kwargs))
+        return _FakePool()
+
+    apply_mock = AsyncMock(return_value=[])
+    captured: dict[str, object] = {}
+
+    def _capture_uvicorn(fastapi_app: object, **kwargs: object) -> None:
+        captured["app"] = fastapi_app
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending_locked", apply_mock)
+    monkeypatch.setattr(uvicorn, "run", _capture_uvicorn)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", direct_dsn)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", pooled_dsn)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    result = runner.invoke(app, ["ui", "serve", "--migrate"])
+    assert result.exit_code == 0, result.stderr
+    fastapi_app = captured["app"]
+    assert isinstance(fastapi_app, FastAPI)
+
+    with TestClient(fastapi_app):
+        pass
+
+    assert len(pool_calls) == 1
+    dialled_dsn, pool_kwargs = pool_calls[0]
+    assert dialled_dsn == direct_dsn
+    assert pool_kwargs["statement_cache_size"] == 512
+    assert pool_kwargs["max_cached_statement_lifetime"] == 3600
+    apply_mock.assert_awaited_once_with(
+        direct_dsn,
+        schema="taskq",
+        phase="pre",
+        direct_tls=False,
+        connect_timeout=10.0,
+        prefer_sql=False,
+    )
+
+
+def test_ui_serve_pg_dsn_flag_overrides_ambient_split_dsns_before_direct_tls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--pg-dsn`` defeats ambient split DSNs even when those lack direct-TLS sslmode."""
+    cli_dsn = "postgresql://u:p@cli-host:5432/taskq?sslmode=verify-full"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", "postgresql://u:p@ambient-direct:5432/taskq")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://u:p@ambient-pooler:6432/taskq")
+
+    calls = _invoke_serve(monkeypatch, extra_args=["--pg-dsn", cli_dsn])
+    assert calls["pg_dsn"] == cli_dsn
+
+
+def test_ui_serve_pooled_only_fails_closed_before_provider_or_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pooled-only environment exits 1 with clean stderr before touching providers or sockets."""
+    import taskq.cli as cli_mod
+
+    provider_loaded = False
+    serve_called = False
+
+    def _fail_provider(*_args: object, **_kwargs: object) -> object:
+        nonlocal provider_loaded
+        provider_loaded = True
+        raise AssertionError("provider must not be resolved for pooled-only ui serve")
+
+    def _fail_serve(*_args: object, **_kwargs: object) -> None:
+        nonlocal serve_called
+        serve_called = True
+        raise AssertionError("_ui_serve must not be called for pooled-only ui serve")
+
+    monkeypatch.setattr(cli_mod, "load_pg_credential_provider", _fail_provider)
+    monkeypatch.setattr(cli_mod, "_ui_serve", _fail_serve)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", "postgresql://svc:secret-pw@pooler:6432/taskq")
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", "myapp.auth:make_provider")
+
+    result = runner.invoke(app, ["ui", "serve"])
+
+    assert result.exit_code == 1
+    assert not provider_loaded
+    assert not serve_called
+    stderr = plain_cli_output(result.stderr)
+    assert "TASKQ_PG_DSN_DIRECT" in stderr
+    assert "secret-pw" not in stderr
+
+
+def test_redacted_dsn_reports_resolved_split_endpoints_with_credentials_masked() -> None:
+    """``_redacted_dsn`` reports resolved direct/pooled endpoints rather than unused base pg_dsn."""
+    from taskq.cli import _redacted_dsn
+    from taskq.settings import WorkerSettings
+
+    single = WorkerSettings.load_from_dict(
+        {"TASKQ_PG_DSN": "postgresql://alice:s3cr3t@single-host:5432/taskq"}
+    )
+    single_rendered = _redacted_dsn(single)
+    assert "single-host:5432/taskq" in single_rendered
+    assert "s3cr3t" not in single_rendered
+    assert "direct=" not in single_rendered
+
+    split = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://alice:direct-pw@direct-host:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://bob:pooled-pw@pooler-host:6432/taskq",
+        }
+    )
+    split_rendered = _redacted_dsn(split)
+    assert "direct=" in split_rendered
+    assert "pooled=" in split_rendered
+    assert "direct-host:5432/taskq" in split_rendered
+    assert "pooler-host:6432/taskq" in split_rendered
+    assert "localhost" not in split_rendered
+    assert "direct-pw" not in split_rendered
+    assert "pooled-pw" not in split_rendered
