@@ -62,7 +62,6 @@ production behavior named here:
 """
 
 import asyncio
-import copy
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
@@ -734,13 +733,22 @@ class InMemoryBackend:
 
         Mirrors ``sync_actor_config`` on PostgreSQL by projecting *ref* via
         :func:`~taskq.actor_config.actor_config_from_ref` (dispatch, capacity,
-        retry, and result-expiry fields) with a deep copy of ``metadata`` so
-        subsequent caller mutations do not alias stored backend state.
+        retry, and result-expiry fields) and round-tripping ``metadata``
+        through :func:`~taskq._json.dumps_jsonb_str` / :func:`~taskq._json.loads`
+        so stored values match PostgreSQL ``jsonb`` materialisation (rejecting
+        unencodable values and NUL bytes, normalizing JSON shapes, and
+        preventing post-registration caller mutations from aliasing stored
+        backend state).
 
-        Registers actor configuration only. Install execution stubs separately
-        via :meth:`register_stub` when driving :meth:`run_until_drained`.
+        Re-registering an actor overwrites its stored configuration
+        (last-write-wins). Registers actor configuration only; install
+        execution stubs separately via :meth:`register_stub` when driving
+        :meth:`run_until_drained`.
         """
-        config = replace(actor_config_from_ref(ref), metadata=copy.deepcopy(ref.metadata))
+        config = replace(
+            actor_config_from_ref(ref),
+            metadata=loads(dumps_jsonb_str(ref.metadata)),
+        )
         self._actor_configs_meta[config.actor] = config
 
     def register_actors(self, refs: "Iterable[ActorRef[Any, Any]]") -> None:

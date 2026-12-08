@@ -48,11 +48,11 @@ def test_make_enqueue_args_defaults() -> None:
 
 def test_make_enqueue_args_unique_for_and_unique_states_overrides() -> None:
     args = make_enqueue_args(
-        identity_key="order-42",
+        identity_key="invoice-42",
         unique_for=timedelta(minutes=5),
         unique_states=("pending", "running"),
     )
-    assert args.identity_key == "order-42"
+    assert args.identity_key == "invoice-42"
     assert args.unique_for == timedelta(minutes=5)
     assert args.unique_states == ("pending", "running")
 

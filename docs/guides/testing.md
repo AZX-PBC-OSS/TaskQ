@@ -152,19 +152,24 @@ backend.register_actors([double_value])
 
 `register_actor` and `register_actors` store the full actor configuration
 projected from each `ActorRef` — including `queue`, `max_concurrent`,
-`max_pending`, retry policy, `result_ttl`, `capacity_owner`, and a deep copy of
-`metadata` so post-registration mutations do not alias backend state. Execution
-stubs remain separate and are installed via `register_stub` when driving
-`run_until_drained()`.
+`max_pending`, retry policy, `result_ttl`, `capacity_owner`, and
+JSONB-materialized `metadata` (rejecting non-JSON-serializable values and NUL
+bytes, normalizing JSON shapes, and preventing post-registration mutations from
+aliasing backend state). Re-registering an actor overwrites its stored
+configuration (last-write-wins). Execution stubs remain separate: install them
+via `register_stub`, and pass `register_stub(retry=...)` when testing
+drain-time retry backoff (stored actor config does not drive
+`run_until_drained()` backoff automatically).
 
-You can also register raw `ActorConfig` rows directly:
+You can also register individual actor names or override fields with
+`register_actor_config`:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.pg import DEFAULT_ACTORS
 
 backend = InMemoryBackend(clock=clock)
-for cfg in DEFAULT_ACTORS:
-    backend.register_actor_config(actor=cfg.actor)
+for actor in DEFAULT_ACTORS:
+    backend.register_actor_config(actor=actor)
 ```
 
 The `memory_jobs` fixture (below) does this automatically.
@@ -997,7 +1002,7 @@ fixture setup rather than inside the container.
 | `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
 | `get_job_triple(conn, schema, job_id)` | Fetch job + actor config + worker. |
-| `DEFAULT_ACTORS` | Pre-built actor configs for tests. |
+| `DEFAULT_ACTORS` | Default actor names seeded for tests. |
 
 ### Two-pod / chaos scenarios
 

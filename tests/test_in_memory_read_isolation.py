@@ -741,6 +741,59 @@ async def test_register_actor_nested_metadata_does_not_alias_storage() -> None:
         await backend.run_until_drained()
 
 
+def test_register_actor_metadata_matches_jsonb_materialization() -> None:
+    """``register_actor`` materializes actor metadata through PostgreSQL's
+    ``jsonb`` encoder so tuples normalize to lists and values PostgreSQL
+    refuses (unencodable types, NUL bytes) fail at registration time."""
+    from pydantic import BaseModel
+
+    from taskq._json import NUL_JSONB_ERROR
+    from taskq.actor import actor
+    from taskq.exceptions import UnencodableValue
+
+    class MetaPayload(BaseModel):
+        value: int = 1
+
+    @actor(
+        name="tuple_meta_actor",
+        metadata={"tags": ("alpha", "beta"), "nested": {"ports": (80, 443)}},
+    )
+    async def tuple_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    @actor(
+        name="unencodable_meta_actor",
+        metadata={"labels": {"not", "json"}},
+    )
+    async def unencodable_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    @actor(
+        name="nul_meta_actor",
+        metadata={"note": "bad\x00byte"},
+    )
+    async def nul_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor(tuple_meta_actor)
+
+    stored = backend._actor_configs_meta["tuple_meta_actor"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies JSONB normalization directly.
+    assert stored.metadata == {"tags": ["alpha", "beta"], "nested": {"ports": [80, 443]}}
+    assert isinstance(stored.metadata["tags"], list)
+    assert isinstance(stored.metadata["nested"], dict)
+    assert isinstance(stored.metadata["nested"]["ports"], list)
+
+    with pytest.raises(UnencodableValue):
+        backend.register_actor(unencodable_meta_actor)
+    assert "unencodable_meta_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves storage untouched.
+
+    with pytest.raises(ValueError, match=r"NUL character \(U\+0000\)") as exc_info:
+        backend.register_actor(nul_meta_actor)
+    assert str(exc_info.value) == NUL_JSONB_ERROR
+    assert "nul_meta_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves storage untouched.
+
+
 async def test_register_actors_nested_metadata_does_not_alias_storage() -> None:
     """``register_actors`` accepts any iterable of ``ActorRef`` instances,
     registers every actor's routing/capacity config, and deep-copies nested
