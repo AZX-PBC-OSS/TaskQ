@@ -3834,7 +3834,7 @@ the behavior; the STAMPS record it.
 **The stamps are the operator's read:** every
 node claim writes `jobs.code_version` — the body's canonical content
 hash (the tors content hash over the named payload: module, qualname,
-source, and the decorator's explicit pin when given). WHICH code ran
+and the body's source). WHICH code ran
 each row is a ROW fact, per node, per attempt:
 
 ```sql

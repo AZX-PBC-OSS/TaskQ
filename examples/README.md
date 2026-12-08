@@ -19,15 +19,18 @@ cd examples
 docker compose up
 ```
 
-Faster repeated runs: pre-build the image once under its content hash and
-compose skips the docker build on every subsequent `up` (see
-`benchmarks/example_image_spec.py` and the Container section of the
-deployment guide):
+Faster repeated runs (after `make install`, or
+`uv sync --locked --all-extras --group dev --group e2e` so `containerspec[build]`
+is installed): pre-build the image once under its content hash and compose
+skips the docker build on every subsequent `up` (see
+`benchmarks/example_image_spec.py` and the Container section of the deployment
+guide):
 
 ```bash
-export TASKQ_EXAMPLE_IMAGE="$(uv run python benchmarks/example_image_spec.py --print-tag)"
-uv run python benchmarks/example_image_spec.py          # build if the hash is new
-cd examples && docker compose up                        # no docker build paid
+export TASKQ_EXAMPLE_IMAGE="$(uv run --no-sync python benchmarks/example_image_spec.py --print-tag)"
+export TASKQ_EXAMPLE_PULL_POLICY=missing
+uv run --no-sync python benchmarks/example_image_spec.py  # build if the hash is new
+cd examples && docker compose up                          # no docker build paid
 ```
 
 Open your browser:

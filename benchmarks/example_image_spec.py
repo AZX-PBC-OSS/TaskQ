@@ -42,13 +42,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import fnmatch
 import hashlib
 import os
+import re
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Final
 
 from containerspec import DockerTarget, ImageSpec
 
@@ -61,6 +65,14 @@ IMAGE_REPOSITORY = "taskq-example"
 #: copy of it — inside the repo it would feed the next context walk into
 #: itself).
 _CONTEXT_CACHE_ROOT = Path.home() / ".cache" / "taskq" / "docker-contexts"
+
+#: Maximum number of staged content-addressed context directories retained
+#: under ``_CONTEXT_CACHE_ROOT / "example"`` (the active digest plus at most
+#: two recent siblings).
+MAX_RETAINED_CONTEXTS: Final[int] = 3
+
+#: Pattern matching content-addressed staged context directory names (16-hex).
+_STAGED_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{16}$")
 
 
 def _dockerignore_patterns(repo_root: Path) -> list[str]:
@@ -111,17 +123,80 @@ def _context_digest(repo_root: Path) -> str:
     return digest.hexdigest()[:16]
 
 
+def stale_staged_contexts(
+    entries: Iterable[tuple[str, float]],
+    *,
+    keep_digest: str,
+    max_retained: int = MAX_RETAINED_CONTEXTS,
+) -> list[str]:
+    """Return staged digest directory names to prune beyond *max_retained*.
+
+    Only 16-hex digest directories other than *keep_digest* are candidates;
+    unrelated files, directories, and in-flight staging scratch directories
+    are ignored. Keeps *keep_digest* plus the most recently touched siblings
+    up to *max_retained* total entries.
+    """
+    sibling_cap = max(max_retained - 1, 0)
+    candidates = [
+        (name, mtime)
+        for name, mtime in entries
+        if name != keep_digest and _STAGED_DIGEST_RE.fullmatch(name) is not None
+    ]
+    candidates.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    return [name for name, _mtime in candidates[sibling_cap:]]
+
+
+def prune_staged_contexts(
+    example_cache_dir: Path,
+    *,
+    keep_digest: str,
+    max_retained: int = MAX_RETAINED_CONTEXTS,
+) -> int:
+    """Best-effort retention sweep over staged context sibling directories.
+
+    Never raises on filesystem races (e.g. a concurrent run removing or
+    replacing a sibling mid-iteration). Returns the number of pruned dirs.
+    """
+    if not example_cache_dir.is_dir():
+        return 0
+    try:
+        children = list(example_cache_dir.iterdir())
+    except OSError:
+        return 0
+    entries: list[tuple[str, float]] = []
+    for child in children:
+        try:
+            if not child.is_dir() or _STAGED_DIGEST_RE.fullmatch(child.name) is None:
+                continue
+            entries.append((child.name, child.stat().st_mtime))
+        except OSError:
+            continue
+    removed = 0
+    for name in stale_staged_contexts(entries, keep_digest=keep_digest, max_retained=max_retained):
+        try:
+            shutil.rmtree(example_cache_dir / name, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def stage_context(repo_root: Path = _REPO_ROOT, cache_root: Path = _CONTEXT_CACHE_ROOT) -> Path:
     """Stage the build context at a stable, content-addressed path.
 
     The digest is recomputed on every call (so an edited source always mints
     a new staging entry and never serves stale bytes); the copy itself is
     reused when that entry already exists, which is what keeps the spec's
-    content hash — and therefore the image tag — stable across runs.
+    content hash — and therefore the image tag — stable across runs. Stale
+    sibling digest directories beyond :data:`MAX_RETAINED_CONTEXTS` are
+    pruned best-effort after staging or reuse so the cache stays bounded.
     """
     digest = _context_digest(repo_root)
     target = cache_root / "example" / digest
     if target.exists():
+        with contextlib.suppress(OSError):
+            os.utime(target, None)
+        prune_staged_contexts(target.parent, keep_digest=digest)
         return target
     # The scratch dir must share the target's filesystem for the atomic
     # os.replace (a /tmp scratch is cross-device when the cache lives in $home).
@@ -148,6 +223,7 @@ def stage_context(repo_root: Path = _REPO_ROOT, cache_root: Path = _CONTEXT_CACH
         shutil.rmtree(scratch, ignore_errors=True)
     if not target.exists():
         raise RuntimeError(f"staged context missing after staging race: {target}")
+    prune_staged_contexts(target.parent, keep_digest=digest)
     return target
 
 

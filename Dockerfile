@@ -3,7 +3,8 @@
 # Multi-stage: a uv builder resolves the locked dependency set (uv.lock,
 # --locked, dev group excluded) and a slim runtime ships only the resulting
 # virtualenv. Reference documentation lives in docs/guides/deployment.md
-# (Container); CI builds this image on every release tag, build only, no push.
+# (Container); CI builds, smoke-tests, and scans this image on every release
+# tag (no push).
 #
 # The image carries the taskq CLI and library only. Applications that use
 # TaskQ extend it (PATH already points at /app/.venv/bin):

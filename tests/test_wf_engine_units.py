@@ -1,10 +1,8 @@
-"""The in-process engine pins: pin 10 (the seam-only generation grep), pin 11 (REDACT-before-PERSIST), pin 12 (CANONICAL-HASH), pin 14 (the deadlock-retry budget), pin 16 (BODY-FROM-DEFINITION).
+"""In-process workflow engine unit tests: seam-only UUID generation, redact-before-persist, canonical and exact persisted hashes, deadlock-retry budget, and body-from-definition resolution.
 
-Driven against a live Postgres through the REAL engine; the shared seed
-helpers + fixtures live in ``tests/_wf_fixtures.py`` (the composed-fixture
-home), the red-output sink flushes to ``.measurements/pin-reds.json`` (a
-file that gets READ — BUILD-PROTOCOL §2), the shipped invariants green,
-the unfenced variants kept in this file forever as the rejected shapes.
+All tests in this module run hermetically in-process without Postgres; the
+shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and the
+red-output sink flushes to ``.measurements/pin-reds.json``.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -157,26 +155,32 @@ def test_pin_12_canonical_hash(engine_redlog: RedLog, monkeypatch: pytest.Monkey
 
 
 def test_code_version_and_cache_address_exact_digests() -> None:
-    """Exact 64-hex compatibility pins for persisted workflow hashes.
+    """Exact 64-hex compatibility checks for persisted workflow hashes.
 
     ``compute_code_version`` values are stored on ``jobs.code_version`` and
     ``cache_address`` values key ``wf_step_cache``. A serializer drift in
-    ``tors.content_hash`` or payload shape change would silently invalidate
-    existing hashes while relative canonical-ordering checks stayed green.
+    ``tors.content_hash`` (escaping, float spelling, large-integer handling,
+    or dict-key folding) or a payload-shape change would silently invalidate
+    existing persisted hashes while relative canonical-ordering checks stayed
+    green. An intentional version tag or payload-shape invalidation requires
+    recomputing and reviewing the expected literals below.
     """
-    source = "def transform(x: int) -> int:\n    return x + 1\n"
-    unpinned = compute_code_version("demo.steps", "transform", source=source)
-    pinned = compute_code_version("demo.steps", "transform", source=source, pinned="v1")
+    source = 'def transform(x: int) -> str:\n    return f"café λ:{x + 1}"\n'
+    code_version = compute_code_version("demo.steps", "transform", source=source)
 
-    assert unpinned == "a1141693f5372769543d5d62ee211296de5609be490ab0a3645853808f658e7d"
-    assert pinned == "954f1a08d600a67f476527d788c5f5dc285dd1a71280911017c7cd043294addd"
-    assert len(unpinned) == 64
-    assert len(pinned) == 64
+    assert code_version == "364cb73fe0be9d9ce40a80cc75839da014faeac813d0566f31c9b801c803df94"
 
-    expected_cache = "f011b0458a36af440391bb334f4b2011595eb06f60e460f4cd710f9592d47798"
-    assert cache_address(pinned, [{"a": 1, "b": 2}, [True, None, "ok"]]) == expected_cache
-    assert cache_address(pinned, [{"b": 2, "a": 1}, [True, None, "ok"]]) == expected_cache
-    assert len(expected_cache) == 64
+    expected_cache = "3d5ba4096aa0081d9990b1b46aa4a4298856b43ebd495b1e4b1315677d118588"
+    payload_a: list[object] = [
+        {1: "one", "a": 2},
+        [True, None, "café λ", 1.5, 2**53 + 1],
+    ]
+    payload_b: list[object] = [
+        {"a": 2, 1: "one"},
+        [True, None, "café λ", 1.5, 2**53 + 1],
+    ]
+    assert cache_address(code_version, payload_a) == expected_cache
+    assert cache_address(code_version, payload_b) == expected_cache
 
 
 # ── Pin 16: body-from-definition (D1) ───────────────────────────────────

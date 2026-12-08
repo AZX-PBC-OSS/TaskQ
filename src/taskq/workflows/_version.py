@@ -1,8 +1,8 @@
 """The per-attempt code-version record's canonical hash.
 
-``jobs.code_version`` is the "code-version hash per attempt": the deploy
-computes the module hash, or the decorator pins it — written at claim by the
-workflow claim path. It is a RECORD, not a cache (K3's ``cache_key`` /
+``jobs.code_version`` is the "code-version hash per attempt": the workflow
+runner hashes the body's module, qualname, and source — written at claim by
+the workflow claim path. It is a RECORD, not a cache (K3's ``cache_key`` /
 content-addressed machinery stays dead).
 
 the HASH COMPUTES VIA the TORS CONTENT HASH — the golden-tested canonical
@@ -73,9 +73,10 @@ def compute_code_version(
 ) -> str:
     """The code-version record for one step body.
 
-    *pinned* (the decorator's explicit pin) participates in the hash when
-    given — a re-pin IS a new code version. The hash is the tors canonical
-    content hash over the named payload: dict-ordering-insensitive by
-    construction, pinned so by test.
+    *pinned* is an optional low-level override (not exposed on the step
+    decorator; the workflow runner passes ``None``) that participates in the
+    hash when given. The hash is the tors canonical content hash over the
+    named payload: dict-ordering-insensitive by construction, pinned so by
+    test.
     """
     return content_hash(code_version_payload(module, qualname, source, pinned))
