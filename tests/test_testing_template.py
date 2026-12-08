@@ -2407,10 +2407,19 @@ async def test_template_plain_concurrent_indexes_preserves_ledger_parity(
     tpl_db = _template_name(schema=schema, extra_fingerprint=extra_fp)
     await _drop_template(pg_dsn, tpl_db)
 
-    built = await templates.ensure(schema=schema, extra_fingerprint=extra_fp)
+    with structlog.testing.capture_logs() as captured:
+        built = await templates.ensure(schema=schema, extra_fingerprint=extra_fp)
     assert built == tpl_db
+    assert any(
+        e.get("event") == "migration-no-transaction" and e.get("key") == concurrent_migration.key
+        for e in captured
+    ), f"expected migration-no-transaction log for synthetic migration: {captured}"
+    assert not any(e.get("event") == "migration-concurrent-index-started" for e in captured), (
+        "template build must run concurrent index migrations in plain mode without "
+        f"emitting migration-concurrent-index-started: {captured}"
+    )
     scratch_dsn = await templates.clone(
-        "tq_scratch_plain_cic",
+        _scratch_name("plain_cic"),
         schema=schema,
         extra_fingerprint=extra_fp,
     )

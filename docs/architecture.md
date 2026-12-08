@@ -837,27 +837,32 @@ The migration runner supports a per-migration opt-out
 from its default transaction wrapper: the `-- taskq:no-transaction` header
 directive, which unlocks `CONCURRENTLY` forms (see
 [Non-transactional migrations](guides/upgrading.md#non-transactional-migrations)).
-Bundled migrations stay transactional by default, with the exceptions named
-explicitly in the pin's allowlist
-(`test_bundled_migrations_are_transactional_except_the_allowlist`): an index
-BUILD deadlocks under the runner's serialized-migrator advisory lock, so index
-builds remain plain transactional `CREATE INDEX` and operators with a
-large/populated table should still run the equivalent `CREATE INDEX
-CONCURRENTLY` manually during a maintenance window (see the migration file
-for details). A concurrent index DROP does not carry that deadlock (it waits
-on the table's and index's lock holders, not on old snapshots), so
-`01.00.44_02` drops its redundant index `CONCURRENTLY` rather than taking
-`ACCESS EXCLUSIVE` on `jobs`; its header carries the measured evidence.
+Waiting migrators poll `pg_try_advisory_lock` while `idle` (no open
+transaction or snapshot), so new `-- taskq:no-transaction` migrations can
+safely execute single-statement `CREATE INDEX CONCURRENTLY IF NOT EXISTS`
+under the runner's advisory lock with automatic `INVALID`-index recovery,
+atomic post-flight validity verification, and explicit
+`-- taskq:hypertable-fallback=blocking` opt-in for hypertables and native
+partitioned tables. Historical bundled migrations (`01.00.00` through
+`01.00.52`, including `01.00.02_01`) predated that non-blocking poll loop
+(under the earlier blocking `pg_advisory_lock`, concurrent index builds
+deadlocked against waiting sessions' snapshots) and remain frozen and
+checksummed as shipped — only the allowlisted concurrent-drop files in that
+history (`test_bundled_migrations_are_transactional_except_the_allowlist`)
+carry `-- taskq:no-transaction`. For those older transactional `CREATE INDEX`
+migrations on already-large tables, pre-building the index with
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS` out of band still works seamlessly.
 
-Migration `01.00.06_01_pre_cancel_and_cascade_indexes.sql` follows the same
-precedent with the same caveat: its plain transactional `CREATE INDEX`
+Migration `01.00.06_01_pre_cancel_and_cascade_indexes.sql` shares that same
+shipped-history caveat: its frozen plain transactional `CREATE INDEX`
 statements take a write-blocking lock on `jobs` (the hottest table; enqueue,
 dispatch and heartbeat all write it) and `job_attempts` for the duration of
-each build. It stays transactional deliberately: the `CONCURRENTLY` form
-deadlocks under the runner's own serialized-migrator advisory lock, so apply
-it during a maintenance window (or when `jobs` is small/quiescent, e.g. right
-after a prune sweep) on any deployment where `jobs` is large; the migration
-file's header carries the full derivation. The archive-candidate index
+each build. Because it predated the non-blocking advisory-lock poll loop and
+shipped migrations are immutable, apply it during a maintenance window (or
+pre-build the indexes `CONCURRENTLY` out of band, or when `jobs` is
+small/quiescent, e.g. right after a prune sweep) on any deployment where
+`jobs` is large; the migration file's header carries the historical
+derivation. The archive-candidate index
 migration `01.00.17_01` has a strictly wider profile still: its `DROP INDEX`
 takes `ACCESS EXCLUSIVE` on `jobs` and holds it, same transaction as the
 `CREATE INDEX`, for the whole build, so reads queue behind it too (see

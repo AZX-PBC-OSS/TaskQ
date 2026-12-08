@@ -1364,9 +1364,11 @@ What refuses, and what to do instead:
   with a primary key or index-based replica identity: without one, concurrent repack
   refuses the table because it cannot capture and apply concurrent changes safely.
 - **Invalid indexes.** Any `INVALID` index on the table aborts the repack. Drop it or
-  `REINDEX` it first — check `pg_index.indisvalid` for the table before you start
-  (`taskq migrate up`'s failure report lists them after a failed no-transaction
-  migration, but nothing inspects them up front).
+  `REINDEX` it first — run `taskq migrate status` (which inspects and lists any `INVALID`
+  indexes in the schema up front) or check `pg_index.indisvalid` for the table before you
+  start (`taskq migrate up` also inspects and clears `INVALID` debris automatically before
+  rebuilding a concurrent index target, and its failure report lists any remaining
+  `INVALID` indexes after a failed no-transaction migration).
 - **Privileges.** The command requires the `MAINTAIN` privilege on the table — not
   merely the connection role's write grants. A migration/automation role without it
   fails at the start, not mid-rewrite.

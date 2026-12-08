@@ -372,12 +372,22 @@ Search worker logs for `migration-checksum-drift`.
 - **Schema not migrated:** `taskq migrate up` against the correct `TASKQ_PG_DSN` and `TASKQ_SCHEMA_NAME`. Workers never self-migrate: run the migration from a pre-deploy job or init container (the `SchemaNotMigratedError` message says the same). The full when/why/what-to-do row for this class is in the [Exceptions API reference](../api-reference/exceptions.md).
 - **Checksum mismatch:** restore the original migration file from git. Migration files are append-only; never modify an applied migration. If intentional, restore the database from backup and re-apply. Checksums are SHA-256 of the rendered SQL; a mismatch risks silent query failures at runtime.
 - **Forward-only revert:** restore from a pre-migration backup snapshot. There is no rollback.
-- **Concurrent races:** `apply_pending_locked` serializes appliers on a schema-qualified advisory lock, `taskq:migrate:{schema}`, acquired with `pg_advisory_lock(hashtextextended($1, 0))` (`migration_lock_name` in `migrate.py`; the old shared fixed bigint key was deliberately removed - it made every schema in a database compete on one lock). The wait is bounded, not indefinite: `DEFAULT_MIGRATION_LOCK_TIMEOUT` is 120 s, and a loser raises `SystemExit` naming the contention instead of hanging until the container platform's startup probe kills it. A timeout message means another process held the lock - a wedged holder, or a deployment racing yours. Name the holder before touching anything:
+- **Concurrent races:** `apply_pending_locked` serializes appliers on a schema-qualified advisory lock, `taskq:migrate:{schema}`, polled with non-blocking `pg_try_advisory_lock(hashtextextended($1, 0))` under a monotonic client-side deadline and jittered exponential backoff (`migration_lock_name` in `migrate.py`; the old shared fixed bigint key was deliberately removed - it made every schema in a database compete on one lock). Because contenders poll while `idle` instead of blocking in `pg_advisory_lock`, waiting sessions hold no open transaction or snapshot (avoiding `WaitForOlderSnapshots` deadlocks against `CREATE INDEX CONCURRENTLY`) and do **not** create ungranted `pg_locks` rows. The wait is bounded, not indefinite: `DEFAULT_MIGRATION_LOCK_TIMEOUT` is 120 s, and a loser raises `SystemExit` naming the contention instead of hanging until the container platform's startup probe kills it. A timeout message means another process held the lock - a wedged holder, or a deployment racing yours. Name the granted holder before touching anything:
 
 ```sql
-SELECT l.pid, l.granted, a.usename, a.query, a.state
+SELECT l.pid, l.granted, a.usename, a.application_name, a.query, a.state
 FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
-WHERE l.locktype = 'advisory';
+WHERE l.locktype = 'advisory' AND l.granted;
+```
+
+- Waiting contenders appear in `pg_stat_activity` (and emit `migration-advisory-lock-waiting` logs) rather than as ungranted `pg_locks` rows:
+
+```sql
+SELECT pid, usename, application_name, state, state_change, query
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND query LIKE '%pg_try_advisory_lock%'
+ORDER BY state_change;
 ```
 
 - Only force-release when the holder is confirmed gone (a dead session's locks are released with it, so an unclaimed lock usually means a live holder you have not found). The unlock takes the same qualified key:

@@ -248,13 +248,16 @@ class MigrationLockTimeoutError(RuntimeError):
 
     ``migration`` is the migration whose DDL timed out, or ``None`` when the
     wait was the runner's own upgrade of the ``schema_migrations`` ledger.
-    ``rolled_back`` is ``True`` for transactional migrations and the ledger
-    upgrade (nothing was applied) and ``False`` for ``-- taskq:no-transaction``
-    migrations (prior statements or an ``INVALID`` index may remain, and
-    re-running is safe and self-healing). Raised in place of the driver's
-    ``LockNotAvailableError`` (kept as the cause) so the report names what
-    waited, the bound that expired, and the remedy rather than the bare
-    ``canceling statement due to lock timeout``.
+    ``rolled_back`` is ``True`` for transactional migrations, downgraded
+    transactional blocking fallbacks, and the ledger upgrade, and ``False``
+    for autocommit ``-- taskq:no-transaction`` statements (prior statements or
+    an ``INVALID`` index may remain, and re-running is safe and self-healing).
+    ``prior_preflight_drop_committed`` is ``True`` only when a downgraded
+    transactional fallback rolled back after an earlier preflight transaction
+    had already committed dropping pre-existing ``INVALID`` index debris.
+    Raised in place of the driver's ``LockNotAvailableError`` (kept as the
+    cause) so the report names what waited, the bound that expired, and the
+    remedy rather than the bare ``canceling statement due to lock timeout``.
     """
 
     def __init__(
@@ -263,14 +266,23 @@ class MigrationLockTimeoutError(RuntimeError):
         timeout: float,
         *,
         rolled_back: bool = True,
+        prior_preflight_drop_committed: bool = False,
     ) -> None:
         self.migration = migration
         self.timeout = timeout
         self.rolled_back = rolled_back
+        self.prior_preflight_drop_committed = prior_preflight_drop_committed
         if migration is not None:
             subject = f"migration {migration.filename}"
             what = "a lock on a table it alters"
-            if rolled_back:
+            if rolled_back and prior_preflight_drop_committed:
+                outcome = (
+                    "The downgraded transactional build rolled back and the migration was "
+                    "NOT recorded in the ledger, though an earlier preflight transaction "
+                    "already dropped the pre-existing INVALID index debris. Re-running is "
+                    "safe and self-healing."
+                )
+            elif rolled_back:
                 outcome = "The migration rolled back and nothing was applied."
             else:
                 outcome = (
@@ -341,6 +353,11 @@ class HypertableConcurrentIndexError(RuntimeError):
         self.table_name = table_name
         self.index_name = index_name
         self.reason = reason
+        self.__dict__["taskq_guard_rejection"] = True
+        self.__dict__["taskq_guard_action"] = (
+            "Action: add `-- taskq:hypertable-fallback=blocking` to the migration "
+            "file's leading comment block and re-run `taskq migrate up`."
+        )
         table_kind = (
             "TimescaleDB hypertable" if reason == "timescaledb_hypertable" else "partitioned table"
         )
@@ -888,12 +905,32 @@ class _NoTransactionIndexPlan:
     create: _ConcurrentIndexCreate | None
     drops: tuple[_ConcurrentIndexDrop, ...]
     has_concurrently: bool
+    create_statement_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PreflightResult:
+    """Outcome of :func:`_preflight_concurrent_index_create`."""
+
+    preserved: bool = False
+    dropped_invalid: bool = False
 
 
 def _guard_error(message: str) -> ValueError:
     """Build a pre-execution guard rejection tagged for failure diagnosis."""
     exc = ValueError(message)
     exc.__dict__["taskq_guard_rejection"] = True
+    return exc
+
+
+def _preflight_guard_error(message: str) -> RuntimeError:
+    """Build a pre-execution preflight refusal tagged for failure diagnosis."""
+    exc = RuntimeError(message)
+    exc.__dict__["taskq_guard_rejection"] = True
+    exc.__dict__["taskq_guard_action"] = (
+        "Action: resolve the conflicting schema object or update the migration file "
+        "and re-run `taskq migrate up`."
+    )
     return exc
 
 
@@ -1127,6 +1164,7 @@ def _validate_no_transaction_index_statements(
             create=create,
             drops=tuple(drop for _, drop in drops),
             has_concurrently=True,
+            create_statement_index=create_idx,
         )
 
     return _NoTransactionIndexPlan(
@@ -1427,30 +1465,28 @@ async def _execute_concurrent_statement(
     ddl_lock_timeout: float,
 ) -> None:
     """Execute one ``CONCURRENTLY`` DDL statement outside a transaction with a
-    session-level ``lock_timeout`` bound when ``ddl_lock_timeout > 0``."""
-    if ddl_lock_timeout > 0:
-        await conn.execute(f"SET lock_timeout = {int(ddl_lock_timeout * 1000)}")
-        try:
-            await conn.execute(statement)
-        except asyncpg.LockNotAvailableError as exc:
-            raise MigrationLockTimeoutError(migration, ddl_lock_timeout, rolled_back=False) from exc
-        finally:
-            is_closed_fn = getattr(conn, "is_closed", None)
-            if not (callable(is_closed_fn) and bool(is_closed_fn())):
-                try:
-                    await conn.execute("SET lock_timeout = 0")
-                except Exception as reset_exc:
-                    logger.warning(
-                        "migration-lock-timeout-reset-failed",
-                        conn=repr(conn),
-                        error=repr(reset_exc),
-                    )
-        return
+    scoped session ``lock_timeout``.
 
+    ``ddl_lock_timeout == 0`` explicitly sets ``SET lock_timeout = 0`` before
+    the DDL so an ambient role or session ``lock_timeout`` cannot override the
+    documented unlimited-wait opt-out, and ``finally`` always restores ``0``.
+    """
+    await conn.execute(f"SET lock_timeout = {int(ddl_lock_timeout * 1000)}")
     try:
         await conn.execute(statement)
     except asyncpg.LockNotAvailableError as exc:
         raise MigrationLockTimeoutError(migration, ddl_lock_timeout, rolled_back=False) from exc
+    finally:
+        is_closed_fn = getattr(conn, "is_closed", None)
+        if not (callable(is_closed_fn) and bool(is_closed_fn())):
+            try:
+                await conn.execute("SET lock_timeout = 0")
+            except Exception as reset_exc:
+                logger.warning(
+                    "migration-lock-timeout-reset-failed",
+                    conn=repr(conn),
+                    error=repr(reset_exc),
+                )
 
 
 async def _detect_table_concurrent_block_reason(
@@ -1547,15 +1583,17 @@ async def _preflight_concurrent_index_create(
     create: _ConcurrentIndexCreate,
     downgrade_reason: _ConcurrentBlockReason | None,
     ddl_lock_timeout: float,
-) -> None:
+) -> _PreflightResult:
     """Inspect ``pg_class``/``pg_index`` before running ``CREATE INDEX CONCURRENTLY``.
 
-    * Absent: ready to build.
+    * Absent: ready to build (``preserved=False, dropped_invalid=False``).
     * Non-index relation or index on a different table: refuse loudly before
-      dropping anything.
-    * Valid, ready, and live on the target table: preserve untouched.
+      dropping anything (tagged as a pre-execution guard rejection).
+    * Valid, ready, and live on the target table: preserve untouched
+      (``preserved=True``), so legacy drop-then-create pairs skip their own
+      ``DROP INDEX`` statement too.
     * Invalid / incomplete debris on the target table: warn and drop first so
-      ``IF NOT EXISTS`` rebuilds cleanly.
+      ``IF NOT EXISTS`` rebuilds cleanly (``dropped_invalid=True``).
     """
     row = await conn.fetchrow(
         """
@@ -1577,11 +1615,11 @@ async def _preflight_concurrent_index_create(
         create.index_name,
     )
     if row is None:
-        return
+        return _PreflightResult()
 
     relkind = str(row["relkind"])
     if relkind not in ("i", "I"):
-        raise RuntimeError(
+        raise _preflight_guard_error(
             f"migration {migration.filename} cannot create index "
             f'"{schema}"."{create.index_name}": a non-index relation '
             f"(relkind={relkind!r}) already occupies that name; refusing to drop it"
@@ -1589,7 +1627,7 @@ async def _preflight_concurrent_index_create(
     actual_table_schema = row["table_schema"]
     actual_table_name = row["table_name"]
     if actual_table_schema != schema or actual_table_name != create.table_name:
-        raise RuntimeError(
+        raise _preflight_guard_error(
             f"migration {migration.filename} cannot create index "
             f'"{schema}"."{create.index_name}" on "{schema}"."{create.table_name}": '
             f"an index with that name already exists on a different table "
@@ -1597,7 +1635,7 @@ async def _preflight_concurrent_index_create(
             "unrelated index"
         )
     if bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"]):
-        return
+        return _PreflightResult(preserved=True)
 
     logger.warning(
         "migration-dropping-invalid-index",
@@ -1612,7 +1650,12 @@ async def _preflight_concurrent_index_create(
             async with _lock_bounded_transaction(conn, ddl_lock_timeout):
                 await conn.execute(f"DROP INDEX IF EXISTS {qualified_index}")
         except asyncpg.LockNotAvailableError as exc:
-            raise MigrationLockTimeoutError(migration, ddl_lock_timeout, rolled_back=False) from exc
+            err = MigrationLockTimeoutError(migration, ddl_lock_timeout, rolled_back=True)
+            err.__dict__["taskq_ran_in_transaction"] = True
+            raise err from exc
+        except Exception as exc:
+            exc.__dict__["taskq_ran_in_transaction"] = True
+            raise
     else:
         await _execute_concurrent_statement(
             conn,
@@ -1620,6 +1663,7 @@ async def _preflight_concurrent_index_create(
             migration=migration,
             ddl_lock_timeout=ddl_lock_timeout,
         )
+    return _PreflightResult(dropped_invalid=True)
 
 
 async def _verify_index_valid_in_transaction(
@@ -1661,6 +1705,53 @@ async def _verify_index_valid_in_transaction(
         raise InvalidIndexAfterMigrationError(
             migration, schema=schema, index_name=create.index_name
         )
+
+
+async def _run_in_bounded_transaction_and_record(
+    conn: asyncpg.Connection,
+    *,
+    schema: str,
+    migration: Migration,
+    ddl_lock_timeout: float,
+    ledger_ready: bool,
+    body: Callable[[], Awaitable[None]],
+    rolled_back: bool = True,
+    prior_preflight_drop_committed: bool = False,
+) -> bool:
+    """Execute *body*, ensure the ledger column if needed, and record
+    *migration* atomically inside one ``_lock_bounded_transaction``.
+
+    Translates ``LockNotAvailableError`` into :class:`MigrationLockTimeoutError`
+    with accurate rollback state and tags failures escaping a transactional
+    execution so diagnosis reflects the branch that actually ran rather than
+    inferring from :attr:`Migration.use_transaction`. Returns ``True`` (the
+    updated ``ledger_ready`` state) on commit.
+    """
+    try:
+        async with _lock_bounded_transaction(conn, ddl_lock_timeout):
+            await body()
+            if not ledger_ready:
+                await _ensure_ledger_use_transaction_column(conn, schema)
+            await _record_applied(conn, schema, migration)
+    except asyncpg.LockNotAvailableError as exc:
+        err = MigrationLockTimeoutError(
+            migration,
+            ddl_lock_timeout,
+            rolled_back=rolled_back,
+            prior_preflight_drop_committed=prior_preflight_drop_committed,
+        )
+        if rolled_back:
+            err.__dict__["taskq_ran_in_transaction"] = True
+            if prior_preflight_drop_committed:
+                err.__dict__["taskq_preflight_drop_committed"] = True
+        raise err from exc
+    except Exception as exc:
+        if rolled_back:
+            exc.__dict__["taskq_ran_in_transaction"] = True
+            if prior_preflight_drop_committed:
+                exc.__dict__["taskq_preflight_drop_committed"] = True
+        raise
+    return True
 
 
 async def apply_pending(
@@ -1915,17 +2006,20 @@ async def apply_pending(
             current_migration_key[0] = migration.key
             try:
                 if migration.use_transaction:
-                    async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                        try:
-                            await conn.execute(migration.render(schema))
-                        except asyncpg.LockNotAvailableError as exc:
-                            raise MigrationLockTimeoutError(migration, ddl_lock_timeout) from exc
-                        if not ledger_ready:
-                            # Inside the migration's own transaction: the bound
-                            # above already covers the ledger alter.
-                            await _ensure_ledger_use_transaction_column(conn, schema)
-                        await _record_applied(conn, schema, migration)
-                    ledger_ready = True
+                    rendered_sql = migration.render(schema)
+
+                    async def _exec_transactional(sql: str = rendered_sql) -> None:
+                        await conn.execute(sql)
+
+                    ledger_ready = await _run_in_bounded_transaction_and_record(
+                        conn,
+                        schema=schema,
+                        migration=migration,
+                        ddl_lock_timeout=ddl_lock_timeout,
+                        ledger_ready=ledger_ready,
+                        body=_exec_transactional,
+                        rolled_back=True,
+                    )
                 else:
                     # No wrapping transaction: each statement commits on its own, so
                     # the ledger is written only after every statement succeeds. A
@@ -1947,16 +2041,19 @@ async def apply_pending(
                         # Private empty schema (disable_hypertables scratch rebuild or
                         # testing template DB): plain index DDL is equivalent and
                         # records the identical checksum + use_transaction=False.
-                        try:
-                            async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                                for statement in statements:
-                                    await conn.execute(_strip_concurrently(statement))
-                                if not ledger_ready:
-                                    await _ensure_ledger_use_transaction_column(conn, schema)
-                                await _record_applied(conn, schema, migration)
-                        except asyncpg.LockNotAvailableError as exc:
-                            raise MigrationLockTimeoutError(migration, ddl_lock_timeout) from exc
-                        ledger_ready = True
+                        async def _exec_plain(stmts: list[str] = statements) -> None:
+                            for statement in stmts:
+                                await conn.execute(_strip_concurrently(statement))
+
+                        ledger_ready = await _run_in_bounded_transaction_and_record(
+                            conn,
+                            schema=schema,
+                            migration=migration,
+                            ddl_lock_timeout=ddl_lock_timeout,
+                            ledger_ready=ledger_ready,
+                            body=_exec_plain,
+                            rolled_back=True,
+                        )
                         applied_now.append(migration)
                         continue
 
@@ -1976,13 +2073,21 @@ async def apply_pending(
                                 index_name=create.index_name,
                                 reason=downgrade_reason,
                             )
-                        await _preflight_concurrent_index_create(
+                        preflight = await _preflight_concurrent_index_create(
                             conn,
                             migration=migration,
                             schema=schema,
                             create=create,
                             downgrade_reason=downgrade_reason,
                             ddl_lock_timeout=ddl_lock_timeout,
+                        )
+                        # When a valid pre-built target index is preserved, skip
+                        # any preceding legacy DROP INDEX CONCURRENTLY IF EXISTS
+                        # so the valid index is never dropped or rebuilt.
+                        exec_statements = (
+                            [statements[index_plan.create_statement_index]]
+                            if preflight.preserved and index_plan.create_statement_index is not None
+                            else statements
                         )
                         mode = "blocking_fallback" if downgrade_reason is not None else "concurrent"
                         if downgrade_reason is not None:
@@ -2006,52 +2111,60 @@ async def apply_pending(
                         outcome: Literal["ok", "failed"] = "failed"
                         try:
                             if downgrade_reason is not None:
-                                try:
-                                    async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                                        for statement in statements:
-                                            await conn.execute(_strip_concurrently(statement))
-                                        await _verify_index_valid_in_transaction(
-                                            conn,
-                                            migration=migration,
-                                            schema=schema,
-                                            create=create,
-                                        )
-                                        if not ledger_ready:
-                                            await _ensure_ledger_use_transaction_column(
-                                                conn, schema
-                                            )
-                                        await _record_applied(conn, schema, migration)
-                                except asyncpg.LockNotAvailableError as exc:
-                                    raise MigrationLockTimeoutError(
-                                        migration, ddl_lock_timeout, rolled_back=False
-                                    ) from exc
-                                ledger_ready = True
+
+                                async def _exec_downgraded_create(
+                                    stmts: list[str] = exec_statements,
+                                    mig: Migration = migration,
+                                    target_create: _ConcurrentIndexCreate = create,
+                                ) -> None:
+                                    for statement in stmts:
+                                        await conn.execute(_strip_concurrently(statement))
+                                    await _verify_index_valid_in_transaction(
+                                        conn,
+                                        migration=mig,
+                                        schema=schema,
+                                        create=target_create,
+                                    )
+
+                                ledger_ready = await _run_in_bounded_transaction_and_record(
+                                    conn,
+                                    schema=schema,
+                                    migration=migration,
+                                    ddl_lock_timeout=ddl_lock_timeout,
+                                    ledger_ready=ledger_ready,
+                                    body=_exec_downgraded_create,
+                                    rolled_back=True,
+                                    prior_preflight_drop_committed=preflight.dropped_invalid,
+                                )
                             else:
-                                for statement in statements:
+                                for statement in exec_statements:
                                     await _execute_concurrent_statement(
                                         conn,
                                         statement,
                                         migration=migration,
                                         ddl_lock_timeout=ddl_lock_timeout,
                                     )
-                                try:
-                                    async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                                        await _verify_index_valid_in_transaction(
-                                            conn,
-                                            migration=migration,
-                                            schema=schema,
-                                            create=create,
-                                        )
-                                        if not ledger_ready:
-                                            await _ensure_ledger_use_transaction_column(
-                                                conn, schema
-                                            )
-                                        await _record_applied(conn, schema, migration)
-                                except asyncpg.LockNotAvailableError as exc:
-                                    raise MigrationLockTimeoutError(
-                                        migration, ddl_lock_timeout, rolled_back=False
-                                    ) from exc
-                                ledger_ready = True
+
+                                async def _verify_concurrent_create(
+                                    mig: Migration = migration,
+                                    target_create: _ConcurrentIndexCreate = create,
+                                ) -> None:
+                                    await _verify_index_valid_in_transaction(
+                                        conn,
+                                        migration=mig,
+                                        schema=schema,
+                                        create=target_create,
+                                    )
+
+                                ledger_ready = await _run_in_bounded_transaction_and_record(
+                                    conn,
+                                    schema=schema,
+                                    migration=migration,
+                                    ddl_lock_timeout=ddl_lock_timeout,
+                                    ledger_ready=ledger_ready,
+                                    body=_verify_concurrent_create,
+                                    rolled_back=False,
+                                )
                             outcome = "ok"
                         finally:
                             logger.info(
@@ -2098,18 +2211,22 @@ async def apply_pending(
                                     index=idx_name,
                                     reason=reason,
                                 )
-                            try:
-                                async with _lock_bounded_transaction(conn, ddl_lock_timeout):
-                                    for statement in statements:
-                                        await conn.execute(_strip_concurrently(statement))
-                                    if not ledger_ready:
-                                        await _ensure_ledger_use_transaction_column(conn, schema)
-                                    await _record_applied(conn, schema, migration)
-                            except asyncpg.LockNotAvailableError as exc:
-                                raise MigrationLockTimeoutError(
-                                    migration, ddl_lock_timeout, rolled_back=False
-                                ) from exc
-                            ledger_ready = True
+
+                            async def _exec_downgraded_drops(
+                                stmts: list[str] = statements,
+                            ) -> None:
+                                for statement in stmts:
+                                    await conn.execute(_strip_concurrently(statement))
+
+                            ledger_ready = await _run_in_bounded_transaction_and_record(
+                                conn,
+                                schema=schema,
+                                migration=migration,
+                                ddl_lock_timeout=ddl_lock_timeout,
+                                ledger_ready=ledger_ready,
+                                body=_exec_downgraded_drops,
+                                rolled_back=True,
+                            )
                             applied_now.append(migration)
                             continue
 
@@ -2307,13 +2424,31 @@ class ApplyFailureDiagnosis:
 
     guard_rejected: bool = False
     """True when a pre-execution migration guard refused the file
-    (:func:`_reject_transaction_control` or
-    :func:`_validate_no_transaction_index_statements`) rather than a statement
-    failing mid-file, read from the exception's ``taskq_guard_rejection``
-    tag. The report then says nothing was executed and that the rejected file
-    must be fixed, instead of the generic no-transaction wording
-    ("statements before the failure remain applied", "re-run, the
-    migration is idempotent"), both false for a guard rejection."""
+    (:func:`_reject_transaction_control`,
+    :func:`_validate_no_transaction_index_statements`,
+    :class:`HypertableConcurrentIndexError`, or preflight relation/table
+    conflict detection in :func:`_preflight_concurrent_index_create`) rather
+    than a statement failing mid-file. The report then says nothing was
+    executed and names the required correction instead of the generic
+    no-transaction wording ("statements before the failure remain applied",
+    "re-run, the migration is idempotent"), both false for a pre-execution
+    refusal."""
+
+    guard_action: str | None = None
+    """Optional guard-specific action line (e.g. adding the hypertable
+    fallback directive or resolving a conflicting schema object). When
+    ``None``, guard rejections render the default fix-file action."""
+
+    ran_in_transaction: bool | None = None
+    """Whether the failing execution branch actually ran inside a transaction
+    (so its DDL rolled back). ``None`` defaults to :attr:`use_transaction`,
+    preserving backward compatibility; downgraded blocking fallbacks on
+    ``-- taskq:no-transaction`` files set this to ``True``."""
+
+    preflight_drop_committed: bool = False
+    """True when a downgraded transactional fallback rolled back after an
+    earlier preflight transaction had already committed dropping pre-existing
+    ``INVALID`` index debris."""
 
     def __post_init__(self) -> None:
         # Why: the renderer branches on use_transaction whenever
@@ -2370,16 +2505,33 @@ async def diagnose_apply_failure(
             with contextlib.suppress(Exception):
                 failed = next((m for m in discover() if m.key not in applied), None)
 
+    # Guard rejections carry their own tag (or typed class such as
+    # HypertableConcurrentIndexError), preserved by the loop's re-raise of
+    # the same object; `is True` keeps an exotic/mocked attribute from
+    # steering the report, mirroring the Migration tag guard above.
+    guard_rejected = (
+        isinstance(exc, HypertableConcurrentIndexError)
+        or getattr(exc, "taskq_guard_rejection", False) is True
+    )
+    raw_guard_action = getattr(exc, "taskq_guard_action", None)
+    guard_action = raw_guard_action if isinstance(raw_guard_action, str) else None
+
+    ran_in_tx_tag = getattr(exc, "taskq_ran_in_transaction", None)
+    if isinstance(ran_in_tx_tag, bool):
+        ran_in_transaction: bool | None = ran_in_tx_tag
+    elif isinstance(exc, MigrationLockTimeoutError) and exc.migration is not None:
+        ran_in_transaction = exc.rolled_back
+    else:
+        ran_in_transaction = failed.use_transaction if failed is not None else None
+
+    preflight_drop_committed = getattr(exc, "taskq_preflight_drop_committed", False) is True or (
+        isinstance(exc, MigrationLockTimeoutError) and exc.prior_preflight_drop_committed
+    )
+
     invalid: list[str] = []
-    if failed is not None and not failed.use_transaction:
+    if failed is not None and not guard_rejected and ran_in_transaction is False:
         with contextlib.suppress(Exception):
             invalid = await list_invalid_indexes(conn, schema)
-
-    # Guard rejections carry their own tag (set by
-    # _reject_transaction_control, preserved by the loop's re-raise of the
-    # same object); `is True` keeps an exotic/mocked attribute from
-    # steering the report, mirroring the Migration tag guard above.
-    guard_rejected = getattr(exc, "taskq_guard_rejection", False) is True
 
     return ApplyFailureDiagnosis(
         headline=headline,
@@ -2388,6 +2540,9 @@ async def diagnose_apply_failure(
         invalid_indexes=tuple(invalid),
         schema=schema,
         guard_rejected=guard_rejected,
+        guard_action=guard_action,
+        ran_in_transaction=ran_in_transaction,
+        preflight_drop_committed=preflight_drop_committed,
     )
 
 
@@ -2398,16 +2553,22 @@ def render_apply_failure_lines(d: ApplyFailureDiagnosis, *, startup: bool = Fals
     ``startup=True`` swaps only the action line for the restart-safe
     variant (:data:`_STARTUP_ACTION_LINE`), except for guard rejections,
     where neither action line is truthful (nothing executed, and re-run or
-    restart fails identically until the statement is removed), so the
-    guard branch renders the same remove-and-rerun guidance either way.
+    restart fails identically until the file or schema conflict is fixed),
+    so the guard branch renders the same corrective guidance either way.
     """
     if d.failed_filename is not None and d.guard_rejected:
+        guard_action = (
+            d.guard_action
+            or "Action: fix the rejected migration file and re-run `taskq migrate up`."
+        )
         return [
             f"migration {d.failed_filename} failed: {d.headline}",
             "Nothing was executed: the file was rejected by the pre-execution "
             "migration guard before any statement ran.",
-            "Action: fix the rejected migration file and re-run `taskq migrate up`.",
+            guard_action,
         ]
+
+    effective_tx = d.use_transaction if d.ran_in_transaction is None else d.ran_in_transaction
 
     if startup:
         action = _STARTUP_ACTION_LINE
@@ -2416,7 +2577,7 @@ def render_apply_failure_lines(d: ApplyFailureDiagnosis, *, startup: bool = Fals
             "Action: fix the error and re-run `taskq migrate up`, already-applied "
             "migrations are skipped."
         )
-    elif d.use_transaction:
+    elif effective_tx:
         action = "Action: fix the error and re-run `taskq migrate up`."
     else:
         action = (
@@ -2426,7 +2587,15 @@ def render_apply_failure_lines(d: ApplyFailureDiagnosis, *, startup: bool = Fals
 
     if d.failed_filename is None:
         return [f"migration failed: {d.headline}", action]
-    if d.use_transaction:
+    if effective_tx:
+        if d.preflight_drop_committed:
+            return [
+                f"migration {d.failed_filename} failed: {d.headline}",
+                "Its downgraded transactional build rolled back and the migration was "
+                "NOT recorded in the ledger, though an earlier preflight transaction "
+                "already dropped the pre-existing INVALID index debris.",
+                action,
+            ]
         return [
             f"migration {d.failed_filename} failed: {d.headline}",
             "It ran in a transaction and rolled back: nothing from the migration was applied.",
@@ -2470,6 +2639,16 @@ async def migration_advisory_lock(
         yield
 
 
+async def _release_advisory_lock_bounded(conn: asyncpg.Connection, lock_name: str) -> None:
+    """Release *lock_name* on *conn* within :data:`CLOSE_TIMEOUT_SECS`,
+    suppressing errors so teardown cannot wedge on a dead server."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(
+            conn.execute(ADVISORY_UNLOCK_SQL, lock_name),
+            timeout=CLOSE_TIMEOUT_SECS,
+        )
+
+
 @contextlib.asynccontextmanager
 async def _migration_advisory_lock_with_capabilities(
     conn: asyncpg.Connection,
@@ -2504,15 +2683,18 @@ async def _migration_advisory_lock_with_capabilities(
     contention ``SystemExit`` below.
 
     ``lock_timeout`` bounds the capability probe and the non-blocking
-    ``pg_try_advisory_lock`` poll loop. Waiting sessions never hold an open
-    transaction or snapshot while contended, preventing ``40P01`` deadlocks
-    against ``CREATE INDEX CONCURRENTLY``'s ``WaitForOlderSnapshots``. Session
-    timeout GUCs (``lock_timeout``, ``statement_timeout``,
-    ``transaction_timeout``) are widened to unlimited **only after acquiring
-    the lock** so a caller-owned connection that loses the race is returned
-    untouched. ``0`` waits indefinitely for both the probe and lock; negative,
-    non-finite, and sub-millisecond values are refused with ``ValueError``,
-    the same rule ``ddl_lock_timeout`` follows.
+    ``pg_try_advisory_lock`` poll loop via a monotonic client deadline. Idle
+    waiting sessions never open a transaction or hold a snapshot while
+    contended, preventing ``40P01`` deadlocks against
+    ``CREATE INDEX CONCURRENTLY``'s ``WaitForOlderSnapshots`` (a caller-owned
+    connection that arrived already inside an open transaction polls inside
+    that transaction until :func:`apply_pending` refuses any pending
+    non-transactional migration). Session timeout GUCs (``lock_timeout``,
+    ``statement_timeout``, ``transaction_timeout``) are widened to unlimited
+    **only after acquiring the lock** so a caller-owned connection that loses
+    the race is returned untouched. ``0`` waits indefinitely for both the
+    probe and lock; negative, non-finite, and sub-millisecond values are
+    refused with ``ValueError``, the same rule ``ddl_lock_timeout`` follows.
 
     Raises :class:`SystemExit` on contention rather than blocking until the
     container platform kills the process.
@@ -2554,17 +2736,31 @@ async def _migration_advisory_lock_with_capabilities(
     last_waiting_log_at: float | None = None
 
     while True:
+        probe_in_flight = False
         try:
             if deadline is not None:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise TimeoutError
+                    raise SystemExit(contention_msg)
                 async with asyncio.timeout(remaining):
+                    probe_in_flight = True
                     acquired = bool(await conn.fetchval(_MIGRATION_TRY_LOCK_SQL, lock_name))
+                    probe_in_flight = False
             else:
+                probe_in_flight = True
                 acquired = bool(await conn.fetchval(_MIGRATION_TRY_LOCK_SQL, lock_name))
+                probe_in_flight = False
         except TimeoutError as exc:
+            # If the probe timed out while in flight, Postgres may already have
+            # granted the session lock before the reply reached us; release it
+            # so a caller-owned connection cannot exit as a wedged holder.
+            if probe_in_flight:
+                await _release_advisory_lock_bounded(conn, lock_name)
             raise SystemExit(contention_msg) from exc
+        except asyncio.CancelledError:
+            if probe_in_flight:
+                await _release_advisory_lock_bounded(conn, lock_name)
+            raise
         if acquired:
             break
         now = loop.time()
@@ -2622,13 +2818,7 @@ async def _migration_advisory_lock_with_capabilities(
             )
         yield capabilities
     finally:
-        # Why bounded: contextlib.suppress catches errors but cannot stop a
-        # call that never returns; a dead PG wedges the unlock indefinitely.
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
-                conn.execute(ADVISORY_UNLOCK_SQL, lock_name),
-                timeout=CLOSE_TIMEOUT_SECS,
-            )
+        await _release_advisory_lock_bounded(conn, lock_name)
 
 
 async def apply_pending_locked(
@@ -2649,8 +2839,11 @@ async def apply_pending_locked(
 ) -> list[Migration]:
     """Apply pending migrations under a session-level advisory lock.
 
-    Acquires ``pg_advisory_lock`` to prevent concurrent startup races,
-    applies pending migrations, and releases the lock.
+    Polls ``pg_try_advisory_lock`` with jittered exponential backoff to
+    prevent concurrent startup races while keeping idle waiters free of open
+    transactions or snapshots (preventing ``WaitForOlderSnapshots`` deadlocks
+    against ``CREATE INDEX CONCURRENTLY``), applies pending migrations, and
+    releases the lock.
 
     *connect_timeout* bounds the ``dsn`` source's TCP/TLS handshake per host
     (``TASKQ_PG_CONNECT_TIMEOUT``); the other two sources bring their own
@@ -2663,17 +2856,19 @@ async def apply_pending_locked(
     declaration says may be a transaction-mode pooler whose startup answer is
     not evidence about the server behind it.
 
-    ``lock_timeout`` bounds the capability probe and the **wait** for the
-    advisory lock, the latter via Postgres' ``lock_timeout`` GUC. The GUC is
-    reset to unlimited before the migrations run; each transactional migration
-    then bounds its own table-lock waits with ``ddl_lock_timeout`` (see
-    :func:`apply_pending`), which cannot interrupt a statement that already
-    holds its lock. Pass ``0`` to wait indefinitely for both the probe and lock
-    (the old behaviour).
-    The session's ``statement_timeout`` and ``transaction_timeout`` are
-    widened to unlimited for the apply phase for the same reason: caller-
-    or role-supplied defaults must not abort a long DDL statement or kill
-    its session mid-build (either would fail identically on every retry).
+    ``lock_timeout`` bounds the capability probe and the ``pg_try_advisory_lock``
+    poll loop via a monotonic client-side deadline (contenders that time out
+    leave caller-owned session GUCs untouched). Only **after** acquiring the
+    lock are the session's ``lock_timeout``, ``statement_timeout``, and
+    ``transaction_timeout`` GUCs widened to unlimited (``0``) for the apply
+    phase so caller- or role-supplied defaults cannot abort a long DDL
+    statement or kill the session mid-build (either would fail identically on
+    every retry); each migration then bounds its own table-lock waits with
+    ``ddl_lock_timeout`` (see :func:`apply_pending`), which never interrupts a
+    statement that already holds its lock. Pass ``0`` to wait indefinitely for
+    both the probe and lock. A caller-owned connection that arrives already
+    inside an open transaction polls inside that transaction until
+    :func:`apply_pending` refuses any pending non-transactional migration.
     Losing the race raises :class:`SystemExit` naming the contention, rather
     than hanging until the platform kills the container.
 

@@ -158,25 +158,36 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_actor_idx
 
 Without `-- taskq:hypertable-fallback=blocking`, targeting a hypertable or
 partitioned table fails closed before any DDL runs with
-`HypertableConcurrentIndexError`. With it, vanilla PostgreSQL regular tables
-still execute true non-blocking `CREATE INDEX CONCURRENTLY`, while hypertables
-and partitioned tables log `migration-concurrently-downgraded` and run a
-lock-bounded transactional `CREATE INDEX` recording the identical ledger
-checksum and `use_transaction = false`.
+`HypertableConcurrentIndexError`. With it, a single-statement
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS` still executes true non-blocking
+`CREATE INDEX CONCURRENTLY` on vanilla PostgreSQL regular tables, while
+hypertables and partitioned tables log `migration-concurrently-downgraded` and
+run a lock-bounded transactional plain `CREATE INDEX` (recording the identical
+ledger checksum and `use_transaction = false`, and rolling back cleanly if a
+lock timeout aborts the build). For a multi-statement `DROP INDEX CONCURRENTLY`
+file that includes any hypertable or partitioned-table index alongside
+regular-table drops, opting into `-- taskq:hypertable-fallback=blocking`
+downgrades the **whole file** to one lock-bounded transactional plain
+`DROP INDEX` block so all drops succeed or roll back atomically.
 
 The runner executes a `-- taskq:no-transaction` file **statement by statement,
 each in its own implicit transaction** (the same semantics as Alembic's
 `autocommit_block` or Rails' `disable_ddl_transaction!`). Key rules and
 protections:
 
-- **The migration must be idempotent and re-runnable.** Nothing rolls back: if
-  a statement fails, earlier statements stay applied and the migration is **not**
-  recorded in `schema_migrations`, so the next `migrate up` re-executes the
-  file.
+- **The migration must be idempotent and re-runnable.** Nothing rolls back on
+  autocommit statements: if a statement fails, earlier statements stay applied
+  and the migration is **not** recorded in `schema_migrations`, so the next
+  `migrate up` re-executes the file. (When a hypertable/partitioned fallback
+  downgrades to a transactional block, that transaction rolls back on failure
+  and reports `rolled_back = true`.)
 - **Runner-owned `INVALID` index recovery and post-flight verification.**
   Before running `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`, the runner
   inspects `pg_class` / `pg_index`: an already-valid index on the target table
-  is preserved untouched (never dropped), an `INVALID` index on the target
+  is preserved untouched (never dropped — including on accepted legacy
+  `DROP INDEX CONCURRENTLY IF EXISTS ...; CREATE INDEX CONCURRENTLY IF NOT EXISTS ...`
+  pairs, where the runner skips the preceding `DROP` when a valid target index
+  already exists), an `INVALID` index on the target
   table is logged (`migration-dropping-invalid-index`) and dropped before
   rebuilding, and a same-named index on a different table or non-index relation
   fails loudly before dropping anything. After the build completes, the runner
@@ -206,12 +217,21 @@ transaction). The runner adds that column when recording the next migration, so
 deployments upgraded from older TaskQ versions need no manual step; rows
 applied before the column existed read `true`.
 
-Shipped migrations `01.00.00` through `01.00.52` remain untouched (only the
-four shipped `DROP INDEX CONCURRENTLY` migrations in that history carry
-`-- taskq:no-transaction`, pinned in `tests/test_migrations_unit.py`). For
-older transactional `CREATE INDEX` migrations on large tables, pre-building the
-index with `CREATE INDEX CONCURRENTLY` out of band still works seamlessly via
-`IF NOT EXISTS`.
+Shipped migrations `01.00.00` through `01.00.52` remain byte-identical for
+ledger checksum stability (only the four shipped `DROP INDEX CONCURRENTLY`
+migrations in that history carry `-- taskq:no-transaction`, pinned in
+`tests/test_migrations_unit.py`). Note that historical header comments inside
+those four frozen drop files (`01.00.44_02_pre_drop_redundant_indexes.sql`,
+`01.00.44_10_pre_drop_redundant_pk_subset_indexes.sql`,
+`01.00.51_04_pre_drop_job_attempts_worker_id_index.sql`, and
+`01.00.52_05_post_drop_dead_letter_closed_prune_index.sql`) state that no
+`lock_timeout` applies to no-transaction files; those historical notes are
+superseded by the current runner, which applies `ddl_lock_timeout` (default
+30 s) around regular-table `CONCURRENTLY` index statements (pass
+`ddl_lock_timeout=0` / `--ddl-lock-timeout 0` for the explicit unlimited-wait
+escape hatch). For older transactional `CREATE INDEX` migrations on large
+tables, pre-building the index with `CREATE INDEX CONCURRENTLY` out of band
+still works seamlessly via `IF NOT EXISTS`.
 
 ## Workflow run-scoped strict reservations (workflow schema 3)
 
@@ -1255,10 +1275,15 @@ of the `schema_migrations` ledger (an `ALTER TABLE` before the first
 migration of a run) waits under the same bound and reports the same error,
 naming the ledger instead of a migration. Regular-table `CREATE/DROP INDEX
 CONCURRENTLY` statements in `-- taskq:no-transaction` migrations also apply a
-scoped session `SET lock_timeout` equal to `ddl_lock_timeout` (restored to `0`
+scoped session `SET lock_timeout` equal to `ddl_lock_timeout` (explicitly
+setting `SET lock_timeout = 0` when `ddl_lock_timeout=0`, and restoring `0`
 in `finally`), raising `MigrationLockTimeoutError(..., rolled_back=False)` if
 a conflicting lock or old snapshot blocks acquisition past the bound; pass
-`ddl_lock_timeout=0` to wait indefinitely.
+`ddl_lock_timeout=0` (or `--ddl-lock-timeout 0`) to wait indefinitely. This
+applies to the four frozen shipped `DROP INDEX CONCURRENTLY` migrations
+(`01.00.44_02`, `01.00.44_10`, `01.00.51_04`, `01.00.52_05`) as well,
+superseding the older header comments inside those immutable SQL files that
+predated bounded `CONCURRENTLY` lock waits.
 
 ### Non-transactional migration (`-- taskq:no-transaction`)
 
@@ -2994,13 +3019,14 @@ table the apply can stall the worker fleet's writes for a noticeable window.
   a session holding `jobs` open fails the migration cleanly instead of parking
   the fleet behind it. The bound never interrupts a build that already holds
   its lock.
-- It is transactional *deliberately*: the `CREATE INDEX CONCURRENTLY` form
-  deadlocks under the migration runner's own serialized-migrator advisory
-  lock (the concurrent build waits on every transaction that started before
-  it, including a second replica's blocking lock wait: a cycle the deadlock
-  detector breaks by failing the apply). This follows the
-  `01.00.02_01` precedent; the migration file's header carries the full
-  derivation.
+- It is transactional *for shipped-history stability*: when `01.00.06_01`
+  shipped, it predated the runner's non-blocking `pg_try_advisory_lock` poll
+  loop (under the earlier blocking `pg_advisory_lock`, `CREATE INDEX
+  CONCURRENTLY` deadlocked against waiting sessions' snapshots). Because
+  shipped migrations are ledger-checksummed and frozen, `01.00.06_01` remains
+  transactional; pre-building the indexes `CONCURRENTLY` out of band still
+  works via `IF NOT EXISTS`, and the migration file's header carries the
+  historical derivation.
 
 ### Rolling deploys from 0.2.2: old pods' prune sweep fails after `01.00.03`
 

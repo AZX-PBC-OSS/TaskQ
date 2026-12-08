@@ -275,33 +275,36 @@ Postgres forbids some statements inside a transaction block — `CREATE INDEX CO
 -- taskq:no-transaction
 ```
 
-The usual motivation is lock duration: a plain `CREATE INDEX` holds a lock that blocks readers and writers for the whole build, which is not acceptable on hot tables such as `jobs` or `job_events`. The `CONCURRENTLY` forms avoid that lock but must run outside a transaction.
+The usual motivation is lock duration: a plain `CREATE INDEX` holds a `SHARE` lock that blocks writers for the whole build, which is not acceptable on hot tables such as `jobs` or `job_events`. The `CONCURRENTLY` forms avoid that lock but must run outside a transaction.
 
-Directive parsing rules (implemented by `_uses_transaction` in `src/taskq/migrate.py`):
+Directive parsing rules (implemented by `_parse_header_directives` in `src/taskq/migrate.py`):
 
+- **Supported directives:** `-- taskq:no-transaction` (runs outside a wrapping transaction) and `-- taskq:hypertable-fallback=blocking` (explicitly allows concurrent index DDL targeting a TimescaleDB hypertable or native partitioned table to downgrade to a lock-bounded transactional plain `CREATE/DROP INDEX` while preserving true `CONCURRENTLY` on vanilla regular tables).
 - **Leading comment block only.** Only blank lines and `--` line comments before the first SQL token are scanned; a directive later in the file is ignored, so a stray mention cannot silently flip a migration's semantics.
-- **`--` line comments only.** A `/* ... */` block comment is not scanned even at the top of the file: a leading `/* taskq:no-transaction */` is ignored by design of the scanner, which stops at the first non-`--` line — the migration runs transactional and no unrecognized-directive warning fires. Write the directive as a `--` line.
+- **`--` line comments only.** A `/* ... */` block comment is not scanned even at the top of the file: a leading `/* taskq:no-transaction */` is ignored by design of the scanner, which stops at the first non-`--` line — the migration runs transactional and no unrecognized-directive warning fires. Write directives as `--` lines.
 - **Prefix match.** A trailing note after the token is fine and encouraged: `-- taskq:no-transaction — CIC cannot run inside a transaction`.
 - **Case-insensitive**, like SQL itself.
 - **Token-bounded.** A `\b` word boundary stops prefix drift, so `-- taskq:no-transactional` does NOT opt out.
-- **Typos surface.** A `taskq:` header line that doesn't match the directive (a typo, or a lookalike such as `no-transactional`) logs a `migration-directive-unrecognized` warning naming the file, instead of silently running the migration transactional — the worst outcome for a lock-duration-motivated migration.
+- **Typos surface.** A `taskq:` header line that doesn't match a recognized directive (a typo, an unknown `hypertable-fallback=...` value, or a lookalike such as `no-transactional`) logs a `migration-directive-unrecognized` warning naming the file instead of failing silently.
 - Files are decoded as `utf-8-sig`, so a BOM from a Windows editor cannot silently disable the directive.
 
-A non-transactional file is executed statement by statement (a multi-statement string would run as one implicit transaction and defeat the opt-out). Two rules keep that safe:
+A non-transactional file is executed statement by statement (a multi-statement string would run as one implicit transaction and defeat the opt-out). Key rules and runner-enforced protections:
 
-1. **The migration must be idempotent and re-runnable.** Nothing rolls back: a mid-file failure leaves earlier statements in place, the ledger records the migration only after every statement succeeds, and the migration is re-executed on the next `migrate up`. Write every statement to tolerate being re-run (`IF NOT EXISTS`, guarded inserts, ...).
-2. **Drop interrupted-build debris first.** An interrupted `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind, and `IF NOT EXISTS` alone would then silently skip rebuilding it. Pair the statements:
+1. **The migration must be idempotent and re-runnable.** Nothing rolls back on autocommit statements: a mid-file failure leaves earlier statements in place, the ledger records the migration only after every statement succeeds, and the migration is re-executed on the next `migrate up`. Write every statement to tolerate being re-run (`IF NOT EXISTS`, `IF EXISTS`, guarded inserts, ...).
+2. **Write single-statement `CREATE INDEX CONCURRENTLY IF NOT EXISTS` migrations.** The runner owns `INVALID`-index recovery and post-flight validation: before building, it inspects `pg_class`/`pg_index`, preserves any already-valid index on the target table untouched (including skipping the drop on accepted legacy `DROP INDEX CONCURRENTLY IF EXISTS ...; CREATE INDEX CONCURRENTLY IF NOT EXISTS ...` pairs), drops any `INVALID` debris on that table first (`migration-dropping-invalid-index`), and afterwards verifies `indisvalid AND indisready AND indislive` atomically in the same transaction that writes `schema_migrations`:
 
    ```sql
    -- taskq:no-transaction
-   -- NOT redundant with IF NOT EXISTS below: an interrupted CREATE INDEX
-   -- CONCURRENTLY leaves an INVALID index that IF NOT EXISTS alone would
-   -- silently skip rebuilding, so drop the debris first.
-   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_foo_idx;
-   CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_foo_idx ON "{schema}".jobs (foo);
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_foo_idx
+       ON "{schema}".jobs (foo);
    ```
 
-Transaction-control statements are rejected in non-transactional files: `BEGIN`, `COMMIT`, `ROLLBACK` (plus their Postgres synonyms `END`, `ABORT`, `START`), `SAVEPOINT`, `RELEASE`, and `SET LOCAL` / `SET TRANSACTION`. The transaction-control group would silently re-open a transaction — defeating `CONCURRENTLY` and, on failure, poisoning the caller's connection. `SET LOCAL`/`SET TRANSACTION` are rejected for the opposite reason: outside a transaction they are silent no-ops, so you would believe e.g. `statement_timeout` was disabled for a long build when it was not. The guard rejects the whole file before any statement executes. Plain `SET` / `SET SESSION` and `CHECKPOINT` are deliberately allowed: they are session-scoped (or transaction-agnostic) and behave identically either way.
+   If the target table may be a TimescaleDB hypertable or native partitioned table (which reject `CONCURRENTLY`), opt into the lock-bounded transactional fallback explicitly with `-- taskq:hypertable-fallback=blocking` in the leading comment block; without it, the runner refuses before executing any DDL (`HypertableConcurrentIndexError`).
+
+Pre-execution guards reject unsafe non-transactional files before any statement executes:
+
+- **Transaction-control statements:** `BEGIN`, `COMMIT`, `ROLLBACK` (plus Postgres synonyms `END`, `ABORT`, `START`), `SAVEPOINT`, `RELEASE`, and `SET LOCAL` / `SET TRANSACTION`. The transaction-control group would silently re-open a transaction — defeating `CONCURRENTLY` and poisoning the connection on failure — while `SET LOCAL`/`SET TRANSACTION` are silent no-ops outside a transaction. Plain `SET` / `SET SESSION` and `CHECKPOINT` remain allowed.
+- **Concurrent index grammar guards:** every `CREATE [UNIQUE] INDEX CONCURRENTLY` must carry an explicit index name, include `IF NOT EXISTS`, omit `ON ONLY`, target `"{schema}"`, and appear at most once per file with no unrelated statements alongside it (a preceding legacy `DROP INDEX CONCURRENTLY IF EXISTS` of the exact same index remains accepted, and its drop is skipped when a valid target index already exists). Every `DROP INDEX CONCURRENTLY` target must also be qualified with `"{schema}"`.
 
 ### The `{schema}` Placeholder
 
@@ -340,7 +343,7 @@ Migrations with operational impact add named ops-note sections under banner comm
 - **Directive-parsing, transaction-control-guard, and statement-splitter unit tests** (tests/test_migrations_unit.py) pin every rule quoted above.
 - **`test_discover_directive_parsing_applies_end_to_end`** (tests/test_migrate_no_transaction.py) exercises the real `discover()` parse against a real database, directive-with-trailing-note included.
 - **`test_migrate_up_cli_reports_failed_no_transaction_migration`** (tests/test_migrate_no_transaction.py) proves the `migrate up` failure report end to end: what failed, what state it left the schema in, and the one action to take.
-- **`test_interrupted_concurrent_build_remedy_drop_and_rebuild`** (tests/test_migrate_no_transaction.py) stages a real interrupted `CREATE INDEX CONCURRENTLY` and proves the drop-and-rebuild remedy replaces the INVALID index with a valid one.
+- **`test_single_statement_concurrent_index_recovers_staged_invalid_index` and `test_interrupted_concurrent_build_remedy_drop_and_rebuild`** (tests/test_migrate_no_transaction.py) stage a real interrupted `CREATE INDEX CONCURRENTLY` and prove the runner replaces the `INVALID` index with a valid one automatically.
 
 ### Local Loop
 
@@ -354,7 +357,7 @@ The integration files need Docker, like the rest of the integration suite.
 
 - **No downgrade machinery.** There is no `down` operation and none is planned; reverting means restoring from a database backup.
 - **No auto-retry in the runner.** Re-running `migrate up` (or restarting the worker) IS the heal — migrations are idempotent by contract, so a failed apply is fixed forward, not retried by the framework.
-- **No `migrate status` health probing.** `migrate status` lists applied and pending migrations; it deliberately does not validate or repair schema state.
+- **No `migrate status` schema repair.** `migrate status` is read-only: it lists applied and pending migrations, checksum drifts, and any `INVALID` indexes in the schema, and deliberately does not repair schema state.
 - **End users never author migrations.** This section covers the bundled files only; there is no user-defined migration hook.
 
 ## Pull Request Process

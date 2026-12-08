@@ -481,6 +481,77 @@ async def test_migration_advisory_lock_contention_does_not_widen_statement_timeo
     assert waiting_logs[0].get("schema") == "taskq"
 
 
+class _GrantThenLoseReplyConn(_FakeMigrateConn):
+    """Connection whose ``pg_try_advisory_lock`` is granted server-side but
+    whose reply never reaches the client before timeout or cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__(applied=set())
+        self.held = False
+        self.probe_started = asyncio.Event()
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self.held = True
+            self.probe_started.set()
+            await asyncio.sleep(3600)
+        return await super().fetchval(sql, *args)
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.executed.append(sql)
+        if "pg_advisory_unlock" in sql:
+            self.held = False
+        return "OK"
+
+
+async def test_abandoned_try_lock_probe_timeout_releases_server_granted_lock() -> None:
+    """If ``pg_try_advisory_lock`` is granted server-side but its reply is lost
+    to the client deadline, teardown releases the lock without mutating GUCs."""
+    conn = _GrantThenLoseReplyConn()
+
+    with pytest.raises(SystemExit, match="another process is applying migrations"):
+        async with migrate_mod.migration_advisory_lock(  # type: ignore[arg-type]  # Why: _GrantThenLoseReplyConn stands in for asyncpg.Connection.
+            conn, lock_timeout=0.05, schema="taskq"
+        ):
+            pytest.fail("the body must never run when acquisition was never observed")
+
+    assert not conn.held, (
+        "contention exit after an abandoned in-flight try-lock probe must "
+        f"release the server-side lock (executed={conn.executed})"
+    )
+    assert any("pg_advisory_unlock" in sql for sql in conn.executed)
+    assert not any(sql.startswith("SET ") for sql in conn.executed), (
+        f"contender timeout must not mutate session GUCs: {conn.executed}"
+    )
+
+
+async def test_abandoned_try_lock_probe_cancellation_releases_server_granted_lock() -> None:
+    """Cancelling an in-flight ``pg_try_advisory_lock`` probe releases any
+    server-granted lock and re-raises ``CancelledError`` without mutating GUCs."""
+    conn = _GrantThenLoseReplyConn()
+
+    async def _acquire() -> None:
+        async with migrate_mod.migration_advisory_lock(  # type: ignore[arg-type]  # Why: _GrantThenLoseReplyConn stands in for asyncpg.Connection.
+            conn, lock_timeout=60.0, schema="taskq"
+        ):
+            pytest.fail("the body must never run when cancelled during acquisition")
+
+    task = asyncio.create_task(_acquire())
+    await conn.probe_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not conn.held, (
+        "cancelled in-flight try-lock probe must release any server-granted "
+        f"lock (executed={conn.executed})"
+    )
+    assert any("pg_advisory_unlock" in sql for sql in conn.executed)
+    assert not any(sql.startswith("SET ") for sql in conn.executed), (
+        f"cancelled contender must not mutate session GUCs: {conn.executed}"
+    )
+
+
 class _FailStatementTimeoutWidenConn(_FakeMigrateConn):
     """_FakeMigrateConn whose ``SET statement_timeout = 0`` widening raises
     - a wedged caller-owned connection. Every other SQL (acquire, DDL,

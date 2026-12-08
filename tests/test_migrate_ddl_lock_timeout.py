@@ -9,12 +9,13 @@ the migration waited indefinitely; heartbeats (``command_timeout`` 2 s,
 three failures) killed every worker in about 30 s, in-flight jobs were later
 reclaimed as crashed, and the migration was still waiting.
 
-The migration transaction now sets ``SET LOCAL lock_timeout`` to a bounded
+The migration transaction sets ``SET LOCAL lock_timeout`` to a bounded
 value (:data:`taskq.migrate.DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT`,
-overridable per call), and a lock wait that outlives it fails the migration
-with a typed error naming the bound and the fix. Migrations marked
-``-- taskq:no-transaction`` keep the session's unbounded wait: their
-``CONCURRENTLY`` phases wait on heavyweight locks by design.
+overridable per call), and regular-table ``CONCURRENTLY`` index DDL in
+``-- taskq:no-transaction`` migrations applies a scoped session
+``SET lock_timeout`` (explicitly setting ``0`` when ``ddl_lock_timeout=0``
+and restoring ``0`` in ``finally``). A lock wait that outlives the bound
+fails the migration with a typed error naming the bound and the fix.
 """
 
 import asyncio
@@ -348,8 +349,9 @@ async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_zer
 ) -> None:
     """Regular-table ``CREATE INDEX CONCURRENTLY`` bounds lock acquisition
     with a scoped session ``SET lock_timeout`` and restores ``0`` in
-    ``finally``; passing ``ddl_lock_timeout=0`` remains the explicit
-    unlimited opt-out."""
+    ``finally``; passing ``ddl_lock_timeout=0`` explicitly states
+    ``SET lock_timeout = 0`` before the DDL so an ambient role/session bound
+    cannot override the unlimited opt-out."""
     migration = _migration(
         '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "{schema}".t (c);',
         use_transaction=False,
@@ -372,7 +374,9 @@ async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_zer
     unlimited_conn = _RecordingConn()
     await migrate_mod.apply_pending(unlimited_conn, schema="taskq", ddl_lock_timeout=0)  # type: ignore[arg-type]
     assert unlimited_conn.statements_outside_any_transaction() == [
-        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)'
+        "SET lock_timeout = 0",
+        '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)',
+        "SET lock_timeout = 0",
     ]
 
 
@@ -493,6 +497,61 @@ async def test_held_ledger_lock_fails_the_run_within_the_bound(
         assert not await migrator.fetchval(
             "SELECT to_regclass($1) IS NOT NULL", f'"{schema}".tddl_never'
         )
+    finally:
+        await holder.close()
+        await migrator.close()
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+@pytest.mark.integration
+async def test_zero_ddl_lock_timeout_overrides_ambient_session_lock_timeout_for_concurrent_index(
+    pg_dsn: str, monkeypatch: Any
+) -> None:
+    """``ddl_lock_timeout=0`` must explicitly set ``SET lock_timeout = 0`` so
+    an ambient session/role ``lock_timeout`` cannot abort a concurrent index
+    migration that asked to wait indefinitely."""
+    schema = f"tddl_zero_{new_base62()}".lower()
+    setup = await asyncpg.connect(pg_dsn)
+    try:
+        real = migrate_mod.discover()
+        await migrate_mod.apply_pending(setup, schema=schema)
+    finally:
+        await setup.close()
+
+    synthetic = _migration(
+        "-- taskq:no-transaction\n"
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS tddl_zero_idx ON "{schema}".jobs (queue);',
+        use_transaction=False,
+    )
+    monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, synthetic])
+    holder = await asyncpg.connect(pg_dsn)
+    migrator = await asyncpg.connect(pg_dsn)
+    try:
+        # Ambient session lock_timeout shorter than the holder's lock window.
+        await migrator.execute("SET lock_timeout = '100ms'")
+        holder_tx = holder.transaction()
+        await holder_tx.start()
+        await holder.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        async def _release_after_ambient_bound() -> None:
+            await asyncio.sleep(0.35)
+            await holder_tx.rollback()
+
+        release_task = asyncio.create_task(_release_after_ambient_bound())
+        try:
+            async with asyncio.timeout(15):
+                applied = await migrate_mod.apply_pending(
+                    migrator, schema=schema, ddl_lock_timeout=0
+                )
+        finally:
+            await release_task
+
+        assert [m.key for m in applied] == [synthetic.key]
+        assert await migrator.fetchval("SELECT current_setting('lock_timeout')") == "0"
     finally:
         await holder.close()
         await migrator.close()

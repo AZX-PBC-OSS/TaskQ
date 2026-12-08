@@ -1282,3 +1282,175 @@ def test_render_apply_failure_lines_reports_concurrent_index_guard_message() -> 
     assert "without IF NOT EXISTS" in joined
     assert "Nothing was executed" in joined
     assert "transaction-control statements" not in joined
+
+
+@pytest.mark.parametrize("startup", [False, True], ids=["cli", "startup"])
+@pytest.mark.parametrize(
+    ("reason", "filename", "index_name"),
+    [
+        pytest.param(
+            "timescaledb_hypertable",
+            "90.30.00_01_pre_archive_create.sql",
+            "jobs_archive_actor_idx",
+            id="hypertable-create",
+        ),
+        pytest.param(
+            "partitioned_table",
+            "90.30.00_02_post_part_drop.sql",
+            "part_events_id_idx",
+            id="partitioned-drop",
+        ),
+    ],
+)
+async def test_diagnose_and_render_hypertable_concurrent_refusals(
+    startup: bool,
+    reason: str,
+    filename: str,
+    index_name: str,
+) -> None:
+    """Both create and drop HypertableConcurrentIndexError refusals diagnose
+    as pre-execution guard rejections: nothing ran, directive remedy is named,
+    and startup never prescribes a crash-looping restart."""
+    m = Migration(
+        version="90.30.00_01",
+        phase="pre",
+        description="hypertable_refusal",
+        filename=filename,
+        sql_template="-- taskq:no-transaction\nSELECT 1;",
+        use_transaction=False,
+    )
+    exc = migrate.HypertableConcurrentIndexError(
+        m,
+        schema="taskq",
+        table_name="jobs_archive",
+        index_name=index_name,
+        reason=reason,
+    )
+    exc.__dict__["taskq_failed_migration"] = m
+
+    d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: guard rejection skips connection reads.
+    assert d.guard_rejected is True
+    assert d.failed_filename == filename
+    lines = migrate.render_apply_failure_lines(d, startup=startup)
+    report = "\n".join(lines)
+    assert "Nothing was executed" in report
+    assert "-- taskq:hypertable-fallback=blocking" in lines[0]
+    assert "-- taskq:hypertable-fallback=blocking" in lines[-1]
+    assert "statements before the failure remain applied" not in report
+    assert "restart is safe" not in report
+    assert "self-heal on retry" not in report
+
+
+@pytest.mark.parametrize("startup", [False, True], ids=["cli", "startup"])
+@pytest.mark.parametrize(
+    ("row", "expected_fragment"),
+    [
+        pytest.param(
+            {
+                "relkind": "r",
+                "table_name": None,
+                "table_schema": None,
+                "indisvalid": None,
+                "indisready": None,
+                "indislive": None,
+            },
+            "non-index relation",
+            id="preflight-non-index-relation",
+        ),
+        pytest.param(
+            {
+                "relkind": "i",
+                "table_name": "other_tbl",
+                "table_schema": "taskq",
+                "indisvalid": True,
+                "indisready": True,
+                "indislive": True,
+            },
+            "different table",
+            id="preflight-wrong-table-index",
+        ),
+    ],
+)
+async def test_diagnose_and_render_preflight_conflict_refusals(
+    startup: bool,
+    row: dict[str, object],
+    expected_fragment: str,
+) -> None:
+    """Preflight non-index and wrong-table refusals diagnose as pre-execution
+    guard rejections rather than partial no-transaction execution."""
+
+    class _PreflightConn:
+        async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+            return row
+
+    m = _nt_migration()
+    create = migrate._ConcurrentIndexCreate(  # pyright: ignore[reportPrivateUsage]  # Why: driving the preflight refusal helper directly to pin its diagnosis contract.
+        index_name="jobs_q_idx",
+        table_schema="taskq",
+        table_name="jobs",
+        unique=False,
+    )
+    with pytest.raises(RuntimeError, match=expected_fragment) as exc_info:
+        await migrate._preflight_concurrent_index_create(  # pyright: ignore[reportPrivateUsage]  # Why: driving the preflight refusal helper directly.
+            _PreflightConn(),  # type: ignore[arg-type]
+            migration=m,
+            schema="taskq",
+            create=create,
+            downgrade_reason=None,
+            ddl_lock_timeout=5.0,
+        )
+    exc = exc_info.value
+    exc.__dict__["taskq_failed_migration"] = m
+
+    d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: guard rejection skips connection reads.
+    assert d.guard_rejected is True
+    lines = migrate.render_apply_failure_lines(d, startup=startup)
+    report = "\n".join(lines)
+    assert "Nothing was executed" in report
+    assert expected_fragment in lines[0]
+    assert "resolve the conflicting schema object" in lines[-1]
+    assert "statements before the failure remain applied" not in report
+    assert "restart is safe" not in report
+    assert "drops/rebuilds the debris" not in report
+
+
+async def test_diagnose_and_render_downgraded_transactional_fallback_rollback_states() -> None:
+    """Downgraded transactional fallbacks report clean rollback when no prior
+    preflight drop ran, and nuanced build-rollback + prior-debris-drop wording
+    when an earlier preflight transaction already dropped INVALID debris."""
+    m = _nt_migration()
+
+    clean_rb = migrate.MigrationLockTimeoutError(m, 5.0, rolled_back=True)
+    clean_rb.__dict__["taskq_failed_migration"] = m
+    clean_rb.__dict__["taskq_ran_in_transaction"] = True
+    d_clean = await migrate.diagnose_apply_failure(object(), "taskq", clean_rb)  # type: ignore[arg-type]  # Why: transactional tag skips invalid-index scan.
+    assert d_clean.ran_in_transaction is True
+    assert d_clean.preflight_drop_committed is False
+    clean_report = "\n".join(migrate.render_apply_failure_lines(d_clean))
+    assert (
+        "It ran in a transaction and rolled back: nothing from the migration was applied."
+        in clean_report
+    )
+    assert "WITHOUT a transaction" not in clean_report
+
+    partial_rb = migrate.MigrationLockTimeoutError(
+        m, 5.0, rolled_back=True, prior_preflight_drop_committed=True
+    )
+    partial_rb.__dict__["taskq_failed_migration"] = m
+    partial_rb.__dict__["taskq_ran_in_transaction"] = True
+    partial_rb.__dict__["taskq_preflight_drop_committed"] = True
+    assert partial_rb.rolled_back is True
+    assert partial_rb.prior_preflight_drop_committed is True
+    assert "The migration rolled back and nothing was applied." not in str(partial_rb)
+    assert "did NOT roll back" not in str(partial_rb)
+    assert "downgraded transactional build rolled back" in str(partial_rb)
+    assert "already dropped the pre-existing INVALID index debris" in str(partial_rb)
+
+    d_partial = await migrate.diagnose_apply_failure(object(), "taskq", partial_rb)  # type: ignore[arg-type]  # Why: transactional tag skips invalid-index scan.
+    assert d_partial.ran_in_transaction is True
+    assert d_partial.preflight_drop_committed is True
+    partial_report = "\n".join(migrate.render_apply_failure_lines(d_partial))
+    assert "downgraded transactional build rolled back" in partial_report
+    assert "already dropped the pre-existing INVALID index debris" in partial_report
+    assert "nothing from the migration was applied" not in partial_report
+    assert "WITHOUT a transaction" not in partial_report
