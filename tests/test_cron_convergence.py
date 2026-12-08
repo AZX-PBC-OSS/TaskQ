@@ -337,7 +337,7 @@ class TestClientBoundaryValidationNoDbWork:
 
         invalid_calls: list[tuple[tuple[str, str], dict[str, Any], str]] = [
             (("actor_a", "not-a-cron"), {}, "Invalid cron expression"),
-            (("actor_a", "0\x00 * * * *"), {}, "cron_expr contains a NUL"),
+            (("actor_a", "0\x00 * * * *"), {}, "Invalid cron expression"),
             (("actor_a", "0 * * * *"), {"timezone": "Mars/Base"}, "Invalid timezone"),
             (("actor_a", "0 * * * *"), {"timezone": "UTC\x00"}, "timezone contains a NUL"),
             (("actor_a", "0 * * * *"), {"dst_strategy": "bogus"}, "Invalid dst_strategy"),

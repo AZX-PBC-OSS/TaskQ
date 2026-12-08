@@ -1704,12 +1704,12 @@ ScheduleDisabledBy = Literal["auto", "operator"]
 
 
 def validate_cron_expr(cron_expr: str) -> None:
-    """Validate a cron expression string (NUL-free and valid croniter syntax)."""
-    check_no_nul_str(cron_expr, what="cron_expr")
+    """Validate a cron expression string (valid croniter syntax and NUL-free)."""
     from croniter import croniter
 
     if not croniter.is_valid(cron_expr):
         raise ValueError(f"Invalid cron expression: {cron_expr!r}")
+    check_no_nul_str(cron_expr, what="cron_expr")
 
 
 def validate_dst_strategy(dst_strategy: str) -> None:
