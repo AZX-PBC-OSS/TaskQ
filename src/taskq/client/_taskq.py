@@ -142,7 +142,7 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
+from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult, QueueSummary
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
 
@@ -1515,6 +1515,22 @@ class TaskQ:
         ``enqueue`` kwarg.
         """
         return await self._require_open().backpressure(queues, parent_id=parent_id)
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog.
+
+        Delegates to :meth:`JobsClient.queue_summary`; see it for the full
+        contract (the per-status totals, due age, expired leases, the
+        paused-first per-queue page and its ``truncated`` flag, and the
+        live-backlog-only cost bound). Returns a
+        :class:`~taskq.types.QueueSummary`.
+        """
+        return await self._require_open().queue_summary(limit=limit, timeout=timeout)
 
     async def cancel(
         self,

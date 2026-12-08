@@ -84,6 +84,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "converge_schedule": "tests/test_cron_convergence.py",
     "disable_schedules_for_actors": "tests/test_cron_bulk_drain.py",
     "recover_auto_disabled_schedules": "tests/test_cron_bulk_drain.py",
+    "queue_summary": "tests/test_queue_summary_pg.py",
 }
 
 #: Seams that SELECT or ORDER rows and are not yet pinned by a parity test.

@@ -136,12 +136,14 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
     parse_cancel_phase,
+    validate_queue_summary_bounds,
 )
 from taskq.backend._reads import (
     _check_reclaim_visibility_risk,
@@ -158,6 +160,7 @@ from taskq.backend._reads import (
     _list_jobs,
     _poll_job_events,
     _poll_reclaim_events,
+    _queue_summary,
 )
 from taskq.backend._records import parse_rowcount
 from taskq.backend._schedules import (
@@ -2020,6 +2023,22 @@ class PostgresBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self._worker_pool, self._sql)
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog (see
+        ``Backend.queue_summary``).
+
+        Bounds are validated before the pool is touched, so a bad ``limit``
+        or ``timeout`` raises :class:`ValueError` without acquiring a
+        connection.
+        """
+        validate_queue_summary_bounds(limit=limit, timeout=timeout)
+        return await _queue_summary(self._worker_pool, self._sql, limit=limit, timeout=timeout)
 
     # ── NOTIFY hook ─────────────────────────────────────────────────────
 

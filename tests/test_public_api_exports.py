@@ -42,6 +42,8 @@ _NEW_EXPORTS = [
     "JobRow",
     "JobStatus",
     "OIDCSettings",
+    "QueueDepthSummary",
+    "QueueSummary",
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
@@ -173,6 +175,18 @@ def test_job_status_is_backend_type_alias() -> None:
 def test_job_row_is_backend_reexport() -> None:
     """``taskq.JobRow`` IS ``taskq.backend.JobRow`` — the exact same class object."""
     assert taskq.JobRow is taskq.backend.JobRow
+
+
+def test_queue_summary_dtos_are_identical_across_public_modules() -> None:
+    """The queue-summary DTOs are one frozen slotted class object everywhere."""
+    import taskq.types as types_mod
+
+    for name in ("QueueSummary", "QueueDepthSummary"):
+        exported = getattr(taskq, name)
+        assert exported is getattr(taskq.backend, name)
+        assert exported is getattr(types_mod, name)
+        assert dataclasses.is_dataclass(exported)
+        assert hasattr(exported, "__slots__")
 
 
 def test_retention_policy_floor_and_clear_availability_cache_identity_reexports() -> None:

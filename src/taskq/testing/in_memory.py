@@ -103,6 +103,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     QueueMode,
+    QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleRecord,
@@ -156,6 +157,7 @@ from taskq.testing._cancel_bulk import _cancel_where
 from taskq.testing._dispatch import (
     _dispatch_batch,
     _dispatch_budgeted,
+    _set_queue_max_concurrent,
     _set_queue_mode,
     _set_queue_paused,
 )
@@ -188,6 +190,7 @@ from taskq.testing._reads import (
     _list_jobs,
     _poll_job_events,
     _poll_reclaim_events,
+    _queue_summary,
     _schedule_read_copy,
 )
 from taskq.testing._runner import (
@@ -458,6 +461,16 @@ class InMemoryBackend:
         self._archive_attempts: dict[JobId, list[AttemptRow]] = {}
         self._schedules: dict[UUID, ScheduleRecord] = {}
         self._queues: dict[str, QueueMode] = {}
+        # The per-queue concurrency caps: the mirror of `queues.max_concurrent`.
+        # A queue absent from the map is uncapped (NULL), the same reading the
+        # PostgreSQL column gives.
+        self._queue_max_concurrent: dict[str, int] = {}
+        # Every queue name that has a `queues` row in the twin: a mode, pause,
+        # or cap write creates one and a resume or cleared cap leaves it in
+        # place, exactly as the table row survives. ``queue_summary`` reads
+        # this set as the queue universe, so a configured-but-idle queue
+        # stays visible after a resume.
+        self._configured_queues: set[str] = set()
         # The paused queue set: the mirror of `queues.paused_at IS NOT NULL`.
         # A set, not a timestamp map: the twin simulates claim selection and
         # nothing on the claim path reads a pause's age (the age belongs to
@@ -797,6 +810,16 @@ class InMemoryBackend:
 
     async def paused_queues(self, queues: Sequence[str]) -> set[str]:
         return {queue for queue in queues if queue in self._paused_queues}
+
+    def set_queue_max_concurrent(self, queue_name: str, max_concurrent: int | None) -> None:
+        """Set or clear a queue's concurrency cap (test-only).
+
+        The mirror of ``queues.max_concurrent`` for tests that need a
+        configured cap the summary can report. Validates the name and range
+        through the same rules the PostgreSQL operator seam applies, so the
+        twin cannot hold a state production could not reach.
+        """
+        _set_queue_max_concurrent(self, queue_name, max_concurrent)
 
     async def dispatch_batch(
         self,
@@ -1364,6 +1387,14 @@ class InMemoryBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self)
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+    ) -> QueueSummary:
+        return await _queue_summary(self, limit=limit, timeout=timeout)
 
     # ── NOTIFY hook ────────────────────────────────────────────────────
 

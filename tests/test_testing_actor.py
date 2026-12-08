@@ -123,6 +123,18 @@ async def test_fake_backend_count_pending_jobs_returns_empty_dict() -> None:
     assert await backend.count_pending_jobs(["actor_a"]) == {}
 
 
+async def test_fake_backend_queue_summary_returns_empty_fleet() -> None:
+    backend = FakeBackend()
+    summary = await backend.queue_summary()
+    assert summary.pending_jobs == 0
+    assert summary.scheduled_jobs == 0
+    assert summary.running_jobs == 0
+    assert summary.oldest_due_age_seconds is None
+    assert summary.expired_lease_jobs == 0
+    assert summary.queues == ()
+    assert summary.truncated is False
+
+
 async def test_fake_backend_mark_succeeded_records_call_and_returns_true() -> None:
     backend = FakeBackend()
     job_id = new_job_id()

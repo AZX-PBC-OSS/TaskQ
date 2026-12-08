@@ -290,6 +290,12 @@ class SqlTemplates:
     count_pending_children_by_queue: str
     list_actor_max_pending: str
     list_actor_queues: str
+    # The bounded live-queue operational read (Backend.queue_summary).
+    # Two statements inside one REPEATABLE READ READ ONLY transaction: the
+    # paused-first per-queue page, and the fleet totals plus due-age and
+    # expired-lease scalars. No statement can reach a terminal jobs row.
+    queue_summary_queues: str
+    queue_summary_totals: str
 
     # ── Admin operations ───────────────────────────────────────────
     retry_job: str
@@ -2386,6 +2392,102 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
             # whole table at most once per TTL window per process.
             list_actor_max_pending=f'SELECT actor, max_pending FROM "{s}".actor_config',
             list_actor_queues=f'SELECT actor, queue FROM "{s}".actor_config',
+            # ── the queue-summary operational read ─────────────────────
+            # Per-queue live depth, merged with every configured queue row
+            # (a paused or capped queue with no backlog must still appear)
+            # and capped at $1 = limit + 1 so the caller learns truncation
+            # without materialising an unbounded queue list. Each UNION ALL
+            # leg repeats one live status's predicate, so it walks only that
+            # status's index range (jobs_dispatch_idx serves the pending leg;
+            # the scheduled and running legs take the cheapest index over
+            # their status range). Terminal rows are never read. C collation
+            # makes the queue tie-break match Python's codepoint ordering on
+            # every database, including numeric ICU locales.
+            queue_summary_queues=f"""\
+WITH per_queue AS (
+    SELECT queue,
+           sum(pending)::int AS pending,
+           sum(scheduled)::int AS scheduled,
+           sum(running)::int AS running
+    FROM (
+        SELECT queue, count(*)::int AS pending, 0::int AS scheduled, 0::int AS running
+        FROM "{s}".jobs WHERE status = 'pending' GROUP BY queue
+        UNION ALL
+        SELECT queue, 0::int, count(*)::int, 0::int
+        FROM "{s}".jobs WHERE status = 'scheduled' GROUP BY queue
+        UNION ALL
+        SELECT queue, 0::int, 0::int, count(*)::int
+        FROM "{s}".jobs WHERE status = 'running' GROUP BY queue
+    ) legs
+    GROUP BY queue
+),
+configured AS (
+    SELECT name AS queue, (paused_at IS NOT NULL) AS paused, max_concurrent
+    FROM "{s}".queues
+),
+merged AS (
+    SELECT coalesce(p.queue, c.queue) AS queue,
+           coalesce(p.pending, 0)::int AS pending,
+           coalesce(p.scheduled, 0)::int AS scheduled,
+           coalesce(p.running, 0)::int AS running,
+           coalesce(c.paused, false) AS paused,
+           c.max_concurrent
+    FROM per_queue p
+    FULL OUTER JOIN configured c ON c.queue = p.queue
+)
+SELECT queue, pending, scheduled, running, paused, max_concurrent
+FROM merged
+ORDER BY paused DESC, queue COLLATE "C" ASC
+LIMIT $1""",
+            # Fleet totals plus the two clock-sensitive scalars, all from
+            # one statement_timestamp() inside the same snapshot. The due
+            # age is an index range over jobs_scheduled_wake_idx
+            # (scheduled_at <= now) and the expired count is an index range
+            # over jobs_running_lock_expires_idx (lock_expires_at < now), so
+            # neither is a post-scan FILTER over the live statuses, and no
+            # terminal row is touched. A missing scheduled row leaves the
+            # age NULL, which the caller maps to None.
+            queue_summary_totals=f"""\
+WITH clock AS (
+    SELECT statement_timestamp() AS ts
+),
+legs AS (
+    SELECT count(*)::int AS pending, 0::int AS scheduled, 0::int AS running
+    FROM "{s}".jobs WHERE status = 'pending'
+    UNION ALL
+    SELECT 0::int, count(*)::int, 0::int
+    FROM "{s}".jobs WHERE status = 'scheduled'
+    UNION ALL
+    SELECT 0::int, 0::int, count(*)::int
+    FROM "{s}".jobs WHERE status = 'running'
+),
+totals AS (
+    SELECT sum(pending)::int AS pending_jobs,
+           sum(scheduled)::int AS scheduled_jobs,
+           sum(running)::int AS running_jobs
+    FROM legs
+),
+due AS (
+    SELECT (SELECT ts FROM clock) - min(scheduled_at) AS oldest_due
+    FROM "{s}".jobs
+    WHERE status = 'scheduled'
+      AND scheduled_at <= (SELECT ts FROM clock)
+),
+expired AS (
+    SELECT count(*)::int AS expired_lease_jobs
+    FROM "{s}".jobs
+    WHERE status = 'running'
+      AND lock_expires_at < (SELECT ts FROM clock)
+)
+SELECT (SELECT ts FROM clock) AS captured_at,
+       t.pending_jobs,
+       t.scheduled_jobs,
+       t.running_jobs,
+       extract(epoch FROM d.oldest_due)::float8 AS oldest_due_age_seconds,
+       e.expired_lease_jobs
+FROM totals t
+CROSS JOIN due d
+CROSS JOIN expired e""",
             # ── Admin operations ───────────────────────────────────────
             # Monotonic attempt: admin-retry must leave the attempt counter at
             # its spent value and raise the ceiling instead. Resetting to 0

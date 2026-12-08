@@ -54,6 +54,7 @@ _ROW_TYPE_NAMES = (
     "_ArchivedJobRow",
     "DeadLetterEntry",
     "DeadLetterPage",
+    "QueueSummary",
 )
 
 #: Seams pinned by a named behavioural test. Each entry: method name ->
@@ -162,6 +163,11 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
         "test_mark_succeeded_does_not_store_caller_result_by_reference",
         True,
     ),
+    "queue_summary": (
+        "tests.test_in_memory_read_isolation",
+        "test_queue_summary_result_is_immutable_and_isolated",
+        True,
+    ),
     "mark_snoozed": (
         "tests.test_json_non_str_keys",
         "test_in_memory_snooze_metadata_update_stores_pg_jsonb_round_trip_values",
@@ -259,6 +265,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",
+    "set_queue_max_concurrent": "returns None; scalar arguments",
     "set_queue_paused": "returns None; scalar arguments",
     "paused_queues": (
         "returns a fresh set of queue names derived from the pause set - "

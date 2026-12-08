@@ -33,11 +33,14 @@ from taskq.backend._protocol import (
     JobFilter,
     JobId,
     JobRow,
+    QueueDepthSummary,
+    QueueSummary,
     ScheduleRecord,
     normalize_event_job_id_filter,
     normalize_event_string_filter,
     validate_event_poll_bounds,
     validate_event_visibility_delay,
+    validate_queue_summary_bounds,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import DEFAULT_EVENT_POLL_LIMIT, DEFAULT_RECLAIM_POLL_LIMIT
@@ -60,6 +63,7 @@ __all__ = [
     "_poll_job_events",
     "_poll_reclaim_events",
     "_post_sweep_result_view",
+    "_queue_summary",
     "_read_copy",
     "_schedule_read_copy",
 ]
@@ -275,6 +279,73 @@ async def _get_actor_queues(self: "InMemoryBackend") -> dict[str, str]:
     queue assignment, so the in-memory enqueue path exercises the same
     unserved-queue note the PG path signals."""
     return {actor: cfg.queue for actor, cfg in self._actor_configs_meta.items()}
+
+
+async def _queue_summary(
+    self: "InMemoryBackend",
+    *,
+    limit: int = 200,
+    timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+) -> QueueSummary:
+    """The twin of ``Backend.queue_summary`` over the in-memory stores.
+
+    The same live-status set, the same due/expiry predicates against this
+    backend's clock, and the same paused-first ordering and ``limit``
+    truncation as the SQL: ``paused DESC, queue ASC``. Terminal rows do
+    not contribute to any count or queue row; this simple test twin scans
+    its job store linearly rather than maintaining PostgreSQL-style indexes.
+    ``timeout`` is validated and ignored: no network round trip exists to
+    bound.
+    """
+    validate_queue_summary_bounds(limit=limit, timeout=timeout)
+    now = self._clock.now()
+    pending_jobs = 0
+    scheduled_jobs = 0
+    running_jobs = 0
+    expired_lease_jobs = 0
+    oldest_due: datetime | None = None
+    per_queue: dict[str, list[int]] = {}
+    for row in self._jobs.values():  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; _jobs is this backend's own store.
+        if row.status == "pending":
+            pending_jobs += 1
+            per_queue.setdefault(row.queue, [0, 0, 0])[0] += 1
+        elif row.status == "scheduled":
+            scheduled_jobs += 1
+            per_queue.setdefault(row.queue, [0, 0, 0])[1] += 1
+            if row.scheduled_at <= now and (oldest_due is None or row.scheduled_at < oldest_due):
+                oldest_due = row.scheduled_at
+        elif row.status == "running":
+            running_jobs += 1
+            per_queue.setdefault(row.queue, [0, 0, 0])[2] += 1
+            if row.lock_expires_at is not None and row.lock_expires_at < now:
+                expired_lease_jobs += 1
+
+    paused_queues = self._paused_queues  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the pause set is this backend's own state.
+    queues = set(per_queue) | set(self._configured_queues)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the configured-queue set mirrors the `queues` table rows.
+    ordered = sorted(queues, key=lambda queue: (queue not in paused_queues, queue))
+    rows: list[QueueDepthSummary] = []
+    for queue in ordered[:limit]:
+        pending, scheduled, running = per_queue.get(queue, (0, 0, 0))
+        rows.append(
+            QueueDepthSummary(
+                queue=queue,
+                pending=pending,
+                scheduled=scheduled,
+                running=running,
+                paused=queue in paused_queues,
+                max_concurrent=self._queue_max_concurrent.get(queue),  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; configured caps.
+            )
+        )
+    return QueueSummary(
+        captured_at=now,
+        pending_jobs=pending_jobs,
+        scheduled_jobs=scheduled_jobs,
+        running_jobs=running_jobs,
+        oldest_due_age_seconds=(None if oldest_due is None else (now - oldest_due).total_seconds()),
+        expired_lease_jobs=expired_lease_jobs,
+        queues=tuple(rows),
+        truncated=len(ordered) > limit,
+    )
 
 
 async def _get_attempts(self: "InMemoryBackend", job_id: JobId) -> list[AttemptRow]:

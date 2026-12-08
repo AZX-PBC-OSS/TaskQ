@@ -23,6 +23,7 @@ from taskq.backend._protocol import (
     EventRow,
     JobFilter,
     JobRow,
+    QueueSummary,
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
     SnoozeOutcome,
@@ -406,6 +407,24 @@ class FakeBackend:
 
     async def get_actor_max_pending(self) -> dict[str, int | None]:
         return {}
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> QueueSummary:
+        """The empty-fleet snapshot: the fake holds no jobs."""
+        return QueueSummary(
+            captured_at=datetime.now(UTC),
+            pending_jobs=0,
+            scheduled_jobs=0,
+            running_jobs=0,
+            oldest_due_age_seconds=None,
+            expired_lease_jobs=0,
+            queues=(),
+            truncated=False,
+        )
 
     async def enqueue_batch(
         self,

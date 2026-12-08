@@ -11,6 +11,7 @@ creating a circular dependency through the re-export boundary in
 """
 
 import asyncio
+import math
 import re
 import warnings
 from collections.abc import Collection, Container, Iterable, Mapping, Sequence
@@ -106,8 +107,10 @@ __all__ = [
     "JobSortField",
     "JobStatus",
     "LongRunningJobEventsWriter",
+    "QueueDepthSummary",
     "QueueMode",
     "QueueName",
+    "QueueSummary",
     "RateLimitBackend",
     "RetryKind",
     "ScheduleConvergenceResult",
@@ -131,6 +134,7 @@ __all__ = [
     "validate_dst_strategy",
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
+    "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
     "validate_snooze_outcome",
     "validate_timezone",
@@ -248,6 +252,10 @@ __all__ = [
 #     (EventKind = str) in the same change: a reader written against the old
 #     annotation is not misled, it simply knows less about the column than
 #     the column allows.
+#     queue_summary added (required), the bounded live-queue operational
+#     read. A pre-v3 implementation lacks the method, so a caller raises
+#     AttributeError (loud, not silent) instead of receiving a fabricated
+#     empty snapshot, so it folds into the unreleased v3.
 #     dispatch_budgeted added (required), the per-queue reserved-slot and
 #     elastic-weight dispatch seam. It carries two obligations alongside the
 #     shared scheduler contract: every claimed row must project
@@ -1436,6 +1444,27 @@ def validate_event_poll_bounds(
     return validate_event_visibility_delay(visibility_delay)
 
 
+def validate_queue_summary_bounds(*, limit: int, timeout: float) -> None:
+    """Validate one ``queue_summary`` request before either backend reads.
+
+    Shared by both backends so a bad request is refused identically before
+    Postgres checks out a connection. ``limit`` bounds the response's queue
+    list; ``timeout`` bounds each statement server-side, so a non-finite,
+    zero, or negative value would disable the bound. ``bool`` is rejected
+    explicitly on both: ``True`` is an ``int`` in Python, and a caller who
+    passed a flag by mistake must not silently receive ``limit=1`` or a
+    1-second timeout.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a bool or non-int; the annotation cannot enforce the Python boundary this guard exists for.
+        raise ValueError(f"limit must be an int, got {limit!r}")
+    if limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a bool or non-number; the annotation cannot enforce the Python boundary this guard exists for.
+        raise ValueError(f"timeout must be a number of seconds, got {timeout!r}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number of seconds, got {timeout!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class LongRunningJobEventsWriter:
     """A transaction holding a lock on ``job_events`` for longer than an
@@ -2078,6 +2107,49 @@ class JobPage:
 
 
 @dataclass(frozen=True, slots=True)
+class QueueDepthSummary:
+    """Live depth of one queue in a :class:`QueueSummary`.
+
+    ``pending``/``scheduled``/``running`` count only the three live
+    statuses; terminal history is excluded. ``paused`` and
+    ``max_concurrent`` are the queue's stored configuration, with
+    ``max_concurrent`` ``None`` when the queue is uncapped or has no
+    ``queues`` row.
+    """
+
+    queue: str
+    pending: int
+    scheduled: int
+    running: int
+    paused: bool
+    max_concurrent: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueueSummary:
+    """Bounded operational snapshot of every live queue.
+
+    ``pending_jobs``/``scheduled_jobs``/``running_jobs`` are fleet totals;
+    ``queues`` carries at most the requested ``limit`` per-queue rows,
+    paused queues first and then by queue name, with ``truncated`` true
+    when more queues exist than were returned. ``oldest_due_age_seconds``
+    is the age of the oldest scheduled job that is already due, ``None``
+    when no scheduled job is due. ``expired_lease_jobs`` counts running
+    jobs whose lease has elapsed. All five values are captured from one
+    consistent snapshot.
+    """
+
+    captured_at: datetime
+    pending_jobs: int
+    scheduled_jobs: int
+    running_jobs: int
+    oldest_due_age_seconds: float | None
+    expired_lease_jobs: int
+    queues: tuple[QueueDepthSummary, ...]
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class BatchRow:
     """Read-model of a ``taskq.batches`` row.
 
@@ -2287,13 +2359,14 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    60 async methods plus five sync methods (``subscribe_wake``,
+    61 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (67 public members) covering enqueue,
+    two class-level capability flags (68 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
-    schedule CRUD, batch operations, the event cursor, and the dead-letter queue.
+    schedule CRUD, batch operations, the event cursor, the dead-letter queue,
+    and the bounded live-queue operational read.
     Method order grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
@@ -3355,6 +3428,30 @@ class Backend(Protocol):
         ``actor_config`` join: one small whole-table read, consumed
         through a TTL-bounded cache so the hot path pays no per-enqueue
         query.
+        """
+        ...
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog.
+
+        One consistent read (a ``REPEATABLE READ READ ONLY`` transaction
+        on Postgres) answers: per-status fleet totals, the age of the
+        oldest due scheduled job, expired running leases, and up to
+        *limit* per-queue depth rows ordered paused-first then by queue
+        name, with *truncated* set when more queues exist than were
+        returned.
+
+        Cost is bounded by the live backlog and never by terminal history:
+        every count and predicate is index-served over the live statuses, and
+        no terminal ``jobs`` row or ``job_attempts`` row is read. *timeout*
+        seconds bounds each server-side statement. :class:`ValueError` is
+        raised eagerly for a non-positive or non-finite *timeout* and a
+        non-positive *limit* before a connection is acquired.
         """
         ...
 

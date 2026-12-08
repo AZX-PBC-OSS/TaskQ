@@ -1,15 +1,16 @@
 """Read-only query operations for PostgresBackend.
 
-``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, and the
+``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, the
 ``job_events`` cursor reads (``get_events``, ``poll_reclaim_events``,
-``poll_job_events``, ``latest_event_id``) live here as module-level
-functions taking ``(pool, sql: SqlTemplates, ...)`` parameters.
+``poll_job_events``, ``latest_event_id``), and the bounded
+``queue_summary`` operational read live here as module-level functions
+taking ``(pool, sql: SqlTemplates, ...)`` parameters.
 """
 
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
 from taskq.backend._cursor import ordering_for
@@ -22,10 +23,13 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    QueueDepthSummary,
+    QueueSummary,
     normalize_event_job_id_filter,
     normalize_event_string_filter,
     validate_event_poll_bounds,
     validate_event_visibility_delay,
+    validate_queue_summary_bounds,
 )
 from taskq.backend._records import (
     _job_row_from_record,
@@ -61,6 +65,7 @@ __all__ = [
     "_list_jobs",
     "_poll_job_events",
     "_poll_reclaim_events",
+    "_queue_summary",
 ]
 
 
@@ -232,6 +237,84 @@ async def _get_actor_queues(
     async with _bounded_checkout(pool, "get_actor_queues") as conn:
         records = await conn.fetch(sql.list_actor_queues)
     return {str(rec["actor"]): str(rec["queue"]) for rec in records}
+
+
+_QUEUE_SUMMARY_MAX_STATEMENT_TIMEOUT_MS: Final[int] = 2_147_483_647
+"""PostgreSQL's ``statement_timeout`` GUC is int4 milliseconds."""
+
+
+def _queue_summary_statement_timeout_ms(timeout: float) -> int:
+    """Convert the caller's seconds to a positive int4 millisecond bound.
+
+    Sub-millisecond requests floor to 1ms rather than disabling the bound,
+    and an absurdly large request clamps to the GUC's own ceiling instead of
+    failing the bind with a number the server cannot represent.
+    """
+    if timeout >= _QUEUE_SUMMARY_MAX_STATEMENT_TIMEOUT_MS / 1000:
+        return _QUEUE_SUMMARY_MAX_STATEMENT_TIMEOUT_MS
+    return max(1, int(timeout * 1000))
+
+
+async def _queue_summary(
+    pool: CheckoutPool,
+    sql: SqlTemplates,
+    *,
+    limit: int,
+    timeout: float,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes SET LOCAL statement_timeout inside the transaction, the server-side bound an enclosing asyncio.timeout() cannot provide.
+) -> QueueSummary:
+    """Bounded live-queue snapshot (see ``Backend.queue_summary``).
+
+    One ``REPEATABLE READ READ ONLY`` transaction gives every value the same
+    snapshot: the paused-first queue page is capped at ``limit + 1`` so the
+    caller learns truncation without materialising an unbounded queue list,
+    and the totals/due-age/expired-lease statement shares that snapshot. The
+    server-side ``statement_timeout`` bounds each statement. No statement
+    reads terminal ``jobs`` rows or ``job_attempts``.
+    """
+    validate_queue_summary_bounds(limit=limit, timeout=timeout)
+    probe_limit = limit + 1
+    statement_timeout_ms = _queue_summary_statement_timeout_ms(timeout)
+    async with _bounded_checkout(pool, "queue_summary") as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            # set_config binds; SET LOCAL cannot. This read's contract is a
+            # bounded walk of the live indexes, so pin the planner to it:
+            # force_custom_plan replans against the table's CURRENT shape (a
+            # generic plan cached while the table was small can keep a history
+            # scan after terminal history grows), and enable_seqscan=off stops
+            # a stats skew from turning the read into a full `jobs` scan. Both
+            # are transaction-local and reset with the transaction.
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true), "
+                "set_config('plan_cache_mode', 'force_custom_plan', true), "
+                "set_config('enable_seqscan', 'off', true)",
+                f"{statement_timeout_ms}ms",
+            )
+            queue_records = await conn.fetch(sql.queue_summary_queues, probe_limit)
+            totals = await conn.fetchrow(sql.queue_summary_totals)
+    assert totals is not None  # the clock CTE always contributes one row
+    oldest_due_age = totals["oldest_due_age_seconds"]
+    return QueueSummary(
+        captured_at=totals["captured_at"],
+        pending_jobs=int(totals["pending_jobs"]),
+        scheduled_jobs=int(totals["scheduled_jobs"]),
+        running_jobs=int(totals["running_jobs"]),
+        oldest_due_age_seconds=(None if oldest_due_age is None else float(oldest_due_age)),
+        expired_lease_jobs=int(totals["expired_lease_jobs"]),
+        queues=tuple(
+            QueueDepthSummary(
+                queue=str(rec["queue"]),
+                pending=int(rec["pending"]),
+                scheduled=int(rec["scheduled"]),
+                running=int(rec["running"]),
+                paused=bool(rec["paused"]),
+                max_concurrent=(
+                    None if rec["max_concurrent"] is None else int(rec["max_concurrent"])
+                ),
+            )
+            for rec in queue_records[:limit]
+        ),
+        truncated=len(queue_records) > limit,
+    )
 
 
 async def _get_attempts(

@@ -124,6 +124,24 @@ async def test_unique_for_dedup_returned_row_does_not_alias_storage() -> None:
     assert "injected" not in await _stored_payload(backend, first.id)
 
 
+async def test_queue_summary_result_is_immutable_and_isolated() -> None:
+    backend = _make_backend()
+    await backend.enqueue(_args(queue="alpha"))
+
+    summary = await backend.queue_summary()
+    assert isinstance(summary.queues, tuple)
+    assert summary.queues[0].queue == "alpha"
+    assert summary.queues[0].pending == 1
+
+    with pytest.raises(FrozenInstanceError):
+        summary.pending_jobs = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    with pytest.raises(FrozenInstanceError):
+        summary.queues[0].pending = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    again = await backend.queue_summary()
+    assert again is not summary
+    assert again.queues[0].pending == 1
+
+
 async def test_list_jobs_rows_do_not_alias_storage() -> None:
     backend = _make_backend()
     row = await backend.enqueue(_args())

@@ -98,7 +98,7 @@ from taskq.exceptions import (
     PayloadValidationError,
     SchemaNotMigratedError,
 )
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
+from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult, QueueSummary
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1741,6 +1741,33 @@ class JobsClient:
                 parent_id=parent_id if parent_id is not None else current_parent_id(),
                 read_timeout=DEFAULT_CAPACITY_READ_TIMEOUT,
             )
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog.
+
+        A read-only typed read (the reader-method precedent of
+        :meth:`get_row` / :meth:`list`): per-status fleet totals, the age of
+        the oldest due scheduled job, expired running leases, and up to
+        *limit* per-queue depth rows ordered paused-first then by queue
+        name. ``truncated`` reports whether more queues exist than were
+        returned.
+
+        Cost is bounded by the live backlog, never by terminal history: the
+        Postgres backend's counts and predicates are index-served over the
+        pending/scheduled/running statuses inside one ``REPEATABLE READ READ
+        ONLY`` transaction, and the in-memory backend uses the same
+        live-status set. ``timeout``
+        seconds bounds each server-side statement; an invalid ``limit`` or
+        ``timeout`` raises :class:`ValueError` before a connection is
+        acquired.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.queue_summary(limit=limit, timeout=timeout)
 
     async def list(self, filter: JobFilter) -> JobPage:
         """List jobs matching *filter*, returning a :class:`JobPage`.
