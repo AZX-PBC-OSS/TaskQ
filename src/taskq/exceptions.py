@@ -1321,7 +1321,8 @@ class PgCapabilityProbeError(TaskQError):
         super().__init__(
             f"The PostgreSQL capability probe could not read a server version: "
             f"{query!r} returned {answer!r} ({type(answer).__name__}), expected an "
-            "integer server_version_num. Check that TASKQ_PG_DSN reaches a "
+            "integer server_version_num. Check that your Postgres DSN "
+            "(TASKQ_PG_DSN / TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED) reaches a "
             "PostgreSQL server (or a pooler in front of one) and retry."
         )
 

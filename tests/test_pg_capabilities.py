@@ -102,8 +102,12 @@ async def test_probe_falls_back_to_sql_when_metadata_is_missing_or_malformed() -
     assert missing.sql_calls == 1
 
     bad_sql = _FakeConn(None, sql_answer="not-an-int")
-    with pytest.raises(PgCapabilityProbeError):
+    with pytest.raises(PgCapabilityProbeError) as exc_info:
         await probe_pg_capabilities(bad_sql)
+    message = str(exc_info.value)
+    assert "TASKQ_PG_DSN" in message
+    assert "TASKQ_PG_DSN_DIRECT" in message
+    assert "TASKQ_PG_DSN_POOLED" in message
 
 
 def test_conn_supports_on_conflict_do_select_reads_metadata_safely() -> None:

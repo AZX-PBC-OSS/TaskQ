@@ -52,8 +52,8 @@ from taskq._cli_common import (
     cli_client,
     cli_direct_dsn,
     cli_pg_connection,
-    cli_pg_dsn,
     cli_pg_provider,
+    cli_pg_target,
     duration_flag,
     format_max_attempts,
     load_cli_settings,
@@ -751,15 +751,16 @@ def worker(
         raise typer.Exit(code=1) from None
     except InvalidPasswordError as e:
         # The default DSN points at localhost:5432 (quick-start.md); a
-        # worker that forgot TASKQ_PG_DSN on a machine where something
-        # else (or nothing) listens there crashes with asyncpg's
+        # worker that forgot its Postgres DSN env var on a machine where
+        # something else (or nothing) listens there crashes with asyncpg's
         # "password authentication failed" — which teaches "wrong
-        # password", not "wrong server". Name the resolved DSN (password
-        # redacted) and the env var that fixes it.
+        # password", not "wrong server". Name the resolved DSN(s) (password
+        # redacted) and the env vars that control them.
         typer.echo(
             f"{e}\nThe worker connected to the resolved DSN: {_redacted_dsn(settings)}."
-            " If that host/port is not your TaskQ database, set TASKQ_PG_DSN"
-            " (default postgresql://taskq:taskq@localhost:5432/taskq).",
+            " If that host/port is not your TaskQ database, check"
+            " TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED (or TASKQ_PG_DSN,"
+            " default postgresql://taskq:taskq@localhost:5432/taskq).",
             err=True,
         )
         raise typer.Exit(code=1) from None
@@ -1969,8 +1970,8 @@ async def _health_request(settings: WorkerSettings, path: str) -> int:
 
 @health_app.command("live")
 def health_live() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/live"))
@@ -1979,8 +1980,8 @@ def health_live() -> None:
 
 @health_app.command("ready")
 def health_ready() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/ready"))
@@ -1989,8 +1990,8 @@ def health_ready() -> None:
 
 @health_app.command("metrics")
 def health_metrics() -> None:
-    settings = WorkerSettings.load_with_overrides(
-        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    settings = load_cli_settings(
+        WorkerSettings, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
     )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/metrics"))
@@ -2221,7 +2222,9 @@ async def _apply_pre_phase_migrations(
         raise typer.Exit(code=1) from None
 
 
-async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
+async def _probe_pg_floor(
+    pool: asyncpg.Pool, settings: TaskQSettings, *, direct_role: bool = True
+) -> None:
     """Refuse a below-floor server for a CLI-owned pool.
 
     The admin UI's and the flows commands' statements both assume PG 18+ SQL,
@@ -2238,7 +2241,7 @@ async def _probe_pg_floor(pool: asyncpg.Pool, settings: TaskQSettings) -> None:
         async with _bounded_checkout(pool, "pg-capabilities") as conn:
             require_supported_pg(
                 await probe_pg_capabilities(
-                    conn, prefer_sql=role_reaches_pooler(settings, direct_role=True)
+                    conn, prefer_sql=role_reaches_pooler(settings, direct_role=direct_role)
                 )
             )
 
@@ -4432,7 +4435,10 @@ def _parse_run_id(run_id: str) -> UUID:
 
 @contextlib.asynccontextmanager
 async def _flows_pool(
-    settings: TaskQSettings, *, pg_provider_ref: str | None = None
+    settings: TaskQSettings,
+    *,
+    pg_provider_ref: str | None = None,
+    allow_pooled_fallback: bool = False,
 ) -> AsyncGenerator[asyncpg.Pool, None]:
     """A short-lived pool for one flows command (the job write path's
     lifecycle convention — the engine's operators are pool-shaped).
@@ -4456,6 +4462,11 @@ async def _flows_pool(
     inside the factory, before asyncpg sees the DSN, so its open is bounded by
     ``pg_connect_timeout`` — the same budget the TCP/TLS handshake gets.
 
+    *allow_pooled_fallback* permits read-only flow commands (``flows holds``)
+    to fall back to ``resolved_pg_dsn_pooled`` with pooler-safe statement
+    cache and capability-probe settings in pooled-only deployments; session-
+    or mutation-scoped flow commands keep the default strict-direct routing.
+
     Teardown is LIFO on the calling loop: the pool closes first (registered
     after the provider, before the floor probe), the provider last. The
     :class:`~contextlib.AsyncExitStack` is what holds that order on all four
@@ -4463,14 +4474,14 @@ async def _flows_pool(
     ``typer.Exit`` refusal, and cancellation.
     """
     _flows_guard(settings)
-    dsn = cli_direct_dsn(settings)
-    stmt_kwargs = statement_cache_kwargs(settings, direct_role=True)
+    dsn, used_direct = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
+    stmt_kwargs = statement_cache_kwargs(settings, direct_role=used_direct)
     # Same per-connection setup on both arms: the fork guard's connection class
     # and this hook are what make the pool a TaskQ pool, not a bare asyncpg one.
     per_connection_init = pool_connection_init(
         label="flows",
         keepalive=settings.pg_tcp_keepalive,
-        pooler=role_reaches_pooler(settings, direct_role=True),
+        pooler=role_reaches_pooler(settings, direct_role=used_direct),
         probe_timeout=settings.pg_connect_timeout,
     )
     provider = cli_pg_provider(settings, pg_provider_ref)
@@ -4523,7 +4534,7 @@ async def _flows_pool(
         # command body both run inside this scope, and the pool is down before
         # the provider is released.
         stack.push_async_callback(close_pool_bounded, pool, "flows", CLOSE_TIMEOUT_SECS)
-        await _probe_pg_floor(pool, settings)
+        await _probe_pg_floor(pool, settings, direct_role=used_direct)
         yield pool
 
 
@@ -4849,6 +4860,7 @@ async def _flows_list(
     )
     from taskq.workflows._sql_status import absorbed_projection, ordinary_member_predicate
 
+    _flows_guard(settings)
     # The projection's EXISTS carries the schema token; render it once here
     # (the surrounding statement's other braces are f-string fields).
     absorbed_sql = absorbed_projection("n").format(schema=settings.schema_name)
@@ -4860,9 +4872,9 @@ async def _flows_list(
 
     async with cli_pg_connection(
         settings,
-        dsn=_dsn_of(settings),
         pg_provider_ref=pg_provider_ref,
         close_label="flows-list",
+        allow_pooled_fallback=True,
     ) as conn:
         try:
             rows = await conn.fetch(
@@ -4961,13 +4973,6 @@ async def _flows_list(
         typer.echo(line)
 
 
-def _dsn_of(settings: TaskQSettings) -> str:
-    """The read verbs' DSN, after the schema guard (the job-show
-    convention)."""
-    _flows_guard(settings)
-    return cli_pg_dsn(settings, allow_pooled_fallback=True)
-
-
 @flows_app.command("status")
 def flows_status(
     run_id: Annotated[str, typer.Argument(help="The workflow run's id (UUID).")],
@@ -5006,9 +5011,9 @@ async def _flows_status(
     wsql = WorkflowSql.build(settings.schema_name)
     async with cli_pg_connection(
         settings,
-        dsn=_dsn_of(settings),
         pg_provider_ref=pg_provider_ref,
         close_label="flows-status",
+        allow_pooled_fallback=True,
     ) as conn:
         root = await conn.fetchrow(
             f"SELECT status, actor, metadata->>'workflow' AS workflow, "  # noqa: S608  # Why: schema identifier-validated above.
@@ -5202,7 +5207,11 @@ def flows_holds(
     )
 
     async def run() -> None:
-        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
+        async with _flows_pool(
+            settings,
+            pg_provider_ref=pg_credential_provider,
+            allow_pooled_fallback=True,
+        ) as pool:
             try:
                 holds = await HitlClient(pool, schema=settings.schema_name).list(str(parsed))
             except asyncpg.exceptions.UndefinedTableError:

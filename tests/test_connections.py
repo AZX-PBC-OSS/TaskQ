@@ -1833,3 +1833,69 @@ def test_taskq_settings_pooler_topology_and_statement_cache_across_split_modes()
                 "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
             }
         )
+
+
+@pytest.mark.parametrize("use_provider", [False, True], ids=["static_dsn", "provider_backed"])
+async def test_cli_pg_connection_forwards_role_correct_statement_cache_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    use_provider: bool,
+) -> None:
+    """Dedicated CLI connections disable the statement cache on pooled fallback
+    under a naive transaction pooler and keep it enabled on a split direct role."""
+    from taskq._cli_common import cli_pg_connection
+    from taskq.auth import PgCredential
+
+    class _Provider:
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(password="tok")
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake_connect(*args: Any, **kwargs: Any) -> _Conn:
+        target = args[0] if args else kwargs["dsn"]
+        calls.append({"target": target, **kwargs})
+        return _Conn()
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+    if use_provider:
+        monkeypatch.setattr(
+            "taskq._cli_common.cli_pg_provider",
+            lambda _settings, _ref: _Provider(),
+        )
+
+    pooled_only = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+    async with cli_pg_connection(
+        pooled_only, close_label="pooled-fallback", allow_pooled_fallback=True
+    ):
+        pass
+
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/db",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@bouncer:6432/db",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+    async with cli_pg_connection(split, close_label="split-direct", allow_pooled_fallback=True):
+        pass
+
+    assert len(calls) == 2
+    assert "bouncer:6432" in calls[0]["target"]
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+
+    assert "direct:5432" in calls[1]["target"]
+    assert calls[1]["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
+    assert calls[1]["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME

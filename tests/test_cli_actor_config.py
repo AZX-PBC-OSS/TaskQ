@@ -470,3 +470,96 @@ def test_queue_migrate_is_the_same_move_named_by_to(
     assert captured["move"]["actor"] == "diff_actor"
     assert captured["move"]["new_queue"] == "q2"
     assert "Moved actor 'diff_actor': 'critical' -> 'q2'" in plain_cli_output(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["actor-config", "list"],
+        ["actor-config", "get", "diff_actor"],
+        ["actor-config", "set", "diff_actor", "--max-concurrent", "4"],
+        ["actor-config", "deregister", "diff_actor"],
+        ["actor-config", "move-queue", "diff_actor", "billing"],
+        ["actor-config", "diff", "--actors", _REGISTRY_PATH],
+    ],
+    ids=[
+        "actor_config_list",
+        "actor_config_get",
+        "actor_config_set",
+        "actor_config_deregister",
+        "actor_config_move_queue",
+        "actor_config_diff",
+    ],
+)
+def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """Every ``actor-config`` verb falls back to TASKQ_PG_DSN_POOLED with
+    pooler-safe statement cache kwargs when direct/base DSNs are unset."""
+    from types import SimpleNamespace
+
+    calls: list[dict[str, Any]] = []
+    matching_row = ActorConfigRow(
+        actor="diff_actor",
+        max_concurrent=4,
+        max_pending=100,
+        queue="critical",
+        result_ttl=None,
+        metadata={},
+        updated_at="2026-01-01 00:00:00+00",
+    )
+
+    class _Conn:
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(dsn: str, **kwargs: Any) -> _Conn:
+        calls.append({"dsn": dsn, **kwargs})
+        return _Conn()
+
+    async def _fake_list(*_args: Any, **_kwargs: Any) -> list[ActorConfigRow]:
+        return [matching_row]
+
+    async def _fake_get(*_args: Any, **_kwargs: Any) -> ActorConfigRow:
+        return matching_row
+
+    async def _fake_set(*_args: Any, **_kwargs: Any) -> ActorConfigRow:
+        return matching_row
+
+    async def _fake_deregister(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(
+            actor="diff_actor",
+            actor_config_deleted=True,
+            queue="critical",
+            jobs_cancelled=0,
+            schedules_disabled=0,
+            terminal_jobs_remaining=0,
+            queue_purged=False,
+        )
+
+    async def _fake_move(*_args: Any, **_kwargs: Any) -> ActorQueueMoveResult:
+        return _MOVE_RESULT
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
+    monkeypatch.setattr("taskq.cli.list_actor_configs", _fake_list)
+    monkeypatch.setattr("taskq.cli.get_actor_config", _fake_get)
+    monkeypatch.setattr("taskq.cli.set_actor_config_capacity", _fake_set)
+    monkeypatch.setattr("taskq.cli.deregister_actor", _fake_deregister)
+    monkeypatch.setattr("taskq.cli.move_actor_queue", _fake_move)
+
+    pooled_dsn = "postgresql://u:p@pooler:6432/taskq"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", pooled_dsn)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, f"{argv}: stderr={result.stderr!r}"
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == pooled_dsn
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0

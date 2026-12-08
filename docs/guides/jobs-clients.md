@@ -153,7 +153,7 @@ from taskq import TaskQ
 from taskq.settings import TaskQSettings
 
 settings = TaskQSettings.load()
-async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
     ...  # tq is a JobsClient-compatible client
 ```
 
@@ -638,14 +638,14 @@ async def main() -> None:
     settings = TaskQSettings.load()
     schema = str(settings.schema_name)
 
-    conn = await asyncpg.connect(str(settings.pg_dsn))
+    conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
         await apply_pending_locked(conn=conn, schema=schema)
         await conn.execute(
             f'CREATE TABLE IF NOT EXISTS "{schema}".orders (order_id TEXT PRIMARY KEY)'
         )
 
-        async with TaskQ(dsn=str(settings.pg_dsn), schema=schema) as tq:
+        async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled), schema=schema) as tq:
             async with conn.transaction():
                 await conn.execute(
                     f'INSERT INTO "{schema}".orders (order_id) VALUES ($1)',
@@ -2299,13 +2299,13 @@ async def main() -> None:
     import asyncpg
     from taskq.migrate import apply_pending_locked
 
-    conn = await asyncpg.connect(str(settings.pg_dsn))
+    conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
         await apply_pending_locked(conn=conn, schema=str(settings.schema_name))
     finally:
         await conn.close()
 
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         try:
             handle = await tq.enqueue(
                 transcribe_audio,

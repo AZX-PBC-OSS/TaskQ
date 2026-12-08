@@ -789,6 +789,61 @@ def test_queues_depth_empty_table_says_nothing_to_report(
     assert "nothing to report" in plain_cli_output(result.output)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["job", "show", str(_JOB_ID)],
+        ["job", "events", str(_JOB_ID)],
+        ["job", "cancel-where", "--queue", "default", "--dry-run"],
+    ],
+    ids=["job_show", "job_events", "job_cancel_where_dry_run"],
+)
+def test_job_read_and_dry_run_verbs_dial_pooled_dsn_in_pooled_only_pod(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    """``job show``, ``job events``, and ``job cancel-where --dry-run`` fall
+    back to TASKQ_PG_DSN_POOLED with pooler-safe statement cache kwargs when
+    direct/base DSNs are unset."""
+    calls: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        async def fetchrow(self, sql: str, *_args: object) -> dict[str, Any]:
+            if "AS total" in sql:
+                return {"total": 1, "sample_ids": [_JOB_ID]}
+            return _show_row()
+
+        async def fetchval(self, _sql: str, *_args: object) -> int:
+            return 1
+
+        async def fetch(self, _sql: str, *_args: object) -> list[dict[str, Any]]:
+            return []
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_connect(dsn: str, **kwargs: Any) -> _FakeConn:
+        calls.append({"dsn": dsn, **kwargs})
+        return _FakeConn()
+
+    monkeypatch.setattr("taskq.cli.asyncpg.connect", _fake_connect)
+    pooled_dsn = "postgresql://u:p@pooler:6432/taskq"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", pooled_dsn)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    monkeypatch.setenv("TASKQ_PG_POOLER_PREPARED_STATEMENTS", "false")
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, f"{argv}: stderr={result.stderr!r}"
+    assert len(calls) == 1
+    assert calls[0]["dsn"] == pooled_dsn
+    assert calls[0]["statement_cache_size"] == 0
+    assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
 # ── Split-DSN resolution on real PostgreSQL for job cancel ─────────────
 
 

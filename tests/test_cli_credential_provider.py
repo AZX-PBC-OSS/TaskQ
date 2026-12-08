@@ -846,7 +846,8 @@ def test_worker_real_provider_flag_still_refuses_a_pinned_pool_floor(
     )
 
     assert result.exit_code == 1
-    assert "TASKQ_POOL_MIN_SIZE" in str(result.exception)
+    assert isinstance(result.exception, SystemExit)
+    assert "TASKQ_POOL_MIN_SIZE" in plain_cli_output(result.stderr)
     assert connections is None
 
 
@@ -2303,6 +2304,8 @@ def test_queues_read_opens_through_the_provider_and_closes_it_last(
     built = _patch_recording_resources(monkeypatch)
     monkeypatch.setattr("taskq.cli.list_queues", AsyncMock(return_value=[]))
     monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
     monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://app@db.example:5432/taskq?sslmode=require")
 
     result = runner.invoke(

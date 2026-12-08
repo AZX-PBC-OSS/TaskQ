@@ -11,11 +11,12 @@ overrides), subclass :class:`TaskQSettings` in the consuming application
 and pass that subclass instead.
 """
 
+import contextlib
 import logging
 import math
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
@@ -393,6 +394,18 @@ class _NoEnvFilesWarningFilter(logging.Filter):
         return not record.getMessage().startswith("No .env files found")
 
 
+@contextlib.contextmanager
+def _suppress_no_env_files_warning() -> Generator[None]:
+    """Install :class:`_NoEnvFilesWarningFilter` on the ``dotenvmodel`` logger."""
+    dotenv_logger = logging.getLogger("dotenvmodel")
+    no_env_files = _NoEnvFilesWarningFilter()
+    dotenv_logger.addFilter(no_env_files)
+    try:
+        yield
+    finally:
+        dotenv_logger.removeFilter(no_env_files)
+
+
 def _cascade_value(env_var_name: str, params: LoadParams, layer: DotenvLayer | None) -> str | None:
     """One variable's winner across the two value sources ``load()`` reads.
 
@@ -423,14 +436,15 @@ class TaskQSettings(DotEnvConfig):
 
     pg_dsn: PostgresDsn = Field(
         default=PostgresDsn("postgresql://taskq:taskq@localhost:5432/taskq"),
-        description="Direct (non-PgBouncer) DSN. LISTEN/NOTIFY and advisory locks need a session.",
+        description="TASKQ_PG_DSN. Base Postgres DSN used as the fallback for both "
+        "pg_dsn_direct and pg_dsn_pooled when role-specific DSNs are not set.",
     )
     pg_dsn_direct: PostgresDsn | None = Field(
         default=None,
         description="TASKQ_PG_DSN_DIRECT. Direct (non-PgBouncer) Postgres DSN for "
         "session-scoped roles: worker dispatcher_pool, heartbeat_pool, slot pool, "
         "notify_conn, and leader_conn, plus migrations, admin UI, doctor, and "
-        "workflow flows commands. Falls back to pg_dsn when unset (unless only "
+        "session-scoped workflow flows commands. Falls back to pg_dsn when unset (unless only "
         "TASKQ_PG_DSN_POOLED was configured without a base TASKQ_PG_DSN).",
     )
     pg_dsn_pooled: PostgresDsn | None = Field(
@@ -1091,10 +1105,7 @@ class TaskQSettings(DotEnvConfig):
         ``WorkerSettings.load`` inherits this override via MRO, so worker
         startup gets the same quiet load.
         """
-        dotenv_logger = logging.getLogger("dotenvmodel")
-        no_env_files = _NoEnvFilesWarningFilter()
-        dotenv_logger.addFilter(no_env_files)
-        try:
+        with _suppress_no_env_files_warning():
             return super().load(
                 env=env,
                 override=override,
@@ -1103,8 +1114,6 @@ class TaskQSettings(DotEnvConfig):
                 read_environ=read_environ,
                 load_local=load_local,
             )
-        finally:
-            dotenv_logger.removeFilter(no_env_files)
 
     def reload(
         self,
@@ -1116,47 +1125,44 @@ class TaskQSettings(DotEnvConfig):
         read_environ: bool | None = None,
         load_local: bool | None = None,
     ) -> Self:
-        """Reload settings while resetting DSN provenance and resolution state.
+        """Atomically reload settings while resetting DSN provenance and resolution state.
 
-        Clears explicit-DSN provenance flags before delegating so unsetting a
-        previously configured variable cannot leave stale provenance behind,
-        and restores the prior provenance snapshot if the reload raises.
+        Loads and validates a fresh candidate instance using the recorded load
+        parameters (matching :meth:`DotEnvConfig.reload` semantics) and
+        publishes its fields and provenance/topology markers onto ``self`` only
+        after validation succeeds. If reload raises, ``self`` stays unchanged.
         """
-        previous_state = (
-            self._pg_dsn_explicit,
-            self._pg_dsn_direct_explicit,
-            self._pg_dsn_pooled_explicit,
-            self._dsn_resolved,
-            self._split_dsns,
-        )
-        self._pg_dsn_explicit = False
-        self._pg_dsn_direct_explicit = False
-        self._pg_dsn_pooled_explicit = False
-        self._dsn_resolved = False
-        self._split_dsns = False
-        dotenv_logger = logging.getLogger("dotenvmodel")
-        no_env_files = _NoEnvFilesWarningFilter()
-        dotenv_logger.addFilter(no_env_files)
+        recorded: LoadParams | None
         try:
-            return super().reload(
-                env=env,
-                override=override,
-                env_dir=env_dir,
-                read_dotfiles=read_dotfiles,
-                read_environ=read_environ,
-                load_local=load_local,
-            )
-        except Exception:
-            (
-                self._pg_dsn_explicit,
-                self._pg_dsn_direct_explicit,
-                self._pg_dsn_pooled_explicit,
-                self._dsn_resolved,
-                self._split_dsns,
-            ) = previous_state
-            raise
-        finally:
-            dotenv_logger.removeFilter(no_env_files)
+            recorded = self.loaded_with()
+        except RuntimeError:
+            recorded = None
+        if recorded is not None:
+            env = recorded.env if env is None else env
+            override = recorded.override if override is None else override
+            env_dir = recorded.env_dir if env_dir is None else env_dir
+            read_dotfiles = recorded.read_dotfiles if read_dotfiles is None else read_dotfiles
+            read_environ = recorded.read_environ if read_environ is None else read_environ
+            load_local = recorded.load_local if load_local is None else load_local
+
+        candidate = type(self).load(
+            env=env,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+        )
+        for field_name in type(self).get_fields():
+            setattr(self, field_name, getattr(candidate, field_name))
+        self._pg_dsn_explicit = candidate._pg_dsn_explicit
+        self._pg_dsn_direct_explicit = candidate._pg_dsn_direct_explicit
+        self._pg_dsn_pooled_explicit = candidate._pg_dsn_pooled_explicit
+        self._dsn_resolved = candidate._dsn_resolved
+        self._split_dsns = candidate._split_dsns
+        self._load_params = candidate.loaded_with()
+        self._loaded = True
+        return self
 
     @classmethod
     def load_with_overrides(
@@ -1288,18 +1294,13 @@ class TaskQSettings(DotEnvConfig):
         """
         if not params.read_dotfiles:
             return None
-        dotenv_logger = logging.getLogger("dotenvmodel")
-        no_env_files = _NoEnvFilesWarningFilter()
-        dotenv_logger.addFilter(no_env_files)
-        try:
+        with _suppress_no_env_files_warning():
             return read_env_files(
                 env=params.env,
                 env_dir=params.env_dir,
                 load_local=params.load_local,
                 read_environ=params.read_environ,
             )
-        finally:
-            dotenv_logger.removeFilter(no_env_files)
 
     @property
     def oidc(self) -> OIDCSettings:

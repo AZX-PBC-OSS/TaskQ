@@ -1969,3 +1969,23 @@ def test_doctor_does_not_report_a_shipped_testing_variable_as_a_typo(env_var: st
 
     assert unknown_taskq_env_vars({env_var: "1"}) == []
     assert unknown_taskq_env_vars({"TASKQ_TEST_TYPO_VAR": "1"}) == ["TASKQ_TEST_TYPO_VAR"]
+
+
+def test_doctor_pooled_only_exits_cleanly_without_traceback_or_secret_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pooled-only doctor refusal exits 1 with a clean stderr remedy,
+    no Python/Rich traceback, and no leaked DSN password."""
+    secret = "super-secret-doctor-pw"
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", f"postgresql://user:{secret}@pooler:6432/taskq")
+
+    result = runner.invoke(app, ["doctor", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    combined = plain_cli_output(result.output)
+    assert "Traceback" not in combined
+    assert secret not in combined
+    assert "TASKQ_PG_DSN_DIRECT" in plain_cli_output(result.stderr)

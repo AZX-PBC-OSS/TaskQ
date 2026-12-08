@@ -282,13 +282,13 @@ async def main() -> None:
 
     # First run on a fresh database: apply the schema migrations
     # (`taskq migrate up` does the same from the CLI).
-    conn = await asyncpg.connect(str(settings.pg_dsn))
+    conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
         await apply_pending_locked(conn=conn, schema=str(settings.schema_name))
     finally:
         await conn.close()
 
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             send_email,
             SendEmailPayload(to="user@example.com", subject="Hello", body="World"),

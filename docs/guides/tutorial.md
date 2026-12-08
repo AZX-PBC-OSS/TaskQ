@@ -82,7 +82,7 @@ from myapp.actors import compile_digest, DigestPayload
 
 async def main() -> None:
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_digest,
             DigestPayload(user_id="u_001", target_date="2026-07-10"),
@@ -136,7 +136,7 @@ from myapp.actors import compile_digest, DigestPayload, DigestResult
 
 async def main() -> None:
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_digest,
             DigestPayload(user_id="u_001", target_date="2026-07-10"),
@@ -257,7 +257,7 @@ from myapp.actors import compile_digest, DigestPayload
 
 async def main() -> None:
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         identity = "u_001:2026-07-10"
         h1 = await tq.enqueue(
             compile_digest,
@@ -433,7 +433,7 @@ from myapp.actors import compile_batch_digest, BatchDigestPayload
 
 async def main() -> None:
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_batch_digest,
             BatchDigestPayload(user_ids=["u_001", "u_002", "u_003"], target_date="2026-07-10"),
@@ -542,7 +542,7 @@ from myapp.actors import compile_batch_digest, BatchDigestPayload
 
 async def main() -> None:
     settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_batch_digest,
             BatchDigestPayload(

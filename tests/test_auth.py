@@ -1487,12 +1487,35 @@ async def test_make_dedicated_conn_factory_omits_new_params_when_not_provided() 
     call_kwargs = mock_connect.call_args.kwargs
     assert "server_settings" not in call_kwargs
     assert "setup" not in call_kwargs
+    assert "statement_cache_size" not in call_kwargs
+    assert "max_cached_statement_lifetime" not in call_kwargs
+    assert "max_cacheable_statement_size" not in call_kwargs
     from taskq._forkguard import guarded_connection_class
 
     assert call_kwargs["connection_class"] is guarded_connection_class(), (
         "a TaskQ-owned dedicated connection (notify/leader, the LISTEN wire) "
         "must carry the fork guard's connection class by default"
     )
+
+
+async def test_make_dedicated_conn_factory_forwards_statement_cache_kwargs() -> None:
+    """Explicit statement-cache kwargs reach asyncpg.connect unchanged."""
+    provider = _FakePgProvider(password="tok")
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@pooler:6432/db",
+        provider,
+        statement_cache_size=0,
+        max_cached_statement_lifetime=0,
+        max_cacheable_statement_size=15360,
+    )
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())) as mock_connect:
+        await factory()
+
+    call_kwargs = mock_connect.call_args.kwargs
+    assert call_kwargs["statement_cache_size"] == 0
+    assert call_kwargs["max_cached_statement_lifetime"] == 0
+    assert call_kwargs["max_cacheable_statement_size"] == 15360
 
 
 async def test_make_dedicated_conn_factory_declares_setup_as_the_inheritable_init_hook() -> None:

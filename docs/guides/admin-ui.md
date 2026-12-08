@@ -1169,7 +1169,7 @@ from taskq.web.admin import create_router, setup_admin_state
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = TaskQSettings.load()
-    pool = await asyncpg.create_pool(str(settings.pg_dsn))
+    pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
     try:
         bundle = create_router(
             pool,

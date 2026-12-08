@@ -3115,41 +3115,79 @@ def test_split_dsn_load_respects_dotenv_cascade_and_override_precedence(
 def test_reload_resets_dsn_provenance_and_recovers_after_rejected_reload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reload() clears stale provenance on unset and restores prior provenance if reload raises."""
+    """reload() clears stale provenance on unset and leaves all fields, resolved
+    DSNs, provenance, and pooler topology completely unchanged when rejected."""
+    from taskq.connections import role_reaches_pooler
+
     monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
     monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
     monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS", raising=False)
     monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
 
     settings = TaskQSettings.load(read_dotfiles=False)
     assert settings.is_dsn_configured() is True
     assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+    assert settings.has_separate_direct_dsn is False
+    assert role_reaches_pooler(settings, direct_role=True) is True
 
-    # Unsetting all DSNs and reloading must clear explicit provenance.
-    monkeypatch.delenv("TASKQ_PG_DSN")
-    settings.reload()
-    assert settings.is_dsn_configured() is False
-    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
-
-    # Rejected reload restores previous provenance and allows a subsequent valid reload.
+    # Direction 1: rejected reload attempting to introduce a split must not
+    # install the rejected DSNs, pg_direct_tls, or alter pooler topology.
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
     monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
     monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
-    settings.reload()
-    assert settings.is_dsn_configured() is True
-    assert settings.has_separate_direct_dsn is True
-
-    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
     with pytest.raises(DotEnvModelError):
         settings.reload()
     assert settings.is_dsn_configured() is True
-    assert settings.has_separate_direct_dsn is True
+    assert settings.pg_direct_tls is False
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+    assert settings.has_separate_direct_dsn is False
+    assert role_reaches_pooler(settings, direct_role=True) is True
 
+    # Unsetting all DSNs and reloading must clear explicit provenance cleanly.
     monkeypatch.delenv("TASKQ_PG_DIRECT_TLS")
+    monkeypatch.delenv("TASKQ_PG_DSN")
     monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
     monkeypatch.delenv("TASKQ_PG_DSN_POOLED")
     settings.reload()
     assert settings.is_dsn_configured() is False
+    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+
+    # Establish a valid split topology.
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
+    settings.reload()
+    assert settings.is_dsn_configured() is True
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(settings, direct_role=True) is False
+
+    # Direction 2: rejected reload attempting to collapse a split onto the
+    # pooler (unsetting direct/base while failing direct-TLS) must preserve the
+    # prior split DSNs, provenance, and non-pooler direct topology atomically.
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+    with pytest.raises(DotEnvModelError):
+        settings.reload()
+    assert settings.is_dsn_configured() is True
+    assert settings.pg_direct_tls is False
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(settings, direct_role=True) is False
+
+    # Subsequent valid reload still succeeds cleanly.
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS")
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED")
+    settings.reload()
+    assert settings.is_dsn_configured() is False
     assert settings.has_separate_direct_dsn is False
+    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
 
 
 def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(

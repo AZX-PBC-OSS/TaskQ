@@ -21,8 +21,8 @@ These variables are read by all commands via `TaskQSettings.load()` or `WorkerSe
 | Variable | Default | Description |
 |---|---|---|
 | `TASKQ_PG_DSN` | `postgresql://taskq:taskq@localhost:5432/taskq` | Base Postgres connection string; fallback when split role variables are unset |
-| `TASKQ_PG_DSN_DIRECT` | `None` | Direct (non-PgBouncer) Postgres DSN for session-scoped and DDL commands (`migrate up`, `migrate disable-hypertables`, `ui serve`, `doctor`, `flows`, worker direct roles) |
-| `TASKQ_PG_DSN_POOLED` | `None` | Pooled Postgres DSN (may route through PgBouncer transaction mode) for `worker_pool`, `taskq dlq *`, and `taskq job cancel/retry/cancel-where`, plus pooled-only fallback for non-session read/config commands |
+| `TASKQ_PG_DSN_DIRECT` | `None` | Direct (non-PgBouncer) Postgres DSN for session-scoped and DDL commands (`migrate up`, `migrate disable-hypertables`, `ui serve`, `doctor`, `flows signal/resolve/abandon/cancel/retry`, worker direct roles) |
+| `TASKQ_PG_DSN_POOLED` | `None` | Pooled Postgres DSN (may route through PgBouncer transaction mode) for `worker_pool`, `taskq dlq *`, and `taskq job cancel/retry/cancel-where`, plus pooled-only fallback for non-session commands (`migrate status`, `flows list/status/holds`, `queues *`, `actor-config *`, `job show/events`, `insights`, `wf cache *`) |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema for all TaskQ tables |
 
 Worker-specific variables (pool sizes, heartbeat timing, cancellation grace periods, etc.) are documented in [workers.md](workers.md#workersettings-reference).

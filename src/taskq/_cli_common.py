@@ -26,6 +26,7 @@ from typing import Annotated, Final, NoReturn
 
 import asyncpg
 import typer
+from dotenvmodel import DotEnvModelError
 
 from taskq._bounded_open import open_within_connect_budget
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
@@ -40,7 +41,7 @@ from taskq.auth import (
 )
 from taskq.backend._protocol import parse_retry_kind
 from taskq.client import TaskQ
-from taskq.connections import direct_tls_kwargs
+from taskq.connections import direct_tls_kwargs, same_pg_endpoint, statement_cache_kwargs
 from taskq.settings import TaskQSettings
 
 __all__ = [
@@ -50,6 +51,7 @@ __all__ = [
     "cli_pg_connection",
     "cli_pg_dsn",
     "cli_pg_provider",
+    "cli_pg_target",
     "cli_principal",
     "duration_flag",
     "format_max_attempts",
@@ -85,23 +87,34 @@ commands, declared once so the flag, its help, and its env-var precedence
 cannot drift between command groups."""
 
 
-def cli_pg_dsn(settings: TaskQSettings, *, allow_pooled_fallback: bool = False) -> str:
-    """Resolve a CLI command's Postgres DSN.
+def cli_pg_target(
+    settings: TaskQSettings, *, allow_pooled_fallback: bool = False
+) -> tuple[str, bool]:
+    """Resolve ``(dsn, used_direct)`` for a CLI command.
 
     Always prefers ``resolved_pg_dsn_direct`` whenever available
     (``TASKQ_PG_DSN_DIRECT`` over ``TASKQ_PG_DSN``). When *allow_pooled_fallback*
     is ``True`` and only ``TASKQ_PG_DSN_POOLED`` is configured (no direct or
-    base DSN), falls back to ``resolved_pg_dsn_pooled``; otherwise converts the
-    refusal to a clean stderr message and ``typer.Exit(code=1)`` before any
-    provider fetch or socket open.
+    base DSN), falls back to ``resolved_pg_dsn_pooled`` with ``used_direct=False``;
+    otherwise converts the refusal to a clean stderr message and
+    ``typer.Exit(code=1)`` before any provider fetch or socket open.
     """
     try:
-        return str(settings.resolved_pg_dsn_direct)
+        return str(settings.resolved_pg_dsn_direct), True
     except ValueError as exc:
         if allow_pooled_fallback:
-            return str(settings.resolved_pg_dsn_pooled)
+            return str(settings.resolved_pg_dsn_pooled), False
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+
+
+def cli_pg_dsn(settings: TaskQSettings, *, allow_pooled_fallback: bool = False) -> str:
+    """Resolve a CLI command's Postgres DSN.
+
+    Delegates to :func:`cli_pg_target` and returns the selected DSN string.
+    """
+    dsn, _ = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
+    return dsn
 
 
 def cli_direct_dsn(settings: TaskQSettings) -> str:
@@ -153,11 +166,14 @@ async def cli_pg_connection(
     budget the TCP/TLS handshake gets. Without it a hung token endpoint
     parks the command for as long as the endpoint takes to answer.
     """
-    target = (
-        dsn
-        if dsn is not None
-        else cli_pg_dsn(settings, allow_pooled_fallback=allow_pooled_fallback)
-    )
+    if dsn is not None:
+        target = dsn
+        used_direct = settings.pg_dsn_direct is not None and same_pg_endpoint(
+            target, settings.pg_dsn_direct
+        )
+    else:
+        target, used_direct = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
+    stmt_kwargs = statement_cache_kwargs(settings, direct_role=used_direct)
     provider = cli_pg_provider(settings, pg_provider_ref)
     async with AsyncExitStack() as stack:
         # Pushed first, so it unwinds last: everything built through the
@@ -167,11 +183,14 @@ async def cli_pg_connection(
                 close_provider_bounded, provider, close_label, CLOSE_TIMEOUT_SECS
             )
         if provider is None:
-            # The operator's TLS mode, applied - and its sslmode conflict
-            # rejected - in this one place for every read command.
+            # The operator's TLS mode and pooler-safe statement cache, applied
+            # in this one place for every dedicated CLI connection.
             conn = await asyncpg.connect(
                 target,
                 timeout=settings.pg_connect_timeout,
+                statement_cache_size=stmt_kwargs["statement_cache_size"],
+                max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
                 **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
             )
         else:
@@ -180,6 +199,9 @@ async def cli_pg_connection(
                     target,
                     provider,
                     connect_timeout=settings.pg_connect_timeout,
+                    statement_cache_size=stmt_kwargs["statement_cache_size"],
+                    max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
                     direct_tls=settings.pg_direct_tls,
                 )(),
                 budget=settings.pg_connect_timeout,
@@ -264,7 +286,13 @@ def load_cli_settings[SettingsT: TaskQSettings](
         merged_overrides["pg_dsn"] = pg_dsn
         merged_overrides["pg_dsn_direct"] = None
         merged_overrides["pg_dsn_pooled"] = None
-    return settings_type.load_with_overrides(merged_overrides, field_names=field_names)
+    try:
+        return settings_type.load_with_overrides(merged_overrides, field_names=field_names)
+    except DotEnvModelError as exc:
+        from taskq.obs._redact_exc import mask_credentials
+
+        typer.echo(mask_credentials(str(exc)), err=True)
+        raise typer.Exit(code=1) from None
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:
