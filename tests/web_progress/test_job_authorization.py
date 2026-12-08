@@ -1,0 +1,1088 @@
+"""Behavioral tests for per-job authorization on ``taskq.web.progress``."""
+
+import asyncio
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import httpx
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("sse_starlette")
+
+import structlog.testing
+from fastapi import FastAPI, HTTPException, Request
+
+import taskq.web.progress as progress_mod
+from taskq._ids import new_uuid
+from taskq.constants import progress_channel
+from taskq.progress._events import ProgressEvent
+from taskq.web._sse_limit import SlotLease
+from taskq.web.progress import (
+    JobAuthorizer,
+    _authorize_job_request,  # pyright: ignore[reportPrivateUsage]  # Why: direct unit test of request-entry cancellation propagation.
+    _event_generator,  # pyright: ignore[reportPrivateUsage]  # Why: generator-level tests exercise the real production streaming loop with an injected clock.
+    create_router,
+)
+from tests._sse_asgi import settled_sse_shutdown_watcher
+
+pytestmark = [pytest.mark.fastapi]
+
+_TEST_SCHEMA = "taskq"
+
+
+# ── Deterministic test doubles ───────────────────────────────────────────
+
+
+class _ManualClock:
+    """Controllable monotonic clock for deterministic cadence tests."""
+
+    def __init__(self, initial: float = 100.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+class _RecordingConn:
+    def __init__(self, row: dict[str, Any] | None) -> None:
+        self._row = row
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+        _ = (query, args)
+        return self._row
+
+
+class _RecordingAcquire:
+    def __init__(self, pool: "_RecordingPool") -> None:
+        self._pool = pool
+
+    async def __aenter__(self) -> _RecordingConn:
+        self._pool.acquire_calls += 1
+        if self._pool.on_acquire is not None:
+            self._pool.on_acquire()
+        return _RecordingConn(self._pool.row)
+
+    async def __aexit__(self, *args: object) -> None:
+        _ = args
+
+
+class _RecordingPool:
+    def __init__(
+        self,
+        row: dict[str, Any] | None = None,
+        *,
+        on_acquire: Callable[[], None] | None = None,
+    ) -> None:
+        self.row = row
+        self.acquire_calls = 0
+        self.on_acquire = on_acquire
+
+    def acquire(self, *, timeout: float | None = None) -> _RecordingAcquire:
+        _ = timeout
+        return _RecordingAcquire(self)
+
+    def get_size(self) -> int:
+        return 1
+
+    def get_idle_size(self) -> int:
+        return 1
+
+
+class _ScriptedPubSub:
+    """Deterministic PubSub double executing scripted steps with zero sleeps."""
+
+    def __init__(
+        self,
+        steps: list[Callable[[], dict[str, Any] | None] | dict[str, Any] | None],
+        *,
+        on_subscribe: Callable[[], None] | None = None,
+    ) -> None:
+        self._steps = list(steps)
+        self._index = 0
+        self._on_subscribe = on_subscribe
+        self.subscribed_channels: list[str] = []
+        self.unsubscribed = False
+        self.closed = False
+
+    async def subscribe(self, channel: str) -> None:
+        self.subscribed_channels.append(channel)
+        if self._on_subscribe is not None:
+            self._on_subscribe()
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message signature.
+    ) -> dict[str, Any] | None:
+        _ = (ignore_subscribe_messages, timeout)
+        if self._index < len(self._steps):
+            step = self._steps[self._index]
+            self._index += 1
+            return step() if callable(step) else step
+        return None
+
+    async def unsubscribe(self, channel: str) -> None:
+        _ = channel
+        self.unsubscribed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _RecordingRedis:
+    def __init__(self, pubsub: _ScriptedPubSub) -> None:
+        self._pubsub = pubsub
+        self.pubsub_calls = 0
+
+    def pubsub(self) -> _ScriptedPubSub:
+        self.pubsub_calls += 1
+        return self._pubsub
+
+
+def _pg_row(
+    *,
+    status: str = "running",
+    progress_seq: int = 5,
+    progress_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "progress_seq": progress_seq,
+        "progress_state": progress_state or {"step": 1},
+    }
+
+
+def _redis_event_message(job_id: UUID, *, seq: int, terminal: bool = False) -> dict[str, Any]:
+    event = ProgressEvent(
+        v=1,
+        kind="state_change" if terminal else "progress",
+        job_id=job_id,
+        actor="worker_actor",
+        ts=datetime(2026, 1, 1, tzinfo=UTC),
+        seq=seq,
+        status="succeeded" if terminal else "running",
+        step=seq,
+        terminal=terminal,
+    )
+    return {
+        "type": "message",
+        "channel": progress_channel(_TEST_SCHEMA, job_id).encode(),
+        "data": event.model_dump_json(exclude_none=True).encode(),
+    }
+
+
+def _make_app(
+    *,
+    pool: _RecordingPool,
+    redis_client: _RecordingRedis | None,
+    authorize_job: JobAuthorizer | None,
+    auth_dependency: Callable[..., Any] | None = None,
+    heartbeat: timedelta = timedelta(seconds=15),
+    max_sse_connections: int | None = None,
+) -> FastAPI:
+    router = create_router(
+        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client,
+        schema=_TEST_SCHEMA,
+        auth_dependency=auth_dependency,
+        authorize_job=authorize_job,
+        sse_heartbeat_interval=heartbeat,
+        max_sse_connections=max_sse_connections,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+    return app
+
+
+def _asgi_stream_scope(
+    job_id: UUID, *, headers: list[tuple[bytes, bytes]] | None = None
+) -> dict[str, Any]:
+    path = f"/jobs/api/job/{job_id}/progress/stream"
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"test"), *(headers or [])],
+        "client": ("testclient", 1234),
+        "server": ("testserver", 80),
+    }
+
+
+# ── Public API exports & startup auth gate independence ──────────────────
+
+
+def test_progress_module_exports_job_authorizer_and_create_router() -> None:
+    """``taskq.web.progress.__all__`` exposes ``JobAuthorizer`` and ``create_router``."""
+    assert progress_mod.__all__ == ["JobAuthorizer", "create_router"]
+    assert progress_mod.JobAuthorizer is JobAuthorizer
+    assert progress_mod.create_router is create_router
+
+
+def test_authorize_job_does_not_bypass_auth_dependency_startup_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing ``authorize_job`` without ``auth_dependency`` outside dev still fails closed."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+
+    async def _allow(request: Request, job_id: UUID) -> bool:
+        _ = (request, job_id)
+        return True
+
+    with pytest.raises(RuntimeError, match="auth_dependency"):
+        create_router(
+            _RecordingPool(_pg_row()),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+            None,
+            auth_dependency=None,
+            authorize_job=_allow,
+        )
+
+
+# ── Pre-resource ordering on progress_stream ─────────────────────────────
+
+
+async def test_stream_denial_precedes_pg_redis_and_sse_slot_acquisition() -> None:
+    """Denied stream requests never touch PG, never subscribe to Redis, and never consume SSE slots."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row(status="succeeded", progress_seq=3))
+    pubsub = _ScriptedPubSub([])
+    redis = _RecordingRedis(pubsub)
+
+    allowed = False
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        _ = request
+        assert target_job_id == job_id
+        return allowed
+
+    app = _make_app(
+        pool=pool,
+        redis_client=redis,
+        authorize_job=_authorizer,
+        max_sse_connections=1,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Repeated denials well beyond max_sse_connections=1 must keep returning 403, never 429.
+        for _ in range(5):
+            resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+            assert resp.status_code == 403
+            assert resp.json() == {"detail": "job not authorized"}
+
+        assert pool.acquire_calls == 0
+        assert redis.pubsub_calls == 0
+        assert pubsub.subscribed_channels == []
+
+        # Once authorized, the single SSE slot is still completely free and serves the stream.
+        allowed = True
+        async with settled_sse_shutdown_watcher():
+            ok_resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+        assert ok_resp.status_code == 200
+        assert "event: terminal" in ok_resp.text
+        assert pool.acquire_calls == 1
+        assert redis.pubsub_calls == 1
+
+
+async def test_stream_denial_precedes_redis_none_503_and_invalid_cursor_400() -> None:
+    """Unauthorized callers get 403 even when Redis is None or Last-Event-ID is invalid."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+
+    async def _deny(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        return False
+
+    app = _make_app(pool=pool, redis_client=None, authorize_job=_deny)
+    transport = httpx.ASGITransport(app=app)
+    with structlog.testing.capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp_header = await client.get(
+                f"/jobs/api/job/{job_id}/progress/stream",
+                headers={"Last-Event-ID": "not-a-number"},
+            )
+            resp_query = await client.get(
+                f"/jobs/api/job/{job_id}/progress/stream",
+                params={"last_event_id": "-1"},
+            )
+
+    assert resp_header.status_code == 403
+    assert resp_header.json() == {"detail": "job not authorized"}
+    assert resp_query.status_code == 403
+    assert resp_query.json() == {"detail": "job not authorized"}
+    assert pool.acquire_calls == 0
+    assert not any(entry.get("event") == "progress-stream-polling-degraded" for entry in logs)
+
+
+# ── State endpoint gating ────────────────────────────────────────────────
+
+
+async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
+    """Denied state requests never check out PG and never return 304 for matching If-None-Match."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row(status="running", progress_seq=7))
+    allowed = False
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        _ = request
+        assert target_job_id == job_id
+        return allowed
+
+    app = _make_app(pool=pool, redis_client=None, authorize_job=_authorizer)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        denied = await client.get(
+            f"/jobs/api/job/{job_id}/state",
+            headers={"If-None-Match": '"7"'},
+        )
+        assert denied.status_code == 403
+        assert denied.json() == {"detail": "job not authorized"}
+        assert pool.acquire_calls == 0
+
+        allowed = True
+        not_modified = await client.get(
+            f"/jobs/api/job/{job_id}/state",
+            headers={"If-None-Match": '"7"'},
+        )
+        assert not_modified.status_code == 304
+        assert pool.acquire_calls == 1
+
+        fresh = await client.get(f"/jobs/api/job/{job_id}/state")
+        assert fresh.status_code == 200
+        assert fresh.json()["progress_seq"] == 7
+        assert pool.acquire_calls == 2
+
+
+# ── Request-time fail-closed outcome table ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "endpoint_suffix",
+    ["progress/stream", "state"],
+    ids=["stream", "state"],
+)
+@pytest.mark.parametrize(
+    "bad_return",
+    [False, None, 1, "yes", ["ok"], {"authorized": True}],
+    ids=["false", "none", "int_one", "str_yes", "list", "dict"],
+)
+async def test_non_true_authorizer_return_fails_closed_with_403(
+    endpoint_suffix: str,
+    bad_return: object,
+) -> None:
+    """Only an exact ``True`` return authorizes access; truthy non-booleans return 403."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> Any:
+        _ = (request, target_job_id)
+        return bad_return
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_authorizer)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "job not authorized"}
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+
+@pytest.mark.parametrize(
+    "endpoint_suffix",
+    ["progress/stream", "state"],
+    ids=["stream", "state"],
+)
+async def test_host_http_exception_propagates_unchanged(endpoint_suffix: str) -> None:
+    """Host ``HTTPException`` (such as 404 to prevent existence oracles) propagates unchanged."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+
+    async def _raise_not_found(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        raise HTTPException(
+            status_code=404,
+            detail="job not found",
+            headers={"X-Tenant-Boundary": "hidden"},
+        )
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_raise_not_found)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "job not found"}
+    assert resp.headers.get("x-tenant-boundary") == "hidden"
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint_suffix", "expected_endpoint"),
+    [("progress/stream", "progress_stream"), ("state", "job_state")],
+    ids=["stream", "state"],
+)
+async def test_request_authorizer_timeout_returns_503_with_retry_after_and_clean_log(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_suffix: str,
+    expected_endpoint: str,
+) -> None:
+    """An authorizer exceeding the bound returns 503 + Retry-After: 2 and logs low-cardinality fields."""
+    monkeypatch.setattr(progress_mod, "_JOB_AUTHORIZATION_TIMEOUT_SECS", 0.02)
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+    never = asyncio.Event()
+
+    async def _hang(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        await never.wait()
+        return True
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_hang)
+    transport = httpx.ASGITransport(app=app)
+    with structlog.testing.capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(
+                f"/jobs/api/job/{job_id}/{endpoint_suffix}",
+                headers={
+                    "Authorization": "Bearer super-secret-jwt",
+                    "Cookie": "session=secret-cookie-value",
+                },
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "2"
+    assert resp.json() == {"detail": "job authorization unavailable"}
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+    matches = [
+        entry for entry in logs if entry.get("event") == "progress-job-authorization-timeout"
+    ]
+    assert len(matches) == 1
+    entry = matches[0]
+    assert entry["job_id"] == str(job_id)
+    assert entry["endpoint"] == expected_endpoint
+    assert entry["timeout_seconds"] == 0.02
+    serialized = repr(entry)
+    assert "super-secret-jwt" not in serialized
+    assert "secret-cookie-value" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("endpoint_suffix", "expected_endpoint"),
+    [("progress/stream", "progress_stream"), ("state", "job_state")],
+    ids=["stream", "state"],
+)
+async def test_request_authorizer_unexpected_exception_returns_500_without_leaking_secrets(
+    endpoint_suffix: str,
+    expected_endpoint: str,
+) -> None:
+    """Unexpected exceptions fail closed with 500 and never leak headers or exception text."""
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row())
+    redis = _RecordingRedis(_ScriptedPubSub([]))
+
+    async def _explode(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        raise RuntimeError("db error with bearer=top-secret-token")
+
+    app = _make_app(pool=pool, redis_client=redis, authorize_job=_explode)
+    transport = httpx.ASGITransport(app=app)
+    with structlog.testing.capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(
+                f"/jobs/api/job/{job_id}/{endpoint_suffix}",
+                headers={
+                    "Authorization": "Bearer header-secret-token",
+                    "Cookie": "session=cookie-secret",
+                },
+            )
+
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "job authorization failed"}
+    assert "top-secret-token" not in resp.text
+    assert "header-secret-token" not in resp.text
+    assert pool.acquire_calls == 0
+    assert redis.pubsub_calls == 0
+
+    matches = [entry for entry in logs if entry.get("event") == "progress-job-authorization-failed"]
+    assert len(matches) == 1
+    entry = matches[0]
+    assert entry["job_id"] == str(job_id)
+    assert entry["endpoint"] == expected_endpoint
+    assert entry["error_type"] == "RuntimeError"
+    serialized = repr(entry)
+    assert "top-secret-token" not in serialized
+    assert "header-secret-token" not in serialized
+    assert "cookie-secret" not in serialized
+
+
+async def test_request_authorizer_propagates_cancelled_error() -> None:
+    """``asyncio.CancelledError`` propagates unchanged instead of turning into 500."""
+    job_id = new_uuid()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _waiting_authorizer(request: Request, target_job_id: UUID) -> bool:
+        _ = (request, target_job_id)
+        started.set()
+        await gate.wait()
+        return True
+
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+    task = asyncio.create_task(
+        _authorize_job_request(
+            _waiting_authorizer,
+            request,
+            job_id,
+            endpoint="progress_stream",
+        )
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+# ── Heartbeat-bounded mid-stream rechecks (injected clock, zero sleeps) ──
+
+
+async def test_fast_connect_and_subscribe_performs_exactly_one_authorizer_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal fast setup (< effective heartbeat) performs only the initial request-entry check."""
+    clock = _ManualClock(100.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+
+    job_id = new_uuid()
+    auth_calls = 0
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        nonlocal auth_calls
+        _ = (request, target_job_id)
+        auth_calls += 1
+        return True
+
+    # Setup takes 5 ms (< 15 s heartbeat).
+    pool = _RecordingPool(
+        _pg_row(status="succeeded", progress_seq=3),
+        on_acquire=lambda: clock.advance(0.005),
+    )
+    pubsub = _ScriptedPubSub([])
+    redis = _RecordingRedis(pubsub)
+
+    app = _make_app(
+        pool=pool,
+        redis_client=redis,
+        authorize_job=_authorizer,
+        heartbeat=timedelta(seconds=15),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        settled_sse_shutdown_watcher(),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+
+    assert resp.status_code == 200
+    assert "event: terminal" in resp.text
+    assert "event: done" in resp.text
+    assert auth_calls == 1
+    assert pubsub.unsubscribed and pubsub.closed
+
+
+async def test_slow_setup_exceeding_heartbeat_rechecks_before_first_frame_and_aborts_if_revoked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If subscribe + PG snapshot read exceeds heartbeat_secs, recheck runs before frame 1."""
+    clock = _ManualClock(100.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+
+    job_id = new_uuid()
+    auth_calls = 0
+
+    async def _revoke_on_second_call(request: Request, target_job_id: UUID) -> bool:
+        nonlocal auth_calls
+        _ = (request, target_job_id)
+        auth_calls += 1
+        return auth_calls == 1
+
+    # Simulate slow PG snapshot checkout consuming 15.0 s (>= 15 s heartbeat).
+    pool = _RecordingPool(
+        _pg_row(status="running", progress_seq=3),
+        on_acquire=lambda: clock.advance(15.0),
+    )
+    pubsub = _ScriptedPubSub([])
+    redis = _RecordingRedis(pubsub)
+
+    app = _make_app(
+        pool=pool,
+        redis_client=redis,
+        authorize_job=_revoke_on_second_call,
+        heartbeat=timedelta(seconds=15),
+        max_sse_connections=1,
+    )
+    transport = httpx.ASGITransport(app=app)
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        ):
+            resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+
+    assert resp.status_code == 200
+    assert resp.text == ""
+    assert "event: progress" not in resp.text
+    assert "event: done" not in resp.text
+    assert auth_calls == 2
+    assert pubsub.unsubscribed and pubsub.closed
+    revocations = [e for e in logs if e.get("event") == "sse-job-authorization-revoked"]
+    assert len(revocations) == 1
+    assert revocations[0]["stream_phase"] == "initial"
+    assert revocations[0]["job_id"] == str(job_id)
+
+
+async def test_burst_within_heartbeat_window_triggers_zero_extra_authorizer_calls() -> None:
+    """High-frequency progress bursts inside one heartbeat window do not storm the authorizer."""
+    clock = _ManualClock(200.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    recheck_calls = 0
+
+    async def _authorizer() -> bool:
+        nonlocal recheck_calls
+        recheck_calls += 1
+        return True
+
+    steps: list[Callable[[], dict[str, Any] | None]] = []
+    for seq in range(2, 11):
+        is_last = seq == 10
+
+        def _next_msg(s: int = seq, term: bool = is_last) -> dict[str, Any]:
+            clock.advance(1.0)  # 9 events total = 9 s < 15 s heartbeat
+            return _redis_event_message(job_id, seq=s, terminal=term)
+
+        steps.append(_next_msg)
+
+    pubsub = _ScriptedPubSub(steps)
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease_released = False
+
+    def _on_release() -> None:
+        nonlocal lease_released
+        lease_released = True
+
+    lease = SlotLease(sem, on_release=_on_release)
+    gen = _event_generator(
+        pubsub=pubsub,
+        channel=channel,
+        job_id=job_id,
+        is_terminal=False,
+        progress_seq=1,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=15.0,
+        sse_slot_semaphore=lease,
+        job_authorizer=_authorizer,
+        last_authorized_at=clock.now,
+        clock=clock,
+    )
+    events = [ev async for ev in gen]
+
+    assert recheck_calls == 0
+    assert [ev.event for ev in events] == ["progress"] * 9 + ["terminal", "done"]
+    assert pubsub.unsubscribed and pubsub.closed
+    assert lease_released is True
+    assert sem.locked() is False
+
+
+async def test_crossing_heartbeat_on_live_event_rechecks_and_revokes_without_done() -> None:
+    """Crossing heartbeat_secs on a live event rechecks before yielding and revokes cleanly."""
+    clock = _ManualClock(300.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    recheck_results = [True, False]
+    recheck_calls = 0
+
+    async def _authorizer() -> bool:
+        nonlocal recheck_calls
+        result = recheck_results[recheck_calls]
+        recheck_calls += 1
+        return result
+
+    def _event_within_first_window() -> dict[str, Any]:
+        clock.advance(5.0)  # t=305 (delta=5 < 15): no recheck
+        return _redis_event_message(job_id, seq=2)
+
+    def _event_crossing_first_window() -> dict[str, Any]:
+        clock.advance(10.0)  # t=315 (delta=15 >= 15): recheck #1 -> True, last_authorized_at=315
+        return _redis_event_message(job_id, seq=3)
+
+    def _event_within_second_window() -> dict[str, Any]:
+        clock.advance(14.9)  # t=329.9 (delta=14.9 < 15): no recheck
+        return _redis_event_message(job_id, seq=4)
+
+    def _event_crossing_second_window() -> dict[str, Any]:
+        clock.advance(0.1)  # t=330.0 (delta=15 >= 15): recheck #2 -> False, revoke before yield
+        return _redis_event_message(job_id, seq=5, terminal=True)
+
+    pubsub = _ScriptedPubSub(
+        [
+            _event_within_first_window,
+            _event_crossing_first_window,
+            _event_within_second_window,
+            _event_crossing_second_window,
+        ]
+    )
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    with structlog.testing.capture_logs() as logs:
+        gen = _event_generator(
+            pubsub=pubsub,
+            channel=channel,
+            job_id=job_id,
+            is_terminal=False,
+            progress_seq=1,
+            progress_data="{}",
+            resolved_last_event_id=None,
+            heartbeat_secs=15.0,
+            sse_slot_semaphore=lease,
+            job_authorizer=_authorizer,
+            last_authorized_at=clock.now,
+            clock=clock,
+        )
+        events = [ev async for ev in gen]
+
+    assert recheck_calls == 2
+    assert [(ev.event, ev.id) for ev in events] == [
+        ("progress", "1"),
+        ("progress", "2"),
+        ("progress", "3"),
+        ("progress", "4"),
+    ]
+    assert not any(ev.event in ("terminal", "done") for ev in events)
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+    revocations = [e for e in logs if e.get("event") == "sse-job-authorization-revoked"]
+    assert len(revocations) == 1
+    assert revocations[0]["job_id"] == str(job_id)
+    assert revocations[0]["channel"] == channel
+    assert revocations[0]["stream_phase"] == "streaming"
+
+
+async def test_crossing_heartbeat_on_keepalive_tick_revokes_before_yielding_keepalive() -> None:
+    """Crossing heartbeat_secs on a quiet channel rechecks before yielding keepalive and tears down."""
+    clock = _ManualClock(400.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    recheck_calls = 0
+
+    async def _revoke() -> bool:
+        nonlocal recheck_calls
+        recheck_calls += 1
+        return False
+
+    def _keepalive_before_window() -> None:
+        clock.advance(10.0)  # t=410 (delta=10 < 15): emit keepalive without recheck
+        return None
+
+    def _keepalive_at_window() -> None:
+        clock.advance(5.0)  # t=415 (delta=15 >= 15): recheck fires and revokes before keepalive
+        return None
+
+    pubsub = _ScriptedPubSub([_keepalive_before_window, _keepalive_at_window])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    with structlog.testing.capture_logs() as logs:
+        gen = _event_generator(
+            pubsub=pubsub,
+            channel=channel,
+            job_id=job_id,
+            is_terminal=False,
+            progress_seq=1,
+            progress_data="{}",
+            resolved_last_event_id=None,
+            heartbeat_secs=15.0,
+            sse_slot_semaphore=lease,
+            job_authorizer=_revoke,
+            last_authorized_at=clock.now,
+            clock=clock,
+        )
+        events = [ev async for ev in gen]
+
+    assert recheck_calls == 1
+    assert len(events) == 2
+    assert events[0].event == "progress"
+    assert events[1].comment == "keepalive"
+    assert not any(ev.event == "done" for ev in events)
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+    revocations = [e for e in logs if e.get("event") == "sse-job-authorization-revoked"]
+    assert len(revocations) == 1
+    assert revocations[0]["stream_phase"] == "streaming"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_log_event"),
+    [
+        ("truthy_int", "sse-job-authorization-revoked"),
+        ("truthy_str", "sse-job-authorization-revoked"),
+        ("none", "sse-job-authorization-revoked"),
+        ("http_404", "sse-job-authorization-revoked"),
+        ("timeout", "sse-job-authorization-timeout"),
+        ("runtime_error", "sse-job-authorization-failed"),
+    ],
+    ids=["truthy_int", "truthy_str", "none", "http_404", "timeout", "runtime_error"],
+)
+async def test_mid_stream_recheck_non_true_and_failure_modes_fail_closed_and_release_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_log_event: str,
+) -> None:
+    """Every mid-stream non-True outcome, HTTPException, timeout, or error revokes and releases resources."""
+    monkeypatch.setattr(progress_mod, "_JOB_AUTHORIZATION_TIMEOUT_SECS", 0.02)
+    clock = _ManualClock(500.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    never = asyncio.Event()
+
+    async def _authorizer() -> Any:
+        if mode == "truthy_int":
+            return 1
+        if mode == "truthy_str":
+            return "yes"
+        if mode == "none":
+            return None
+        if mode == "http_404":
+            raise HTTPException(status_code=404, detail="secret-detail-must-not-log")
+        if mode == "timeout":
+            await never.wait()
+            return True
+        raise RuntimeError("secret-db-token=leaked-value")
+
+    def _due_event() -> dict[str, Any]:
+        clock.advance(15.0)
+        return _redis_event_message(job_id, seq=2)
+
+    pubsub = _ScriptedPubSub([_due_event])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    with structlog.testing.capture_logs() as logs:
+        gen = _event_generator(
+            pubsub=pubsub,
+            channel=channel,
+            job_id=job_id,
+            is_terminal=False,
+            progress_seq=1,
+            progress_data="{}",
+            resolved_last_event_id=None,
+            heartbeat_secs=15.0,
+            sse_slot_semaphore=lease,
+            job_authorizer=_authorizer,
+            last_authorized_at=clock.now,
+            clock=clock,
+        )
+        events = [ev async for ev in gen]
+
+    assert [ev.event for ev in events] == ["progress"]
+    assert not any(ev.event == "done" for ev in events)
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+
+    matched = [e for e in logs if e.get("event") == expected_log_event]
+    assert len(matched) == 1
+    entry = matched[0]
+    assert entry["job_id"] == str(job_id)
+    assert entry["channel"] == channel
+    assert entry["stream_phase"] == "streaming"
+    if mode == "runtime_error":
+        assert entry["error_type"] == "RuntimeError"
+    if mode == "timeout":
+        assert entry["timeout_seconds"] == 0.02
+    serialized = repr(entry)
+    assert "secret-detail-must-not-log" not in serialized
+    assert "leaked-value" not in serialized
+
+
+async def test_mid_stream_recheck_cancellation_propagates_and_releases_resources() -> None:
+    """Cancelling a stream while a mid-stream recheck is awaiting releases pubsub and SSE slot."""
+    clock = _ManualClock(600.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    in_authorizer = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _blocking_authorizer() -> bool:
+        in_authorizer.set()
+        await never.wait()
+        return True
+
+    def _due_tick() -> None:
+        clock.advance(15.0)
+        return None
+
+    pubsub = _ScriptedPubSub([_due_tick])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    gen = _event_generator(
+        pubsub=pubsub,
+        channel=channel,
+        job_id=job_id,
+        is_terminal=False,
+        progress_seq=1,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=15.0,
+        sse_slot_semaphore=lease,
+        job_authorizer=_blocking_authorizer,
+        last_authorized_at=clock.now,
+        clock=clock,
+    )
+
+    async def _consume() -> None:
+        async for _ev in gen:
+            pass
+
+    task = asyncio.create_task(_consume())
+    await in_authorizer.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+
+
+async def test_asgi_stream_revocation_clamped_heartbeat_releases_slot_and_refuses_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end ASGI stream respects the 60 s heartbeat cap, ends without done, releases resources, and refuses reconnect."""
+    clock = _ManualClock(1000.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+
+    job_id = new_uuid()
+    authorized = True
+    auth_calls = 0
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        nonlocal auth_calls
+        _ = request
+        assert target_job_id == job_id
+        auth_calls += 1
+        return authorized
+
+    def _in_window_event() -> dict[str, Any]:
+        clock.advance(30.0)  # t=1030 (< 60 s cap): no recheck
+        return _redis_event_message(job_id, seq=2)
+
+    def _after_cap_event() -> dict[str, Any]:
+        nonlocal authorized
+        authorized = False
+        clock.advance(30.0)  # t=1060 (>= 60 s cap despite 1 h configured): recheck -> False
+        return _redis_event_message(job_id, seq=3)
+
+    pubsub = _ScriptedPubSub([_in_window_event, _after_cap_event])
+    redis = _RecordingRedis(pubsub)
+    pool = _RecordingPool(_pg_row(status="running", progress_seq=1))
+
+    app = _make_app(
+        pool=pool,
+        redis_client=redis,
+        authorize_job=_authorizer,
+        heartbeat=timedelta(hours=1),  # clamped to 60 s
+        max_sse_connections=1,
+    )
+
+    received: list[bytes] = []
+    disconnect = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            received.append(message.get("body", b""))
+
+    async with settled_sse_shutdown_watcher():
+        await app(_asgi_stream_scope(job_id), _receive, _send)
+
+    wire = b"".join(received).decode("utf-8")
+    assert "id: 1\n" in wire
+    assert "id: 2\n" in wire
+    assert "id: 3\n" not in wire
+    assert "event: done" not in wire
+    assert auth_calls == 2
+    assert pubsub.unsubscribed and pubsub.closed
+
+    # Reconnect after revocation is refused at the door with 403.
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        reconnect = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+        assert reconnect.status_code == 403
+
+        # Re-authorizing confirms the single SSE slot was released and can admit a new stream.
+        authorized = True
+        pool.row = _pg_row(status="succeeded", progress_seq=3)
+        async with settled_sse_shutdown_watcher():
+            admitted = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
+        assert admitted.status_code == 200
+        assert "event: terminal" in admitted.text
+        assert "event: done" in admitted.text
+
+
+async def test_admin_router_embedded_progress_remains_functional_without_authorize_job() -> None:
+    """``taskq.web.admin.create_router`` continues to mount progress without ``authorize_job``."""
+    from taskq.web.admin import create_router as create_admin_router
+    from taskq.web.admin import setup_admin_state
+
+    job_id = new_uuid()
+    pool = _RecordingPool(_pg_row(status="running", progress_seq=4, progress_state={"step": 4}))
+
+    async def _auth() -> None:
+        return None
+
+    admin_bundle = create_admin_router(
+        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=None,
+        schema=_TEST_SCHEMA,
+        auth_dependency=_auth,
+    )
+    app = FastAPI()
+    setup_admin_state(app, admin_bundle)
+    app.include_router(admin_bundle.router, prefix="/admin")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(f"/admin/jobs/api/job/{job_id}/state")
+
+    assert resp.status_code == 200
+    assert resp.json()["progress_seq"] == 4

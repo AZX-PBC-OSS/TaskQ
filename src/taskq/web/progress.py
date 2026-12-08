@@ -46,13 +46,21 @@ Design notes
   The check is cookie-only -- no session store, no DB round trip -- so
   server-side revocation of a still-validly-signed cookie is impossible by
   construction (docs/guides/sso.md states the same limits).
+- Per-job authorization: when ``authorize_job`` is supplied to
+  ``create_router``, both the SSE stream and the poll-state endpoint invoke it
+  before touching Redis, SSE slots, or PostgreSQL (failing closed on any
+  non-``True`` result, timeout, or exception). Live streams re-check per-job
+  authorization at most once per effective heartbeat interval so bursty
+  progress updates do not storm host authorization queries while revoked
+  principals still lose stream access within a bounded window.
 """
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, Final, Literal, cast
 from uuid import UUID
 
 import asyncpg
@@ -83,6 +91,10 @@ from taskq.web._sse_limit import (
     release_stream_slot,
     session_gate,
 )
+
+type JobAuthorizer = Callable[[Request, UUID], Awaitable[bool]]
+
+__all__ = ["JobAuthorizer", "create_router"]
 
 logger = structlog.get_logger("taskq.web.progress")
 
@@ -158,6 +170,16 @@ _MAX_PROGRESS_SEQ: int = 2**31 - 1
 # at least every 60 seconds; the same cap governs sse-starlette's fallback
 # ping below.
 _SSE_HEARTBEAT_CAP_SECS: float = 60.0
+
+# Upper bound on one per-job authorization callback invocation (both at
+# request entry and on heartbeat-bounded mid-stream rechecks). A wedged
+# host authorizer fails closed instead of pinning a request, SSE slot, or
+# Redis pub/sub subscription.
+_JOB_AUTHORIZATION_TIMEOUT_SECS: Final[float] = 5.0
+
+# Monotonic clock seam read at call time so tests can drive heartbeat-bounded
+# mid-stream authorization rechecks deterministically without sleeping.
+_monotonic_clock: Callable[[], float] = time.monotonic
 
 # JSON responses render through orjson (taskq._json), never stdlib json ,
 # byte-identical bodies to starlette's stdlib JSONResponse for these payloads.
@@ -267,6 +289,133 @@ def _resolve_last_event_id(
     return query_param
 
 
+async def _authorize_job_request(
+    authorize_job: JobAuthorizer,
+    request: Request,
+    job_id: UUID,
+    *,
+    endpoint: Literal["progress_stream", "job_state"],
+    clock: Callable[[], float] = time.monotonic,
+) -> float:
+    """Enforce per-job authorization at request entry, failing closed.
+
+    Returns the monotonic timestamp recorded after ``result is True``.
+    Any non-``True`` value raises HTTP 403, host ``HTTPException`` instances
+    propagate unchanged, timeouts log low-cardinality context and raise HTTP
+    503 with ``Retry-After: 2``, unexpected exceptions log low-cardinality
+    context and raise HTTP 500, and ``BaseException`` (including
+    ``CancelledError``) propagates unchanged.
+    """
+    try:
+        async with asyncio.timeout(_JOB_AUTHORIZATION_TIMEOUT_SECS):
+            result: object = await authorize_job(request, job_id)
+    except HTTPException:
+        raise
+    except TimeoutError:
+        logger.warning(
+            "progress-job-authorization-timeout",
+            job_id=str(job_id),
+            endpoint=endpoint,
+            timeout_seconds=_JOB_AUTHORIZATION_TIMEOUT_SECS,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="job authorization unavailable",
+            headers={"Retry-After": "2"},
+        ) from None
+    except Exception as exc:
+        logger.error(
+            "progress-job-authorization-failed",
+            job_id=str(job_id),
+            endpoint=endpoint,
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="job authorization failed",
+        ) from exc
+
+    if result is not True:
+        raise HTTPException(status_code=403, detail="job not authorized")
+
+    return clock()
+
+
+def _job_authorization_gate(
+    job_authorizer: Callable[[], Awaitable[bool]] | None,
+    *,
+    job_id: UUID,
+    channel: str,
+    recheck_interval_secs: float,
+    last_authorized_at: float | None,
+    clock: Callable[[], float],
+) -> Callable[[Literal["initial", "streaming"]], Awaitable[bool]]:
+    """Build a heartbeat-bounded per-job authorization gate for one SSE stream.
+
+    Re-invokes *job_authorizer* only when ``clock() - last_authorized_at >=
+    recheck_interval_secs``, bounding host authorization load to roughly one
+    call per heartbeat interval regardless of event burst rate. Any
+    non-``True`` return, ``HTTPException``, timeout, or unexpected exception
+    fails closed and logs low-cardinality fields without secrets.
+    """
+    authorized_at = (
+        0.0
+        if job_authorizer is None
+        else (clock() if last_authorized_at is None else last_authorized_at)
+    )
+
+    async def _job_still_authorized(stream_phase: Literal["initial", "streaming"]) -> bool:
+        nonlocal authorized_at
+        if job_authorizer is None:
+            return True
+        if clock() - authorized_at < recheck_interval_secs:
+            return True
+
+        try:
+            async with asyncio.timeout(_JOB_AUTHORIZATION_TIMEOUT_SECS):
+                result: object = await job_authorizer()
+        except HTTPException:
+            logger.warning(
+                "sse-job-authorization-revoked",
+                job_id=str(job_id),
+                channel=channel,
+                stream_phase=stream_phase,
+            )
+            return False
+        except TimeoutError:
+            logger.warning(
+                "sse-job-authorization-timeout",
+                job_id=str(job_id),
+                channel=channel,
+                stream_phase=stream_phase,
+                timeout_seconds=_JOB_AUTHORIZATION_TIMEOUT_SECS,
+            )
+            return False
+        except Exception as exc:
+            logger.error(
+                "sse-job-authorization-failed",
+                job_id=str(job_id),
+                channel=channel,
+                stream_phase=stream_phase,
+                error_type=type(exc).__name__,
+            )
+            return False
+
+        if result is not True:
+            logger.warning(
+                "sse-job-authorization-revoked",
+                job_id=str(job_id),
+                channel=channel,
+                stream_phase=stream_phase,
+            )
+            return False
+
+        authorized_at = clock()
+        return True
+
+    return _job_still_authorized
+
+
 # ------------------------------------------------------------------
 # SSE event generator
 # ------------------------------------------------------------------
@@ -284,6 +433,9 @@ async def _event_generator(
     sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     pool_readiness: Callable[[], bool] | None = None,
+    job_authorizer: Callable[[], Awaitable[bool]] | None = None,
+    last_authorized_at: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
 
@@ -303,6 +455,12 @@ async def _event_generator(
     ``pool_readiness`` is the host admin's cheap live-primary-pool check. It
     runs at the same cadence so closing the client ends even a stream whose
     ongoing transport is a caller-owned Redis client rather than Postgres.
+
+    ``job_authorizer`` is the bound per-job authorization re-check. When given,
+    it runs before yielding the initial snapshot or any streamed frame/keepalive
+    whenever ``clock() - last_authorized_at >= heartbeat_secs``. Revocation,
+    timeout, or unexpected error ends the stream immediately without emitting
+    ``event: done`` so the finally releases pubsub and the SSE slot.
     """
 
     _session_still_valid = session_gate(
@@ -310,6 +468,14 @@ async def _event_generator(
         logger,
         timeout_warning="sse-session-recheck-timeout",
         timeout_fields={"job_id": str(job_id), "channel": channel},
+    )
+    _job_still_authorized = _job_authorization_gate(
+        job_authorizer,
+        job_id=job_id,
+        channel=channel,
+        recheck_interval_secs=heartbeat_secs,
+        last_authorized_at=last_authorized_at,
+        clock=clock,
     )
 
     def _pool_still_ready() -> bool:
@@ -331,6 +497,9 @@ async def _event_generator(
                 channel=channel,
                 stream_phase="initial",
             )
+            return
+
+        if not await _job_still_authorized("initial"):
             return
 
         last_emitted_seq: int
@@ -409,6 +578,9 @@ async def _event_generator(
                     channel=channel,
                     stream_phase="streaming",
                 )
+                return
+
+            if not await _job_still_authorized("streaming"):
                 return
 
             if raw_msg is None:
@@ -537,6 +709,7 @@ def create_router(
     *,
     schema: str = "taskq",
     auth_dependency: Callable[..., Any] | None = None,
+    authorize_job: JobAuthorizer | None = None,
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
     max_sse_connections: int | None = None,
     resolve_pg_pool: Callable[[Request], asyncpg.Pool | None] | None = None,
@@ -573,6 +746,22 @@ def create_router(
         raises ``RuntimeError`` when it is omitted, unless
         ``TASKQ_PROGRESS_REQUIRE_AUTH=false`` suppresses the check; serving
         without auth always logs a warning.
+    authorize_job:
+        Optional async per-job authorization hook
+        (``Callable[[Request, UUID], Awaitable[bool]]``). When provided, both
+        the SSE stream and poll-state handlers invoke it at handler entry
+        before checking Redis availability, resolving ``Last-Event-ID``,
+        acquiring an SSE slot, subscribing to Redis, checking out a PostgreSQL
+        connection, or evaluating ``If-None-Match``. Fails closed: only an
+        exact ``True`` result permits access; any other return value raises
+        HTTP 403, a host ``HTTPException`` propagates unchanged (allowing HTTP
+        404 to hide job existence), a timeout beyond 5 s returns HTTP 503 with
+        ``Retry-After: 2``, and any other exception returns HTTP 500. Live SSE
+        streams also re-invoke ``authorize_job`` on a heartbeat-bounded cadence
+        (at most once per effective heartbeat interval, capped at 60 s) and end
+        the stream without ``event: done`` on revocation or failure. Passing
+        ``authorize_job`` does not satisfy or bypass the ``auth_dependency``
+        startup gate.
     sse_heartbeat_interval:
         Cadence for ``': keepalive'`` SSE comments (default 15 s).
     max_sse_connections:
@@ -829,10 +1018,22 @@ def create_router(
         emits one catch-up event from PG if ``progress_seq > last_event_id``,
         then resumes streaming.
 
-        HTTP 404, job not found.
-        HTTP 503, Redis not configured or unavailable.
+        HTTP 403, job not authorized.
+        HTTP 404, job not found (or host authorizer chose 404).
+        HTTP 500, job authorization failed unexpectedly.
+        HTTP 503, job authorization timed out or Redis not configured/unavailable.
         """
         nonlocal _degraded_mode_logged
+        last_authorized_at: float | None = None
+        if authorize_job is not None:
+            last_authorized_at = await _authorize_job_request(
+                authorize_job,
+                request,
+                job_id,
+                endpoint="progress_stream",
+                clock=_monotonic_clock,
+            )
+
         if redis_client is None:
             # One-time degraded-mode log (the operator-side companion of
             # the factory's ``admin-ui-no-redis-client`` startup warning):
@@ -856,9 +1057,10 @@ def create_router(
                 headers={"Retry-After": "2"},
             )
 
-        # Why here: after the cheap 503 guard (so an unconfigured Redis does
-        # not consume a slot) and before any pubsub subscription is created,
-        # so a rejected connection allocates nothing.
+        # Why here: after authorization and the cheap 503 guard (so an
+        # unauthorized request or unconfigured Redis does not consume a slot)
+        # and before any pubsub subscription is created, so a rejected
+        # connection allocates nothing.
         sse_slot_semaphore = await acquire_sse_slot("progress-stream", _max_sse)
         # One idempotent owner for the permit and the gauge: whichever exit
         # reaches release first -- this handler's except-arm before a
@@ -879,6 +1081,8 @@ def create_router(
                 redis_client=redis_client,
                 schema=schema,
                 session_verifier=session_verifier,
+                authorize_job=authorize_job,
+                last_authorized_at=last_authorized_at,
             )
         except BaseException:
             slot_lease.release()
@@ -894,6 +1098,8 @@ def create_router(
         redis_client: Any,
         schema: str,
         session_verifier: Callable[[Request], Awaitable[bool]] | None,
+        authorize_job: JobAuthorizer | None,
+        last_authorized_at: float | None,
     ) -> Response:
         resolved_last_event_id = _resolve_last_event_id(request, last_event_id)
         channel = progress_channel(schema, job_id)
@@ -1001,6 +1207,9 @@ def create_router(
             _session_verifier: Callable[[], Awaitable[bool]] | None = (
                 (lambda: session_verifier(request)) if session_verifier is not None else None
             )
+            _job_authorizer: Callable[[], Awaitable[bool]] | None = (
+                (lambda: authorize_job(request, job_id)) if authorize_job is not None else None
+            )
 
             return ManagedEventSourceResponse(
                 _event_generator(
@@ -1015,6 +1224,9 @@ def create_router(
                     heartbeat_secs=_effective_heartbeat_secs,
                     session_verifier=_session_verifier,
                     pool_readiness=_stream_pool_readiness(request),
+                    job_authorizer=_job_authorizer,
+                    last_authorized_at=last_authorized_at,
+                    clock=_monotonic_clock,
                 ),
                 leases=(slot_lease,),
                 on_close=_release_pubsub,
@@ -1059,8 +1271,20 @@ def create_router(
 
         HTTP 304, ``If-None-Match`` matches the current progress_seq: the
         client's rendered state is current, nothing to download.
-        HTTP 404, job not found.
+        HTTP 403, job not authorized.
+        HTTP 404, job not found (or host authorizer chose 404).
+        HTTP 500, job authorization failed unexpectedly.
+        HTTP 503, job authorization timed out.
         """
+        if authorize_job is not None:
+            await _authorize_job_request(
+                authorize_job,
+                request,
+                job_id,
+                endpoint="job_state",
+                clock=_monotonic_clock,
+            )
+
         progress_sql = _PROGRESS_SQL.format(schema=schema)
         async with pg_pool.acquire() as conn:
             row = await conn.fetchrow(progress_sql, job_id)
