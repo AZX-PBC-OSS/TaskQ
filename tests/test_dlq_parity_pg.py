@@ -19,12 +19,20 @@ from typing import Any
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
 from taskq._ids import new_uuid
+from taskq.actor import actor
+from taskq.actor_config import actor_config_from_ref
+from taskq.backend._protocol import ErrorInfo
 from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import DeadLetterFilter
+from taskq.retry import RetryPolicy
+from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
+from taskq.worker.startup import sync_actor_config
 
 from ._dlq_fixtures import (
     age_closed_episodes,
@@ -451,3 +459,77 @@ async def test_source_reopened_episode_prunes_while_source_is_hot_parity(
     memory_source = await memory_backend.get(memory_job)
     assert pg_source is not None and memory_source is not None
     assert (pg_source.status, memory_source.status) == ("pending", "pending")
+
+
+class _ConfiguredRedrivePayload(BaseModel):
+    value: int = 1
+
+
+async def test_redrive_default_max_attempts_from_actor_config_parity(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Unspecified redrive ``max_attempts`` resolves from stored actor config on both backends.
+
+    PostgreSQL seeds ``actor_config`` via ``sync_actor_config(actor_config_from_ref(ref))``
+    and ``InMemoryBackend`` via ``register_actor(ref)``; both must give the
+    redriven clone the actor's declared retry budget rather than a default.
+    """
+
+    @actor(
+        name="configured_redrive_actor",
+        queue="default",
+        retry=RetryPolicy(max_attempts=5),
+        result_ttl=timedelta(days=7),
+    )
+    async def configured_redrive_actor(payload: _ConfiguredRedrivePayload) -> None:
+        return None
+
+    pg_backend = clean_jobs_app.backend
+    worker_id = fresh_worker_id()
+    await ensure_worker(pg_backend, worker_id)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await sync_actor_config(
+            conn,
+            [actor_config_from_ref(configured_redrive_actor)],
+            schema=module_pg_schema.schema_name,
+        )
+    finally:
+        await conn.close()
+
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    memory_backend = InMemoryBackend(clock=FakeClock(start))
+    memory_backend.register_actor(configured_redrive_actor)
+
+    await _pg_failed_job(pg_backend, worker_id, actor="configured_redrive_actor", max_attempts=1)
+    memory_row = await memory_backend.enqueue(
+        make_enqueue_args(actor="configured_redrive_actor", max_attempts=1, scheduled_at=start)
+    )
+    memory_worker = new_uuid()
+    claimed = await memory_backend.dispatch_batch(
+        memory_worker, ["default"], 10, timedelta(seconds=60)
+    )
+    assert [job.id for job in claimed] == [memory_row.id]
+    await memory_backend.mark_failed_or_retry(
+        memory_row.id,
+        memory_worker,
+        ErrorInfo(error_class="ValueError", error_message="boom", error_traceback=None),
+        None,
+        attempt=1,
+        claim_epoch=1,
+    )
+
+    pg_entry = (await _pg_entry(pg_backend, actor="configured_redrive_actor"))[0]
+    memory_entry = (await _memory_entry(memory_backend, actor="configured_redrive_actor"))[0]
+
+    pg_outcome = await pg_backend.redrive_dead_letter(pg_entry.dead_letter_id)
+    memory_outcome = await memory_backend.redrive_dead_letter(memory_entry.dead_letter_id)
+
+    assert (pg_outcome.status, memory_outcome.status) == ("redriven", "redriven")
+    assert pg_outcome.redriven_job_id is not None
+    assert memory_outcome.redriven_job_id is not None
+    pg_clone = await pg_backend.get(pg_outcome.redriven_job_id)
+    memory_clone = await memory_backend.get(memory_outcome.redriven_job_id)
+    assert pg_clone is not None and memory_clone is not None
+    assert (pg_clone.max_attempts, memory_clone.max_attempts) == (5, 5)

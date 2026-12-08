@@ -1,18 +1,19 @@
-"""Unit tests for apply_pending phase-ordering guard and truncation
-interplay, using a fabricated migration set (monkeypatched ``discover``)
-and a fake connection -- no real database needed.
+"""Unit tests for the migration runner: ``apply_pending`` phase-ordering guard,
+truncation interplay, advisory-lock timeout handling, bounded teardown in
+``apply_pending_locked``, and the read-only ``schema_status`` /
+``SchemaStatus`` contract — using fabricated migration sets and fake
+connections with no real database needed.
 
 The integration scenarios against the real 01.00.03 migration set live in
-tests/test_idempotency_scope_migrations.py::TestPhaseOrderingGuard; these
-tests cover the branches that set cannot reach (a post-only version, and
-``target``/``max_steps`` truncation interacting with the guard). The tail
-section pins the bounded teardown in apply_pending_locked's ``finally``
-(dead-PG unlock-execute and owned-conn-close hangs).
+tests/test_idempotency_scope_migrations.py::TestPhaseOrderingGuard; the
+real-PostgreSQL ``schema_status`` scenarios live in
+tests/test_migrate_coverage.py.
 """
 
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import FrozenInstanceError
 from typing import Any
 
 import asyncpg
@@ -714,6 +715,18 @@ def test_schema_status_empty_discovered_fails_closed() -> None:
     assert status.unknown == frozenset()
     assert status.is_ready is False
     assert status.is_current is False
+
+
+def test_schema_status_is_frozen() -> None:
+    """SchemaStatus is a frozen snapshot whose fields reject mutation."""
+    status = migrate_mod.SchemaStatus(
+        schema="taskq",
+        discovered=("01.00.00_01:pre",),
+        applied=frozenset({"01.00.00_01:pre"}),
+        drifts=(),
+    )
+    with pytest.raises(FrozenInstanceError):
+        status.schema = "other"  # type: ignore[misc]  # Why: asserting the frozen dataclass rejects field assignment.
 
 
 async def test_schema_status_empty_discover_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

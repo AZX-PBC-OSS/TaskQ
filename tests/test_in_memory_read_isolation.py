@@ -695,9 +695,9 @@ async def test_schedule_record_nested_metadata_does_not_alias_storage() -> None:
 
 
 async def test_register_actor_nested_metadata_does_not_alias_storage() -> None:
-    """``register_actor`` copies dispatch/capacity config and deep-copies
-    nested metadata so mutating the ``ActorRef`` afterwards never aliases
-    stored backend state, while keeping stub registration separate."""
+    """``register_actor`` stores full actor config and deep-copies nested
+    metadata so mutating the ``ActorRef`` afterwards never aliases stored
+    backend state, while keeping stub registration separate."""
     from pydantic import BaseModel
 
     from taskq.actor import actor
@@ -788,7 +788,9 @@ async def test_register_actors_nested_metadata_does_not_alias_storage() -> None:
         "batch_actor_one": 3,
         "batch_actor_two": 8,
     }
-    assert backend._actor_configs_meta["batch_actor_one"].max_concurrent == 1  # pyright: ignore[reportPrivateUsage]  # Why: verifying stored concurrency cap and deep-copied metadata directly.
-    assert backend._actor_configs_meta["batch_actor_one"].metadata == {"nested": {"slot": 1}}  # pyright: ignore[reportPrivateUsage]
-    assert backend._actor_configs_meta["batch_actor_two"].max_concurrent == 4  # pyright: ignore[reportPrivateUsage]
-    assert backend._actor_configs_meta["batch_actor_two"].metadata == {"nested": {"slot": 2}}  # pyright: ignore[reportPrivateUsage]
+    stored_one = backend._actor_configs_meta["batch_actor_one"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies concurrency cap and deep-copy isolation directly.
+    stored_two = backend._actor_configs_meta["batch_actor_two"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies concurrency cap and deep-copy isolation directly.
+    assert stored_one.max_concurrent == 1
+    assert stored_one.metadata == {"nested": {"slot": 1}}
+    assert stored_two.max_concurrent == 4
+    assert stored_two.metadata == {"nested": {"slot": 2}}

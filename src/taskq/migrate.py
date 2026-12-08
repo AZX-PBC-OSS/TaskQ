@@ -792,28 +792,33 @@ class SchemaStatus:
         return bool(self.discovered) and not self.pending_pre and not self.drifts
 
 
-async def _read_ledger_checksums(conn: asyncpg.Connection, schema: str) -> dict[str, str]:
+async def _read_ledger_checksums(
+    conn: asyncpg.Connection, schema: str
+) -> tuple[bool, dict[str, str]]:
     """Read ``version -> checksum`` rows from ``{schema}.schema_migrations``.
 
-    Returns an empty dict when the schema or ledger table does not yet exist.
+    Returns ``(False, {})`` when the schema or ledger table does not yet exist,
+    or ``(True, {version: checksum, ...})`` when the ledger table is present.
     Read-only: runs at most two lightweight ``SELECT`` queries with no writes,
     transactions, or advisory locks.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
-    exists = await conn.fetchval(
-        """
-        SELECT EXISTS (
-            SELECT 1 FROM information_schema.tables
-            WHERE table_schema = $1 AND table_name = 'schema_migrations'
+    exists = bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = $1 AND table_name = 'schema_migrations'
+            )
+            """,
+            schema,
         )
-        """,
-        schema,
     )
     if not exists:
-        return {}
+        return False, {}
     rows = await conn.fetch(f'SELECT version, checksum FROM "{schema}".schema_migrations')
-    return {r["version"]: r["checksum"] for r in rows}
+    return True, {r["version"]: r["checksum"] for r in rows}
 
 
 async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
@@ -822,7 +827,8 @@ async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
     Returns an empty set if the schema or table does not yet exist, a
     fresh database is the common case on first ``migrate up``.
     """
-    return set(await _read_ledger_checksums(conn, schema))
+    _, applied_checksums = await _read_ledger_checksums(conn, schema)
+    return set(applied_checksums)
 
 
 def _variant_templates(filename: str) -> list[str]:
@@ -898,7 +904,7 @@ async def checksum_drifts(conn: asyncpg.Connection, *, schema: str) -> dict[str,
     which is why callers should surface the result prominently rather
     than bury it among pending entries.
     """
-    applied_checksums = await _read_ledger_checksums(conn, schema)
+    _, applied_checksums = await _read_ledger_checksums(conn, schema)
     if not applied_checksums:
         return {}
     drift_list = _detect_checksum_drifts(discover(), applied_checksums, schema)
@@ -922,7 +928,7 @@ async def schema_status(
     ``is_ready=False``, and ``is_current=False``. Database and discovery errors
     propagate directly so an unreadable ledger never reports as healthy.
     """
-    applied_checksums = await _read_ledger_checksums(conn, schema)
+    _, applied_checksums = await _read_ledger_checksums(conn, schema)
     all_migrations = discover()
     drifts = tuple(_detect_checksum_drifts(all_migrations, applied_checksums, schema))
     return SchemaStatus(
@@ -1051,24 +1057,8 @@ async def apply_pending(
         capabilities = await probe_pg_capabilities(conn, prefer_sql=prefer_sql)
     require_supported_pg(capabilities)
 
-    exists = await conn.fetchval(
-        """
-        SELECT EXISTS (
-            SELECT 1 FROM information_schema.tables
-            WHERE table_schema = $1 AND table_name = 'schema_migrations'
-        )
-        """,
-        schema,
-    )
-    if exists:
-        applied_rows = await conn.fetch(
-            f'SELECT version, checksum FROM "{schema}".schema_migrations'
-        )
-        applied_keys: set[str] = {r["version"] for r in applied_rows}
-        applied_checksums: dict[str, str] = {r["version"]: r["checksum"] for r in applied_rows}
-    else:
-        applied_keys = set()
-        applied_checksums: dict[str, str] = {}
+    exists, applied_checksums = await _read_ledger_checksums(conn, schema)
+    applied_keys = set(applied_checksums)
 
     all_migrations = discover()
 

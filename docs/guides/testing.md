@@ -138,7 +138,8 @@ not need to test enqueue/dispatch behaviour. See
 ### Actor-config registration
 
 When using `JobsClient` with `InMemoryBackend`, register actor configs so the
-backend knows each actor's `max_concurrent`, `max_pending`, `queue`, and `metadata`.
+backend knows each actor's routing, capacity, retry, result-expiry, and
+metadata configuration (the in-memory mirror of `actor_config` on PostgreSQL).
 If you already have `@actor` references, pass them directly to `register_actor`
 or `register_actors`:
 
@@ -149,10 +150,12 @@ backend.register_actor(double_value)
 backend.register_actors([double_value])
 ```
 
-`register_actor` and `register_actors` register dispatch and capacity
-configuration only (deep-copying `metadata` so post-registration mutations do not
-alias backend state). Execution stubs are still installed separately via
-`register_stub` when driving `run_until_drained()`.
+`register_actor` and `register_actors` store the full actor configuration
+projected from each `ActorRef` — including `queue`, `max_concurrent`,
+`max_pending`, retry policy, `result_ttl`, `capacity_owner`, and a deep copy of
+`metadata` so post-registration mutations do not alias backend state. Execution
+stubs remain separate and are installed via `register_stub` when driving
+`run_until_drained()`.
 
 You can also register raw `ActorConfig` rows directly:
 

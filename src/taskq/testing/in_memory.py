@@ -75,7 +75,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str, loads, sanitize_nul_str, sanitize_surrogates
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import ActorConfig, actor_config_from_ref
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._cursor import (
     decode_batch_cursor,
@@ -730,26 +730,21 @@ class InMemoryBackend:
         _register_actor_configs(self, configs)
 
     def register_actor(self, ref: "ActorRef[Any, Any]") -> None:
-        """Register dispatch and capacity configuration from an :class:`ActorRef`.
+        """Register full actor configuration from an :class:`ActorRef`.
 
-        Mirrors ``sync_actor_config`` on PostgreSQL by copying ``name``,
-        ``queue``, ``max_concurrent``, ``max_pending``, and a deep copy of
-        ``metadata`` into the backend's actor-config registry.
+        Mirrors ``sync_actor_config`` on PostgreSQL by projecting *ref* via
+        :func:`~taskq.actor_config.actor_config_from_ref` (dispatch, capacity,
+        retry, and result-expiry fields) with a deep copy of ``metadata`` so
+        subsequent caller mutations do not alias stored backend state.
 
-        Registers dispatch and capacity configuration only. Install execution
-        stubs separately via :meth:`register_stub` when driving
-        :meth:`run_until_drained`.
+        Registers actor configuration only. Install execution stubs separately
+        via :meth:`register_stub` when driving :meth:`run_until_drained`.
         """
-        self.register_actor_config(
-            actor=ref.name,
-            queue=ref.queue,
-            max_concurrent=ref.max_concurrent,
-            max_pending=ref.max_pending,
-            metadata=copy.deepcopy(ref.metadata),
-        )
+        config = replace(actor_config_from_ref(ref), metadata=copy.deepcopy(ref.metadata))
+        self._actor_configs_meta[config.actor] = config
 
     def register_actors(self, refs: "Iterable[ActorRef[Any, Any]]") -> None:
-        """Register dispatch and capacity configuration for each :class:`ActorRef` in *refs*.
+        """Register full actor configuration for each :class:`ActorRef` in *refs*.
 
         Delegates each ref to :meth:`register_actor`. Install execution stubs
         separately via :meth:`register_stub` when driving
