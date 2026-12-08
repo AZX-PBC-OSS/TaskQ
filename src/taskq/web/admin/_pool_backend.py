@@ -1,17 +1,21 @@
-"""The read-only backend the admin pages read through when the host supplies none.
+"""Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
-The admin router is frequently mounted standalone (``taskq ui serve``), where
-the host passes no ``backend=``: the mutation routes fail closed with ``503``
-by contract, but the dead-letter read pages still have to render the queue they
-describe. Those reads go through the same read seams the client and the CLI
-use -- the keyset DLQ pagination, the filter SQL, the ``jobs`` ->
-``jobs_archive`` fallback -- over the admin pool, so the page cannot drift from
-the operator surfaces and there is no second query implementation to maintain.
+Defines :class:`AdminMutationBackend` (the seven ``CheckoutPool``-safe verbs
+admin mutation routes invoke) and :class:`AdminReadBackend` (the three reads
+the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
-The adapter owns no resources and resolves the pool on every checkout, exactly
-like the long-lived admin routes: ``taskq ui serve`` swaps ``app.state.taskq_pg_pool``
-on a credential rotation, and an adapter that captured the pool it was built
-with would keep reading from a closed one.
+Both standalone mounts (``taskq ui serve``, where ``backend=None`` and mutation
+routes fail closed with ``503``) and concrete :class:`PostgresBackend`
+deployments route their dead-letter read pages through the shared PostgreSQL
+read adapter over the live admin pool. Those reads go through the same read
+seams the client and CLI use -- the keyset DLQ pagination, the filter SQL, and
+the ``jobs`` -> ``jobs_archive`` fallback -- so the pages cannot drift from the
+operator surfaces and every checkout stays bounded by
+``TASKQ_ADMIN_ACQUIRE_TIMEOUT``.
+
+The adapter owns no resources and resolves both the live pool and the current
+acquire timeout on every checkout, so credential rotations and settings updates
+take effect on the next read.
 """
 
 from collections.abc import Callable, Sequence
@@ -120,18 +124,17 @@ def read_backend_over_pool(
     resolve_pool: Callable[[], asyncpg.Pool],
     *,
     schema: str,
-    acquire_timeout: float | Callable[[], float],
+    acquire_timeout: Callable[[], float],
 ) -> AdminReadBackend:
     """Build a read backend that borrows whatever pool *resolve_pool* answers.
 
-    Every checkout goes through the admin's bounded pool wrapper carrying
-    *acquire_timeout* (resolved per checkout when callable), so pool
-    exhaustion produces the same bounded ``503`` as the router's direct query
-    paths. *schema* is validated at construction, so an invalid schema fails at
-    router construction (startup) rather than on the first page view.
+    Every checkout goes through the admin's bounded pool wrapper carrying the
+    current timeout returned by *acquire_timeout*, so pool exhaustion produces
+    the same bounded ``503`` as the router's direct query paths. *schema* is
+    validated at construction, so an invalid schema fails at router
+    construction (startup) rather than on the first page view.
     """
-    resolve_timeout = acquire_timeout if callable(acquire_timeout) else (lambda: acquire_timeout)
     return PostgresReadBackend(
-        lambda: BoundedPool(resolve_pool(), acquire_timeout=resolve_timeout(), role="admin"),
+        lambda: BoundedPool(resolve_pool(), acquire_timeout=acquire_timeout(), role="admin"),
         schema=schema,
     )

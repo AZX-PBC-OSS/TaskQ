@@ -58,6 +58,7 @@ from taskq.web.admin._state import (
     resolve_live_backend,
     resolve_live_pg_pool,
     resolve_live_redis_client,
+    resolve_live_settings,
     resolve_live_stream_pool,
     resolve_state_attr,
     resolve_state_optional,
@@ -286,18 +287,13 @@ def _is_admin_pool_ready(request: Request) -> bool:
 def get_settings(request: Request) -> TaskQSettings:
     """Dependency: yields the TaskQSettings from ``app.state``.
 
-    Reads ``app.state.taskq_settings`` first so a host application's own
-    ``app.state.settings`` is never clobbered or misread. Falls back to
-    ``app.state.settings`` only when ``taskq_settings`` is absent and the
-    legacy attribute is actually a :class:`TaskQSettings` instance.
+    Delegates to :func:`~taskq.web.admin._state.resolve_live_settings` so
+    direct routes, backend mutations, the bounded read adapter, and the shared
+    SAML replay store share one settings-selection rule.
     """
-    state = request.app.state
-    if hasattr(state, "taskq_settings"):
-        s: TaskQSettings = state.taskq_settings
-        return s
-    legacy: Any = getattr(state, "settings", None)
-    if isinstance(legacy, TaskQSettings):
-        return legacy
+    settings = resolve_live_settings(request.app.state)
+    if settings is not None:
+        return settings
     raise AttributeError(
         "TaskQ admin settings not found on app.state.taskq_settings "
         "(call setup_admin_state(app, bundle) before serving admin requests)"
@@ -507,7 +503,6 @@ def get_schema(request: Request) -> str:
 def get_read_backend(
     request: Request,
     schema: str = Depends(get_schema),
-    settings: TaskQSettings = Depends(get_settings),
 ) -> AdminReadBackend:
     """Dependency: the read backend this router's read pages read through.
 
@@ -536,11 +531,10 @@ def get_read_backend(
     )
     if cached is not None:
         return cached
-    fallback_timeout = settings.admin_acquire_timeout
     built = read_backend_over_pool(
         lambda: resolve_live_pg_pool(state),
         schema=schema,
-        acquire_timeout=lambda: resolve_live_admin_acquire_timeout(state, default=fallback_timeout),
+        acquire_timeout=lambda: resolve_live_admin_acquire_timeout(state),
     )
     state.taskq_pool_backend = built
     return built
@@ -1309,8 +1303,8 @@ def setup_admin_state(
     app.state.taskq_actor_fire_policies = bundle.actor_fire_policies
     app.state.taskq_session_verifier = bundle.session_verifier
     app.state.taskq_workflow_app = bundle.workflow_app
-    # The read adapter caches the schema and timeout wiring it was built for,
-    # so it must not outlive the bundle that built it; the next read rebuilds it.
+    # The read adapter caches the schema it was built for, so it must not
+    # outlive the bundle that built it; the next read rebuilds it.
     app.state.taskq_pool_backend = None
     install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
 

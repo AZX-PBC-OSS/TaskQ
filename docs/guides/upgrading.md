@@ -4674,6 +4674,38 @@ contract changed at this boot; it is informational, never an error, and no
 `force` flag is involved. To make a hand edit durable, change the
 `@actor(...)` literal in code to match instead.
 
+### Admin UI checkouts are bounded across backend mutations, PostgreSQL reads, and SAML replay
+
+> **Unreleased.** Behaviour change for embedded hosts supplying a concrete
+> `PostgresBackend` (or `client=`) to `create_router()` / `setup_admin_state()`.
+
+Every PostgreSQL pool checkout on the admin surface now enforces
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` s) rather than waiting
+indefinitely on a saturated pool:
+
+- **Backend-mediated mutations** (`POST /jobs/{id}/cancel`, `/jobs/{id}/retry`,
+  `/schedules/{id}/run`, and `/dead-letters/...` redrive/discard) wrap concrete
+  `PostgresBackend` instances in a narrow bounded mutation view so every
+  checkout bounds to `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (answering `503` with
+  `Retry-After: 2` and logging `pool-acquire-timeout`) without mutating the
+  caller's backend.
+- **Concrete `PostgresBackend` read routing**: read pages (including
+  `/dead-letters` and bulk-mutation re-renders) now read through the shared
+  bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's
+  `schema` instead of directly through the supplied backend's worker pool
+  (non-PostgreSQL backends such as `InMemoryBackend` still pass through
+  verbatim). If your admin `pg_pool` connects with a different role or endpoint
+  than `backend`, confirm it has read access to the bundle schema.
+- **Schema-mismatch refusal at startup**: passing a concrete `PostgresBackend`
+  whose `backend.schema != schema` now raises `ValueError` at `create_router()`
+  construction or `setup_admin_state()` readiness so reads and mutations cannot
+  silently target different schemas. Schema equality is enforced at construction
+  and readiness, not re-validated on a later mid-life `app.state.taskq_backend`
+  swap.
+- **Shared SAML replay store**: `_PostgresSamlReplayStore` checkouts now honor
+  `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (`role="admin-saml"`) and fail closed through
+  the callback's error redirect when the pool is saturated.
+
 ## Shipped migration files are immutable
 
 A migration file's bytes are part of its contract. The runner records a

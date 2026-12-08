@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,11 +31,16 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import EnqueueArgs
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
-from taskq.settings import WorkerSettings
+from taskq.constants import DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin._factory import get_backend
+from taskq.web.admin._factory import get_backend, get_settings
+from taskq.web.admin._state import (
+    resolve_live_admin_acquire_timeout,
+    resolve_live_settings,
+)
 from tests._dlq_fixtures import enqueue_and_claim, ensure_worker, failed_job, fresh_worker_id
 
 from ._fixtures import admin_app, admin_client, admin_csrf_token
@@ -222,6 +228,95 @@ def test_queue_overview_answers_503_when_the_pool_is_exhausted(
     assert 0.5 in pool.timeouts
 
 
+async def test_cached_read_adapter_observes_in_place_timeout_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mutating ``app.state.taskq_settings.admin_acquire_timeout`` in place
+    takes effect on the next request through an already-cached read adapter
+    without rebuilding or invalidating ``app.state.taskq_pool_backend``."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    exhausted = _AlwaysExhaustedPool()
+    app = admin_app(cast("Any", exhausted), "taskq")
+    app.state.taskq_db_clock_offset.expires_at = time.monotonic() + 300.0
+
+    async with admin_client(app) as client:
+        first = await client.get("/dead-letters")
+        assert first.status_code == 503
+        assert first.headers["Retry-After"] == "2"
+        cached_adapter = app.state.taskq_pool_backend
+        assert cached_adapter is not None
+
+        app.state.taskq_settings.admin_acquire_timeout = 0.75
+
+        second = await client.get("/dead-letters")
+
+    assert second.status_code == 503
+    assert second.headers["Retry-After"] == "2"
+    assert app.state.taskq_pool_backend is cached_adapter
+    assert exhausted.timeouts == [0.25, 0.75]
+
+
+def test_settings_selection_is_consistent_across_mixed_namespaced_and_legacy_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``get_settings`` and ``resolve_live_admin_acquire_timeout`` share one
+    settings-selection rule across namespaced, legacy, and mixed state shapes."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "30.0")
+    legacy_settings = TaskQSettings.load(read_dotfiles=False)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "1.25")
+    namespaced_settings = TaskQSettings.load(read_dotfiles=False)
+
+    # Mixed namespaced pool/schema + legacy TaskQSettings (no taskq_settings):
+    # both accessors must agree rather than splitting 30.0 vs default 5.0.
+    mixed_state = SimpleNamespace(
+        taskq_pg_pool=object(),
+        taskq_schema="taskq",
+        settings=legacy_settings,
+    )
+    mixed_req = cast("Any", SimpleNamespace(app=SimpleNamespace(state=mixed_state)))
+    assert resolve_live_settings(mixed_state) is legacy_settings
+    assert get_settings(mixed_req) is legacy_settings
+    assert resolve_live_admin_acquire_timeout(mixed_state) == 30.0
+
+    # When taskq_settings is present alongside legacy settings, taskq_settings wins.
+    both_state = SimpleNamespace(
+        taskq_pg_pool=object(),
+        taskq_schema="taskq",
+        taskq_settings=namespaced_settings,
+        settings=legacy_settings,
+    )
+    both_req = cast("Any", SimpleNamespace(app=SimpleNamespace(state=both_state)))
+    assert resolve_live_settings(both_state) is namespaced_settings
+    assert get_settings(both_req) is namespaced_settings
+    assert resolve_live_admin_acquire_timeout(both_state) == 1.25
+
+    # Foreign host app.state.settings is never misread as TaskQSettings.
+    foreign_state = SimpleNamespace(
+        taskq_pg_pool=object(),
+        taskq_schema="taskq",
+        settings=SimpleNamespace(admin_acquire_timeout=99.0),
+    )
+    foreign_req = cast("Any", SimpleNamespace(app=SimpleNamespace(state=foreign_state)))
+    assert resolve_live_settings(foreign_state) is None
+    with pytest.raises(AttributeError, match="taskq_settings"):
+        get_settings(foreign_req)
+    assert resolve_live_admin_acquire_timeout(foreign_state) == DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+
+    # Explicit taskq_settings=None does not fall back to legacy app.state.settings.
+    explicit_none_state = SimpleNamespace(
+        taskq_pg_pool=object(),
+        taskq_schema="taskq",
+        taskq_settings=None,
+        settings=legacy_settings,
+    )
+    explicit_none_req = cast("Any", SimpleNamespace(app=SimpleNamespace(state=explicit_none_state)))
+    assert resolve_live_settings(explicit_none_state) is None
+    with pytest.raises(AttributeError, match="taskq_settings"):
+        get_settings(explicit_none_req)
+    assert resolve_live_admin_acquire_timeout(explicit_none_state) == DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+
+
 # ── Backend-mediated admin mutations ────────────────────────────────────
 
 
@@ -285,6 +380,7 @@ def _postgres_backend(pool: Any, schema: str) -> PostgresBackend:
     )
 
 
+@pytest.mark.integration
 async def test_job_cancel_bounds_write_cancel_request_after_preflight(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -331,6 +427,7 @@ async def test_job_cancel_bounds_write_cancel_request_after_preflight(
     )
 
 
+@pytest.mark.integration
 async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -370,6 +467,7 @@ async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
     assert stored is not None and stored.cancel_phase == 1
 
 
+@pytest.mark.integration
 async def test_job_retry_bounds_retry_job_after_preflight(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -407,6 +505,7 @@ async def test_job_retry_bounds_retry_job_after_preflight(
     )
 
 
+@pytest.mark.integration
 async def test_schedule_run_now_bounds_enqueue_on_saturated_backend_pool(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -455,6 +554,7 @@ async def test_schedule_run_now_bounds_enqueue_on_saturated_backend_pool(
     )
 
 
+@pytest.mark.integration
 async def test_admin_mutation_view_never_mutates_caller_postgres_backend(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,

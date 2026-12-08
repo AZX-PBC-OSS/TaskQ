@@ -1851,6 +1851,9 @@ async def test_bulk_post_refreshes_the_offset_under_legacy_app_state_wiring(
     assert not hasattr(app.state, "taskq_db_clock_offset"), (
         "the manual wiring never writes the TaskQ-namespaced keys"
     )
+    assert ">5 minutes ago</td>" not in resp.text, (
+        "the re-rendered list aged the remaining row from the stale offset"
+    )
 
 
 # ── bounded pool checkouts across DLQ reads, mutations, and lifecycle ───
@@ -1945,8 +1948,8 @@ async def test_read_pages_with_postgres_backend_or_client_bound_checkouts_on_sat
             setup_admin_state(app, bundle)
             app.include_router(bundle.router)
             _fresh_clock_offset(app)
-            # Simulate exhaustion on the client's live pool without closing the client.
-            tq._pool = cast("Any", exhausted)  # pyright: ignore[reportPrivateUsage]  # Why: simulates exhaustion on the live client pool handle.
+            # Public pool_factory= runs version/schema probes during open() and cannot swap to an exhausted double post-open.
+            tq._pool = cast("Any", exhausted)  # pyright: ignore[reportPrivateUsage]  # Why: simulates exhaustion on the live client pool handle after open().
 
         with structlog.testing.capture_logs() as logs:
             resp = await _get(app, url)
@@ -1982,7 +1985,6 @@ async def test_non_postgres_backends_pass_through_read_and_mutation_dependencies
             get_read_backend(
                 cast("Any", request),
                 schema="taskq",
-                settings=app.state.taskq_settings,
             )
             is backend
         )
@@ -2345,9 +2347,6 @@ async def test_bulk_dlq_post_rerender_uses_bounded_read_backend_on_saturated_adm
     assert set(exhausted_admin_pool.acquire_timeouts) == {0.25}
     assert any(
         e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.25 for e in logs
-    )
-    assert ">5 minutes ago</td>" not in resp.text, (
-        "the re-rendered list aged the remaining row from the stale offset"
     )
 
 

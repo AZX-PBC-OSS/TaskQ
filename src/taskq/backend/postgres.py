@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import ClassVar, Literal
+from typing import ClassVar, Literal, Protocol, TypedDict, Unpack
 from uuid import UUID
 
 import asyncpg
@@ -336,139 +336,152 @@ class PostgresReadBackend:
         return await _get_dead_letter(self._resolve_pool(), self._schema_name, dead_letter_id)
 
 
+class _RedriveDeadLetterKwargs(TypedDict, total=False):
+    request_id: UUID | None
+    actor_by: str | None
+    max_attempts: int | None
+    time_budget: timedelta | None
+
+
+class _RedriveDeadLettersKwargs(TypedDict, total=False):
+    limit: int
+    batch_size: int
+    request_id: UUID | None
+    actor_by: str | None
+    max_attempts: int | None
+    time_budget: timedelta | None
+    dry_run: bool
+
+
+class _DiscardDeadLettersKwargs(TypedDict, total=False):
+    actor_by: str | None
+    limit: int
+    batch_size: int
+    dry_run: bool
+
+
+class _RedriveDeadLetterOn(Protocol):
+    def __call__(
+        self,
+        pool: CheckoutPool,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = ...,
+        actor_by: str | None = ...,
+        max_attempts: int | None = ...,
+        time_budget: timedelta | None = ...,
+    ) -> Awaitable[RedriveOutcome]: ...
+
+
+class _RedriveDeadLettersOn(Protocol):
+    def __call__(
+        self,
+        pool: CheckoutPool,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = ...,
+        batch_size: int = ...,
+        request_id: UUID | None = ...,
+        actor_by: str | None = ...,
+        max_attempts: int | None = ...,
+        time_budget: timedelta | None = ...,
+        dry_run: bool = ...,
+    ) -> Awaitable[RedriveBatchResult]: ...
+
+
+class _DiscardDeadLettersOn(Protocol):
+    def __call__(
+        self,
+        pool: CheckoutPool,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = ...,
+        limit: int = ...,
+        batch_size: int = ...,
+        dry_run: bool = ...,
+    ) -> Awaitable[DiscardBatchResult]: ...
+
+
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
     Exposes only the seven ``CheckoutPool``-safe verbs the admin UI invokes
-    through its backend dependency, wrapping the underlying backend's live
-    ``_worker_pool`` via *wrap_pool* on every call. Resolving the pool per call
-    preserves credential hot-reload (``TaskQ.reload_credentials()``), the
-    backend's write-capable role, its ``command_timeout`` lock budgets, and
-    isolation of the caller's original :class:`PostgresBackend`.
+    through its backend dependency, delegating to the owning backend's
+    pool-parameterized helpers while resolving and wrapping the live worker
+    pool on every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
     """
 
-    __slots__ = ("_backend", "_wrap_pool")
+    __slots__ = (
+        "_discard_dead_letters_on",
+        "_enqueue_on",
+        "_get_on",
+        "_pool",
+        "_redrive_dead_letter_on",
+        "_redrive_dead_letters_on",
+        "_retry_job_on",
+        "_write_cancel_request_on",
+    )
 
     def __init__(
         self,
-        backend: "PostgresBackend",
-        wrap_pool: Callable[[asyncpg.Pool], CheckoutPool],
+        *,
+        resolve_pool: Callable[[], CheckoutPool],
+        get_on: Callable[[CheckoutPool, JobId], Awaitable[JobRow | None]],
+        enqueue_on: Callable[[CheckoutPool, EnqueueArgs], Awaitable[JobRow]],
+        write_cancel_request_on: Callable[[CheckoutPool, JobId, str | None], Awaitable[bool]],
+        retry_job_on: Callable[[CheckoutPool, JobId], Awaitable[bool]],
+        redrive_dead_letter_on: _RedriveDeadLetterOn,
+        redrive_dead_letters_on: _RedriveDeadLettersOn,
+        discard_dead_letters_on: _DiscardDeadLettersOn,
     ) -> None:
-        self._backend = backend
-        self._wrap_pool = wrap_pool
-
-    def _pool(self) -> CheckoutPool:
-        return self._wrap_pool(
-            self._backend._worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class in this module resolving the live worker pool per call.
-        )
+        self._pool = resolve_pool
+        self._get_on = get_on
+        self._enqueue_on = enqueue_on
+        self._write_cancel_request_on = write_cancel_request_on
+        self._retry_job_on = retry_job_on
+        self._redrive_dead_letter_on = redrive_dead_letter_on
+        self._redrive_dead_letters_on = redrive_dead_letters_on
+        self._discard_dead_letters_on = discard_dead_letters_on
 
     async def get(self, job_id: JobId) -> JobRow | None:
-        return await _get(
-            self._pool(),
-            self._backend._sql,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's rendered SQL bundle.
-            job_id,
-        )
+        return await self._get_on(self._pool(), job_id)
 
     async def enqueue(self, args: EnqueueArgs) -> JobRow:
-        max_pending_ms, unique_for_ms, idempotency_ms = self._backend._enqueue_lock_budgets()  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's lock-budget resolution.
-        return await _enqueue(
-            self._pool(),
-            self._backend._sql,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's rendered SQL bundle.
-            self._backend.schema,
-            self._backend._clock,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's clock.
-            args,
-            max_pending_lock_timeout_ms=max_pending_ms,
-            unique_for_lock_timeout_ms=unique_for_ms,
-            idempotency_lock_timeout_ms=idempotency_ms,
-        )
+        return await self._enqueue_on(self._pool(), args)
 
     async def write_cancel_request(
         self,
         job_id: JobId,
         reason: str | None,
     ) -> bool:
-        return await self._backend._write_cancel_request_on(  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class delegating to the CheckoutPool-parameterized implementation.
-            self._pool(), job_id, reason
-        )
+        return await self._write_cancel_request_on(self._pool(), job_id, reason)
 
     async def retry_job(self, job_id: JobId) -> bool:
-        return await self._backend._retry_job_on(  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class delegating to the CheckoutPool-parameterized implementation.
-            self._pool(), job_id
-        )
+        return await self._retry_job_on(self._pool(), job_id)
 
     async def redrive_dead_letter(
         self,
         dead_letter_id: UUID,
-        *,
-        request_id: UUID | None = None,
-        actor_by: str | None = None,
-        max_attempts: int | None = None,
-        time_budget: timedelta | None = None,
+        **kwargs: Unpack[_RedriveDeadLetterKwargs],
     ) -> RedriveOutcome:
-        return await _redrive_dead_letter(
-            self._pool(),
-            self._backend.schema,
-            dead_letter_id,
-            request_id=request_id,
-            actor_by=actor_by,
-            max_attempts=max_attempts,
-            time_budget=time_budget,
-            statement_timeout_ms=int(
-                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
-            ),
-        )
+        return await self._redrive_dead_letter_on(self._pool(), dead_letter_id, **kwargs)
 
     async def redrive_dead_letters(
         self,
         filters: DeadLetterFilter,
-        *,
-        limit: int = 100,
-        batch_size: int = 100,
-        request_id: UUID | None = None,
-        actor_by: str | None = None,
-        max_attempts: int | None = None,
-        time_budget: timedelta | None = None,
-        dry_run: bool = False,
+        **kwargs: Unpack[_RedriveDeadLettersKwargs],
     ) -> RedriveBatchResult:
-        return await _redrive_dead_letters(
-            self._pool(),
-            self._backend.schema,
-            filters,
-            limit=limit,
-            batch_size=batch_size,
-            request_id=request_id,
-            actor_by=actor_by,
-            max_attempts=max_attempts,
-            time_budget=time_budget,
-            dry_run=dry_run,
-            statement_timeout_ms=int(
-                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
-            ),
-        )
+        return await self._redrive_dead_letters_on(self._pool(), filters, **kwargs)
 
     async def discard_dead_letters(
         self,
         target: DeadLetterFilter | Sequence[UUID],
         *,
         reason: str,
-        actor_by: str | None = None,
-        limit: int = 100,
-        batch_size: int = 100,
-        dry_run: bool = False,
+        **kwargs: Unpack[_DiscardDeadLettersKwargs],
     ) -> DiscardBatchResult:
-        return await _discard_dead_letters(
-            self._pool(),
-            self._backend.schema,
-            target,
-            reason=reason,
-            actor_by=actor_by,
-            limit=limit,
-            batch_size=batch_size,
-            dry_run=dry_run,
-            statement_timeout_ms=int(
-                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
-            ),
-        )
+        return await self._discard_dead_letters_on(self._pool(), target, reason=reason, **kwargs)
 
 
 class PostgresBackend:
@@ -675,7 +688,16 @@ class PostgresBackend:
         wrap_pool: Callable[[asyncpg.Pool], CheckoutPool],
     ) -> PostgresMutationView:
         """Return a narrow mutation view wrapping every pool checkout via *wrap_pool*."""
-        return PostgresMutationView(self, wrap_pool)
+        return PostgresMutationView(
+            resolve_pool=lambda: wrap_pool(self._worker_pool),
+            get_on=self._get_on,
+            enqueue_on=self._enqueue_on,
+            write_cancel_request_on=self._write_cancel_request_on,
+            retry_job_on=self._retry_job_on,
+            redrive_dead_letter_on=self._redrive_dead_letter_on,
+            redrive_dead_letters_on=self._redrive_dead_letters_on,
+            discard_dead_letters_on=self._discard_dead_letters_on,
+        )
 
     # ── Pool accessors (dynamic via self._deps for hot-reload) ────────
 
@@ -747,10 +769,10 @@ class PostgresBackend:
             idempotency_lock_timeout_ms=idempotency_ms,
         )
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def _enqueue_on(self, pool: CheckoutPool, args: EnqueueArgs) -> JobRow:
         max_pending_ms, unique_for_ms, idempotency_ms = self._enqueue_lock_budgets()
         return await _enqueue(
-            self._worker_pool,
+            pool,
             self._sql,
             self._schema_name,
             self._clock,
@@ -759,6 +781,9 @@ class PostgresBackend:
             unique_for_lock_timeout_ms=unique_for_ms,
             idempotency_lock_timeout_ms=idempotency_ms,
         )
+
+    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+        return await self._enqueue_on(self._worker_pool, args)
 
     async def enqueue_batch(
         self,
@@ -1785,8 +1810,11 @@ class PostgresBackend:
 
     # ── Read ────────────────────────────────────────────────────────────
 
+    async def _get_on(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
+        return await _get(pool, self._sql, job_id)
+
     async def get(self, job_id: JobId) -> JobRow | None:
-        return await _get(self._worker_pool, self._sql, job_id)
+        return await self._get_on(self._worker_pool, job_id)
 
     async def list_jobs(self, filters: JobFilter) -> list[JobRow]:
         return await _list_jobs(self._worker_pool, self._schema_name, filters)
@@ -1807,8 +1835,9 @@ class PostgresBackend:
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         return await _get_dead_letter(self._worker_pool, self._schema_name, dead_letter_id)
 
-    async def redrive_dead_letter(
+    async def _redrive_dead_letter_on(
         self,
+        pool: CheckoutPool,
         dead_letter_id: UUID,
         *,
         request_id: UUID | None = None,
@@ -1817,7 +1846,7 @@ class PostgresBackend:
         time_budget: timedelta | None = None,
     ) -> RedriveOutcome:
         return await _redrive_dead_letter(
-            self._worker_pool,
+            pool,
             self._schema_name,
             dead_letter_id,
             request_id=request_id,
@@ -1827,8 +1856,16 @@ class PostgresBackend:
             statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
         )
 
-    async def redrive_dead_letters(
+    async def redrive_dead_letter(
         self,
+        dead_letter_id: UUID,
+        **kwargs: Unpack[_RedriveDeadLetterKwargs],
+    ) -> RedriveOutcome:
+        return await self._redrive_dead_letter_on(self._worker_pool, dead_letter_id, **kwargs)
+
+    async def _redrive_dead_letters_on(
+        self,
+        pool: CheckoutPool,
         filters: DeadLetterFilter,
         *,
         limit: int = 100,
@@ -1840,7 +1877,7 @@ class PostgresBackend:
         dry_run: bool = False,
     ) -> RedriveBatchResult:
         return await _redrive_dead_letters(
-            self._worker_pool,
+            pool,
             self._schema_name,
             filters,
             limit=limit,
@@ -1853,8 +1890,16 @@ class PostgresBackend:
             statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
         )
 
-    async def discard_dead_letters(
+    async def redrive_dead_letters(
         self,
+        filters: DeadLetterFilter,
+        **kwargs: Unpack[_RedriveDeadLettersKwargs],
+    ) -> RedriveBatchResult:
+        return await self._redrive_dead_letters_on(self._worker_pool, filters, **kwargs)
+
+    async def _discard_dead_letters_on(
+        self,
+        pool: CheckoutPool,
         target: DeadLetterFilter | Sequence[UUID],
         *,
         reason: str,
@@ -1864,7 +1909,7 @@ class PostgresBackend:
         dry_run: bool = False,
     ) -> DiscardBatchResult:
         return await _discard_dead_letters(
-            self._worker_pool,
+            pool,
             self._schema_name,
             target,
             reason=reason,
@@ -1873,6 +1918,17 @@ class PostgresBackend:
             batch_size=batch_size,
             dry_run=dry_run,
             statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        **kwargs: Unpack[_DiscardDeadLettersKwargs],
+    ) -> DiscardBatchResult:
+        return await self._discard_dead_letters_on(
+            self._worker_pool, target, reason=reason, **kwargs
         )
 
     async def prune_closed_dead_letters(

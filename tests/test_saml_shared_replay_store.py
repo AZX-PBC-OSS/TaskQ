@@ -250,7 +250,9 @@ def test_answered_request_claim_allows_only_one_concurrent_winner(
         pool = await asyncpg.create_pool(migrated_dsn, min_size=2, max_size=2)
         assert pool is not None
         try:
-            store = _PostgresSamlReplayStore(pool, saml_schema)
+            store = _PostgresSamlReplayStore(
+                pool, saml_schema, acquire_timeout=DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+            )
             request_id = str(new_uuid())
             now = time.time()
 
@@ -370,7 +372,9 @@ def test_an_expired_replay_row_neither_blocks_nor_lingers(
                 _PostgresSamlReplayStore,
             )
 
-            store = _PostgresSamlReplayStore(pool, saml_schema)
+            store = _PostgresSamlReplayStore(
+                pool, saml_schema, acquire_timeout=DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+            )
             # The count assertion below is only meaningful on a table this
             # test owns: the module's other tests write rows (fresh IDs each,
             # no cross-test reads), so start from a clean slate whatever the
@@ -467,7 +471,7 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     namespaced_pool = both.app.state.taskq_pg_pool
     selected = _replay_store_for(both, fallback)
     assert isinstance(selected, _PostgresSamlReplayStore)
-    assert selected._pool is namespaced_pool, (  # pyright: ignore[reportPrivateUsage]  # Why: the precedence pin reads the store's own pool member; there is no other observable.
+    assert selected._bounded_pool.pool is namespaced_pool, (  # pyright: ignore[reportPrivateUsage]  # Why: the precedence pin reads the store's bounded pool handle; there is no other observable.
         "when both key sets exist, the namespaced keys must win"
     )
     assert selected._schema == saml_schema  # pyright: ignore[reportPrivateUsage]  # Why: the schema half of the same precedence contract.

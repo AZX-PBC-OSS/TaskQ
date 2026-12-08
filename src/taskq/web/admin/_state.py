@@ -37,6 +37,7 @@ __all__ = [
     "resolve_live_pg_pool",
     "resolve_live_redis_client",
     "resolve_live_schema",
+    "resolve_live_settings",
     "resolve_live_stream_pool",
     "resolve_state_attr",
     "resolve_state_optional",
@@ -120,24 +121,36 @@ def resolve_live_schema(state: Any) -> str | None:
     return schema
 
 
+def resolve_live_settings(state: Any) -> TaskQSettings | None:
+    """Resolve the active :class:`TaskQSettings` from *state*, or ``None`` if unset.
+
+    Reads ``app.state.taskq_settings`` first so a host application's own
+    ``app.state.settings`` is never clobbered or misread. Falls back to
+    ``app.state.settings`` only when ``taskq_settings`` is absent and the
+    legacy attribute is actually a :class:`TaskQSettings` instance.
+    """
+    if hasattr(state, "taskq_settings"):
+        settings: TaskQSettings | None = state.taskq_settings
+        return settings
+    legacy: Any = getattr(state, "settings", None)
+    if isinstance(legacy, TaskQSettings):
+        return legacy
+    return None
+
+
 def resolve_live_admin_acquire_timeout(
     state: Any, *, default: float = DEFAULT_ADMIN_ACQUIRE_TIMEOUT
 ) -> float:
     """The current ``TASKQ_ADMIN_ACQUIRE_TIMEOUT`` from *state*, or *default*.
 
-    Reads ``app.state.taskq_settings`` first (ignoring any host-owned
-    ``app.state.settings`` when TaskQ wired the app), falling back to a legacy
-    :class:`TaskQSettings` on ``app.state.settings`` and finally to *default*
-    when no settings object is bound.
+    Delegates to :func:`resolve_live_settings` so direct routes, backend
+    mutations, the bounded read adapter, and the shared SAML replay store all
+    share one settings precedence contract.
     """
-    settings: Any = getattr(state, "taskq_settings", None)
-    if settings is None and not is_namespaced_admin_state(state):
-        legacy: Any = getattr(state, "settings", None)
-        if isinstance(legacy, TaskQSettings):
-            settings = legacy
-    if isinstance(settings, TaskQSettings):
-        return settings.admin_acquire_timeout
-    return default
+    settings = resolve_live_settings(state)
+    if settings is None:
+        return default
+    return settings.admin_acquire_timeout
 
 
 def dedicated_stream_pool(state: Any) -> asyncpg.Pool | None:

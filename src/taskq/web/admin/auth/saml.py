@@ -16,10 +16,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from taskq.constants import (
-    DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
-    require_schema,
-)
+from taskq.constants import require_schema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._state import (
     AdminPoolUnavailableError,
@@ -329,8 +326,11 @@ class _PostgresSamlReplayStore:
     timestamp validation run first), each claim also sweeps expired rows,
     and rows live at most one NotOnOrAfter window, so the table stays at
     roughly the accepted logins of one window and the sweep's scan of it is
-    cheap. A DB outage fails closed: the exception is the callback's own
-    error redirect, no session is minted.
+    cheap. Every checkout goes through :class:`BoundedPool`
+    (``role="admin-saml"``) bounded by ``acquire_timeout``
+    (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``): both a DB outage and pool saturation
+    (503 ``pool-acquire-timeout``) fail closed through the callback's own
+    error redirect, and no session is minted.
     """
 
     # First-wins claim. The WHERE on the conflict branch reclaims an expired
@@ -354,13 +354,12 @@ class _PostgresSamlReplayStore:
         pool: asyncpg.Pool,
         schema: str,
         *,
-        acquire_timeout: float = DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
+        acquire_timeout: float,
     ) -> None:
         # The schema is interpolated into SQL (asyncpg cannot bind
         # identifiers); validate rather than trust app.state. The admin
         # factory already validated it, this repeats at the last writer.
         require_schema(schema)
-        self._pool = pool
         self._schema = schema
         self._bounded_pool = BoundedPool(
             pool,
