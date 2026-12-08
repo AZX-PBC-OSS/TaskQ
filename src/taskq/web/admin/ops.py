@@ -21,10 +21,7 @@ from taskq._fire_policy import (
     build_fire_enqueue_args,
     missing_fire_policy_fields,
 )
-from taskq.backend._protocol import (
-    Backend,
-    JobId,
-)
+from taskq.backend._protocol import JobId
 from taskq.backend.clock import SystemClock
 from taskq.cron import (
     DST_STRATEGIES,
@@ -73,6 +70,7 @@ from taskq.web.admin._factory import (
     require_actions_enabled,
     validate_csrf,
 )
+from taskq.web.admin._pool_backend import AdminMutationBackend
 
 logger = structlog.get_logger("taskq.web.admin.ops")
 
@@ -295,7 +293,7 @@ def register(router: APIRouter) -> None:
         schema: str = Depends(get_schema),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         settings: TaskQSettings = Depends(get_settings),
     ) -> HTMLResponse:
         schedules_sql = _SCHEDULES_SQL.format(schema=schema)
@@ -491,7 +489,7 @@ def register(router: APIRouter) -> None:
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         principal: Any = Depends(get_principal),
         fire_policies: Mapping[str, ActorFirePolicyLike] | None = Depends(get_actor_fire_policies),
     ) -> RedirectResponse:
@@ -695,7 +693,7 @@ def register(router: APIRouter) -> None:
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         principal: Any = Depends(get_principal),
     ) -> RedirectResponse:
         if backend is None:

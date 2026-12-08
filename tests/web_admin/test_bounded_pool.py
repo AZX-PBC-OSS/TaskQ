@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, NoReturn, cast
 
+import asyncpg
 import pytest
 import structlog.testing
 
@@ -23,8 +26,18 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from taskq._ids import new_job_id, new_uuid
+from taskq.backend._protocol import EnqueueArgs
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
+from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._factory import get_backend
+from tests._dlq_fixtures import enqueue_and_claim, ensure_worker, failed_job, fresh_worker_id
+
+from ._fixtures import admin_app, admin_client, admin_csrf_token
 
 pytestmark = [pytest.mark.fastapi]
 _WEB = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web"
@@ -207,3 +220,265 @@ def test_queue_overview_answers_503_when_the_pool_is_exhausted(
     assert response.headers["retry-after"] == "2"
     assert "no database connection became available" in response.text
     assert 0.5 in pool.timeouts
+
+
+# ── Backend-mediated admin mutations ────────────────────────────────────
+
+
+class _FailAfterNCheckoutsPool:
+    """Delegates checkouts 1..fail_on-1 to *inner* and times out from *fail_on* onward."""
+
+    def __init__(self, inner: asyncpg.Pool, *, fail_on: int) -> None:
+        self._inner = inner
+        self._fail_on = fail_on
+        self.calls = 0
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.calls += 1
+        self.timeouts.append(timeout)
+        if self.calls >= self._fail_on:
+            raise TimeoutError("simulated pool exhaustion")
+        return self._inner.acquire(timeout=timeout)
+
+    def release(self, conn: Any, **kwargs: Any) -> Any:
+        return self._inner.release(conn, **kwargs)
+
+    def get_size(self) -> int:
+        return self._inner.get_size()
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+class _AlwaysExhaustedPool:
+    """Every checkout immediately raises TimeoutError and records the bound."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> NoReturn:
+        self.timeouts.append(timeout)
+        raise TimeoutError("simulated pool exhaustion")
+
+    def get_size(self) -> int:
+        return 4
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+def _postgres_backend(pool: Any, schema: str) -> PostgresBackend:
+    settings = WorkerSettings.load(read_dotfiles=False)
+    settings.schema_name = schema
+    deps = SimpleNamespace(
+        worker_pool=pool,
+        heartbeat_pool=pool,
+        dispatcher_pool=None,
+        settings=settings,
+    )
+    return PostgresBackend(
+        deps=cast("Any", deps),
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=60),
+    )
+
+
+async def test_job_cancel_bounds_write_cancel_request_after_preflight(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/{id}/cancel`` bounds both the preflight ``get`` and the
+    subsequent ``write_cancel_request`` checkout to ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    job_id = new_job_id()
+    await clean_jobs_app.backend.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="bounded-cancel",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=datetime.now(UTC),
+        )
+    )
+
+    # Checkout #1 is preflight backend.get(job_id); checkout #2 is write_cancel_request.
+    backend_pool = _FailAfterNCheckoutsPool(module_pg_pool, fail_on=2)
+    backend = _postgres_backend(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/jobs/{job_id}/cancel",
+                data={"csrf_token": token, "reason": "operator cancel"},
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert backend_pool.timeouts == [0.3, 0.3]
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.3 for e in logs
+    )
+
+
+async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``write_cancel_request`` commits the cancel flag and only its
+    post-commit ``pg_notify`` checkout times out, the route still returns 303
+    while logging both ``pool-acquire-timeout`` and ``cancel-request-notify-failed``."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(clean_jobs_app.backend, worker_id)
+    job_id = await enqueue_and_claim(clean_jobs_app.backend, worker_id)
+
+    # Checkout #1: backend.get; #2: write_cancel_request UPDATE+COMMIT; #3: pg_notify checkout.
+    backend_pool = _FailAfterNCheckoutsPool(module_pg_pool, fail_on=3)
+    backend = _postgres_backend(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/jobs/{job_id}/cancel",
+                data={"csrf_token": token, "reason": "notify timeout test"},
+            )
+
+    assert resp.status_code == 303
+    assert resp.headers["location"] == f"/jobs/{job_id}"
+    assert backend_pool.timeouts == [0.25, 0.25, 0.25]
+    events = [e.get("event") for e in logs]
+    assert "pool-acquire-timeout" in events
+    assert "cancel-request-notify-failed" in events
+    stored = await clean_jobs_app.backend.get(job_id)
+    assert stored is not None and stored.cancel_phase == 1
+
+
+async def test_job_retry_bounds_retry_job_after_preflight(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/{id}/retry`` bounds the ``retry_job`` checkout after the
+    preflight ``get`` succeeds."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.35")
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(clean_jobs_app.backend, worker_id)
+    job_id = await failed_job(clean_jobs_app.backend, worker_id)
+
+    # Checkout #1 is preflight backend.get(job_id); checkout #2 is retry_job.
+    backend_pool = _FailAfterNCheckoutsPool(module_pg_pool, fail_on=2)
+    backend = _postgres_backend(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/jobs/{job_id}/retry",
+                data={"csrf_token": token},
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert backend_pool.timeouts == [0.35, 0.35]
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.35 for e in logs
+    )
+
+
+async def test_schedule_run_now_bounds_enqueue_on_saturated_backend_pool(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a healthy admin pool and a saturated backend pool,
+    ``POST /schedules/{id}/run`` bounds ``backend.enqueue`` to
+    ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.4")
+    schema = module_pg_schema.schema_name
+    schedule_id = new_uuid()
+    actor = "bounded-schedule-actor"
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind) '  # noqa: S608  # Why: fixture-owned schema identifier; actor is $1-bound.
+        "VALUES ($1, 'default', 3, 'transient') ON CONFLICT (actor) DO NOTHING",
+        actor,
+    )
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".cron_schedules '  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+        "(id, actor, cron_expr, enabled, next_fire_at) "
+        "VALUES ($1, $2, '*/5 * * * *', true, clock_timestamp() + interval '5 minutes')",
+        schedule_id,
+        actor,
+    )
+
+    exhausted_backend_pool = _AlwaysExhaustedPool()
+    backend = _postgres_backend(exhausted_backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/schedules/{schedule_id}/run",
+                data={"csrf_token": token},
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert exhausted_backend_pool.timeouts == [0.4]
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.4 for e in logs
+    )
+
+
+async def test_admin_mutation_view_never_mutates_caller_postgres_backend(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wrapping a caller's ``PostgresBackend`` in ``PostgresMutationView`` leaves
+    the original backend's pool and direct checkout semantics untouched."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.2")
+    schema = module_pg_schema.schema_name
+    exhausted = _AlwaysExhaustedPool()
+    original = _postgres_backend(exhausted, schema)
+
+    app = admin_app(module_pg_pool, schema, backend=original)
+    view = get_backend(cast("Any", SimpleNamespace(app=app)))
+    assert view is not None and view is not original
+
+    # View checkouts map TimeoutError to HTTPException(503) using admin_acquire_timeout.
+    with pytest.raises(HTTPException) as exc_info:
+        await view.get(new_job_id())
+    assert exc_info.value.status_code == 503
+    assert exhausted.timeouts == [0.2]
+
+    # Original backend still uses its own unwrapped pool directly (raw TimeoutError, timeout=None).
+    assert original._worker_pool is exhausted  # pyright: ignore[reportPrivateUsage]  # Why: proves original backend's pool handle was never replaced.
+    with pytest.raises(TimeoutError):
+        await original.get(new_job_id())
+    assert exhausted.timeouts == [0.2, None]

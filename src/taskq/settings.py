@@ -55,6 +55,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
@@ -680,7 +681,7 @@ class TaskQSettings(DotEnvConfig):
         "the browser and the admin UI stops working.",
     )
     admin_acquire_timeout: float = Field(
-        default=5.0,
+        default=DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
         gt=0,
         description="TASKQ_ADMIN_ACQUIRE_TIMEOUT (seconds). Bounds every wait an "
         "admin UI or progress request makes for a backend resource before "

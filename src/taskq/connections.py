@@ -985,7 +985,7 @@ class _RetryGuard:
 
     __slots__ = ("_operation", "_pool", "wrote")
 
-    def __init__(self, pool: asyncpg.Pool, operation: str) -> None:
+    def __init__(self, pool: CheckoutPool, operation: str) -> None:
         self._pool = pool
         self._operation = operation
         self.wrote = False
@@ -1125,7 +1125,7 @@ async def _bounded_checkout(
 
 
 async def _with_fresh_connection_retry[T](  # pyright: ignore[reportUnusedFunction]  # Why: the shared dead-on-acquire guard, its callers are the enqueue and bulk-cancel modules; private usage is declared at each import site.
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     op: Callable[[_RetryGuard], Awaitable[T]],
     *,
     operation: str,

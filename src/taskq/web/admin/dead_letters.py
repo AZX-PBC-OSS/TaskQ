@@ -28,7 +28,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import Backend, JobRow
+from taskq.backend._protocol import JobRow
 from taskq.dlq import (
     DEAD_LETTER_OWNER_KINDS,
     DEAD_LETTER_REASONS,
@@ -69,7 +69,7 @@ from taskq.web.admin._factory import (
     require_dlq_redrive_enabled,
     validate_csrf,
 )
-from taskq.web.admin._pool_backend import AdminReadBackend
+from taskq.web.admin._pool_backend import AdminMutationBackend, AdminReadBackend
 
 logger = structlog.get_logger("taskq.web.admin.dead_letters")
 
@@ -444,7 +444,7 @@ def register(router: APIRouter) -> None:
         limit: str | None = None,
         cursor: str | None = None,
         backend: AdminReadBackend = Depends(get_read_backend),
-        mutation_backend: Backend | None = Depends(get_backend),
+        mutation_backend: AdminMutationBackend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -487,7 +487,7 @@ def register(router: APIRouter) -> None:
     async def dead_letter_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         dead_letter_id: UUID,
         backend: AdminReadBackend = Depends(get_read_backend),
-        mutation_backend: Backend | None = Depends(get_backend),
+        mutation_backend: AdminMutationBackend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -541,7 +541,7 @@ def register(router: APIRouter) -> None:
         _actions: None = Depends(require_actions_enabled),
         _redrive_gate: None = Depends(require_dlq_redrive_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -591,7 +591,7 @@ def register(router: APIRouter) -> None:
         request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -626,7 +626,8 @@ def register(router: APIRouter) -> None:
         _actions: None = Depends(require_actions_enabled),
         _redrive_gate: None = Depends(require_dlq_redrive_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        read_backend: AdminReadBackend = Depends(get_read_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -658,7 +659,12 @@ def register(router: APIRouter) -> None:
                 log_event="admin-dlq-bulk-redrive-failed",
                 error=exc,
             )
-            raise HTTPException(status_code=503, detail=_bulk_failure_detail("redrive")) from exc
+            headers = dict(exc.headers) if isinstance(exc, HTTPException) and exc.headers else None
+            raise HTTPException(
+                status_code=503,
+                detail=_bulk_failure_detail("redrive"),
+                headers=headers,
+            ) from exc
 
         summary = _redrive_summary(result)
         if summary.redriven:
@@ -680,7 +686,7 @@ def register(router: APIRouter) -> None:
         # Keep the response's filter controls and cursor links valid for GET.
         page_limit = min(limit, _PAGE_SIZE_MAX)
         view = await _read_list(
-            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+            read_backend, filters, limit=page_limit, cursor=None, base_path=base_path
         )
         # The response renders entered-at ages, and the router-level
         # dependency skips POST: refresh this app's offset here, before the
@@ -704,7 +710,8 @@ def register(router: APIRouter) -> None:
         request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        read_backend: AdminReadBackend = Depends(get_read_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -739,7 +746,12 @@ def register(router: APIRouter) -> None:
                 log_event="admin-dlq-bulk-discard-failed",
                 error=exc,
             )
-            raise HTTPException(status_code=503, detail=_bulk_failure_detail("discard")) from exc
+            headers = dict(exc.headers) if isinstance(exc, HTTPException) and exc.headers else None
+            raise HTTPException(
+                status_code=503,
+                detail=_bulk_failure_detail("discard"),
+                headers=headers,
+            ) from exc
 
         if result.discarded:
             await _record_bulk_audit(
@@ -754,7 +766,7 @@ def register(router: APIRouter) -> None:
             )
         page_limit = min(limit, _PAGE_SIZE_MAX)
         view = await _read_list(
-            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+            read_backend, filters, limit=page_limit, cursor=None, base_path=base_path
         )
         # The response renders entered-at ages, and the router-level
         # dependency skips POST: refresh this app's offset here, before the

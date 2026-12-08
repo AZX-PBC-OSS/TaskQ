@@ -50,6 +50,7 @@ from taskq.backend._sql_templates import COPY_ENQUEUE_STATUS, SqlTemplates
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.connections import (
+    CheckoutPool,
     _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the per-attempt pool discipline the dead-on-acquire retry hands to this module's ops: the annotation seam for the op signatures below; a local copy would drift from the discipline it documents.
     _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the dead-on-acquire retry, shared with the bulk-cancel drain, a local copy would drift from the discipline it documents.
 )
@@ -1493,7 +1494,7 @@ async def _read_back_landed_enqueue(
 
 
 async def _enqueue(
-    pool: "asyncpg.Pool",
+    pool: CheckoutPool,
     sql: SqlTemplates,
     schema: str,
     clock: Clock,

@@ -20,18 +20,21 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
+import structlog.testing
 
 pytest.importorskip("fastapi")
 pytest.importorskip("onelogin.saml2.auth")
 
 import asyncpg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
+from taskq.constants import DEFAULT_ADMIN_ACQUIRE_TIMEOUT
 from taskq.migrate import apply_pending
+from taskq.settings import TaskQSettings
 from taskq.web.admin.auth.saml import SAMLAuthConfig, create_saml_auth
 from tests._sso_saml_crypto import (
     ACS_URL,
@@ -575,3 +578,130 @@ def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool(
     )
     assert f"{SESSION_COOKIE_NAME}=" not in refused.headers.get("set-cookie", "")
     assert SESSION_COOKIE_NAME not in refused.cookies, "no session may be minted"
+
+
+# ── Bounded pool checkouts on the shared SAML replay store ──────────────
+
+
+class _SaturatedSamlPool:
+    """Every checkout immediately times out and records the acquire bound."""
+
+    def __init__(self) -> None:
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> NoReturn:
+        self.acquire_timeouts.append(timeout)
+        raise TimeoutError("simulated pool exhaustion")
+
+    def get_size(self) -> int:
+        return 4
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+async def test_postgres_saml_replay_store_bounds_all_three_operations(
+    saml_schema: str,
+) -> None:
+    """``consume``, ``already_answered``, and ``record_answered`` each acquire
+    through ``BoundedPool`` with ``role="admin-saml"`` and the configured
+    acquire timeout."""
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: testing the replay store's bounded checkout contract directly.
+        _PostgresSamlReplayStore,
+    )
+
+    pool = _SaturatedSamlPool()
+    store = _PostgresSamlReplayStore(pool, saml_schema, acquire_timeout=0.3)  # type: ignore[arg-type]  # Why: duck-typed exhausted pool double.
+    now = time.time()
+
+    with structlog.testing.capture_logs() as logs:
+        with pytest.raises(HTTPException) as consume_exc:
+            await store.consume("assertion-1", now + 60, now=now)
+        with pytest.raises(HTTPException) as answered_exc:
+            await store.already_answered("request-1", now=now)
+        with pytest.raises(HTTPException) as record_exc:
+            await store.record_answered("request-1", ttl=300, now=now)
+
+    for exc_info in (consume_exc, answered_exc, record_exc):
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.headers == {"Retry-After": "2"}
+        assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in str(exc_info.value.detail)
+
+    assert pool.acquire_timeouts == [0.3, 0.3, 0.3]
+    timeout_logs = [e for e in logs if e.get("event") == "pool-acquire-timeout"]
+    assert len(timeout_logs) == 3
+    for entry in timeout_logs:
+        assert entry["role"] == "admin-saml"
+        assert entry["acquire_timeout"] == 0.3
+
+
+def test_replay_store_selection_uses_live_admin_acquire_timeout_and_default(
+    saml_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_replay_store_for`` reads ``TASKQ_ADMIN_ACQUIRE_TIMEOUT`` from the
+    app's current ``TaskQSettings`` and falls back to
+    ``DEFAULT_ADMIN_ACQUIRE_TIMEOUT`` when no settings object is bound."""
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: testing store wiring directly.
+        _InProcessSamlReplayStore,
+        _PostgresSamlReplayStore,
+        _replay_store_for,
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.75")
+    fallback = _InProcessSamlReplayStore()
+    configured_req = _request_with_state(
+        taskq_pg_pool=object(),
+        taskq_schema=saml_schema,
+        taskq_settings=TaskQSettings.load(read_dotfiles=False),
+    )
+    configured_store = _replay_store_for(configured_req, fallback)
+    assert isinstance(configured_store, _PostgresSamlReplayStore)
+    assert configured_store._bounded_pool.acquire_timeout == 0.75  # pyright: ignore[reportPrivateUsage]  # Why: verifying configured timeout propagated to the bounded pool wrapper.
+
+    default_req = _request_with_state(taskq_pg_pool=object(), taskq_schema=saml_schema)
+    default_store = _replay_store_for(default_req, fallback)
+    assert isinstance(default_store, _PostgresSamlReplayStore)
+    assert default_store._bounded_pool.acquire_timeout == DEFAULT_ADMIN_ACQUIRE_TIMEOUT  # pyright: ignore[reportPrivateUsage]  # Why: verifying default timeout fallback when no settings are bound.
+
+
+def test_saml_callback_fails_closed_under_pool_saturation(
+    saml_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid, signed SAML ``/callback`` against a saturated Postgres pool
+    bounds the checkout to ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``, emits
+    ``pool-acquire-timeout`` (``role="admin-saml"``), clears the correlation
+    cookie, mints no session cookie, and never falls back to process-local state."""
+    from taskq.web.admin.auth._session import SESSION_COOKIE_NAME  # pyright: ignore[reportPrivateUsage]  # Why: the cookie whose absence proves no session was minted.
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    saturated_pool = _SaturatedSamlPool()
+    bundle = create_saml_auth(_config(), base_path="/admin")
+    app = FastAPI()
+    app.state.taskq_pg_pool = saturated_pool
+    app.state.taskq_schema = saml_schema
+    app.state.taskq_settings = TaskQSettings.load(read_dotfiles=False)
+    app.include_router(bundle.router, prefix="/admin")
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        TestClient(app, base_url=_TEST_BASE_URL, raise_server_exceptions=False) as client,
+    ):
+        request_id = _do_login(client)
+        signed_response = build_saml_response(nameid="user-saml-1", in_response_to=request_id)
+        resp = _post_response(client, signed_response)
+
+    assert resp.status_code == 302, resp.text[:200]
+    assert "error=authentication+failed" in resp.headers.get("location", "")
+    set_cookie_headers = resp.headers.get_list("set-cookie")
+    assert all(f"{SESSION_COOKIE_NAME}=" not in header for header in set_cookie_headers)
+    assert any(
+        "taskq_saml_request=" in header and ("Max-Age=0" in header or "expires=" in header.lower())
+        for header in set_cookie_headers
+    ), f"correlation cookie must be cleared on failure; got {set_cookie_headers!r}"
+    assert saturated_pool.acquire_timeouts == [0.25]
+    timeout_logs = [e for e in logs if e.get("event") == "pool-acquire-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["role"] == "admin-saml"
+    assert timeout_logs[0]["acquire_timeout"] == 0.25

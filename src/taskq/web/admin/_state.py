@@ -22,7 +22,9 @@ from typing import Any
 import asyncpg
 
 from taskq.backend._protocol import Backend
+from taskq.constants import DEFAULT_ADMIN_ACQUIRE_TIMEOUT
 from taskq.exceptions import ClientNotOpenError
+from taskq.settings import TaskQSettings
 from taskq.web._readiness import AdminPoolUnavailableError
 
 __all__ = [
@@ -30,6 +32,7 @@ __all__ = [
     "admin_pool_ready",
     "dedicated_stream_pool",
     "is_namespaced_admin_state",
+    "resolve_live_admin_acquire_timeout",
     "resolve_live_backend",
     "resolve_live_pg_pool",
     "resolve_live_redis_client",
@@ -115,6 +118,26 @@ def resolve_live_schema(state: Any) -> str | None:
     """The live schema name *state* currently serves from, or ``None`` if unset."""
     schema: str | None = resolve_state_optional(state, "taskq_schema", "schema", None)
     return schema
+
+
+def resolve_live_admin_acquire_timeout(
+    state: Any, *, default: float = DEFAULT_ADMIN_ACQUIRE_TIMEOUT
+) -> float:
+    """The current ``TASKQ_ADMIN_ACQUIRE_TIMEOUT`` from *state*, or *default*.
+
+    Reads ``app.state.taskq_settings`` first (ignoring any host-owned
+    ``app.state.settings`` when TaskQ wired the app), falling back to a legacy
+    :class:`TaskQSettings` on ``app.state.settings`` and finally to *default*
+    when no settings object is bound.
+    """
+    settings: Any = getattr(state, "taskq_settings", None)
+    if settings is None and not is_namespaced_admin_state(state):
+        legacy: Any = getattr(state, "settings", None)
+        if isinstance(legacy, TaskQSettings):
+            settings = legacy
+    if isinstance(settings, TaskQSettings):
+        return settings.admin_acquire_timeout
+    return default
 
 
 def dedicated_stream_pool(state: Any) -> asyncpg.Pool | None:

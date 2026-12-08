@@ -21,7 +21,7 @@ from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
-from taskq.backend._protocol import Backend, JobId
+from taskq.backend._protocol import JobId
 from taskq.backend._sql_fragments import (
     workflow_cancel_excluded_row,
     workflow_retry_excluded_row,
@@ -76,6 +76,7 @@ from taskq.web.admin._factory import (
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
+from taskq.web.admin._pool_backend import AdminMutationBackend
 from taskq.web.admin._state import AdminPoolUnavailableError
 
 logger = structlog.get_logger("taskq.web.admin.jobs")
@@ -953,7 +954,7 @@ def register(router: APIRouter) -> None:
         schema: str = Depends(get_schema),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         settings: TaskQSettings = Depends(get_settings),
     ) -> HTMLResponse:
         job_sql = _JOB_SQL.format(schema=schema)
@@ -1094,7 +1095,7 @@ def register(router: APIRouter) -> None:
         _csrf: None = Depends(validate_csrf),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         base_path: str = Depends(get_base_path),
         principal: Any = Depends(get_principal),
     ) -> RedirectResponse:

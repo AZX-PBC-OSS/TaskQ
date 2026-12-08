@@ -262,6 +262,7 @@ __all__ = [
     "_SWEEP_IDLE_KEYED_SLOTS_SQL",
     "_SWEEP_RESULT_TTL_SQL",
     "PostgresBackend",
+    "PostgresMutationView",
     "PostgresReadBackend",
     "SweepBatchSizer",
 ]
@@ -333,6 +334,141 @@ class PostgresReadBackend:
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         return await _get_dead_letter(self._resolve_pool(), self._schema_name, dead_letter_id)
+
+
+class PostgresMutationView:
+    """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
+
+    Exposes only the seven ``CheckoutPool``-safe verbs the admin UI invokes
+    through its backend dependency, wrapping the underlying backend's live
+    ``_worker_pool`` via *wrap_pool* on every call. Resolving the pool per call
+    preserves credential hot-reload (``TaskQ.reload_credentials()``), the
+    backend's write-capable role, its ``command_timeout`` lock budgets, and
+    isolation of the caller's original :class:`PostgresBackend`.
+    """
+
+    __slots__ = ("_backend", "_wrap_pool")
+
+    def __init__(
+        self,
+        backend: "PostgresBackend",
+        wrap_pool: Callable[[asyncpg.Pool], CheckoutPool],
+    ) -> None:
+        self._backend = backend
+        self._wrap_pool = wrap_pool
+
+    def _pool(self) -> CheckoutPool:
+        return self._wrap_pool(
+            self._backend._worker_pool  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class in this module resolving the live worker pool per call.
+        )
+
+    async def get(self, job_id: JobId) -> JobRow | None:
+        return await _get(
+            self._pool(),
+            self._backend._sql,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's rendered SQL bundle.
+            job_id,
+        )
+
+    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+        max_pending_ms, unique_for_ms, idempotency_ms = self._backend._enqueue_lock_budgets()  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's lock-budget resolution.
+        return await _enqueue(
+            self._pool(),
+            self._backend._sql,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's rendered SQL bundle.
+            self._backend.schema,
+            self._backend._clock,  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reusing the backend's clock.
+            args,
+            max_pending_lock_timeout_ms=max_pending_ms,
+            unique_for_lock_timeout_ms=unique_for_ms,
+            idempotency_lock_timeout_ms=idempotency_ms,
+        )
+
+    async def write_cancel_request(
+        self,
+        job_id: JobId,
+        reason: str | None,
+    ) -> bool:
+        return await self._backend._write_cancel_request_on(  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class delegating to the CheckoutPool-parameterized implementation.
+            self._pool(), job_id, reason
+        )
+
+    async def retry_job(self, job_id: JobId) -> bool:
+        return await self._backend._retry_job_on(  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class delegating to the CheckoutPool-parameterized implementation.
+            self._pool(), job_id
+        )
+
+    async def redrive_dead_letter(
+        self,
+        dead_letter_id: UUID,
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+    ) -> RedriveOutcome:
+        return await _redrive_dead_letter(
+            self._pool(),
+            self._backend.schema,
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            statement_timeout_ms=int(
+                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
+            ),
+        )
+
+    async def redrive_dead_letters(
+        self,
+        filters: DeadLetterFilter,
+        *,
+        limit: int = 100,
+        batch_size: int = 100,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
+    ) -> RedriveBatchResult:
+        return await _redrive_dead_letters(
+            self._pool(),
+            self._backend.schema,
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+            statement_timeout_ms=int(
+                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
+            ),
+        )
+
+    async def discard_dead_letters(
+        self,
+        target: DeadLetterFilter | Sequence[UUID],
+        *,
+        reason: str,
+        actor_by: str | None = None,
+        limit: int = 100,
+        batch_size: int = 100,
+        dry_run: bool = False,
+    ) -> DiscardBatchResult:
+        return await _discard_dead_letters(
+            self._pool(),
+            self._backend.schema,
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            statement_timeout_ms=int(
+                self._backend._deps.settings.event_writer_statement_timeout_ms  # pyright: ignore[reportPrivateUsage]  # Why: sibling view class reading the backend's live settings.
+            ),
+        )
 
 
 class PostgresBackend:
@@ -528,6 +664,18 @@ class PostgresBackend:
     @property
     def _pool_is_pooled(self) -> bool:
         return bool(getattr(self._deps.settings, "pg_is_pooled", False))
+
+    @property
+    def schema(self) -> str:
+        """The validated PostgreSQL schema name this backend operates on."""
+        return self._schema_name
+
+    def bounded_mutation_view(
+        self,
+        wrap_pool: Callable[[asyncpg.Pool], CheckoutPool],
+    ) -> PostgresMutationView:
+        """Return a narrow mutation view wrapping every pool checkout via *wrap_pool*."""
+        return PostgresMutationView(self, wrap_pool)
 
     # ── Pool accessors (dynamic via self._deps for hot-reload) ────────
 
@@ -1156,8 +1304,9 @@ class PostgresBackend:
 
     # ── Cancel signals ──────────────────────────────────────────────────
 
-    async def write_cancel_request(
+    async def _write_cancel_request_on(
         self,
+        pool: CheckoutPool,
         job_id: JobId,
         reason: str | None,
     ) -> bool:
@@ -1174,7 +1323,7 @@ class PostgresBackend:
         _cancel_phase: int | None = None
         _locked_by_worker: UUID | None = None
 
-        async with _bounded_checkout(self._worker_pool, "write_cancel_request") as conn:
+        async with _bounded_checkout(pool, "write_cancel_request") as conn:
             async with conn.transaction():
                 # ONE statement decides: the UPDATE's row lock and EPQ
                 # re-check choose the arm from the locked row, so a consumer
@@ -1232,7 +1381,7 @@ class PostgresBackend:
                 fleet_ch, worker_ch = cancel_channels
                 try:
                     async with _bounded_checkout(
-                        self._worker_pool, "write_cancel_request_notify"
+                        pool, "write_cancel_request_notify"
                     ) as notify_conn:
                         await _fire_cancel_notify(
                             notify_conn,
@@ -1256,6 +1405,13 @@ class PostgresBackend:
                         exc_info=True,
                     )
         return True
+
+    async def write_cancel_request(
+        self,
+        job_id: JobId,
+        reason: str | None,
+    ) -> bool:
+        return await self._write_cancel_request_on(self._worker_pool, job_id, reason)
 
     async def poll_cancel_flags(
         self,
@@ -1322,8 +1478,8 @@ class PostgresBackend:
 
     # ── Admin operations ──────────────────────────────────────────────
 
-    async def retry_job(self, job_id: JobId) -> bool:
-        async with _bounded_checkout(self._worker_pool, "retry_job") as conn:
+    async def _retry_job_on(self, pool: CheckoutPool, job_id: JobId) -> bool:
+        async with _bounded_checkout(pool, "retry_job") as conn:
             async with conn.transaction():
                 rec = await conn.fetchrow(self._sql.retry_job, job_id)
                 if rec is None:
@@ -1358,6 +1514,9 @@ class PostgresBackend:
                 batch_id=str(UUID(str(rec["batch_id"]))),
             )
         return True
+
+    async def retry_job(self, job_id: JobId) -> bool:
+        return await self._retry_job_on(self._worker_pool, job_id)
 
     # ── Scheduling / sweeps ─────────────────────────────────────────────
     # No `now` parameter: every predicate is evaluated server-side

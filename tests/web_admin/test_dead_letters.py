@@ -15,8 +15,10 @@ import html as html_module
 import json
 import re
 import shlex
+import time
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 from urllib.parse import urlencode
 from uuid import UUID
@@ -24,13 +26,17 @@ from uuid import UUID
 import asyncpg
 import httpx
 import pytest
+import structlog.testing
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 
+from taskq import TaskQ
 from taskq._ids import new_uuid
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -39,8 +45,11 @@ from taskq.dlq import (
     RedriveOutcome,
     RedriveStatus,
 )
+from taskq.settings import WorkerSettings
+from taskq.testing import InMemoryBackend
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
-from taskq.web.admin._factory import get_admin_pool
+from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._factory import get_admin_pool, get_backend, get_read_backend
 from taskq.worker._leader_shared import prune_terminal_jobs
 from tests._dlq_fixtures import (
     enqueue_and_claim,
@@ -340,8 +349,8 @@ async def test_read_pages_render_with_a_configured_backend(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """An embedded deployment supplies ``backend=``; the same pages must read
-    through it rather than the pool adapter."""
+    """An embedded deployment supplies ``backend=``; read pages still render
+    through the bounded pool adapter while exposing the configured mutations."""
     backend = clean_jobs_app.backend
     entry = await _seed_failed_episode(backend)
     app = admin_app(module_pg_pool, module_pg_schema.schema_name, backend=backend)
@@ -1841,6 +1850,501 @@ async def test_bulk_post_refreshes_the_offset_under_legacy_app_state_wiring(
     )
     assert not hasattr(app.state, "taskq_db_clock_offset"), (
         "the manual wiring never writes the TaskQ-namespaced keys"
+    )
+
+
+# ── bounded pool checkouts across DLQ reads, mutations, and lifecycle ───
+
+
+class _FailAfterNCheckoutsPool:
+    """Delegates checkouts 1..fail_on-1 to *inner* and times out from *fail_on* onward."""
+
+    def __init__(self, inner: asyncpg.Pool, *, fail_on: int) -> None:
+        self._inner = inner
+        self._fail_on = fail_on
+        self.calls = 0
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.calls += 1
+        self.acquire_timeouts.append(timeout)
+        if self.calls >= self._fail_on:
+            raise TimeoutError("simulated pool exhaustion")
+        return self._inner.acquire(timeout=timeout)
+
+    def release(self, conn: Any, **kwargs: Any) -> Any:
+        return self._inner.release(conn, **kwargs)
+
+    def get_size(self) -> int:
+        return self._inner.get_size()
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+def _postgres_backend_for_pool(pool: Any, schema: str) -> PostgresBackend:
+    """Build a real ``PostgresBackend`` backed by *pool* on *schema*."""
+    settings = WorkerSettings.load(read_dotfiles=False)
+    settings.schema_name = schema
+    deps = SimpleNamespace(
+        worker_pool=pool,
+        heartbeat_pool=pool,
+        dispatcher_pool=None,
+        settings=settings,
+    )
+    return PostgresBackend(
+        deps=cast("Any", deps),
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=60),
+    )
+
+
+def _fresh_clock_offset(app: FastAPI) -> None:
+    """Keep the app's clock-offset cache fresh so the offset refresh cannot mask a route checkout."""
+    app.state.taskq_db_clock_offset.expires_at = time.monotonic() + 300.0
+
+
+@pytest.mark.parametrize(
+    "path_kind",
+    ["list", "detail"],
+)
+@pytest.mark.parametrize(
+    "wiring",
+    ["postgres_backend", "client"],
+)
+async def test_read_pages_with_postgres_backend_or_client_bound_checkouts_on_saturated_pool(
+    path_kind: str,
+    wiring: str,
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concrete ``PostgresBackend`` and ``client=TaskQ`` mounts route DLQ reads
+    through the bounded admin read adapter so a saturated pool answers 503 with
+    ``Retry-After: 2`` and logs ``pool-acquire-timeout``."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    schema = module_pg_schema.schema_name
+    entry = await _seed_failed_episode(clean_jobs_app.backend)
+    url = "/dead-letters" if path_kind == "list" else f"/dead-letters/{entry.dead_letter_id}"
+
+    exhausted = _ExhaustedPool()
+    tq: TaskQ | None = None
+    try:
+        if wiring == "postgres_backend":
+            app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+            _fresh_clock_offset(app)
+            app.state.taskq_pg_pool = exhausted
+        else:
+            tq = TaskQ(pool=module_pg_pool, schema=schema)
+            await tq.open()
+            app = FastAPI()
+            bundle = create_router(client=tq)
+            setup_admin_state(app, bundle)
+            app.include_router(bundle.router)
+            _fresh_clock_offset(app)
+            # Simulate exhaustion on the client's live pool without closing the client.
+            tq._pool = cast("Any", exhausted)  # pyright: ignore[reportPrivateUsage]  # Why: simulates exhaustion on the live client pool handle.
+
+        with structlog.testing.capture_logs() as logs:
+            resp = await _get(app, url)
+    finally:
+        if tq is not None:
+            tq._pool = module_pg_pool  # pyright: ignore[reportPrivateUsage]  # Why: restore caller-owned pool before close().
+            await tq.close()
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert exhausted.acquire_timeouts == [0.25]
+    timeout_logs = [entry for entry in logs if entry.get("event") == "pool-acquire-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["role"] == "admin"
+    assert timeout_logs[0]["acquire_timeout"] == 0.25
+
+
+async def test_non_postgres_backends_pass_through_read_and_mutation_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``StubBackend`` and ``InMemoryBackend`` pass straight through
+    ``get_read_backend`` and ``get_backend`` without touching the admin pool."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    for backend in (StubBackend(), InMemoryBackend(clock=SystemClock())):
+        exhausted = _ExhaustedPool()
+        app = admin_app(cast("Any", exhausted), "taskq", backend=backend)
+        _fresh_clock_offset(app)
+
+        request = SimpleNamespace(app=app)
+        assert get_backend(cast("Any", request)) is backend
+        assert (
+            get_read_backend(
+                cast("Any", request),
+                schema="taskq",
+                settings=app.state.taskq_settings,
+            )
+            is backend
+        )
+
+        resp = await _get(app, "/dead-letters")
+        assert resp.status_code == 200
+        assert exhausted.acquire_timeouts == []
+
+
+def test_mismatched_postgres_backend_schema_rejected_at_construction_and_setup(
+    module_pg_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concrete ``PostgresBackend`` whose schema disagrees with the admin
+    schema is rejected immediately in both ``create_router`` and
+    ``setup_admin_state``."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    backend = _postgres_backend_for_pool(module_pg_pool, "schema_alpha")
+
+    with pytest.raises(ValueError, match="schema"):
+        create_router(module_pg_pool, schema="schema_beta", backend=backend)
+
+    app = FastAPI()
+    deferred = create_router(schema="schema_beta")
+    with pytest.raises(ValueError, match="schema"):
+        setup_admin_state(app, deferred, pg_pool=module_pg_pool, backend=backend)
+    assert not hasattr(app.state, "taskq_pg_pool")
+
+
+async def test_rebuilt_bundle_invalidates_cached_read_adapter_for_schema_and_timeout(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Installing a rebuilt bundle via ``setup_admin_state`` clears
+    ``taskq_pool_backend`` so subsequent reads adopt the new schema and
+    ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schema = module_pg_schema.schema_name
+    entry_id = await _insert_entry(clean_pg_conn, schema, actor="rebuilt-bundle-actor")
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "1.5")
+    app = FastAPI()
+    first = create_router(module_pg_pool, schema="absent_schema_first")
+    setup_admin_state(app, first)
+    app.include_router(first.router)
+
+    # Populate taskq_pool_backend under the first bundle (absent schema degrades to notice).
+    first_resp = await _get(app, "/dead-letters")
+    assert first_resp.status_code == 200
+    assert "taskq migrate up" in first_resp.text
+    assert app.state.taskq_pool_backend is not None
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.2")
+    second = create_router(module_pg_pool, schema=schema)
+    setup_admin_state(app, second)
+    assert app.state.taskq_pool_backend is None
+
+    # Reads now target the replacement bundle's schema.
+    second_resp = await _get(app, "/dead-letters")
+    assert second_resp.status_code == 200
+    assert str(entry_id) in second_resp.text
+
+    # And saturation uses the replacement bundle's acquire_timeout.
+    _fresh_clock_offset(app)
+    exhausted = _ExhaustedPool()
+    app.state.taskq_pg_pool = exhausted
+    saturated_resp = await _get(app, "/dead-letters")
+    assert saturated_resp.status_code == 503
+    assert saturated_resp.headers["Retry-After"] == "2"
+    assert exhausted.acquire_timeouts == [0.2]
+
+
+async def test_client_credential_reload_drops_retired_pool_for_reads_and_mutations(
+    pg_dsn: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TaskQ.reload_credentials()`` swaps the client's live pool; subsequent
+    admin DLQ reads and mutations must use only the replacement pool."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    schema = module_pg_schema.schema_name
+    first_entry = await _insert_entry(clean_pg_conn, schema, actor="reload-first")
+    second_entry = await _insert_entry(clean_pg_conn, schema, actor="reload-second")
+
+    created_pools: list[asyncpg.Pool] = []
+
+    async def _make_pool() -> asyncpg.Pool:
+        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
+        created_pools.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=_make_pool, schema=schema)
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = create_router(client=tq)
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router)
+
+        before_list = await _get(app, "/dead-letters")
+        assert before_list.status_code == 200
+        assert str(first_entry) in before_list.text
+        token = before_list.cookies["taskq_csrf_token"]
+
+        before_discard = await _post(
+            app,
+            f"/dead-letters/{first_entry}/discard",
+            {"reason": "before reload"},
+            token=token,
+        )
+        assert before_discard.status_code == 303
+
+        old_pool = created_pools[0]
+        await tq.reload_credentials()
+        assert len(created_pools) == 2
+        assert created_pools[1] is not old_pool
+
+        after_list = await _get(app, "/dead-letters")
+        assert after_list.status_code == 200
+        assert str(second_entry) in after_list.text
+
+        after_discard = await _post(
+            app,
+            f"/dead-letters/{second_entry}/discard",
+            {"reason": "after reload"},
+            token=token,
+        )
+        assert after_discard.status_code == 303
+    finally:
+        await tq.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "data"),
+    [
+        pytest.param("redrive", {}, id="single-redrive"),
+        pytest.param("discard", {"reason": "obsolete"}, id="single-discard"),
+    ],
+)
+async def test_single_dlq_mutations_bound_saturated_backend_pool(
+    action: str,
+    data: dict[str, str],
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single DLQ redrive and discard wrap the concrete ``PostgresBackend``
+    worker pool with ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``."""
+    _enable_redrive(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    entry_id = await _insert_entry(clean_pg_conn, schema, actor="single-saturated")
+    exhausted = _ExhaustedPool()
+    backend = _postgres_backend_for_pool(exhausted, schema)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(app, f"/dead-letters/{entry_id}/{action}", data, token=token)
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert exhausted.acquire_timeouts == [0.3]
+    timeout_logs = [e for e in logs if e.get("event") == "pool-acquire-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["acquire_timeout"] == 0.3
+
+
+@pytest.mark.parametrize(
+    ("url", "extra_data", "audit_action", "expected_verb"),
+    [
+        pytest.param("/dead-letters/redrive", {}, "dlq.redrive", "redrive", id="bulk-redrive"),
+        pytest.param(
+            "/dead-letters/discard",
+            {"reason": "obsolete"},
+            "dlq.discard",
+            "discard",
+            id="bulk-discard",
+        ),
+    ],
+)
+async def test_bulk_dlq_mutations_preserve_retry_after_and_audit_on_batch1_saturation(
+    url: str,
+    extra_data: dict[str, str],
+    audit_action: str,
+    expected_verb: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saturated backend pool on batch 1 returns 503 with ``Retry-After: 2``,
+    preserves the bulk-failure detail, and records a ``failed_unknown`` audit row."""
+    _enable_redrive(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.35")
+    schema = module_pg_schema.schema_name
+    await _insert_entry(clean_pg_conn, schema, actor="bulk-batch1-saturated")
+    exhausted = _ExhaustedPool()
+    backend = _postgres_backend_for_pool(exhausted, schema)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(app, url, {"actor": "bulk-batch1-saturated", **extra_data}, token=token)
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    detail = resp.json()["detail"]
+    assert f"The bulk {expected_verb} failed." in detail
+    assert "re-check the list" in detail
+    assert exhausted.acquire_timeouts == [0.35]
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.35 for e in logs
+    )
+    rows = await _audit_rows(module_pg_pool, schema, audit_action)
+    assert len(rows) == 1
+    assert _audit_detail(rows[0])["status"] == "failed_unknown"
+
+
+@pytest.mark.parametrize(
+    ("url", "extra_data", "audit_action", "expected_verb"),
+    [
+        pytest.param("/dead-letters/redrive", {}, "dlq.redrive", "redrive", id="bulk-redrive"),
+        pytest.param(
+            "/dead-letters/discard",
+            {"reason": "obsolete"},
+            "dlq.discard",
+            "discard",
+            id="bulk-discard",
+        ),
+    ],
+)
+async def test_bulk_dlq_mutations_preserve_batch1_progress_and_retry_after_on_batch2_timeout(
+    url: str,
+    extra_data: dict[str, str],
+    audit_action: str,
+    expected_verb: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When batch 1 commits and batch 2 hits pool exhaustion, the response is
+    503 with ``Retry-After: 2``, ``failed_unknown`` is audited, and batch 1's
+    committed mutations stay intact."""
+    _enable_redrive(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.4")
+    schema = module_pg_schema.schema_name
+    actor = f"bulk-batch2-{expected_verb}"
+    # Seed 101 failed jobs + matching open dead-letter episodes so batch 1 (100 rows)
+    # commits real mutations and batch 2 triggers checkout #2.
+    await clean_pg_conn.execute(
+        f"""
+        WITH seeded_jobs AS (
+            INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, status, attempt, max_attempts,
+                retry_kind, finished_at
+            )
+            SELECT
+                pg_catalog.uuidv7(),
+                $1,
+                'default',
+                '{{}}'::jsonb,
+                'failed'::"{schema}".job_status,
+                1,
+                1,
+                'transient',
+                clock_timestamp()
+            FROM generate_series(1, 101)
+            RETURNING id, finished_at
+        )
+        INSERT INTO "{schema}".dead_letter_entries (
+            source_job_id, source_attempt, source_finished_at, actor, queue,
+            original_status, dlq_reason, entered_at
+        )
+        SELECT
+            id, 1, finished_at, $1, 'default', 'failed', 'failed',
+            clock_timestamp() + row_number() OVER () * interval '1 microsecond'
+        FROM seeded_jobs
+        """,  # noqa: S608  # Why: fixture-owned schema identifier; actor is $1-bound.
+        actor,
+    )
+    failing_pool = _FailAfterNCheckoutsPool(module_pg_pool, fail_on=2)
+    backend = _postgres_backend_for_pool(failing_pool, schema)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    resp = await _post(
+        app,
+        url,
+        {"actor": actor, "limit": "101", **extra_data},
+        token=token,
+    )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert f"The bulk {expected_verb} failed." in resp.json()["detail"]
+    assert failing_pool.acquire_timeouts == [0.4, 0.4]
+
+    open_remaining = await clean_pg_conn.fetchval(
+        f"SELECT count(*) FROM \"{schema}\".dead_letter_entries WHERE actor = $1 AND state = 'open'",  # noqa: S608  # Why: fixture-owned schema identifier; actor is $1-bound.
+        actor,
+    )
+    assert open_remaining == 1, (
+        f"expected 100 committed in batch 1 and 1 open, got {open_remaining}"
+    )
+
+    rows = await _audit_rows(module_pg_pool, schema, audit_action)
+    assert len(rows) == 1
+    assert _audit_detail(rows[0])["status"] == "failed_unknown"
+
+
+@pytest.mark.parametrize(
+    ("url", "extra_data"),
+    [
+        pytest.param("/dead-letters/redrive", {}, id="bulk-redrive"),
+        pytest.param("/dead-letters/discard", {"reason": "obsolete"}, id="bulk-discard"),
+    ],
+)
+async def test_bulk_dlq_post_rerender_uses_bounded_read_backend_on_saturated_admin_pool(
+    url: str,
+    extra_data: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a bulk DLQ mutation succeeds against a healthy backend pool, the
+    post-mutation ``_read_list`` re-render must route through ``read_backend``
+    (bounded over the admin pool) rather than the mutation backend."""
+    _enable_redrive(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    schema = module_pg_schema.schema_name
+    backend = clean_jobs_app.backend
+    await _seed_failed_episode(backend)
+
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+    exhausted_admin_pool = _ExhaustedPool()
+    app.state.taskq_pg_pool = exhausted_admin_pool
+
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(app, url, {"confirm_all_open": "on", **extra_data}, token=token)
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    # The mutation itself succeeded on the healthy backend pool.
+    assert await _open_entries(backend) == []
+    assert exhausted_admin_pool.acquire_timeouts
+    assert set(exhausted_admin_pool.acquire_timeouts) == {0.25}
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("acquire_timeout") == 0.25 for e in logs
     )
     assert ">5 minutes ago</td>" not in resp.text, (
         "the re-rendered list aged the remaining row from the stale offset"
