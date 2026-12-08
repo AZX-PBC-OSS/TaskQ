@@ -176,10 +176,11 @@ vault = [
     "hvac>=2.4.0",
 ]
 [tool.uv]
-# The uv toolchain floor: setup-uv reads required-version from pyproject and
-# installs a matching release in CI. A lower bound (not ==) so contributors on
-# any newer uv can work locally — an exact pin hard-fails every local uv
-# command on any other version. Reproducibility comes from uv.lock + --locked
+# The uv toolchain floor enforced locally by uv itself. CI
+# (.github/actions/setup-uv-env/action.yml), mise.toml, and the container
+# builds pin an exact uv release that satisfies this floor; keeping a lower
+# bound here (not ==) lets contributors on any newer uv work locally without
+# hard-failing every command. Reproducibility comes from uv.lock + --locked
 # (pyproject.toml and uv.lock must agree), not from capping the tool.
 required-version = ">=0.13.0"
 # Supply-chain hardening: never resolve to distributions published within the

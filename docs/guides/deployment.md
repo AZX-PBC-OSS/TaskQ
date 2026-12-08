@@ -42,7 +42,8 @@ The worker is a single asyncio process running a `TaskGroup` of sibling coroutin
 
 The repo carries a production image definition at
 [`Dockerfile`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/Dockerfile) at
-the repository root; CI builds it on every release tag (build only, no push).
+the repository root; CI builds, smoke-tests, and scans it on every release tag
+(no push).
 It is a multi-stage build: a uv builder stage resolves the locked dependency
 set with `uv sync --locked --no-dev --no-install-project` (dev group excluded,
 `otel` and `redis` extras installed), and a slim runtime stage installs the
@@ -72,9 +73,13 @@ TaskQ's image surfaces are also expressible as
 [containerspec](https://github.com/AZX-PBC-OSS/containerspec) `ImageSpec`
 chains — fluent, content-hashed specs whose hash is the build's cache key.
 The examples Compose stack uses this opt-in today:
-`benchmarks/example_image_spec.py` expresses `examples/Dockerfile` as a spec
-(byte-equal output, verified) and builds it under a content-hashed tag;
-`examples/docker-compose.yml` picks that tag up from `TASKQ_EXAMPLE_IMAGE`,
+`benchmarks/example_image_spec.py` mirrors `examples/Dockerfile` as a spec
+(same `python:3.14-slim-trixie` base, `UV_PYTHON_PREFERENCE=only-system` and
+`UV_PYTHON=3.14` interpreter binding, pinned `uv`, locked `--no-dev`
+`fastapi`+`redis` sync, `pip` and cache removal, and non-root `taskq` runtime
+user, using containerspec's own staged-context and fixed-UID user/chown layers
+rather than byte-equal Dockerfile output) and builds it under a content-hashed
+tag; `examples/docker-compose.yml` picks that tag up from `TASKQ_EXAMPLE_IMAGE`,
 so repeated compose runs skip the docker build entirely — including after a
 BuildKit cache prune, where the warm run drops from tens of seconds to about
 one. Set it before `docker compose up` (no `--build`):

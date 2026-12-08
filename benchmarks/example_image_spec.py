@@ -13,12 +13,16 @@ Measured 2026-09: true-cold
 build is ~9 s slower via the spec (staging + digest + ``--pull``), the
 repeated-run path drops from ~2.4-5.5 s (warm ``docker compose build``) to
 ~1.2 s (tag-exists skip), and after a builder-cache eviction from ~36 s to
-the same ~1.2 s. The spec-built image is byte-equal to the Dockerfile build
-modulo documented build-timestamp artifacts.
+the same ~1.2 s. The spec mirrors ``examples/Dockerfile``'s base image,
+system-interpreter binding, pinned ``uv``, locked ``--no-dev`` sync, ``pip``
+and cache removal, and non-root ``taskq`` runtime user, while using
+containerspec's own staged-context, BuildKit pip-cache, and fixed-UID
+``user()``/``chown()`` layers (functionally equivalent rather than byte-equal).
 
 Usage (the compose file picks the image up via ``TASKQ_EXAMPLE_IMAGE``)::
 
-    export TASKQ_EXAMPLE_IMAGE="$(uv run python benchmarks/example_image_spec.py)"
+    export TASKQ_EXAMPLE_IMAGE="$(uv run --no-sync python benchmarks/example_image_spec.py)"
+    export TASKQ_EXAMPLE_PULL_POLICY=missing
     docker compose -f examples/docker-compose.yml up -d   # no --build: reuses the hashed image
 
 ``--print-tag`` prints the tag without building (pure Python, no Docker).
@@ -30,8 +34,8 @@ full rebuild every run — the same lesson ``tests/e2e/conftest.py``'s wheel
 cache learned). Staging also replicates the root ``.dockerignore``'s
 root-anchored semantics (Docker's dockerignore is not gitignore: a bare
 ``__pycache__`` excludes only the root-level dir, nested ones stay in the
-context — verified against this daemon's build), which is what makes the
-spec-built image byte-equal to ``docker build -f examples/Dockerfile .``.
+context — verified against this daemon's build), keeping the staged build
+context aligned with ``docker build -f examples/Dockerfile .``.
 """
 
 from __future__ import annotations
@@ -148,26 +152,32 @@ def stage_context(repo_root: Path = _REPO_ROOT, cache_root: Path = _CONTEXT_CACH
 
 
 def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
-    """``examples/Dockerfile`` as an ImageSpec chain (byte-equal output).
+    """``examples/Dockerfile`` expressed as an ``ImageSpec`` chain.
 
-    The original::
+    Mirrors ``examples/Dockerfile``: ``python:3.14-slim-trixie`` base,
+    ``UV_PYTHON_PREFERENCE=only-system`` + ``UV_PYTHON=3.14`` system-interpreter
+    binding (independent of the repository's ``.python-version``), pinned
+    ``uv==0.13.10``, locked ``--no-dev`` sync with the ``fastapi`` and ``redis``
+    extras, uv cache and ``pip`` removal, and a non-root ``taskq`` runtime user.
 
-        FROM python:3.12-slim
-        RUN pip install --no-cache-dir uv
-        WORKDIR /app
-        COPY . /app
-        RUN uv sync --extra fastapi --extra redis
-
-    ``pip_install`` renders the same ``pip install --no-cache-dir``; the COPY
-    source is the staged context (the round-trip's only non-mechanical diff).
+    Layer structure differs mechanically from ``examples/Dockerfile`` (staged
+    copy context, BuildKit pip cache mount, and ``containerspec``'s fixed-UID
+    ``user()``/``chown()`` layers instead of ``groupadd --system``), so the two
+    builds are functionally equivalent rather than byte-equal.
     """
     context = stage_context(repo_root)
     return (
-        ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-        .pip_install("uv")
+        ImageSpec.from_registry("python:3.14-slim-trixie", pin_digest=False)
+        .env({"UV_PYTHON_PREFERENCE": "only-system", "UV_PYTHON": "3.14"})
+        .pip_install("uv==0.13.10")
         .workdir("/app")
         .copy(str(context), "/app")
-        .run_commands("uv sync --extra fastapi --extra redis")
+        .run_commands(
+            "uv sync --locked --no-dev --extra fastapi --extra redis && rm -rf /root/.cache/uv",
+            "pip uninstall --no-cache-dir -y pip",
+        )
+        .user(uid=1000, gid=1000, name="taskq")
+        .chown("/app")
     )
 
 

@@ -193,9 +193,10 @@ jobs:
           retention-days: 7
 
   container-scan:
-    # Build-only verification of the repo-root Dockerfile (docs/guides/deployment.md,
-    # "Container"): the release path proves the image builds on every tag. No push,
-    # no registry credentials: publishing an image is a separate decision.
+    # Build, smoke-test, and scan verification of the repo-root Dockerfile
+    # (docs/guides/deployment.md, "Container"): the release path proves the
+    # image builds and executes its CLI on every tag. No push, no registry
+    # credentials: publishing an image is a separate decision.
     #
     # Its own job, not a step in `build`, on purpose: a third-party scanner action
     # runs arbitrary code in the job that produced the wheel and sdist, and in `build`
@@ -219,6 +220,16 @@ jobs:
 
       - name: Build container image (no push)
         run: docker build -t taskq-worker:${{ github.sha }} .
+
+      # Verify the built runtime image can actually execute its shipped CLI and
+      # import the installed package before scanning or releasing: a broken
+      # interpreter/venv binding can pass `docker build` and fail only at
+      # container start.
+      - name: Smoke-test container image
+        run: |
+          set -euo pipefail
+          docker run --rm taskq-worker:${{ github.sha }} taskq --help >/dev/null
+          docker run --rm taskq-worker:${{ github.sha }} python -c "import importlib.metadata, taskq; assert taskq.__version__ == importlib.metadata.version('taskq-py'); print(taskq.__version__)"
 
       # Scan the image the build just produced, before the release is
       # published: a CRITICAL/HIGH fixable finding fails the job instead of

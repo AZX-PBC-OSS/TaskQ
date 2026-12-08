@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from taskq.workflows import StepContext
+from taskq.workflows._cache import cache_address
 from taskq.workflows._capture import build_capture
 from taskq.workflows._version import compute_code_version
 from taskq.workflows.engine import (
@@ -153,6 +154,29 @@ def test_pin_12_canonical_hash(engine_redlog: RedLog, monkeypatch: pytest.Monkey
 
     # And the shipped tors hash is canonical under the same mutation.
     assert content_hash({"a": "1", "b": "2"}) == content_hash({"b": "2", "a": "1"})
+
+
+def test_code_version_and_cache_address_exact_digests() -> None:
+    """Exact 64-hex compatibility pins for persisted workflow hashes.
+
+    ``compute_code_version`` values are stored on ``jobs.code_version`` and
+    ``cache_address`` values key ``wf_step_cache``. A serializer drift in
+    ``tors.content_hash`` or payload shape change would silently invalidate
+    existing hashes while relative canonical-ordering checks stayed green.
+    """
+    source = "def transform(x: int) -> int:\n    return x + 1\n"
+    unpinned = compute_code_version("demo.steps", "transform", source=source)
+    pinned = compute_code_version("demo.steps", "transform", source=source, pinned="v1")
+
+    assert unpinned == "a1141693f5372769543d5d62ee211296de5609be490ab0a3645853808f658e7d"
+    assert pinned == "954f1a08d600a67f476527d788c5f5dc285dd1a71280911017c7cd043294addd"
+    assert len(unpinned) == 64
+    assert len(pinned) == 64
+
+    expected_cache = "f011b0458a36af440391bb334f4b2011595eb06f60e460f4cd710f9592d47798"
+    assert cache_address(pinned, [{"a": 1, "b": 2}, [True, None, "ok"]]) == expected_cache
+    assert cache_address(pinned, [{"b": 2, "a": 1}, [True, None, "ok"]]) == expected_cache
+    assert len(expected_cache) == 64
 
 
 # ── Pin 16: body-from-definition (D1) ───────────────────────────────────

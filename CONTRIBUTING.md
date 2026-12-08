@@ -6,8 +6,9 @@ Thank you for your interest in contributing to TaskQ! We appreciate your time an
 
 ### Prerequisites
 
-- Python 3.12 or higher
+- Python 3.12 or higher (`.python-version` defaults local checkouts to Python `3.14`, which `uv` selects or downloads automatically)
 - [uv](https://docs.astral.sh/uv/) - Fast Python package installer and resolver
+- [mise](https://mise.jdx.dev/) *(optional)* - `mise.toml` pins `node` and `uv` to match CI; run `mise trust && mise install` after cloning to install the pinned versions
 - [Docker](https://docs.docker.com/get-docker/) - Required for integration tests (uses testcontainers)
 
 ### Getting Started
@@ -43,7 +44,7 @@ Every command target above takes an `env` prerequisite that verifies the environ
 
 #### The `tors` dependency and the local `tors` checkout
 
-`tors` (`tors>=0.23.0`) is a core dependency, like `dotenvmodel` — it is
+`tors` (`tors>=0.23.4`) is a core dependency, like `dotenvmodel` — it is
 published by the same org (AZX PBC) as TaskQ. It accelerates the
 escape-parity NUL scan that guards `MAX_RESULT_BYTES` and provides the
 Rust redaction primitives behind exception-text scrubbing
