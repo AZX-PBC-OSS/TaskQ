@@ -138,7 +138,7 @@ def make_enqueue_args(
         id=new_job_id(),
         actor=actor,
         queue=queue,
-        payload=payload or {"value": 1},
+        payload=payload if payload is not None else {"value": 1},
         max_attempts=max_attempts,
         retry_kind=retry_kind,
         scheduled_at=scheduled_at or (datetime.now(UTC) - timedelta(seconds=1)),

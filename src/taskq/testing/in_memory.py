@@ -74,7 +74,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str, loads, sanitize_nul_str, sanitize_surrogates
-from taskq.actor_config import ActorConfig, actor_config_from_ref
+from taskq.actor_config import ActorConfig
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._cursor import (
     decode_batch_cursor,
@@ -176,6 +176,7 @@ from taskq.testing._reads import (
 from taskq.testing._runner import (
     PassthroughPayload,
     StubFn,
+    _actor_config_with_jsonb_metadata,  # pyright: ignore[reportPrivateUsage]  # Why: co-located helper shared between in_memory.py and _runner.py
     _ArchivedJobRow,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test types shared between in_memory.py and _runner.py
     _InMemoryActorConfig,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test types shared between in_memory.py and _runner.py
     wait_for_batch,
@@ -745,10 +746,7 @@ class InMemoryBackend:
         execution stubs separately via :meth:`register_stub` when driving
         :meth:`run_until_drained`.
         """
-        config = replace(
-            actor_config_from_ref(ref),
-            metadata=loads(dumps_jsonb_str(ref.metadata)),
-        )
+        config = _actor_config_with_jsonb_metadata(ref)
         self._actor_configs_meta[config.actor] = config
 
     def register_actors(self, refs: "Iterable[ActorRef[Any, Any]]") -> None:

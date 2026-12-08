@@ -14,7 +14,7 @@ import asyncio
 import traceback
 import warnings
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -23,8 +23,9 @@ import structlog
 from opentelemetry.trace import Span
 from pydantic import BaseModel
 
+from taskq._json import dumps_jsonb_str, loads
 from taskq._reaper import reap_cancelled_child
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import ActorConfig, actor_config_from_ref
 from taskq.backend._protocol import (
     ErrorInfo,
     EventRow,
@@ -387,6 +388,14 @@ def advance_clock_to(backend: "InMemoryBackend", when: datetime) -> None:
 # ── Stub registration ──────────────────────────────────────────────────
 
 
+def _actor_config_with_jsonb_metadata(ref: "ActorRef[Any, Any]") -> ActorConfig:
+    """Project *ref* into an ``ActorConfig`` with JSONB-materialized metadata."""
+    return replace(
+        actor_config_from_ref(ref),
+        metadata=loads(dumps_jsonb_str(ref.metadata)),
+    )
+
+
 def register_stub(
     backend: "InMemoryBackend",
     actor_name: "str | ActorRef[Any, Any]",
@@ -411,8 +420,10 @@ def register_stub(
 
     *actor_name* is the actor's registered name or its
     :class:`~taskq.actor.ActorRef`. Passing the ref is the fidelity-safe
-    form: the runner then knows the actor's declared contract and
-    auto-resolves ``payload_type`` from it (below).
+    form: the runner then knows the actor's declared contract,
+    auto-resolves ``payload_type`` from it (below), and seeds any missing
+    actor-config entry from :func:`~taskq.actor_config.actor_config_from_ref`
+    with JSONB-materialized metadata (matching :meth:`InMemoryBackend.register_actor`).
 
     The stub receives ``(payload, ctx)`` where *ctx* is a minimal object
     with ``job_id: JobId``, ``attempt: int``, ``payload: dict``, and
@@ -457,16 +468,26 @@ def register_stub(
     # Why the Any-parameterized ref: ActorRef is invariant in its payload
     # and result type parameters, so no narrower parameterization accepts
     # every concrete ref, the same spell worker/run.py uses for its
-    # registry mapping. Only ``name``/``payload_type`` are read. The
-    # discriminant is isinstance(str) (not isinstance(ActorRef)) so this
-    # module never imports taskq.actor at runtime, that import would
-    # pull asyncpg into the driver-free testing boundary.
+    # registry mapping. The discriminant is isinstance(str) (not
+    # isinstance(ActorRef)) so this module never imports taskq.actor at
+    # runtime, that import would pull asyncpg into the driver-free testing
+    # boundary.
     actor_ref: ActorRef[Any, Any] | None = None
     if isinstance(actor_name, str):
         name = actor_name
     else:
         actor_ref = actor_name
         name = actor_ref.name
+
+    # Build any missing actor-config seed before mutating backend registries
+    # so JSONB metadata rejection leaves no partial stub state behind.
+    seed_config: ActorConfig | None = None
+    if name not in backend._actor_configs_meta:  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+        seed_config = (
+            _actor_config_with_jsonb_metadata(actor_ref)
+            if actor_ref is not None
+            else ActorConfig(actor=name, max_concurrent=None, queue="default")
+        )
 
     if payload_type is not None:
         # Explicit always wins, including PassthroughPayload, which is
@@ -512,13 +533,11 @@ def register_stub(
         result_ttl=result_ttl,
         payload_type=resolved_payload_type,
     )
-    # Ensure the stub-registered actor can dispatch ,
-    # the dispatch gate requires _actor_configs_meta entries
-    # when any actor_config is registered.
-    if name not in backend._actor_configs_meta:  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
-        backend._actor_configs_meta[name] = ActorConfig(  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
-            actor=name, max_concurrent=None, queue="default"
-        )
+    # Ensure the stub-registered actor can dispatch: the dispatch gate
+    # requires _actor_configs_meta entries when any actor_config is
+    # registered.
+    if seed_config is not None:
+        backend._actor_configs_meta[name] = seed_config  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
 
 
 def register_cancel_event(backend: "InMemoryBackend", job_id: JobId, event: asyncio.Event) -> None:

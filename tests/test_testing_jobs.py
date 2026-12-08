@@ -46,6 +46,12 @@ def test_make_enqueue_args_defaults() -> None:
     assert args.unique_states == DEFAULT_UNIQUE_STATES
 
 
+def test_make_enqueue_args_preserves_explicit_empty_payload() -> None:
+    args = make_enqueue_args(payload={})
+    assert args.payload == {}
+    assert make_enqueue_args(payload=None).payload == {"value": 1}
+
+
 def test_make_enqueue_args_unique_for_and_unique_states_overrides() -> None:
     args = make_enqueue_args(
         identity_key="invoice-42",
