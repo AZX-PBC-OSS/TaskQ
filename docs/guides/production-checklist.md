@@ -70,6 +70,19 @@ Nothing here is new law; this page collects the operational invariants.
       before you deploy; never rename a live node's key.
       → [workflows.md — the versioning contract](workflows.md#the-in-flight-versioning-contract), [upgrading.md](upgrading.md)
 
+## Web surfaces and multi-tenant isolation
+
+- [ ] **Authenticate AND authorize per-job progress endpoints in multi-tenant
+      deployments.** `taskq.web.progress.create_router` fails closed without
+      `auth_dependency` outside dev, and `auth_dependency` proves *who* is
+      calling — not whether that caller owns a specific `job_id`. When
+      exposing `/api/job/{job_id}/progress/stream` or `/api/job/{job_id}/state`
+      to non-admin users, pass `authorize_job` (`JobAuthorizer`) alongside
+      `auth_dependency` so both endpoints verify ownership before touching
+      Redis, SSE slots, or Postgres and live streams re-check authorization on
+      the heartbeat cadence.
+      → [progress.md — Per-job authorization (multi-tenant)](progress.md#per-job-authorization-multi-tenant)
+
 ## Tuning contract
 
 - [ ] **Postgres:**

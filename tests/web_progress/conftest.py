@@ -1,4 +1,4 @@
-"""Pytest fixtures for the taskq.web.progress test suite.
+"""Pytest fixtures and shared helpers for the taskq.web.progress test suite.
 
 Pytest discovers conftest.py fixtures in the test file's directory and all
 parent directories.  Test modules inside ``tests/web_progress/`` automatically
@@ -7,11 +7,27 @@ see every fixture defined here.
 The SSE-driving helpers own the sse-starlette shutdown-watcher lifecycle
 in-call (``tests/_sse_asgi``); no fixture here cleans up loop tasks. A
 teardown-time join lands after the leak guard's call-end snapshot — the
-too-late position the in-call settle replaced — so this module keeps
-only the environment fixture.
+too-late position the in-call settle replaced — so this module keeps the
+environment fixture and the shared ASGI client helper.
 """
 
+import contextlib
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import httpx
 import pytest
+
+# ── Shared helpers ────────────────────────────────────────────────────────
+
+
+@contextlib.asynccontextmanager
+async def asgi_client(app: Any) -> AsyncGenerator[httpx.AsyncClient, None]:
+    """Open an in-process ``httpx.AsyncClient`` against *app* over ASGI."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
 
 # ── Autouse fixtures ──────────────────────────────────────────────────────
 
