@@ -146,6 +146,40 @@ async def test_dispatch_batch_rows_do_not_alias_storage() -> None:
     assert "injected" not in await _stored_payload(backend, row.id)
 
 
+async def test_dispatch_budgeted_rows_do_not_alias_storage() -> None:
+    from taskq.queue_capacity import (
+        BudgetedDispatchState,
+        QueueCapacityBudgets,
+        QueueCapacityPolicy,
+    )
+
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+
+    policy = QueueCapacityPolicy.from_values(
+        queues=["default"],
+        max_concurrency=4,
+        reserved={"default": 2},
+        weights={},
+    )
+    assert policy is not None
+    budgets = QueueCapacityBudgets.from_occupancy(policy, {})
+    state = BudgetedDispatchState()
+
+    claimed = await backend.dispatch_budgeted(
+        new_uuid(),
+        capacity=4,
+        budgets=budgets,
+        state=state,
+        candidate_queues=None,
+        lock_lease=timedelta(seconds=60),
+    )
+    assert len(claimed) == 1
+    claimed[0].payload["injected"] = True
+
+    assert "injected" not in await _stored_payload(backend, row.id)
+
+
 async def test_claim_routing_queue_projection_stays_claim_scoped() -> None:
     """The claim-time routing queue is a projection on the returned row, never
     stored: ``get`` and ``list_jobs`` read the row back with the historical

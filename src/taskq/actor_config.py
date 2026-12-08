@@ -7,6 +7,16 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 if TYPE_CHECKING:
     from taskq.actor import ActorRef
 
+
+class Unset:
+    """Sentinel distinguishing 'omitted / leave unchanged' from an explicit ``None`` (clear)."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Final = Unset()
+
 MAX_ACTOR_RETENTION_DAYS: Final[int] = timedelta.max.days
 """Maximum supported ``actor_config.metadata.retention_days`` value."""
 _MAX_ACTOR_RETENTION_DAYS_TEXT = str(MAX_ACTOR_RETENTION_DAYS)
@@ -14,16 +24,19 @@ _MAX_ACTOR_RETENTION_DAYS_TEXT = str(MAX_ACTOR_RETENTION_DAYS)
 type CapacityOwner = Literal["operator", "code"]
 """Who owns an actor's capacity columns once an ``actor_config`` row exists.
 
-``"operator"`` (the default — today's law, unchanged): the stored row wins
-on every conflict; the ``@actor(...)`` literal only seeds the row on first
-creation, and a later literal change is the expected operator-override
-log, never a write.
+``"operator"`` (the default): the stored row wins on every conflict; the
+``@actor(...)`` literal only seeds the row on first creation, and a later
+explicit literal change logs ``actor-config-capacity-override`` without
+writing. Omitting ``max_pending`` (``UNSET``) preserves the stored value and
+emits no drift log.
 
-``"code"`` (the opt-in): the declaration of record is the CODE literal —
-the startup upsert's ``DO UPDATE SET`` rewrites ``max_concurrent`` and
-``result_ttl`` from the literal on every boot (the retry contract's own
-law, on the capacity axes), so a changed literal deploys by code instead
-of silently doing nothing after first boot.
+``"code"`` (the opt-in): the declaration of record is the code literal — the
+startup upsert's ``DO UPDATE SET`` rewrites ``max_concurrent`` and
+``result_ttl`` on every boot, and converges ``max_pending`` whenever explicitly
+declared (numeric ``N`` writes ``N``; explicit ``None`` clears to SQL
+``NULL``), while omitting ``max_pending`` (``UNSET``) preserves the stored cap
+without emitting drift logs. The ``queue`` assignment stays operator-owned
+under both owners.
 """
 
 CAPACITY_OWNER_OPERATOR: Final[CapacityOwner] = "operator"
@@ -81,7 +94,7 @@ class ActorConfig:
     actor: str
     max_concurrent: int | None
     queue: str
-    max_pending: int | None = None
+    max_pending: int | Unset | None = UNSET
     result_ttl: float | None = None
     metadata: dict[str, object] = field(default_factory=dict[str, object])
     # The declared retry curve, seeded on the row's first create so the
@@ -104,16 +117,14 @@ class ActorConfig:
     # ref's validated values explicitly.
     max_attempts: int = 3
     retry_kind: str = "transient"
-    # who owns the capacity columns once this row exists. "operator" (the
-    # default) is today's law — the stored value survives every subsequent
-    # upsert untouched. "code" hands max_concurrent/result_ttl to the
-    # declaration: the upsert's set clause rewrites them from this carrier's
-    # literal on every boot. The queue and max_pending stay operator-owned for
-    # both owners (the queue's move-queue law; max_pending's enforcement is the
-    # producer-side enqueue admission reading the stored row). Plain ``str``
-    # (the retry_kind shape): the two owner names are the decorators' static
-    # door (``CapacityOwner``) + their shared runtime validation; the carrier
-    # just carries.
+    # Who owns the capacity columns once this row exists. "operator" (the
+    # default) leaves stored capacity untouched on conflict; "code" rewrites
+    # max_concurrent and result_ttl on every boot, and converges max_pending
+    # whenever explicitly declared (numeric or explicit None) while preserving
+    # stored max_pending when omitted (UNSET). The queue assignment stays
+    # operator-owned for both owners. Plain ``str`` (the retry_kind shape):
+    # the two owner names are the decorators' static door (``CapacityOwner``)
+    # plus their shared runtime validation; the carrier just carries.
     capacity_owner: str = "operator"
 
     def __post_init__(self) -> None:
@@ -132,7 +143,7 @@ def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
     return ActorConfig(
         actor=ref.name,
         max_concurrent=ref.max_concurrent,
-        max_pending=ref.max_pending,
+        max_pending=ref.declared_max_pending,
         queue=ref.queue,
         result_ttl=ref.result_ttl.total_seconds() if ref.result_ttl is not None else None,
         metadata=dict(ref.metadata),

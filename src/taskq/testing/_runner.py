@@ -619,7 +619,11 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
         backend._paused_queues.discard(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
         for event, queues in backend._wake_queues.items():  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the queue-scoped wake registry.
             if queues is None or queue_name in queues:
-                event.set()
+                notify_queue = getattr(event, "notify_queue", None)
+                if callable(notify_queue):
+                    notify_queue(queue_name)
+                else:
+                    event.set()
 
 
 # ── Event and archive accessors ────────────────────────────────────────

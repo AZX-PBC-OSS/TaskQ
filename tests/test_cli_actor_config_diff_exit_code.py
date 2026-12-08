@@ -33,8 +33,21 @@ class _Payload(BaseModel):
 async def _drift_actor(payload: _Payload) -> None: ...
 
 
+@actor(name="code_omitted_actor", queue="default", capacity_owner="code")
+async def _code_omitted_actor(payload: _Payload) -> None: ...
+
+
+@actor(name="code_explicit_none_actor", queue="default", max_pending=None, capacity_owner="code")
+async def _code_explicit_none_actor(payload: _Payload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"drift_actor": _drift_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_REGISTRY"
+_OWNERSHIP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "code_omitted_actor": _code_omitted_actor,
+    "code_explicit_none_actor": _code_explicit_none_actor,
+}
+_OWNERSHIP_REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_OWNERSHIP_REGISTRY"
 
 
 def _patch_db(monkeypatch: pytest.MonkeyPatch, rows: list[ActorConfigRow]) -> None:
@@ -194,3 +207,55 @@ def test_diff_exits_zero_for_leftover_stored_row(
 
     assert "leftover row" in plain_cli_output(result.output)
     assert result.exit_code == 0
+
+
+def test_diff_distinguishes_omitted_max_pending_from_explicit_none_and_shows_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under capacity_owner='code', omitted max_pending preserves a stored cap
+    while explicit max_pending=None clears it to SQL NULL. Diff output must
+    render those two declarations distinctly and report capacity_owner."""
+    stored_rows = [
+        ActorConfigRow(
+            actor="code_omitted_actor",
+            max_concurrent=4,
+            max_pending=250,
+            queue="default",
+            result_ttl=None,
+            metadata={},
+            updated_at="2026-01-01 00:00:00+00",
+        ),
+        ActorConfigRow(
+            actor="code_explicit_none_actor",
+            max_concurrent=4,
+            max_pending=250,
+            queue="default",
+            result_ttl=None,
+            metadata={},
+            updated_at="2026-01-01 00:00:00+00",
+        ),
+    ]
+    _patch_db(monkeypatch, stored_rows)
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _OWNERSHIP_REGISTRY_PATH])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    out = plain_cli_output(result.output)
+
+    explicit_section, omitted_section = out.split("code_omitted_actor:")
+    assert "code_explicit_none_actor:" in explicit_section
+    assert "capacity_owner code" in explicit_section
+    assert "max_pending literal=None stored=250 effective=250 (stored)" in explicit_section
+    assert "capacity_owner code" in omitted_section
+    assert "max_pending literal=<unset> stored=250 effective=250 (stored)" in omitted_section
+
+    # Unseeded registry actors also distinguish omitted (<unset>) vs explicit None
+    # while keeping runtime fallback effective=None (literal).
+    _patch_db(monkeypatch, [])
+    unseeded = runner.invoke(app, ["actor-config", "diff", "--actors", _OWNERSHIP_REGISTRY_PATH])
+    assert unseeded.exit_code != 0
+    unseeded_out = plain_cli_output(unseeded.output)
+    unseeded_explicit, unseeded_omitted = unseeded_out.split("code_omitted_actor:")
+    assert "capacity_owner code" in unseeded_explicit
+    assert "max_pending literal=None effective=None (literal)" in unseeded_explicit
+    assert "capacity_owner code" in unseeded_omitted
+    assert "max_pending literal=<unset> effective=None (literal)" in unseeded_omitted

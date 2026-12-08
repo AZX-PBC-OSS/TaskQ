@@ -81,6 +81,7 @@ from taskq.backend._cancel_notify import (
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._dispatch import (
     QueueStateCache,
+    _dispatch_budgeted,
     _paused_queues,
     _resolve_queue_modes,
 )
@@ -243,6 +244,11 @@ from taskq.obs import (
     log_state_change,
     record_sweep_batch_size,
     record_sweep_batch_size_configured,
+)
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    QueueCapacityBudgets,
+    QueueWakeSignal,
 )
 
 __all__ = [
@@ -682,6 +688,39 @@ class PostgresBackend:
             queues,
             limit,
             lock_lease,
+            queue_state_cache=self._queue_state_cache,
+            claim_cursor=claim_cursor,
+        )
+
+    async def dispatch_budgeted(
+        self,
+        worker_id: UUID,
+        *,
+        capacity: int,
+        budgets: QueueCapacityBudgets,
+        state: BudgetedDispatchState,
+        candidate_queues: Sequence[str] | None,
+        lock_lease: timedelta,
+    ) -> list[JobRow]:
+        assert self._dispatcher_pool is not None, (
+            "dispatcher_pool must be set before dispatch_budgeted"
+        )
+        claim_cursor: ClaimCursor | None = self._claim_cursor
+        claim_cursor.reset_seconds = self._deps.settings.claim_cursor_reset_seconds
+        if claim_cursor.reset_seconds <= 0:
+            claim_cursor = None
+        return await _dispatch_budgeted(
+            self._dispatcher_pool,
+            self._sql,
+            self._deps.settings.dispatch_oversample,
+            self._deps.settings.dispatcher_command_timeout,
+            self._schema_name,
+            worker_id,
+            capacity=capacity,
+            budgets=budgets,
+            state=state,
+            candidate_queues=candidate_queues,
+            lock_lease=lock_lease,
             queue_state_cache=self._queue_state_cache,
             claim_cursor=claim_cursor,
         )
@@ -1721,8 +1760,13 @@ class PostgresBackend:
         queue (from an insert trigger or scheduled promotion) is served by
         this subscriber, or when the payload is empty (an older trigger
         still in a rolling deploy, or the COPY fixup's bulk wake).
+
+        Returns a :class:`~taskq.queue_capacity.QueueWakeSignal` (an
+        ``asyncio.Event`` subclass) so budgeted dispatchers can distinguish
+        targeted queue wakes from broadcast wakes while plain ``asyncio.Event``
+        callers stay unchanged.
         """
-        event = asyncio.Event()
+        event = QueueWakeSignal()
         # A bare str satisfies Iterable[str] and would char-split into a
         # nonsense set ('reports' -> {'r','e',...}), silently falling the
         # subscriber back to poll cadence: single strings are the whole set.

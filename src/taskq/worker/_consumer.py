@@ -1562,7 +1562,12 @@ async def consume_one_job(
             if active_jobs is not None:
                 task = asyncio.current_task()
                 assert task is not None
-                _active_entry = await active_jobs.register(job.id, task, ctx)
+                _active_entry = await active_jobs.register(
+                    job.id,
+                    task,
+                    ctx,
+                    routing_queue=job.claimed_routing_queue or job.queue,
+                )
 
             if _effective_redis is not None and _effective_settings is not None:
                 await _publish_state_change_event(

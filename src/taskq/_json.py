@@ -14,6 +14,7 @@ field type is the source of truth, not the deserializer's guess.
 
 from __future__ import annotations
 
+import json as _stdlib_json  # noqa: TID251  # Why: orjson silently keeps the last value on duplicate JSON object keys; stdlib json.loads with object_pairs_hook is the proven parser that rejects duplicate keys without hand-rolling a parser.
 from typing import Any, Final
 
 import orjson
@@ -30,6 +31,7 @@ __all__ = [
     "dumps_str",
     "embed_encoded",
     "loads",
+    "loads_strict_json_object",
     "sanitize_nul_str",
     "sanitize_surrogates",
     "structlog_serializer",
@@ -288,6 +290,43 @@ def loads(data: bytes | bytearray | memoryview | str, /) -> Any:
     ``UUID``, and keeps them as ``str`` when the field is typed ``str``.
     """
     return orjson.loads(data)
+
+
+def loads_strict_json_object(raw: str, /, *, what: str = "JSON object") -> dict[str, object]:
+    """Decode a JSON object string, rejecting duplicate keys and non-standard constants.
+
+    Used at configuration boundaries (environment variables, CLI flags) where
+    silently overwriting a duplicate key (``{"a": 1, "a": 2}``) would mask a
+    typo or misconfiguration. Rejects empty strings, non-object JSON roots,
+    duplicate keys at any object nesting level, and non-RFC-8259 constants
+    (``NaN``, ``Infinity``, ``-Infinity``).
+    """
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{what} must be a JSON object (e.g. '{{}}'), got empty string")
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"{what} contains duplicate JSON object key {key!r}")
+            result[key] = value
+        return result
+
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"{what} contains invalid JSON constant {token!r}")
+
+    try:
+        parsed: object = _stdlib_json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except _stdlib_json.JSONDecodeError as exc:
+        raise ValueError(f"{what} must be a valid JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{what} must be a JSON object, got {type(parsed).__name__}")
+    return parsed  # pyright: ignore[reportUnknownVariableType]  # Why: _reject_duplicate_keys guarantees dict[str, object] for every JSON object node.
 
 
 def decode_result_bytes(data: bytes, /) -> Any:

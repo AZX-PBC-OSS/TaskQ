@@ -1317,6 +1317,64 @@ class TestCallerOwnedConnDisable:
         )
 
 
+# ---- Targeted QueueWakeSignal delivery across both backend suppliers -------------------
+
+
+class TestQueueWakeSignalDelivery:
+    async def test_postgres_subscribe_wake_and_notify_callback_deliver_targeted_queue(
+        self,
+    ) -> None:
+        from taskq.queue_capacity import QueueWakeSignal
+
+        backend = _make_backend()
+        callback = _make_callback(backend)
+        conn = _mock_conn()
+
+        async with backend.subscribe_wake(queues=["critical", "default"]) as signal:
+            assert isinstance(signal, QueueWakeSignal)
+            # Unrelated queue does not wake this subscriber.
+            callback(conn, 1, "taskq_test_wake", "other")
+            assert not signal.is_set()
+            assert signal.consume() == (False, frozenset())
+
+            # Subscribed queue delivers a targeted wake.
+            callback(conn, 1, "taskq_test_wake", "critical")
+            assert signal.is_set()
+            assert signal.consume() == (False, frozenset({"critical"}))
+
+            # Empty payload upgrades to a broadcast wake.
+            callback(conn, 1, "taskq_test_wake", "")
+            assert signal.is_set()
+            assert signal.consume() == (True, frozenset())
+
+    async def test_in_memory_subscribe_wake_delivers_targeted_queue_on_enqueue(self) -> None:
+        from datetime import UTC, datetime
+
+        from taskq.queue_capacity import QueueWakeSignal
+        from taskq.testing.clock import FakeClock
+        from taskq.testing.in_memory import InMemoryBackend
+        from taskq.testing.jobs import make_enqueue_args
+
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        backend = InMemoryBackend(FakeClock(now))
+        backend.register_actor_config(actor="crit_actor", queue="critical")
+        backend.register_actor_config(actor="other_actor", queue="other")
+
+        async with backend.subscribe_wake(queues=["critical", "default"]) as signal:
+            assert isinstance(signal, QueueWakeSignal)
+            await backend.enqueue(
+                make_enqueue_args(actor="other_actor", queue="other", scheduled_at=now)
+            )
+            assert not signal.is_set()
+            assert signal.consume() == (False, frozenset())
+
+            await backend.enqueue(
+                make_enqueue_args(actor="crit_actor", queue="critical", scheduled_at=now)
+            )
+            assert signal.is_set()
+            assert signal.consume() == (False, frozenset({"critical"}))
+
+
 # ---- Reconnect mutual exclusion ----------------------------------------------------------------------------------
 
 

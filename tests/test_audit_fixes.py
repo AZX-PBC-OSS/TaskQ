@@ -130,6 +130,8 @@ async def test_producer_loop_single_dispatch_on_empty_poll() -> None:
     settings.lock_lease = 30
     settings.notify_enabled = False
     settings.max_concurrency = 4
+    settings.queue_concurrency_reserved = {}
+    settings.queue_concurrency_weights = {}
 
     deps = MagicMock()
     deps.settings = settings

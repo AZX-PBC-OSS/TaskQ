@@ -176,6 +176,18 @@ class FakeBackend:
     ) -> list[JobRow]:
         raise NotImplementedError
 
+    async def dispatch_budgeted(
+        self,
+        worker_id: UUID,
+        *,
+        capacity: int,
+        budgets: object,
+        state: object,
+        candidate_queues: object,
+        lock_lease: timedelta,
+    ) -> list[JobRow]:
+        raise NotImplementedError
+
     async def heartbeat_jobs(self, worker_id: UUID, lock_lease: timedelta) -> int:
         return 0
 

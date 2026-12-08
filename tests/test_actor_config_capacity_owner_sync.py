@@ -39,7 +39,7 @@ from pydantic import BaseModel
 from taskq._ids import new_base62
 from taskq._json import dumps_str, loads
 from taskq.actor import actor
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
 from taskq.exceptions import ActorConfigDriftList
 from taskq.worker.startup import sync_actor_config
 
@@ -147,7 +147,7 @@ def _make_record(
 def _make_config(
     actor: str,
     max_concurrent: int | None = None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     queue: str = "default",
     result_ttl: float | None = None,
     metadata: dict[str, object] | None = None,
@@ -200,11 +200,9 @@ async def test_the_default_sync_keeps_its_single_operator_statement() -> None:
 async def test_code_owned_capacity_divergence_logs_the_code_change_event(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
-    """A code-owned actor's stored/registered capacity mismatch is the
-    WARNING that announces the deploy (the retry contract's own event
-    shape): the upsert is about to overwrite the stored value with the
-    literal — visible, never silent. The same actor's max_pending
-    mismatch stays the operator-override INFO (it is not code-owned)."""
+    """A code-owned actor's stored/registered capacity mismatch logs
+    ``actor-config-capacity-code-change`` (WARNING) for every explicitly
+    declared capacity field, including ``max_pending``."""
     fake_conn = FakeAsyncpgConnection()
     fake_conn.set_select_rows(
         [_make_record("X", max_concurrent=5, max_pending=100, queue="default")]
@@ -227,17 +225,41 @@ async def test_code_owned_capacity_divergence_logs_the_code_change_event(
         e for e in structlog_capture if e["event"] == "actor-config-capacity-code-change"
     ]
     code_fields = {e["field"] for e in change_events}
-    assert code_fields == {"max_concurrent", "result_ttl"}, (
-        "the code-owned fields' deploy must announce itself, one event per field"
+    assert code_fields == {"max_concurrent", "max_pending", "result_ttl"}, (
+        "every explicitly declared code-owned capacity field must announce its deploy"
     )
     override_events = [
         e for e in structlog_capture if e["event"] == "actor-config-capacity-override"
     ]
-    override_fields = {e["field"] for e in override_events}
-    assert override_fields == {"max_pending"}, (
-        "max_pending stays operator-owned even for a code-owned actor: its "
-        "divergence is the override log, never the code-change warning"
+    assert not override_events
+
+
+@pytest.mark.asyncio
+async def test_omitted_max_pending_skips_drift_log_for_both_owners(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Omitting ``max_pending`` (``UNSET``) emits neither a code-change nor an
+    override drift log against a stored numeric ``max_pending``."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows(
+        [
+            _make_record("op_actor", max_concurrent=5, max_pending=100, queue="default"),
+            _make_record("code_actor", max_concurrent=5, max_pending=100, queue="default"),
+        ]
     )
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType]  # Why: unit-test double, see the sibling sync pins.
+        [
+            _make_config(
+                "op_actor", max_concurrent=5, max_pending=UNSET, capacity_owner="operator"
+            ),
+            _make_config("code_actor", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
+        ],
+    )
+
+    assert not [e for e in structlog_capture if e["event"] == "actor-config-capacity-code-change"]
+    assert not [e for e in structlog_capture if e["event"] == "actor-config-capacity-override"]
 
 
 @pytest.mark.asyncio
@@ -399,10 +421,12 @@ def test_the_projection_carries_the_code_owner() -> None:
     rows = {c.actor: c for c in project_workflow_actor_configs()}
     assert rows["wf-code"].capacity_owner == "code"
     assert rows["wf-code"].max_concurrent == 4
+    assert rows["wf-code"].max_pending is UNSET
     assert rows["wf-code"].result_ttl == 120.0
     assert rows["wf-bare"].capacity_owner == "operator", (
         "a cohort with no owner declaration projects the default — the operator-owns law, unchanged"
     )
+    assert rows["wf-bare"].max_pending is UNSET
 
 
 def test_the_code_owner_participates_in_the_one_cap_law() -> None:
@@ -568,34 +592,55 @@ async def test_the_seed_insert_path_is_unchanged(pg_conn: asyncpg.Connection) ->
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_code_owned_queue_and_max_pending_changes_do_not_deploy(
+async def test_code_owned_queue_stays_operator_owned_while_max_pending_converges(
     pg_conn: asyncpg.Connection,
 ) -> None:
-    """The exclusions hold on real PG: a code-owned actor's changed queue
-    and max_pending literals stay out of the SET clause — the stored
-    queue (the move-queue law) and the stored backlog cap (the
-    producer-side admission's lever) are the operator's, for both
-    owners."""
+    """On real PG under ``capacity_owner='code'``:
+
+    * ``queue`` remains operator-owned (the move-queue law);
+    * explicit numeric ``max_pending`` converges on boot;
+    * omitted ``max_pending`` (``UNSET``) preserves the stored value;
+    * explicit ``max_pending=None`` clears the stored value to SQL ``NULL``.
+    """
     schema = f"tacs_{new_base62()}".lower()
     await _ensure_schema(pg_conn, schema)
 
-    boot_one = [
-        _make_config(
-            "both", max_concurrent=2, max_pending=30, queue="default", capacity_owner="code"
-        )
-    ]
-    await sync_actor_config(pg_conn, boot_one, schema=schema)
+    @actor(name="both", max_concurrent=2, max_pending=30, queue="default", capacity_owner="code")
+    async def _boot_one(payload: _Probe) -> None:
+        del payload
 
-    boot_two = [
-        _make_config(
-            "both", max_concurrent=2, max_pending=99, queue="critical", capacity_owner="code"
-        )
-    ]
-    await sync_actor_config(pg_conn, boot_two, schema=schema)
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_one)], schema=schema)
+    assert (await _read_row(pg_conn, schema, "both"))["max_pending"] == 30
+
+    # Explicit numeric max_pending converges; queue change does NOT overwrite stored queue.
+    @actor(name="both", max_concurrent=2, max_pending=99, queue="critical", capacity_owner="code")
+    async def _boot_two(payload: _Probe) -> None:
+        del payload
+
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_two)], schema=schema)
     stored = await _read_row(pg_conn, schema, "both")
     assert stored["queue"] == "default", "the queue assignment is never code-owned"
-    assert stored["max_pending"] == 30, "max_pending is never code-owned"
-    assert stored["max_concurrent"] == 2  # the unchanged literal deploys as itself
+    assert stored["max_pending"] == 99, "explicit max_pending converges under capacity_owner='code'"
+    assert stored["max_concurrent"] == 2
+
+    # Omitted max_pending (UNSET) preserves stored max_pending=99.
+    @actor(name="both", max_concurrent=4, queue="default", capacity_owner="code")
+    async def _boot_three(payload: _Probe) -> None:
+        del payload
+
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_three)], schema=schema)
+    stored = await _read_row(pg_conn, schema, "both")
+    assert stored["max_concurrent"] == 4
+    assert stored["max_pending"] == 99, "omitted max_pending (UNSET) must preserve stored cap"
+
+    # Explicit max_pending=None clears stored max_pending to SQL NULL.
+    @actor(name="both", max_concurrent=4, max_pending=None, queue="default", capacity_owner="code")
+    async def _boot_four(payload: _Probe) -> None:
+        del payload
+
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_four)], schema=schema)
+    stored = await _read_row(pg_conn, schema, "both")
+    assert stored["max_pending"] is None, "explicit max_pending=None must clear to SQL NULL"
 
 
 @pytest.mark.asyncio
@@ -603,22 +648,15 @@ async def test_code_owned_queue_and_max_pending_changes_do_not_deploy(
 async def test_the_conflict_arm_deploys_the_code_families_and_keeps_the_operators(
     pg_conn: asyncpg.Connection,
 ) -> None:
-    """The conflict arm's OUTCOME, every family, both ownership faces —
-    the documented contract read off the rows after a second boot whose
-    literals all changed:
+    """The conflict arm's OUTCOME across every family and both ownership faces:
 
-    * the operator families (the queue assignment, ``max_pending``) keep
-      the STORED values — the move-queue law and the producer-side
-      admission's lever hold for both owners;
-    * the code families (the retry contract: ``max_attempts`` +
-      ``retry_kind``) rewrite from the literal on every boot — the
-      declaration of record wins, for both owners;
-    * metadata rewrites from the registered value under ``force=True``
-      (the structural family's own overwrite path);
-    * the capacity columns follow the row's owner (stored for the
-      operator face, rewritten for the code face — the sibling pins'
-      law, asserted here beside the families above so one boot's row
-      reads whole).
+    * the queue assignment keeps the STORED value for both owners;
+    * ``max_pending`` follows the row's owner when explicitly declared (stored
+      for ``operator``, rewritten for ``code``);
+    * the retry contract (``max_attempts`` + ``retry_kind``) rewrites from the
+      literal on every boot for both owners;
+    * metadata rewrites under ``force=True``;
+    * ``max_concurrent`` and ``result_ttl`` follow the row's owner.
     """
     schema = f"tacs_{new_base62()}".lower()
     await _ensure_schema(pg_conn, schema)
@@ -669,13 +707,16 @@ async def test_the_conflict_arm_deploys_the_code_families_and_keeps_the_operator
     ]
     await sync_actor_config(pg_conn, boot_two, schema=schema, force=True)
 
-    for row_actor, owned_mc, owned_ttl in (("operator", 2, 60.0), ("code", 8, 300.0)):
+    for row_actor, owned_mc, owned_mp, owned_ttl in (
+        ("operator", 2, 30, 60.0),
+        ("code", 8, 99, 300.0),
+    ):
         row = await _read_row(pg_conn, schema, row_actor)
         assert row["queue"] == "default", (
             f"{row_actor}: the stored queue survives the changed literal (the move-queue law)"
         )
-        assert row["max_pending"] == 30, (
-            f"{row_actor}: the stored backlog cap survives the changed literal"
+        assert row["max_pending"] == owned_mp, (
+            f"{row_actor}: max_pending follows the row's owner when explicitly declared"
         )
         assert row["max_attempts"] == 7, (
             f"{row_actor}: the retry contract rewrites from the literal on every boot"

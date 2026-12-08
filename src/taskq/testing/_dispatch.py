@@ -5,6 +5,7 @@
 """
 
 from collections import defaultdict as _dd
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final
@@ -12,12 +13,18 @@ from uuid import UUID
 
 from taskq.backend._protocol import JobId, JobRow, QueueMode
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, SMALLINT_MAX
+from taskq.queue_capacity import (
+    BudgetedDispatchState,
+    BudgetedPassStage,
+    QueueCapacityBudgets,
+    execute_budgeted_round,
+)
 from taskq.testing._reads import _read_copy
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
-__all__ = ["_dispatch_batch", "_set_queue_mode", "_set_queue_paused"]
+__all__ = ["_dispatch_batch", "_dispatch_budgeted", "_set_queue_mode", "_set_queue_paused"]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
 # per-(actor, queue) candidate read is bounded by residual * oversample ,
@@ -560,6 +567,62 @@ async def _dispatch_batch(
             return dispatched
         expansions += 1
         oversample = _DISPATCH_OVERSAMPLE * (2**expansions)
+
+
+async def _dispatch_budgeted(
+    self: "InMemoryBackend",
+    worker_id: UUID,
+    *,
+    capacity: int,
+    budgets: QueueCapacityBudgets,
+    state: BudgetedDispatchState,
+    candidate_queues: Sequence[str] | None,
+    lock_lease: timedelta,
+) -> list[JobRow]:
+    """In-memory parity mirror of :func:`taskq.backend._dispatch._dispatch_budgeted`.
+
+    Delegates Pass-1 accounting, Pass-2 shortfall redistribution, and follow-up
+    tracking to :func:`taskq.queue_capacity.execute_budgeted_round`, supplying
+    :func:`_dispatch_batch` as the per-queue claim callback (which returns fresh
+    ``_read_copy`` rows with ``claimed_routing_queue`` projected).
+
+    Known divergences from PostgreSQL: this in-memory backend has no pooled
+    checkout, no warm :class:`QueueStateCache` path, and no mid-round
+    :class:`BudgetedDispatchError` partial-commit fault path; partial-commit
+    preservation and warm-cache pause parity are exercised against PostgreSQL.
+    """
+    policy = budgets.policy
+    requested_queues = state.begin_round(policy, candidate_queues)
+
+    if (
+        capacity <= 0
+        or not requested_queues
+        or budgets.max_claimable_for(requested_queues, capacity=capacity) <= 0
+    ):
+        state.idle_probed_queues.clear()
+        return []
+
+    claimable_queues: list[str] = []
+    for q in requested_queues:
+        if q in self._paused_queues:
+            state.reset_queue(q, policy.queues)
+        else:
+            claimable_queues.append(q)
+
+    async def _claim_queue(
+        queue: str,
+        limit: int,
+        _pass_stage: BudgetedPassStage,
+    ) -> list[JobRow]:
+        return await _dispatch_batch(self, worker_id, [queue], limit, lock_lease)
+
+    return await execute_budgeted_round(
+        budgets=budgets,
+        state=state,
+        claimable_queues=claimable_queues,
+        capacity=capacity,
+        claim_queue=_claim_queue,
+    )
 
 
 def _set_queue_mode(self: "InMemoryBackend", queue_name: str, mode: QueueMode) -> None:

@@ -129,6 +129,7 @@ def test_object_shaped_reservation_survives_the_real_json_renderer() -> None:
         stored_rows={"alpha": _stored_row("alpha")},
         queue_rows={},
         log=log,
+        capacity_policy=None,
     )
 
     lines = [json.loads(line) for line in records if line.strip()]

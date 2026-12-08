@@ -54,10 +54,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from taskq._json import loads
+from taskq.actor_config import UNSET, Unset
 from taskq.backend._protocol import (
     ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
@@ -99,16 +100,6 @@ __all__ = [
     "move_actor_queue",
     "set_actor_config_capacity",
 ]
-
-
-class Unset:
-    """Sentinel distinguishing 'leave unchanged' from an explicit ``None`` (clear)."""
-
-    def __repr__(self) -> str:
-        return "UNSET"
-
-
-UNSET: Final = Unset()
 
 
 @dataclass(frozen=True, slots=True)

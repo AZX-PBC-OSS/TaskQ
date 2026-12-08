@@ -144,7 +144,11 @@ from taskq.insights import (
     fetch_wait_distribution,
 )
 from taskq.obs import OtelExporterConfigurationError, configure_exporters, setup_logging
-from taskq.settings import TaskQSettings, WorkerSettings
+from taskq.settings import (
+    SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+    TaskQSettings,
+    WorkerSettings,
+)
 from taskq.timescale import (
     TimescaleDBUnavailableError,
     disable_hypertables,
@@ -555,6 +559,18 @@ def worker(
         "--max-concurrency",
         help="Upper bound on concurrent jobs. Overrides TASKQ_MAX_CONCURRENCY.",
     ),
+    queue_concurrency_reserved: str | None = typer.Option(
+        None,
+        "--queue-concurrency-reserved",
+        help="JSON object mapping subscribed queue names to non-borrowable reserved "
+        "slot counts (>= 1). Overrides TASKQ_QUEUE_CONCURRENCY_RESERVED.",
+    ),
+    queue_concurrency_weights: str | None = typer.Option(
+        None,
+        "--queue-concurrency-weights",
+        help="JSON object mapping subscribed queue names to elastic-pool DRR weights "
+        "(>= 1). Overrides TASKQ_QUEUE_CONCURRENCY_WEIGHTS.",
+    ),
     poll_interval: float | None = typer.Option(
         None,
         "--poll-interval",
@@ -633,13 +649,23 @@ def worker(
     """Start a TaskQ worker consuming from the given actor registry."""
     registry = _load_actor_registry(actors)
 
-    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
+    cli_overrides: dict[str, str] = {}
+    if queues is not None:
+        cli_overrides["queues"] = ",".join(queues)
+    if max_concurrency is not None:
+        cli_overrides["max_concurrency"] = str(max_concurrency)
+    if queue_concurrency_reserved is not None:
+        cli_overrides["queue_concurrency_reserved"] = queue_concurrency_reserved
+    if queue_concurrency_weights is not None:
+        cli_overrides["queue_concurrency_weights"] = queue_concurrency_weights
+
+    settings = load_cli_settings(
+        WorkerSettings,
+        pg_provider_ref=pg_credential_provider,
+        overrides=cli_overrides or None,
+    )
     if force_update_actor_config:
         settings.force_update_actor_config = True
-    if queues is not None:
-        settings.queues = queues
-    if max_concurrency is not None:
-        settings.max_concurrency = max_concurrency
     if poll_interval is not None:
         settings.poll_interval = poll_interval
     if worker_group is not None:
@@ -933,7 +959,11 @@ async def _up(
                     await enable_hypertables(
                         conn,
                         schema=settings.schema_name,
-                        settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                        settings=load_cli_settings(
+                            WorkerSettings,
+                            pg_provider_ref=pg_provider_ref,
+                            field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+                        ),
                     )
         except TimescaleDBUnavailableError as exc:
             # A capability refusal, not a migration failure: _report_up_failure
@@ -1031,7 +1061,11 @@ async def _disable_hypertables(
                 report = await disable_hypertables(
                     conn,
                     schema=settings.schema_name,
-                    settings=load_cli_settings(WorkerSettings, pg_provider_ref=pg_provider_ref),
+                    settings=load_cli_settings(
+                        WorkerSettings,
+                        pg_provider_ref=pg_provider_ref,
+                        field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+                    ),
                     _pg_capabilities=capabilities,
                 )
         except TimescaleDBUnavailableError as exc:
@@ -1518,11 +1552,18 @@ def _report_queue_move(result: ActorQueueMoveResult) -> None:
 
 
 def _literal_for_field(ref: ActorRef[Any, Any], field: str) -> object:
+    if field == "max_pending":
+        return ref.declared_max_pending
     value: object = getattr(ref, field)
     if field == "result_ttl" and value is not None:
         # The stored column is float seconds; show the literal in the same unit.
         return cast("timedelta", value).total_seconds()
     return value
+
+
+def _format_literal(literal: object) -> object:
+    """Render an omitted ``UNSET`` declaration distinctly from explicit ``None``."""
+    return "<unset>" if isinstance(literal, Unset) else literal
 
 
 def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tuple[object, str]:
@@ -1532,14 +1573,16 @@ def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tup
     is read by the dispatch SQL, which cannot see the code literal, once
     a row exists, the stored column is fully authoritative and NULL means
     unlimited. ``max_pending`` / ``result_ttl`` fall back to the literal
-    when the stored value is NULL (clearing reverts to the code default).
+    when the stored value is NULL (clearing reverts to the code default; an
+    omitted ``UNSET`` ``max_pending`` falls back to ``None``).
     """
     stored = getattr(row, field)
     if field == "max_concurrent":
         return ("unlimited" if stored is None else stored, "stored")
     if stored is not None:
         return (stored, "stored")
-    return (literal, "literal")
+    fallback = None if isinstance(literal, Unset) else literal
+    return (fallback, "literal")
 
 
 def _print_actor_diff(
@@ -1558,9 +1601,10 @@ def _print_actor_diff(
     startup raises ActorConfigDriftList), and a registry actor with no
     stored row (the dispatch capacity gate reads only actor_config rows, so
     the actor does not dispatch until a row is seeded). Capacity-only
-    differences never fail, stored capacity is operator-owned by design ,
-    and neither does a leftover row for an actor that is no longer
-    registered: it only serves already-queued jobs.
+    differences never fail (under ``capacity_owner="operator"`` stored
+    capacity is operator-owned by design; under ``capacity_owner="code"`` the
+    next boot converges declared fields), and neither does a leftover row for
+    an actor that is no longer registered: it only serves already-queued jobs.
     """
     typer.echo(f"{name}:")
     if row is None:
@@ -1576,15 +1620,20 @@ def _print_actor_diff(
             "worker startup. Until then the actor DOES NOT DISPATCH (the "
             "dispatch capacity gate reads only actor_config rows)."
         )
+        typer.echo(f"  {'capacity_owner':<15} {ref.capacity_owner}")
         for field in CAPACITY_FIELDS:
             literal = _literal_for_field(ref, field)
+            literal_display = _format_literal(literal)
             if field == "max_concurrent":
                 typer.echo(
-                    f"  {field:<15} literal={literal}  effective=0 (no stored row, "
+                    f"  {field:<15} literal={literal_display}  effective=0 (no stored row, "
                     "actor cannot dispatch)"
                 )
             else:
-                typer.echo(f"  {field:<15} literal={literal}  effective={literal} (literal)")
+                effective = None if isinstance(literal, Unset) else literal
+                typer.echo(
+                    f"  {field:<15} literal={literal_display}  effective={effective} (literal)"
+                )
         typer.echo(f"  {'queue':<15} literal={ref.queue}")
         return True
     if ref is None:
@@ -1594,12 +1643,15 @@ def _print_actor_diff(
         )
         _print_actor_config_row(row)
         return False
+    typer.echo(f"  {'capacity_owner':<15} {ref.capacity_owner}")
     for field in CAPACITY_FIELDS:
         literal = _literal_for_field(ref, field)
+        literal_display = _format_literal(literal)
         stored = getattr(row, field)
         effective, source = _effective_capacity(field, literal, row)
         typer.echo(
-            f"  {field:<15} literal={literal}  stored={stored}  effective={effective} ({source})"
+            f"  {field:<15} literal={literal_display}  stored={stored}  "
+            f"effective={effective} ({source})"
         )
     queue_mismatch = ref.queue != row.queue
     if queue_mismatch:
@@ -1763,7 +1815,11 @@ def doctor(
     drift is `taskq actor-config diff`, which exits non-zero by design.
     """
     registry = _load_actor_registry(actors)
-    settings = load_cli_settings(WorkerSettings, pg_provider_ref=pg_credential_provider)
+    settings = load_cli_settings(
+        WorkerSettings,
+        pg_provider_ref=pg_credential_provider,
+        field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+    )
     pg_ref = resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider)
     pg_provider = (
         load_pg_credential_provider(pg_ref, option="--pg-credential-provider")
@@ -1882,7 +1938,9 @@ async def _health_request(settings: WorkerSettings, path: str) -> int:
 
 @health_app.command("live")
 def health_live() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides(
+        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/live"))
     raise typer.Exit(code=code)
@@ -1890,7 +1948,9 @@ def health_live() -> None:
 
 @health_app.command("ready")
 def health_ready() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides(
+        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/ready"))
     raise typer.Exit(code=code)
@@ -1898,7 +1958,9 @@ def health_ready() -> None:
 
 @health_app.command("metrics")
 def health_metrics() -> None:
-    settings = WorkerSettings.load()
+    settings = WorkerSettings.load_with_overrides(
+        {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+    )
     with asyncio.Runner() as runner:
         code = runner.run(_health_request(settings, "/metrics"))
     raise typer.Exit(code=code)

@@ -53,7 +53,9 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
+    UNSET,
     CapacityOwner,
+    Unset,
     normalize_retention_days,
     validate_capacity_owner,
 )
@@ -192,6 +194,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
     __slots__ = (
         "_fn",
         "capacity_owner",
+        "declared_max_pending",
         "dependencies",
         "is_sync",
         "max_concurrent",
@@ -236,7 +239,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         result_ttl: timedelta | None,
         singleton: bool = False,
         max_concurrent: int | None = None,
-        max_pending: int | None = None,
+        max_pending: int | Unset | None = UNSET,
         metadata: dict[str, object] | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         unique_for: timedelta | None = None,
@@ -275,7 +278,8 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         self.result_ttl = result_ttl
         self.singleton = singleton
         self.max_concurrent = max_concurrent
-        self.max_pending = max_pending
+        self.declared_max_pending: int | Unset | None = max_pending
+        self.max_pending: int | None = None if isinstance(max_pending, Unset) else max_pending
         # "operator" (the default) is the estate's own law — the stored row
         # wins on every conflict. "code" hands max_concurrent/result_ttl to the
         # declaration: the startup upsert rewrites them from the literal on
@@ -400,7 +404,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     result_ttl: timedelta | None = None,
     singleton: bool = False,
     max_concurrent: int | None = None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -431,7 +435,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     result_ttl: timedelta | None = None,
     singleton: bool = False,
     max_concurrent: int | None = None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -511,22 +515,22 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             Negative values raise ``ValueError`` at decoration time.
 
         capacity_owner: Who owns the stored capacity once an
-            ``actor_config`` row exists. ``"operator"`` (the default)
-            is the estate's own law: the literal seeds the row on first
-            creation, and the STORED value wins every conflict after —
-            a changed literal is the expected operator-override log,
-            never a write. ``"code"`` hands ``max_concurrent`` and
-            ``result_ttl`` to the declaration: the startup upsert
-            rewrites them from the literal on every boot (the retry
-            contract's own law, on the capacity axes), so a changed
-            literal deploys by code instead of silently doing nothing
-            after first boot. The queue assignment and ``max_pending``
-            stay operator-owned for both owners: the queue is moved by
-            ``taskq actor-config move-queue`` (a code literal must not
-            undo a rolling operator move), and ``max_pending`` is
-            enforced by the producer-side enqueue admission reading the
-            stored row. Anything but the two owner names raises
-            ``ValueError`` at decoration time.
+            ``actor_config`` row exists. ``"operator"`` (the default):
+            the literal seeds the row on first creation, and the stored
+            value wins every conflict after — a changed explicit literal
+            logs ``actor-config-capacity-override`` without writing, while
+            omitting ``max_pending`` preserves the stored value with no
+            drift log. ``"code"``: the startup upsert rewrites
+            ``max_concurrent`` and ``result_ttl`` from the literal on every
+            boot, and converges ``max_pending`` whenever explicitly
+            declared (``max_pending=N`` writes ``N``, ``max_pending=None``
+            clears the stored cap to SQL ``NULL``), while omitting
+            ``max_pending`` preserves whatever cap is currently stored
+            without emitting drift logs. The queue assignment stays
+            operator-owned for both owners (moved by
+            ``taskq actor-config move-queue``). Anything other than
+            ``"operator"`` or ``"code"`` raises ``ValueError`` at
+            decoration time.
 
         singleton: Enforce at most one active job of this actor across the
             fleet (``False`` by default). When ``True``, the enqueue path
@@ -622,7 +626,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     result_ttl: timedelta | None,
     singleton: bool,
     max_concurrent: int | None,
-    max_pending: int | None = None,
+    max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
     unique_for: timedelta | None = None,
@@ -685,7 +689,11 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         )
     check_priority_domain(priority, what=f"actor handler {fn.__qualname__!r} priority")
 
-    if max_pending is not None and (not isinstance(max_pending, int) or max_pending < 0):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+    if (
+        not isinstance(max_pending, Unset)
+        and max_pending is not None
+        and (isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 0)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+    ):
         raise ValueError(
             f"actor handler {fn.__qualname__!r} max_pending must be None "
             f"or a non-negative integer; got {max_pending!r}.",

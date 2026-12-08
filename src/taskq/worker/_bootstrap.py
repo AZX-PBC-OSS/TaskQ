@@ -91,9 +91,11 @@ from taskq.obs import (
     set_otel_enabled,
     set_slot_pool_occupancy_source,
     set_worker_capacity_source,
+    set_worker_queue_capacity_source,
     setup_logging,
 )
 from taskq.progress._flush import progress_flush_loop
+from taskq.queue_capacity import QueueCapacityPolicy
 from taskq.ratelimit._provider import register_rate_limit_registry
 from taskq.ratelimit.refs import KeyedRateLimitRef
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
@@ -1824,6 +1826,21 @@ def _bootstrap_guards_and_registries(
     # keeps its original pin.
     install_fork_guard()
 
+    # Validate per-queue worker capacity budgets before opening pools or
+    # registering a worker row (also catches programmatic callers that mutated
+    # settings after load).
+    queue_capacity_policy = QueueCapacityPolicy.from_settings(settings)
+    if queue_capacity_policy is not None:
+        _startup_log.info(
+            "worker-queue-capacity-configured",
+            queues=list(queue_capacity_policy.queues),
+            reserved=dict(queue_capacity_policy.reserved),
+            weights=dict(queue_capacity_policy.weights),
+            max_concurrency=queue_capacity_policy.max_concurrency,
+            reserved_slots=queue_capacity_policy.total_reserved,
+            elastic_slots=queue_capacity_policy.elastic_slots,
+        )
+
     if actor_registry is not None:
         # Why: a mismapped entry (key != ref.name) surfaces deep in
         # sync_actor_config as a raw CardinalityViolation ("ON CONFLICT DO
@@ -2046,7 +2063,11 @@ async def _main(
         # The capacity gauges read the registry the consumers fill; pointed
         # here, before the TaskGroup opens, so the first scrape after boot
         # already reports 0 of max_concurrency rather than nothing.
+        queue_capacity_policy = QueueCapacityPolicy.from_settings(settings)
         set_worker_capacity_source(deps.active_jobs, settings.max_concurrency)
+        set_worker_queue_capacity_source(deps.active_jobs, queue_capacity_policy)
+        assert deps._exit_stack is not None  # open_worker_deps owns the stack while yielding
+        deps._exit_stack.callback(set_worker_queue_capacity_source, None, None)
         # ── until_idle override resolution ──────────────────────────────
         settle: float = settings.idle_settle_window
         poll: float = settings.idle_poll_interval
@@ -2520,6 +2541,7 @@ async def _main(
                         stored_rows=stored_rows,
                         queue_rows=queue_rows,
                         log=_startup_log,
+                        capacity_policy=queue_capacity_policy,
                     )
 
         # deliberately outside the actor_registry gate. every reservation this

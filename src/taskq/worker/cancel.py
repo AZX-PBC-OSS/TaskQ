@@ -42,7 +42,9 @@ Key correctness invariants ():
 
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, assert_never, runtime_checkable
 from uuid import UUID
 
@@ -1054,6 +1056,7 @@ class _ActiveJob:
     workflow_claim: bool = False
     operator_record_claim: bool = True
     pending_operator_record: tuple[str | None, str | None] | None = None
+    routing_queue: str | None = None
 
 
 def _stamp_operator_record(active: _ActiveJob, reason: str | None, principal: str | None) -> None:
@@ -1184,7 +1187,15 @@ async def hydrate_operator_record(deps: "WorkerDeps", worker_id: UUID, active: _
     _stamp_operator_record(active, *record)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _QueuedEntry:
+    """One producer-claimed row parked in ``local_queue`` awaiting a consumer take."""
+
+    claim_epoch: int
+    routing_queue: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimIntent:
     """The token a claim take hands back to the taker.
 
@@ -1196,10 +1207,20 @@ class ClaimIntent:
     scopes to; ``claim_epoch`` is what every hand-back pass scopes its SQL
     exclusion to, so a stale attempt's standing intent cannot shield a
     sibling claim of the same ``job_id`` (the same class the registered
-    entries' ``ctx.claim_epoch`` covers).
+    entries' ``ctx.claim_epoch`` covers). ``routing_queue`` carries the
+    claim-time routing queue (never ``JobContext.queue``) for occupancy
+    accounting during the take-to-register window.
     """
 
     claim_epoch: int
+    routing_queue: str | None = None
+
+
+def _validate_routing_queue(routing_queue: str | None) -> str | None:
+    """Reject explicit empty strings while allowing ``None`` for non-budgeted callers."""
+    if routing_queue is not None and not routing_queue:
+        raise ValueError("routing_queue must be a non-empty queue name when provided")
+    return routing_queue
 
 
 class ActiveJobRegistry:
@@ -1277,17 +1298,75 @@ class ActiveJobRegistry:
         # one map. The map is keyed to the claim's epoch for the same reason
         # the intent map carries one: a parked row's claim identity is what
         # the exclusions name.
-        self._queued: dict[JobId, int] = {}
+        self._queued: dict[JobId, _QueuedEntry] = {}
         self._released = 0
+        # Event-loop-owned per-routing-queue counts and their atomically
+        # replaced immutable view (paired with unattributed slot count) for
+        # lock-free cross-thread OTel scrapes.
+        self._occupancy_counts: dict[str, int] = {}
+        self._unattributed_count: int = 0
+        self._occupancy_state: tuple[MappingProxyType[str, int], int] = (
+            MappingProxyType({}),
+            0,
+        )
 
-    def mark_enqueued(self, job_id: JobId, claim_epoch: int) -> None:
+    def _apply_occupancy_deltas(
+        self,
+        *,
+        removed: tuple[str | None, ...] = (),
+        added: tuple[str | None, ...] = (),
+    ) -> None:
+        """Apply routing-queue occupancy deltas and publish an immutable snapshot."""
+        net: dict[str, int] = {}
+        unattributed_delta = 0
+        for queue in removed:
+            if queue is None:
+                unattributed_delta -= 1
+            else:
+                net[queue] = net.get(queue, 0) - 1
+        for queue in added:
+            if queue is None:
+                unattributed_delta += 1
+            else:
+                net[queue] = net.get(queue, 0) + 1
+        changed = False
+        for queue, delta in net.items():
+            if delta == 0:
+                continue
+            changed = True
+            updated = self._occupancy_counts.get(queue, 0) + delta
+            if updated > 0:
+                self._occupancy_counts[queue] = updated
+            else:
+                self._occupancy_counts.pop(queue, None)
+        if unattributed_delta != 0:
+            changed = True
+            self._unattributed_count = max(0, self._unattributed_count + unattributed_delta)
+        if changed:
+            self._occupancy_state = (
+                MappingProxyType(dict(self._occupancy_counts)),
+                self._unattributed_count,
+            )
+
+    def mark_enqueued(
+        self,
+        job_id: JobId,
+        claim_epoch: int,
+        routing_queue: str | None = None,
+    ) -> None:
         """Record a claim the producer handed to the local queue.
 
         Called by the producer before the queue put (the put is the
         first await after the claim's return, and the mark must precede
         any await a hand-back pass could interleave at).
         """
-        self._queued[job_id] = claim_epoch
+        validated_queue = _validate_routing_queue(routing_queue)
+        prev = self._queued.get(job_id)
+        self._queued[job_id] = _QueuedEntry(claim_epoch=claim_epoch, routing_queue=validated_queue)
+        self._apply_occupancy_deltas(
+            removed=(prev.routing_queue,) if prev is not None else (),
+            added=(validated_queue,),
+        )
 
     def queued_ids(self) -> list[JobId]:
         """Snapshot of the rows parked in local_queue, not yet taken."""
@@ -1295,9 +1374,14 @@ class ActiveJobRegistry:
 
     def queued_claims(self) -> list[tuple[JobId, int]]:
         """Snapshot of the rows parked in local_queue with their claim epochs."""
-        return list(self._queued.items())
+        return [(job_id, entry.claim_epoch) for job_id, entry in self._queued.items()]
 
-    def mark_claimed(self, job_id: JobId, claim_epoch: int) -> ClaimIntent:
+    def mark_claimed(
+        self,
+        job_id: JobId,
+        claim_epoch: int,
+        routing_queue: str | None = None,
+    ) -> ClaimIntent:
         """Record a queue take's claim identity for the hand-back passes.
 
         Called after the take's waiter cleanup and before actor admission or
@@ -1315,17 +1399,28 @@ class ActiveJobRegistry:
         replaces a newer claim's intent nor removes its queued coverage; the
         stale token simply resolves no intent entry.
         """
-        token = ClaimIntent(claim_epoch=claim_epoch)
+        validated_queue = _validate_routing_queue(routing_queue)
+        queued = self._queued.get(job_id)
+        effective_queue = validated_queue
+        if effective_queue is None and queued is not None and queued.claim_epoch <= claim_epoch:
+            effective_queue = queued.routing_queue
+        token = ClaimIntent(claim_epoch=claim_epoch, routing_queue=effective_queue)
         current = self._claim_intents.get(job_id)
+        removed: list[str | None] = []
+        added: list[str | None] = []
         # The post-get waiter cleanup can yield, so a consumer holding a
         # stale local copy can record its take after the newer re-claim's
         # consumer. Replacing a newer intent or removing a newer queued entry
         # would leave the current DB claim outside the hand-back exclusions.
         if current is None or current.claim_epoch <= claim_epoch:
+            if current is not None:
+                removed.append(current.routing_queue)
             self._claim_intents[job_id] = token
-        queued_epoch = self._queued.get(job_id)
-        if queued_epoch is not None and queued_epoch <= claim_epoch:
+            added.append(token.routing_queue)
+        if queued is not None and queued.claim_epoch <= claim_epoch:
+            removed.append(queued.routing_queue)
             del self._queued[job_id]
+        self._apply_occupancy_deltas(removed=tuple(removed), added=tuple(added))
         return token
 
     def resolve_claim(self, job_id: JobId, token: ClaimIntent) -> None:
@@ -1340,6 +1435,7 @@ class ActiveJobRegistry:
         if self._claim_intents.get(job_id) is token:
             del self._claim_intents[job_id]
             self._released += 1
+            self._apply_occupancy_deltas(removed=(token.routing_queue,))
 
     def held_ids(self) -> list[JobId]:
         """Snapshot of every held row's bare id: the projection of ``held_claims()``.
@@ -1388,6 +1484,7 @@ class ActiveJobRegistry:
         *,
         workflow_claim: bool = False,
         operator_record_claim: bool = True,
+        routing_queue: str | None = None,
     ) -> _ActiveJob:
         """Register a job as in-flight.
 
@@ -1407,26 +1504,40 @@ class ActiveJobRegistry:
         (see :class:`_ActiveJob`): its terminal belongs to the workflow engine.
         ``operator_record_claim`` is the narrower gate for consuming the row's
         operator metadata; the dispatch clears it until the execution door
-        classifies the row.
+        classifies the row. ``routing_queue`` records the claim-time routing
+        queue (``job.claimed_routing_queue or job.queue``) for occupancy
+        accounting; never inferred from ``ctx.queue``.
         """
-        entry = _ActiveJob(
-            job_id=job_id,
-            task=task,
-            ctx=ctx,
-            workflow_claim=workflow_claim,
-            operator_record_claim=operator_record_claim,
-        )
+        validated_queue = _validate_routing_queue(routing_queue)
         async with self._lock:
             # Absorb only the intent for the claim being registered. A stale
             # registration can arrive after a later take has replaced the
             # key's intent; popping that newer intent would unfence its row
             # while its consumer is still pre-registration.
             intent = self._claim_intents.get(job_id)
+            inherited_queue: str | None = None
+            removed: list[str | None] = []
             if intent is not None and intent.claim_epoch == ctx.claim_epoch:
+                inherited_queue = intent.routing_queue
+                removed.append(intent.routing_queue)
                 del self._claim_intents[job_id]
+            effective_queue = validated_queue if validated_queue is not None else inherited_queue
+            entry = _ActiveJob(
+                job_id=job_id,
+                task=task,
+                ctx=ctx,
+                workflow_claim=workflow_claim,
+                operator_record_claim=operator_record_claim,
+                routing_queue=effective_queue,
+            )
             current = self._by_id.get(job_id)
+            added: list[str | None] = []
             if current is None or current.ctx.claim_epoch <= ctx.claim_epoch:
+                if current is not None:
+                    removed.append(current.routing_queue)
                 self._by_id[job_id] = entry
+                added.append(entry.routing_queue)
+            self._apply_occupancy_deltas(removed=tuple(removed), added=tuple(added))
         return entry
 
     async def deregister(self, job_id: JobId, entry: _ActiveJob) -> None:
@@ -1448,6 +1559,7 @@ class ActiveJobRegistry:
                 return
             del self._by_id[job_id]
             self._released += 1
+            self._apply_occupancy_deltas(removed=(entry.routing_queue,))
 
     def get(self, job_id: JobId) -> _ActiveJob | None:
         """Return the registry entry for ``job_id``, or ``None`` if absent.
@@ -1516,6 +1628,30 @@ class ActiveJobRegistry:
         ``deregister`` / ``resolve_claim`` runs.
         """
         return len(self._claim_intents)
+
+    def occupancy_by_queue(self) -> Mapping[str, int]:
+        """Conservative per-routing-queue slot occupancy across all three stages.
+
+        Returns an immutable snapshot maintained across queued claims
+        (``_queued``), standing claim intents (``_claim_intents``), and
+        registered active jobs (``_by_id``) keyed by each entry's claim-time
+        ``routing_queue`` (never ``JobContext.queue``). Because the snapshot
+        is replaced atomically on every state change, it is safe to read
+        lock-free from both the event-loop thread and the OTel collection
+        thread.
+
+        Raises :class:`RuntimeError` if any held slot was recorded without a
+        ``routing_queue``, ensuring budgeted dispatch can never silently
+        under-count occupancy and over-claim past ``max_concurrency``.
+        """
+        snapshot, unattributed = self._occupancy_state
+        if unattributed > 0:
+            raise RuntimeError(
+                f"ActiveJobRegistry has {unattributed} slot(s) recorded without a "
+                "routing_queue; budgeted occupancy requires every mark_enqueued, "
+                "mark_claimed, and register call to pass a non-empty routing_queue"
+            )
+        return snapshot
 
     def __len__(self) -> int:
         return len(self._by_id)

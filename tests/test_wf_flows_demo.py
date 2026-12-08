@@ -215,6 +215,7 @@ async def test_capacity_terms_land_in_actor_config(
     two-phase upsert the worker boot runs lands the rows; the projection
     reads the app through the registry the autouse isolation clears —
     the demo's app re-registered for THIS test's projection."""
+    from taskq.actor_config import UNSET
     from taskq.worker.startup import sync_actor_config
     from taskq.workflows._worker_execution import (
         project_workflow_actor_configs,
@@ -228,9 +229,7 @@ async def test_capacity_terms_land_in_actor_config(
     pub = by_actor["flows-pub"]
     assert pub.queue == "flows-pub"
     assert pub.max_concurrent == 1
-    assert (
-        pub.max_pending is None
-    )  # the: max_pending is off the wf surface — the row seeds it unset
+    assert pub.max_pending is UNSET
     assert pub.result_ttl == 3600.0
     assert pub.metadata.get("workflow_actor") is True, pub.metadata
 

@@ -75,10 +75,21 @@ class _Active:
     def queued_claims(self) -> list[tuple[object, int]]:
         return []
 
-    def mark_enqueued(self, job_id: object, claim_epoch: int) -> None:
-        pass
+    def mark_enqueued(
+        self,
+        job_id: object,
+        claim_epoch: int,
+        routing_queue: str | None = None,
+    ) -> None:
+        del job_id, claim_epoch, routing_queue
 
-    def mark_claimed(self, job_id: object, claim_epoch: int) -> None:
+    def mark_claimed(
+        self,
+        job_id: object,
+        claim_epoch: int,
+        routing_queue: str | None = None,
+    ) -> None:
+        del job_id, claim_epoch, routing_queue
         return None
 
     def resolve_claim(self, job_id: object, token: object = None) -> None:
@@ -252,7 +263,15 @@ class _RegistrySpy:
         self.registered: list[object] = []
         self.deregistered: list[object] = []
 
-    async def register(self, job_id: object, task: object, ctx: object) -> None:
+    async def register(
+        self,
+        job_id: object,
+        task: object,
+        ctx: object,
+        *,
+        routing_queue: str | None = None,
+    ) -> None:
+        del task, ctx, routing_queue
         self.registered.append(job_id)
         return None
 
@@ -271,7 +290,13 @@ class _RegistrySpy:
     def held_claims(self) -> list[tuple[object, int]]:
         return []
 
-    def mark_claimed(self, job_id: object, claim_epoch: int) -> None:
+    def mark_claimed(
+        self,
+        job_id: object,
+        claim_epoch: int,
+        routing_queue: str | None = None,
+    ) -> None:
+        del claim_epoch, routing_queue
         self.registered.append(("intent", job_id))
         return None
 
@@ -316,9 +341,15 @@ async def test_stub_consumer_wakes_the_producer_after_the_deregister() -> None:
     slot_freed.set = _counting_set  # type: ignore[method-assign]
     original_register = registry.register
 
-    async def _recording_register(job_id: object, task: object, ctx: object) -> None:
+    async def _recording_register(
+        job_id: object,
+        task: object,
+        ctx: object,
+        *,
+        routing_queue: str | None = None,
+    ) -> None:
         events.append("register")
-        await original_register(job_id, task, ctx)
+        await original_register(job_id, task, ctx, routing_queue=routing_queue)
 
     registry.register = _recording_register  # type: ignore[method-assign]
     original_deregister = registry.deregister

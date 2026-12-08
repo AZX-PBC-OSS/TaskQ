@@ -68,6 +68,7 @@ from taskq.testing.in_memory import InMemoryBackend
 #: the file holding its behavioural parity pin.
 _SEMANTIC_SEAMS: dict[str, str] = {
     "dispatch_batch": "tests/test_in_memory_dispatch_parity.py",
+    "dispatch_budgeted": "tests/test_budgeted_dispatch_pg.py",
     "cancel_where": "tests/test_in_memory_dispatch_parity.py",
     "paused_queues": "tests/test_in_memory_dispatch_parity.py",
     "heartbeat_jobs": "tests/test_heartbeat_seam_parity.py",

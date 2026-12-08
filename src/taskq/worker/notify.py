@@ -78,6 +78,7 @@ from taskq.constants import (
 )
 from taskq.exceptions import SystemExitCarrierError, unwrap_system_exit
 from taskq.obs import get_logger, get_meter
+from taskq.queue_capacity import QueueWakeSignal
 from taskq.worker.deps import (
     WorkerDeps,
     _drain_tasks,  # pyright: ignore[reportPrivateUsage]  # Why: module-level drain-task set for fire-and-forget background close; accessed at module scope by both notify.py and deps.py.
@@ -171,7 +172,10 @@ def _make_callback(
         else:
             for event, queues in list(wake_queues.items()):  # pyright: ignore[reportAttributeAccessUsage]  # Why: the registry rides on the same backend; the getattr guard covers backends that never grew it.
                 if queues is None or payload in queues:
-                    event.set()
+                    if isinstance(event, QueueWakeSignal):
+                        event.notify_queue(payload)
+                    else:
+                        event.set()
         # Guarded: every enqueue in the schema wakes every listener, and a
         # structlog call runs the full processor chain before the stdlib
         # level check drops the record, the level check here is the only

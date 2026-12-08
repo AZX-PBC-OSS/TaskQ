@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
-from typing import Self, Union, get_args, get_origin
+from typing import Final, Self, Union, get_args, get_origin
 from uuid import UUID
 
 from dotenvmodel import (
@@ -29,6 +29,7 @@ from dotenvmodel import (
     LoadParams,
     ValidationError,
     ValidatorContext,
+    field_validator,
     read_env_files,
 )
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
@@ -75,8 +76,19 @@ from taskq.constants import (
     WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS,
     check_channels_fit,
 )
+from taskq.queue_capacity import (
+    QueueCapacityPolicy,
+    QueueCapacityValidationError,
+    parse_queue_int_mapping,
+)
 
-__all__ = ["OIDCSettings", "SAMLSettings", "TaskQSettings", "WorkerSettings"]
+__all__ = [
+    "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
+    "OIDCSettings",
+    "SAMLSettings",
+    "TaskQSettings",
+    "WorkerSettings",
+]
 
 
 class OIDCSettings(DotEnvConfig):
@@ -2517,6 +2529,33 @@ class WorkerSettings(TaskQSettings):
         description="TASKQ_QUEUES. Comma-separated list of queue names "
         "this worker will consume from.",
     )
+    queue_concurrency_reserved: dict[str, int] = Field(
+        default_factory=dict,
+        description="TASKQ_QUEUE_CONCURRENCY_RESERVED. Optional JSON object "
+        "mapping subscribed queue names to non-borrowable reserved slot "
+        "counts (>= 1) on this worker. Sum must be <= max_concurrency; when "
+        "equal to max_concurrency, every subscribed queue must have a "
+        "reservation and queue_concurrency_weights must be empty. Empty "
+        "leaves budgeted dispatch disabled.",
+    )
+    queue_concurrency_weights: dict[str, int] = Field(
+        default_factory=dict,
+        description="TASKQ_QUEUE_CONCURRENCY_WEIGHTS. Optional JSON object "
+        "mapping subscribed queue names to integer elastic-pool weights "
+        "(>= 1) for weighted DRR sharing of max_concurrency - sum(reserved). "
+        "Subscribed queues omitted from a sparse map default to weight 1. "
+        "Rejected when elastic slots == 0.",
+    )
+
+    @field_validator("queue_concurrency_reserved", mode="before")
+    @field_validator("queue_concurrency_weights", mode="before")
+    @classmethod
+    def _parse_queue_capacity_mapping(
+        cls,
+        value: object,
+        ctx: ValidatorContext,
+    ) -> dict[str, int]:
+        return parse_queue_int_mapping(value, field_name=ctx.field_name)
 
     worker_label: str | None = Field(
         default=None,
@@ -3485,6 +3524,20 @@ class WorkerSettings(TaskQSettings):
                 )
             )
 
+        try:
+            QueueCapacityPolicy.from_settings(self)
+        except QueueCapacityValidationError as exc:
+            errors.append(
+                ValidationError(
+                    field_name=exc.field_name,
+                    value=getattr(self, exc.field_name, None),
+                    error_msg=str(exc),
+                    env_var_name=_env_var_name(self, exc.field_name)
+                    if exc.field_name in type(self)._fields  # pyright: ignore[reportPrivateUsage]  # Why: reusing the class field registry to derive the exact env var name.
+                    else None,
+                )
+            )
+
         return errors or None
 
     @property
@@ -3643,3 +3696,18 @@ class WorkerSettings(TaskQSettings):
     def shutdown_budget_is_sufficient(self) -> bool:
         """Whether ``termination_grace_period`` covers the modelled worst case."""
         return self.worst_case_shutdown_seconds <= self.termination_grace_period
+
+
+#: ``WorkerSettings`` field names excluding the worker-dispatch-only per-queue
+#: capacity maps (``queue_concurrency_reserved`` and
+#: ``queue_concurrency_weights``). Non-worker callers (``taskq doctor``,
+#: ``taskq migrate up``/``disable-hypertables``, ``taskq health``, and the
+#: workgroup supervisor's health-pool/grace-window loads) pass this tuple to
+#: ``WorkerSettings.load_with_overrides(..., field_names=...)`` so shared
+#: deployment environments carrying worker-only capacity maps for queues passed
+#: via ``taskq worker --queues`` never block commands that do not run a worker.
+SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS: Final[tuple[str, ...]] = tuple(
+    name
+    for name in WorkerSettings.get_fields()
+    if name not in {"queue_concurrency_reserved", "queue_concurrency_weights"}
+)

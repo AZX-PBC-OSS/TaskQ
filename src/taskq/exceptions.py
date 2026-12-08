@@ -1904,3 +1904,28 @@ def unwrap_system_exit(exc: BaseException) -> BaseException:
     if isinstance(exc, SystemExitCarrierError):
         return exc.original
     return exc
+
+
+class BudgetedDispatchError(TaskQError):
+    """Raised when a budgeted dispatch round fails after committing claims for earlier queues.
+
+    Because budgeted dispatch executes independent autocommit claims per queue
+    on a single connection checkout, a failure on queue B leaves queue A's rows
+    already committed as ``running`` and locked to this worker. Carrying
+    ``claimed_rows`` on the exception lets ``producer_loop`` register and
+    enqueue those committed rows before classifying and handling ``cause``.
+    """
+
+    def __init__(
+        self,
+        claimed_rows: "list[JobRow]",
+        failing_queue: str,
+        cause: BaseException,
+    ) -> None:
+        self.claimed_rows = claimed_rows
+        self.failing_queue = failing_queue
+        self.cause = cause
+        super().__init__(
+            f"budgeted dispatch failed on queue {failing_queue!r} after claiming "
+            f"{len(claimed_rows)} row(s): {type(cause).__name__}: {cause}"
+        )

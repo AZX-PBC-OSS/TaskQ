@@ -71,6 +71,7 @@ import asyncpg
 import structlog
 
 from taskq._ids import new_uuid
+from taskq._json import dumps_str
 from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
 from taskq._shield import shield_until_complete
 from taskq.constants import (
@@ -80,6 +81,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.obs import get_logger
+from taskq.queue_capacity import QueueCapacityPolicy, validate_queue_int_mapping
 from taskq.worker._supervisor_health_pool import (
     SupervisorHealthPool,
     open_supervisor_health_pool,
@@ -239,6 +241,8 @@ class WorkerSpec:
     stream_limit: int = _STREAM_LIMIT  # per-line stdout/stderr buffer (bytes)
     health: WorkerHealthConfig = field(default_factory=WorkerHealthConfig)
     redis_credential_provider: str | None = None  # module:attr, forwarded to the child CLI
+    queue_concurrency_reserved: dict[str, int] = field(default_factory=dict[str, int])
+    queue_concurrency_weights: dict[str, int] = field(default_factory=dict[str, int])
 
     def cli_args(self) -> list[str]:
         """Build the CLI argument list for this worker."""
@@ -254,6 +258,17 @@ class WorkerSpec:
             args.extend(["--pg-credential-provider", self.pg_credential_provider])
         if self.redis_credential_provider is not None:
             args.extend(["--redis-credential-provider", self.redis_credential_provider])
+        # Always forward both JSON maps (including '{}') so ambient
+        # TASKQ_QUEUE_CONCURRENCY_* env vars in the supervisor's environment
+        # cannot silently inject an unvalidated capacity policy into a child.
+        args.extend(
+            [
+                "--queue-concurrency-reserved",
+                dumps_str(self.queue_concurrency_reserved, sort_keys=True),
+                "--queue-concurrency-weights",
+                dumps_str(self.queue_concurrency_weights, sort_keys=True),
+            ]
+        )
         return args
 
 
@@ -334,6 +349,18 @@ class WorkgroupConfig:
 
         defaults: dict[str, Any] = dict(raw.get("defaults", {}))
         _collect_unknown_keys(unknown_keys, defaults, _DEFAULTS_TABLE_KEYS, "defaults")
+        default_reserved = _optional_queue_int_map(
+            defaults,
+            "queue_concurrency_reserved",
+            fallback={},
+            where="defaults.queue_concurrency_reserved",
+        )
+        default_weights = _optional_queue_int_map(
+            defaults,
+            "queue_concurrency_weights",
+            fallback={},
+            where="defaults.queue_concurrency_weights",
+        )
 
         sup_raw: dict[str, Any] = raw.get("supervisor", {})
         _collect_unknown_keys(unknown_keys, sup_raw, _SUPERVISOR_TABLE_KEYS, "supervisor")
@@ -408,6 +435,18 @@ class WorkgroupConfig:
                         w.get("stream_limit", defaults.get("stream_limit", _STREAM_LIMIT))
                     ),
                     health=health,
+                    queue_concurrency_reserved=_optional_queue_int_map(
+                        w,
+                        "queue_concurrency_reserved",
+                        fallback=default_reserved,
+                        where=f"worker[{name!r}].queue_concurrency_reserved",
+                    ),
+                    queue_concurrency_weights=_optional_queue_int_map(
+                        w,
+                        "queue_concurrency_weights",
+                        fallback=default_weights,
+                        where=f"worker[{name!r}].queue_concurrency_weights",
+                    ),
                 )
             )
 
@@ -456,6 +495,31 @@ def _optional_str(cfg: dict[str, Any], key: str, fallback: str | None) -> str | 
     if val is not None and not isinstance(val, str):
         raise ValueError(f"{key!r} must be a string, got {val!r}")
     return val
+
+
+def _optional_queue_int_map(
+    cfg: dict[str, Any],
+    key: str,
+    *,
+    fallback: Mapping[str, int],
+    where: str,
+) -> dict[str, int]:
+    """Extract a TOML table mapping queue names to positive integers.
+
+    Worker-level maps replace defaults-level maps wholesale (no per-key merge),
+    and every returned dict is a fresh copy.
+    """
+    if key not in cfg:
+        return dict(fallback)
+    raw: object = cfg[key]
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"{where} must be a TOML table mapping queue names to integers, got {raw!r}"
+        )
+    try:
+        return validate_queue_int_mapping(cast("Mapping[object, object]", raw), field_name=key)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
 
 
 def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
@@ -712,6 +776,15 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
             )
         if w.stream_limit <= 0:
             raise ValueError(f"worker[{w.name!r}].stream_limit must be > 0, got {w.stream_limit}")
+        try:
+            QueueCapacityPolicy.from_values(
+                queues=w.queues,
+                max_concurrency=w.max_concurrency,
+                reserved=w.queue_concurrency_reserved,
+                weights=w.queue_concurrency_weights,
+            )
+        except ValueError as exc:
+            raise ValueError(f"worker[{w.name!r}]: {exc}") from exc
         if w.health.enabled:
             if w.health.check_interval <= 0:
                 raise ValueError(
@@ -1405,12 +1478,18 @@ async def _supervise(
 
     # The children inherit this process's environment, so their timing
     # settings are loadable here: the shutdown-grace window warning needs
-    # the graces the children will actually run with. Best-effort: a
-    # warning must never keep a workgroup from starting.
+    # the graces the children will actually run with. Exclude worker-only
+    # per-queue capacity maps so ambient worker env does not silence the
+    # warning. Best-effort: a warning must never keep a workgroup from starting.
     with contextlib.suppress(Exception):
-        from taskq.settings import WorkerSettings
+        from taskq.settings import SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS, WorkerSettings
 
-        _warn_shutdown_grace_window(scfg, WorkerSettings.load())
+        _warn_shutdown_grace_window(
+            scfg,
+            WorkerSettings.load_with_overrides(
+                {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+            ),
+        )
 
     # ── Signal handler, just sets the event; real cleanup follows ────
     loop = asyncio.get_running_loop()

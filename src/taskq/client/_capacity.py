@@ -1,11 +1,15 @@
 """TTL-bounded client-side snapshot of stored ``actor_config`` capacity.
 
-``max_pending`` is operator-owned: once an ``actor_config`` row exists, a
-non-NULL stored value is authoritative and the ``@actor(max_pending=...)``
-literal is only the seed (see ``taskq/worker/startup.py``). The enqueue
-path therefore needs the stored value, but ``enqueue()`` is a hot path
-and must not pay a query per call (the ``max_pending`` count check
-itself already costs one query when a limit is in play).
+Under the default ``capacity_owner="operator"``, ``max_pending`` is
+operator-owned once an ``actor_config`` row exists: a non-NULL stored value is
+authoritative and the ``@actor(max_pending=...)`` literal is only the seed.
+Under ``capacity_owner="code"``, worker startup converges an explicitly
+declared ``max_pending`` (numeric ``N`` writes ``N``; explicit ``None`` clears
+the stored column to SQL ``NULL``) while an omitted ``max_pending`` (``UNSET``)
+preserves whatever cap is currently stored (see ``taskq/worker/startup.py``).
+Either way, the enqueue path needs the stored value, but ``enqueue()`` is a hot
+path and must not pay a query per call (the ``max_pending`` count check itself
+already costs one query when a limit is in play).
 
 :class:`ActorCapacityCache` is the deliberate compromise: one small
 whole-table read (``SELECT actor, max_pending FROM actor_config`` ,

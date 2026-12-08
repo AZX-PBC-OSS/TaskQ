@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Annotated, Final, NoReturn
@@ -193,6 +193,8 @@ def load_cli_settings[SettingsT: TaskQSettings](
     *,
     pg_provider_ref: str | None = None,
     pg_dsn: str | None = None,
+    overrides: Mapping[str, str] | None = None,
+    field_names: Iterable[str] | None = None,
 ) -> SettingsT:
     """Load settings with explicit CLI values applied before validation.
 
@@ -203,13 +205,16 @@ def load_cli_settings[SettingsT: TaskQSettings](
     The ordinary env/.env cascade is resolved in one pass, then explicit CLI
     values replace their corresponding entries, exactly as the adapter later
     resolves the provider flag.
+
+    Pass *field_names* to narrow the cascade to the subset of fields this
+    command consumes so worker-only settings do not block non-worker commands.
     """
-    overrides: dict[str, str] = {}
+    merged_overrides: dict[str, str] = dict(overrides) if overrides is not None else {}
     if pg_provider_ref is not None:
-        overrides["pg_credential_provider"] = pg_provider_ref
+        merged_overrides["pg_credential_provider"] = pg_provider_ref
     if pg_dsn is not None:
-        overrides["pg_dsn"] = pg_dsn
-    return settings_type.load_with_overrides(overrides)
+        merged_overrides["pg_dsn"] = pg_dsn
+    return settings_type.load_with_overrides(merged_overrides, field_names=field_names)
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:

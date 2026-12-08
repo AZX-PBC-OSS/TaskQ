@@ -161,7 +161,11 @@ def _resolve_endpoint(
     follow. Both branches apply that same rule - the only difference is where
     the settings come from.
     """
-    from taskq.settings import TaskQSettings, WorkerSettings
+    from taskq.settings import (
+        SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+        TaskQSettings,
+        WorkerSettings,
+    )
 
     if dsn:
         # No full WorkerSettings load for an explicit health DSN: the
@@ -183,14 +187,17 @@ def _resolve_endpoint(
         resolved_direct_tls = settings.pg_direct_tls
     else:
         if provider_ref == USE_STATIC_CREDENTIALS_REF:
-            # Same ordering as the explicit-endpoint arm, without weakening
-            # WorkerSettings' unrelated validation: resolve its full cascade,
-            # then replace only the auth ref the supervisor overrides.
+            # Same ordering as the explicit-endpoint arm, excluding the
+            # worker-only per-queue capacity maps the supervisor never reads.
             settings = WorkerSettings.load_with_overrides(
-                {"pg_credential_provider": USE_STATIC_CREDENTIALS_REF}
+                {"pg_credential_provider": USE_STATIC_CREDENTIALS_REF},
+                field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
             )
         else:
-            settings = WorkerSettings.load()
+            settings = WorkerSettings.load_with_overrides(
+                {},
+                field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+            )
         resolved_dsn = str(settings.resolved_pg_dsn_direct)
         resolved_direct_tls = direct_tls if direct_tls is not None else settings.pg_direct_tls
     return _HealthEndpoint(

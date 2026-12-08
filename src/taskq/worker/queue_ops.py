@@ -181,7 +181,12 @@ async def set_queue_mode(
 
 
 async def set_queue_max_concurrent(
-    conn: ConnLike, name: str, max_concurrent: int | None, *, schema: str = "taskq"
+    conn: ConnLike,
+    name: str,
+    max_concurrent: int | None,
+    *,
+    schema: str = "taskq",
+    if_unset: bool = False,
 ) -> QueueRow:
     """Set (or clear, with ``None``) a queue's leased-slot concurrency cap.
 
@@ -190,6 +195,14 @@ async def set_queue_max_concurrent(
     it, so the backend helper rejects ``0`` before the table's CHECK would
     answer with a raw asyncpg ``CheckViolationError``.
 
+    Pass ``if_unset=True`` for race-free seeding when absent or currently
+    ``NULL``: inserts or populates ``max_concurrent`` whenever the row is
+    absent or currently ``NULL`` (including a previously cleared unlimited
+    row), while preserving any existing non-``NULL`` cap. Syncs slots against
+    the actual stored cap when seeded and warns on drift when an existing
+    non-``NULL`` cap differs. ``if_unset=True`` with ``max_concurrent=None``
+    raises :class:`ValueError`.
+
     The backend helper owns the whole write
     (``taskq.backend._dispatch.set_queue_max_concurrent``): the ``queues``
     row and the queue's slot bucket in one transaction, the name rule, the
@@ -197,7 +210,9 @@ async def set_queue_max_concurrent(
     the slot rows themselves, so it also binds a worker whose registered
     reservation still carries the old slot count.
     """
-    row = await _set_queue_max_concurrent_sql(conn, name, max_concurrent, schema=schema)
+    row = await _set_queue_max_concurrent_sql(
+        conn, name, max_concurrent, schema=schema, if_unset=if_unset
+    )
     return _row_view(row)
 
 
