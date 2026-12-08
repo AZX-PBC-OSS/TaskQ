@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import asyncpg
 import pytest
@@ -59,7 +59,7 @@ def _dsn_for_role(base_dsn: str, role: str, password: str) -> str:
 
 
 async def _schema_owners(dsn: str, schema: str) -> tuple[set[str], set[str], str]:
-    """Owner roles of every relation, every function, and ``schema``` itself."""
+    """Owner roles of every relation, every function, and ``schema`` itself."""
     conn = await asyncpg.connect(dsn)
     try:
         relations = await conn.fetch(
@@ -269,6 +269,69 @@ async def test_uri_migration_identities_derive_distinct_templates(
         for name in {owner_template, peer_template}:
             with contextlib.suppress(Exception):
                 await drop_template_db(role_admin_dsn, name)
+
+
+async def test_percent_encoded_uri_username_runs_migrations_as_the_decoded_role(
+    role_admin_dsn: str,
+) -> None:
+    """A quoted non-ASCII role survives URI decoding and owns the migrated schema."""
+    role = "rôle.migrate"
+    schema = "tq_encoded_migrate_role"
+    scratch_name = "tq_encoded_migrate_role_clone"
+    parts = urlsplit(role_admin_dsn)
+    host_and_port = parts.netloc.rpartition("@")[2]
+    migrate_dsn = parts._replace(
+        netloc=f"{quote(role, safe='')}:{_ROLE_PASSWORD}@{host_and_port}"
+    ).geturl()
+
+    async def _grant_create(conn: asyncpg.Connection, _schema: str) -> None:
+        statement = await conn.fetchval(
+            "SELECT format('GRANT CREATE ON DATABASE %I TO %I', current_database(), $1::text)",
+            role,
+        )
+        await conn.execute(str(statement))
+
+    params: dict[str, Any] = {
+        "schema": schema,
+        "migrate_dsn": migrate_dsn,
+        "pre_migrate_setup": _grant_create,
+        "extra_fingerprint": "encoded-migrate-role",
+    }
+    tpl_db = template_db_name(
+        schema=schema,
+        migrate_role=role,
+        extra_fingerprint="encoded-migrate-role",
+    )
+    admin = await asyncpg.connect(role_admin_dsn)
+    try:
+        statement = await admin.fetchval(
+            "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)",
+            role,
+            _ROLE_PASSWORD,
+        )
+        await admin.execute(str(statement))
+    finally:
+        await admin.close()
+
+    try:
+        assert await ensure_migrated_template_db(role_admin_dsn, **params) == tpl_db
+        scratch_dsn = await clone_scratch_db(role_admin_dsn, scratch_name, template_db=tpl_db)
+        relation_owners, function_owners, schema_owner = await _schema_owners(scratch_dsn, schema)
+        assert relation_owners == {role}
+        assert function_owners == {role}
+        assert schema_owner == role
+    finally:
+        await _drop_quietly(role_admin_dsn, scratch_name)
+        with contextlib.suppress(Exception):
+            await drop_template_db(role_admin_dsn, tpl_db)
+        admin = await asyncpg.connect(role_admin_dsn)
+        try:
+            statement = await admin.fetchval(
+                "SELECT format('DROP ROLE IF EXISTS %I', $1::text)", role
+            )
+            await admin.execute(str(statement))
+        finally:
+            await admin.close()
 
 
 async def test_mismatched_migrate_role_fails_closed_and_removes_the_partial_template(

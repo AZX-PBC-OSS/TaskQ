@@ -1519,6 +1519,36 @@ async def test_application_setup_layers_on_a_compatible_sealed_base(
     assert bool(child_state["datallowconn"]) is False
 
 
+async def test_pre_phase_build_accepts_a_sealed_base_without_a_ledger(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """A custom sealed base need not already contain a TaskQ schema or ledger."""
+    schema = "tq_chain_without_ledger"
+    base_db = f"{_template_prefix()}without_ledger"
+    templates.templates.append(base_db)
+    await _create_database(pg_dsn, base_db)
+    base_conn = await asyncpg.connect(pg_dsn, database=base_db)
+    try:
+        await base_conn.execute("CREATE TABLE public.base_marker (id integer)")
+    finally:
+        await base_conn.close()
+    await _execute(
+        pg_dsn,
+        f'ALTER DATABASE "{base_db}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false',
+    )
+
+    child_db = await templates.ensure(schema=schema, phase="pre", base_template=base_db)
+    scratch_name = _scratch_name("chain_without_ledger")
+    scratch_dsn = await templates.clone(
+        scratch_name, schema=schema, phase="pre", base_template=base_db
+    )
+
+    assert child_db != base_db
+    assert await _migration_keys(scratch_dsn, schema) == _bundled_keys(phase="pre")
+    assert await _fetchval(scratch_dsn, "SELECT to_regclass('public.base_marker')") is not None
+    await templates.drop_scratch(scratch_name)
+
+
 async def test_pre_phase_on_a_base_that_carries_post_migrations_fails_closed(
     pg_dsn: str, templates: _TemplateHarness
 ) -> None:

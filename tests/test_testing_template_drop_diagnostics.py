@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,7 +23,6 @@ import asyncpg
 import pytest
 import structlog
 
-from taskq.testing import template as template_module
 from taskq.testing.template import drop_scratch_db
 from tests._template_db_fixtures import (
     _ROLE_PASSWORD,
@@ -218,6 +217,27 @@ class _CloseFailingConnection:
 
     async def close(self) -> None:
         raise self._error
+
+
+class _SnapshotStubConnection:
+    """Delegating connection whose ``pg_stat_activity`` read returns crafted rows.
+
+    ``pg_stat_activity`` caps ``usename`` and ``application_name`` at 63 bytes,
+    so the snapshot's emitted-field bound is proven on rows no real cluster can
+    store.
+    """
+
+    def __init__(self, inner: Any, rows: list[dict[str, Any]]) -> None:
+        self._inner = inner
+        self._rows = rows
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        if "pg_stat_activity" not in query:
+            return await self._inner.fetch(query, *args, **kwargs)
+        return self._rows
 
 
 async def _wait_until_lock_wait(admin_dsn: str, backend_pid: int) -> None:
@@ -758,21 +778,65 @@ async def test_blocked_drop_sanitizes_a_hostile_role_name(
     )
 
 
-def test_diagnostic_fields_bound_untrusted_text_to_one_line() -> None:
-    """The emitted-field bound holds even for text PostgreSQL cannot store.
+async def test_blocked_drop_bounds_oversized_and_null_diagnostic_fields(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The emitted fields bound oversized text and keep null columns null.
 
     ``pg_stat_activity`` caps ``usename`` and ``application_name`` at 63 bytes,
-    so the 120-character rule is proven on its own sanitizer rather than through
-    a cluster that can never exceed it.
+    so the 120-character rule is driven through the drop's own diagnostic read
+    with a row no real cluster can store: the bound must not depend on the
+    column's storage cap, and a null column must stay null rather than become
+    an empty string.
     """
-    sanitize = template_module._bounded_diagnostic_field  # pyright: ignore[reportPrivateUsage]  # Why: the sanitizer is the emitted-field boundary, and PostgreSQL's 63-byte column caps make its length rule unreachable through a real cluster.
-    field = sanitize("a" * 400)
+    db_name = await _create_drop_target(
+        pg_dsn, templates, operation="scratch", label="oversized_fields"
+    )
+    snapshot_rows = [
+        {
+            "pid": 4242,
+            "usename": "a" * 400,
+            "application_name": None,
+            "state": "idle in transaction",
+            "wait_event_type": "Client",
+            "wait_event": "ClientRead",
+            "backend_type": "client backend",
+            "xact_start": datetime(2026, 12, 7, tzinfo=UTC),
+            "state_change": datetime(2026, 12, 7, tzinfo=UTC),
+            "blocking_pids": [],
+        }
+    ]
+    drop_error = _drop_error("in-use")
+    drop_failed: list[bool] = []
+    real_connect = asyncpg.connect
 
-    assert field is not None
-    assert len(field) <= 120
-    kept, _, marker = field.partition("...")
-    assert kept == "a" * len(kept) and kept, "the value must be truncated, never rewritten"
+    async def _connect(dsn: str, **kwargs: Any) -> Any:
+        inner = await real_connect(dsn, **kwargs)
+        conn = _DropFailingConnection(
+            inner, error=drop_error, on_drop_failure=lambda: drop_failed.append(True)
+        )
+        return _SnapshotStubConnection(conn, rows=snapshot_rows) if drop_failed else conn
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    with pytest.raises(asyncpg.exceptions.ObjectInUseError) as excinfo:
+        await drop_scratch_db(pg_dsn, db_name)
+
+    assert excinfo.value is drop_error, "a blocked drop must re-raise its own error"
+    reported = [event for event in structlog_capture if event["event"] == "database-drop-blocked"]
+    assert len(reported) == 1, "one blocked drop reports exactly one diagnostic"
+    session = reported[0]["sessions"][0]
+    assert session["pid"] == 4242, "the reported session must be the snapshot's own row"
+
+    usename = session["usename"]
+    assert len(usename) <= 120
+    kept, _, marker = usename.partition("...")
+    assert kept and kept == "a" * len(kept), "the value must be truncated, never rewritten"
     assert marker.startswith(" (+") and marker.endswith(" characters)"), (
         "the operator must see that the value was cut"
     )
-    assert sanitize(None) is None, "a null column must stay null, not become an empty string"
+    assert session["application_name"] is None, (
+        "a null column must stay null, not become an empty string"
+    )

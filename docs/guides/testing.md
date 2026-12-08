@@ -1027,7 +1027,10 @@ The template's name is a fingerprint of everything that determines its
 contents: the migration set with its rendered checksums, the schema name,
 the seeded actor set (when seeding is requested), an `extra_fingerprint`
 you supply for any additional setup, and any non-default `phase`,
-`base_template`, `owner`, or `migrate_role`. With the default prefix, the
+`base_template`, `owner`, or `migrate_role`. A `migrate_dsn` supplied
+without an explicit `migrate_role` contributes its URI username as the
+effective role, so templates built by different migration roles never share
+a name. With the default prefix, the
 same inputs derive the same name in every process and every run, so a
 cluster that already holds the template serves the next run. Changed inputs
 derive a different name, so an existing template can never serve stale
@@ -1185,9 +1188,7 @@ child intact and reusable.
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.template import ensure_migrated_template_db
 
-pre_template = await ensure_migrated_template_db(
-    admin_dsn, schema="taskq", phase="pre"
-)
+pre_template = await ensure_migrated_template_db(admin_dsn, schema="taskq", phase="pre")
 post_template = await ensure_migrated_template_db(
     admin_dsn,
     schema="taskq",

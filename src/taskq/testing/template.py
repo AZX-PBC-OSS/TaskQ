@@ -21,8 +21,9 @@ counterpart has.
 The administrative lifecycle (``CREATE DATABASE``, the seal, the drop) always
 uses ``admin_dsn``. A suite that runs migrations as a least-privilege role
 passes ``migrate_dsn`` - with ``migrate_role`` or a username in its URI - so
-``apply_pending``, ``seed_actors`` and ``extra_setup`` execute as that role
-and own every object in the template's schema, instead of the administrator.
+``apply_pending``, ``seed_actors`` and ``extra_setup`` execute as that role,
+which owns the objects they create in the template's schema instead of the
+administrator.
 ``owner`` sets the database's owner. ``pre_migrate_setup`` establishes the
 database grants and default privileges PostgreSQL does not inherit into a
 fresh database: with ``migrate_dsn`` it runs on a temporary admin connection
@@ -280,8 +281,7 @@ def migration_fingerprint(
         # are all filtered out from the other phase's empty list.
         payload["phase"] = resolved_phase
     if resolved_owner is not None:
-        # Why: the database owner is part of the template's contents, and the
-        # migration role owns every schema object in it.
+        # Why: database ownership is an observable property of the built template.
         payload["owner"] = resolved_owner
     if resolved_migrate_role is not None:
         payload["migrate_role"] = resolved_migrate_role
