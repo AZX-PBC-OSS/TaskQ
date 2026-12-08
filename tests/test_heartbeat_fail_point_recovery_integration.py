@@ -870,17 +870,23 @@ async def test_a_crash_racing_fresh_claims_never_phantom_cancels(gate_at: str) -
         claim_gate = asyncio.Event()
         real_register = registry.register
 
-        async def gated_register(job_id: object, task: object, ctx: object) -> object:
+        async def gated_register(
+            job_id: object,
+            task: object,
+            ctx: object,
+            *,
+            routing_queue: str | None = None,
+        ) -> object:
             # Only the racing claim is parked: until the test's chosen
             # instant in the stamp window, then a scheduling breath, then
             # the real registration. The pre-registered job passes through.
             # The signature mirrors ActiveJobRegistry.register's
-            # (job_id, task, ctx) so a mismatched arity cannot fail consumer
-            # registration and make the test pass vacuously.
+            # (job_id, task, ctx, *, routing_queue=...) so a mismatched arity
+            # cannot fail consumer registration and make the test pass vacuously.
             if job_id == racing.id:
                 await claim_gate.wait()
                 await asyncio.sleep(0)
-            return await real_register(job_id, task, ctx)  # type: ignore[arg-type]
+            return await real_register(job_id, task, ctx, routing_queue=routing_queue)  # type: ignore[arg-type]
 
         registry.register = gated_register  # type: ignore[method-assign]
 

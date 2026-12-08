@@ -258,9 +258,16 @@ async def test_consumer_task_cancel_deregisters_in_finally() -> None:
     registered: asyncio.Event = asyncio.Event()
     original_register = deps.active_jobs.register
 
-    async def _gate_register(job_id: object, task: object, ctx: object) -> None:
-        await original_register(job_id, task, ctx)  # type: ignore[arg-type]
+    async def _gate_register(
+        job_id: object,
+        task: object,
+        ctx: object,
+        *,
+        routing_queue: str | None = None,
+    ) -> _ActiveJob:
+        entry = await original_register(job_id, task, ctx, routing_queue=routing_queue)  # type: ignore[arg-type]
         registered.set()
+        return entry
 
     deps.active_jobs.register = _gate_register  # type: ignore[method-assign] # Why: injecting gate event for synchronised test cancellation.
 
@@ -306,9 +313,16 @@ async def test_consumer_except_chain_ordering() -> None:
     registered: asyncio.Event = asyncio.Event()
     original_register = deps.active_jobs.register
 
-    async def _gate_register(job_id: object, task: object, ctx: object) -> None:
-        await original_register(job_id, task, ctx)  # type: ignore[arg-type]
+    async def _gate_register(
+        job_id: object,
+        task: object,
+        ctx: object,
+        *,
+        routing_queue: str | None = None,
+    ) -> _ActiveJob:
+        entry = await original_register(job_id, task, ctx, routing_queue=routing_queue)  # type: ignore[arg-type]
         registered.set()
+        return entry
 
     deps.active_jobs.register = _gate_register  # type: ignore[method-assign] # Why: injecting gate event for synchronised test cancellation.
 
@@ -505,10 +519,12 @@ async def test_consumer_claim_intent_carries_the_reclaimed_jobs_epoch() -> None:
         job_id: JobId,
         task: asyncio.Task[object],
         ctx: JobContext[BaseModel],
+        *,
+        routing_queue: str | None = None,
     ) -> _ActiveJob:
         register_started.set()
         await asyncio.Event().wait()
-        return await original_register(job_id, task, ctx)
+        return await original_register(job_id, task, ctx, routing_queue=routing_queue)
 
     deps.active_jobs.register = _park_register  # type: ignore[method-assign]  # Why: park the real registry at the production register boundary so the standing intent is observable.
     consumer = asyncio.create_task(

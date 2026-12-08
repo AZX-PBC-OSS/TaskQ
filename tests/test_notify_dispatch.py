@@ -587,7 +587,7 @@ def _noop_active_jobs() -> Mock:
         queued_ids=lambda: [],
         held_claims=lambda: [],
         queued_claims=lambda: [],
-        mark_claimed=lambda jid, claim_epoch: None,
+        mark_claimed=lambda jid, claim_epoch, routing_queue=None: None,
         resolve_claim=lambda jid, tok=None: None,
     )
 
