@@ -351,6 +351,26 @@ async def test_sub_enqueuer_fanout_refuses_unknown_queue() -> None:
     assert enqueuer.drain_for_re_enqueue() == []
 
 
+async def test_sub_enqueuer_plain_batch_refuses_unknown_queue_before_any_member_write() -> None:
+    """Strict routing rejects the whole plain batch before a valid sibling
+    can be stored by the autonomous per-item writer."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    served = _make_ref(name="served", queue="email")
+    unknown = _make_ref(name="unknown", queue="emial")
+    _configure(backend, served)
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),  # type: ignore[arg-type]  # Why: the autonomous arm only None-checks the pool; the in-memory backend performs the write.
+        backend=backend,
+        queues_strict=True,
+    )
+
+    with pytest.raises(UnknownQueueError):
+        await enqueuer.enqueue_batch([_item(served), _item(unknown)])
+
+    assert await backend.count_active_jobs(["email", "emial"]) == 0
+
+
 async def test_sub_enqueuer_fanout_registered_queue_enqueues() -> None:
     """The fan-out green twin: a registered route flows, no refusal."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))

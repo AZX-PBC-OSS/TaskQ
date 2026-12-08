@@ -887,6 +887,26 @@ async def test_enqueue_batch_extras_autonomous_writes_row_members_and_finalizer(
     assert "batch_id" not in backend._jobs[batch.finalizer_handle.job_id].metadata
 
 
+async def test_enqueue_batch_finalizer_without_policy_creates_the_batch_row() -> None:
+    """A finalizer alone selects the managed arm, with no failure threshold."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")], finalizer=_finalizer_item()
+    )
+
+    assert batch.finalizer_handle is not None
+    assert len(batch.item_handles) == 2
+    row = await backend.get_batch(batch.batch_id)
+    assert row is not None
+    assert row.failure_threshold is None
+    assert row.finalizer_job_id == batch.finalizer_handle.job_id
+    for handle in batch.job_handles:
+        assert await backend.get(handle.job_id) is not None
+
+
 async def test_enqueue_batch_extras_on_a_caller_connection_writes_the_whole_unit() -> None:
     """An explicit ``connection=`` writes the atomic unit there and records
     nothing for a transaction lifecycle it does not own."""

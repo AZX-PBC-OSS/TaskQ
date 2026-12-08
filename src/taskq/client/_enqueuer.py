@@ -848,6 +848,15 @@ class SubJobEnqueuer:
         if self._worker_pool is None:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
+        # The per-item writer below otherwise discovers an unknown queue only
+        # after earlier siblings have committed. Warm the shared snapshot and
+        # judge every member first, matching the other batch arms' preflight.
+        await self._capacity_cache.refresh()
+        for item in items:
+            self._capacity_cache.maybe_warn_unserved_queue(
+                item.actor_ref.queue, actor=item.actor_ref.name
+            )
+
         # The fallback's member writes are single enqueues: no membership
         # lock wraps them, so the bulk arms' terminal-batch refusal never
         # runs on this path. Check the row once here: a terminal batch
