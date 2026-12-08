@@ -17,7 +17,7 @@ the knock). A consumer that misses everything still converges by the
 seq-cursor read (:func:`taskq.workflows._progress_read.progress_sse_face`);
 the listener buys LATENCY, never correctness.
 
-FAN-out, not A PARTITION (P7's law, carried): every subscriber —
+FAN-out, not A PARTITION: every subscriber —
 ``async for event in listener``, ``updates()``, ``frames()`` — gets its
 own queue and its own end-of-stream sentinel; two concurrent consumers
 each see every event.
@@ -36,7 +36,7 @@ fork); and the run-scoped backfill is bounded by THIS run's node count
 — one listener per RUN is the shape (the SSE face's own scope), never
 one per browser tab beyond that.
 
-The channel is global; the schema rides the payload (P8): the listener
+The channel is global; the schema rides the payload: the listener
 filters by the payload's ``schema`` field — the isolation between the
 estate's schemas IS this filter. and the run filter is the listener's
 own scope: a knock whose ``flow_id`` is another run's is dropped here,
@@ -133,7 +133,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     backfill re-runs on every (re)connect and each backfill ends with
     one :class:`ProgressBackfilled` reconcile snapshot. every subscriber
     gets its own queue and its own end sentinel — the fan-out, never a
-    partition (P7). :meth:`wait` is the SSE face's knock-wait (the push
+    partition. :meth:`wait` is the SSE face's knock-wait (the push
     primary's own primitive; the poll tick is the belt)."""
 
     _log = logger
@@ -291,7 +291,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             return None
         doc = cast("dict[str, object]", parsed)  # pyright: ignore[reportUnknownVariableType]  # Why: the notify payload's jsonb walk — the isinstance guard above is the runtime shape check.
         if doc.get("schema") != self._schema:
-            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter, P8)
+            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter)
         flow_id = doc.get("flow_id")
         node_id = doc.get("node_id")
         seq = doc.get("seq")

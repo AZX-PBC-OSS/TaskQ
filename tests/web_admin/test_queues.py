@@ -710,7 +710,7 @@ def test_queue_live_workers_read_matches_the_leader_sampler_shape() -> None:
     )
 
 
-# ── Issue #337: the overview's roll-up is bounded, and the page's poll ────
+# ── the overview's roll-up is bounded, and the page's poll ────────────────
 #
 # The overview GROUP BY ran with no LIMIT (unbounded under high queue-label
 # cardinality) while the page double-fetched: the full-page meta refresh
@@ -732,7 +732,7 @@ def test_queue_overview_page_uses_exactly_one_refresh_transport_per_mode(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
     """The queues page never runs both refresh transports at once (that
-    double-fetch was #337's complaint), and polling mode keeps its no-JS
+    double-fetch was the complaint), and polling mode keeps its no-JS
     liveness (test_web_admin_integration pins the meta refresh there):
     POLLING mode renders the meta refresh and no htmx poll; REALTIME mode
     renders the htmx poll and no meta refresh."""
@@ -840,7 +840,7 @@ async def test_queue_overview_no_truncation_notice_under_the_cap(
     assert "Showing the" not in html
 
 
-# ── Issue #337: unknown filter params are refused, not silently dropped ──
+# ── unknown filter params are refused, not silently dropped ───────────────
 
 
 def test_queue_overview_rejects_unknown_filter_params(

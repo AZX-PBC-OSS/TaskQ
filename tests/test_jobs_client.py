@@ -1765,8 +1765,7 @@ class TestRedisCloseBounded:
     async def test_close_bounds_hung_redis_aclose(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A hung Redis aclose() is bounded: JobsClient.close() logs and
         continues (no terminate on Redis) instead of hanging. The timeout
-        event carries ``label=jobs-client`` identifying which client hung
-        (review N7)."""
+        event carries ``label=jobs-client`` identifying which client hung."""
         import redis.asyncio as redis_async
         import structlog.testing
 

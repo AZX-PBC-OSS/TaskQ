@@ -259,7 +259,7 @@ class TestSchemaResolution:
         self, pg_dsn: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """End to end: a schema-less client enqueues into the env-configured
-        schema its workers migrated - the finding's reproduced divergence
+        schema its workers migrated - the env-schema divergence
         (job in `taskq`, worker listening on the adopter's schema) pinned
         shut at the row level."""
         schema = f"ttc_env_{new_base62()}".lower()

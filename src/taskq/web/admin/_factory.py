@@ -1063,10 +1063,17 @@ def setup_admin_state(
     lifespan (``create_router()`` with no pool) binds its live resources here,
     and the bindings persist on the bundle, so a repeated
     ``setup_admin_state(app, bundle)`` with no arguments keeps serving them.
-    ``client=`` serves from a :class:`TaskQ` client instead (its own pool,
-    backend, and Redis client, resolved live on every request); the client
-    must be open. A bundle that still has no PostgreSQL pool when this returns
-    refuses to start rather than serving a router with nothing to read.
+    One caveat on that re-publish: it serves the *bundle's* recorded pool, so
+    a host that swaps the live pool on ``app.state`` directly (a credential
+    rotation — ``taskq ui serve``'s reload does) leaves the bundle pointing
+    at the retired pool, and a later no-argument re-run then re-publishes a
+    closed pool: the admin surface answers 503s against a healthy database.
+    After such a swap, install a rebuilt bundle bound to the new pool.
+    ``client=`` wiring is immune: it serves from a :class:`TaskQ` client
+    (its own pool, backend, and Redis client, resolved live on every
+    request); the client must be open. A bundle that still has no PostgreSQL
+    pool when this returns refuses to start rather than serving a router
+    with nothing to read.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
     bundle replaces the app's state outright.

@@ -214,7 +214,7 @@ def test_meta_refresh_absent_in_realtime_mode(
     """A page that owns its own transport (suppress_refresh) renders no meta
     refresh in real-time mode. The suppression is per-page, never
     badge-keyed: a page with no JS machinery keeps the meta refresh in
-    every mode (test_review_ui_pins.py holds that matrix)."""
+    every mode (test_admin_page_render_pins.py holds that matrix)."""
     html = _render_base_with_mode(
         monkeypatch,
         stub_pool,

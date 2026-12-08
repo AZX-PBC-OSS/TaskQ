@@ -457,7 +457,7 @@ own, per-NODE — the two-channel persistence:
 
 The body calls `await ctx.progress(pct, message, data)` (the emission
 op — typed, bounded, best-effort; the coalesce + the asymmetry are the
-workflows guide's §5). The faces: the admin's
+workflows guide's progress-op contract). The faces: the admin's
 `/api/flow/{flow_id}/progress/stream` SSE (the seq-cursor replay + the
 named partial mode on a pruned window), and
 `taskq.workflows.run_display` (the ledger-derived display — the progress

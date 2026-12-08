@@ -1,12 +1,12 @@
-"""Behavioural pins for the fixed admin-UI defects.
+"""Behavioural regression pins for the repaired admin-UI defects.
 
-Every test here is the mutation-checked teeth of one fix from the
-admin-UI audit: revert the fix and the pin reds. This file holds the
-UI-side half; ``tests/test_api_fix_wave.py`` the API-side half.
+Every test here is the mutation-checked teeth of one repair: revert the
+repair and the pin reds. The pins drive the served pages and their served
+JS.
 
 The shipped deployments never passed a backend to ``create_router``, so
 every backend-mediated mutation button (cancel / retry / run-now)
-posted to a route that answered 503. The server-side half: a deployment
+posted to a route that answered 503. A deployment
 with no backend must not RENDER the dead buttons at all (the templates
 read the bundle off the render context).
 

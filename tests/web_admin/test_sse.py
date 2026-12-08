@@ -192,7 +192,7 @@ async def test_sse_503_when_global_budget_exhausted(
 def test_sse_console_partial_is_deleted_not_bundled(
     monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
 ) -> None:
-    """The sse_console partial is DELETED (the D1 finding): it was never
+    """The sse_console partial is DELETED: it was never
     included by any page and advertised a console that cannot work - a
     resurrection is the regression."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")

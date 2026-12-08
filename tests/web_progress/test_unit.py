@@ -1,4 +1,4 @@
-"""Unit tests for taskq.web.progress SSE bridge and poll-state endpoint (§3.7, §10.3).
+"""Unit tests for taskq.web.progress SSE bridge and poll-state endpoint.
 
 Uses stub PG and Redis mocks - no testcontainers required.
 

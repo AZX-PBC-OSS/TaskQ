@@ -69,9 +69,9 @@ def test_base_template_realtime_mode_shows_badge_no_meta_refresh(
 
     The suppression is per-page, not badge-keyed: the meta refresh is a
     page with no JS machinery's only liveness, so the badge mode alone
-    never removes it (the review pins in test_review_ui_pins.py hold the
-    matrix - the pages without a transport keep the meta refresh in every
-    mode)."""
+    never removes it (the render pins in test_admin_page_render_pins.py
+    hold the matrix - the pages without a transport keep the meta refresh
+    in every mode)."""
     html = _render_base(
         monkeypatch,
         stub_pool,

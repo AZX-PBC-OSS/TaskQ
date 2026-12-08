@@ -1130,7 +1130,7 @@ like every other channel: channels share one database-wide namespace.
 WF_EMIT_CAPACITY_CHANNEL_FMT: Final[str] = "taskq_wf_emit_capacity_{schema_tag}"
 """Format template for the emit-capacity channel.
 
-The threshold-crossing notification channel (#718): a terminal/park event
+The threshold-crossing notification channel: a terminal/park event
 that created a durable promotion intent issues one schema-tagged
 ``pg_notify`` here in the same transaction. The notification is only an
 accelerator — durable intents are the promotion-scheduling authority — and

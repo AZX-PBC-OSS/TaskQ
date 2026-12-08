@@ -1,4 +1,4 @@
-"""Post-revocation auth re-check for the SSE progress stream (#316).
+"""Post-revocation auth re-check for the SSE progress stream.
 
 The stream authenticates once at request acceptance (router-level
 ``Depends(auth_dependency)``) and never again: a stream opened before a
@@ -41,7 +41,7 @@ from taskq.web.progress import (
     create_router,
 )
 from tests.web_progress.test_integration import (
-    _reap_stream_teardown_tasks,  # pyright: ignore[reportPrivateUsage]  # Why: the wave-1 stream-teardown reap, shared across the SSE test modules the same way tests/test_saml_shared_replay_store.py imports the sso fixture helpers.
+    _reap_stream_teardown_tasks,  # pyright: ignore[reportPrivateUsage]  # Why: the stream-teardown reap, shared across the SSE test modules the same way tests/test_saml_shared_replay_store.py imports the sso fixture helpers.
 )
 
 pytestmark = [pytest.mark.fastapi]
@@ -196,7 +196,7 @@ async def test_stream_opened_before_revocation_ends_after_recheck() -> None:
     generator's finally releases the SSE slot and unsubscribes/closes the
     Redis subscription, and a NEW request after revocation still gets 401.
 
-    REPRO (#316): auth that runs only once at request acceptance keeps a
+    REPRO: auth that runs only once at request acceptance keeps a
     stream emitting keepalives indefinitely while new requests are
     correctly refused.
     """
@@ -250,7 +250,7 @@ async def test_stream_opened_before_revocation_ends_after_recheck() -> None:
         assert task.done(), (
             "CONTRACT: a live SSE stream whose session is revoked must end at "
             "the next re-check tick (at most one keepalive interval later). "
-            "REGRESSION (#316): a stream that authenticates once at subscribe "
+            "REGRESSION: a stream that authenticates once at subscribe "
             f"keeps delivering frames after revocation; tail after the grace "
             f"window: {b''.join(received[tail_len:])!r}"
         )
@@ -522,7 +522,7 @@ async def test_heartbeat_interval_above_the_cap_is_clamped_and_warned(
 ) -> None:
     """A host configuring an hour between keepalives gets the 60 s
     revocation bound anyway -- and the clamp itself must not be silent: the
-    bound is a security property (#316), so a host that asked for hours has
+    bound is a security property, so a host that asked for hours has
     to be told the effective value differs."""
     import taskq.web.progress as progress_mod
 

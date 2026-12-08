@@ -95,14 +95,13 @@ def test_ticker_cron_auto_registered() -> None:
 def _fresh_trigger_app() -> ModuleType:
     """``examples.app`` imported FRESH, under the caller's settings env.
 
-    Why this exists (the 2026-10-06 CI red wave, ~8 legs across 4 PRs +
-    main itself): ``examples/app.py`` freezes ``settings =
-    TaskQSettings.load()`` at IMPORT time - the operator-true pattern (a
-    real deployment configures via the environment, once, before the app
-    serves). The operator surface stays exactly as documented; the TEST
-    adapts. The hazard is import ORDER inside one xdist worker process:
+    Why this exists (a CI import-order hazard): ``examples/app.py`` freezes
+    ``settings = TaskQSettings.load()`` at IMPORT time - the operator-true
+    pattern (a real deployment configures via the environment, once, before
+    the app serves). The operator surface stays exactly as documented; the
+    TEST adapts. The hazard is import ORDER inside one xdist worker process:
     any earlier test that imports ``examples.app`` without
-    ``TASKQ_PG_DSN`` set (tests/test_api_fix_wave.py does - it stubs
+    ``TASKQ_PG_DSN`` set (an API-side module does - it stubs
     ``app.state.tq`` and never enters the lifespan, so the frozen DSN is
     invisible to it) leaves the module cached in ``sys.modules`` with
     settings pinned to the field DEFAULT - the one hardcoded-port surface
@@ -160,7 +159,7 @@ def test_trigger_app_enqueue(
 ) -> None:
     """TestClient(app) from examples.app: GET / returns 200 with
     actor names; POST /enqueue/counter answers the one success envelope
-    (201 {"job_id","url"}, F3) whose url keys at the admin job page."""
+    (201 {"job_id","url"}) whose url keys at the admin job page."""
     monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
     monkeypatch.setenv("TASKQ_REDIS_URL", redis_url)
     schema = f"tes_trigger_{new_base62()}".lower()
@@ -214,7 +213,7 @@ def test_trigger_app_enqueue(
             "/enqueue/counter",
             data={"n": "1"},
         )
-        # F3's one envelope: a plain enqueue answers 201 {"job_id","url"}.
+        # The one success envelope: a plain enqueue answers 201 {"job_id","url"}.
         assert response.status_code == 201  # pyright: ignore[reportUnknownVariableType] # Why: response.status_code type is unknown due to upstream Any.
         body = response.json()  # pyright: ignore[reportUnknownMemberType] # Why: response.json() return is Any.
         url = body.get("url", "")

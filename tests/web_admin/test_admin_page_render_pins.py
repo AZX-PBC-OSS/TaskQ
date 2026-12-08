@@ -1,10 +1,9 @@
-"""UI-review pins: page-by-page render correctness, refresh transports,
-asset paths, and render bounds, written red against the served pages.
+"""Admin page render pins: page-by-page render correctness, refresh
+transports, asset paths, and render bounds, asserted against the served
+pages.
 
-This module is the adversarial pass over every admin page (the pass that
-produced it served each page and compared what renders against a computed
-oracle). The pins it leaves behind hold the four contracts the review found
-broken or unproven:
+Each pin serves a page and compares what renders against a computed
+oracle. The pins hold four contracts:
 
 1. the refresh-transport matrix: a page renders with EXACTLY one refresh
    transport per mode - the meta refresh for the pages with no JS
@@ -51,18 +50,18 @@ pytestmark = [pytest.mark.fastapi]
 
 # ── the scripted clock double ────────────────────────────────────────────
 #
-# Kept for tests/web_admin/test_review_ui_attack.py, whose hostile-input
-# injections ride it: the XSS/attack arms need a page render that survives
-# a render-time clock probe, and the attacks themselves (metacharacter
-# rows no honest writer produces) are that pack's declared fault
-# injections. The converted pins above no longer use it - their pages
-# answer from the real schema.
+# Kept for tests/web_admin/test_admin_page_render_hardening.py, whose
+# hostile-input injections ride it: the XSS arms need a page render that
+# survives a render-time clock probe, and the hostile payloads themselves
+# (metacharacter rows no honest writer produces) are that suite's declared
+# fault injections. The pins above no longer use it - their pages answer
+# from the real schema.
 
 
 class _ClockConn:
     """Connection answering every ``fetch`` with an empty list and every
-    ``fetchval`` with the server clock - the shared conn the attack pack's
-    scripted renders must survive."""
+    ``fetchval`` with the server clock - the shared conn the hostile-input
+    suite's scripted renders must survive."""
 
     def __init__(self, fetchrow: StubRecord | None = None) -> None:
         self._fetchrow = fetchrow
@@ -99,7 +98,7 @@ class _ClockConn:
         raise NotImplementedError
 
 
-class _ClockPool:  # pyright: ignore[reportUnusedClass]  # Why: the attack pack imports it (from .test_review_ui_pins import _ClockConn, _ClockPool); pyright sees only this module's uses.
+class _ClockPool:  # pyright: ignore[reportUnusedClass]  # Why: the hostile-input suite imports it from here; pyright sees only this module's uses.
     def __init__(self, conn: _ClockConn) -> None:
         self._conn = conn
         # The rate-limits page hands registry.peek_all the raw pool; an
@@ -281,8 +280,8 @@ async def test_job_detail_runs_exactly_one_refresh_transport_per_mode(
 
 # ── 2. the render bounds ─────────────────────────────────────────────────
 #
-# The queues overview's 200-row cap is pinned (test_queues.py); the same
-# review found four read-only pages fetching with no LIMIT at all: a
+# The queues overview's 200-row cap is pinned (test_queues.py); four more
+# read-only pages fetched with no LIMIT at all: a
 # 50k-row cron_schedules / workers / rate_limit_buckets / reservation_slots
 # population renders every row of it. Every page gets the batches idiom: a
 # LIMIT and a truncation notice that says so.
