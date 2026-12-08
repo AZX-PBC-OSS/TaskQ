@@ -52,6 +52,7 @@ from taskq.constants import (
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
     DEFAULT_RECLAIM_POLL_LIMIT,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     check_max_attempts_domain,
     check_priority_domain,
 )
@@ -3417,6 +3418,8 @@ class Backend(Protocol):
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Disable currently-enabled schedules for *actors* with ``disabled_by='auto'``.
 
@@ -3437,6 +3440,12 @@ class Backend(Protocol):
         operator pause that survives worker restarts and leader takeovers, call
         :meth:`update_schedule` with ``enabled=False`` (stamping
         ``disabled_by='operator'``).
+
+        Commits in bounded batches of at most *batch_size* rows. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor name contains a NUL byte, and
+        :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
+        non-string entries.
         """
         ...
 
@@ -3445,6 +3454,7 @@ class Backend(Protocol):
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
 
@@ -3456,6 +3466,12 @@ class Backend(Protocol):
         ``disabled_by=NULL``, ``consecutive_failures=0``, and
         ``last_fire_error=NULL`` while preserving ``next_fire_at``,
         ``disabled_by='operator'``, and ``disabled_by IS NULL`` rows.
+
+        Commits in bounded batches of at most *batch_size* rows. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor/name contains a NUL byte, and
+        :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``
+        or contains non-string entries.
         """
         ...
 

@@ -130,17 +130,12 @@ class _FakeCronConn(FakeConn):
         raise AssertionError(f"unexpected fetchval: {sql}")
 
     async def execute(self, sql: str, *args: object) -> str:
-        """The tick's two batched UPDATE shapes, named (the house
-        fail-closed rule): the success branch's
-        last_fired_at stamp and the failure branch's strike UPDATE. Any
-        other statement is an unnamed write this double does not model."""
+        """The tick's non-RETURNING batched UPDATE shape: the failure branch's
+        strike UPDATE. Any other statement is an unnamed write this double does
+        not model."""
         self.execute_calls.append((sql, args))
-        if "last_fired_at = clock_timestamp()" in sql or (
-            "consecutive_failures = f.consecutive" in sql
-        ):
+        if "consecutive_failures = f.consecutive" in sql:
             return "UPDATE 1"
-        if "SET next_fire_at = f.next_fire" in sql:
-            return "UPDATE 1"  # the defer arm: the schedule's next fire moved out
         raise AssertionError(
             f"unexpected execute: {sql!r} (args {args!r}) - add the statement "
             "shape explicitly to this double"
@@ -153,7 +148,7 @@ class _FakeCronConn(FakeConn):
         not model."""
         self.fetchrow_calls.append((sql, args))
         if "jsonb_object_agg" in sql:
-            return _FakeCronRecord({"totals": "{}"})
+            return _FakeCronRecord({"totals": "{}", "disabled_count": self._disabled_count})
         raise AssertionError(f"unexpected fetchrow: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
@@ -163,6 +158,14 @@ class _FakeCronConn(FakeConn):
         if "pg_try_advisory_xact_lock" in sql:
             # The tick's first statement: the lock probe, nothing else.
             return [_FakeCronRecord({"got": True})]
+        if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = f.next_fire" in sql:
+            ids = args[0]
+            next_fires = args[1]
+            assert isinstance(ids, list) and isinstance(next_fires, list)
+            return [
+                _FakeCronRecord({"id": sid, "next_fire_at": nfa, "next_fire_advanced": True})
+                for sid, nfa in zip(ids, next_fires, strict=True)
+            ]
         if "cron_schedules" in sql:
             # The tick's second statement: the due read. The planning clock
             # rides every row; an empty due set is no rows at all.
@@ -297,9 +300,7 @@ def _success_updates(
 ) -> list[tuple[str, tuple[object, ...]]]:
     """The recorded success-branch UPDATEs, identified by their SET spelling."""
     return [
-        (sql, args)
-        for sql, args in conn.execute_calls
-        if "last_fired_at = clock_timestamp()" in sql
+        (sql, args) for sql, args in conn.fetch_calls if "last_fired_at = clock_timestamp()" in sql
     ]
 
 
@@ -1240,10 +1241,10 @@ async def test_transient_after_strikes_emits_no_failure_telemetry(
         """The successes UPDATE - the statement after the strikes were
         computed - dies with a transient error (server timeout)."""
 
-        async def execute(self, sql: str, *args: object) -> str:
+        async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
             if "last_fired_at = clock_timestamp()" in sql:
                 raise TimeoutError("successes UPDATE timed out")
-            return await super().execute(sql, *args)
+            return await super().fetch(sql, *args)
 
     class _RacedBackend(InMemoryBackend):
         """First batched INSERT hits the raced blocker; the survivors'
@@ -1894,7 +1895,7 @@ def _suppression_updates(
     spelling (the success UPDATE shares the ``next_fire_at = f.next_fire``
     tail but begins its SET with ``last_fired_at``)."""
     return [
-        (sql, args) for sql, args in conn.execute_calls if "SET next_fire_at = f.next_fire" in sql
+        (sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = f.next_fire" in sql
     ]
 
 

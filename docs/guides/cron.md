@@ -481,6 +481,8 @@ in [Schedule ownership](#schedule-ownership)):
 | `"code"` | `"operator"` | Converges stored definition (`converge_schedule`); never reverts `enabled` or `disabled_by` |
 | `"operator"` | `"operator"` | Create-only (`create_schedule`) with drift warning; never reverts `enabled` or `disabled_by` |
 
+Note: `owner="operator"` rows in the matrix above are registered via `CronScheduleSpec(..., owner="operator")` + `register_cron()`, since `@cron` always declares `owner="code"`.
+
 When `definition_owner="code"`:
 
 - Fresh inserts emit `cron-schedule-registered`; updates to an existing
@@ -520,10 +522,13 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   definition-only atomic insert-or-update by `(actor, name)`, returning
   `ScheduleConvergenceResult(schedule, created)`. It never implicitly flips
   `enabled` or `disabled_by` on an existing row.
-- **`disable_schedules_for_actors(actors)`** and
-  **`recover_auto_disabled_schedules(actors, *, names=None)`**: symmetric,
+- **`disable_schedules_for_actors(actors, *, batch_size=200)`** and
+  **`recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`**: symmetric,
   bounded keyset-draining bulk operations for feature-flagged or disabled
-  integration lanes. `disable_schedules_for_actors` flips currently-enabled
+  integration lanes. `batch_size` (must be a positive integer `>= 1`, rejecting
+  `bool`) caps rows per committed transaction; bare `str`/`bytes` or non-string
+  collection items raise `TypeError` and NUL bytes raise `ValueError`.
+  `disable_schedules_for_actors` flips currently-enabled
   schedules for the given actors to `enabled=False, disabled_by='auto'` without
   overwriting existing `disabled_by='operator'` rows. Writing `'auto'` is
   **intentional for feature-flagged / disabled integration lanes**: when the

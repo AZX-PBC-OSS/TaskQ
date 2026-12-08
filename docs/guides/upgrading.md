@@ -4167,8 +4167,8 @@ nothing was lost, the move is documented here).
     row-locked (`FOR UPDATE`) timing updates that recompute `next_fire_at` from
     the backend's authoritative clock only when the effective
     `(cron_expr, timezone, dst_strategy)` tuple changes.
-  - `disable_schedules_for_actors(actors)` and
-    `recover_auto_disabled_schedules(actors, *, names=None)`: bounded
+  - `disable_schedules_for_actors(actors, *, batch_size=200)` and
+    `recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`: bounded
     keyset-draining bulk lifecycle operations. `disable_schedules_for_actors`
     stamps `disabled_by='auto'` for feature-flagged / off-lane teardown (so
     re-deployed live `owner="code", enabled=True` declarations recover

@@ -13,7 +13,7 @@ Closed arms:
     TaskQ's own indexes never key (cron_loop.py:1103) are unattributable
     on purpose — a strike follows only a verified colliding plan.
   - ``tick_cron``: the schema identifier guard (cron_loop.py:1312).
-  - ``_actor_failure_totals``: the absent-row and non-dict-aggregate
+  - ``_cron_table_telemetry``: the absent-row and non-dict-aggregate
     decode arms answer the reconcile's "true zero" contract
     (cron_loop.py:1792, 1795).
   - ``_emit_on_commit``: a connection that cannot NOTIFY (a
@@ -47,9 +47,9 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import EnqueueArgs
 from taskq.settings import WorkerSettings
 from taskq.worker.cron_loop import (  # pyright: ignore[reportPrivateUsage]  # Why: the attribution and telemetry arms under test
-    _actor_failure_totals,
     _attributable_violation,
     _attribute_violation,
+    _cron_table_telemetry,
     _emit_on_commit,
     tick_cron,
 )
@@ -202,18 +202,18 @@ class _StubConn:
         return self._row
 
 
-async def test_actor_failure_totals_absent_row_is_a_true_zero() -> None:
+async def test_cron_table_telemetry_absent_row_is_a_true_zero() -> None:
     """A conn that answers no row (a race with the table's creation) reads
-    as 'no failing schedule anywhere' — the reconcile's true zero."""
-    assert await _actor_failure_totals(_StubConn(None), "taskq_test") == {}
+    as 'no failing or disabled schedule anywhere' — the reconcile's true zero."""
+    assert await _cron_table_telemetry(_StubConn(None), "taskq_test") == ({}, 0)
 
 
-async def test_actor_failure_totals_non_dict_aggregate_is_a_true_zero() -> None:
+async def test_cron_table_telemetry_non_dict_aggregate_is_a_true_zero() -> None:
     """A totals column that decodes to something other than an object is
     not a shape the reconcile can read — the true zero, never a crash."""
-    assert (
-        await _actor_failure_totals(_StubConn(_FakeRecord({"totals": "[1,2]"})), "taskq_test") == {}
-    )
+    assert await _cron_table_telemetry(
+        _StubConn(_FakeRecord({"totals": "[1,2]", "disabled_count": 2})), "taskq_test"
+    ) == ({}, 2)
 
 
 # ── the commit gate's notify-failure fallback ───────────────────────────

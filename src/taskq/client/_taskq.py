@@ -124,6 +124,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_RESULT_BYTES,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     progress_channel,
@@ -1777,6 +1778,8 @@ class TaskQ:
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Disable enabled cron schedules for *actors* with ``disabled_by='auto'``.
 
@@ -1798,15 +1801,23 @@ class TaskQ:
         ``update_schedule(schedule_id, enabled=False)`` (which stamps
         ``disabled_by='operator'``).
 
-        Delegates to :meth:`JobsClient.disable_schedules_for_actors`.
+        Drains in bounded batches of at most *batch_size* rows. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor name contains a NUL byte, and
+        :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
+        non-string entries. Delegates to
+        :meth:`JobsClient.disable_schedules_for_actors`.
         """
-        return await self._require_open().disable_schedules_for_actors(actors)
+        return await self._require_open().disable_schedules_for_actors(
+            actors, batch_size=batch_size
+        )
 
     async def recover_auto_disabled_schedules(
         self,
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Re-enable auto-disabled cron schedules for *actors* (optionally scoped by *names*).
 
@@ -1817,9 +1828,16 @@ class TaskQ:
         leader takeover (``revert_stale_auto_disables``). Preserves
         ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
 
-        Delegates to :meth:`JobsClient.recover_auto_disabled_schedules`.
+        Drains in bounded batches of at most *batch_size* rows. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor/name contains a NUL byte, and
+        :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``
+        or contains non-string entries. Delegates to
+        :meth:`JobsClient.recover_auto_disabled_schedules`.
         """
-        return await self._require_open().recover_auto_disabled_schedules(actors, names=names)
+        return await self._require_open().recover_auto_disabled_schedules(
+            actors, names=names, batch_size=batch_size
+        )
 
     # ── Streaming ──────────────────────────────────────────────────────────
 

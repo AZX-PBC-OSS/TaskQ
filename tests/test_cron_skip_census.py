@@ -435,7 +435,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     # The suppression UPDATE ran — the crash-window pin for the deferral
     # path: the write happened, the count has not.
     suppressions = [
-        sql for sql, _args in conn.execute_calls if "SET next_fire_at = f.next_fire" in sql
+        sql for sql, _args in conn.fetch_calls if "SET next_fire_at = f.next_fire" in sql
     ]
     assert len(suppressions) == 1
     assert counter_value(metric_reader, _SKIP_COUNTER) == 0, (

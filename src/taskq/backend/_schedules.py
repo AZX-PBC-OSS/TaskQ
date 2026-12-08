@@ -7,13 +7,16 @@ pre-rendered :class:`ScheduleSql` bundle so
 private SQL templates across module boundaries.
 """
 
+import asyncio
+import math
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import Final
 from uuid import UUID
 
+import asyncpg
 import structlog
 
 from taskq._json import loads
@@ -27,16 +30,22 @@ from taskq.backend._protocol import (
     normalize_schedule_text_collection,
 )
 from taskq.backend._records import jsonb_param
-from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
+from taskq.backend._txn_gucs import (
+    bounded_batch_gucs,
+    deadlock_backoff_seconds,
+    is_transaction_timeout,
+)
 from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
-from taskq.constants import DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS, validate_positive
+from taskq.constants import (
+    DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    validate_positive,
+)
 from taskq.cron import compute_next_fire_after
 from taskq.obs import ScheduleBulkDrainOperation, get_logger, record_schedule_bulk_drain_timeout
-
-if TYPE_CHECKING:
-    import asyncpg
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -53,8 +62,20 @@ __all__ = [
     "update_schedule",
 ]
 
-DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
 _ZERO_UUID: Final[UUID] = UUID(int=0)
+_SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS: Final[int] = 3
+
+
+def _validate_acquire_timeout(acquire_timeout: float) -> None:
+    if (
+        isinstance(acquire_timeout, bool)
+        or not math.isfinite(acquire_timeout)
+        or acquire_timeout <= 0
+    ):
+        raise ValueError(
+            f"acquire_timeout must be a positive finite number, got {acquire_timeout!r}"
+        )
+
 
 # Schedule SQL templates.  ``{schema}`` is interpolated via ``.format`` at
 # build time (schema is validated against _IDENT_RE by the caller), which
@@ -424,6 +445,8 @@ async def update_schedule(
     sql: ScheduleSql,
     schedule_id: UUID,
     args: ScheduleUpdateArgs,
+    *,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> ScheduleRecord:
     """Update a cron schedule row. Returns the updated row.
 
@@ -436,13 +459,19 @@ async def update_schedule(
     single transaction, reads ``clock_timestamp()``, and recomputes
     ``next_fire_at`` only when the effective ``(cron_expr, timezone,
     dst_strategy)`` tuple actually changed. Supplying ``args.next_fire_at``
-    directly writes it in one ``UPDATE``.
+    directly writes it in one ``UPDATE``. Every pool checkout is bounded by
+    *acquire_timeout* so an exhausted pool surfaces ``TimeoutError`` instead
+    of parking indefinitely.
     """
+    _validate_acquire_timeout(acquire_timeout)
     needs_timing_lock = args.next_fire_at is None and (
         args.cron_expr is not None or args.timezone is not None or args.dst_strategy is not None
     )
     if needs_timing_lock:
-        async with _bounded_checkout(pool, "update_schedule") as conn, conn.transaction():
+        async with (
+            _bounded_checkout(pool, "update_schedule", acquire_timeout=acquire_timeout) as conn,
+            conn.transaction(),
+        ):
             locked = await conn.fetchrow(sql.select_for_update, schedule_id)
             if locked is None:
                 raise KeyError(f"schedule {schedule_id} not found")
@@ -471,14 +500,16 @@ async def update_schedule(
     sets, params = _build_update_clause(args, next_fire_at_override=None)
     if not sets:
         # No fields to update, return current row.
-        async with _bounded_checkout(pool, "update_schedule") as conn:
+        async with _bounded_checkout(
+            pool, "update_schedule", acquire_timeout=acquire_timeout
+        ) as conn:
             row = await conn.fetchrow(sql.select_by_id, schedule_id)
         if row is None:
             raise KeyError(f"schedule {schedule_id} not found")
         return schedule_record_from_record(row)
 
     final_sql = f"{sql.update} {', '.join(sets)} WHERE id = $1 RETURNING *"
-    async with _bounded_checkout(pool, "update_schedule") as conn:
+    async with _bounded_checkout(pool, "update_schedule", acquire_timeout=acquire_timeout) as conn:
         row = await conn.fetchrow(final_sql, schedule_id, *params)
     if row is None:
         raise KeyError(f"schedule {schedule_id} not found")
@@ -497,8 +528,6 @@ def _is_drain_timeout(exc: BaseException) -> bool:
     Caller task cancellation (``asyncio.CancelledError``) is deliberately
     excluded so client cancellations are not counted as database timeouts.
     """
-    import asyncpg
-
     return isinstance(exc, (TimeoutError, asyncpg.QueryCanceledError)) or is_transaction_timeout(
         exc
     )
@@ -513,6 +542,7 @@ async def _drain_schedule_batch(
     extra_params: tuple[object, ...] = (),
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Drain a bounded keyset-ordered schedule mutation across per-batch transactions.
 
@@ -527,10 +557,15 @@ async def _drain_schedule_batch(
     - ``_cancel_bulk._drain_cancel_batches`` targets job rows with job-specific
       cursor semantics, retry loops, and ``job_events`` audit writes.
 
-    Instead, each batch here is bounded by its CTE ``LIMIT`` and
-    :func:`bounded_batch_gucs` (``SET LOCAL statement_timeout``) and commits
-    independently before the next starts. On mid-drain failure or cancellation,
-    earlier batches remain committed; this helper records timeout telemetry on
+    Instead, each batch here is bounded by its CTE ``LIMIT``, per-batch pool
+    checkout *acquire_timeout*, and :func:`bounded_batch_gucs` (``SET LOCAL
+    statement_timeout``), committing independently before the next starts.
+    Transient PostgreSQL deadlocks (SQLSTATE ``40P01`` — e.g. against
+    ``tick_cron`` locking rows in ``(next_fire_at, id)`` order) are retried up
+    to 3 times per batch with jittered exponential backoff while preserving
+    ``cursor`` and accumulating ``committed_affected`` only after commit. On
+    mid-drain failure, deadlock exhaustion, or cancellation, earlier batches
+    remain committed; this helper records timeout telemetry on
     ``taskq.schedule.bulk_drain_timeouts`` when a deadline expires, emits a
     structured ``schedule-bulk-drain-aborted`` warning with committed progress
     and exception detail, and re-raises so callers can re-run idempotently to
@@ -538,6 +573,7 @@ async def _drain_schedule_batch(
     """
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    _validate_acquire_timeout(acquire_timeout)
     cursor = _ZERO_UUID
     total_started = time.monotonic()
     batch_started = total_started
@@ -546,21 +582,40 @@ async def _drain_schedule_batch(
     try:
         while True:
             batch_started = time.monotonic()
-            async with (
-                _bounded_checkout(pool, operation) as conn,
-                bounded_batch_gucs(
-                    conn,
-                    statement_timeout_ms=statement_timeout_ms,
-                    statement_count=1,
-                ),
-            ):
-                row = await conn.fetchrow(
-                    batch_sql,
-                    actors,
-                    cursor,
-                    batch_size,
-                    *extra_params,
-                )
+            row: asyncpg.Record | None = None
+            for attempt in range(_SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS):
+                try:
+                    async with (
+                        _bounded_checkout(pool, operation, acquire_timeout=acquire_timeout) as conn,
+                        bounded_batch_gucs(
+                            conn,
+                            statement_timeout_ms=statement_timeout_ms,
+                            statement_count=1,
+                        ),
+                    ):
+                        row = await conn.fetchrow(
+                            batch_sql,
+                            actors,
+                            cursor,
+                            batch_size,
+                            *extra_params,
+                        )
+                    break
+                except asyncpg.DeadlockDetectedError:
+                    if attempt == _SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS - 1:
+                        raise
+                    delay = deadlock_backoff_seconds(attempt)
+                    logger.warning(
+                        "schedule-bulk-drain-deadlock-retry",
+                        operation=operation,
+                        attempt=attempt + 1,
+                        max_attempts=_SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS,
+                        backoff_seconds=round(delay, 4),
+                        batch_size=batch_size,
+                        batches_completed=batches_completed,
+                        committed_affected=total_affected,
+                    )
+                    await asyncio.sleep(delay)
             assert row is not None
             matched = int(row["matched_count"])
             total_affected += int(row["affected_count"])
@@ -603,6 +658,7 @@ async def disable_schedules_for_actors(
     *,
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
 
@@ -631,6 +687,7 @@ async def disable_schedules_for_actors(
     """
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    _validate_acquire_timeout(acquire_timeout)
     actor_list = normalize_schedule_text_collection(actors, what="actors")
     if not actor_list:
         return 0
@@ -641,6 +698,7 @@ async def disable_schedules_for_actors(
         actor_list,
         batch_size=batch_size,
         statement_timeout_ms=statement_timeout_ms,
+        acquire_timeout=acquire_timeout,
     )
 
 
@@ -652,6 +710,7 @@ async def recover_auto_disabled_schedules(
     names: Collection[str] | None = None,
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by = 'auto'``.
 
@@ -671,6 +730,7 @@ async def recover_auto_disabled_schedules(
     """
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    _validate_acquire_timeout(acquire_timeout)
     actor_list = normalize_schedule_text_collection(actors, what="actors")
     name_list = (
         normalize_schedule_text_collection(names, what="names") if names is not None else None
@@ -685,4 +745,5 @@ async def recover_auto_disabled_schedules(
         extra_params=(name_list,),
         batch_size=batch_size,
         statement_timeout_ms=statement_timeout_ms,
+        acquire_timeout=acquire_timeout,
     )

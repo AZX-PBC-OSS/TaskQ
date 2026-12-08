@@ -43,6 +43,7 @@ __all__ = [
     "DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS",
     "DEFAULT_RECLAIM_POLL_LIMIT",
     "DEFAULT_RESERVATION_BACKOFF",
+    "DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE",
     "ERROR_CLASS_ACTOR_DEREGISTERED",
     "ERROR_CLASS_BATCH_ABORTED",
     "ERROR_CLASS_DEADLINE_EXCEEDED",
@@ -544,6 +545,10 @@ only: a session-level ``SET`` would outlive the pooled connection's checkout
 and silently cap unrelated borrowers (dispatch, archive) at a timeout they
 never asked for.
 """
+
+DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
+"""Default per-transaction row cap for bounded foreground schedule bulk drains
+(``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules``)."""
 
 DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS: Final[int] = 4000
 """Server-side ``statement_timeout`` for one prune/archive-expiry batch.
@@ -1209,9 +1214,11 @@ def validate_positive(name: str, value: int) -> None:
     server-side data error (SQLSTATE 2201W) that the transient-error
     classification deliberately excludes, so it burns the unexpected-error
     budget instead of being caught where it belongs; and a zero timeout
-    disables the bound outright. All three are caller configuration bugs and
-    get a loud ValueError before any SQL runs.
+    disables the bound outright. ``bool`` is rejected via :func:`_check_is_int`
+    so ``True``/``False`` cannot pass as ``1``/``0``. All are caller
+    configuration bugs and get a loud ValueError before any SQL runs.
     """
+    _check_is_int(value, name)
     if value < 1:
         raise ValueError(f"{name} must be >= 1, got {value}")
 

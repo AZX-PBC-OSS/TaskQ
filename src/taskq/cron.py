@@ -687,9 +687,11 @@ class CronScheduleSpec:
     """Immutable specification for a cron schedule row.
 
     Created by the :func:`cron` decorator or constructed directly for
-    ``register_cron()``.  ``payload_factory`` and ``static_payload`` are
-    mutually exclusive, setting both raises :class:`ValueError` at
-    construction time (via :func:`cron`).
+    ``register_cron()``. ``owner`` and ``definition_owner`` are validated at
+    construction time (``__post_init__``), while ``cron_expr``, ``timezone``,
+    ``dst_strategy``, and ``payload_factory``/``static_payload`` mutual
+    exclusion are validated at registration (:func:`cron` /
+    :func:`~taskq.scheduler.register_cron`).
 
     ``dst_strategy`` controls how DST gaps and overlaps are handled.
     See :data:`DstStrategy` for the semantics of each strategy.

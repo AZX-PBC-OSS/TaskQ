@@ -85,6 +85,7 @@ __all__ = [
     "StrandedReason",
     "TimeoutKind",
     "clear_run_reservations_cache",
+    "disabled_schedules_count",
     "get_meter",
     "get_tracer",
     "otel_enabled",
@@ -3141,7 +3142,7 @@ def reconcile_cron_failures(totals: Mapping[str, int]) -> None:
     due work.
 
     *totals* must be the complete per-actor truth, every actor with a
-    failing schedule anywhere in the table (see ``_actor_failure_totals``),
+    failing schedule anywhere in the table (see ``_cron_table_telemetry``),
     not the slice one tick's batch happened to touch.  A batch covers only
     DUE schedules, so an actor whose failing schedule was deleted or
     disabled with nothing left due never appears in a batch again; under a
@@ -3179,11 +3180,18 @@ def reconcile_cron_failures(totals: Mapping[str, int]) -> None:
 _disabled_schedules_count: int = 0
 
 
+def disabled_schedules_count() -> int:
+    """Return the current cached disabled-schedules gauge level."""
+    return _disabled_schedules_count
+
+
 def update_disabled_schedules_count(count: int) -> None:
     """Update the module-level disabled-schedules count.
 
-    Called by the leader's schedule management code when schedules are
-    disabled or re-enabled.
+    Refreshed on committed ``tick_cron`` ticks whenever a schedule auto-disables
+    or the database's ``enabled = false`` count changes, so the gauge settles on
+    what every process has left behind (failure-count auto-disables, bulk
+    ``disable_schedules_for_actors`` teardowns, operator pauses, and recoveries).
     """
     global _disabled_schedules_count
     _disabled_schedules_count = count
@@ -3195,7 +3203,11 @@ def _observe_disabled_schedules(options: CallbackOptions) -> Iterable[Observatio
 
 _disabled_schedules_gauge = get_meter().create_observable_gauge(
     name="taskq.cron.disabled_schedules",
-    description="Currently disabled schedules.",
+    description=(
+        "Currently disabled cron schedules (enabled = false), including "
+        "failure-count auto-disables, bulk disable_schedules_for_actors "
+        "teardowns, and operator disables. Refreshed on committed cron ticks."
+    ),
     unit="1",
     callbacks=[_observe_disabled_schedules],
 )

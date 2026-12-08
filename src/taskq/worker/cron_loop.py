@@ -52,6 +52,7 @@ from taskq.cron import (
 )
 from taskq.exceptions import unwrap_system_exit
 from taskq.obs import (
+    disabled_schedules_count,
     get_logger,
     otel_enabled,
     reconcile_cron_failures,
@@ -705,6 +706,20 @@ class _BufferedFailureTelemetry:
     worker_id: UUID
 
 
+_SCHEDULE_PHASE_IDENTITY_PREDICATE: Final[str] = (
+    "s.cron_expr = f.cron_expr "
+    "AND s.timezone = f.timezone "
+    "AND s.dst_strategy = f.dst_strategy "
+    "AND s.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at"
+)
+"""Guard shared by the post-fire success and suppression UPDATEs in :func:`tick_cron`.
+
+Advances ``next_fire_at`` only when the row's timing definition and phase match
+what the tick read, preserving any concurrent ``update_schedule``,
+``converge_schedule``, explicit re-phase, or Admin UI skip.
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class _SuppressedFire:
     """One planned fire dropped before the enqueue, by a policy preflight
@@ -726,12 +741,9 @@ class _SuppressedFire:
     """
 
     schedule_id: UUID
+    row: asyncpg.Record
     actor: str
     next_fire_at: datetime
-    original_next_fire_at: datetime
-    cron_expr: str
-    timezone: str
-    dst_strategy: str
     reason: Literal["singleton_collision", "max_pending", "tick_budget"]
     blocking_job_id: UUID | None
     current_count: int | None
@@ -981,12 +993,9 @@ async def _suppress_policy_collisions(
 def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _SuppressedFire:
     return _SuppressedFire(
         schedule_id=plan.schedule_id,
+        row=plan.row,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
-        original_next_fire_at=plan.row["next_fire_at"],
-        cron_expr=str(plan.row["cron_expr"]),
-        timezone=str(plan.row["timezone"]),
-        dst_strategy=str(plan.row["dst_strategy"]),
         reason="singleton_collision",
         blocking_job_id=blocking_job_id,
         current_count=None,
@@ -998,12 +1007,9 @@ def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _Suppres
 def _max_pending_suppressed(plan: _FireSuccess, current_count: int, cap: int) -> _SuppressedFire:
     return _SuppressedFire(
         schedule_id=plan.schedule_id,
+        row=plan.row,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
-        original_next_fire_at=plan.row["next_fire_at"],
-        cron_expr=str(plan.row["cron_expr"]),
-        timezone=str(plan.row["timezone"]),
-        dst_strategy=str(plan.row["dst_strategy"]),
         reason="max_pending",
         blocking_job_id=None,
         current_count=current_count,
@@ -1481,12 +1487,9 @@ async def tick_cron(
                 suppressed.append(
                     _SuppressedFire(
                         schedule_id=row["id"],
+                        row=row,
                         actor=row["actor"],
                         next_fire_at=server_now + _TICK_BUDGET_RETRY_DELAY,
-                        original_next_fire_at=row["next_fire_at"],
-                        cron_expr=str(row["cron_expr"]),
-                        timezone=str(row["timezone"]),
-                        dst_strategy=str(row["dst_strategy"]),
                         reason="tick_budget",
                         blocking_job_id=None,
                         current_count=None,
@@ -1545,31 +1548,27 @@ async def tick_cron(
             conn, backend, successes, failures, failure_telemetry, worker_id, settings
         )
 
+    committed_success_fire: dict[UUID, tuple[datetime, bool]] = {}
     if successes:
         # One statement advances every fired schedule: server-clock
         # last_fired_at, error cleared, failure count reset, and next_fire_at
-        # from the plan only while the timing identity (cron_expr, timezone,
-        # dst_strategy) AND the phase read by this tick (original_next_fire_at)
-        # still match. A concurrent update_schedule, converge_schedule, explicit
-        # re-phase, or admin skip already wrote the desired next_fire_at, so
-        # preserving s.next_fire_at avoids clobbering it while still recording
-        # the delivered fire; a concurrent disable leaves next_fire_at untouched
-        # and still advances past the already-delivered slot.
-        await conn.execute(
+        # from the plan only while the timing identity and original phase still
+        # match (_SCHEDULE_PHASE_IDENTITY_PREDICATE). RETURNING gives post-commit
+        # logs the committed next_fire_at instead of an overwritten plan.
+        success_rows: list[asyncpg.Record] = await conn.fetch(
             f'UPDATE "{schema}".cron_schedules s '
             f"SET last_fired_at = clock_timestamp(), last_fire_error = NULL, "
             f"consecutive_failures = 0, "
             f"next_fire_at = CASE "
-            f"WHEN s.cron_expr = f.cron_expr "
-            f"AND s.timezone = f.timezone "
-            f"AND s.dst_strategy = f.dst_strategy "
-            f"AND s.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at "
+            f"WHEN {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
             f"THEN f.next_fire ELSE s.next_fire_at END "
             f"FROM unnest("
             f"$1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]"
             f") "
             f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
-            f"WHERE s.id = f.id",
+            f"WHERE s.id = f.id "
+            f"RETURNING s.id, s.next_fire_at, "
+            f"(s.next_fire_at IS NOT DISTINCT FROM f.next_fire) AS next_fire_advanced",
             [plan.schedule_id for plan in successes],
             [plan.next_fire_at for plan in successes],
             [str(plan.row["cron_expr"]) for plan in successes],
@@ -1577,40 +1576,56 @@ async def tick_cron(
             [str(plan.row["dst_strategy"]) for plan in successes],
             [plan.row["next_fire_at"] for plan in successes],
         )
+        for rec in success_rows:
+            committed_success_fire[rec["id"]] = (
+                rec["next_fire_at"],
+                bool(rec["next_fire_advanced"]),
+            )
 
+    committed_suppressed_fire: dict[UUID, tuple[datetime | None, bool]] = {}
     if suppressed:
         # next_fire_at only: suppression says nothing about the actor's
         # health, so no last_fired_at stamp (nothing fired), no
         # last_fire_error write, no consecutive_failures increment and no
         # reset either, a suppressed slot must neither punish nor amnesty.
-        # Advancing next_fire_at alone keeps sequential catch-up moving and
-        # prevents a hot re-fire loop against the active blocker; a
-        # budget-deferred entry rides the same statement with its
-        # one-cadence retry (see _SuppressedFire for why the two flavours
-        # advance differently). Guarded on the planned timing identity and the
-        # original next_fire_at phase read so a concurrent timing update,
-        # explicit re-phase, or admin skip is never overwritten.
-        await conn.execute(
-            f'UPDATE "{schema}".cron_schedules s '
-            f"SET next_fire_at = f.next_fire "
+        # Guarded on _SCHEDULE_PHASE_IDENTITY_PREDICATE so a concurrent timing
+        # update, explicit re-phase, or admin skip is never overwritten; the
+        # outer LEFT JOIN surfaces the committed next_fire_at when a concurrent
+        # writer won, without taking a write lock on the preserved row.
+        suppressed_rows: list[asyncpg.Record] = await conn.fetch(
+            f"WITH input AS ("
+            f"SELECT id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at "
             f"FROM unnest("
             f"$1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]"
             f") "
-            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
-            f"WHERE s.id = f.id "
-            f"AND s.cron_expr = f.cron_expr "
-            f"AND s.timezone = f.timezone "
-            f"AND s.dst_strategy = f.dst_strategy "
-            f"AND s.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at",
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at)"
+            f"), "
+            f"updated AS ("
+            f'UPDATE "{schema}".cron_schedules s '
+            f"SET next_fire_at = f.next_fire "
+            f"FROM input f "
+            f"WHERE s.id = f.id AND {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
+            f"RETURNING s.id, s.next_fire_at"
+            f") "
+            f"SELECT i.id, COALESCE(u.next_fire_at, s.next_fire_at) AS next_fire_at, "
+            f"(u.id IS NOT NULL) AS next_fire_advanced "
+            f"FROM input i "
+            f"LEFT JOIN updated u ON u.id = i.id "
+            f'LEFT JOIN "{schema}".cron_schedules s ON s.id = i.id AND u.id IS NULL',
             [entry.schedule_id for entry in suppressed],
             [entry.next_fire_at for entry in suppressed],
-            [entry.cron_expr for entry in suppressed],
-            [entry.timezone for entry in suppressed],
-            [entry.dst_strategy for entry in suppressed],
-            [entry.original_next_fire_at for entry in suppressed],
+            [str(entry.row["cron_expr"]) for entry in suppressed],
+            [str(entry.row["timezone"]) for entry in suppressed],
+            [str(entry.row["dst_strategy"]) for entry in suppressed],
+            [entry.row["next_fire_at"] for entry in suppressed],
         )
+        for rec in suppressed_rows:
+            committed_suppressed_fire[rec["id"]] = (
+                rec["next_fire_at"],
+                bool(rec["next_fire_advanced"]),
+            )
 
-    disabled_count_after: int | None = None
+    any_auto_disable = any(failure.auto_disable for failure in failures)
     if failures:
         # One statement for both failure flavours.  The case, not
         # ``enabled = not f.disable``, is essential: a plain not would
@@ -1650,28 +1665,20 @@ async def tick_cron(
                 skipped=len(failures) - updated,
             )
 
-        if any(failure.auto_disable for failure in failures):
-            # SQL phase, deliberately: the count must be read inside this
-            # transaction (it includes the tick's own uncommitted disables).
-            # Only the gauge export is deferred to the emission section
-            # below, with the rest of the strike telemetry.
-            disabled_count_after = await conn.fetchval(
-                f'SELECT COUNT(*) FROM "{schema}".cron_schedules WHERE enabled = false'
-            )
-
-    # The failure level every actor with a failing schedule now carries,
-    # read inside this transaction so it includes the tick's own
-    # uncommitted strikes and resets, and read over the whole table rather
-    # than scoped to this batch's actors: a batch covers only due
-    # schedules, so an actor whose failing schedule was disabled or
-    # deleted between ticks never re-enters a batch, and a batch-scoped
-    # read would strand its reported level at its last value forever.
-    # One aggregate over the operator-sized cron_schedules table, and
-    # skipped when telemetry is off, the reconcile it feeds being its
-    # only consumer.
-    failure_totals: dict[str, int] = (
-        await _actor_failure_totals(conn, schema) if otel_enabled() else {}
-    )
+    # Read whole-table failure totals and disabled-schedule count in one query
+    # inside this transaction so out-of-process disables
+    # (disable_schedules_for_actors, operator pauses) and recoveries settle on
+    # the next tick with due work. Skipped when telemetry is off unless this
+    # tick itself auto-disabled a row.
+    disabled_count_after: int | None = None
+    failure_totals: dict[str, int] = {}
+    if otel_enabled():
+        failure_totals, disabled_count_after = await _cron_table_telemetry(conn, schema)
+    elif any_auto_disable:
+        raw_disabled = await conn.fetchval(
+            f'SELECT COUNT(*) FROM "{schema}".cron_schedules WHERE enabled = false'
+        )
+        disabled_count_after = int(raw_disabled) if raw_disabled is not None else 0
 
     # ── Telemetry emission, gated on the caller's COMMIT ─────────────
     #
@@ -1701,13 +1708,20 @@ async def tick_cron(
                 # The delta is this schedule's own prior count, so the actor's
                 # balance lands on the sum of its other schedules' counts.
                 record_cron_failure(plan.actor, -plan.prev_consecutive)
+            committed = committed_success_fire.get(plan.schedule_id)
+            logged_next_fire_at = committed[0] if committed is not None else plan.next_fire_at
+            preserved_fields: dict[str, object] = (
+                {"next_fire_at_preserved": True}
+                if committed is not None and not committed[1]
+                else {}
+            )
             log.info(
                 "cron fired",
                 kind="cron_fire",
                 actor=plan.actor,
                 worker_id=str(worker_id),
                 schedule_id=str(plan.schedule_id),
-                next_fire_at=plan.next_fire_at.isoformat(),
+                next_fire_at=logged_next_fire_at.isoformat(),
                 # Fire units the catch-up branch dropped for this fire:
                 # 0 for a fire that owed nothing, so the field's presence
                 # never has to be guessed at on a log dashboard.
@@ -1716,6 +1730,7 @@ async def tick_cron(
                 # walk's tick-budget slice expired mid-backlog and the
                 # count is a floor (see _SKIP_WALK_BUDGET_FRACTION).
                 skipped_slots_partial=plan.skipped_slots_partial,
+                **preserved_fields,
             )
             if plan.skipped_slots:
                 record_cron_skipped_slots(plan.actor, plan.skipped_slots)
@@ -1731,7 +1746,8 @@ async def tick_cron(
                     worker_id=str(worker_id),
                     schedule_id=str(plan.schedule_id),
                     queue=plan.queue,
-                    next_fire_at=plan.next_fire_at.isoformat(),
+                    next_fire_at=logged_next_fire_at.isoformat(),
+                    **preserved_fields,
                 )
                 record_cron_fired_to_paused_queue(plan.actor)
             # A clean fire re-observes its actor at 0: the depth decays on
@@ -1779,7 +1795,9 @@ async def tick_cron(
         # process has left behind.
         reconcile_cron_failures(failure_totals)
 
-        if disabled_count_after is not None:
+        if disabled_count_after is not None and (
+            any_auto_disable or disabled_count_after != disabled_schedules_count()
+        ):
             update_disabled_schedules_count(disabled_count_after)
 
         for entry in suppressed:
@@ -1817,13 +1835,28 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
+                committed_sup = committed_suppressed_fire.get(entry.schedule_id)
+                if committed_sup is not None:
+                    sup_next_dt, sup_advanced = committed_sup
+                    sup_next_iso: str | None = (
+                        sup_next_dt.isoformat() if sup_next_dt is not None else None
+                    )
+                    sup_preserved_fields: dict[str, object] = (
+                        {"next_fire_at_preserved": True}
+                        if sup_next_dt is not None and not sup_advanced
+                        else {}
+                    )
+                else:
+                    sup_next_iso = entry.next_fire_at.isoformat()
+                    sup_preserved_fields = {}
                 log.info(
                     "cron-fire-budget-deferred",
                     kind="cron_fire",
                     actor=entry.actor,
                     schedule_id=str(entry.schedule_id),
                     worker_id=str(worker_id),
-                    next_fire_at=entry.next_fire_at.isoformat(),
+                    next_fire_at=sup_next_iso,
+                    **sup_preserved_fields,
                 )
                 record_cron_budget_deferral(entry.actor)
             else:
@@ -1850,38 +1883,41 @@ async def tick_cron(
     return len(successes)
 
 
-async def _actor_failure_totals(conn: asyncpg.Connection, schema: str) -> dict[str, int]:
-    """The database's own summed ``consecutive_failures`` per actor, for
-    every actor with at least one failing schedule.
+async def _cron_table_telemetry(
+    conn: asyncpg.Connection, schema: str
+) -> tuple[dict[str, int], int]:
+    """Read whole-table per-actor failure totals and disabled-schedule count in one query.
 
-    Whole-table, not scoped to the tick's batch: the batch covers only
-    DUE schedules, so an actor whose failing schedule was disabled or
-    deleted with nothing left due never appears in a batch again, and a
-    batch-scoped read would leave its reported level stranded at its last
-    value.  ``cron_schedules`` is an operator-sized configuration table ,
-    bounded by the schedules an operator creates, never by backlog depth ,
-    so one aggregate over it is a constant-cost read on a path that runs
-    once a second.  The reconcile this feeds reads an actor's ABSENCE
-    here as a true zero (no failing schedule anywhere), which is what
-    lets a delete or a re-enable performed by any process self-correct.
+    Whole-table, not scoped to the tick's batch: the batch covers only DUE
+    schedules, so an actor whose failing schedule was disabled or deleted with
+    nothing left due never appears in a batch again, and a batch-scoped read
+    would leave its reported failure level or disabled count stranded forever.
+    ``cron_schedules`` is an operator-sized configuration table, so one
+    combined aggregate keeps both gauges reconciled at zero extra round trips.
     """
-    # One row, one JSON column: the aggregate is per-actor but the result
-    # is a single value, so the tick spends one round trip and no
-    # row-decoding pass on a path that runs every second.
     row: asyncpg.Record | None = await conn.fetchrow(
-        f"SELECT COALESCE(jsonb_object_agg(actor, total), '{{}}'::jsonb) AS totals FROM ("
+        f"SELECT "
+        f"COALESCE("
+        f"(SELECT jsonb_object_agg(actor, total) FROM ("
         f"SELECT actor, SUM(consecutive_failures) AS total "
         f'FROM "{schema}".cron_schedules '
         f"WHERE consecutive_failures > 0 "
         f"GROUP BY actor"
-        f") per_actor"
+        f") per_actor), '{{}}'::jsonb) AS totals, "
+        f"(SELECT COALESCE(SUM(CASE WHEN NOT enabled THEN 1 ELSE 0 END), 0)::int "
+        f'FROM "{schema}".cron_schedules) AS disabled_count'
     )
     if row is None:
-        return {}
+        return {}, 0
     aggregated = loads(str(row["totals"]))
-    if not isinstance(aggregated, dict):
-        return {}
-    return {str(actor): int(total) for actor, total in aggregated.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # Why: the JSON decoder is untyped; the aggregate's shape is fixed by the SELECT above.
+    totals: dict[str, int] = (
+        {str(actor): int(total) for actor, total in aggregated.items()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # Why: the JSON decoder is untyped; the aggregate's shape is fixed by the SELECT above.
+        if isinstance(aggregated, dict)
+        else {}
+    )
+    raw_disabled = row.get("disabled_count", 0)
+    disabled_count = int(raw_disabled) if raw_disabled is not None else 0
+    return totals, disabled_count
 
 
 async def _skip_already_delivered_overlap_twins(

@@ -78,7 +78,11 @@ from taskq.client._capacity import (
 from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
-from taskq.constants import DEFAULT_CHUNK_SIZE, MAX_IDEMPOTENCY_KEY_BYTES
+from taskq.constants import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    MAX_IDEMPOTENCY_KEY_BYTES,
+)
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -2071,7 +2075,7 @@ class JobsClient:
         ``DEFAULT_CAPACITY_READ_TIMEOUT``, the same discipline as
         ``ActorCapacityCache._refresh``: asyncpg acquire has no default
         timeout, so an unbounded acquire wedges every
-        ``create_schedule``/``update_schedule`` on an exhausted pool. On
+        ``create_schedule``/``converge_schedule`` on an exhausted pool. On
         timeout a clear :class:`TimeoutError` is raised; falling back to
         the client clock here is deliberately not an option, because a
         skewed seed would phase-shift the fire chain for the schedule's
@@ -2360,6 +2364,8 @@ class JobsClient:
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Disable all currently-enabled schedules for *actors* with ``disabled_by='auto'``.
 
@@ -2380,18 +2386,22 @@ class JobsClient:
         ``update_schedule(schedule_id, enabled=False)`` (which stamps
         ``disabled_by='operator'``).
 
-        Drains in bounded per-batch transactions; on mid-drain failure or
-        cancellation, earlier batches remain committed and re-running converges
-        idempotently. Returns the count of schedules flipped from enabled to
-        disabled.
+        Drains in bounded per-batch transactions of at most *batch_size* rows;
+        on mid-drain failure or cancellation, earlier batches remain committed
+        and re-running converges idempotently. Raises :class:`ValueError` if
+        *batch_size* is not a positive integer (``>= 1``, rejecting ``bool``)
+        or if any actor name contains a NUL byte, and :class:`TypeError` if
+        *actors* is a bare ``str``/``bytes`` or contains non-string entries.
+        Returns the count of schedules flipped from enabled to disabled.
         """
-        return await self._backend.disable_schedules_for_actors(actors)
+        return await self._backend.disable_schedules_for_actors(actors, batch_size=batch_size)
 
     async def recover_auto_disabled_schedules(
         self,
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
 
@@ -2402,8 +2412,14 @@ class JobsClient:
         leader takeover (``revert_stale_auto_disables``).
 
         Preserves ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
-        Drains in bounded per-batch transactions; on mid-drain failure or
-        cancellation, earlier batches remain committed and re-running converges
-        idempotently. Returns the count of schedules re-enabled.
+        Drains in bounded per-batch transactions of at most *batch_size* rows;
+        on mid-drain failure or cancellation, earlier batches remain committed
+        and re-running converges idempotently. Raises :class:`ValueError` if
+        *batch_size* is not a positive integer (``>= 1``, rejecting ``bool``)
+        or if any actor/name contains a NUL byte, and :class:`TypeError` if
+        *actors* or *names* is a bare ``str``/``bytes`` or contains non-string
+        entries. Returns the count of schedules re-enabled.
         """
-        return await self._backend.recover_auto_disabled_schedules(actors, names=names)
+        return await self._backend.recover_auto_disabled_schedules(
+            actors, names=names, batch_size=batch_size
+        )

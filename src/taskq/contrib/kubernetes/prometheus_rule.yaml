@@ -224,12 +224,17 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "{{ $value }} TaskQ cron schedule(s) auto-disabled"
+            summary: "{{ $value }} TaskQ cron schedule(s) disabled"
             description: >-
-              One or more cron schedules have been auto-disabled after 3
-              consecutive payload_factory failures (§6.6 three-strike rule).
-              Inspect cron_schedules.last_fire_error to identify the
-              affected schedule(s) and fix the payload_factory.
+              One or more cron schedules are disabled (enabled = false). This
+              gauge counts all disabled rows: failure-count auto-disables
+              (disabled_by = 'auto' with last_fire_error set), bulk lane
+              teardowns via disable_schedules_for_actors (disabled_by = 'auto'
+              with last_fire_error NULL), and deliberate operator disables
+              (disabled_by = 'operator', last_fire_error typically NULL).
+              Inspect cron_schedules.disabled_by, consecutive_failures, and
+              last_fire_error to identify the cause. Runbook:
+              docs/guides/runbooks.md#taskqcronscheduledisabled
 
         - alert: TaskQScheduledBacklogGrowing
           expr: taskq_jobs_oldest_due_age_seconds > 300 and (taskq_jobs_scheduled_count > (taskq_jobs_scheduled_count offset 5m) or changes(taskq_jobs_scheduled_count[5m]) == 0)

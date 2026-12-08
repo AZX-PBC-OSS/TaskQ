@@ -444,7 +444,7 @@ async def test_runaway_fan_out_shape_fires_survive_and_are_counted(
     # failed, nothing was suppressed — the runaway here is pure lag, and
     # its only trace is the skip telemetry above.
     assert not any("consecutive_failures = f.consecutive" in sql for sql, _ in conn.execute_calls)
-    assert not any("SET next_fire_at = f.next_fire" in sql for sql, _ in conn.execute_calls)
+    assert not any("SET next_fire_at = f.next_fire" in sql for sql, _ in conn.fetch_calls)
 
 
 async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(

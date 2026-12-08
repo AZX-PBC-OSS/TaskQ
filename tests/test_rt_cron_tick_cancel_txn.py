@@ -380,6 +380,12 @@ class _ParkedStatementConn:
             await asyncio.Event().wait()
         return await self._conn.execute(sql, *args)
 
+    async def fetch(self, sql: str, *args: object) -> list[asyncpg.Record]:
+        if self._marker in sql and not self._parked.is_set():
+            self._parked.set()
+            await asyncio.Event().wait()
+        return await self._conn.fetch(sql, *args)
+
 
 class _FailingBeginConn:
     """A proxy that fails the FIRST BEGIN client-side, delegating everything else.

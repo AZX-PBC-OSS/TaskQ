@@ -27,6 +27,7 @@ from taskq.backend._protocol import (
     ScheduleUpdateArgs,
     SnoozeOutcome,
 )
+from taskq.constants import DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 
 __all__ = [
@@ -438,7 +439,12 @@ class FakeBackend:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         raise NotImplementedError
 
-    async def disable_schedules_for_actors(self, actors: Collection[str]) -> int:
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
         raise NotImplementedError
 
     async def recover_auto_disabled_schedules(
@@ -446,6 +452,7 @@ class FakeBackend:
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         raise NotImplementedError
 

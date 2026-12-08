@@ -2123,7 +2123,13 @@ class PostgresBackend:
         schedule_id: UUID,
         args: ScheduleUpdateArgs,
     ) -> ScheduleRecord:
-        return await _update_schedule(self._worker_pool, self._schedule_sql, schedule_id, args)
+        return await _update_schedule(
+            self._worker_pool,
+            self._schedule_sql,
+            schedule_id,
+            args,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
         await _delete_schedule(self._worker_pool, self._schedule_sql, schedule_id)
@@ -2140,6 +2146,7 @@ class PostgresBackend:
             actors,
             batch_size=batch_size,
             statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 
     async def recover_auto_disabled_schedules(
@@ -2156,6 +2163,7 @@ class PostgresBackend:
             names=names,
             batch_size=batch_size,
             statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 
     # ── Batch operations ──────────────────────────────────────────────

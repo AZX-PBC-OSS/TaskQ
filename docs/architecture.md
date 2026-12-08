@@ -275,12 +275,18 @@ class Backend(Protocol):
         args: ScheduleUpdateArgs,
     ) -> ScheduleRecord: ...
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
-    async def disable_schedules_for_actors(self, actors: Collection[str]) -> int: ...
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+        *,
+        batch_size: int = 200,
+    ) -> int: ...
     async def recover_auto_disabled_schedules(
         self,
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = 200,
     ) -> int: ...
 
     # Batch operations

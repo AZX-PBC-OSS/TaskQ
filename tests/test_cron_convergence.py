@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from uuid import UUID
@@ -41,18 +41,28 @@ from taskq.backend._protocol import (
     ScheduleUpdateArgs,
     validate_timezone,
 )
+from taskq.backend._schedules import _drain_schedule_batch
 from taskq.backend.postgres import PostgresBackend
 from taskq.client import JobsClient
 from taskq.cron import compute_next_fire_after
-from taskq.obs import record_schedule_bulk_drain_timeout
+from taskq.obs import disabled_schedules_count, record_schedule_bulk_drain_timeout
+from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker._bootstrap import _register_cron_schedules
 from taskq.worker._cron_recovery import revert_stale_auto_disables
+from taskq.worker.cron_loop import tick_cron
 from taskq.worker.deps import WorkerDeps
 
-from .test_rt_cron_harness import pool_backend
+from ._ns_patch import patch_ns
+from .test_rt_cron_harness import (
+    cron_settings,
+    make_backend,
+    pool_backend,
+    seed_actor_config,
+    server_hour_floor,
+)
 from .test_worker_bootstrap import _settings_for
 
 _START = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
@@ -96,6 +106,18 @@ async def _cleanup_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
             task.cancel()
         with contextlib.suppress(BaseException):
             await task
+
+
+def _worker_deps_for(settings: WorkerSettings, pool: asyncpg.Pool) -> WorkerDeps:
+    """Build the minimal ``WorkerDeps`` graph shared by cron bootstrap/recovery tests."""
+    return WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,
+        heartbeat_pool=pool,
+        worker_pool=pool,
+        notify_conn=None,
+        leader_conn=None,
+    )
 
 
 async def _fetch_schedule(
@@ -298,6 +320,119 @@ class TestClientBoundaryValidationNoDbWork:
             await backend.recover_auto_disabled_schedules(["bad\x00actor"])
         with pytest.raises(ValueError, match="names contains a NUL"):
             await backend.recover_auto_disabled_schedules(["good"], names=["bad\x00name"])
+
+    @pytest.mark.parametrize(
+        "bad_batch_size",
+        [0, -1, -25, True, False],
+        ids=["zero", "neg_one", "neg_25", "bool_true", "bool_false"],
+    )
+    async def test_bulk_ops_reject_invalid_batch_size_on_in_memory_and_jobs_client(
+        self,
+        bad_batch_size: Any,
+    ) -> None:
+        """``batch_size`` validation rejects non-positive ints and ``bool`` on
+        both ``InMemoryBackend`` and ``JobsClient``, even when collections are empty."""
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        client = JobsClient(backend, clock=FakeClock(_START))
+        for target in (backend, client):
+            with pytest.raises(ValueError, match="batch_size"):
+                await target.disable_schedules_for_actors(["actor_a"], batch_size=bad_batch_size)
+            with pytest.raises(ValueError, match="batch_size"):
+                await target.disable_schedules_for_actors([], batch_size=bad_batch_size)
+            with pytest.raises(ValueError, match="batch_size"):
+                await target.recover_auto_disabled_schedules(["actor_a"], batch_size=bad_batch_size)
+            with pytest.raises(ValueError, match="batch_size"):
+                await target.recover_auto_disabled_schedules(
+                    ["actor_a"], names=[], batch_size=bad_batch_size
+                )
+
+    async def test_bulk_drain_deadlock_exhaustion_preserves_committed_progress_and_aborts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """After batch 1 commits 2 rows, exhausting all 3 deadlock retry attempts
+        on batch 2 preserves ``committed_affected=2``, logs ``schedule-bulk-drain-aborted``
+        with ``sqlstate='40P01'`` and ``timeout=False``, and re-raises
+        ``DeadlockDetectedError`` without double-counting."""
+        from taskq.backend import _schedules as schedules_mod
+
+        first_last_id = new_uuid()
+        attempts_seen: list[tuple[UUID, int]] = []
+        sleep_calls: list[float] = []
+
+        async def _no_sleep(delay: float) -> None:
+            sleep_calls.append(delay)
+
+        patch_ns(monkeypatch, schedules_mod, "asyncio", sleep=_no_sleep)
+
+        @contextlib.asynccontextmanager
+        async def _fake_gucs(*_args: Any, **_kwargs: Any) -> AsyncGenerator[None]:
+            yield
+
+        monkeypatch.setattr(schedules_mod, "bounded_batch_gucs", _fake_gucs)
+
+        class _ScriptedConn:
+            async def fetchrow(
+                self,
+                _sql: str,
+                _actors: list[str],
+                cursor: UUID,
+                batch_size: int,
+                *_extra: Any,
+            ) -> dict[str, Any]:
+                attempts_seen.append((cursor, batch_size))
+                if len(attempts_seen) == 1:
+                    return {
+                        "matched_count": 2,
+                        "last_id": first_last_id,
+                        "affected_count": 2,
+                    }
+                raise asyncpg.DeadlockDetectedError("deadlock detected")
+
+        class _ScriptedPool:
+            def acquire(
+                self, *, timeout: float | None = None
+            ) -> contextlib.AbstractAsyncContextManager[_ScriptedConn]:
+                assert timeout is not None and timeout > 0
+
+                @contextlib.asynccontextmanager
+                async def _checkout() -> AsyncGenerator[_ScriptedConn]:
+                    yield _ScriptedConn()
+
+                return _checkout()
+
+        with (
+            structlog.testing.capture_logs() as logs,
+            pytest.raises(asyncpg.DeadlockDetectedError),
+        ):
+            await _drain_schedule_batch(
+                _ScriptedPool(),  # type: ignore[arg-type]  # Why: narrow scripted pool driving deterministic deadlock exhaustion
+                "SELECT 1",
+                "disable_schedules_for_actors",
+                ["actor_a"],
+                batch_size=2,
+            )
+
+        # Batch 1 committed (cursor=0), batch 2 retried 3 times at cursor=first_last_id.
+        assert [c for c, _ in attempts_seen] == [
+            UUID(int=0),
+            first_last_id,
+            first_last_id,
+            first_last_id,
+        ]
+        assert len(sleep_calls) == 2
+        retry_events = [e for e in logs if e.get("event") == "schedule-bulk-drain-deadlock-retry"]
+        assert len(retry_events) == 2
+        assert [e["attempt"] for e in retry_events] == [1, 2]
+        assert all(e["committed_affected"] == 2 for e in retry_events)
+        abort_events = [e for e in logs if e.get("event") == "schedule-bulk-drain-aborted"]
+        assert len(abort_events) == 1
+        abort = abort_events[0]
+        assert abort["batches_completed"] == 1
+        assert abort["committed_affected"] == 2
+        assert abort["error_type"] == "DeadlockDetectedError"
+        assert abort["sqlstate"] == "40P01"
+        assert abort["timeout"] is False
 
     async def test_pool_backed_create_and_converge_validate_before_pool_acquire_or_clock_read(
         self,
@@ -745,10 +880,13 @@ class TestBulkDisableAndRecoverParity:
             )
         )
 
-        # Disable lane_a (with duplicate actor names): flips only p1 and p2.
-        assert await parity_backend.disable_schedules_for_actors(["lane_a", "lane_a"]) == 2
+        # Disable lane_a (with duplicate actor names and explicit batch_size): flips only p1 and p2.
+        assert (
+            await parity_backend.disable_schedules_for_actors(["lane_a", "lane_a"], batch_size=1)
+            == 2
+        )
         # Idempotent second call flips 0.
-        assert await parity_backend.disable_schedules_for_actors(["lane_a"]) == 0
+        assert await parity_backend.disable_schedules_for_actors(["lane_a"], batch_size=1) == 0
 
         r_p1 = await _fetch_schedule(parity_backend, "lane_a", "p1")
         r_p2 = await _fetch_schedule(parity_backend, "lane_a", "p2")
@@ -774,7 +912,12 @@ class TestBulkDisableAndRecoverParity:
         )
 
         # Targeted recovery by names recovers only p1.
-        assert await parity_backend.recover_auto_disabled_schedules(["lane_a"], names=["p1"]) == 1
+        assert (
+            await parity_backend.recover_auto_disabled_schedules(
+                ["lane_a"], names=["p1"], batch_size=1
+            )
+            == 1
+        )
         r_p1_after = await _fetch_schedule(parity_backend, "lane_a", "p1")
         r_p2_after = await _fetch_schedule(parity_backend, "lane_a", "p2")
         assert (r_p1_after.enabled, r_p1_after.disabled_by) == (True, None)
@@ -914,7 +1057,7 @@ class TestPostgresConcurrencyAndWiring:
         schema = module_pg_schema.schema_name
         fire = datetime.now(UTC) + timedelta(hours=2)
 
-        for bad_batch_size in (0, -1, -25):
+        for bad_batch_size in (0, -1, -25, True, False):
             with pytest.raises(ValueError, match="batch_size"):
                 await backend.disable_schedules_for_actors(
                     ["batch_actor"], batch_size=bad_batch_size
@@ -1431,21 +1574,14 @@ class TestPostgresConcurrencyAndWiring:
             assert conv_p1.schedule.cron_expr == "*/15 * * * *"
             assert conv_p1.schedule.metadata == {"static_payload": {"prop": 1, "rev": 2}}
 
-            # Turn off the dynamic lane.
-            assert await tq.disable_schedules_for_actors(["dynamic_lane_actor"]) == 2
+            # Turn off the dynamic lane with an explicit batch_size through TaskQ.
+            assert await tq.disable_schedules_for_actors(["dynamic_lane_actor"], batch_size=1) == 2
 
             # Unrelated worker boot/takeover recovery must leave undeclared dynamic rows disabled.
             settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
             pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=2)
             try:
-                deps = WorkerDeps(
-                    settings=settings,
-                    dispatcher_pool=pool,
-                    heartbeat_pool=pool,
-                    worker_pool=pool,
-                    notify_conn=None,
-                    leader_conn=None,
-                )
+                deps = _worker_deps_for(settings, pool)
                 unrelated_spec = CronScheduleSpec(
                     actor="unrelated_boot_actor",
                     cron_expr="0 1 * * *",
@@ -1467,7 +1603,9 @@ class TestPostgresConcurrencyAndWiring:
             )
 
             # Re-enable dynamic lane: recovers only 'auto' bindings, leaves prop-op disabled.
-            assert await tq.recover_auto_disabled_schedules(["dynamic_lane_actor"]) == 2
+            assert (
+                await tq.recover_auto_disabled_schedules(["dynamic_lane_actor"], batch_size=1) == 2
+            )
             end_rows = {r.name: r for r in await tq.list_schedules(actor="dynamic_lane_actor")}
             assert (end_rows["prop-1"].enabled, end_rows["prop-1"].disabled_by) == (True, None)
             assert (end_rows["prop-2"].enabled, end_rows["prop-2"].disabled_by) == (True, None)
@@ -1487,14 +1625,7 @@ class TestPostgresConcurrencyAndWiring:
         settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
         pool = clean_jobs_app.deps.worker_pool
         backend = pool_backend(settings, pool)
-        deps = WorkerDeps(
-            settings=settings,
-            dispatcher_pool=pool,
-            heartbeat_pool=pool,
-            worker_pool=pool,
-            notify_conn=None,
-            leader_conn=None,
-        )
+        deps = _worker_deps_for(settings, pool)
 
         # 1. definition_owner="code", owner="code": first boot registers, second boot converges
         #    and reverts stale auto-disable without emitting drift warning.
@@ -1676,14 +1807,7 @@ class TestPostgresConcurrencyAndWiring:
         settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
         pool = clean_jobs_app.deps.worker_pool
         backend = pool_backend(settings, pool)
-        deps = WorkerDeps(
-            settings=settings,
-            dispatcher_pool=pool,
-            heartbeat_pool=pool,
-            worker_pool=pool,
-            notify_conn=None,
-            leader_conn=None,
-        )
+        deps = _worker_deps_for(settings, pool)
 
         for def_owner in ("operator", "code"):
             actor = f"staged_{def_owner}_actor"
@@ -1754,14 +1878,7 @@ class TestPostgresConcurrencyAndWiring:
         settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
         pool = clean_jobs_app.deps.worker_pool
         backend = pool_backend(settings, pool)
-        deps = WorkerDeps(
-            settings=settings,
-            dispatcher_pool=pool,
-            heartbeat_pool=pool,
-            worker_pool=pool,
-            notify_conn=None,
-            leader_conn=None,
-        )
+        deps = _worker_deps_for(settings, pool)
 
         # Default cron() declaration: owner="code", enabled=True, definition_owner="operator".
         live_spec = CronScheduleSpec(
@@ -1843,3 +1960,197 @@ class TestPostgresConcurrencyAndWiring:
             after_op_boot_and_takeover.enabled,
             after_op_boot_and_takeover.disabled_by,
         ) == (False, "operator")
+
+    async def test_bulk_drain_retries_and_recovers_from_batch_deadlock(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """A cross-order row lock holder triggering PostgreSQL deadlock (40P01)
+        during a bulk drain batch is retried with backoff; once the concurrent
+        holder commits, the retry succeeds and disables every target row."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        fire = datetime.now(UTC) + timedelta(hours=2)
+
+        created = [
+            await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="deadlock_recovery_actor",
+                    name=f"s-{i}",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=fire,
+                )
+            )
+            for i in range(2)
+        ]
+        low_id, high_id = sorted(r.id for r in created)
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        spawned: list[asyncio.Task[Any]] = []
+        try:
+            with structlog.testing.capture_logs() as logs:
+                async with holder.transaction():
+                    await holder.fetchrow(
+                        f'SELECT id FROM "{schema}".cron_schedules WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: test-fixture schema identifier; id is $-bound
+                        high_id,
+                    )
+                    drain = asyncio.create_task(
+                        backend.disable_schedules_for_actors(
+                            ["deadlock_recovery_actor"], batch_size=2
+                        )
+                    )
+                    spawned.append(drain)
+                    await _wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    # Locking low_id while holding high_id inverts the drain's id-order
+                    # lock acquisition; PG aborts the drain's attempt with 40P01 and lets
+                    # holder commit, after which the drain's retry disables both rows.
+                    await holder.execute(
+                        f'UPDATE "{schema}".cron_schedules SET last_fired_at = now() WHERE id = $1',  # noqa: S608  # Why: test-fixture schema identifier; id is $-bound
+                        low_id,
+                    )
+                disabled = await drain
+        finally:
+            await _cleanup_tasks(spawned)
+            await holder.close()
+
+        assert disabled == 2
+        retry_events = [e for e in logs if e.get("event") == "schedule-bulk-drain-deadlock-retry"]
+        assert retry_events, f"expected a real 40P01 deadlock retry log, got {logs}"
+        assert retry_events[0]["operation"] == "disable_schedules_for_actors"
+        assert retry_events[0]["attempt"] == 1
+        assert not any(e.get("event") == "schedule-bulk-drain-aborted" for e in logs)
+
+        rows = {r.id: r for r in await backend.list_schedules(actor="deadlock_recovery_actor")}
+        assert all(not r.enabled and r.disabled_by == "auto" for r in rows.values())
+        assert rows[low_id].last_fired_at is not None
+
+    async def test_update_schedule_and_bulk_drain_timeout_cleanly_on_exhausted_pool(
+        self,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An exhausted worker pool fails loudly with ``TimeoutError`` on every
+        ``update_schedule`` branch and on bulk schedule drains, incrementing
+        ``taskq.schedule.bulk_drain_timeouts`` and logging ``schedule-bulk-drain-aborted``."""
+        settings = _settings_for(
+            module_pg_schema.pg_dsn,
+            module_pg_schema.schema_name,
+        )
+        monkeypatch.setattr(settings, "dispatcher_command_timeout", 0.15)
+        pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+        try:
+            backend = pool_backend(settings, pool)
+            fire = datetime.now(UTC) + timedelta(hours=2)
+            created = await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="pool_timeout_actor",
+                    name="target",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=fire,
+                )
+            )
+
+            reader = InMemoryMetricReader()
+            meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-pool-timeout-pg")
+            monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+            monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+            async with pool.acquire():
+                # All three update_schedule checkout branches (timing lock, direct write, no-op read).
+                for update_args in (
+                    ScheduleUpdateArgs(cron_expr="*/15 * * * *"),
+                    ScheduleUpdateArgs(enabled=False),
+                    ScheduleUpdateArgs(),
+                ):
+                    with pytest.raises(TimeoutError):
+                        await backend.update_schedule(created.id, update_args)
+
+                with (
+                    structlog.testing.capture_logs() as disable_logs,
+                    pytest.raises(TimeoutError),
+                ):
+                    await backend.disable_schedules_for_actors(["pool_timeout_actor"])
+
+                with (
+                    structlog.testing.capture_logs() as recover_logs,
+                    pytest.raises(TimeoutError),
+                ):
+                    await backend.recover_auto_disabled_schedules(["pool_timeout_actor"])
+        finally:
+            await pool.close()
+
+        for expected_op, captured in (
+            ("disable_schedules_for_actors", disable_logs),
+            ("recover_auto_disabled_schedules", recover_logs),
+        ):
+            aborts = [e for e in captured if e.get("event") == "schedule-bulk-drain-aborted"]
+            assert len(aborts) == 1
+            assert aborts[0]["operation"] == expected_op
+            assert aborts[0]["error_type"] == "TimeoutError"
+            assert aborts[0]["timeout"] is True
+            assert aborts[0]["committed_affected"] == 0
+
+        assert _counter_points(reader, "taskq.schedule.bulk_drain_timeouts") == [
+            ({"operation": "disable_schedules_for_actors"}, 1),
+            ({"operation": "recover_auto_disabled_schedules"}, 1),
+        ]
+
+    async def test_disabled_schedules_gauge_refreshes_on_tick_after_bulk_disable_and_recovery(
+        self,
+        clean_jobs_app: JobsApp,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``taskq.cron.disabled_schedules`` settles on database truth on the next
+        committed ``tick_cron`` with due work after both ``disable_schedules_for_actors``
+        and ``recover_auto_disabled_schedules``."""
+        backend = clean_jobs_app.backend
+        assert isinstance(backend, PostgresBackend)
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+        await seed_actor_config(clean_pg_conn, schema, "gauge_due_actor")
+        due = await server_hour_floor(clean_pg_conn)
+        due_schedule = await backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="gauge_due_actor",
+                name="ticker",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=due,
+            )
+        )
+        future = due + timedelta(hours=3)
+        for i in range(2):
+            await backend.create_schedule(
+                ScheduleCreateArgs(
+                    actor="gauge_lane_actor",
+                    name=f"lane-{i}",
+                    cron_expr="0 * * * *",
+                    timezone="UTC",
+                    next_fire_at=future,
+                )
+            )
+
+        assert await backend.disable_schedules_for_actors(["gauge_lane_actor"]) == 2
+        async with clean_pg_conn.transaction():
+            fired = await tick_cron(
+                clean_pg_conn, settings, make_backend(settings), schema, new_uuid()
+            )
+        assert fired == 1
+        assert disabled_schedules_count() == 2
+
+        assert await backend.recover_auto_disabled_schedules(["gauge_lane_actor"]) == 2
+        await backend.update_schedule(due_schedule.id, ScheduleUpdateArgs(next_fire_at=due))
+        async with clean_pg_conn.transaction():
+            fired_after = await tick_cron(
+                clean_pg_conn, settings, make_backend(settings), schema, new_uuid()
+            )
+        assert fired_after == 1
+        assert disabled_schedules_count() == 0

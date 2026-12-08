@@ -120,8 +120,10 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_RECLAIM_POLL_LIMIT,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
+    validate_positive,
 )
 from taskq.cron import compute_next_fire_after
 from taskq.dlq import (
@@ -1602,6 +1604,8 @@ class InMemoryBackend:
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Disable enabled schedules for *actors* with ``disabled_by='auto'``.
 
@@ -1622,6 +1626,7 @@ class InMemoryBackend:
         :meth:`update_schedule` with ``enabled=False`` (which stamps
         ``disabled_by='operator'``).
         """
+        validate_positive("batch_size", batch_size)
         actor_list = normalize_schedule_text_collection(actors, what="actors")
         if not actor_list:
             return 0
@@ -1640,6 +1645,7 @@ class InMemoryBackend:
         actors: Collection[str],
         *,
         names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
 
@@ -1650,6 +1656,7 @@ class InMemoryBackend:
         leader takeover (``revert_stale_auto_disables``). Preserves
         ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
         """
+        validate_positive("batch_size", batch_size)
         actor_list = normalize_schedule_text_collection(actors, what="actors")
         name_list = (
             normalize_schedule_text_collection(names, what="names") if names is not None else None
