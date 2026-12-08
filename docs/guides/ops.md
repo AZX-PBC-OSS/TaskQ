@@ -407,9 +407,9 @@ misconfiguration:
 
 | Knob | Scope | Semantics |
 |---|---|---|
-| `TASKQ_MAX_CONCURRENCY` | per worker **process** | Hard bound on simultaneously *executing* jobs (default 8). One consumer coroutine each. |
+| `TASKQ_MAX_CONCURRENCY` | per worker **process** | Hard bound on simultaneously *executing* jobs (default 8). One consumer coroutine each. Pair with `TASKQ_QUEUE_CONCURRENCY_RESERVED` / `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` to carve non-borrowable per-queue floors and weighted elastic DRR shares out of a multi-queue worker's local slots. |
 | `@actor(max_concurrent=N)` | per actor, **fleet-wide** | **Best-effort admission damper, not a hard cap** (see below). Operator-tunable live. `0` = drain mode: no jobs of this actor dispatch, silently. |
-| `taskq queues set-max-concurrent` | per **queue**, fleet-wide | **Strict** leased-slot cap. Live: a change reaches running workers through the queue-control notification, and the slot rows are the authority, so a shrink or clear binds even a worker that has not refreshed yet. |
+| `taskq queues set-max-concurrent` | per **queue**, fleet-wide | **Strict** leased-slot cap. Live: a change reaches running workers through the queue-control notification, and the slot rows are the authority, so a shrink or clear binds even a worker that has not refreshed yet. Deploy hooks can seed a default without overwriting live operator tuning via `set_queue_max_concurrent(..., if_unset=True)` (atomic create-only seed that logs `queue-max-concurrent-drift` when an existing cap differs). |
 | `ConcurrencyReservation` | per **bucket**, fleet-wide, cross-actor | **Strict** leased slots in Postgres, declarable inline on the actors: the only strict mechanism that can serialize two *different* actors (e.g. against one thread-unsafe library). See [rate-limiting.md](rate-limiting.md#concurrencyreservation). |
 | `@actor(singleton=True)` | per actor, fleet-wide | At most one *active* job (pending/scheduled/running). Second enqueue raises `SingletonCollisionError`. |
 

@@ -59,8 +59,12 @@ consecutive_failure_limit = 3  # consecutive DB query failures before declaring 
 name = "batch"
 queues = ["email", "report", "cleanup"]
 poll_interval = 5.0
-max_concurrency = 2
+max_concurrency = 6
+queue_concurrency_reserved = { email = 2 }
+queue_concurrency_weights = { email = 2, report = 2, cleanup = 1 }
 ```
+
+`queue_concurrency_reserved` and `queue_concurrency_weights` are supported on both `[defaults]` and `[[workers]]` tables. A worker-level table replaces the `[defaults]` map wholesale (no implicit per-key merge). The supervisor validates the resolved policy at `taskq workgroup validate` and startup, and always passes explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags (including `'{}'`) to each child so ambient environment variables cannot inject an unvalidated policy.
 
 ### `[supervisor]` options
 
