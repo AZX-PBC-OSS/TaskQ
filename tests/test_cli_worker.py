@@ -637,3 +637,75 @@ def test_metrics_port_flag_rejects_out_of_range_values(bad_port: str) -> None:
     )
     assert result.exit_code == 1
     assert "between 1 and 65535" in plain_cli_output(result.stderr)
+
+
+@pytest.mark.parametrize(
+    ("initial_metrics_exporter", "expected_metrics_exporter"),
+    [
+        pytest.param("prometheus", None, id="prometheus-only-removed"),
+        pytest.param("otlp,prometheus", "otlp", id="otlp-preserved"),
+        pytest.param("console, prometheus", "console", id="console-preserved"),
+    ],
+)
+def test_no_metrics_tcp_neutralizes_otel_prometheus_env_while_preserving_other_exporters(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_metrics_exporter: str,
+    expected_metrics_exporter: str | None,
+) -> None:
+    """--no-metrics-tcp neutralizes OTEL_METRICS_EXPORTER=prometheus and PROMETHEUS_PORT/HOST before configure_exporters."""
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", initial_metrics_exporter)
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", "19464")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+
+    seen_env: dict[str, str | None] = {}
+
+    def fake_configure_exporters(settings: Any) -> None:
+        assert settings.metrics_port is None
+        seen_env["OTEL_METRICS_EXPORTER"] = os.environ.get("OTEL_METRICS_EXPORTER")
+        seen_env["OTEL_EXPORTER_PROMETHEUS_PORT"] = os.environ.get("OTEL_EXPORTER_PROMETHEUS_PORT")
+        seen_env["OTEL_EXPORTER_PROMETHEUS_HOST"] = os.environ.get("OTEL_EXPORTER_PROMETHEUS_HOST")
+
+    monkeypatch.setattr("taskq.cli.configure_exporters", fake_configure_exporters)
+    monkeypatch.setattr("taskq.cli._worker_main", lambda *_a, **_kw: 0)
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--no-metrics-tcp"],
+    )
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert seen_env == {
+        "OTEL_METRICS_EXPORTER": expected_metrics_exporter,
+        "OTEL_EXPORTER_PROMETHEUS_PORT": None,
+        "OTEL_EXPORTER_PROMETHEUS_HOST": None,
+    }
+
+
+def test_metrics_port_flag_strips_inherited_otel_prometheus_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--metrics-port strips inherited OTEL_EXPORTER_PROMETHEUS_PORT so explicit port wins."""
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "prometheus")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", "9464")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
+
+    seen: dict[str, Any] = {}
+
+    def fake_configure_exporters(settings: Any) -> None:
+        seen["metrics_port"] = settings.metrics_port
+        seen["otel_port"] = os.environ.get("OTEL_EXPORTER_PROMETHEUS_PORT")
+        seen["otel_host"] = os.environ.get("OTEL_EXPORTER_PROMETHEUS_HOST")
+
+    monkeypatch.setattr("taskq.cli.configure_exporters", fake_configure_exporters)
+    monkeypatch.setattr("taskq.cli._worker_main", lambda *_a, **_kw: 0)
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--metrics-port", "19501"],
+    )
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert seen == {
+        "metrics_port": 19501,
+        "otel_port": None,
+        "otel_host": "127.0.0.1",
+    }

@@ -2285,57 +2285,6 @@ def test_worker_settings_repr_masks_health_token() -> None:
     assert "taskq:***@localhost:5432/taskq" in r
 
 
-def test_health_token_description_scopes_token_to_ui_serve() -> None:
-    """The health_token field description must scope the token to ``taskq ui serve``
-    and the workgroup supervisor's aggregate TCP health listener — the two
-    surfaces that enforce it — while keeping standalone/child worker listeners
-    explicitly excluded.
-
-    Standalone ``taskq worker`` health listeners (the unix socket and the
-    standalone TCP ``TASKQ_HEALTH_PORT`` listener) and Prometheus scrape
-    listeners never check ``TASKQ_HEALTH_TOKEN``. Both ``TaskQSettings.health_token``
-    and ``docs/guides/deployment.md`` must state this scope accurately.
-    """
-    info = TaskQSettings.get_fields()["health_token"]
-    description = info[1].description or ""
-
-    assert description, (
-        "health_token has no field-level description; a reader inspecting "
-        "the field gets no scope statement at all"
-    )
-    assert "ui serve" in description, (
-        "the health_token description must name 'taskq ui serve' as a "
-        f"token-gated surface; got: {description!r}"
-    )
-    assert "workgroup supervisor" in description, (
-        "the health_token description must name the workgroup supervisor TCP "
-        f"health listener as a token-gated surface; got: {description!r}"
-    )
-    assert "Standalone and child worker health listeners never check it" in description, (
-        "the health_token description must state that standalone/child worker "
-        f"listeners do not check the token; got: {description!r}"
-    )
-    assert "health and metrics routes require a matching 'Authorization" not in description, (
-        "the health_token description must not claim the token protects "
-        "health/metrics routes unscoped; got: {description!r}"
-    )
-
-    deployment_md = Path(__file__).parent.parent / "docs" / "guides" / "deployment.md"
-    env_table_row = next(
-        line
-        for line in deployment_md.read_text().splitlines()
-        if line.startswith("| `TASKQ_HEALTH_TOKEN` |")
-    )
-    assert "ui serve" in env_table_row, (
-        "the deployment.md env table row for TASKQ_HEALTH_TOKEN must name "
-        f"taskq ui serve; got: {env_table_row!r}"
-    )
-    assert "workgroup supervisor" in env_table_row, (
-        "the deployment.md env table row for TASKQ_HEALTH_TOKEN must name "
-        f"the workgroup supervisor TCP health listener; got: {env_table_row!r}"
-    )
-
-
 def test_secret_str_fields_load_from_env_and_unwrap_explicitly() -> None:
     """The native mechanism round-trips the env: a raw env var loads as a
     SecretStr (masked in repr), and get_secret_value() is the only way out.

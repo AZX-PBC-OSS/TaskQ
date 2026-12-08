@@ -24,7 +24,7 @@ startup line so an operator can verify the pipeline from the log alone.
 
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -41,6 +41,7 @@ __all__ = [
     "ExporterWiring",
     "OtelExporterConfigurationError",
     "configure_exporters",
+    "neutralize_prometheus_pull_env",
 ]
 
 _log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.obs._exporter")
@@ -161,6 +162,59 @@ def _env_names(var: str) -> tuple[str, ...]:
     return tuple(name.strip() for name in raw.split(",") if name.strip())
 
 
+def neutralize_prometheus_pull_env(
+    env: MutableMapping[str, str],
+    *,
+    strip_exporter: bool = True,
+) -> dict[str, str | None]:
+    """Neutralize OTel Prometheus pull-reader env vars while preserving other exporters.
+
+    When *strip_exporter* is ``True``, removes ``prometheus`` from
+    ``OTEL_METRICS_EXPORTER`` (preserving non-prometheus exporters such as
+    ``otlp`` or ``console`` in comma-separated lists) and strips
+    ``OTEL_EXPORTER_PROMETHEUS_PORT`` and ``OTEL_EXPORTER_PROMETHEUS_HOST``.
+    When ``OTEL_METRICS_EXPORTER`` listed only ``prometheus`` and an OTLP
+    endpoint is configured, it is rewritten to ``none`` rather than deleted so
+    the OTLP spec default does not unexpectedly activate metrics push.
+
+    When *strip_exporter* is ``False``, strips only
+    ``OTEL_EXPORTER_PROMETHEUS_PORT`` so an inherited port cannot override or
+    collide with an explicit per-worker ``metrics_port``.
+
+    Returns a snapshot of the previous values for every modified key so callers
+    can restore them in a scoped ``finally`` block when needed.
+    """
+    saved: dict[str, str | None] = {}
+    if _PROMETHEUS_PORT_ENV in env:
+        saved[_PROMETHEUS_PORT_ENV] = env.pop(_PROMETHEUS_PORT_ENV)
+    if not strip_exporter:
+        return saved
+    if _PROMETHEUS_HOST_ENV in env:
+        saved[_PROMETHEUS_HOST_ENV] = env.pop(_PROMETHEUS_HOST_ENV)
+    raw_metrics = env.get(OTEL_METRICS_EXPORTER)
+    if raw_metrics is not None:
+        names = [name.strip() for name in raw_metrics.split(",") if name.strip()]
+        if any(name.lower() == _PROMETHEUS_EXPORTER for name in names):
+            saved[OTEL_METRICS_EXPORTER] = raw_metrics
+            kept = [name for name in names if name.lower() != _PROMETHEUS_EXPORTER]
+            if kept:
+                env[OTEL_METRICS_EXPORTER] = ",".join(kept)
+            elif env.get(_OTLP_ENDPOINT_ENV, "").strip():
+                env[OTEL_METRICS_EXPORTER] = "none"
+            else:
+                env.pop(OTEL_METRICS_EXPORTER, None)
+    return saved
+
+
+def _restore_env(env: MutableMapping[str, str], saved: dict[str, str | None]) -> None:
+    """Restore *env* keys captured in *saved* to their pre-call state."""
+    for key, prior in saved.items():
+        if prior is None:
+            env.pop(key, None)
+        else:
+            env[key] = prior
+
+
 def _installed(module: str) -> bool:
     """Whether *module* imports, the real import, so a package whose
     parent is missing (``opentelemetry.sdk`` without the extra) answers
@@ -172,7 +226,12 @@ def _installed(module: str) -> bool:
     return True
 
 
-def _plan(settings: _ExporterSettings, *, prometheus_available: bool) -> _ExporterPlan:
+def _plan(
+    settings: _ExporterSettings,
+    *,
+    prometheus_available: bool,
+    disable_prometheus_pull: bool = False,
+) -> _ExporterPlan:
     """Decide what to install from the environment and the settings.
 
     The defaults are the spec's: ``otlp`` for traces and metrics when an
@@ -194,10 +253,11 @@ def _plan(settings: _ExporterSettings, *, prometheus_available: bool) -> _Export
 
     sources: list[str] = ["env"] if env_requested else []
     prometheus_port: int | None = None
-    if settings.metrics_port is not None and prometheus_available:
+    effective_metrics_port = None if disable_prometheus_pull else settings.metrics_port
+    if effective_metrics_port is not None and prometheus_available:
         sources.append(_PROMETHEUS_EXPORTER)
-        prometheus_port = settings.metrics_port
-        if _PROMETHEUS_EXPORTER not in metric_names:
+        prometheus_port = effective_metrics_port
+        if not any(name.lower() == _PROMETHEUS_EXPORTER for name in metric_names):
             metric_names = (*metric_names, _PROMETHEUS_EXPORTER)
 
     return _ExporterPlan(
@@ -229,7 +289,11 @@ def _warn_unavailable(extra: str, *, source: str, detail: str) -> None:
     _log.warning("otel-exporter-unavailable", extra=extra, source=source, detail=detail)
 
 
-def configure_exporters(settings: _ExporterSettings) -> ExporterWiring:
+def configure_exporters(
+    settings: _ExporterSettings,
+    *,
+    disable_prometheus_pull: bool = False,
+) -> ExporterWiring:
     """Install SDK tracer and meter providers from the OTel environment.
 
     Called once by the ``taskq worker`` CLI after settings load and before
@@ -238,6 +302,12 @@ def configure_exporters(settings: _ExporterSettings) -> ExporterWiring:
     applications that host a worker without the CLI call this themselves
     at process start, or configure the SDK directly, a provider that is
     already set is never replaced.
+
+    When *disable_prometheus_pull* is ``True``, any Prometheus pull exporter
+    selection (``settings.metrics_port``, ``OTEL_METRICS_EXPORTER=prometheus``,
+    ``OTEL_EXPORTER_PROMETHEUS_PORT``, and ``OTEL_EXPORTER_PROMETHEUS_HOST``)
+    is neutralized for the duration of SDK configuration while preserving other
+    configured OTel exporters such as ``otlp`` or ``console``.
 
     Raises :class:`OtelExporterConfigurationError` when the environment
     names an exporter the SDK cannot build; every other outcome is a
@@ -250,133 +320,143 @@ def configure_exporters(settings: _ExporterSettings) -> ExporterWiring:
         _log.info("otel-exporter-sdk-disabled", source=_SDK_DISABLED_ENV)
         return "sdk_disabled"
 
-    prometheus_available = _installed(_PROMETHEUS_MODULE)
-    if settings.metrics_port is not None and not prometheus_available:
-        _warn_unavailable(
-            "prometheus",
-            source=_PROMETHEUS_EXPORTER,
-            detail=(
-                "TASKQ_METRICS_PORT is set but opentelemetry-exporter-prometheus is "
-                "not installed, so no scrape listener will be bound; install "
-                "taskq-py[prometheus]"
-            ),
-        )
-    plan = _plan(settings, prometheus_available=prometheus_available)
-    if not plan.requested:
-        if settings.metrics_port is not None:
-            return "sdk_missing"
-        _log.info("otel-exporter-configured", traces="", metrics="", logs="", source="none")
-        return "none"
-
-    if _provider_already_set():
-        if settings.metrics_port is not None:
-            _log.warning(
-                "otel-exporter-scrape-not-served",
-                port=settings.metrics_port,
-                reason=(
-                    "a tracer or meter provider is already installed, so this "
-                    "worker wires no exporters and the requested scrape port "
-                    "stays unbound"
+    saved_disabled_env: dict[str, str | None] = (
+        neutralize_prometheus_pull_env(os.environ, strip_exporter=True)
+        if disable_prometheus_pull
+        else {}
+    )
+    try:
+        effective_metrics_port = None if disable_prometheus_pull else settings.metrics_port
+        prometheus_available = _installed(_PROMETHEUS_MODULE)
+        if effective_metrics_port is not None and not prometheus_available:
+            _warn_unavailable(
+                "prometheus",
+                source=_PROMETHEUS_EXPORTER,
+                detail=(
+                    "TASKQ_METRICS_PORT is set but opentelemetry-exporter-prometheus is "
+                    "not installed, so no scrape listener will be bound; install "
+                    "taskq-py[prometheus]"
                 ),
             )
+        plan = _plan(
+            settings,
+            prometheus_available=prometheus_available,
+            disable_prometheus_pull=disable_prometheus_pull,
+        )
+        if not plan.requested:
+            if effective_metrics_port is not None:
+                return "sdk_missing"
+            _log.info("otel-exporter-configured", traces="", metrics="", logs="", source="none")
+            return "none"
+
+        if _provider_already_set():
+            if effective_metrics_port is not None:
+                _log.warning(
+                    "otel-exporter-scrape-not-served",
+                    port=effective_metrics_port,
+                    reason=(
+                        "a tracer or meter provider is already installed, so this "
+                        "worker wires no exporters and the requested scrape port "
+                        "stays unbound"
+                    ),
+                )
+            _log.info(
+                "otel-exporter-preconfigured",
+                detail=(
+                    "a tracer or meter provider is already installed (an embedding "
+                    "application, a vendor distro, or opentelemetry-instrument); "
+                    "the worker leaves it untouched"
+                ),
+            )
+            return "preconfigured"
+
+        try:
+            from opentelemetry.sdk._configuration import (
+                _get_exporter_entry_point,  # pyright: ignore[reportPrivateUsage]  # Why: the SDK ships its env-var configurator as a private module; it is the exact code path opentelemetry-instrument runs, and re-implementing it would drift from the SDK's own parsing of the same variables.
+                _initialize_components,  # pyright: ignore[reportPrivateUsage]  # Why: see above -- same module, same reasoning.
+            )
+        except ImportError:
+            _warn_unavailable(
+                "otel",
+                source=",".join(plan.sources),
+                detail=(
+                    "OTEL_* exporter variables are set but opentelemetry-sdk is not "
+                    "installed, so nothing will be exported; install taskq-py[otel]"
+                ),
+            )
+            return "sdk_missing"
+
+        def _make_prometheus_env_restore(saved: dict[str, str | None], /) -> Callable[[], None]:
+            """Roll the two reader variables back to their pre-call state: the
+            reader reads them once at construction, and a value left in
+            ``os.environ`` would leak to child processes and override an
+            operator's own ``OTEL_EXPORTER_PROMETHEUS_*`` choice there."""
+
+            def _restore() -> None:
+                _restore_env(os.environ, saved)
+
+            return _restore
+
+        _restore_prometheus_env: Callable[[], None] | None = None
+        if plan.prometheus_port is not None:
+            # The SDK's Prometheus reader binds its listener from these two
+            # variables and nothing else. TASKQ_METRICS_PORT is the explicit
+            # opt-in, so it is authoritative for the port; the host follows
+            # TASKQ_METRICS_HOST, then the worker's other TCP listener, unless
+            # the operator addressed the reader directly. The write is scoped
+            # to the _initialize_components call below and rolled back after
+            # it (see _make_prometheus_env_restore).
+            _saved_prometheus_env = {
+                key: os.environ.get(key) for key in (_PROMETHEUS_PORT_ENV, _PROMETHEUS_HOST_ENV)
+            }
+            os.environ[_PROMETHEUS_PORT_ENV] = str(plan.prometheus_port)
+            if _PROMETHEUS_HOST_ENV not in os.environ:
+                os.environ[_PROMETHEUS_HOST_ENV] = settings.metrics_host or settings.health_host
+            _restore_prometheus_env = _make_prometheus_env_restore(_saved_prometheus_env)
+
+        def _resolve(names: list[str], signal: Literal["traces", "metrics", "logs"]) -> list[str]:
+            # Why the SDK's own resolver and not a local map: the bare "otlp"
+            # entry point is the gRPC exporter in every signal, and the protocol
+            # variables (OTEL_EXPORTER_OTLP_PROTOCOL and its per-signal forms)
+            # select the HTTP one only when the name is resolved through this
+            # mapping. Names handed to _initialize_components directly skip it
+            # (it applies only to its own environment parse), so without this
+            # step a worker configured with http/protobuf silently exported gRPC.
+            return [_get_exporter_entry_point(name, signal) for name in names]
+
+        _bound_host: str | None = None
+        try:
+            _initialize_components(
+                trace_exporter_names=_resolve(plan.extras("traces"), "traces"),
+                metric_exporter_names=_resolve(plan.extras("metrics"), "metrics"),
+                log_exporter_names=_resolve(plan.extras("logs"), "logs"),
+            )
+            _bound_host = (
+                os.environ.get(_PROMETHEUS_HOST_ENV) if plan.prometheus_port is not None else None
+            )
+        except Exception as exc:
+            raise OtelExporterConfigurationError(
+                "OpenTelemetry exporter configuration failed: "
+                f"{type(exc).__name__}: {exc}. Check OTEL_TRACES_EXPORTER, "
+                "OTEL_METRICS_EXPORTER, OTEL_LOGS_EXPORTER and OTEL_EXPORTER_OTLP_PROTOCOL "
+                "against the exporters installed by taskq-py[otel] (otlp, console) and "
+                "taskq-py[prometheus] (prometheus), or set TASKQ_OTEL_AUTOCONFIGURE=false "
+                "to configure the SDK yourself."
+            ) from exc
+        finally:
+            if _restore_prometheus_env is not None:
+                _restore_prometheus_env()
+
         _log.info(
-            "otel-exporter-preconfigured",
-            detail=(
-                "a tracer or meter provider is already installed (an embedding "
-                "application, a vendor distro, or opentelemetry-instrument); "
-                "the worker leaves it untouched"
-            ),
-        )
-        return "preconfigured"
-
-    try:
-        from opentelemetry.sdk._configuration import (
-            _get_exporter_entry_point,  # pyright: ignore[reportPrivateUsage]  # Why: the SDK ships its env-var configurator as a private module; it is the exact code path opentelemetry-instrument runs, and re-implementing it would drift from the SDK's own parsing of the same variables.
-            _initialize_components,  # pyright: ignore[reportPrivateUsage]  # Why: see above -- same module, same reasoning.
-        )
-    except ImportError:
-        _warn_unavailable(
-            "otel",
+            "otel-exporter-configured",
+            traces=",".join(plan.traces),
+            metrics=",".join(plan.metrics),
+            logs=",".join(plan.logs),
             source=",".join(plan.sources),
-            detail=(
-                "OTEL_* exporter variables are set but opentelemetry-sdk is not "
-                "installed, so nothing will be exported; install taskq-py[otel]"
-            ),
+            prometheus_port=plan.prometheus_port,
+            prometheus_host=_bound_host,
         )
-        return "sdk_missing"
-
-    def _make_prometheus_env_restore(saved: dict[str, str | None], /) -> Callable[[], None]:
-        """Roll the two reader variables back to their pre-call state: the
-        reader reads them once at construction, and a value left in
-        ``os.environ`` would leak to child processes and override an
-        operator's own ``OTEL_EXPORTER_PROMETHEUS_*`` choice there."""
-
-        def _restore() -> None:
-            for key, prior in saved.items():
-                if prior is None:
-                    del os.environ[key]
-                else:
-                    os.environ[key] = prior
-
-        return _restore
-
-    _restore_prometheus_env: Callable[[], None] | None = None
-    if plan.prometheus_port is not None:
-        # The SDK's Prometheus reader binds its listener from these two
-        # variables and nothing else. TASKQ_METRICS_PORT is the explicit
-        # opt-in, so it is authoritative for the port; the host follows
-        # TASKQ_METRICS_HOST, then the worker's other TCP listener, unless
-        # the operator addressed the reader directly. The write is scoped
-        # to the _initialize_components call below and rolled back after
-        # it (see _make_prometheus_env_restore).
-        _saved_prometheus_env = {
-            key: os.environ.get(key) for key in (_PROMETHEUS_PORT_ENV, _PROMETHEUS_HOST_ENV)
-        }
-        os.environ[_PROMETHEUS_PORT_ENV] = str(plan.prometheus_port)
-        if _PROMETHEUS_HOST_ENV not in os.environ:
-            os.environ[_PROMETHEUS_HOST_ENV] = settings.metrics_host or settings.health_host
-        _restore_prometheus_env = _make_prometheus_env_restore(_saved_prometheus_env)
-
-    def _resolve(names: list[str], signal: Literal["traces", "metrics", "logs"]) -> list[str]:
-        # Why the SDK's own resolver and not a local map: the bare "otlp"
-        # entry point is the gRPC exporter in every signal, and the protocol
-        # variables (OTEL_EXPORTER_OTLP_PROTOCOL and its per-signal forms)
-        # select the HTTP one only when the name is resolved through this
-        # mapping. Names handed to _initialize_components directly skip it
-        # (it applies only to its own environment parse), so without this
-        # step a worker configured with http/protobuf silently exported gRPC.
-        return [_get_exporter_entry_point(name, signal) for name in names]
-
-    _bound_host: str | None = None
-    try:
-        _initialize_components(
-            trace_exporter_names=_resolve(plan.extras("traces"), "traces"),
-            metric_exporter_names=_resolve(plan.extras("metrics"), "metrics"),
-            log_exporter_names=_resolve(plan.extras("logs"), "logs"),
-        )
-        _bound_host = (
-            os.environ.get(_PROMETHEUS_HOST_ENV) if plan.prometheus_port is not None else None
-        )
-    except Exception as exc:
-        raise OtelExporterConfigurationError(
-            "OpenTelemetry exporter configuration failed: "
-            f"{type(exc).__name__}: {exc}. Check OTEL_TRACES_EXPORTER, "
-            "OTEL_METRICS_EXPORTER, OTEL_LOGS_EXPORTER and OTEL_EXPORTER_OTLP_PROTOCOL "
-            "against the exporters installed by taskq-py[otel] (otlp, console) and "
-            "taskq-py[prometheus] (prometheus), or set TASKQ_OTEL_AUTOCONFIGURE=false "
-            "to configure the SDK yourself."
-        ) from exc
+        return "configured"
     finally:
-        if _restore_prometheus_env is not None:
-            _restore_prometheus_env()
-
-    _log.info(
-        "otel-exporter-configured",
-        traces=",".join(plan.traces),
-        metrics=",".join(plan.metrics),
-        logs=",".join(plan.logs),
-        source=",".join(plan.sources),
-        prometheus_port=plan.prometheus_port,
-        prometheus_host=_bound_host,
-    )
-    return "configured"
+        if saved_disabled_env:
+            _restore_env(os.environ, saved_disabled_env)

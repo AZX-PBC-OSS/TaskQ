@@ -56,18 +56,28 @@ __all__ = [
     "WorkerReadyReason",
     "WorkgroupHealthServer",
     "resolve_supervisor_health_config",
+    "validate_optional_port",
+    "validate_worker_metrics_ports",
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-_DEFAULT_AGGREGATE_PROBE_DEADLINE_SECS: Final[float] = 2.0
-"""Overall deadline for one aggregate readiness sweep across all children."""
+_PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS: Final[float] = 0.5
+"""Transport margin added on top of ``health_readiness_check_timeout`` per child probe."""
 
-_DEFAULT_PER_CHILD_PROBE_TIMEOUT_SECS: Final[float] = 1.5
-"""Per-child Unix-socket probe cap inside an aggregate readiness sweep."""
+_AGGREGATE_PROBE_OVERHEAD_SECS: Final[float] = 1.0
+"""Sweep scheduling overhead added on top of the per-child probe timeout."""
+
+_WAITER_TIMEOUT_MARGIN_SECS: Final[float] = 0.5
+"""Safety margin above the aggregate sweep deadline for single-flight waiters."""
 
 _DEFAULT_MAX_CONCURRENT_PROBES: Final[int] = 16
 """Upper bound on concurrent child Unix-socket probes per sweep."""
+
+_DEFAULT_AUTH_FAILURE_WARN_INTERVAL_SECS: Final[float] = 60.0
+"""Minimum interval between repeated supervisor health auth-failure warnings."""
+
+type EndpointLabel = Literal["/live", "/ready", "other"]
 
 type WorkerReadyReason = Literal[
     "starting",
@@ -79,6 +89,73 @@ type WorkerReadyReason = Literal[
     "permanently_failed",
     "shutting_down",
 ]
+
+
+def _endpoint_label(path: str) -> EndpointLabel:
+    """Map an arbitrary request path to a fixed low-cardinality log label."""
+    if path == "/live":
+        return "/live"
+    if path == "/ready":
+        return "/ready"
+    return "other"
+
+
+def validate_optional_port(
+    val: object,
+    *,
+    min_port: int,
+    max_port: int = 65535,
+    where: str,
+) -> int | None:
+    """Validate an optional TCP port as a strict non-bool int in ``[min_port, max_port]``."""
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{where} must be an integer, got {val!r}")
+    if not (min_port <= val <= max_port):
+        raise ValueError(f"{where} must be between {min_port} and {max_port}, got {val}")
+    return val
+
+
+def validate_worker_metrics_ports(
+    worker_metrics_ports: Mapping[str, object],
+    *,
+    supervisor_health_port: int | None = None,
+    supervisor_port_label: str = "supervisor.health_port",
+) -> dict[int, str]:
+    """Validate worker ``metrics_port`` bounds, uniqueness, and optional supervisor collision.
+
+    Single source of truth shared by static workgroup config validation and
+    env-aware runtime resolution. Returns ``{port: worker_name}`` for all
+    configured per-worker scrape ports.
+    """
+    seen_metrics_ports: dict[int, str] = {}
+    for worker_name, raw_port in worker_metrics_ports.items():
+        metrics_port = validate_optional_port(
+            raw_port,
+            min_port=1,
+            max_port=65535,
+            where=f"worker[{worker_name!r}].metrics_port",
+        )
+        if metrics_port is None:
+            continue
+        existing_owner = seen_metrics_ports.get(metrics_port)
+        if existing_owner is not None:
+            raise ValueError(
+                f"duplicate worker metrics_port {metrics_port}: configured on both "
+                f"worker[{existing_owner!r}] and worker[{worker_name!r}]"
+            )
+        seen_metrics_ports[metrics_port] = worker_name
+        if (
+            supervisor_health_port is not None
+            and supervisor_health_port != 0
+            and metrics_port == supervisor_health_port
+        ):
+            raise ValueError(
+                f"worker[{worker_name!r}].metrics_port ({metrics_port}) collides with "
+                f"{supervisor_port_label} ({supervisor_health_port})"
+            )
+    return seen_metrics_ports
 
 
 class ManagedWorkerSpec(Protocol):
@@ -135,9 +212,9 @@ class ResolvedSupervisorHealthConfig:
     token: str | None = field(default=None, repr=False)
     require_token: bool = True
     environment: str | None = None
-    is_dev_environment: bool = False
     request_timeout: float = 2.0
     max_header_bytes: int = 16 * 1024
+    readiness_check_timeout: float = 5.0
 
 
 def resolve_supervisor_health_config(
@@ -157,17 +234,13 @@ def resolve_supervisor_health_config(
     When ``settings.health_enabled`` is ``False``, both token-policy enforcement
     and TCP listener binding are skipped.
     """
-    seen_metrics_ports: dict[int, str] = {}
-    for worker_name, metrics_port in worker_metrics_ports.items():
-        if metrics_port is None:
-            continue
-        existing = seen_metrics_ports.get(metrics_port)
-        if existing is not None:
-            raise ValueError(
-                f"duplicate worker metrics_port {metrics_port}: configured on both "
-                f"worker[{existing!r}] and worker[{worker_name!r}]"
-            )
-        seen_metrics_ports[metrics_port] = worker_name
+    validate_optional_port(
+        supervisor_health_port,
+        min_port=0,
+        max_port=65535,
+        where="supervisor.health_port",
+    )
+    seen_metrics_ports = validate_worker_metrics_ports(worker_metrics_ports)
 
     resolved_host = (
         supervisor_health_host if supervisor_health_host is not None else settings.health_host
@@ -181,9 +254,9 @@ def resolve_supervisor_health_config(
             token=None,
             require_token=settings.health_require_token,
             environment=settings.environment,
-            is_dev_environment=settings.is_dev_environment,
             request_timeout=settings.health_request_timeout,
             max_header_bytes=settings.health_max_header_bytes,
+            readiness_check_timeout=settings.health_readiness_check_timeout,
         )
 
     resolved_port = (
@@ -198,9 +271,9 @@ def resolve_supervisor_health_config(
             token=None,
             require_token=settings.health_require_token,
             environment=settings.environment,
-            is_dev_environment=settings.is_dev_environment,
             request_timeout=settings.health_request_timeout,
             max_header_bytes=settings.health_max_header_bytes,
+            readiness_check_timeout=settings.health_readiness_check_timeout,
         )
 
     if not resolved_host.strip():
@@ -237,9 +310,9 @@ def resolve_supervisor_health_config(
         token=token,
         require_token=settings.health_require_token,
         environment=settings.environment,
-        is_dev_environment=settings.is_dev_environment,
         request_timeout=settings.health_request_timeout,
         max_header_bytes=settings.health_max_header_bytes,
+        readiness_check_timeout=settings.health_readiness_check_timeout,
     )
 
 
@@ -249,11 +322,15 @@ class _WorkerReadyEntry:
 
     ready: bool
     reason: WorkerReadyReason | None = None
+    details: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         if self.ready:
             return {"ready": True}
-        return {"ready": False, "reason": self.reason or "not_ready"}
+        entry: dict[str, object] = {"ready": False, "reason": self.reason or "not_ready"}
+        if self.details:
+            entry["details"] = list(self.details)
+        return entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,15 +340,17 @@ class _AggregateReadySnapshot:
     ready: bool
     status: Literal["ok", "not_ready", "shutting_down", "unhealthy"]
     workers: dict[str, _WorkerReadyEntry]
+    loop_reason: str | None = None
 
     def to_json_bytes(self) -> bytes:
-        return _json.dumps(
-            {
-                "ready": self.ready,
-                "status": self.status,
-                "workers": {name: entry.as_dict() for name, entry in self.workers.items()},
-            }
-        )
+        payload: dict[str, object] = {
+            "ready": self.ready,
+            "status": self.status,
+            "workers": {name: entry.as_dict() for name, entry in self.workers.items()},
+        }
+        if self.loop_reason is not None:
+            payload["reason"] = self.loop_reason
+        return _json.dumps(payload)
 
 
 def _map_probe_outcome(result: UnixHealthProbeResult) -> _WorkerReadyEntry:
@@ -279,7 +358,7 @@ def _map_probe_outcome(result: UnixHealthProbeResult) -> _WorkerReadyEntry:
         case "ready":
             return _WorkerReadyEntry(ready=True)
         case "not_ready":
-            return _WorkerReadyEntry(ready=False, reason="not_ready")
+            return _WorkerReadyEntry(ready=False, reason="not_ready", details=result.reasons)
         case "socket_unreachable":
             return _WorkerReadyEntry(ready=False, reason="socket_unreachable")
         case "probe_timeout":
@@ -290,13 +369,24 @@ def _map_probe_outcome(result: UnixHealthProbeResult) -> _WorkerReadyEntry:
             assert_never(unreachable)
 
 
+type _ReadyFailureSignature = tuple[
+    str,
+    str | None,
+    tuple[tuple[str, WorkerReadyReason | None, tuple[str, ...]], ...],
+]
+
+
 class WorkgroupHealthServer:
     """Supervisor TCP HTTP health server exposing aggregate ``/live`` and ``/ready``."""
 
     __slots__ = (
+        "_auth_warn_interval_secs",
         "_children",
         "_config",
         "_inflight_ready_task",
+        "_last_auth_warn_at",
+        "_last_live_failure_reason",
+        "_last_ready_failure_signature",
         "_max_concurrent_probes",
         "_per_child_timeout_secs",
         "_probe_deadline_secs",
@@ -304,6 +394,7 @@ class WorkgroupHealthServer:
         "_server",
         "_shutting_down",
         "_socket_path_for",
+        "_suppressed_auth_failures",
         "_waiter_timeout_secs",
     )
 
@@ -315,24 +406,38 @@ class WorkgroupHealthServer:
         shutting_down: asyncio.Event,
         socket_path_for: Callable[[str, UUID], str],
         probe_fn: UnixProbeFn = probe_unix_health_socket,
-        probe_deadline_secs: float = _DEFAULT_AGGREGATE_PROBE_DEADLINE_SECS,
-        per_child_timeout_secs: float = _DEFAULT_PER_CHILD_PROBE_TIMEOUT_SECS,
+        probe_deadline_secs: float | None = None,
+        per_child_timeout_secs: float | None = None,
         max_concurrent_probes: int = _DEFAULT_MAX_CONCURRENT_PROBES,
         waiter_timeout_secs: float | None = None,
+        auth_warn_interval_secs: float = _DEFAULT_AUTH_FAILURE_WARN_INTERVAL_SECS,
     ) -> None:
         self._config = config
         self._children = children
         self._shutting_down = shutting_down
         self._socket_path_for = socket_path_for
         self._probe_fn = probe_fn
-        self._probe_deadline_secs = probe_deadline_secs
-        self._per_child_timeout_secs = per_child_timeout_secs
+        derived_per_child = config.readiness_check_timeout + _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS
+        self._per_child_timeout_secs = (
+            per_child_timeout_secs if per_child_timeout_secs is not None else derived_per_child
+        )
+        derived_deadline = self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS
+        self._probe_deadline_secs = (
+            probe_deadline_secs if probe_deadline_secs is not None else derived_deadline
+        )
         self._max_concurrent_probes = max(1, max_concurrent_probes)
         self._waiter_timeout_secs = (
-            waiter_timeout_secs if waiter_timeout_secs is not None else probe_deadline_secs + 0.5
+            waiter_timeout_secs
+            if waiter_timeout_secs is not None
+            else self._probe_deadline_secs + _WAITER_TIMEOUT_MARGIN_SECS
         )
+        self._auth_warn_interval_secs = max(0.0, auth_warn_interval_secs)
         self._server: asyncio.Server | None = None
         self._inflight_ready_task: asyncio.Task[_AggregateReadySnapshot] | None = None
+        self._last_ready_failure_signature: _ReadyFailureSignature | None = None
+        self._last_live_failure_reason: str | None = None
+        self._last_auth_warn_at: float | None = None
+        self._suppressed_auth_failures: int = 0
 
     @property
     def bound_port(self) -> int | None:
@@ -458,7 +563,12 @@ class WorkgroupHealthServer:
             return _WorkerReadyEntry(ready=False, reason="probe_timeout")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "workgroup-health-child-probe-error",
+                worker=child.spec.name,
+                error_type=type(exc).__name__,
+            )
             return _WorkerReadyEntry(ready=False, reason="invalid_response")
 
         # Five-point post-probe generation and liveness revalidation: a delayed
@@ -483,7 +593,7 @@ class WorkgroupHealthServer:
             return self._shutting_down_snapshot()
 
         deadline = time.monotonic() + self._probe_deadline_secs
-        loop_ok, _msg = await _check_live()
+        loop_ok, loop_msg = await _check_live()
         if self._shutting_down.is_set():
             return self._shutting_down_snapshot()
 
@@ -522,7 +632,78 @@ class WorkgroupHealthServer:
             ready=False,
             status="unhealthy" if not loop_ok else "not_ready",
             workers=ordered_results,
+            loop_reason=None if loop_ok else loop_msg,
         )
+
+    def _record_ready_transition(self, snapshot: _AggregateReadySnapshot) -> None:
+        """Log bounded transition diagnostics when aggregate readiness changes state or causes."""
+        if snapshot.ready:
+            if self._last_ready_failure_signature is not None:
+                self._last_ready_failure_signature = None
+                logger.info("workgroup-health-ready-recovered")
+            return
+        signature: _ReadyFailureSignature = (
+            snapshot.status,
+            snapshot.loop_reason,
+            tuple(
+                (name, entry.reason, entry.details)
+                for name, entry in snapshot.workers.items()
+                if not entry.ready
+            ),
+        )
+        if signature == self._last_ready_failure_signature:
+            return
+        self._last_ready_failure_signature = signature
+        logger.warning(
+            "workgroup-health-ready-unhealthy",
+            status=snapshot.status,
+            loop_reason=snapshot.loop_reason,
+            unready_workers={
+                name: (
+                    {"reason": entry.reason, "details": list(entry.details)}
+                    if entry.details
+                    else {"reason": entry.reason}
+                )
+                for name, entry in snapshot.workers.items()
+                if not entry.ready
+            },
+        )
+
+    def _record_live_transition(self, *, healthy: bool, reason: str | None) -> None:
+        """Log bounded transition diagnostics when aggregate liveness changes state or cause."""
+        if healthy:
+            if self._last_live_failure_reason is not None:
+                self._last_live_failure_reason = None
+                logger.info("workgroup-health-live-recovered")
+            return
+        if reason == self._last_live_failure_reason:
+            return
+        self._last_live_failure_reason = reason
+        logger.warning("workgroup-health-live-unhealthy", reason=reason)
+
+    def _record_auth_failure(
+        self,
+        *,
+        endpoint: EndpointLabel,
+        has_malformed_header: bool,
+    ) -> None:
+        """Emit an initial and then rate-limited auth failure warning without logging secrets."""
+        now = time.monotonic()
+        if (
+            self._last_auth_warn_at is None
+            or (now - self._last_auth_warn_at) >= self._auth_warn_interval_secs
+        ):
+            suppressed = self._suppressed_auth_failures
+            self._last_auth_warn_at = now
+            self._suppressed_auth_failures = 0
+            logger.warning(
+                "workgroup-health-auth-failed",
+                endpoint=endpoint,
+                reason="malformed_header" if has_malformed_header else "invalid_or_missing_token",
+                suppressed_count=suppressed,
+            )
+        else:
+            self._suppressed_auth_failures += 1
 
     async def _evaluate_ready(self) -> _AggregateReadySnapshot:
         """Join an in-flight aggregate readiness probe or start a fresh one.
@@ -568,7 +749,7 @@ class WorkgroupHealthServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         t0 = time.perf_counter()
-        endpoint = ""
+        endpoint_label: EndpointLabel = "other"
         status_code = 0
         body_wanted = True
         try:
@@ -581,7 +762,8 @@ class WorkgroupHealthServer:
                 return
 
             method = parsed.method
-            endpoint = parsed.path
+            path = parsed.path
+            endpoint_label = _endpoint_label(path)
             body_wanted = method != "HEAD"
 
             expected_token = self._config.token
@@ -592,6 +774,10 @@ class WorkgroupHealthServer:
                 )
 
             if not authorized:
+                self._record_auth_failure(
+                    endpoint=endpoint_label,
+                    has_malformed_header=parsed.has_malformed_header,
+                )
                 body = _json.dumps({"error": "unauthorized"})
                 await _write_response(
                     writer,
@@ -605,18 +791,23 @@ class WorkgroupHealthServer:
             elif method not in ("GET", "HEAD"):
                 await _write_response(writer, 404, b"Not Found", include_body=body_wanted)
                 status_code = 404
-            elif endpoint == "/live":
+            elif path == "/live":
                 status_code = await self._handle_live(writer, include_body=body_wanted)
-            elif endpoint == "/ready":
+            elif path == "/ready":
                 status_code = await self._handle_ready(writer, include_body=body_wanted)
             else:
                 await _write_response(writer, 404, b"Not Found", include_body=body_wanted)
                 status_code = 404
         except (TimeoutError, ValueError, ConnectionError):
             pass
-        except (
-            Exception
-        ):  # Why: catch-all guard writes best-effort HTTP 500; writer may already be closed.
+        # Catch-all guard logs unexpected listener failures without headers/tokens
+        # and attempts a best-effort HTTP 500; the writer may already be closed.
+        except Exception as exc:
+            logger.error(
+                "workgroup-health-request-error",
+                endpoint=endpoint_label,
+                error_type=type(exc).__name__,
+            )
             with contextlib.suppress(Exception):
                 body = _json.dumps({"error": "internal"})
                 await _write_response(
@@ -637,7 +828,7 @@ class WorkgroupHealthServer:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.debug(
             "workgroup-health-request",
-            endpoint=endpoint,
+            endpoint=endpoint_label,
             status_code=status_code,
             response_time_ms=elapsed_ms,
         )
@@ -648,15 +839,21 @@ class WorkgroupHealthServer:
         *,
         include_body: bool = True,
     ) -> int:
-        loop_ok, _msg = await _check_live()
+        loop_ok, loop_msg = await _check_live()
         all_gave_up = bool(self._children) and all(
             child.gave_up for child in self._children.values()
         )
         if loop_ok and not all_gave_up:
+            self._record_live_transition(healthy=True, reason=None)
             body = _json.dumps({"status": "ok"})
             await _write_response(writer, 200, b"OK", body=body, include_body=include_body)
             return 200
-        body = _json.dumps({"status": "unhealthy"})
+        live_reason = loop_msg if not loop_ok else "all_workers_permanently_failed"
+        self._record_live_transition(healthy=False, reason=live_reason)
+        payload: dict[str, object] = {"status": "unhealthy"}
+        if not loop_ok:
+            payload["reason"] = loop_msg
+        body = _json.dumps(payload)
         await _write_response(
             writer,
             503,
@@ -673,6 +870,7 @@ class WorkgroupHealthServer:
         include_body: bool = True,
     ) -> int:
         snapshot = await self._evaluate_ready()
+        self._record_ready_transition(snapshot)
         body = snapshot.to_json_bytes()
         status_code = 200 if snapshot.ready else 503
         reason = b"OK" if status_code == 200 else b"Service Unavailable"

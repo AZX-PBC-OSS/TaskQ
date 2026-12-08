@@ -568,3 +568,154 @@ def test_worker_cli_configures_exporters_before_worker_main(
     result = CliRunner().invoke(app, ["worker", "--actors", "tests.test_cli_worker:_REGISTRY"])
     assert result.exit_code == 1
     assert "no_such_exporter" in plain_cli_output(result.output)
+
+
+# ── Prometheus pull neutralization ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("initial", "strip_exporter", "expected"),
+    [
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            True,
+            {},
+            id="prometheus-only-without-otlp-endpoint",
+        ),
+        pytest.param(
+            {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+            },
+            True,
+            {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+                "OTEL_METRICS_EXPORTER": "none",
+            },
+            id="prometheus-only-with-otlp-endpoint-sets-none",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "otlp, prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            True,
+            {"OTEL_METRICS_EXPORTER": "otlp"},
+            id="otlp-and-prometheus-preserves-otlp",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "Prometheus, console",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+            },
+            True,
+            {"OTEL_METRICS_EXPORTER": "console"},
+            id="mixed-case-prometheus-preserves-console",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            False,
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            id="port-only-strip-preserves-exporter-and-host",
+        ),
+    ],
+)
+def test_neutralize_prometheus_pull_env_preserves_other_exporters(
+    initial: dict[str, str],
+    strip_exporter: bool,
+    expected: dict[str, str],
+) -> None:
+    """neutralize_prometheus_pull_env strips Prometheus pull vars without disturbing sibling exporters."""
+    env = dict(initial)
+    exporter_mod.neutralize_prometheus_pull_env(env, strip_exporter=strip_exporter)
+    assert env == expected
+
+
+def test_disable_prometheus_pull_prevents_otel_env_prometheus_bind() -> None:
+    """With disable_prometheus_pull=True, OTEL_METRICS_EXPORTER=prometheus binds zero ports."""
+    pytest.importorskip("opentelemetry.exporter.prometheus")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    out = _run_scenario(
+        _PREAMBLE
+        + f"""
+import os, socket
+with structlog.testing.capture_logs() as events:
+    outcome = configure_exporters(
+        Settings(metrics_port={port}, health_host="127.0.0.1"),
+        disable_prometheus_pull=True,
+    )
+report(outcome, events)
+bound = False
+with socket.socket() as check:
+    try:
+        check.connect(("127.0.0.1", {port}))
+        bound = True
+    except OSError:
+        bound = False
+print("PORT_BOUND:" + str(bound))
+print("ENV_RESTORED:" + str(os.environ.get("OTEL_METRICS_EXPORTER")))
+""",
+        env={
+            "OTEL_METRICS_EXPORTER": "prometheus",
+            "OTEL_EXPORTER_PROMETHEUS_PORT": str(port),
+            "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+        },
+    )
+    assert out["OUTCOME"] == "none"
+    assert out["PORT_BOUND"] == "False"
+    assert out["ENV_RESTORED"] == "prometheus"
+
+
+def test_disable_prometheus_pull_preserves_otlp_in_comma_separated_metrics_exporter() -> None:
+    """OTEL_METRICS_EXPORTER=otlp,prometheus with disable_prometheus_pull wires otlp and binds no scrape port."""
+    pytest.importorskip("opentelemetry.exporter.otlp")
+    pytest.importorskip("opentelemetry.exporter.prometheus")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    out = _run_scenario(
+        _PREAMBLE
+        + f"""
+import os, socket, sys
+with structlog.testing.capture_logs() as events:
+    outcome = configure_exporters(Settings(), disable_prometheus_pull=True)
+report(outcome, events)
+bound = False
+with socket.socket() as check:
+    try:
+        check.connect(("127.0.0.1", {port}))
+        bound = True
+    except OSError:
+        bound = False
+print("PORT_BOUND:" + str(bound))
+sys.stdout.flush()
+os._exit(0)
+""",
+        env={
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:1",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_METRICS_EXPORTER": "otlp,prometheus",
+            "OTEL_EXPORTER_PROMETHEUS_PORT": str(port),
+            "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+        },
+    )
+    assert out["OUTCOME"] == "configured"
+    assert out["METRICS"] == "otlp"
+    assert out["PORT_BOUND"] == "False"

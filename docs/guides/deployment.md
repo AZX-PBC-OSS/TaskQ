@@ -806,7 +806,10 @@ register_readiness_check("search_index", search_index_reachable)
 
 Registered checks run on both transports and on `taskq health ready`. They fail closed: a check
 that raises, or that outruns `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`, makes the worker unready and
-its reason appears in the `/ready` body.
+its reason appears in the `/ready` body. Under a workgroup supervisor, the aggregate `/ready`
+probe automatically derives its per-child and overall deadlines from
+`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (plus transport margin), so checks within that timeout
+succeed under a workgroup as well as on standalone workers.
 
 [aca-probes]: https://learn.microsoft.com/en-us/azure/container-apps/health-probes
 [appsvc-health]: https://learn.microsoft.com/en-us/azure/app-service/monitor-instances-health-check

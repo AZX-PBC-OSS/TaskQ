@@ -146,6 +146,7 @@ from taskq.insights import (
     fetch_wait_distribution,
 )
 from taskq.obs import OtelExporterConfigurationError, configure_exporters, setup_logging
+from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
     TaskQSettings,
@@ -615,8 +616,9 @@ def worker(
         False,
         "--no-metrics-tcp",
         help="Disable the worker's standalone Prometheus TCP scrape listener (clears "
-        "metrics_port after loading settings). Overrides TASKQ_METRICS_PORT and .env "
-        "files. Mutually exclusive with --metrics-port.",
+        "metrics_port and neutralizes inherited OTEL_METRICS_EXPORTER=prometheus / "
+        "OTEL_EXPORTER_PROMETHEUS_* while preserving other OTel exporters). "
+        "Overrides TASKQ_METRICS_PORT and .env files. Mutually exclusive with --metrics-port.",
     ),
     metrics_port: int | None = typer.Option(
         None,
@@ -728,14 +730,17 @@ def worker(
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
     # Applied after WorkerSettings.load() (and before configure_exporters /
-    # worker bootstrap) so neither inherited env vars, .env files, nor
-    # DOTENV_OVERRIDE=true can re-enable a colliding child TCP listener.
+    # worker bootstrap) so neither inherited env vars, .env files,
+    # DOTENV_OVERRIDE=true, nor OTel-native Prometheus pull env vars can
+    # re-enable a colliding child TCP listener.
     if no_health_tcp:
         settings.health_port = None
     if no_metrics_tcp:
         settings.metrics_port = None
+        neutralize_prometheus_pull_env(os.environ, strip_exporter=True)
     elif metrics_port is not None:
         settings.metrics_port = metrics_port
+        neutralize_prometheus_pull_env(os.environ, strip_exporter=False)
     connections, pg_provider, redis_provider = _credential_connections(
         settings,
         resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),

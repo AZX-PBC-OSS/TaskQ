@@ -29,7 +29,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, TypedDict, cast
 
 import structlog
 
@@ -434,6 +434,12 @@ _HTTP_TOKEN_BYTES: Final[frozenset[int]] = frozenset(
 _DEFAULT_UNIX_PROBE_MAX_RESPONSE_BYTES: Final[int] = 64 * 1024
 """Upper bound on a child Unix health response (status line + headers + body)."""
 
+_MAX_UNIX_PROBE_REASONS: Final[int] = 8
+"""Maximum number of readiness failure reasons extracted from a child JSON body."""
+
+_MAX_UNIX_PROBE_REASON_LEN: Final[int] = 200
+"""Maximum character length per extracted readiness failure reason."""
+
 
 def _is_valid_http_header_name(raw_name: bytes) -> bool:
     """Return True when *raw_name* is a non-empty RFC 9110 token."""
@@ -455,18 +461,28 @@ async def read_http_request(
     *,
     total_timeout: float,
     max_bytes: int,
+    allow_lf_terminator: bool = True,
 ) -> ParsedHttpRequest | None:
-    """Read and parse the request line and headers, bounded in time and bytes.
+    """Read and parse the request line and headers, bounded in *time* and *bytes*.
+
+    Shared by both :class:`HealthServer` and :class:`WorkgroupHealthServer`.
+    Why both bounds (and not a per-line timeout alone): a peer sending one valid
+    header line just under a per-line timeout never trips it while holding a
+    connection and server task open indefinitely; ``max_bytes`` covers the mirror
+    case of many tiny lines sent quickly inside the deadline.
 
     Collects all ``Authorization`` header values case-insensitively without
-    coalescing duplicates (so the caller can reject duplicate or malformed
-    authorization headers) and flags any malformed header line (missing colon,
-    obs-fold continuation, or invalid header name such as trailing whitespace
-    before the colon). Returns ``None`` on timeout, disconnect, oversized
-    head, or unparseable request line.
+    coalescing duplicates (so authenticated listeners can reject duplicate or
+    malformed authorization headers) and flags any malformed header line
+    (missing colon, obs-fold continuation, or invalid header name such as
+    trailing whitespace before the colon). When *allow_lf_terminator* is
+    ``False``, only ``\\r\\n`` or EOF terminates the header section (preserving
+    strict CRLF-only framing on the worker listener). Returns ``None`` on
+    timeout, disconnect, oversized head, or unparseable request line.
     """
     auth_values: list[str] = []
     has_malformed_header = False
+    head_terminators = (b"\r\n", b"\n", b"") if allow_lf_terminator else (b"\r\n", b"")
     try:
         async with asyncio.timeout(total_timeout):
             request_line = await reader.readline()
@@ -479,6 +495,7 @@ async def read_http_request(
             if len(parts) < 2:
                 return None
             method = parts[0]
+            # Probe configs may append a query string; route on the path alone.
             path = parts[1].split("?", 1)[0]
 
             while True:
@@ -486,11 +503,11 @@ async def read_http_request(
                 seen += len(line)
                 if seen > max_bytes:
                     return None
-                if line in (b"\r\n", b"\n", b""):
+                if line in head_terminators:
                     break
                 if line.endswith(b"\r\n"):
                     raw_header = line[:-2]
-                elif line.endswith(b"\n"):
+                elif allow_lf_terminator and line.endswith(b"\n"):
                     raw_header = line[:-1]
                 else:
                     return None
@@ -507,6 +524,8 @@ async def read_http_request(
                     # cleanly with 401 without logging or raising.
                     auth_values.append(raw_value.decode("latin-1"))
     except (TimeoutError, ValueError, ConnectionError, OSError):
+        # ValueError: StreamReader.readline() raises it when a single line exceeds
+        # the stream limit — an oversized header by another name.
         return None
     return ParsedHttpRequest(
         method=method,
@@ -531,6 +550,7 @@ class UnixHealthProbeResult:
 
     outcome: UnixProbeOutcome
     status_code: int | None = None
+    reasons: tuple[str, ...] = ()
 
 
 async def probe_unix_health_socket(
@@ -653,6 +673,7 @@ async def probe_unix_health_socket(
                     return UnixHealthProbeResult(outcome="invalid_response")
                 body = b"".join(chunks)
 
+            reasons: tuple[str, ...] = ()
             if content_type is not None and content_type.split(";", 1)[0].strip() == (
                 "application/json"
             ):
@@ -664,10 +685,23 @@ async def probe_unix_health_socket(
                     return UnixHealthProbeResult(outcome="invalid_response")
                 if not isinstance(parsed, dict):
                     return UnixHealthProbeResult(outcome="invalid_response")
+                parsed_dict = cast("dict[object, object]", parsed)
+                raw_reasons: object = parsed_dict.get("reasons")
+                if isinstance(raw_reasons, list):
+                    raw_items = cast("list[object]", raw_reasons)
+                    extracted: list[str] = []
+                    for item in raw_items[:_MAX_UNIX_PROBE_REASONS]:
+                        if isinstance(item, str) and item:
+                            extracted.append(item[:_MAX_UNIX_PROBE_REASON_LEN])
+                    reasons = tuple(extracted)
 
             if status_code == 200:
                 return UnixHealthProbeResult(outcome="ready", status_code=200)
-            return UnixHealthProbeResult(outcome="not_ready", status_code=status_code)
+            return UnixHealthProbeResult(
+                outcome="not_ready",
+                status_code=status_code,
+                reasons=reasons,
+            )
     except TimeoutError:
         return UnixHealthProbeResult(outcome="probe_timeout")
     finally:
@@ -678,46 +712,6 @@ async def probe_unix_health_socket(
             # task cancellation propagates cleanly after closing the socket.
             with contextlib.suppress(OSError, TimeoutError):
                 await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
-
-
-async def _read_request_head(
-    reader: asyncio.StreamReader,
-    *,
-    total_timeout: float,
-    max_bytes: int,
-) -> bytes | None:
-    """Read the request line and drain the headers, bounded in *time* and in *bytes*.
-
-    Returns the request line, or ``None`` for a malformed, oversized or too-slow request (the
-    caller then closes without answering, there is nothing honest to say).
-
-    Why both bounds, and why not a per-line timeout alone: a peer that sends one *valid* header
-    line just under a per-line timeout never trips it, while holding the connection, and its
-    server task, open indefinitely. The TCP listener is reachable from the pod network in a way
-    the Unix socket is not, so an unauthenticated peer must not be able to exhaust accept
-    capacity or file descriptors that way. ``max_bytes`` covers the mirror case: many tiny lines
-    sent fast enough to stay inside the deadline. Both are settings
-    (``health_request_timeout``, ``health_max_header_bytes``), not fixed constants, because the
-    right values track the orchestrator's own probe ``timeoutSeconds``.
-    """
-    try:
-        async with asyncio.timeout(total_timeout):
-            request_line = await reader.readline()
-            if not request_line:
-                return None
-            seen = len(request_line)
-            while True:
-                if seen > max_bytes:
-                    return None
-                line = await reader.readline()
-                seen += len(line)
-                if line in (b"\r\n", b""):
-                    break
-    except (TimeoutError, ValueError, ConnectionError, OSError):
-        # ValueError: StreamReader.readline() raises it when a single line exceeds the stream
-        # limit, an oversized header by another name.
-        return None
-    return request_line
 
 
 class HealthTcpBindError(RuntimeError):
@@ -741,7 +735,8 @@ class HealthTcpBindError(RuntimeError):
             f"health TCP listener could not bind {host}:{port} ({cause}); "
             "the deployment's probes target this port, so refusing to start "
             "is the honest outcome, free the port or change "
-            "TASKQ_HEALTH_PORT / TASKQ_HEALTH_HOST"
+            "TASKQ_HEALTH_PORT / TASKQ_HEALTH_HOST (or [supervisor].health_port / "
+            "[supervisor].health_host for a workgroup)"
         )
 
 
@@ -979,20 +974,17 @@ class HealthServer:
         deps = self._deps
         assert deps is not None
         try:
-            request_line = await _read_request_head(
+            parsed = await read_http_request(
                 reader,
                 total_timeout=deps.settings.health_request_timeout,
                 max_bytes=deps.settings.health_max_header_bytes,
+                allow_lf_terminator=False,
             )
-            if request_line is None:
+            if parsed is None:
                 return
 
-            parts = request_line.decode("ascii", errors="replace").split()
-            if len(parts) < 2:
-                return
-            method, target = parts[0], parts[1]
-            # Probe configs may append a query string; route on the path alone.
-            path = target.split("?", 1)[0]
+            method = parsed.method
+            path = parsed.path
             endpoint = path
             body_wanted = method != "HEAD"
 

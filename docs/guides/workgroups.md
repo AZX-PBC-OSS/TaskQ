@@ -178,13 +178,13 @@ In a workgroup, TCP health port ownership belongs **exclusively to the superviso
 - Each child worker always receives `--no-health-tcp` and binds only its per-generation Unix health socket (`--health-socket-path`). Even when `TASKQ_HEALTH_PORT` is present in the environment or a `.env` file (including with `DOTENV_OVERRIDE=true`), children never bind a TCP health listener and never collide with each other.
 - When `[supervisor].health_port` or `TASKQ_HEALTH_PORT` is configured (and `TASKQ_HEALTH_ENABLED` is `true`, the default), the supervisor binds one TCP HTTP listener on `[supervisor].health_host` / `TASKQ_HEALTH_HOST` serving `GET` and `HEAD` on `/live` and `/ready` (never `/tasks` or `/metrics`).
 - When `TASKQ_HEALTH_ENABLED=false`, the supervisor skips both token-policy enforcement and TCP listener binding.
-- If the supervisor's TCP port cannot be bound, startup fails closed with `HealthTcpBindError` before spawning any children.
+- When binding succeeds, the supervisor logs `workgroup-health-http-server-started` with `host` and `bound_port` (resolving an ephemeral `health_port = 0` to the OS-assigned port). If the supervisor's TCP port cannot be bound, startup logs `workgroup-health-http-bind-failed` (`ERROR`) and fails closed with `HealthTcpBindError` before spawning any children.
 
 ### Aggregate `/live` and `/ready` semantics
 
-- `GET` / `HEAD /live`: returns `200` (`{"status":"ok"}`) when the supervisor's event loop is responsive and at least one worker has not exhausted its restart burst budget; returns `503` (`{"status":"unhealthy"}`) if the event loop is unresponsive or every configured worker has latched `gave_up`. Remains responsive during graceful shutdown while children drain.
-- `GET` / `HEAD /ready`: returns `200` only when the supervisor is not shutting down, its event loop is responsive, every configured worker has a live current-generation process, and every worker's current-generation Unix health socket answers HTTP `200` on `/ready`. Otherwise returns `503` with a structured per-worker status using stable reason codes (`starting`, `socket_unreachable`, `probe_timeout`, `not_ready`, `invalid_response`, `restarting`, `permanently_failed`, `shutting_down`). On `SIGTERM` / `SIGINT`, `/ready` immediately returns `503` (`shutting_down`) without starting new child probes.
-- Concurrent `/ready` requests share a single in-flight aggregate probe across children (bounded by an overall deadline and concurrency cap); completed probes are never cached or reused.
+- `GET` / `HEAD /live`: returns `200` (`{"status":"ok"}`) when the supervisor's event loop is responsive and at least one worker has not exhausted its restart burst budget; returns `503` (`{"status":"unhealthy"}`, plus `reason` when the event loop is unresponsive) if the event loop is unresponsive or every configured worker has latched `gave_up`. Remains responsive during graceful shutdown while children drain.
+- `GET` / `HEAD /ready`: returns `200` only when the supervisor is not shutting down, its event loop is responsive, every configured worker has a live current-generation process, and every worker's current-generation Unix health socket answers HTTP `200` on `/ready`. Otherwise returns `503` with a structured per-worker status using stable reason codes (`starting`, `socket_unreachable`, `probe_timeout`, `not_ready`, `invalid_response`, `restarting`, `permanently_failed`, `shutting_down`), carrying bounded child `details` when a child returns `503` with readiness reasons. On `SIGTERM` / `SIGINT`, `/ready` immediately returns `503` (`shutting_down`) without starting new child probes.
+- Concurrent `/ready` requests share a single in-flight aggregate probe across children (bounded by a concurrency cap and a probe budget derived from `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`: per-child timeout = `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 0.5s`, overall aggregate deadline = per-child + `1.0s`, i.e. `5.5s` / `6.5s` at the default `5.0s` readiness-check timeout). Set your orchestrator probe `timeoutSeconds` above the aggregate deadline (for example `timeoutSeconds: 8` at defaults). Completed probes are never cached or reused.
 
 ### Authentication on the supervisor TCP health listener
 
@@ -196,6 +196,8 @@ The supervisor TCP health listener follows the same fail-closed bearer-token pol
 
 #### Kubernetes authenticated probe example
 
+Kubernetes does **not** expand `$(VAR)` environment-variable references inside `httpGet.httpHeaders[].value` (that syntax applies only to container `command` and `args`). Render the header value at deploy time from your secret store (for example via Helm, Kustomize, or ExternalSecrets) and set `timeoutSeconds` above the derived aggregate probe budget (`6.5s` at the default `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT=5.0`):
+
 ```yaml
 livenessProbe:
   httpGet:
@@ -203,14 +205,16 @@ livenessProbe:
     port: 8600
     httpHeaders:
       - name: Authorization
-        value: "Bearer $(TASKQ_HEALTH_TOKEN)"
+        value: "Bearer <rendered-health-token-from-secret>"
+  timeoutSeconds: 5
 readinessProbe:
   httpGet:
     path: /ready
     port: 8600
     httpHeaders:
       - name: Authorization
-        value: "Bearer $(TASKQ_HEALTH_TOKEN)"
+        value: "Bearer <rendered-health-token-from-secret>"
+  timeoutSeconds: 8
 ```
 
 #### Azure Container Apps authenticated probe example
@@ -224,6 +228,7 @@ probes:
       httpHeaders:
         - name: Authorization
           value: "Bearer <health-token-from-secret>"
+    timeoutSeconds: 5
   - type: Readiness
     httpGet:
       path: /ready
@@ -231,13 +236,14 @@ probes:
       httpHeaders:
         - name: Authorization
           value: "Bearer <health-token-from-secret>"
+    timeoutSeconds: 8
 ```
 
 If your platform probe configuration cannot attach custom headers and your network boundary restricts access to the container port, explicitly set `TASKQ_HEALTH_REQUIRE_TOKEN=false`.
 
 ### Prometheus metrics in workgroups
 
-The supervisor does **not** aggregate `/metrics` across children, and ambient `TASKQ_METRICS_PORT` from the supervisor environment is never forwarded to child workers (the supervisor emits one `workgroup-metrics-port-ignored` warning at startup and passes `--no-metrics-tcp` to children without an explicit port).
+The supervisor does **not** aggregate `/metrics` across children. Ambient `TASKQ_METRICS_PORT` from the supervisor environment is never forwarded to child workers (when at least one worker omits an explicit `[[workers]].metrics_port`, the supervisor emits one `workgroup-metrics-port-ignored` warning at startup and passes `--no-metrics-tcp` to those children). For children without an explicit `[[workers]].metrics_port`, the supervisor and `--no-metrics-tcp` also neutralize inherited OTel Prometheus pull variables (`OTEL_METRICS_EXPORTER=prometheus`, `OTEL_EXPORTER_PROMETHEUS_PORT`, and `OTEL_EXPORTER_PROMETHEUS_HOST`) while preserving non-prometheus OTel exporters such as `otlp` or `console` in comma-separated lists. For children with an explicit `[[workers]].metrics_port`, inherited `OTEL_EXPORTER_PROMETHEUS_PORT` is stripped so it cannot override or collide with the configured per-worker port.
 
 To export worker metrics from a workgroup:
 

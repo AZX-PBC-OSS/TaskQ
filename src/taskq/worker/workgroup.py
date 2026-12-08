@@ -82,6 +82,7 @@ from taskq.constants import (
     require_schema,
 )
 from taskq.obs import get_logger
+from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.queue_capacity import QueueCapacityPolicy, validate_queue_int_mapping
 from taskq.worker._supervisor_health_pool import (
     SupervisorHealthPool,
@@ -91,6 +92,8 @@ from taskq.worker._workgroup_health import (
     ResolvedSupervisorHealthConfig,
     WorkgroupHealthServer,
     resolve_supervisor_health_config,
+    validate_optional_port,
+    validate_worker_metrics_ports,
 )
 
 if TYPE_CHECKING:
@@ -529,23 +532,6 @@ def _optional_str(cfg: dict[str, Any], key: str, fallback: str | None) -> str | 
     return val
 
 
-def _validate_optional_port(
-    val: object,
-    *,
-    min_port: int,
-    max_port: int = 65535,
-    where: str,
-) -> int | None:
-    """Validate an optional TCP port as a strict non-bool int in ``[min_port, max_port]``."""
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{where} must be an integer, got {val!r}")
-    if not (min_port <= val <= max_port):
-        raise ValueError(f"{where} must be between {min_port} and {max_port}, got {val}")
-    return val
-
-
 def _optional_port(
     cfg: dict[str, Any],
     key: str,
@@ -557,7 +543,7 @@ def _optional_port(
     """Extract an optional strict non-bool integer TCP port from *cfg*."""
     if key not in cfg:
         return None
-    return _validate_optional_port(
+    return validate_optional_port(
         cfg[key],
         min_port=min_port,
         max_port=max_port,
@@ -815,7 +801,7 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         scfg.health_pg_credential_provider,
         where="supervisor.health_pg_credential_provider",
     )
-    _validate_optional_port(
+    validate_optional_port(
         scfg.health_port,
         min_port=0,
         max_port=65535,
@@ -826,7 +812,11 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
             f"supervisor.health_host must be a non-empty string, got {scfg.health_host!r}"
         )
 
-    seen_metrics_ports: dict[int, str] = {}
+    validate_worker_metrics_ports(
+        {w.name: w.metrics_port for w in cfg.workers},
+        supervisor_health_port=scfg.health_port,
+        supervisor_port_label="supervisor.health_port",
+    )
     for w in cfg.workers:
         if len(w.name) > _MAX_WORKER_NAME_LEN:
             raise ValueError(
@@ -847,29 +837,6 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         _reject_unusable_provider_ref(
             w.redis_credential_provider, where=f"worker[{w.name!r}].redis_credential_provider"
         )
-        metrics_port = _validate_optional_port(
-            w.metrics_port,
-            min_port=1,
-            max_port=65535,
-            where=f"worker[{w.name!r}].metrics_port",
-        )
-        if metrics_port is not None:
-            existing_owner = seen_metrics_ports.get(metrics_port)
-            if existing_owner is not None:
-                raise ValueError(
-                    f"duplicate worker metrics_port {metrics_port}: configured on both "
-                    f"worker[{existing_owner!r}] and worker[{w.name!r}]"
-                )
-            seen_metrics_ports[metrics_port] = w.name
-            if (
-                scfg.health_port is not None
-                and scfg.health_port != 0
-                and (metrics_port == scfg.health_port)
-            ):
-                raise ValueError(
-                    f"worker[{w.name!r}].metrics_port ({metrics_port}) collides with "
-                    f"supervisor.health_port ({scfg.health_port})"
-                )
         if w.poll_interval <= 0:
             raise ValueError(f"worker[{w.name!r}].poll_interval must be > 0, got {w.poll_interval}")
         if w.max_concurrency <= 0:
@@ -1095,11 +1062,16 @@ async def _spawn_child(
     ]
 
     # Belt-and-suspenders alongside post-load CLI overrides (--no-health-tcp and
-    # --metrics-port / --no-metrics-tcp): strip ambient port env vars so child
-    # processes never inherit colliding TCP ports from the supervisor.
+    # --metrics-port / --no-metrics-tcp): strip ambient TaskQ and OTel Prometheus
+    # pull-reader port env vars so child processes never inherit colliding TCP
+    # ports from the supervisor, while preserving non-prometheus OTel exporters.
     child_env = os.environ.copy()
     child_env.pop("TASKQ_HEALTH_PORT", None)
     child_env.pop("TASKQ_METRICS_PORT", None)
+    neutralize_prometheus_pull_env(
+        child_env,
+        strip_exporter=child.spec.metrics_port is None,
+    )
 
     logger.info(
         "workgroup.spawn",
@@ -1488,6 +1460,7 @@ _SUPERVISOR_HEALTH_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
     "health_require_token",
     "health_request_timeout",
     "health_max_header_bytes",
+    "health_readiness_check_timeout",
     "metrics_port",
 )
 """The ``WorkerSettings`` fields the supervisor resolves once at startup/validate.
@@ -1501,10 +1474,8 @@ the health pool's own DSN/TLS validation.
 
 @dataclass(frozen=True, slots=True)
 class ResolvedWorkgroupRuntime:
-    """Resolved workgroup configuration and validated supervisor health settings."""
+    """Validated supervisor health configuration and startup runtime inputs."""
 
-    config: WorkgroupConfig
-    settings: WorkerSettings
     health_config: ResolvedSupervisorHealthConfig
     ignored_ambient_metrics_port: int | None
 
@@ -1518,20 +1489,6 @@ def resolve_workgroup_runtime(config: WorkgroupConfig) -> ResolvedWorkgroupRunti
     """
     from taskq.settings import WorkerSettings
 
-    _validate_optional_port(
-        config.supervisor.health_port,
-        min_port=0,
-        max_port=65535,
-        where="supervisor.health_port",
-    )
-    for w in config.workers:
-        _validate_optional_port(
-            w.metrics_port,
-            min_port=1,
-            max_port=65535,
-            where=f"worker[{w.name!r}].metrics_port",
-        )
-
     settings = WorkerSettings.load_with_overrides(
         {},
         field_names=_SUPERVISOR_HEALTH_SETTINGS_FIELDS,
@@ -1543,8 +1500,6 @@ def resolve_workgroup_runtime(config: WorkgroupConfig) -> ResolvedWorkgroupRunti
         settings=settings,
     )
     return ResolvedWorkgroupRuntime(
-        config=config,
-        settings=settings,
         health_config=health_config,
         ignored_ambient_metrics_port=settings.metrics_port,
     )
@@ -1575,10 +1530,12 @@ async def run_forever(config_path: Path) -> None:
     health_config = runtime.health_config
     wg_instance = new_uuid()
 
-    if runtime.ignored_ambient_metrics_port is not None:
+    workers_without_metrics_port = [w.name for w in config.workers if w.metrics_port is None]
+    if runtime.ignored_ambient_metrics_port is not None and workers_without_metrics_port:
         logger.warning(
             "workgroup-metrics-port-ignored",
             port=runtime.ignored_ambient_metrics_port,
+            workers_without_metrics_port=workers_without_metrics_port,
             note=(
                 "TASKQ_METRICS_PORT from the supervisor environment is ignored and "
                 "never forwarded to workgroup children because multiple workers "
