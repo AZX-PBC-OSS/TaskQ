@@ -88,7 +88,9 @@ class _ParkOnRegisterRegistry(ActiveJobRegistry):
         *,
         workflow_claim: bool = False,
         operator_record_claim: bool = True,
+        routing_queue: str | None = None,
     ) -> "_ActiveJob":
+        del routing_queue
         await asyncio.Event().wait()
         raise AssertionError("unreachable: the park is cancelled, never set")
 

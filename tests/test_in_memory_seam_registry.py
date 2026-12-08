@@ -76,6 +76,11 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
         "test_dispatch_batch_rows_do_not_alias_storage",
         True,
     ),
+    "dispatch_budgeted": (
+        "tests.test_in_memory_read_isolation",
+        "test_dispatch_budgeted_rows_do_not_alias_storage",
+        True,
+    ),
     "get_archived": (
         "tests.test_in_memory_read_isolation",
         "test_get_archived_row_does_not_alias_storage",

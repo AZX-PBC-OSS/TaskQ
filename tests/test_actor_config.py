@@ -88,7 +88,15 @@ def test_actor_config_max_pending_int_round_trips() -> None:
     assert cfg.max_pending == 10
 
 
-def test_actor_config_max_pending_default_is_none() -> None:
-    """ActorConfig without max_pending defaults to None."""
+def test_actor_config_max_pending_default_is_unset() -> None:
+    """ActorConfig without max_pending defaults to UNSET (distinct from explicit None)."""
+    from taskq.actor_config import UNSET
+
     cfg = ActorConfig(actor="a", max_concurrent=None, queue="q")
+    assert cfg.max_pending is UNSET
+
+
+def test_actor_config_max_pending_explicit_none_round_trips() -> None:
+    """ActorConfig(max_pending=None, ...) distinguishes explicit clear from UNSET."""
+    cfg = ActorConfig(actor="a", max_concurrent=None, queue="q", max_pending=None)
     assert cfg.max_pending is None

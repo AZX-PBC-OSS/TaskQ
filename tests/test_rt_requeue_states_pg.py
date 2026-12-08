@@ -544,6 +544,7 @@ class _GatedRegisterRegistry(ActiveJobRegistry):
         *,
         workflow_claim: bool = False,
         operator_record_claim: bool = True,
+        routing_queue: str | None = None,
     ) -> _ActiveJob:
         await self.gate.wait()
         return await super().register(
@@ -552,6 +553,7 @@ class _GatedRegisterRegistry(ActiveJobRegistry):
             ctx,
             workflow_claim=workflow_claim,
             operator_record_claim=operator_record_claim,
+            routing_queue=routing_queue,
         )
 
 
