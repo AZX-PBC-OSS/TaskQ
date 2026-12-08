@@ -59,6 +59,7 @@ from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import parse_rowcount
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
+    CheckoutPool,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
     _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the annotation seam for the retry wrapper's op parameter.
     _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the shared dead-on-acquire retry; a local copy would drift.
@@ -361,7 +362,7 @@ async def _redrive_locked(
 
 
 async def _redrive_dead_letter(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     dead_letter_id: UUID,
     *,
@@ -462,7 +463,7 @@ async def _one_redrive_batch(
 
 
 async def _redrive_dead_letters(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     filters: DeadLetterFilter,
     *,
@@ -571,7 +572,7 @@ async def _one_discard_batch(
 
 
 async def _discard_dead_letters(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     target: DeadLetterFilter | Sequence[UUID],
     *,
@@ -633,7 +634,7 @@ async def _discard_dead_letters(
 
 
 async def _run_batch_with_retry[T](
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     operation: str,
     op: Callable[[_RetryGuard], Awaitable[T]],

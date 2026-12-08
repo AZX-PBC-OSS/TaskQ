@@ -28,7 +28,7 @@ import re
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import httpx
 import pytest
@@ -36,8 +36,10 @@ import structlog
 import structlog.types
 
 if TYPE_CHECKING:
+    import asyncpg
     from fastapi import FastAPI
 
+    from taskq.backend.postgres import PostgresBackend
     from taskq.web.admin import AdminBundle
 
 from . import StubBackend as _StubBackend
@@ -228,6 +230,77 @@ class UnreachablePgPool:
 
     def acquire(self, **kwargs: object) -> _Connection:
         return self._Connection()
+
+
+class AlwaysExhaustedPool:
+    """A pool double whose every checkout times out and records the bound."""
+
+    def __init__(self, *, size: int = 4) -> None:
+        self._size = size
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> NoReturn:
+        self.timeouts.append(timeout)
+        raise TimeoutError("simulated pool exhaustion")
+
+    def get_size(self) -> int:
+        return self._size
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+class FailAfterNCheckoutsPool:
+    """Delegates checkouts ``1..fail_on-1`` to *inner* and times out from *fail_on* onward."""
+
+    def __init__(self, inner: asyncpg.Pool, *, fail_on: int) -> None:
+        self._inner = inner
+        self._fail_on = fail_on
+        self.calls = 0
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.calls += 1
+        self.timeouts.append(timeout)
+        if self.calls >= self._fail_on:
+            raise TimeoutError("simulated pool exhaustion")
+        return self._inner.acquire(timeout=timeout)
+
+    def release(self, conn: Any, **kwargs: Any) -> Any:
+        return self._inner.release(conn, **kwargs)
+
+    def get_size(self) -> int:
+        return self._inner.get_size()
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+def postgres_backend_for_pool(pool: Any, schema: str) -> PostgresBackend:
+    """Build a real ``PostgresBackend`` backed by *pool* on *schema* using ``WorkerDeps``."""
+    from datetime import timedelta
+
+    from taskq.backend.clock import SystemClock
+    from taskq.backend.postgres import PostgresBackend
+    from taskq.settings import WorkerSettings
+    from taskq.worker.deps import WorkerDeps
+
+    settings = WorkerSettings.load(read_dotfiles=False)
+    settings.schema_name = schema
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,
+        heartbeat_pool=pool,
+        worker_pool=pool,
+        notify_conn=None,
+        leader_conn=None,
+    )
+    return PostgresBackend(
+        deps=deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=60),
+    )
 
 
 @asynccontextmanager

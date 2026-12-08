@@ -58,6 +58,7 @@ from taskq.workflows.api._ctx_wait import HoldMintFencedError
 from taskq.workflows.api._runner_errors import WorkflowRunError
 
 if TYPE_CHECKING:
+    from taskq.connections import CheckoutPool
     from taskq.workflows._sql import WorkflowSql
 
 __all__ = [
@@ -948,7 +949,7 @@ SELECT metadata->>'workflow' FROM {schema}.jobs WHERE id = $1
 
 
 async def _boundary_verdict(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     hold_id: JobId,
@@ -1040,7 +1041,7 @@ async def _boundary_verdict(
 
 
 async def deliver_payload(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     workflow_id: JobId,
@@ -1517,7 +1518,7 @@ class HitlClient:
 
     def __init__(
         self,
-        pool: asyncpg.Pool,
+        pool: CheckoutPool,
         schema: str,
         redact: Any = None,
     ) -> None:

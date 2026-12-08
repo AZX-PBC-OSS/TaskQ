@@ -34,7 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 from time import monotonic
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import asyncpg
 import structlog
@@ -70,6 +70,9 @@ from taskq.workflows._types import (
     _jsonb,
     _row_metadata,
 )
+
+if TYPE_CHECKING:
+    from taskq.connections import CheckoutPool
 
 __all__ = [
     "NODELESS_ROOT_REAP_GRACE_S",
@@ -443,7 +446,7 @@ def _warn_outbox_root_missing(rows: list[asyncpg.Record], *, fresh: bool = False
 
 
 async def _drain_outbox_once(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -610,7 +613,7 @@ async def _drain_outbox_once(
 
 
 async def drain_outbox(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,

@@ -1515,7 +1515,7 @@ def register_actions(router: APIRouter) -> None:
                 )
             raise HTTPException(status_code=400, detail="the hold id is not a valid id") from None
 
-        client = HitlClient(pool.pool, schema=schema)
+        client = HitlClient(pool, schema=schema)
         hold = await client.get(canonical_hold_id)
         if hold is None or hold.run_id != str(run_id):
             raise HTTPException(status_code=404, detail="Hold not found on this run")
@@ -1637,7 +1637,7 @@ def register_actions(router: APIRouter) -> None:
                 )
             raise HTTPException(status_code=400, detail="the hold id is not a valid id") from None
 
-        client = HitlClient(pool.pool, schema=schema)
+        client = HitlClient(pool, schema=schema)
         hold = await client.get(canonical_hold_id)
         if hold is None or hold.run_id != str(run_id):
             raise HTTPException(status_code=404, detail="Hold not found on this run")
@@ -1715,7 +1715,7 @@ def register_actions(router: APIRouter) -> None:
             )
             raise HTTPException(status_code=422, detail=str(exc)) from None
 
-        client = HitlClient(pool.pool, schema=schema)
+        client = HitlClient(pool, schema=schema)
         held = [h for h in await client.list(str(run_id)) if h.node_key == node_key]
         if not held:
             raise HTTPException(
@@ -1766,7 +1766,7 @@ def register_actions(router: APIRouter) -> None:
         raw_reason = form.get("reason")
         reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
         stopped = await cancel_workflow_run(
-            pool.pool,
+            pool,
             schema=schema,
             flow_id=JobId(run_id),
             reason=reason,
@@ -1843,7 +1843,7 @@ def register_actions(router: APIRouter) -> None:
         reason = await _form_reason(request)
         try:
             reopened = await retry_workflow_node(
-                pool.pool,
+                pool,
                 schema=schema,
                 flow_id=JobId(run_id),
                 node_key=node_key,
@@ -1970,7 +1970,7 @@ def register_actions(router: APIRouter) -> None:
         try:
             for key in failed_keys:
                 rows = await retry_workflow_node(
-                    pool.pool,
+                    pool,
                     schema=schema,
                     flow_id=JobId(run_id),
                     node_key=key,

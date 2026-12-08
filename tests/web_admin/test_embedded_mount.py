@@ -39,6 +39,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from taskq import TaskQ
 from taskq._fire_policy import ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
+from taskq.backend.postgres import PostgresMutationView
 from taskq.dlq import DeadLetterEntry
 from taskq.settings import TaskQSettings
 from taskq.web.admin import (
@@ -61,6 +62,7 @@ from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  #
 )
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
     AdminPoolUnavailableError,
+    resolve_live_backend,
 )
 from taskq.web.progress import create_router as create_progress_router
 
@@ -759,7 +761,8 @@ async def test_client_wiring_serves_from_the_live_client_resources() -> None:
         assert app.state.taskq_backend is None
         assert app.state.taskq_redis_client is None
         assert get_pg_pool(_request_for(app)) is tq.pg_pool
-        assert get_backend(_request_for(app)) is tq.backend
+        assert resolve_live_backend(app.state) is tq.backend
+        assert isinstance(get_backend(_request_for(app)), PostgresMutationView)
         assert get_redis_client(_request_for(app)) is redis_probe
 
         async with httpx.AsyncClient(

@@ -28,7 +28,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import Backend, JobRow
+from taskq.backend._protocol import JobRow
 from taskq.dlq import (
     DEAD_LETTER_OWNER_KINDS,
     DEAD_LETTER_REASONS,
@@ -69,7 +69,7 @@ from taskq.web.admin._factory import (
     require_dlq_redrive_enabled,
     validate_csrf,
 )
-from taskq.web.admin._pool_backend import AdminReadBackend
+from taskq.web.admin._pool_backend import AdminMutationBackend, AdminReadBackend
 
 logger = structlog.get_logger("taskq.web.admin.dead_letters")
 
@@ -175,6 +175,7 @@ class _ListView:
     entries: list[DeadLetterEntry]
     next_page_url: str | None
     installed: bool
+    refresh_unavailable: bool = False
 
 
 # ── input narrowing ────────────────────────────────────────────────────
@@ -386,6 +387,39 @@ async def _read_list(
     return _ListView(entries=page.entries, next_page_url=next_page_url, installed=True)
 
 
+async def _read_list_post_commit(
+    backend: AdminReadBackend,
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    base_path: str,
+    action: Literal["redrive", "discard"],
+) -> _ListView:
+    """Re-read the list after a committed bulk mutation, degrading cleanly on 503.
+
+    Once the bulk mutation has committed, a saturated admin read pool must not
+    turn the completed action into a generic 503 failure response. Return a
+    degraded view so the handler renders the exact committed summary alongside
+    a reload prompt.
+    """
+    try:
+        return await _read_list(backend, filters, limit=limit, cursor=None, base_path=base_path)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        logger.warning(
+            "admin-dlq-post-mutation-list-unavailable",
+            action=action,
+            detail=str(exc.detail)[:200],
+        )
+        return _ListView(
+            entries=[],
+            next_page_url=None,
+            installed=True,
+            refresh_unavailable=True,
+        )
+
+
 def _render_list(
     tmpl: Environment,
     *,
@@ -398,7 +432,10 @@ def _render_list(
     csrf_token: str,
     settings: TaskQSettings,
     backend_configured: bool,
+    refresh_list_url: str | None = None,
 ) -> HTMLResponse:
+    if view.refresh_unavailable and not refresh_list_url:
+        raise ValueError("refresh_list_url is required when rendering a degraded dead-letter list")
     realtime_mode, mode_label = realtime_ctx
     html = tmpl.get_template("dead_letters.html").render(
         entries=view.entries,
@@ -409,6 +446,8 @@ def _render_list(
         next_page_url=view.next_page_url,
         dlq_installed=view.installed,
         dlq_not_installed_text=_DLQ_NOT_INSTALLED_TEXT,
+        list_refresh_unavailable=view.refresh_unavailable,
+        refresh_list_url=refresh_list_url,
         dlq_reasons=sorted(DEAD_LETTER_REASONS),
         owner_kinds=sorted(DEAD_LETTER_OWNER_KINDS),
         filter_fields=_FILTER_FIELDS,
@@ -444,7 +483,7 @@ def register(router: APIRouter) -> None:
         limit: str | None = None,
         cursor: str | None = None,
         backend: AdminReadBackend = Depends(get_read_backend),
-        mutation_backend: Backend | None = Depends(get_backend),
+        mutation_backend: AdminMutationBackend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -487,7 +526,7 @@ def register(router: APIRouter) -> None:
     async def dead_letter_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         dead_letter_id: UUID,
         backend: AdminReadBackend = Depends(get_read_backend),
-        mutation_backend: Backend | None = Depends(get_backend),
+        mutation_backend: AdminMutationBackend | None = Depends(get_backend),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         csrf_token: str = Depends(get_csrf_token),
@@ -541,7 +580,7 @@ def register(router: APIRouter) -> None:
         _actions: None = Depends(require_actions_enabled),
         _redrive_gate: None = Depends(require_dlq_redrive_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -591,7 +630,7 @@ def register(router: APIRouter) -> None:
         request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -626,7 +665,8 @@ def register(router: APIRouter) -> None:
         _actions: None = Depends(require_actions_enabled),
         _redrive_gate: None = Depends(require_dlq_redrive_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        read_backend: AdminReadBackend = Depends(get_read_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -658,7 +698,12 @@ def register(router: APIRouter) -> None:
                 log_event="admin-dlq-bulk-redrive-failed",
                 error=exc,
             )
-            raise HTTPException(status_code=503, detail=_bulk_failure_detail("redrive")) from exc
+            headers = dict(exc.headers) if isinstance(exc, HTTPException) and exc.headers else None
+            raise HTTPException(
+                status_code=503,
+                detail=_bulk_failure_detail("redrive"),
+                headers=headers,
+            ) from exc
 
         summary = _redrive_summary(result)
         if summary.redriven:
@@ -679,13 +724,18 @@ def register(router: APIRouter) -> None:
         # The bulk bound is deliberately wider than the browsable page cap.
         # Keep the response's filter controls and cursor links valid for GET.
         page_limit = min(limit, _PAGE_SIZE_MAX)
-        view = await _read_list(
-            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        view = await _read_list_post_commit(
+            read_backend,
+            filters,
+            limit=page_limit,
+            base_path=base_path,
+            action="redrive",
         )
-        # The response renders entered-at ages, and the router-level
-        # dependency skips POST: refresh this app's offset here, before the
-        # render.
-        await refresh_admin_clock_offset(request, pool)
+        if not view.refresh_unavailable:
+            # The response renders entered-at ages, and the router-level
+            # dependency skips POST: refresh this app's offset here, before the
+            # render.
+            await refresh_admin_clock_offset(request, pool)
         return _render_list(
             tmpl,
             view=view,
@@ -697,6 +747,11 @@ def register(router: APIRouter) -> None:
             csrf_token=csrf_token,
             settings=settings,
             backend_configured=True,
+            refresh_list_url=(
+                _list_url(base_path, filters, limit=page_limit)
+                if view.refresh_unavailable
+                else None
+            ),
         )
 
     @router.post("/dead-letters/discard", response_class=HTMLResponse)
@@ -704,7 +759,8 @@ def register(router: APIRouter) -> None:
         request: Request,
         _actions: None = Depends(require_actions_enabled),
         _csrf: None = Depends(validate_csrf),
-        backend: Backend | None = Depends(get_backend),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        read_backend: AdminReadBackend = Depends(get_read_backend),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         base_path: str = Depends(get_base_path),
@@ -739,7 +795,12 @@ def register(router: APIRouter) -> None:
                 log_event="admin-dlq-bulk-discard-failed",
                 error=exc,
             )
-            raise HTTPException(status_code=503, detail=_bulk_failure_detail("discard")) from exc
+            headers = dict(exc.headers) if isinstance(exc, HTTPException) and exc.headers else None
+            raise HTTPException(
+                status_code=503,
+                detail=_bulk_failure_detail("discard"),
+                headers=headers,
+            ) from exc
 
         if result.discarded:
             await _record_bulk_audit(
@@ -753,13 +814,18 @@ def register(router: APIRouter) -> None:
                 detail={"limit": limit, "discarded": result.discarded},
             )
         page_limit = min(limit, _PAGE_SIZE_MAX)
-        view = await _read_list(
-            backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        view = await _read_list_post_commit(
+            read_backend,
+            filters,
+            limit=page_limit,
+            base_path=base_path,
+            action="discard",
         )
-        # The response renders entered-at ages, and the router-level
-        # dependency skips POST: refresh this app's offset here, before the
-        # render.
-        await refresh_admin_clock_offset(request, pool)
+        if not view.refresh_unavailable:
+            # The response renders entered-at ages, and the router-level
+            # dependency skips POST: refresh this app's offset here, before the
+            # render.
+            await refresh_admin_clock_offset(request, pool)
         return _render_list(
             tmpl,
             view=view,
@@ -771,6 +837,11 @@ def register(router: APIRouter) -> None:
             csrf_token=csrf_token,
             settings=settings,
             backend_configured=True,
+            refresh_list_url=(
+                _list_url(base_path, filters, limit=page_limit)
+                if view.refresh_unavailable
+                else None
+            ),
         )
 
 

@@ -26,6 +26,7 @@ from starlette.types import Receive, Scope, Send
 
 from taskq._fire_policy import ActorFirePolicyLike
 from taskq.backend._protocol import Backend
+from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: canonical identifier regex; reusing the shared validation pattern rather than redefining it.
     require_schema,
@@ -45,13 +46,19 @@ from taskq.web.admin._error_handling import (
     HostApplication,
     install_admin_error_handlers,
 )
-from taskq.web.admin._pool_backend import AdminReadBackend, read_backend_over_pool
+from taskq.web.admin._pool_backend import (
+    AdminMutationBackend,
+    AdminReadBackend,
+    read_backend_over_pool,
+)
 from taskq.web.admin._state import (
     admin_pool_ready,
     dedicated_stream_pool,
+    resolve_live_admin_acquire_timeout,
     resolve_live_backend,
     resolve_live_pg_pool,
     resolve_live_redis_client,
+    resolve_live_settings,
     resolve_live_stream_pool,
     resolve_state_attr,
     resolve_state_optional,
@@ -280,18 +287,13 @@ def _is_admin_pool_ready(request: Request) -> bool:
 def get_settings(request: Request) -> TaskQSettings:
     """Dependency: yields the TaskQSettings from ``app.state``.
 
-    Reads ``app.state.taskq_settings`` first so a host application's own
-    ``app.state.settings`` is never clobbered or misread. Falls back to
-    ``app.state.settings`` only when ``taskq_settings`` is absent and the
-    legacy attribute is actually a :class:`TaskQSettings` instance.
+    Delegates to :func:`~taskq.web.admin._state.resolve_live_settings` so
+    direct routes, backend mutations, the bounded read adapter, and the shared
+    SAML replay store share one settings-selection rule.
     """
-    state = request.app.state
-    if hasattr(state, "taskq_settings"):
-        s: TaskQSettings = state.taskq_settings
-        return s
-    legacy: Any = getattr(state, "settings", None)
-    if isinstance(legacy, TaskQSettings):
-        return legacy
+    settings = resolve_live_settings(request.app.state)
+    if settings is not None:
+        return settings
     raise AttributeError(
         "TaskQ admin settings not found on app.state.taskq_settings "
         "(call setup_admin_state(app, bundle) before serving admin requests)"
@@ -428,13 +430,30 @@ def get_realtime_health_cache(request: Request) -> _RedisHealthCache:
     return cache
 
 
-def get_backend(request: Request) -> Backend | None:
-    """Dependency: the Backend this app serves mutations through, if any.
+def get_backend(request: Request) -> AdminMutationBackend | None:
+    """Dependency: the backend this app serves mutations through, if any.
 
     Resolved live: a ``TaskQ`` client brings its own backend (the one the
     trigger app enqueues through), and raw wiring uses the host-supplied one.
+    Concrete :class:`PostgresBackend` instances are wrapped in a narrow
+    :class:`~taskq.backend.postgres.PostgresMutationView` whose every checkout
+    is bounded by ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``; non-PostgreSQL backends
+    (such as :class:`~taskq.testing.InMemoryBackend` or test doubles) pass
+    through verbatim.
     """
-    return resolve_live_backend(request.app.state)
+    state = request.app.state
+    configured = resolve_live_backend(state)
+    if configured is None:
+        return None
+    if isinstance(configured, PostgresBackend):
+        return configured.bounded_mutation_view(
+            lambda p: BoundedPool(
+                p,
+                acquire_timeout=resolve_live_admin_acquire_timeout(state),
+                role="admin-mutation",
+            )
+        )
+    return configured
 
 
 # ``ActorFirePolicyLike`` (the structural fire-policy contract the run-now
@@ -484,40 +503,40 @@ def get_schema(request: Request) -> str:
 def get_read_backend(
     request: Request,
     schema: str = Depends(get_schema),
-    settings: TaskQSettings = Depends(get_settings),
 ) -> AdminReadBackend:
     """Dependency: the read backend this router's read pages read through.
 
-    The host's ``backend=`` when it supplied one (the embedded deployment),
-    otherwise the shared PostgreSQL read adapter over the admin pool. The
-    standalone ``taskq ui serve`` mount configures no Backend -- its mutation
-    routes fail closed with ``503`` -- yet its read pages still have to render
-    the data they describe, so they read through the same read seams the
-    client and CLI use rather than a second query implementation.
+    Non-PostgreSQL backends (such as :class:`~taskq.testing.InMemoryBackend` or
+    custom test doubles) pass through verbatim. Both standalone mounts
+    (``backend=None``) and concrete :class:`PostgresBackend` deployments
+    (``backend=...`` or ``client=...``) route through the shared PostgreSQL
+    read adapter over the live admin pool so every read checkout is bounded by
+    ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``.
 
     The adapter borrows this app's pool and owns nothing, so it is built once
-    and cached on ``app.state.taskq_pool_backend``. It resolves the live admin
-    pool on every checkout rather than capturing it: ``taskq ui serve`` swaps
-    the pool on a credential rotation, and a cached adapter holding the old
-    one would keep reading from a closed pool. A first-request race builds two
-    equivalent adapters and the last writer wins, which is harmless (neither
-    holds a resource).
+    and cached on ``app.state.taskq_pool_backend`` (invalidated whenever
+    ``setup_admin_state`` installs or replaces a bundle). It resolves both the
+    live admin pool and the current ``admin_acquire_timeout`` on every checkout
+    rather than capturing them: credential rotations and settings updates take
+    effect on the next read. A first-request race builds two equivalent
+    adapters and the last writer wins, which is harmless (neither holds a
+    resource).
     """
-    configured: Backend | None = get_backend(request)
-    if configured is not None:
+    state = request.app.state
+    configured = resolve_live_backend(state)
+    if configured is not None and not isinstance(configured, PostgresBackend):
         return configured
     cached: AdminReadBackend | None = resolve_state_optional(
-        request.app.state, "taskq_pool_backend", "pool_backend", None
+        state, "taskq_pool_backend", "pool_backend", None
     )
     if cached is not None:
         return cached
-    app = request.app
     built = read_backend_over_pool(
-        lambda: resolve_live_pg_pool(app.state),
+        lambda: resolve_live_pg_pool(state),
         schema=schema,
-        acquire_timeout=settings.admin_acquire_timeout,
+        acquire_timeout=lambda: resolve_live_admin_acquire_timeout(state),
     )
-    request.app.state.taskq_pool_backend = built
+    state.taskq_pool_backend = built
     return built
 
 
@@ -971,6 +990,26 @@ def _reject_client_resource_conflicts(
         )
 
 
+def _reject_backend_schema_mismatch(
+    backend: Backend | None,
+    schema: str,
+    *,
+    where: str,
+) -> None:
+    """Refuse a concrete :class:`PostgresBackend` targeting a different schema.
+
+    Admin read pages and pool-backed adapters query *schema* while mutations
+    delegate to *backend*; failing fast at construction and readiness prevents
+    reads and writes from silently targeting different schemas.
+    """
+    if isinstance(backend, PostgresBackend) and backend.schema != schema:
+        raise ValueError(
+            f"{where}: the backend's schema {backend.schema!r} does not match "
+            f"the admin schema {schema!r}; pass a matching schema= or build "
+            "the backend against the same schema"
+        )
+
+
 def _warn_if_actor_fire_policies_unwired(bundle: AdminBundle, *, backend_configured: bool) -> None:
     """Disclose backend-mediated run-now fires that lack declared policies."""
     if bundle._actor_fire_policy_warning_emitted:  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the bundle's warning bookkeeping.
@@ -1202,6 +1241,7 @@ def setup_admin_state(
             bound_backend = app.state.taskq_backend
         else:
             bound_backend = bundle.backend
+        _reject_backend_schema_mismatch(bound_backend, bundle.schema, where="setup_admin_state")
         bound_pool = resolved_pool
         bound_redis_client = resolved_redis_client
 
@@ -1264,7 +1304,7 @@ def setup_admin_state(
     app.state.taskq_session_verifier = bundle.session_verifier
     app.state.taskq_workflow_app = bundle.workflow_app
     # The read adapter caches the schema it was built for, so it must not
-    # outlive the wiring that built it; the next read rebuilds it.
+    # outlive the bundle that built it; the next read rebuilds it.
     app.state.taskq_pool_backend = None
     install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
 
@@ -1462,6 +1502,7 @@ def create_router(
         redis_client=redis_client,
         where="create_router",
     )
+    _reject_backend_schema_mismatch(backend, resolved_schema, where="create_router")
 
     normalized_stream_pool = stream_pool
     if (

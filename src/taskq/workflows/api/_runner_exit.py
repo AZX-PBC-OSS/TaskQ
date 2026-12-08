@@ -52,6 +52,7 @@ from taskq.workflows.engine import finalize_node, render_workflow_sql
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from taskq.connections import CheckoutPool
     from taskq.workflows._sql import WorkflowSql
 
 __all__ = ["ExitOps"]
@@ -197,7 +198,7 @@ class ExitOps(_ExitHost):
 
 
 async def _cancel_one_run(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     flow_id: JobId,
@@ -301,7 +302,7 @@ async def _cancel_one_run(
 
 
 async def _notify_cancel_targets(
-    *, schema: str, pool: asyncpg.Pool, targets: Sequence[Any]
+    *, schema: str, pool: CheckoutPool, targets: Sequence[Any]
 ) -> None:
     """Wake the workers holding rows a cancel just left running.
 
@@ -355,7 +356,7 @@ def _notify_targets_from(raw: Any) -> list[dict[str, Any]]:
 
 
 async def cancel_cascade(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     flow_id: JobId,
@@ -406,7 +407,7 @@ async def cancel_cascade(
 
 
 async def cancel_workflow_run(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     flow_id: JobId,
@@ -429,7 +430,7 @@ async def cancel_workflow_run(
 
 
 async def retry_workflow_node(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     *,
     schema: str,
     flow_id: JobId,

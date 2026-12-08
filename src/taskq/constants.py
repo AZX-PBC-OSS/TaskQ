@@ -24,6 +24,7 @@ __all__ = [
     "CANCEL_ORIGIN_PENDING",
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEAD_LETTER_DEPTH_SAMPLE_CAP",
+    "DEFAULT_ADMIN_ACQUIRE_TIMEOUT",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CLAIM_LEASE",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
@@ -460,6 +461,15 @@ forever without one, so an exhausted pool would park the leader's sole
 recovery owner of a cancelled workflow claim with no timeout, metric, or
 warning. Named here so the setting's default and those fallbacks cannot
 drift apart.
+"""
+
+DEFAULT_ADMIN_ACQUIRE_TIMEOUT: Final[float] = 5.0
+"""Default timeout (seconds) for admin UI, progress, and SAML pool checkouts.
+
+The effective value is ``TaskQSettings.admin_acquire_timeout``
+(``TASKQ_ADMIN_ACQUIRE_TIMEOUT``); this constant is that setting's default and
+the finite fallback used when no settings object is bound on ``app.state``
+(for example, a direct or hand-wired SAML replay store).
 """
 
 DEFAULT_PRUNE_BATCH_SIZE: Final[int] = 10000

@@ -56,6 +56,7 @@ from taskq.workflows._types import (  # pyright: ignore[reportPrivateUsage]
 )
 
 if TYPE_CHECKING:
+    from taskq.connections import CheckoutPool
     from taskq.workflows._sql import WorkflowSql
     from taskq.workflows.api._app import CompiledWorkflow
 
@@ -652,7 +653,7 @@ async def settle_terminal_hooks(
 
 
 async def deliver_settled_terminal_intents(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
     timeout: float | None = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,  # noqa: ASYNC109  # Why: the deadline is the parameter — callers thread their own command bound here, and the value is armed as an asyncio.timeout scope inside (an enclosing scope at every call site is exactly what was missing).
@@ -679,7 +680,17 @@ async def deliver_settled_terminal_intents(
     try:
         async with asyncio.timeout(deadline):
             await drain_outbox(pool, wsql)
-    except (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError) as exc:
+    except Exception as exc:
+        # BoundedPool translates checkout timeouts into HTTPException(503);
+        # treat those alongside raw transport/checkout failures without
+        # importing FastAPI from the core workflow package.
+        if (
+            not isinstance(
+                exc, (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError)
+            )
+            and getattr(exc, "status_code", None) != 503
+        ):
+            raise
         logger.warning(
             "wf-terminal-hook-delivery-failed",
             schema=wsql.schema,

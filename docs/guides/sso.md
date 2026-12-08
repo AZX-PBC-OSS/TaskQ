@@ -425,7 +425,12 @@ of `taskq_client`, `taskq_schema`, or `taskq_pg_pool` present) does **not** fall
 back: when its pool is not live or its schema is absent — a deferred binding
 that never completed, a closed `TaskQ` client, or incomplete manual wiring —
 the callback is refused, because a per-process record on a replica whose
-siblings share the shared store would accept a replay there. Over HTTPS a
+siblings share the shared store would accept a replay there. Every pool
+checkout made by the shared store is also bounded by
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` s): if the pool is exhausted, the
+checkout logs `pool-acquire-timeout` (`role="admin-saml"`) and the callback
+fails closed with the authentication-error redirect without minting a session
+cookie or falling back to process-local state. Over HTTPS a
 captured POST still implies a compromised client, a MITM, or a TLS break,
 each of which already yields session theft directly.
 

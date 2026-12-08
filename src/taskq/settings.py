@@ -55,6 +55,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
@@ -680,15 +681,17 @@ class TaskQSettings(DotEnvConfig):
         "the browser and the admin UI stops working.",
     )
     admin_acquire_timeout: float = Field(
-        default=5.0,
+        default=DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
         gt=0,
         description="TASKQ_ADMIN_ACQUIRE_TIMEOUT (seconds). Bounds every wait an "
-        "admin UI or progress request makes for a backend resource before "
-        "its own query runs: a Postgres pool checkout and a Redis read. A "
-        "pool with every connection wedged, or a black-holed broker, answers "
-        "the request with 503 (Retry-After: 2) after this long instead of "
-        "hanging it - and every other request behind it - until the client "
-        "gives up. The query itself is bounded by the pool's command_timeout.",
+        "admin UI, progress, or SAML login callback request makes for a backend "
+        "resource before its own query runs: Postgres pool checkouts (including "
+        "shared SAML replay-store checkouts) and Redis reads. A pool with every "
+        "connection wedged, or a black-holed broker, answers the request with "
+        "503 (Retry-After: 2) - or fails closed on SAML callback - after this "
+        "long instead of hanging it - and every other request behind it - until "
+        "the client gives up. The query itself is bounded by the pool's "
+        "command_timeout.",
         validator=_finite_float,
     )
     admin_actions_enabled: bool = Field(

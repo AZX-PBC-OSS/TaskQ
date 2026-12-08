@@ -16,12 +16,12 @@ from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from taskq.constants import (
-    require_schema,
-)
+from taskq.constants import require_schema
+from taskq.web._pool import BoundedPool
 from taskq.web.admin._state import (
     AdminPoolUnavailableError,
     is_namespaced_admin_state,
+    resolve_live_admin_acquire_timeout,
     resolve_live_pg_pool,
     resolve_state_optional,
 )
@@ -326,8 +326,11 @@ class _PostgresSamlReplayStore:
     timestamp validation run first), each claim also sweeps expired rows,
     and rows live at most one NotOnOrAfter window, so the table stays at
     roughly the accepted logins of one window and the sweep's scan of it is
-    cheap. A DB outage fails closed: the exception is the callback's own
-    error redirect, no session is minted.
+    cheap. Every checkout goes through :class:`BoundedPool`
+    (``role="admin-saml"``) bounded by ``acquire_timeout``
+    (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``): both a DB outage and pool saturation
+    (503 ``pool-acquire-timeout``) fail closed through the callback's own
+    error redirect, and no session is minted.
     """
 
     # First-wins claim. The WHERE on the conflict branch reclaims an expired
@@ -346,13 +349,23 @@ class _PostgresSamlReplayStore:
     # Opportunistic sweep: rows no claim ever touches again must not linger.
     _PURGE_SQL = 'DELETE FROM "{schema}".saml_replay_store WHERE expires_at <= $1'
 
-    def __init__(self, pool: asyncpg.Pool, schema: str) -> None:
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        schema: str,
+        *,
+        acquire_timeout: float,
+    ) -> None:
         # The schema is interpolated into SQL (asyncpg cannot bind
         # identifiers); validate rather than trust app.state. The admin
         # factory already validated it, this repeats at the last writer.
         require_schema(schema)
-        self._pool = pool
         self._schema = schema
+        self._bounded_pool = BoundedPool(
+            pool,
+            acquire_timeout=acquire_timeout,
+            role="admin-saml",
+        )
 
     @staticmethod
     def _ts(seconds: float) -> datetime:
@@ -361,7 +374,7 @@ class _PostgresSamlReplayStore:
 
     async def _claim(self, kind: str, identifier: str, expires_at: float, *, now: float) -> bool:
         """Atomic first-wins insert; False when a live row already holds the key."""
-        async with self._pool.acquire() as conn:
+        async with self._bounded_pool.acquire() as conn:
             await conn.execute(self._PURGE_SQL.format(schema=self._schema), self._ts(now))
             claimed = await conn.fetchrow(
                 self._CLAIM_SQL.format(schema=self._schema),
@@ -377,7 +390,7 @@ class _PostgresSamlReplayStore:
             raise ValueError("SAML assertion replayed")
 
     async def already_answered(self, request_id: str, *, now: float) -> bool:
-        async with self._pool.acquire() as conn:
+        async with self._bounded_pool.acquire() as conn:
             answered = await conn.fetchval(
                 self._HOLDS_SQL.format(schema=self._schema),
                 _ANSWERED_REQUEST_KIND,
@@ -412,6 +425,7 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
     a session minted on weaker state.
     """
     state = request.app.state
+    acquire_timeout = resolve_live_admin_acquire_timeout(state)
     if is_namespaced_admin_state(state):
         pool = resolve_live_pg_pool(state)
         schema = resolve_state_optional(state, "taskq_schema", "schema", None)
@@ -420,12 +434,12 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
                 "the TaskQ-wired admin app has no schema for its shared SAML "
                 "replay store; refusing to fall back to process-local state"
             )
-        return _PostgresSamlReplayStore(pool, schema)
+        return _PostgresSamlReplayStore(pool, schema, acquire_timeout=acquire_timeout)
 
     pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
     schema = resolve_state_optional(state, "taskq_schema", "schema", None)
     if pool is not None and isinstance(schema, str):
-        return _PostgresSamlReplayStore(pool, schema)
+        return _PostgresSamlReplayStore(pool, schema, acquire_timeout=acquire_timeout)
     return fallback
 
 
