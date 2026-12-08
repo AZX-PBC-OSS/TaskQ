@@ -62,9 +62,9 @@ from taskq.connections import (
 )
 
 
-def _resolve(dsn: str, **kwargs: Any) -> Any:
-    """Run asyncpg's real DSN resolver and return the connection params."""
-    _addrs, params = _parse_connect_dsn_and_args(
+def _parse(dsn: str, **kwargs: Any) -> Any:
+    """Run asyncpg's real DSN resolver and return ``(addresses, params)``."""
+    return _parse_connect_dsn_and_args(
         dsn=dsn,
         host=None,
         port=None,
@@ -81,6 +81,11 @@ def _resolve(dsn: str, **kwargs: Any) -> Any:
         krbsrvname=None,
         gsslib=None,
     )
+
+
+def _resolve(dsn: str, **kwargs: Any) -> Any:
+    """Run asyncpg's real DSN resolver and return the connection params."""
+    _addrs, params = _parse(dsn, **kwargs)
     return params
 
 
@@ -111,16 +116,25 @@ class _FakePgProvider:
         password: str = "tok-123",  # noqa: S107  # Why: test fixture password, not a real credential.
         username: str | None = None,
         lease_duration: float | None = None,
+        *,
+        static_username: bool = False,
+        override_dsn_username: bool = True,
     ) -> None:
         self._password = password
         self._username = username
         self._lease_duration = lease_duration
+        self._static_username = static_username
+        self._override_dsn_username = override_dsn_username
         self.calls = 0
 
     async def get_pg_credential(self) -> PgCredential:
         self.calls += 1
         return PgCredential(
-            password=self._password, username=self._username, lease_duration=self._lease_duration
+            password=self._password,
+            username=self._username,
+            lease_duration=self._lease_duration,
+            static_username=self._static_username,
+            override_dsn_username=self._override_dsn_username,
         )
 
 
@@ -666,6 +680,117 @@ def test_enrich_pg_dsn_preserves_query_carried_user() -> None:
     result = enrich_pg_dsn("postgresql://host/db?user=principal%40tenant.onmicrosoft.com", cred)
     params = _resolve(result)
     assert params.user == "principal@tenant.onmicrosoft.com"
+    assert params.password == "tok"
+
+
+# ---- DSN-versus-credential username precedence --------------------------------------------------
+
+
+def _derived_credential(password: str = "tok") -> PgCredential:  # noqa: S107  # Why: test fixture password.
+    """A token-derived principal: fills a user-less DSN, yields to a named role."""
+    return PgCredential(
+        password=password,
+        username="derived-uami",
+        static_username=True,
+        override_dsn_username=False,
+    )
+
+
+def test_enrich_pg_dsn_derived_username_fills_a_userless_dsn() -> None:
+    """With no user in either DSN slot, the derived principal is the user."""
+    result = enrich_pg_dsn("postgresql://host:5432/db", _derived_credential())
+    params = _resolve(result)
+    assert params.user == "derived-uami"
+    assert params.password == "tok"
+    assert isinstance(params.ssl, ssl_module.SSLContext)
+
+
+def test_enrich_pg_dsn_derived_username_yields_to_the_userinfo_user() -> None:
+    """A role in the DSN userinfo survives enrichment intact while the password
+    is still replaced (a stale query password dropped) and TLS still enforced -
+    and the yield is reported."""
+    dsn = "postgresql://app_role@host:5432/db?password=stale"
+    with structlog.testing.capture_logs() as captured:
+        result = enrich_pg_dsn(dsn, _derived_credential(password="fresh-token"))
+
+    params = _resolve(result)
+    assert params.user == "app_role"
+    assert params.password == "fresh-token"
+    assert "password=stale" not in result
+    assert isinstance(params.ssl, ssl_module.SSLContext)
+    entry = next(log for log in captured if log["event"] == "pg-credential-dsn-username-preserved")
+    assert entry["log_level"] == "info"
+    assert set(entry) == {"event", "log_level", "role", "credential_username", "reason"}
+    assert entry["role"] == "dsn"
+    assert entry["credential_username"] == "derived-uami"
+    assert "fresh-token" not in repr(entry)
+    assert "stale" not in repr(entry)
+    assert "app_role@host" not in repr(entry)
+
+
+def test_enrich_pg_dsn_derived_username_yields_to_a_query_carried_user() -> None:
+    """The other DSN slot wins too: a ``?user=`` role is neither displaced nor
+    dropped, so the query-carried principal stays the effective one."""
+    dsn = "postgresql://host:5432/db?user=app_role"
+    with structlog.testing.capture_logs() as captured:
+        result = enrich_pg_dsn(dsn, _derived_credential())
+
+    params = _resolve(result)
+    assert params.user == "app_role"
+    assert params.password == "tok"
+    assert any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://host:5432/db?user=",
+        "postgresql://@host:5432/db",
+        "postgresql://%20@host:5432/db",
+    ],
+    ids=["blank_query_user", "blank_userinfo", "encoded_blank_userinfo"],
+)
+def test_enrich_pg_dsn_derived_username_fills_a_blank_user_slot(dsn: str) -> None:
+    """Empty and whitespace-only user slots name nobody, so the derived
+    principal fills them rather than inheriting the blank."""
+    with structlog.testing.capture_logs() as captured:
+        result = enrich_pg_dsn(dsn, _derived_credential())
+
+    assert _resolve(result).user == "derived-uami"
+    assert not any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        pytest.param(_derived_credential(), id="derived_username"),
+        pytest.param(PgCredential(password="tok"), id="no_credential_username"),
+    ],
+)
+def test_enrich_pg_dsn_query_role_survives_blank_userinfo(credential: PgCredential) -> None:
+    """Blank userinfo must not shadow the query role, with or without a fallback name."""
+    result = enrich_pg_dsn(
+        "postgresql://%20@host:5432/db?user=app_role",
+        credential,
+    )
+
+    assert _resolve(result).user == "app_role"
+
+
+def test_enrich_pg_dsn_explicit_username_overrides_a_query_carried_user() -> None:
+    """An explicitly configured principal replaces the DSN's role in either slot."""
+    cred = PgCredential(password="tok", username="explicit-role")
+    result = enrich_pg_dsn("postgresql://host:5432/db?user=dsn_role", cred)
+    assert _resolve(result).user == "explicit-role"
+
+
+def test_enrich_pg_dsn_splits_userinfo_at_the_last_at_sign() -> None:
+    """An unencoded ``@`` in a hand-written userinfo password must not be read
+    as the userinfo/host boundary - the role and host both survive."""
+    result = enrich_pg_dsn("postgresql://app_role:p@ss@pg.internal:5432/db", PgCredential("tok"))
+    addrs, params = _parse(result)
+    assert params.user == "app_role"
+    assert [host for host, _port in addrs] == ["pg.internal"]
     assert params.password == "tok"
 
 
@@ -1408,6 +1533,212 @@ async def test_make_dedicated_conn_factory_with_username_override() -> None:
     assert params.password == "pw"
 
 
+# ---- DSN-versus-credential username precedence across both factories ----
+#
+# The regression these cover: a username *derived* from a token (Entra ID
+# ``xms_mirid``) used to be applied as ``user=`` unconditionally, silently
+# replacing the PostgreSQL role the DSN declares - a deployment that
+# authenticates with a managed-identity token while connecting as a distinct
+# group role connected as the identity name instead.
+
+_FACTORY_BUILDERS = (
+    pytest.param(make_pg_pool_factory, "create_pool", id="pool"),
+    pytest.param(make_dedicated_conn_factory, "connect", id="dedicated_conn"),
+)
+
+
+def _derived_username_provider() -> _FakePgProvider:
+    """A fallback principal: fills a user-less DSN, yields to a named role."""
+    return _FakePgProvider(
+        password="tok-derived",
+        username="derived-uami",
+        static_username=True,
+        override_dsn_username=False,
+    )
+
+
+async def _build_and_capture(
+    builder: Any, target: str, dsn: str, provider: Any
+) -> tuple[dict[str, Any], list[Any]]:
+    """Build one factory against *dsn* and return the asyncpg kwargs it passed."""
+    factory = builder(dsn, provider)
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch(f"asyncpg.{target}", new=AsyncMock(return_value=MagicMock())) as mock_open,
+    ):
+        await factory()
+    return dict(mock_open.call_args.kwargs), captured
+
+
+def _resolved_user(call_kwargs: dict[str, Any]) -> str:
+    return str(_resolve(call_kwargs["dsn"], user=call_kwargs.get("user"), password="ignored").user)
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_derived_username_fills_a_userless_dsn(builder: Any, target: str) -> None:
+    """With no user in either DSN slot, the derived principal is the user."""
+    call_kwargs, captured = await _build_and_capture(
+        builder, target, "postgresql://host:5432/db", _derived_username_provider()
+    )
+
+    assert call_kwargs["user"] == "derived-uami"
+    assert _resolved_user(call_kwargs) == "derived-uami"
+    assert not any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_derived_username_yields_to_a_userinfo_role(builder: Any, target: str) -> None:
+    """A role declared in the DSN userinfo keeps the user= slot, and the yield
+    is reported with the principal and role labels only - never the token."""
+    call_kwargs, captured = await _build_and_capture(
+        builder, target, "postgresql://app_role@host:5432/db", _derived_username_provider()
+    )
+
+    assert "user" not in call_kwargs
+    assert _resolved_user(call_kwargs) == "app_role"
+    entry = next(log for log in captured if log["event"] == "pg-credential-dsn-username-preserved")
+    assert entry["role"] == ("pool" if target == "create_pool" else "dedicated_conn")
+    assert entry["credential_username"] == "derived-uami"
+    assert "tok-derived" not in repr(entry)
+    assert "app_role@host" not in repr(entry)
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_derived_username_yields_to_a_query_carried_role(builder: Any, target: str) -> None:
+    """The query slot wins too: ``?user=`` is neither shadowed nor stripped."""
+    call_kwargs, captured = await _build_and_capture(
+        builder,
+        target,
+        "postgresql://host:5432/db?user=app_role",
+        _derived_username_provider(),
+    )
+
+    assert "user" not in call_kwargs
+    assert _resolved_user(call_kwargs) == "app_role"
+    assert any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+@pytest.mark.parametrize(
+    "provider_factory",
+    [
+        pytest.param(_derived_username_provider, id="derived_username"),
+        pytest.param(_FakePgProvider, id="no_credential_username"),
+    ],
+)
+async def test_query_role_survives_blank_userinfo(
+    builder: Any, target: str, provider_factory: Any
+) -> None:
+    """Blank userinfo must not shadow the query role, with or without a fallback name."""
+    call_kwargs, _captured = await _build_and_capture(
+        builder,
+        target,
+        "postgresql://%20@host:5432/db?user=app_role",
+        provider_factory(),
+    )
+
+    assert _resolved_user(call_kwargs) == "app_role"
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_factory_tolerates_a_raw_at_sign_in_stale_userinfo_password(
+    builder: Any, target: str
+) -> None:
+    """A stale hand-written password cannot move the userinfo/host boundary."""
+    call_kwargs, _captured = await _build_and_capture(
+        builder,
+        target,
+        "postgresql://app_role:p@ss@pg.internal:5432/db",
+        _FakePgProvider(password="fresh-token"),
+    )
+
+    addrs, params = _parse(
+        call_kwargs["dsn"],
+        user=call_kwargs.get("user"),
+        password=await _pw(call_kwargs["password"]),
+    )
+    assert [host for host, _port in addrs] == ["pg.internal"]
+    assert params.user == "app_role"
+    assert params.password == "fresh-token"
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_explicit_username_overrides_a_dsn_role(builder: Any, target: str) -> None:
+    """A configured principal replaces the DSN's role in either slot."""
+    provider = _FakePgProvider(password="tok", username="explicit-role", static_username=True)
+    call_kwargs, captured = await _build_and_capture(
+        builder, target, "postgresql://app_role@host:5432/db?user=other_role", provider
+    )
+
+    assert call_kwargs["user"] == "explicit-role"
+    assert _resolved_user(call_kwargs) == "explicit-role"
+    assert not any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+async def test_third_party_credential_without_the_override_flag_still_overrides(
+    builder: Any, target: str
+) -> None:
+    """A structurally compatible credential written before the flag existed
+    keeps its behaviour: it overrides the DSN user."""
+
+    @dataclasses.dataclass(frozen=True)
+    class _PreFlagStaticCredential:
+        password: str
+        username: str | None = None
+        lease_duration: float | None = None
+        static_username: bool = True
+
+    class _Provider:
+        async def get_pg_credential(self) -> Any:
+            return _PreFlagStaticCredential(password="tok", username="third-party-role")
+
+    call_kwargs, _captured = await _build_and_capture(
+        builder, target, "postgresql://app_role@host:5432/db", _Provider()
+    )
+
+    assert call_kwargs["user"] == "third-party-role"
+
+
+async def test_token_refresh_fails_closed_on_drift_when_the_dsn_user_won() -> None:
+    """A pool pinned to the DSN's role must still refuse a later token that
+    names a different principal: the DSN user winning the user= slot hides
+    nothing about which principal the token belongs to."""
+
+    class _DriftingFallbackNameProvider:
+        def __init__(self) -> None:
+            self.username = "derived-uami"
+
+        async def get_pg_credential(self) -> PgCredential:
+            return PgCredential(
+                password="tok",
+                username=self.username,
+                static_username=True,
+                override_dsn_username=False,
+            )
+
+    provider = _DriftingFallbackNameProvider()
+    call_kwargs, _captured = await _build_and_capture(
+        make_pg_pool_factory,
+        "create_pool",
+        "postgresql://app_role@host:5432/db",
+        provider,
+    )
+    assert "user" not in call_kwargs
+
+    provider.username = "other-uami"
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(RuntimeError, match=r"derived-uami.*other-uami"),
+    ):
+        await _pw(call_kwargs["password"])
+
+    entry = next(log for log in captured if log["event"] == "pg-credential-username-changed")
+    assert entry["role"] == "pool"
+    assert entry["pinned_username"] == "derived-uami"
+    assert entry["refreshed_username"] == "other-uami"
+
+
 # ---- make_dedicated_conn_factory - server_settings / connection_class / setup --
 
 
@@ -2004,6 +2335,46 @@ def test_pg_credential_rejects_static_username_without_username() -> None:
     """static_username=True is meaningless without a username and fails fast."""
     with pytest.raises(ValueError, match="static_username"):
         PgCredential(password="tok", username=None, static_username=True)
+
+
+def test_pg_credential_rejects_a_fallback_username_on_a_dynamic_lease_pair() -> None:
+    """A dynamic lease pair issues a username and password that only
+    authenticate together, so it can never be told to yield its username to
+    the DSN: that would connect as a role the issued password cannot
+    authenticate."""
+    with pytest.raises(
+        ValueError, match="override_dsn_username=False requires static_username=True"
+    ):
+        PgCredential(
+            password="pw",
+            username="v-lease",
+            static_username=False,
+            override_dsn_username=False,
+        )
+
+
+def test_pg_credential_lets_a_static_principal_yield_to_the_dsn_user() -> None:
+    """A stable principal paired with a rotating token may be a fallback name
+    that only fills a user-less DSN."""
+    cred = PgCredential(
+        password="tok",
+        username="my-uami",
+        static_username=True,
+        override_dsn_username=False,
+    )
+    assert cred.override_dsn_username is False
+    assert cred.static_username is True
+
+
+def test_pg_credential_overrides_the_dsn_user_by_default() -> None:
+    """Both a dynamic pair and a static principal override the DSN by default,
+    so adding the flag changed no existing provider's behaviour."""
+    assert PgCredential(password="tok").override_dsn_username is True
+    assert PgCredential(password="tok", username="u").override_dsn_username is True
+    assert (
+        PgCredential(password="tok", username="u", static_username=True).override_dsn_username
+        is True
+    )
 
 
 @pytest.mark.parametrize(

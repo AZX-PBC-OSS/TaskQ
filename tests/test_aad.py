@@ -482,7 +482,8 @@ def test_decode_jwt_identity_name_handles_uami_and_edge_cases(
 
 
 async def test_entra_id_pg_provider_derives_uami_username_with_static_username_true() -> None:
-    """When xms_mirid identifies a UAMI, EntraIdPgProvider derives username with static_username=True."""
+    """When xms_mirid identifies a UAMI, EntraIdPgProvider derives username with
+    static_username=True and override_dsn_username=False (fill a user-less DSN only)."""
     jwt = _make_jwt(
         xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/taskq-worker-uami"
     )
@@ -492,11 +493,13 @@ async def test_entra_id_pg_provider_derives_uami_username_with_static_username_t
         password=jwt,
         username="taskq-worker-uami",
         static_username=True,
-    )
+        override_dsn_username=False,
+    ), "a derived name fills a user-less DSN; it never overrides a DSN role"
 
 
 async def test_entra_id_pg_provider_explicit_username_beats_derived_uami() -> None:
-    """Explicit username= overrides JWT derivation and sets static_username=True."""
+    """Explicit username= overrides JWT derivation, sets static_username=True,
+    and overrides any DSN user (the configured principal wins)."""
     jwt = _make_jwt(
         xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/derived-name"
     )
@@ -506,6 +509,7 @@ async def test_entra_id_pg_provider_explicit_username_beats_derived_uami() -> No
         password=jwt,
         username="explicit-pg-role",
         static_username=True,
+        override_dsn_username=True,
     )
 
 
@@ -530,7 +534,9 @@ async def test_entra_id_provider_pg_and_redis_usernames_stay_independent() -> No
     derived = EntraIdProvider(cred, redis_username="explicit-redis-oid")
     pg_cred = await derived.get_pg_credential()
     redis_cred = await derived.get_redis_credential()
-    assert pg_cred == PgCredential(password=jwt, username="uami-pg", static_username=True)
+    assert pg_cred == PgCredential(
+        password=jwt, username="uami-pg", static_username=True, override_dsn_username=False
+    )
     assert redis_cred == RedisCredential(username="explicit-redis-oid", password=jwt)
 
     explicit = EntraIdProvider(
@@ -555,20 +561,17 @@ async def test_entra_id_provider_pg_and_redis_usernames_stay_independent() -> No
     )
 
 
-async def test_entra_id_uami_pool_factory_sets_user_refreshes_tokens_without_warning() -> None:
-    """End-to-end EntraIdPgProvider + make_pg_pool_factory: UAMI sets user=,
-    refreshes tokens per physical connection, and emits zero pinned-pair warnings."""
+async def test_entra_id_uami_pool_factory_fills_a_userless_dsn_and_refreshes_tokens() -> None:
+    """End-to-end EntraIdPgProvider + make_pg_pool_factory: a UAMI-derived name
+    fills the user= slot of a DSN that names no user, refreshes tokens per
+    physical connection, and emits zero pinned-pair warnings."""
     mirid = "/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/app-uami"
     jwt1 = _make_jwt(xms_mirid=mirid, jti="tok-1")
     jwt2 = _make_jwt(xms_mirid=mirid, jti="tok-2")
     cred = _FakeAsyncCredential(token=jwt1)
     provider = EntraIdPgProvider(cred)
     schedule = ReloadSchedule()
-    factory = make_pg_pool_factory(
-        "postgresql://ignored@host:5432/db",
-        provider,
-        reload_schedule=schedule,
-    )
+    factory = make_pg_pool_factory("postgresql://host:5432/db", provider, reload_schedule=schedule)
 
     with (
         structlog.testing.capture_logs() as captured,
@@ -580,10 +583,56 @@ async def test_entra_id_uami_pool_factory_sets_user_refreshes_tokens_without_war
     assert call_kwargs["user"] == "app-uami"
     assert schedule.pins_pair is False
     assert not any(log["event"] == "pg-lease-pair-pinned-without-reload" for log in captured)
+    assert not any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
 
     cred.token = jwt2
     password_callable = call_kwargs["password"]
     assert await password_callable() == jwt2
+
+
+async def test_entra_id_uami_pool_factory_preserves_a_role_the_dsn_names() -> None:
+    """A derived managed-identity name must not displace the PostgreSQL role the
+    DSN declares: a deployment can authenticate with a managed-identity token
+    while connecting as a distinct group role. The yield is reported at INFO
+    with the principal and role only - never the token."""
+    mirid = "/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/app-uami"
+    jwt = _make_jwt(xms_mirid=mirid)
+    provider = EntraIdPgProvider(_FakeAsyncCredential(token=jwt))
+    factory = make_pg_pool_factory("postgresql://app_role@host:5432/db", provider)
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create,
+    ):
+        await factory()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert "user" not in call_kwargs, "the DSN's own role must win the user= slot"
+    assert "app_role@host:5432" in call_kwargs["dsn"]
+    entry = next(log for log in captured if log["event"] == "pg-credential-dsn-username-preserved")
+    assert entry["role"] == "pool"
+    assert entry["credential_username"] == "app-uami"
+    assert jwt not in repr(entry)
+    assert "app_role@host" not in repr(entry)
+
+
+async def test_entra_id_explicit_pg_username_pool_factory_beats_a_dsn_role() -> None:
+    """A configured pg_username is the principal the operator asked for, so it
+    replaces the DSN's role and nothing is reported as preserved."""
+    jwt = _make_jwt(
+        xms_mirid="/subscriptions/sub/resourcegroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/derived-name"
+    )
+    provider = EntraIdPgProvider(_FakeAsyncCredential(token=jwt), username="explicit-role")
+    factory = make_pg_pool_factory("postgresql://dsn_role@host:5432/db", provider)
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())) as mock_create,
+    ):
+        await factory()
+
+    assert mock_create.call_args.kwargs["user"] == "explicit-role"
+    assert not any(log["event"] == "pg-credential-dsn-username-preserved" for log in captured)
 
 
 @pytest.mark.parametrize("bad_username", ["", "   "])

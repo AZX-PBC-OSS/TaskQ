@@ -97,7 +97,7 @@ pruned``, ``archive-expiry-                         completions (the happy
 completed``, ``keepalive-                           path; failures of the
 applied``                                           same sweeps classify
                                                     ANOMALY).
-lifecycle INFO lines                   HAPPY       Once per process, not per
+lifecycle INFO lines                   HAPPY       Lifecycle/build-time, not per
 (``health-server-*``,                              job, but they are the
 ``pool-draining``,                                 happy path; ``warning``
 ``pool-using-provided``,                           promises only the
@@ -108,6 +108,8 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``notify-listen-issued``,
 ``keepalive-skipped``,
 ``credential-reload-skipped``,
+``pg-credential-dsn-username-
+preserved``,
 ``di-worker-pool-refreshed``,
 ``otel-exporter-*`` INFO,
 ``stale-batches-completed``,
@@ -379,7 +381,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "batches pruned",
         "archive-expiry-completed",
         "keepalive-applied",
-        # Lifecycle info lines (once per process, but the happy path).
+        # Lifecycle and credential-build info lines (the happy path).
         "health-server-started",
         "health-server-stopped",
         "health-http-server-started",
@@ -398,6 +400,8 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "notify-listen-issued",
         "keepalive-skipped",
         "credential-reload-skipped",
+        # A token-derived fallback yielding to the DSN role is expected, not a failure.
+        "pg-credential-dsn-username-preserved",
         "di-worker-pool-refreshed",
         "otel-exporter-configured",
         "otel-exporter-autoconfigure-disabled",
