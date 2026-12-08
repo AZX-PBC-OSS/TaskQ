@@ -598,8 +598,8 @@ def test_every_page_loads_only_local_scripts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every <script src> on every page must resolve to the served
-    /static dir. The pass moved Alpine off its CDN citing the air-gapped
-    ops deployment and left lucide on unpkg - that same deployment renders
+    /static dir. Alpine was moved off its CDN for the air-gapped ops
+    deployment while lucide stayed on unpkg - that same deployment renders
     every data-lucide icon as an EMPTY <i>, the defect the icon boot was
     supposed to fix."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
@@ -633,10 +633,10 @@ def test_every_page_loads_only_local_scripts(
 def test_prefix_walk_covers_every_url_bearing_attribute(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The pass's prefix walk read only src=/href=. The forms (``action=``),
-    the htmx navigation (``hx-get=``) and the SSE console
-    (``sse-connect=``) carry URLs too - a prefix-blind URL there breaks
-    only when deployed, which is where the pin has to hold."""
+    """A prefix-deployment walk reading only src=/href= misses the forms
+    (``action=``), the htmx navigation (``hx-get=``) and the SSE console
+    (``sse-connect=``), which carry URLs too - a prefix-blind URL there
+    breaks only when deployed, which is where the pin has to hold."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     external_prefix = "/taskq"
     base_path = f"{external_prefix}/admin"
