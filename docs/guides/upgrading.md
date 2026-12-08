@@ -191,10 +191,24 @@ protections:
   pair, an absent or `INVALID` index is dropped and rebuilt cleanly, while an
   already-valid target index **fails closed before executing any DDL**
   (`ValueError`) because a combined `DROP; CREATE` pair cannot safely
-  distinguish preserving a pre-built index from redefining it (use a
-  single-statement `CREATE INDEX CONCURRENTLY IF NOT EXISTS` migration to
-  preserve pre-built valid indexes, or replace an index definition via separate
-  migrations or a new index name). For any concurrent create, an `INVALID`
+  distinguish preserving a pre-built or already-completed index from redefining
+  it:
+  - **Operators hitting a frozen migration** (for example, a crash after the
+    concurrent build finished and before the `schema_migrations` row was
+    recorded, or an accidental out-of-band pre-build): inspect the existing
+    index with `SELECT pg_get_indexdef('"<schema>"."<index>"'::regclass)`,
+    verify it is safe to recreate, drop it online with
+    `DROP INDEX CONCURRENTLY "<schema>"."<index>"`, and re-run
+    `taskq migrate up` so the runner rebuilds it and records the ledger row
+    cleanly without editing shipped migrations or hand-editing
+    `schema_migrations`.
+  - **Migration authors**: use a single-statement
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS` migration for new indexes, or
+    replace an existing index definition via separate migrations (a new index
+    name plus a separate drop migration).
+  For any concurrent create, an active in-flight build in
+  `pg_stat_progress_create_index` fails closed before issuing any DDL so the
+  runner never drops another session's live build, an orphaned `INVALID`
   index on the target table is logged (`migration-dropping-invalid-index`) and
   dropped before rebuilding, and a same-named index on a different table or
   non-index relation fails loudly before dropping anything. After the build
@@ -204,9 +218,9 @@ protections:
   `pg_stat_progress_create_index` alongside the runner's structured log events
   (`taskq migrate up` configures structured logging on stderr at
   `TASKQ_LOG_LEVEL`, default `INFO`, emitting
-  `migration-concurrent-index-started`, `migration-concurrent-index-completed`
-  at `INFO` on success or `WARNING` with error context on failure, and
-  `migration-advisory-lock-waiting` when contended).
+  `migration-concurrent-index-started` and `migration-concurrent-index-completed`
+  at `INFO`, `migration-concurrent-index-failed` at `WARNING` with error context
+  on failure, and `migration-advisory-lock-waiting` when contended).
 - **Pre-execution guards.** Transaction-control statements
   (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`SET LOCAL`/`SET TRANSACTION`) and
   unsafe concurrent index definitions (unnamed, missing `IF NOT EXISTS`,
@@ -1283,9 +1297,9 @@ back and nothing was applied: find the holder in `pg_stat_activity` /
 longer, pass `taskq migrate up --ddl-lock-timeout SECS`, or
 `ddl_lock_timeout=` to `apply_pending` / `apply_pending_locked` from your
 own deploy tooling (`0` waits indefinitely, at the cost of parking every
-statement on the table behind the queued DDL). The
-bound governs the *wait* only: a statement that already holds its lock,
-such as an index build, is never interrupted by it. The runner's own upgrade
+statement on the table behind the queued DDL). The bound governs lock waits only: plain table-scan work is not interrupted by
+`lock_timeout`, whereas `CREATE INDEX CONCURRENTLY` still honours `lock_timeout`
+during its internal lock acquisitions and older-writer snapshot waits. The runner's own upgrade
 of the `schema_migrations` ledger (an `ALTER TABLE` before the first
 migration of a run) waits under the same bound and reports the same error,
 naming the ledger instead of a migration. Regular-table `CREATE/DROP INDEX

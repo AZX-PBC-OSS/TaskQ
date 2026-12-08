@@ -48,6 +48,32 @@ _TXN_CONTROL_WORDS: Final[frozenset[str]] = frozenset(
 
 _FAILURE_CONTEXT_ATTR: Final[str] = "_taskq_migration_failure_context"
 
+#: SQL predicate matching an index OID currently being built by an active
+#: ``CREATE INDEX [CONCURRENTLY]`` session in ``pg_stat_progress_create_index``.
+#: Shared by :func:`preflight_concurrent_index_create` and
+#: :func:`taskq.migrate.list_invalid_indexes` so both classify in-flight builds
+#: identically against ``pg_class c``.
+INDEX_BUILD_IN_PROGRESS_SQL: Final[str] = (
+    "EXISTS (SELECT 1 FROM pg_catalog.pg_stat_progress_create_index p WHERE p.index_relid = c.oid)"
+)
+
+_PREFLIGHT_INDEX_SQL: Final[str] = (
+    "SELECT\n"
+    "    c.relkind::text AS relkind,\n"
+    "    tbl.relname AS table_name,\n"
+    "    tbl_ns.nspname AS table_schema,\n"
+    "    ix.indisvalid AS indisvalid,\n"
+    "    ix.indisready AS indisready,\n"
+    "    ix.indislive AS indislive,\n"
+    "    " + INDEX_BUILD_IN_PROGRESS_SQL + " AS build_in_progress\n"
+    "FROM pg_catalog.pg_class c\n"
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n"
+    "LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid\n"
+    "LEFT JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid\n"
+    "LEFT JOIN pg_catalog.pg_namespace tbl_ns ON tbl_ns.oid = tbl.relnamespace\n"
+    "WHERE n.nspname = $1 AND c.relname = $2"
+)
+
 
 # ── Typed failure context & migration exceptions ─────────────────────────────
 
@@ -123,13 +149,14 @@ def _guard_error(message: str, *, action: str | None = None) -> ValueError:
     return exc
 
 
-def _preflight_guard_error(message: str) -> RuntimeError:
+def _preflight_guard_error(message: str, *, action: str | None = None) -> RuntimeError:
     """Build a pre-execution preflight refusal tagged with typed failure metadata."""
     exc = RuntimeError(message)
     attach_failure_context(
         exc,
         is_guard_error=True,
-        guard_action=(
+        guard_action=action
+        or (
             "Action: resolve the conflicting schema object or update the migration file "
             "and re-run `taskq migrate up`."
         ),
@@ -988,8 +1015,8 @@ async def _classify_table_concurrent_block_reason(
                 """
                 SELECT EXISTS (
                     SELECT 1
-                    FROM _timescaledb_catalog.hypertable
-                    WHERE schema_name = $1 AND table_name = $2
+                    FROM timescaledb_information.hypertables
+                    WHERE hypertable_schema = $1 AND hypertable_name = $2
                 )
                 """,
                 schema,
@@ -1079,28 +1106,13 @@ async def preflight_concurrent_index_create(
       - Combined ``DROP INDEX CONCURRENTLY IF EXISTS; CREATE INDEX CONCURRENTLY
         IF NOT EXISTS`` pair: fail closed before executing any DDL with a
         guard-tagged ``ValueError``.
+    * Currently being built by another session (``pg_stat_progress_create_index``):
+      refuse cleanly before issuing any DDL (tagged as a pre-execution guard
+      rejection) so the active build is never dropped or contended with.
     * Invalid / incomplete debris on the target table: warn and drop first so
       ``IF NOT EXISTS`` rebuilds cleanly (``dropped_invalid=True``).
     """
-    row = await conn.fetchrow(
-        """
-        SELECT
-            c.relkind::text AS relkind,
-            tbl.relname AS table_name,
-            tbl_ns.nspname AS table_schema,
-            ix.indisvalid AS indisvalid,
-            ix.indisready AS indisready,
-            ix.indislive AS indislive
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
-        LEFT JOIN pg_catalog.pg_class tbl ON tbl.oid = ix.indrelid
-        LEFT JOIN pg_catalog.pg_namespace tbl_ns ON tbl_ns.oid = tbl.relnamespace
-        WHERE n.nspname = $1 AND c.relname = $2
-        """,
-        schema,
-        create.index_name,
-    )
+    row = await conn.fetchrow(_PREFLIGHT_INDEX_SQL, schema, create.index_name)
     if row is None:
         return PreflightResult()
 
@@ -1121,21 +1133,42 @@ async def preflight_concurrent_index_create(
             f'("{actual_table_schema}"."{actual_table_name}"); refusing to drop an '
             "unrelated index"
         )
+    qualified_index = f"{_quote_ident(schema)}.{_quote_ident(create.index_name)}"
     if bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"]):
         if has_preceding_drop:
+            regclass_literal = qualified_index.replace("'", "''")
             raise _guard_error(
                 f"migration {migration.filename} combines DROP INDEX CONCURRENTLY IF EXISTS "
-                f'with CREATE INDEX CONCURRENTLY IF NOT EXISTS for "{schema}"."{create.index_name}", '
+                f"with CREATE INDEX CONCURRENTLY IF NOT EXISTS for {qualified_index}, "
                 f'which already exists as a valid index on "{schema}"."{create.table_name}": '
                 "a combined DROP; CREATE pair cannot safely distinguish preserving a "
-                "pre-built index from redefining it",
+                "pre-built or already-completed index from redefining it",
                 action=(
-                    "Action: use a single-statement CREATE INDEX CONCURRENTLY IF NOT EXISTS "
-                    "migration to preserve pre-built valid indexes, or replace an index "
-                    "definition via separate migrations or a new index name."
+                    "Action (operators): inspect the existing index with "
+                    f"`SELECT pg_get_indexdef('{regclass_literal}'::regclass)`, verify it is "
+                    f"safe to recreate, drop it online with "
+                    f"`DROP INDEX CONCURRENTLY {qualified_index}`, and re-run "
+                    "`taskq migrate up` so the runner rebuilds it and records the ledger row "
+                    "(do not edit shipped migrations or hand-edit schema_migrations). "
+                    "Action (migration authors): use a single-statement "
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS migration for new indexes, or "
+                    "replace an index definition via separate migrations (new index name + "
+                    "separate drop migration)."
                 ),
             )
         return PreflightResult()
+    if bool(row["build_in_progress"]):
+        raise _preflight_guard_error(
+            f"migration {migration.filename} cannot proceed because index "
+            f'{qualified_index} on "{schema}"."{create.table_name}" is currently '
+            "being built by another session (pg_stat_progress_create_index); "
+            "refusing to drop an active build",
+            action=(
+                f"Action: wait for the active index build of {qualified_index} to "
+                "complete (monitor pg_stat_progress_create_index), then re-run "
+                "`taskq migrate up`."
+            ),
+        )
 
     logger.warning(
         "migration-dropping-invalid-index",
@@ -1144,7 +1177,6 @@ async def preflight_concurrent_index_create(
         table=create.table_name,
         index=create.index_name,
     )
-    qualified_index = f"{_quote_ident(schema)}.{_quote_ident(create.index_name)}"
     if downgrade_reason is not None:
         try:
             async with lock_bounded_transaction(conn, ddl_lock_timeout):

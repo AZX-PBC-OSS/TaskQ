@@ -119,7 +119,8 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
 ``workgroup-health-live-recovered``,
-``migration-concurrent-index-started``)
+``migration-concurrent-index-started``,
+``migration-concurrent-index-completed``)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -225,7 +226,7 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``migration-lock-timeout-reset-failed``,
 ``migration-dropping-invalid-index``,
 ``migration-concurrently-downgraded``,
-``migration-concurrent-index-completed``,
+``migration-concurrent-index-failed``,
 ``migrate-status-invalid-index-check-failed``
 ``loop-lag``                           DEBUG_ONLY  The loop scheduler-lag
 ``poll-cadence``                                   trace and the producer's
@@ -405,6 +406,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-already-registered",
         # Migration lifecycle info lines.
         "migration-concurrent-index-started",
+        "migration-concurrent-index-completed",
     }
 )
 
@@ -510,14 +512,13 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "otel-span-error-record-failed",
         "scoped-idempotency-migration-pending-batch",
         "notify-payload-parse-failed",
-        # Migration anomalies / dual-level completion (WARNING on failure must
-        # survive at both `warning` and `off`).
+        # Migration anomalies.
         "migration-advisory-unlock-failed",
         "migration-advisory-lock-waiting",
         "migration-lock-timeout-reset-failed",
         "migration-dropping-invalid-index",
         "migration-concurrently-downgraded",
-        "migration-concurrent-index-completed",
+        "migration-concurrent-index-failed",
         "migrate-status-invalid-index-check-failed",
     }
 )

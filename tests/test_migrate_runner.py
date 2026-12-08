@@ -284,13 +284,11 @@ async def test_apply_pending_tags_exception_from_no_transaction_statement(
 async def test_phase_guard_failure_report_names_offending_migration(
     monkeypatch: Any,
 ) -> None:
-    """``migrate up --phase post`` on a stale schema trips the ordering
-    guard before the per-migration loop, so its ValueError carries no
-    ``taskq_failed_migration`` tag and the diagnosis fell back to the
-    first-unrecorded heuristic - the report named the pre_initial FILE
-    while the headline named the post VIOLATION. The guard knows the
-    offending migration; it must tag it (the loop's mechanism) so the
-    report is self-consistent."""
+    """``migrate up --phase post`` on a stale schema trips the ordering guard
+    before the per-migration loop; the guard must attach typed
+    ``MigrationFailureContext`` naming the offending migration so diagnosis
+    attributes the report to it instead of falling back to the first-unrecorded
+    heuristic."""
     _patch_discover(monkeypatch, _two_pair_migrations())
     conn = _FakeMigrateConn(applied=set())  # stale schema: nothing applied yet
 
@@ -769,10 +767,11 @@ async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_origina
     ``SystemExit`` (timeout) or ``CancelledError`` (cancellation)."""
     monkeypatch.setattr(migrate_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
-    # 1. Abandoned-probe timeout where unlock raises an error containing a secret URL.
+    # 1. Abandoned-probe timeout where unlock raises a non-connection server
+    # error (session still alive -> stranding risk) containing a secret URL.
     timeout_conn = _GrantLoseReplyAndFailUnlockConn(
-        unlock_error=ConnectionError(
-            "connection lost to postgresql://admin:supersecret@db.internal:5432/taskq"
+        unlock_error=asyncpg.InternalServerError(
+            "unlock failed on postgresql://admin:supersecret@db.internal:5432/taskq"
         )
     )
     with (
@@ -794,7 +793,7 @@ async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_origina
     assert timeout_warnings[0]["reason"] == "abandoned_probe_timeout"
     assert timeout_warnings[0]["outcome"] == "error"
     assert timeout_warnings[0]["backend_pid"] == timeout_conn.get_server_pid()
-    assert timeout_warnings[0]["error_type"] == "ConnectionError"
+    assert timeout_warnings[0]["error_type"] == "InternalServerError"
     assert "supersecret" not in str(timeout_warnings[0]["error"])
     assert "conn" not in timeout_warnings[0]
 
@@ -849,11 +848,13 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
             *,
             closed: bool = False,
             hang: bool = False,
+            raise_exc: BaseException | None = None,
             pid: int = 9001,
         ) -> None:
             self._verdicts = list(verdicts)
             self._closed = closed
             self._hang = hang
+            self._raise_exc = raise_exc
             self._pid = pid
             self.calls = 0
 
@@ -867,6 +868,8 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
             self.calls += 1
             if self._hang:
                 await asyncio.Event().wait()
+            if self._raise_exc is not None:
+                raise self._raise_exc
             if self._verdicts:
                 return self._verdicts.pop(0)
             return False
@@ -891,7 +894,7 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
     assert reentrant_result.released_count == 3
     assert reentrant_conn.calls == 4
 
-    # 3. Normal release sees False immediately (not held): warns outcome="unconfirmed".
+    # 3. Normal release sees False immediately (not held): warns truthful outcome="not_held".
     not_held_conn = _VerdictConn([False], pid=7007)
     with structlog.testing.capture_logs() as cap_not_held:
         await migrate_mod._release_advisory_lock_bounded(
@@ -901,7 +904,7 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
         )
     assert len(cap_not_held) == 1
     assert cap_not_held[0]["event"] == "migration-advisory-unlock-failed"
-    assert cap_not_held[0]["outcome"] == "unconfirmed"
+    assert cap_not_held[0]["outcome"] == "not_held"
     assert cap_not_held[0]["backend_pid"] == 7007
     assert "conn" not in cap_not_held[0]
 
@@ -924,12 +927,141 @@ async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout
     assert cap_timeout[0]["backend_pid"] == 8008
     assert cap_timeout[0]["error_type"] == "TimeoutError"
 
-    # 6. Closed connection: skipped cleanly with zero SQL calls and no warning.
+    # 6. Pre-closed connection: skipped cleanly with zero SQL calls and no warning.
     closed_conn = _VerdictConn([True, False], closed=True)
     with structlog.testing.capture_logs() as cap_closed:
         await migrate_mod._release_advisory_lock_bounded(closed_conn, lock_name)  # type: ignore[arg-type]
     assert closed_conn.calls == 0
     assert cap_closed == []
+
+    # 7. Mid-release session drop (session_closed with attached error):
+    # non-stranding — never emits migration-advisory-unlock-failed.
+    dropped_conn = _VerdictConn(
+        [],
+        raise_exc=asyncpg.PostgresConnectionError("connection closed mid-unlock"),
+        pid=9099,
+    )
+    with structlog.testing.capture_logs() as cap_dropped:
+        await migrate_mod._release_advisory_lock_bounded(dropped_conn, lock_name)  # type: ignore[arg-type]
+    assert not any(e.get("event") == "migration-advisory-unlock-failed" for e in cap_dropped), (
+        cap_dropped
+    )
+    assert len(cap_dropped) == 1
+    assert cap_dropped[0]["event"] == "migration-advisory-unlock-session-closed"
+    assert cap_dropped[0]["log_level"] == "debug"
+    assert cap_dropped[0]["outcome"] == "session_closed"
+    assert cap_dropped[0]["backend_pid"] == 9099
+
+
+async def test_migration_advisory_lock_and_apply_pending_locked_survive_double_cancel_on_caller_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Double cancellation during compensating advisory-lock release must not
+    strand the session advisory lock on an open caller-owned connection.
+
+    Covers both cancellation paths:
+    1. First cancel during an in-flight ``pg_try_advisory_lock`` probe (where
+       PostgreSQL granted the lock before the reply reached the client), with a
+       second cancel arriving during the ``abandoned_probe_cancelled`` unlock.
+    2. First cancel during ``apply_pending_locked(conn=...)`` while holding the
+       lock, with a second cancel arriving during the ``normal_release`` unlock.
+    """
+    from asyncpg.serverversion import split_server_version_string
+
+    class _DoubleCancelConn:
+        def __init__(self, *, stall_probe_after_grant: bool) -> None:
+            self.advisory = AdvisoryLockState()
+            self.closed = False
+            self.stall_probe_after_grant = stall_probe_after_grant
+            self.probe_granted = asyncio.Event()
+            self.unlock_entered = asyncio.Event()
+            self.allow_unlock = asyncio.Event()
+
+        def get_server_version(self) -> object:
+            return split_server_version_string("18.6")
+
+        def get_server_pid(self) -> int:
+            return 5150
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        async def execute(self, sql: str, *args: object) -> str:
+            return "OK"
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_try_advisory_lock" in sql:
+                granted = self.advisory.handle_fetchval(sql)
+                if self.stall_probe_after_grant:
+                    self.probe_granted.set()
+                    await asyncio.Event().wait()
+                return granted
+            if "pg_advisory_unlock" in sql:
+                self.unlock_entered.set()
+                await self.allow_unlock.wait()
+                return self.advisory.handle_fetchval(sql)
+            raise AssertionError(f"unexpected fetchval SQL: {sql!r}")
+
+    # 1. Abandoned in-flight probe double cancellation on migration_advisory_lock(conn).
+    probe_conn = _DoubleCancelConn(stall_probe_after_grant=True)
+
+    async def _run_probe_lock() -> None:
+        async with migrate_mod.migration_advisory_lock(
+            probe_conn,  # type: ignore[arg-type]
+            schema="taskq",
+        ):
+            pass
+
+    probe_task = asyncio.create_task(_run_probe_lock())
+    await asyncio.wait_for(probe_conn.probe_granted.wait(), timeout=5.0)
+    assert probe_conn.advisory.holds == 1
+
+    probe_task.cancel()
+    await asyncio.wait_for(probe_conn.unlock_entered.wait(), timeout=5.0)
+    # Second cancellation arrives while compensating unlock is awaiting PG.
+    probe_task.cancel()
+    await asyncio.sleep(0)
+    probe_conn.allow_unlock.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(probe_task, timeout=5.0)
+    assert probe_conn.is_closed() is False
+    assert probe_conn.advisory.holds == 0
+
+    # 2. Held-lock double cancellation on apply_pending_locked(conn=...).
+    body_conn = _DoubleCancelConn(stall_probe_after_grant=False)
+    body_entered = asyncio.Event()
+
+    async def _stalled_apply(*_args: object, **_kwargs: object) -> list[Migration]:
+        body_entered.set()
+        await asyncio.Event().wait()
+        return []
+
+    monkeypatch.setattr(migrate_mod, "apply_pending", _stalled_apply)
+
+    body_task = asyncio.create_task(
+        migrate_mod.apply_pending_locked(
+            conn=body_conn,  # type: ignore[arg-type]
+            schema="taskq",
+        )
+    )
+    await asyncio.wait_for(body_entered.wait(), timeout=5.0)
+    assert body_conn.advisory.holds == 1
+
+    body_task.cancel()
+    await asyncio.wait_for(body_conn.unlock_entered.wait(), timeout=5.0)
+    # Second cancellation arrives during finally's normal_release unlock.
+    body_task.cancel()
+    await asyncio.sleep(0)
+    body_conn.allow_unlock.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(body_task, timeout=5.0)
+    assert body_conn.is_closed() is False
+    assert body_conn.advisory.holds == 0
 
 
 # ── list_invalid_indexes schema-parameter binding ────────────────────────

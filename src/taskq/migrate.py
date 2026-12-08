@@ -90,13 +90,16 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, assert_never
 
 import asyncpg
 import structlog
 
 from taskq._advisory import release_session_advisory_lock_bounded
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+from taskq._migrate_concurrent import (
+    INDEX_BUILD_IN_PROGRESS_SQL as _INDEX_BUILD_IN_PROGRESS_SQL,
+)
 from taskq._migrate_concurrent import (
     ConcurrentBlockReason as _ConcurrentBlockReason,
 )
@@ -148,6 +151,7 @@ from taskq._migrate_concurrent import (
 from taskq._migrate_concurrent import (
     verify_index_valid_in_transaction as _verify_index_valid_in_transaction,
 )
+from taskq._shield import shield_until_complete
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
     probe_pg_capabilities,
@@ -300,9 +304,12 @@ class Migration:
 #: while the migration is still waiting. Thirty seconds exceeds any healthy
 #: lock hold by orders of magnitude and is short enough that a fleet parked
 #: behind it survives.
-#: Bounds the wait only: a statement that already holds its lock (an index
-#: build) is never interrupted by ``lock_timeout``. Override per call with
-#: ``apply_pending(..., ddl_lock_timeout=...)``; ``0`` waits indefinitely.
+#: Bounds lock waits only: plain table-scan work is not interrupted by
+#: ``lock_timeout``, whereas ``CREATE INDEX CONCURRENTLY`` still honours
+#: ``lock_timeout`` during its internal lock acquisitions and older-writer
+#: snapshot waits (``WaitForOlderSnapshots``). Override per call with
+#: ``apply_pending(..., ddl_lock_timeout=...)``; pass ``ddl_lock_timeout=0``
+#: for the explicit unlimited-wait opt-out.
 DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT: float = 30.0
 
 
@@ -695,37 +702,37 @@ async def schema_status(
     )
 
 
+_LIST_INVALID_INDEXES_SQL: Final[str] = (
+    "SELECT c.relname\n"
+    "FROM pg_catalog.pg_class c\n"
+    "JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n"
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n"
+    "WHERE n.nspname = $1\n"
+    "  AND c.relkind <> 'I'\n"
+    "  AND NOT i.indisvalid\n"
+    "  AND NOT " + _INDEX_BUILD_IN_PROGRESS_SQL + "\n"
+    "ORDER BY c.relname"
+)
+
+
 async def list_invalid_indexes(conn: asyncpg.Connection, schema: str) -> list[str]:
     """Return the names of orphaned INVALID indexes in ``schema``, sorted by name.
 
     An interrupted ``CREATE INDEX CONCURRENTLY`` leaves an INVALID index
     behind: the query planner ignores it, but writers still maintain it, so
     it is pure overhead (and blocks the re-run's ``IF NOT EXISTS``). Indexes
-    currently being built (present in ``pg_stat_progress_create_index``) are
-    excluded so an active concurrent build is never misreported as debris
-    while it is still in flight. The CLI surfaces orphaned INVALID indexes in
+    currently being built (present in ``pg_stat_progress_create_index``) and
+    partitioned parent indexes (``relkind = 'I'``, which are intentionally
+    ``indisvalid = false`` when staged via ``CREATE INDEX ... ON ONLY`` before
+    child partitions attach, and cannot be dropped with
+    ``DROP INDEX CONCURRENTLY``) are excluded so neither is misreported as
+    orphaned debris. The CLI surfaces orphaned INVALID indexes in
     ``migrate status`` and failure reports so operators never have to query
     the catalogs by hand.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
-    rows = await conn.fetch(
-        """
-        SELECT c.relname
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1
-          AND NOT i.indisvalid
-          AND NOT EXISTS (
-              SELECT 1
-              FROM pg_catalog.pg_stat_progress_create_index p
-              WHERE p.index_relid = i.indexrelid
-          )
-        ORDER BY c.relname
-        """,
-        schema,
-    )
+    rows = await conn.fetch(_LIST_INVALID_INDEXES_SQL, schema)
     return [r["relname"] for r in rows]
 
 
@@ -1269,7 +1276,7 @@ async def apply_pending(
                                 )
                             else:
                                 logger.warning(
-                                    "migration-concurrent-index-completed",
+                                    "migration-concurrent-index-failed",
                                     migration=migration.key,
                                     schema=schema,
                                     table=create.table_name,
@@ -1618,14 +1625,10 @@ async def diagnose_apply_failure(
 
     if ctx is not None and ctx.ran_in_transaction is not None:
         ran_in_transaction: bool | None = ctx.ran_in_transaction
-    elif isinstance(exc, MigrationLockTimeoutError) and exc.migration is not None:
-        ran_in_transaction = exc.rolled_back
     else:
         ran_in_transaction = failed.use_transaction if failed is not None else None
 
-    preflight_drop_committed = (ctx is not None and ctx.preflight_drop_committed) or (
-        isinstance(exc, MigrationLockTimeoutError) and exc.prior_preflight_drop_committed
-    )
+    preflight_drop_committed = ctx is not None and ctx.preflight_drop_committed
 
     invalid: list[str] = []
     if failed is not None and not guard_rejected and ran_in_transaction is False:
@@ -1742,11 +1745,18 @@ async def migration_advisory_lock(
         yield
 
 
+_AdvisoryUnlockReason: TypeAlias = Literal[  # noqa: UP040  # Why: consistent with TypeAlias style in this module.
+    "normal_release",
+    "abandoned_probe_timeout",
+    "abandoned_probe_cancelled",
+]
+
+
 async def _release_advisory_lock_bounded(
     conn: asyncpg.Connection,
     lock_name: str,
     *,
-    reason: str = "normal_release",
+    reason: _AdvisoryUnlockReason = "normal_release",
 ) -> None:
     """Release *lock_name* on *conn* to zero within :data:`CLOSE_TIMEOUT_SECS`.
 
@@ -1762,7 +1772,20 @@ async def _release_advisory_lock_bounded(
     )
     if result.outcome == "released":
         return
-    if result.outcome == "session_closed" and result.error is None:
+    if result.outcome == "session_closed":
+        # A closed PostgreSQL session cannot hold a session-level advisory lock
+        # regardless of whether it closed before or mid-unlock; never emit the
+        # stranding warning event for it.
+        if result.error is not None:
+            logger.debug(
+                "migration-advisory-unlock-session-closed",
+                lock_name=lock_name,
+                reason=reason,
+                outcome="session_closed",
+                backend_pid=_conn_backend_pid(conn),
+                error_type=type(result.error).__name__,
+                error=safe_exception_message(result.error) or type(result.error).__name__,
+            )
         return
     if result.outcome == "not_held" and reason != "normal_release":
         # Abandoned in-flight probe may not have acquired the lock server-side.
@@ -1789,7 +1812,7 @@ async def _release_advisory_lock_bounded(
             "migration-advisory-unlock-failed",
             lock_name=lock_name,
             reason=reason,
-            outcome="unconfirmed",
+            outcome="not_held",
             backend_pid=backend_pid,
             error_type="AdvisoryLockNotHeld",
             error="pg_advisory_unlock returned False; lock was not held by this session",
@@ -1813,19 +1836,21 @@ async def _release_advisory_lock_bounded(
             error=detail,
         )
         return
-
-    err = result.error
-    logger.warning(
-        "migration-advisory-unlock-failed",
-        lock_name=lock_name,
-        reason=reason,
-        outcome="error",
-        backend_pid=backend_pid,
-        error_type=type(err).__name__ if err is not None else "Exception",
-        error=(safe_exception_message(err) or type(err).__name__)
-        if err is not None
-        else "advisory unlock failed",
-    )
+    if result.outcome == "error":
+        err = result.error
+        logger.warning(
+            "migration-advisory-unlock-failed",
+            lock_name=lock_name,
+            reason=reason,
+            outcome="error",
+            backend_pid=backend_pid,
+            error_type=type(err).__name__ if err is not None else "Exception",
+            error=(safe_exception_message(err) or type(err).__name__)
+            if err is not None
+            else "advisory unlock failed",
+        )
+        return
+    assert_never(result.outcome)
 
 
 @contextlib.asynccontextmanager
@@ -1938,14 +1963,18 @@ async def _migration_advisory_lock_with_capabilities(
             # granted the session lock before the reply reached us; release it
             # so a caller-owned connection cannot exit as a wedged holder.
             if probe_in_flight:
-                await _release_advisory_lock_bounded(
-                    conn, lock_name, reason="abandoned_probe_timeout"
+                await shield_until_complete(
+                    _release_advisory_lock_bounded(
+                        conn, lock_name, reason="abandoned_probe_timeout"
+                    )
                 )
             raise SystemExit(contention_msg) from exc
         except asyncio.CancelledError:
             if probe_in_flight:
-                await _release_advisory_lock_bounded(
-                    conn, lock_name, reason="abandoned_probe_cancelled"
+                await shield_until_complete(
+                    _release_advisory_lock_bounded(
+                        conn, lock_name, reason="abandoned_probe_cancelled"
+                    )
                 )
             raise
         if acquired:
@@ -2011,7 +2040,9 @@ async def _migration_advisory_lock_with_capabilities(
             )
         yield capabilities
     finally:
-        await _release_advisory_lock_bounded(conn, lock_name, reason="normal_release")
+        await shield_until_complete(
+            _release_advisory_lock_bounded(conn, lock_name, reason="normal_release")
+        )
 
 
 async def apply_pending_locked(
@@ -2060,10 +2091,13 @@ async def apply_pending_locked(
     GUCs are deliberately **not** restored on exit and persist after this call
     returns — callers reusing that connection must close it or restore those
     GUCs themselves — whereas a losing contender connection is returned
-    untouched. Each migration then bounds its own table-lock waits with
-    ``ddl_lock_timeout`` (see :func:`apply_pending`), which never interrupts a
-    statement that already holds its lock. Pass ``0`` to wait indefinitely for
-    both the probe and lock. A caller-owned connection that arrives already
+    untouched. Each migration then bounds its own DDL lock waits with
+    ``ddl_lock_timeout`` (see :func:`apply_pending`): plain table-scan work is
+    not interrupted by ``lock_timeout``, while ``CREATE INDEX CONCURRENTLY``
+    honours ``lock_timeout`` during its internal lock acquisitions and
+    older-writer snapshot waits (pass ``ddl_lock_timeout=0`` for the explicit
+    unlimited-wait opt-out). Pass ``lock_timeout=0`` to wait indefinitely for
+    both the probe and advisory lock. A caller-owned connection that arrives already
     inside an open transaction polls inside that transaction until
     :func:`apply_pending` refuses any pending non-transactional migration.
     Losing the race raises :class:`SystemExit` naming the contention, rather

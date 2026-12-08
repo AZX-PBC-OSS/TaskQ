@@ -3,10 +3,12 @@
 import io
 import json
 import logging
+import os
 import subprocess
 import sys
 import types
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
 import structlog
@@ -15,6 +17,8 @@ from opentelemetry.sdk.trace import TracerProvider
 import taskq.obs as obs_mod
 import taskq.obs._structlog as structlog_mod
 from taskq.testing.otel import _unpin_cached_loggers
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -436,12 +440,18 @@ def test_configure_cli_logging_if_unconfigured_preserves_capture_host_and_handle
 def test_configure_cli_logging_if_unconfigured_installs_stderr_handler_in_clean_process() -> None:
     """In a clean unconfigured Python process, ``configure_cli_logging_if_unconfigured``
     installs ``_StderrStreamHandler`` and emits structured INFO logs to stderr."""
+    src_dir = str(_REPO_ROOT / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
     script = """
-import json
 import logging
+import sys
+from pathlib import Path
+import taskq
 import taskq.obs as obs_mod
 import taskq.obs._structlog as structlog_mod
 
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
 assert logging.root.handlers == [], logging.root.handlers
 assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
 assert obs_mod.is_logging_configured() is True
@@ -449,7 +459,9 @@ assert any(isinstance(h, structlog_mod._StderrStreamHandler) for h in logging.ro
 obs_mod.get_logger("taskq.migrate").info("cli-stderr-event", step="ok")
 """
     proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,

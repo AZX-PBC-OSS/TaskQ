@@ -1,7 +1,12 @@
 """Tests for taskq.cli ui sub-app: serve command and settings resolution."""
 
 import asyncio
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Generator
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -13,6 +18,8 @@ from taskq.cli import app
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = [pytest.mark.otel]
 
@@ -1005,20 +1012,79 @@ def test_ui_serve_reports_an_unsupported_server_without_a_traceback(
     assert "17.5" in captured.err
 
 
-def test_ui_pre_phase_migrations_configures_stderr_logging_and_preserves_host_chain(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """``ui serve --migrate`` (via ``_apply_pre_phase_migrations``) configures
-    stderr logging when unconfigured so migration progress events reach stderr,
-    while preserving a host-configured structlog processor chain or
-    ``capture_logs``."""
-    import json
+def test_ui_pre_phase_migrations_configures_stderr_logging_in_clean_process() -> None:
+    """In a clean unconfigured process, ``ui serve --migrate`` (via
+    ``_apply_pre_phase_migrations``) configures stderr logging so
+    ``migration-concurrent-index-started`` reaches stderr as structured JSON."""
+    src_dir = str(_REPO_ROOT / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
+    script = """
+import asyncio
+import logging
+import sys
+from pathlib import Path
+import taskq
+import taskq.cli as cli_mod
+import taskq.obs._structlog as structlog_mod
+from taskq.cli import _apply_pre_phase_migrations
 
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
+assert logging.root.handlers == [], logging.root.handlers
+
+async def _emit_progress(*_args, **_kwargs):
+    cli_mod.migrate_mod.logger.info(
+        "migration-concurrent-index-started",
+        migration="90.00.00_01:pre",
+        schema="taskq",
+        table="jobs",
+        index="jobs_ui_idx",
+        mode="concurrent",
+    )
+    return []
+
+cli_mod.migrate_mod.apply_pending_locked = _emit_progress
+asyncio.run(
+    _apply_pre_phase_migrations(
+        conn_factory=None,
+        pg_dsn="postgresql://u:p@h:5432/db",
+        schema="taskq",
+        direct_tls=False,
+        connect_timeout=10.0,
+    )
+)
+assert structlog_mod.is_logging_configured() is True
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == ""
+    err_records = [
+        json.loads(line) for line in proc.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    assert any(
+        r.get("event") == "migration-concurrent-index-started" and r.get("level") == "info"
+        for r in err_records
+    ), err_records
+
+
+def test_ui_pre_phase_migrations_preserves_host_chain_and_capture_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-process ``_apply_pre_phase_migrations`` preserves a host-configured
+    structlog processor chain and ``structlog.testing.capture_logs()``."""
     import structlog
 
     import taskq.cli as cli_mod
     import taskq.obs._structlog as structlog_mod
     from taskq.cli import _apply_pre_phase_migrations
+    from taskq.testing.otel import logging_configured_guard
 
     async def _emit_progress(*_args: object, **_kwargs: object) -> list[object]:
         cli_mod.migrate_mod.logger.info(
@@ -1033,31 +1099,7 @@ def test_ui_pre_phase_migrations_configures_stderr_logging_and_preserves_host_ch
 
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending_locked", _emit_progress)
 
-    # 1. Unconfigured process: progress event reaches stderr as structured JSON.
-    asyncio.run(
-        _apply_pre_phase_migrations(
-            conn_factory=None,
-            pg_dsn="postgresql://u:p@h:5432/db",
-            schema="taskq",
-            direct_tls=False,
-            connect_timeout=10.0,
-        )
-    )
-    err_records = [
-        json.loads(line)
-        for line in capsys.readouterr().err.splitlines()
-        if line.strip().startswith("{")
-    ]
-    assert any(
-        r.get("event") == "migration-concurrent-index-started" and r.get("level") == "info"
-        for r in err_records
-    ), err_records
-
-    # Reset logging state (including cached logger pins) to simulate a
-    # host-configured caller and a capture_logs window.
-    from taskq.testing.otel import logging_configured_guard
-
-    # 2. Host-configured processor chain: preserved untouched.
+    # 1. Host-configured processor chain: preserved untouched.
     with logging_configured_guard():
         host_processors: list[structlog.types.Processor] = [
             structlog.processors.JSONRenderer(),
@@ -1079,7 +1121,7 @@ def test_ui_pre_phase_migrations_configures_stderr_logging_and_preserves_host_ch
         assert structlog.get_config()["processors"] is host_processors
         assert structlog_mod.is_logging_configured() is False
 
-    # 3. capture_logs() window: preserved untouched and captures migration logs.
+    # 2. capture_logs() window: preserved untouched and captures migration logs.
     with logging_configured_guard(), structlog.testing.capture_logs() as captured:
         asyncio.run(
             _apply_pre_phase_migrations(

@@ -942,11 +942,15 @@ async def test_concurrent_index_build_respects_ddl_lock_timeout_without_claiming
         completed_events = [
             e for e in captured if e.get("event") == "migration-concurrent-index-completed"
         ]
-        assert len(completed_events) == 1
-        assert completed_events[0]["log_level"] == "warning"
-        assert completed_events[0]["outcome"] == "failed"
-        assert completed_events[0]["error_type"] == "MigrationLockTimeoutError"
-        assert "ddl_lock_timeout" in str(completed_events[0]["error"])
+        failed_events = [
+            e for e in captured if e.get("event") == "migration-concurrent-index-failed"
+        ]
+        assert completed_events == []
+        assert len(failed_events) == 1
+        assert failed_events[0]["log_level"] == "warning"
+        assert failed_events[0]["outcome"] == "failed"
+        assert failed_events[0]["error_type"] == "MigrationLockTimeoutError"
+        assert "ddl_lock_timeout" in str(failed_events[0]["error"])
     finally:
         await close_conn_bounded(locker, "migrate-locker", 5.0)
         await _drop_schema(conn, schema)
@@ -1191,7 +1195,7 @@ async def test_vanilla_pg_concurrent_index_issues_zero_timescaledb_catalog_queri
     pg_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Vanilla PostgreSQL detects extension absence once via pg_extension and
-    never queries _timescaledb_catalog."""
+    never queries TimescaleDB metadata views or internal catalogs."""
     schema = f"mig_nt_van_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
     queries: list[str] = []
@@ -1239,9 +1243,9 @@ async def test_vanilla_pg_concurrent_index_issues_zero_timescaledb_catalog_queri
             schema=schema,
         )
         assert [x.key for x in applied] == [m.key]
-        assert not any("_timescaledb_catalog" in q for q in queries), (
-            f"vanilla PG must never query _timescaledb_catalog: {queries}"
-        )
+        assert not any(
+            "_timescaledb_catalog" in q or "timescaledb_information" in q for q in queries
+        ), f"vanilla PG must never query TimescaleDB catalogs/views: {queries}"
         ext_probes = [q for q in queries if "pg_catalog.pg_extension" in q]
         assert len(ext_probes) == 1
     finally:
@@ -1339,6 +1343,8 @@ async def test_legacy_drop_and_create_pair_fails_closed_when_valid_index_exists(
         assert ctx is not None and ctx.is_guard_error is True
         action = ctx.guard_action
         assert isinstance(action, str)
+        assert "pg_get_indexdef" in action
+        assert f'DROP INDEX CONCURRENTLY "{schema}"."{index}"' in action
         assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in action
         assert "separate migrations" in action
 
@@ -1769,5 +1775,311 @@ async def test_concurrent_index_postflight_verification_succeeds_under_share_upd
         assert m.key in await migrate_mod.list_applied(conn, schema)
     finally:
         await close_conn_bounded(locker, "migrate-locker", 5.0)
+        await _drop_schema(conn, schema)
+        await close_conn_bounded(conn, "migrate-no-tx", 5.0)
+
+
+async def test_preflight_refuses_dropping_in_flight_concurrent_index_build(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preflight must not classify an active in-flight ``CREATE INDEX CONCURRENTLY``
+    build (present in ``pg_stat_progress_create_index``) as orphaned ``INVALID``
+    debris: it refuses cleanly before issuing any DDL, leaves the live build
+    running, reports pre-execution guard refusal truthfully, and once the build
+    finishes a re-run of ``apply_pending`` succeeds without rebuilding."""
+    schema = f"mig_nt_inflight_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    builder = await asyncpg.connect(pg_dsn)
+    blocker = await asyncpg.connect(pg_dsn)
+    blocker_tx = blocker.transaction()
+    build_task: asyncio.Task[str] | None = None
+    try:
+        await _drop_schema(conn, schema)
+        real = await _bootstrap(conn, schema)
+        await conn.execute(
+            f'CREATE TABLE "{schema}".inflight_items (id bigint PRIMARY KEY, payload text NOT NULL)'
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".inflight_items (id, payload) '  # noqa: S608  # Why: schema is a test-generated identifier.
+            "SELECT g, repeat('x', 40) FROM generate_series(1, 1000) AS g"
+        )
+
+        # Park an out-of-band CREATE INDEX CONCURRENTLY in WaitForOlderSnapshots:
+        # the catalog row exists with indisvalid = false, but the build is live.
+        await blocker_tx.start()
+        await blocker.execute(
+            f'UPDATE "{schema}".inflight_items SET payload = payload WHERE id = 1'  # noqa: S608  # Why: schema is a test-generated identifier.
+        )
+        builder_pid = await builder.fetchval("SELECT pg_backend_pid()")
+        build_task = asyncio.create_task(
+            builder.execute(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS inflight_payload_idx "
+                f'ON "{schema}".inflight_items (payload)'
+            )
+        )
+        async with asyncio.timeout(15):
+            while True:
+                if build_task.done():
+                    await build_task
+                    pytest.fail("in-flight build finished before it could be observed")
+                command = await conn.fetchval(
+                    "SELECT command FROM pg_stat_progress_create_index WHERE pid = $1",
+                    builder_pid,
+                )
+                if command == "CREATE INDEX CONCURRENTLY":
+                    break
+                await asyncio.sleep(0.01)
+
+        assert await migrate_mod.list_invalid_indexes(conn, schema) == []
+
+        m = _fake_migration(
+            "90.41.00_01",
+            "pre",
+            "-- taskq:no-transaction\n"
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS inflight_payload_idx "
+            'ON "{schema}".inflight_items (payload);\n',
+            use_transaction=False,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m])
+
+        with (
+            structlog.testing.capture_logs() as captured,
+            pytest.raises(RuntimeError, match="currently being built") as exc_info,
+        ):
+            async with asyncio.timeout(15):
+                await migrate_mod.apply_pending(conn, schema=schema, ddl_lock_timeout=1.0)
+
+        assert not any(e.get("event") == "migration-dropping-invalid-index" for e in captured), (
+            f"preflight must not drop an active in-flight build: {captured}"
+        )
+        assert build_task is not None and not build_task.done(), (
+            "the active in-flight build must remain running untouched"
+        )
+        assert "inflight_payload_idx" in str(exc_info.value)
+        assert m.key not in await migrate_mod.list_applied(conn, schema)
+
+        diag = await migrate_mod.diagnose_apply_failure(conn, schema, exc_info.value)
+        assert diag.guard_rejected is True
+        assert diag.failed_filename == m.filename
+        report = "\n".join(migrate_mod.render_apply_failure_lines(diag))
+        assert "Nothing was executed" in report
+        assert "statements before the failure remain applied" not in report
+        assert "wait for the active index build" in report
+        assert "inflight_payload_idx" in report
+
+        # Release the blocker so the out-of-band build finishes cleanly.
+        await blocker_tx.rollback()
+        async with asyncio.timeout(20):
+            await build_task
+        build_task = None
+
+        oid_before = await conn.fetchval(
+            """
+            SELECT c.oid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = 'inflight_payload_idx'
+            """,
+            schema,
+        )
+        assert oid_before is not None
+        assert await _index_validity(conn, schema, "inflight_payload_idx") is True
+
+        # Re-run now converges cleanly without dropping or rebuilding the index.
+        applied = await migrate_mod.apply_pending(conn, schema=schema)
+        assert [x.key for x in applied] == [m.key]
+        oid_after = await conn.fetchval(
+            """
+            SELECT c.oid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = 'inflight_payload_idx'
+            """,
+            schema,
+        )
+        assert oid_after == oid_before
+        assert await _index_validity(conn, schema, "inflight_payload_idx") is True
+    finally:
+        if blocker.is_in_transaction():
+            await blocker_tx.rollback()
+        if build_task is not None:
+            with contextlib.suppress(BaseException):
+                async with asyncio.timeout(20):
+                    await build_task
+        await close_conn_bounded(blocker, "inflight-blocker", 5.0)
+        await close_conn_bounded(builder, "inflight-builder", 5.0)
+        await _drop_schema(conn, schema)
+        await close_conn_bounded(conn, "inflight-migrator", 5.0)
+
+
+def test_list_invalid_indexes_and_status_exclude_staged_partitioned_parent_index(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliberately staged partitioned parent indexes (``CREATE INDEX ... ON ONLY``,
+    ``relkind = 'I'``, ``indisvalid = false``) are excluded from
+    ``list_invalid_indexes`` and ``taskq migrate status`` while genuine regular-table
+    ``INVALID`` debris is still reported."""
+    schema = f"mig_nt_partonly_{new_base62()}".lower()
+
+    async def _setup_and_check_catalog() -> None:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await _drop_schema(conn, schema)
+            await _bootstrap(conn, schema)
+            await conn.execute(
+                f'CREATE TABLE "{schema}".part_staged (id int NOT NULL, bucket int NOT NULL) '
+                "PARTITION BY RANGE (bucket)"
+            )
+            await conn.execute(
+                f'CREATE TABLE "{schema}".part_staged_p0 '
+                f'PARTITION OF "{schema}".part_staged FOR VALUES FROM (0) TO (100)'
+            )
+            await conn.execute(
+                f'CREATE INDEX staged_parent_only_idx ON ONLY "{schema}".part_staged (id)'
+            )
+            row = await conn.fetchrow(
+                """
+                SELECT c.relkind::text AS relkind, ix.indisvalid
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+                WHERE n.nspname = $1 AND c.relname = 'staged_parent_only_idx'
+                """,
+                schema,
+            )
+            assert row is not None
+            assert row["relkind"] == "I"
+            assert row["indisvalid"] is False
+
+            # Staged partitioned parent index alone: must NOT be reported as orphaned debris.
+            assert await migrate_mod.list_invalid_indexes(conn, schema) == []
+
+            # Stage a genuine regular-table INVALID index alongside it to verify
+            # positive detection still fires while the partitioned parent stays excluded.
+            await _stage_invalid_index(conn, schema, "real_debris_tbl", "real_debris_idx")
+            assert await migrate_mod.list_invalid_indexes(conn, schema) == ["real_debris_idx"]
+        finally:
+            await close_conn_bounded(conn, "migrate-no-tx", 5.0)
+
+    async def _cleanup() -> None:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await _drop_schema(conn, schema)
+        finally:
+            await close_conn_bounded(conn, "migrate-no-tx", 5.0)
+
+    asyncio.run(_setup_and_check_catalog())
+    monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+    try:
+        result = CliRunner().invoke(app, ["migrate", "status"])
+        assert result.exit_code == 0, result.output
+        plain = plain_cli_output(result.output)
+        assert f'INVALID index(es) in schema "{schema}": real_debris_idx' in plain
+        assert "staged_parent_only_idx" not in plain
+    finally:
+        asyncio.run(_cleanup())
+
+
+async def test_legacy_drop_and_create_pair_crash_after_build_before_ledger_recovery(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact crash-after-build / before-ledger recovery on a legacy ``DROP; CREATE`` pair:
+
+    1. Build succeeds, then the run fails before recording ``schema_migrations``.
+    2. Re-running fails closed (preserving the existing valid index untouched)
+       and renders actionable operator instructions naming ``pg_get_indexdef``
+       and ``DROP INDEX CONCURRENTLY``.
+    3. Following those instructions (inspect + explicit ``DROP INDEX CONCURRENTLY``)
+       and re-running ``apply_pending`` rebuilds the valid index and records the
+       ledger row cleanly.
+    """
+    schema = f"mig_nt_legcrash_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        real = await _bootstrap(conn, schema)
+        index = "legacy_crash_recovery_idx"
+        m = _fake_migration(
+            "90.42.00_01",
+            "pre",
+            "-- taskq:no-transaction\n"
+            f'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".{index};\n'
+            f'CREATE INDEX CONCURRENTLY IF NOT EXISTS {index} ON "{schema}".jobs (queue);\n',
+            use_transaction=False,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m])
+
+        # 1. Simulate a crash right after CREATE INDEX CONCURRENTLY commits and
+        # before the ledger insert commits.
+        class _CrashBeforeLedgerProxy:
+            def __init__(self, inner: asyncpg.Connection) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+            async def execute(self, sql: str, *args: object) -> str:
+                if "INSERT INTO" in sql and "schema_migrations" in sql:
+                    raise RuntimeError("simulated disconnect before ledger commit")
+                return await self._inner.execute(sql, *args)
+
+        with pytest.raises(RuntimeError, match="simulated disconnect before ledger commit"):
+            await migrate_mod.apply_pending(
+                _CrashBeforeLedgerProxy(conn),  # type: ignore[arg-type]
+                schema=schema,
+            )
+
+        assert await _index_validity(conn, schema, index) is True
+        assert m.key not in await migrate_mod.list_applied(conn, schema)
+        oid_after_crash = await conn.fetchval(
+            """
+            SELECT c.oid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2
+            """,
+            schema,
+            index,
+        )
+        assert oid_after_crash is not None
+
+        # 2. Re-run fails closed and preserves the valid index untouched.
+        with pytest.raises(ValueError, match="DROP; CREATE") as exc_info:
+            await migrate_mod.apply_pending(conn, schema=schema)
+
+        diag = await migrate_mod.diagnose_apply_failure(conn, schema, exc_info.value)
+        assert diag.guard_rejected is True
+        report = "\n".join(migrate_mod.render_apply_failure_lines(diag))
+        assert "Nothing was executed" in report
+        assert f'SELECT pg_get_indexdef(\'"{schema}"."{index}"\'::regclass)' in report
+        assert f'DROP INDEX CONCURRENTLY "{schema}"."{index}"' in report
+
+        oid_after_refusal = await conn.fetchval(
+            """
+            SELECT c.oid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2
+            """,
+            schema,
+            index,
+        )
+        assert oid_after_refusal == oid_after_crash
+        assert m.key not in await migrate_mod.list_applied(conn, schema)
+
+        # 3. Follow the documented operator recovery steps verbatim and re-run.
+        indexdef = await conn.fetchval(
+            f'SELECT pg_get_indexdef(\'"{schema}"."{index}"\'::regclass)'
+        )
+        assert isinstance(indexdef, str) and index in indexdef
+        await conn.execute(f'DROP INDEX CONCURRENTLY "{schema}"."{index}"')
+
+        applied = await migrate_mod.apply_pending(conn, schema=schema)
+        assert [x.key for x in applied] == [m.key]
+        assert await _index_validity(conn, schema, index) is True
+        ledger = await _ledger_transactions(conn, schema)
+        assert ledger[m.key] is False
+    finally:
         await _drop_schema(conn, schema)
         await close_conn_bounded(conn, "migrate-no-tx", 5.0)

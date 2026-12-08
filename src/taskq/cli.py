@@ -989,7 +989,8 @@ def _configure_migrate_logging() -> None:
     Resolves only ``TASKQ_LOG_LEVEL``, ``TASKQ_LOG_FORMAT``, and
     ``TASKQ_LOG_EVENTS_LEVEL`` so migration progress events
     (``migration-concurrent-index-started``,
-    ``migration-concurrent-index-completed``, ``migration-advisory-lock-waiting``)
+    ``migration-concurrent-index-completed``,
+    ``migration-concurrent-index-failed``, ``migration-advisory-lock-waiting``)
     are visible on stderr during deploy runs without loading unrelated
     worker-only settings or replacing a host/test logging configuration.
     """

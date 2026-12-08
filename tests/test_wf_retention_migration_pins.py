@@ -46,15 +46,17 @@ def _migration() -> migrate_mod.Migration:
     return discovered[0]
 
 
-# ── the: the transactional plain shape (the boot-race deadlock law) ─────
+# ── Transactional plain shape (historical protocol & checksum stability) ──
 
 
 def test_migration_is_transactional_no_directive() -> None:
-    """The file carries no ``taskq:no-transaction`` directive and the
-    runner applies it TRANSACTIONALLY: ``use_transaction is True`` — the
-    no-transaction CONCURRENTLY form deadlocks the boot race
-    (tests/test_attack_lifecycle_edges.py::test_boot_race_8_appliers_
-    fresh_schema, the 01.00.06_01 law re-proven)."""
+    """The shipped file carries no ``taskq:no-transaction`` directive and runs
+    transactionally (``use_transaction is True``).
+
+    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
+    a ``CREATE INDEX CONCURRENTLY`` version deadlocked concurrent boot races,
+    so the migration shipped in plain transactional form and remains
+    byte-identical for ledger checksum stability."""
     sql = _migration_file().read_text()
     leading = []
     for line in sql.splitlines():
@@ -65,24 +67,25 @@ def test_migration_is_transactional_no_directive() -> None:
         break
     assert not any("taskq:no-transaction" in line for line in leading), "\n".join(leading[:10])
     assert _migration().use_transaction is True, (
-        "the runner would apply the file statement by statement outside a "
-        "transaction — the CONCURRENTLY deadlock shape came back (the "
-        "01.00.06_01 law; the boot race loses appliers to it)"
+        "shipped 01.00.35_01_pre_wf_flow_history_indexes.sql must remain transactional "
+        "for ledger checksum stability"
     )
 
 
 def test_migration_statements_are_the_plain_shape() -> None:
     """Every statement body is ``DROP INDEX IF EXISTS`` /
-    ``CREATE INDEX IF not EXISTS`` — no ``CONCURRENTLY`` anywhere (the
-    deadlock law: a CIC under apply_pending_locked's advisory lock
-    cycles with the parked waiters; a plain build's locks just queue).
-    Transactional + IF not EXISTS stays idempotent: a re-run skips the
-    built indexes, and the DROP-first fixes an INVALID HAND-built index
-    (an interrupted by-hand CONCURRENTLY build's debris)."""
+    ``CREATE INDEX IF NOT EXISTS`` without ``CONCURRENTLY``.
+
+    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
+    ``CONCURRENTLY`` deadlocked parked waiters, so this file shipped in plain
+    transactional form and remains byte-identical for ledger checksum stability.
+    Transactional + ``IF NOT EXISTS`` stays idempotent on re-runs, and the
+    leading ``DROP INDEX IF EXISTS`` cleans up an interrupted manual
+    ``CONCURRENTLY`` build."""
     sql = _migration_file().read_text()
     assert "CONCURRENTLY" not in "\n".join(
         line for line in sql.splitlines() if not line.strip().startswith("--")
-    ), "a CONCURRENTLY statement rides outside the comments — the deadlock shape came back"
+    ), "shipped migration unexpectedly contains CONCURRENTLY outside comments"
     bodies = [
         "\n".join(
             line for line in stmt.splitlines() if line.strip() and not line.strip().startswith("--")

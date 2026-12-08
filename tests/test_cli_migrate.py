@@ -1,6 +1,8 @@
 """Tests for taskq migrate CLI subcommand: status and up."""
 
 import asyncio
+import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -18,6 +20,7 @@ from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
 from tests._advisory_fake import AdvisoryLockState
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
 
 
@@ -1294,15 +1297,22 @@ def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without
     import subprocess
     import sys
 
+    src_dir = str(_REPO_ROOT / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
     script = """
 import logging
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 from asyncpg.serverversion import split_server_version_string
+import taskq
 import taskq.cli as cli_mod
 from taskq.cli import app
 from taskq.migrate import Migration
 from tests._advisory_fake import AdvisoryLockState
 
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
 assert logging.root.handlers == [], logging.root.handlers
 
 class _NoopTx:
@@ -1377,7 +1387,9 @@ cli_mod.migrate_mod.discover = lambda: [migration]
 app(["migrate", "up"], standalone_mode=False)
 """
     proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
@@ -1408,15 +1420,22 @@ def test_migrate_disable_hypertables_emits_info_logs_to_stderr_when_unconfigured
     import subprocess
     import sys
 
+    src_dir = str(_REPO_ROOT / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
     script = """
 import logging
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
 from asyncpg.serverversion import split_server_version_string
+import taskq
 import taskq.cli as cli_mod
 from taskq.cli import app
 from taskq.timescale import HypertableReport
 from tests._advisory_fake import AdvisoryLockState
 
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
 assert logging.root.handlers == [], logging.root.handlers
 
 class _ContendedDisableConn:
@@ -1450,7 +1469,9 @@ cli_mod.disable_hypertables = AsyncMock(return_value=HypertableReport())
 app(["migrate", "disable-hypertables"], standalone_mode=False)
 """
     proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
