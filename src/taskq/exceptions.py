@@ -42,6 +42,7 @@ __all__ = [
     "IllegalStateTransition",
     "IsolatedActorError",
     "IsolatedProcessCrashedError",
+    "IsolatedResultValidationError",
     "JobFailed",
     "MaxActiveRunsExceededError",
     "MaxActiveRunsLockTimeoutError",
@@ -2009,3 +2010,30 @@ class IsolatedActorError(TaskQError):
         self.is_system_exit = is_system_exit
         self.exit_code = exit_code
         super().__init__(remote_error_message)
+
+
+class IsolatedResultValidationError(TaskQError):
+    """Parent-side reconstruction of an isolated actor's JSON result failed.
+
+    Raised when ``ActorRef.result_adapter.validate_json`` rejects the JSON
+    returned by a healthy ``@actor(isolate=True)`` child process (for example,
+    when ``on_success`` is registered and the actor returned a shape that does
+    not round-trip through its declared return annotation).
+
+    Non-retryable: the actor body already ran to completion in the child
+    process and its side effects may have landed, so retrying would repeat
+    completed work and reproduce the same mismatch. Distinct from
+    :class:`PayloadValidationError` (the input payload was valid) and
+    :class:`IsolatedProcessCrashedError` (the child process stayed healthy).
+    """
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        actor: str | None = None,
+        validation_errors: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.actor = actor
+        self.validation_errors: list[dict[str, object]] = validation_errors or []
+        super().__init__(detail)

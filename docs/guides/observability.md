@@ -693,6 +693,10 @@ The in-worker watchdog (`taskq.worker._watchdog`; [workers.md: In-worker watchdo
 | `taskq.worker.loop_tick_age_seconds` | gauge | `s` | `loop` | Seconds since each interval-driven sibling loop (heartbeat, producer, the leader loops, ...) last ticked: the `/ready` body's `loop_tick_ages`, exported. A loop whose age grows past its period × grace factor is the stale-loop-tick trip in the making. |
 | `taskq.worker.loop_stall_attributions` | counter | `1` | `actor` (bounded), `kind` (`blocking_call`, `gil_held`) | Attributed event-loop stalls: each warn-tier and trip-tier stall names the registered actor whose frame sat under the work holding the interpreter, and classifies it (below). |
 | `taskq.worker.sibling_crashes_total` | counter | `1` | `loop` | Sibling task exits by exception (never cancellations): the crash that sets the shutdown event and takes the worker down. |
+| `taskq.worker.shutdown_duration_seconds` | histogram | `s` | n/a | Clean shutdown wall-clock time; a trip records nothing here, so a missing sample beside a `shutdown-deadline` trip is the expected shape. |
+| `taskq.worker.loop_idle_fraction` | histogram | `1` | n/a | Sampled idle fraction of this worker's event loop, ONE SAMPLE PER HEARTBEAT WINDOW: the share of the lag watchdog's polls in the window whose event-loop thread was parked in its idle selector wait (the CPython asyncio loop's no-ready-callbacks state), published beside the windowed stall tally in the `workers` row metadata as `loop_idle`. Buckets: 0, 0.05, 0.1, 0.2 ... 0.9, 1.0 (bounded - the value is a fraction). Read [its limits](#windowed-stall-tally-and-loop-idle-fraction) before alerting on it: it is a sampled proportion, not a utilisation integral. |
+
+Read them together: `event_loop_lag_seconds` rising → `watchdog_loop_lag_warns_total` → `watchdog_trips_total{detector="event-loop-lag"}` is one stall escalating through the tiers; `loop_tick_age_seconds{loop="heartbeat"}` climbing while the lag histogram stays flat is a loop that is scheduling but not ticking (blocked on an await: a pool acquire, a wedged connection), the `stale-loop-tick` shape.
 
 ### Process-isolated sync-actor pool
 
@@ -701,13 +705,9 @@ Emitted by workers hosting at least one `@actor(isolate=True)` handler. All labe
 | Metric name | Kind | Unit | Attributes | Description |
 |---|---|---|---|---|
 | `taskq.isolate.pool_slots` | gauge | `{slot}` | `state` (`idle`, `busy`, `starting`, `recycling`, `respawning`) | Current number of isolated worker process slots in each lifecycle state. |
-| `taskq.isolate.slot_wait_seconds` | histogram | `s` | n/a | Seconds a consumer waited to acquire an idle isolated worker process slot. |
+| `taskq.isolate.slot_wait_seconds` | histogram | `s` | n/a | Seconds a consumer waited to acquire an idle isolated worker process slot (recorded on both successful acquisition and timeout/unavailability). |
 | `taskq.isolate.process_recycles_total` | counter | `1` | `reason` (`max_tasks`, `max_memory`) | Isolated child worker processes recycled asynchronously after task completion. |
-| `taskq.isolate.process_crashes_total` | counter | `1` | `signal` (`SIGKILL`, `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGTERM`, `SIGILL`, `exit_nonzero`, `protocol_error`, `other`) | Mid-flight isolated child process crashes or IPC protocol violations. |
-| `taskq.worker.shutdown_duration_seconds` | histogram | `s` | n/a | Clean shutdown wall-clock time; a trip records nothing here, so a missing sample beside a `shutdown-deadline` trip is the expected shape. |
-| `taskq.worker.loop_idle_fraction` | histogram | `1` | n/a | Sampled idle fraction of this worker's event loop, ONE SAMPLE PER HEARTBEAT WINDOW: the share of the lag watchdog's polls in the window whose event-loop thread was parked in its idle selector wait (the CPython asyncio loop's no-ready-callbacks state), published beside the windowed stall tally in the `workers` row metadata as `loop_idle`. Buckets: 0, 0.05, 0.1, 0.2 ... 0.9, 1.0 (bounded - the value is a fraction). Read [its limits](#windowed-stall-tally-and-loop-idle-fraction) before alerting on it: it is a sampled proportion, not a utilisation integral. |
-
-Read them together: `event_loop_lag_seconds` rising → `watchdog_loop_lag_warns_total` → `watchdog_trips_total{detector="event-loop-lag"}` is one stall escalating through the tiers; `loop_tick_age_seconds{loop="heartbeat"}` climbing while the lag histogram stays flat is a loop that is scheduling but not ticking (blocked on an await: a pool acquire, a wedged connection), the `stale-loop-tick` shape.
+| `taskq.isolate.process_crashes_total` | counter | `1` | `signal` (`SIGKILL`, `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGTERM`, `SIGILL`, `exit_nonzero`, `protocol_error`, `other`) | Isolated child process crashes (mid-flight or pre-send) or IPC protocol violations. |
 
 ### Stall attribution: which actor is blocking the loop
 

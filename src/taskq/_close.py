@@ -99,8 +99,9 @@ RATE_LIMIT_CLEANUP_TIMEOUT_SECS: float = CLOSE_TIMEOUT_SECS
 # the worker down (worker/_bootstrap.py's _guarded sets shutdown_event
 # with no orchestrator), the early leader close never ran, so the exit
 # stack's leader guard closes a TaskQ-owned leader conn sequentially
-# too: 9 closes ≈ 47s on that path, not the 42s modelled here. The
-# startup warning's number understates the crash path by one close.
+# too: 9 closes + publish drain + isolated pool ≈ 50s on that path, not
+# the 45s modelled here. The startup warning's number understates the
+# crash path by one close.
 _SEQUENTIAL_BOUNDED_CLOSES: int = 8
 
 # Bound on the trailing progress-publish drain (asyncio.wait timeout in the

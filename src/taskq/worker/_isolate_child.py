@@ -6,13 +6,17 @@ with ``start_new_session=True`` and two dedicated OS pipes (``--req-fd``,
 ``--resp-fd``) completely separate from ``stdout`` and ``stderr``.
 
 Wire protocol:
-    Length-prefixed UTF-8 JSON frames (``4-byte big-endian uint32`` length +
-    orjson body). Zero ``pickle``, zero ``fork``, zero ``asyncpg`` imports.
+    Length-prefixed UTF-8 JSON header frames (``4-byte big-endian uint32``
+    length + orjson body), with ``ok`` responses carrying non-null encoded
+    result bytes as an immediately following raw binary segment sized by
+    ``result_len`` so results are never double-JSON-escaped. Zero ``pickle``,
+    zero ``fork``, zero ``asyncpg`` imports.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import ctypes
 import hashlib
@@ -25,7 +29,6 @@ import sys
 from collections.abc import Sequence
 from typing import Any, Final, cast
 
-import structlog
 from pydantic import BaseModel, ValidationError
 
 from taskq._json import dumps as _json_dumps
@@ -239,10 +242,17 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def _write_frame(fd: int, payload: dict[str, object]) -> None:
-    """Serialize *payload* with orjson and write a length-prefixed frame to *fd*."""
+def _write_frame(
+    fd: int,
+    payload: dict[str, object],
+    *,
+    attachment: bytes | None = None,
+) -> None:
+    """Serialize *payload* with orjson and write a length-prefixed frame (plus raw attachment)."""
     body = _json_dumps(payload)
     _write_all(fd, FRAME_HEADER_STRUCT.pack(len(body)) + body)
+    if attachment:
+        _write_all(fd, attachment)
 
 
 def _current_rss_bytes() -> int:
@@ -261,7 +271,7 @@ def _current_rss_bytes() -> int:
     return int(usage.ru_maxrss) * 1024
 
 
-def _encode_isolated_result(result: object, max_bytes: int) -> str | None:
+def _encode_isolated_result(result: object, max_bytes: int) -> bytes | None:
     """Encode an actor return value in-child, enforcing *max_bytes* before pipe transfer."""
     storable: object
     if isinstance(result, BaseModel):
@@ -273,7 +283,7 @@ def _encode_isolated_result(result: object, max_bytes: int) -> str | None:
     data = _json_dumps(storable)
     if len(data) > max_bytes:
         raise ResultTooLarge(f"result size {len(data)} bytes exceeds {max_bytes} byte cap")
-    return data.decode("utf-8")
+    return data
 
 
 def _evaluate_retry_override(
@@ -282,36 +292,43 @@ def _evaluate_retry_override(
     attempt: int,
     *,
     is_non_retryable: bool,
-) -> tuple[str | None, float | None]:
-    """Run ``actor_ref.retry_classifier`` on the live exception under isolation."""
+) -> tuple[str | None, float | None, dict[str, str] | None]:
+    """Run ``actor_ref.retry_classifier`` on the live exception under isolation.
+
+    Returns ``(override_kind, override_delay_seconds, classifier_warning)`` so
+    any hook failure or invalid-return warning is emitted on the parent
+    worker's logger instead of being discarded inside the child stderr ring.
+    """
     if is_non_retryable or actor_ref.retry_classifier is None:
-        return None, None
+        return None, None, None
     try:
         override = actor_ref.retry_classifier(exc, attempt)
     except KeyboardInterrupt:
         raise
     except BaseException as hook_exc:
-        log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-        log.warning(
-            "retry-classifier-hook-failed",
-            hook="retry_classifier",
-            error=safe_repr(hook_exc),
+        return (
+            None,
+            None,
+            {
+                "event": "retry-classifier-hook-failed",
+                "error": safe_repr(hook_exc),
+            },
         )
-        return None, None
     if override is None:
-        return None, None
+        return None, None, None
     shape_error = _override_shape_error(override)
     if shape_error is not None:
-        log_invalid: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-        log_invalid.warning(
-            "retry-classifier-hook-invalid-return",
-            hook="retry_classifier",
-            return_type=type(override).__name__,
-            detail=shape_error,
+        return (
+            None,
+            None,
+            {
+                "event": "retry-classifier-hook-invalid-return",
+                "return_type": type(override).__name__,
+                "detail": shape_error,
+            },
         )
-        return None, None
     delay_s: float | None = override.delay.total_seconds() if override.delay is not None else None
-    return override.kind, delay_s
+    return override.kind, delay_s, None
 
 
 def _handle_init(
@@ -395,8 +412,8 @@ def _handle_exec(
     actors: dict[str, ActorRef[Any, Any]],
     slot_id: int,
     generation: int,
-) -> dict[str, object]:
-    """Execute one isolated sync actor invocation and build the framed response."""
+) -> tuple[dict[str, object], bytes | None]:
+    """Execute one isolated sync actor invocation and build ``(header, raw_result_bytes)``."""
     if msg.get("slot_id") != slot_id or msg.get("generation") != generation:
         raise ValueError(
             f"exec fence mismatch: expected ({slot_id}, {generation}), "
@@ -438,38 +455,59 @@ def _handle_exec(
         raw_result = actor_ref.fn(payload)
         encoded_result = _encode_isolated_result(raw_result, result_max_bytes)
     except Snooze as exc:
-        return {
-            "op": "control",
-            "slot_id": slot_id,
-            "generation": generation,
-            "request_id": request_id,
-            "kind": "snooze",
-            "delay_seconds": exc.delay.total_seconds(),
-            "rss_bytes": _current_rss_bytes(),
-        }
+        return (
+            {
+                "op": "control",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "kind": "snooze",
+                "delay_seconds": exc.delay.total_seconds(),
+                "rss_bytes": _current_rss_bytes(),
+            },
+            None,
+        )
     except RetryAfter as exc:
-        return {
-            "op": "control",
-            "slot_id": slot_id,
-            "generation": generation,
-            "request_id": request_id,
-            "kind": "retry_after",
-            "delay_seconds": exc.delay.total_seconds(),
-            "consume_budget": exc.consume_budget,
-            "rss_bytes": _current_rss_bytes(),
-        }
+        return (
+            {
+                "op": "control",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "kind": "retry_after",
+                "delay_seconds": exc.delay.total_seconds(),
+                "consume_budget": exc.consume_budget,
+                "rss_bytes": _current_rss_bytes(),
+            },
+            None,
+        )
     except ReservationUnavailable as exc:
-        return {
-            "op": "control",
-            "slot_id": slot_id,
-            "generation": generation,
-            "request_id": request_id,
-            "kind": "reservation_unavailable",
-            "bucket_name": exc.bucket_name,
-            "retry_after_seconds": exc.retry_after.total_seconds(),
-            "source": exc.source,
-            "rss_bytes": _current_rss_bytes(),
-        }
+        return (
+            {
+                "op": "control",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "kind": "reservation_unavailable",
+                "bucket_name": exc.bucket_name,
+                "retry_after_seconds": exc.retry_after.total_seconds(),
+                "source": exc.source,
+                "rss_bytes": _current_rss_bytes(),
+            },
+            None,
+        )
+    except asyncio.CancelledError as exc:
+        return (
+            {
+                "op": "cancelled",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "message": str(exc) if exc.args else None,
+                "rss_bytes": _current_rss_bytes(),
+            },
+            None,
+        )
     except BaseException as exc:
         if isinstance(exc, KeyboardInterrupt):
             raise
@@ -489,38 +527,45 @@ def _handle_exec(
             if isinstance(exc, (PayloadValidationError, ValidationError))
             else remote_error_class
         )
-        override_kind, override_delay_seconds = _evaluate_retry_override(
+        override_kind, override_delay_seconds, classifier_warning = _evaluate_retry_override(
             actor_ref, exc, attempt, is_non_retryable=is_non_retryable
         )
         # Render and scrub once via obs/_redact_exc (tors + Pydantic
         # include_input=False, include_url=False). Never ship raw_stacktrace,
         # exception args, or frame locals across the pipe.
         rendered = render_exception(exc)
-        return {
-            "op": "error",
+        return (
+            {
+                "op": "error",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "error_class": remote_error_class,
+                "fail_error_class": fail_error_class,
+                "error_message": str(rendered.message),
+                "error_traceback": str(rendered.stacktrace),
+                "is_non_retryable": is_non_retryable,
+                "override_kind": override_kind,
+                "override_delay_seconds": override_delay_seconds,
+                "classifier_warning": classifier_warning,
+                "is_system_exit": is_system_exit,
+                "exit_code": exit_code,
+                "rss_bytes": _current_rss_bytes(),
+            },
+            None,
+        )
+
+    return (
+        {
+            "op": "ok",
             "slot_id": slot_id,
             "generation": generation,
             "request_id": request_id,
-            "error_class": remote_error_class,
-            "fail_error_class": fail_error_class,
-            "error_message": str(rendered.message),
-            "error_traceback": str(rendered.stacktrace),
-            "is_non_retryable": is_non_retryable,
-            "override_kind": override_kind,
-            "override_delay_seconds": override_delay_seconds,
-            "is_system_exit": is_system_exit,
-            "exit_code": exit_code,
+            "result_len": len(encoded_result) if encoded_result is not None else None,
             "rss_bytes": _current_rss_bytes(),
-        }
-
-    return {
-        "op": "ok",
-        "slot_id": slot_id,
-        "generation": generation,
-        "request_id": request_id,
-        "result_json": encoded_result,
-        "rss_bytes": _current_rss_bytes(),
-    }
+        },
+        encoded_result,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -583,9 +628,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if op != "exec":
             return 2
-        response = _handle_exec(msg, actors=actors, slot_id=slot_id, generation=generation)
+        response, attachment = _handle_exec(
+            msg, actors=actors, slot_id=slot_id, generation=generation
+        )
         try:
-            _write_frame(resp_fd, response)
+            _write_frame(resp_fd, response, attachment=attachment)
         except (BrokenPipeError, OSError):
             return 0
 

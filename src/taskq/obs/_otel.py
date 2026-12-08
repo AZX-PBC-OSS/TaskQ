@@ -5227,6 +5227,8 @@ def record_isolate_process_recycle(*, reason: IsolateRecycleReason) -> None:
 
 def record_isolate_process_crash(*, signal: str) -> None:
     """Count one isolated child process crash by bounded signal/failure class."""
+    if not _otel_enabled:
+        return
     label = signal if signal in _ISOLATE_CRASH_SIGNALS else "other"
     try:
         _isolate_process_crashes_total.add(1, {"signal": label})

@@ -1955,10 +1955,6 @@ def _bootstrap_guards_and_registries(
             raise ValueError(
                 f"actor_registry keys must equal each ActorRef's name; mismatches: {pairs}"
             )
-        # Fail closed before opening pools or registering a worker row:
-        # verifies POSIX platform support and importability/fingerprint of
-        # every @actor(isolate=True) declaration (zero-cost when none exist).
-        verify_isolated_actors_resolvable(actor_registry)
 
     if _local_queue_seed is not None and len(_local_queue_seed) > settings.max_concurrency:
         # Why at the boundary, before any I/O: the seed loop below pushes
@@ -2139,6 +2135,10 @@ async def _main(
             _registry,
             rate_limit_registry,
         )
+        # Fail closed before opening pools or registering a worker row:
+        # verifies POSIX platform support and importability/fingerprint of
+        # every @actor(isolate=True) declaration once (zero-cost when none exist).
+        isolated_specs = verify_isolated_actors_resolvable(actor_registry)
     except BaseException:
         # These guards run before open_worker_deps can assume provider
         # ownership, so a refusal here must release what the caller resolved.
@@ -2868,13 +2868,16 @@ async def _main(
                 )
 
             # Pre-warm the isolated sync-actor process pool before any producer
-            # claims a job. Zero-cost gate: zero child processes are spawned when
+            # claims a job (using specs already verified by the pre-deps boot
+            # guard). Zero-cost gate: zero child processes are spawned when
             # actor_registry contains no isolate=True actors.
-            isolated_specs = verify_isolated_actors_resolvable(actor_registry)
             if isolated_specs:
                 isolated_pool = IsolatedProcessPool(specs=isolated_specs, settings=settings)
                 await isolated_pool.open()
                 deps.isolated_pool = isolated_pool
+                # Registered on the exit stack as a boot-failure backstop; the
+                # TaskGroup finally closes it earlier (before disarming the
+                # watchdog), and close() is idempotent.
                 stack.push_async_callback(isolated_pool.close)
 
             deps.liveness.grace_factor = settings.watchdog_tick_grace_factor

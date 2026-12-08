@@ -1100,7 +1100,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_HEARTBEAT_INTERVAL` | `float` | `10.0` | Seconds between heartbeat ticks |
 | `TASKQ_LOCK_LEASE` | `float` | `60.0` | Seconds before a lock is reclaimed; must be `>= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)` (58 at the defaults) |
 | `TASKQ_MAX_HEARTBEAT_FAILURES` | `int` | `3` | Consecutive heartbeat failures before `isolate_self` |
-| `TASKQ_TERMINATION_GRACE_PERIOD` | `float` | `90.0` | Total seconds from SIGTERM to forced exit; sized to cover the default shutdown worst case (87s: the graces plus the 42s close tail plus the 5s rate-limit cancellation-cleanup tail) |
+| `TASKQ_TERMINATION_GRACE_PERIOD` | `float` | `90.0` | Total seconds from SIGTERM to forced exit; sized to cover the default shutdown worst case (90s: the graces plus the 45s close tail plus the 5s rate-limit cancellation-cleanup tail) |
 | `TASKQ_CANCELLATION_GRACE_PERIOD` | `float` | `30.0` | Seconds for cooperative cancel phase |
 | `TASKQ_CLEANUP_GRACE_PERIOD` | `float` | `10.0` | Seconds for force-cancel cleanup phase |
 | `TASKQ_MAX_RETRY_BACKOFF` | `timedelta` | `PT24H` | Global ceiling on per-attempt retry backoff |

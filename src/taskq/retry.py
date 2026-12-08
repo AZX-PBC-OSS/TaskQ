@@ -49,6 +49,7 @@ from taskq.constants import (
 from taskq.exceptions import (
     IsolatedActorError,
     IsolatedProcessCrashedError,
+    IsolatedResultValidationError,
     PayloadValidationError,
     RateLimitCostError,
     ReservationUnavailable,
@@ -1504,6 +1505,9 @@ class RetryClassifier:
         if isinstance(exception, UnencodableValue):
             return Fail(error_class="UnencodableValue", retryable=False)
 
+        if isinstance(exception, IsolatedResultValidationError):
+            return Fail(error_class="IsolatedResultValidationError", retryable=False)
+
         if isinstance(exception, ValidationError):
             return Fail(error_class="PayloadValidationError", retryable=False)
 
@@ -1726,6 +1730,7 @@ def decide_after_failure(
             ValidationError,
             ResultTooLarge,
             UnencodableValue,
+            IsolatedResultValidationError,
             RateLimitCostError,
         ),
     ):

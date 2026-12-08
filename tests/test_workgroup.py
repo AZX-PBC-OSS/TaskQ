@@ -3112,7 +3112,7 @@ def test_shutdown_grace_between_the_floors_warns_clean_exit_only() -> None:
     from taskq.worker.workgroup import _warn_shutdown_grace_window
 
     settings = _worker_settings_for_grace_window()
-    scfg = SupervisorConfig(shutdown_grace=45.0)  # 40s release floor met, 87s clean exit not
+    scfg = SupervisorConfig(shutdown_grace=45.0)  # 40s release floor met, 90s clean exit not
     with structlog.testing.capture_logs() as logs:
         _warn_shutdown_grace_window(scfg, settings)
 
@@ -3145,11 +3145,12 @@ def test_shutdown_grace_covering_the_worst_case_stays_quiet() -> None:
 def test_default_shutdown_grace_covers_the_worker_worst_case() -> None:
     """The shipped default must clear the worker's computed worst case
     with margin, this pin makes shrinking it a deliberate, review-visible
-    act. 87s composes from cancellation_grace 30 + cleanup_grace 10 + the
-    bounded-close teardown tail 42 (8 sequential closes x 5s + 2s publish
-    drain) + the rate-limit cancellation-cleanup tail 5; the old 30.0
-    default sat below even the 40s release floor, which is what
-    docs/guides/workers.md's platform-grace window called out."""
+    act. 90s composes from cancellation_grace 30 + cleanup_grace 10 + the
+    bounded-close teardown tail 45 (8 sequential closes x 5s + 2s publish
+    drain + 3s bounded concurrent isolated-pool close) + the rate-limit
+    cancellation-cleanup tail 5; the old 30.0 default sat below even the
+    40s release floor, which is what docs/guides/workers.md's
+    platform-grace window called out."""
     from taskq.worker.workgroup import DEFAULT_SHUTDOWN_GRACE_SECS, worst_case_shutdown_seconds
 
     settings = _worker_settings_for_grace_window()

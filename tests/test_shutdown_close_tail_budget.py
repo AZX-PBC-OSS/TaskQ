@@ -72,15 +72,15 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     makes every default deployment raise its own
     ``shutdown-budget-exceeds-termination-grace`` boot
     warning - pure noise operators learn to ignore. The tail counts the
-    conditional per-slot pool's close
-    and the two credential-provider closes (42s) plus the rate-limit
-    cancellation-cleanup tail (5s), putting the modelled
-    worst case at 87s; 90 keeps 3s of
-    headroom over it. The ~92s sibling-crash path (nine sequential
-    closes) still exceeds the default by 2s on per-slot workers - that
-    path is the documented caveat the model deliberately understates;
-    operators running the per-slot path with tight crash budgets should
-    raise ``termination_grace_period``.
+    conditional per-slot pool's close, the two credential-provider closes, the
+    2s publish drain, and the 3s bounded concurrent isolated-pool close (45s)
+    plus the rate-limit cancellation-cleanup tail (5s), putting the modelled
+    worst case at 90s; the 90s default matches it exactly with zero spare.
+    The ~95s sibling-crash path (nine sequential closes) exceeds the default
+    by 5s on per-slot workers - that path is the documented caveat the model
+    deliberately understates; operators wanting headroom or running the
+    per-slot path with tight crash budgets should raise
+    ``termination_grace_period``.
     """
     s = _settings()
     assert (s.termination_grace_period, s.cancellation_grace_period, s.cleanup_grace_period) == (

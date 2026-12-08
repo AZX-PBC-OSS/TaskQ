@@ -570,6 +570,17 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             pass ``unique_states=("pending", "scheduled", "running")``;
             adding a failure state suppresses re-enqueue after a failure,
             which is rarely intended.
+
+        isolate: Execute this synchronous (``def``) actor inside the worker's
+            pre-warmed ``spawn`` child process pool instead of
+            ``asyncio.to_thread()`` (``False`` by default). Prevents GIL
+            starvation of the worker event loop and enables hard
+            ``start_to_close`` / cancellation termination via POSIX process
+            groups. Requires a top-level importable sync payload-only handler
+            (``def handler(payload: P) -> R | None``); rejects ``async def``,
+            ``JobContext``, DI dependencies, lambdas, local closures, and
+            ``__main__`` functions with ``ValueError`` (non-``bool`` raises
+            ``TypeError``).
     """
 
     def _wrap(handler: Callable[..., object]) -> ActorRef[P, R]:

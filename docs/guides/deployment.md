@@ -836,7 +836,8 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
     the conditional per-slot transaction pool; plus `notify_conn`, the
     Redis client, and the two credential-provider closes a managed-identity
     deployment resolves) can take `CLOSE_TIMEOUT_SECS` (5s), plus a 2s
-    progress-publish drain: **42s of close tail**, plus a **5s rate-limit
+    progress-publish drain and a 3s bounded concurrent isolated process pool
+    close: **45s of close tail**, plus a **5s rate-limit
     cancellation-cleanup tail** (a consumer cancelled mid-admission during the
     unwind pays its bounded rollback before the closes start).
 
@@ -846,18 +847,20 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
     terminationGracePeriodSeconds
         >= TASKQ_CANCELLATION_GRACE_PERIOD
          + TASKQ_CLEANUP_GRACE_PERIOD
-         + 42      # 8 bounded closes x 5s + 2s publish drain
+         + 45      # 8 bounded closes x 5s + 2s publish drain + 3s isolated pool close
          + 5       # rate-limit cancellation-cleanup tail
     ```
 
-    At TaskQ's defaults (90 / 30 / 10) the modelled worst case is **87s**, so
-    `terminationGracePeriodSeconds: 95` is a safe value at defaults; a
-    `60`-ish figure under-counts the modelled closes. (The default grace covers the model with
-    3s to spare, but the ~92s sibling-crash path, nine sequential closes
-    where the orchestrated leader-conn close never ran, including the
-    conditional per-slot pool, now exceeds the default by 2s on per-slot
-    workers. Deployments running the per-slot path with tight crash budgets
-    should raise `TASKQ_TERMINATION_GRACE_PERIOD` accordingly.) The worker logs
+    At TaskQ's defaults (90 / 30 / 10) the modelled worst case is **90s**, so
+    `terminationGracePeriodSeconds: 100` provides comfortable headroom above
+    both the 90s base model and the ~95s sibling-crash path (a `95`s grace
+    merely equals the sibling-crash path with zero spare, and a `60`-ish
+    figure under-counts the modelled closes). The default grace covers the base
+    model with zero spare, and the ~95s sibling-crash path (nine sequential
+    closes where the orchestrated leader-conn close never ran, including the
+    conditional per-slot pool) exceeds the default by 5s on per-slot workers.
+    Deployments running the per-slot path or wanting headroom above the default
+    model should raise `TASKQ_TERMINATION_GRACE_PERIOD` accordingly. The worker logs
     `shutdown-budget-exceeds-termination-grace` at startup, with the computed
     number, whenever the configured budget does not cover it, i.e. for
     custom grace combinations, not for the shipped defaults.
@@ -1046,13 +1049,14 @@ The admin UI service follows the same pattern with `command: ["taskq", "ui", "se
 !!! warning "stop_grace_period must exceed termination_grace_period"
     Docker's `stop_grace_period` (default 10s) controls how long Compose waits
     between SIGTERM and SIGKILL. Set it above `TASKQ_TERMINATION_GRACE_PERIOD`
-    **plus the ~42s bounded-close tail plus the 5s rate-limit
+    **plus the ~45s bounded-close tail plus the 5s rate-limit
     cancellation-cleanup tail** (see the terminationGracePeriodSeconds
     warning above)
     so the worker can complete its shutdown sequence. The sample above
-    carries that arithmetic: `60 + 20 + 42 + 5 = 127s`, so
-    `TASKQ_TERMINATION_GRACE_PERIOD: "130"` and
-    `stop_grace_period: 135s` boot warning-free.
+    carries that arithmetic: `60 + 20 + 45 + 5 = 130s`, so
+    `TASKQ_TERMINATION_GRACE_PERIOD: "130"` covers the modelled worst case with
+    zero spare and `stop_grace_period: 135s` adds 5s of container headroom so
+    it boots warning-free.
 
 ---
 
