@@ -41,7 +41,7 @@ from taskq.auth import (
 )
 from taskq.backend._protocol import parse_retry_kind
 from taskq.client import TaskQ
-from taskq.connections import direct_tls_kwargs, same_pg_endpoint, statement_cache_kwargs
+from taskq.connections import direct_tls_kwargs, statement_cache_kwargs
 from taskq.settings import TaskQSettings
 
 __all__ = [
@@ -131,7 +131,6 @@ async def cli_pg_connection(
     settings: TaskQSettings,
     *,
     close_label: str,
-    dsn: str | None = None,
     pg_provider_ref: str | None = None,
     allow_pooled_fallback: bool = False,
 ) -> AsyncGenerator[asyncpg.Connection, None]:
@@ -143,8 +142,8 @@ async def cli_pg_connection(
     ``taskq.auth:USE_STATIC_CREDENTIALS`` (deliberately) or no ref at all
     keeps the static DSN path.
 
-    When *dsn* is omitted, resolves via :func:`cli_pg_dsn` (defaulting to
-    strict direct resolution; non-session commands pass
+    Resolves the target endpoint and role through :func:`cli_pg_target`
+    (defaulting to strict direct resolution; non-session commands pass
     ``allow_pooled_fallback=True`` so pooled-only pods can still run them).
 
     Neither path carries a per-query ``command_timeout``: migration DDL may
@@ -166,13 +165,7 @@ async def cli_pg_connection(
     budget the TCP/TLS handshake gets. Without it a hung token endpoint
     parks the command for as long as the endpoint takes to answer.
     """
-    if dsn is not None:
-        target = dsn
-        used_direct = settings.pg_dsn_direct is not None and same_pg_endpoint(
-            target, settings.pg_dsn_direct
-        )
-    else:
-        target, used_direct = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
+    target, used_direct = cli_pg_target(settings, allow_pooled_fallback=allow_pooled_fallback)
     stmt_kwargs = statement_cache_kwargs(settings, direct_role=used_direct)
     provider = cli_pg_provider(settings, pg_provider_ref)
     async with AsyncExitStack() as stack:

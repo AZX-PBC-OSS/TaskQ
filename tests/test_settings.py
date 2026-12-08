@@ -2979,7 +2979,7 @@ _POOLED_DSN = "postgresql://u:pooled-secret@pooler-host:6432/taskq"
         "direct_only",
     ],
 )
-def test_split_dsn_resolution_matrix_rows_one_through_seven(
+def test_split_dsn_resolution_matrix(
     settings_cls: type[TaskQSettings],
     validate: bool,
     base: str | None,
@@ -3188,6 +3188,40 @@ def test_reload_resets_dsn_provenance_and_recovers_after_rejected_reload(
     assert settings.has_separate_direct_dsn is False
     assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
     assert str(settings.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
+
+    # WorkerSettings subclass: a rejected reload into pooled-only leaves the
+    # prior split DSNs, provenance, TLS flag, and pooler topology intact
+    # without leaking the pooled password.
+    secret_pooled = "postgresql://u:worker-reload-secret@pooler-only:6432/taskq"
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", _POOLED_DSN)
+    monkeypatch.setenv("TASKQ_PG_IS_POOLED", "true")
+    worker_settings = WorkerSettings.load(read_dotfiles=False)
+    assert worker_settings.is_dsn_configured() is True
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert worker_settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(worker_settings, direct_role=True) is False
+
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT")
+    monkeypatch.setenv("TASKQ_PG_DSN_POOLED", secret_pooled)
+    with pytest.raises(DotEnvModelError) as worker_exc:
+        worker_settings.reload()
+    assert "TASKQ_PG_DSN_DIRECT" in str(worker_exc.value)
+    assert "worker-reload-secret" not in str(worker_exc.value)
+    assert worker_settings.is_dsn_configured() is True
+    assert worker_settings.pg_direct_tls is False
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert worker_settings.has_separate_direct_dsn is True
+    assert role_reaches_pooler(worker_settings, direct_role=True) is False
+
+    # Restoring a direct DSN lets the worker reload recover cleanly.
+    monkeypatch.setenv("TASKQ_PG_DSN_DIRECT", _DIRECT_DSN)
+    worker_settings.reload()
+    assert str(worker_settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(worker_settings.resolved_pg_dsn_pooled) == secret_pooled
+    assert worker_settings.has_separate_direct_dsn is True
 
 
 def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(

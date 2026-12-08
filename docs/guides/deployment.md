@@ -164,7 +164,8 @@ TaskQ relies on session-scoped Postgres features (`LISTEN/NOTIFY` and `pg_try_ad
 | `heartbeat_pool` | `resolved_pg_dsn_direct` | Heartbeat extends job locks |
 | `notify_conn` | `resolved_pg_dsn_direct` | `LISTEN` state is session-scoped |
 | `leader_conn` | `resolved_pg_dsn_direct` | Advisory lock is session-scoped |
-| `taskq migrate up` / `ui serve` / `doctor` / `flows` | `resolved_pg_dsn_direct` | DDL advisory locks, admin `LISTEN` SSE, engine diagnostics |
+| `taskq migrate up` / `ui serve` / `doctor` / `flows signal\|resolve\|abandon\|cancel\|retry` | `resolved_pg_dsn_direct` | DDL advisory locks, admin `LISTEN` SSE, engine diagnostics, flow writes/repairs |
+| `taskq flows list\|status\|holds` (and other non-session reads) | `resolved_pg_dsn_direct` (pooled fallback) | Prefers direct; falls back to `resolved_pg_dsn_pooled` in pooled-only pods |
 | `worker_pool` / `taskq dlq *` / `taskq job cancel\|retry` | `resolved_pg_dsn_pooled` | Short transactions; safe through PgBouncer |
 
 ```bash
@@ -172,7 +173,7 @@ TASKQ_PG_DSN_DIRECT=postgresql://taskq:secret@postgres.internal:5432/taskq
 TASKQ_PG_DSN_POOLED=postgresql://taskq:secret@pgbouncer.internal:6432/taskq
 ```
 
-You do not need to duplicate `TASKQ_PG_DSN` when both `TASKQ_PG_DSN_DIRECT` and `TASKQ_PG_DSN_POOLED` are set. Without PgBouncer, set only `TASKQ_PG_DSN`: both split DSNs fall back to it. Setting only `TASKQ_PG_DSN_POOLED` (without `TASKQ_PG_DSN_DIRECT` or `TASKQ_PG_DSN`) is accepted for pooled-only client/CLI pods, while workers and direct/DDL commands fail closed rather than dialing localhost or the pooler. **Never** point `TASKQ_PG_DSN` at a transaction-mode PgBouncer. See [workers.md: PgBouncer compatibility](workers.md#pgbouncer-compatibility).
+You do not need to duplicate `TASKQ_PG_DSN` when both `TASKQ_PG_DSN_DIRECT` and `TASKQ_PG_DSN_POOLED` are set. Without PgBouncer, set only `TASKQ_PG_DSN`: both split DSNs fall back to it. Setting only `TASKQ_PG_DSN_POOLED` (without `TASKQ_PG_DSN_DIRECT` or `TASKQ_PG_DSN`) is accepted for pooled-only client/CLI pods (set `TASKQ_PG_IS_POOLED=true` when this endpoint is a transaction-mode pooler), while workers and direct/DDL commands fail closed rather than dialing localhost or the pooler. **Never** point `TASKQ_PG_DSN` at a transaction-mode PgBouncer. See [workers.md: PgBouncer compatibility](workers.md#pgbouncer-compatibility).
 
 ### Enterprise DSN surfaces: multi-host, TLS, IPv6, Unix sockets
 

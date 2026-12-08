@@ -588,6 +588,84 @@ async def test_flows_pool_dials_split_direct_dsn_on_taskq_settings_and_refuses_p
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize(
+    "pg_provider_ref",
+    [None, TOKEN_PROVIDER_REF],
+    ids=["static_dsn", "provider_backed"],
+)
+async def test_flows_pool_split_direct_preserves_statement_cache_and_metadata_init_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_provider_ref: str | None,
+) -> None:
+    """On a split deployment under ``TASKQ_PG_IS_POOLED=true``, ``_flows_pool``
+    preserves the tuned statement cache on the direct leg and configures its
+    per-connection ``init`` hook with ``pooler=False`` so physical connections
+    use zero-RTT metadata instead of a ``server_version_num`` SQL probe."""
+    import taskq.cli as cli_mod
+    from taskq.connections import (
+        DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE,
+        DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        DEFAULT_STATEMENT_CACHE_SIZE,
+    )
+    from taskq.settings import TaskQSettings
+    from tests._pg_capability_stub import (
+        PgCapabilityConnStub,
+        StubServerVersion,
+        pg_capability_checkout,
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakePool:
+        def acquire(self, timeout: float | None = None) -> Any:
+            return pg_capability_checkout()
+
+        async def close(self) -> None: ...
+
+        def terminate(self) -> None: ...
+
+    async def _fake_create_pool(*args: Any, **kwargs: Any) -> _FakePool:
+        dsn = str(args[0] if args else kwargs["dsn"])
+        captured.append({"dsn": dsn, **kwargs})
+        return _FakePool()
+
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _fake_create_pool)
+    split = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN_DIRECT": "postgresql://u:p@direct:5432/taskq",
+            "TASKQ_PG_DSN_POOLED": "postgresql://u:p@pooler:6432/taskq",
+            "TASKQ_PG_IS_POOLED": "true",
+            "TASKQ_PG_POOLER_PREPARED_STATEMENTS": "false",
+        }
+    )
+
+    async with cli_mod._flows_pool(split, pg_provider_ref=pg_provider_ref):  # pyright: ignore[reportPrivateUsage]  # Why: exercises both static and provider arms of the real flows pool helper.
+        pass
+
+    assert len(captured) == 1
+    pool_call = captured[0]
+    assert pool_call["dsn"].startswith("postgresql://u:p@direct:5432/taskq")
+    assert pool_call["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
+    assert pool_call["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME
+    assert pool_call["max_cacheable_statement_size"] == DEFAULT_MAX_CACHEABLE_STATEMENT_SIZE
+
+    init_hook = cast("Callable[[Any], Awaitable[None]]", pool_call["init"])
+    assert callable(init_hook)
+
+    class _MetadataProbeConn(PgCapabilityConnStub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.metadata_reads = 0
+
+        def get_server_version(self) -> StubServerVersion:
+            self.metadata_reads += 1
+            return super().get_server_version()
+
+    conn = _MetadataProbeConn()
+    await init_hook(conn)
+    assert conn.metadata_reads == 1
+
+
 async def test_flows_pool_refuses_a_below_floor_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

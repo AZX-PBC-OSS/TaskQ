@@ -37,7 +37,7 @@ from taskq.backend._pg_capabilities import (
     probe_pg_capabilities,
     require_supported_pg,
 )
-from taskq.connections import direct_tls_kwargs, role_reaches_pooler
+from taskq.connections import direct_tls_kwargs, role_reaches_pooler, statement_cache_kwargs
 from taskq.constants import require_schema
 from taskq.doctor.engine import DOCTOR_INSIGHTS_WINDOW, DoctorReads
 from taskq.doctor.pg_engine import PgEngineSnapshot, RelationHealth
@@ -161,9 +161,13 @@ SELECT current_user::text AS role,
 def _doctor_dsn(settings: TaskQSettings) -> object:
     """The endpoint doctor dials: always the resolved direct role.
 
-    Doctor reports on the Postgres server itself, never a transaction-mode
-    pooler, so it resolves ``resolved_pg_dsn_direct`` on :class:`TaskQSettings`
-    (inherited by :class:`WorkerSettings`).
+    Doctor targets the Postgres server via ``resolved_pg_dsn_direct`` on
+    :class:`TaskQSettings` (inherited by :class:`WorkerSettings`). On a
+    same-endpoint pooler topology or a base-only pooled configuration, the
+    resolved direct role can itself be pooler-facing, so :func:`collect`
+    derives both statement-cache and capability-probe policy through
+    :func:`taskq.connections.statement_cache_kwargs` and
+    :func:`taskq.connections.role_reaches_pooler`.
     """
     return settings.resolved_pg_dsn_direct
 
@@ -193,6 +197,7 @@ async def collect(
     """
     target = str(_doctor_dsn(settings))
     connect_budget = settings.pg_connect_timeout
+    stmt_cache = statement_cache_kwargs(settings, direct_role=True)
     try:
         if pg_provider is not None:
             conn = await asyncio.wait_for(
@@ -201,6 +206,9 @@ async def collect(
                     pg_provider,
                     command_timeout=DOCTOR_COMMAND_TIMEOUT_S,
                     connect_timeout=connect_budget,
+                    statement_cache_size=stmt_cache["statement_cache_size"],
+                    max_cached_statement_lifetime=stmt_cache["max_cached_statement_lifetime"],
+                    max_cacheable_statement_size=stmt_cache["max_cacheable_statement_size"],
                     direct_tls=settings.pg_direct_tls,
                 )(),
                 timeout=connect_budget,
@@ -210,6 +218,9 @@ async def collect(
                 target,
                 timeout=connect_budget,
                 command_timeout=DOCTOR_COMMAND_TIMEOUT_S,
+                statement_cache_size=stmt_cache["statement_cache_size"],
+                max_cached_statement_lifetime=stmt_cache["max_cached_statement_lifetime"],
+                max_cacheable_statement_size=stmt_cache["max_cacheable_statement_size"],
                 **direct_tls_kwargs(settings.pg_direct_tls, dsn=target),
             )
     except TimeoutError as exc:

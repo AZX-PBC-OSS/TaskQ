@@ -1725,11 +1725,16 @@ def test_ui_serve_split_only_env_dials_direct_preserves_cache_and_migrate_prefer
     with TestClient(fastapi_app):
         pass
 
+    from taskq.connections import (
+        DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
+        DEFAULT_STATEMENT_CACHE_SIZE,
+    )
+
     assert len(pool_calls) == 1
     dialled_dsn, pool_kwargs = pool_calls[0]
     assert dialled_dsn == direct_dsn
-    assert pool_kwargs["statement_cache_size"] == 512
-    assert pool_kwargs["max_cached_statement_lifetime"] == 3600
+    assert pool_kwargs["statement_cache_size"] == DEFAULT_STATEMENT_CACHE_SIZE
+    assert pool_kwargs["max_cached_statement_lifetime"] == DEFAULT_MAX_CACHED_STATEMENT_LIFETIME
     apply_mock.assert_awaited_once_with(
         direct_dsn,
         schema="taskq",
