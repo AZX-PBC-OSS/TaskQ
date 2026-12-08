@@ -120,6 +120,11 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ("taskq.leader.election_failures", "taskq_leader_election_failures_total", "counter"),
     ("taskq.cron.consecutive_failures", "taskq_cron_consecutive_failures", "up_down"),
     ("taskq.cron.disabled_schedules", "taskq_cron_disabled_schedules", "gauge"),
+    (
+        "taskq.cron.failure_disabled_schedules",
+        "taskq_cron_failure_disabled_schedules",
+        "gauge",
+    ),
     ("taskq.pruned.jobs", "taskq_pruned_jobs_total", "counter"),
     (
         "taskq.maintenance_leader.sweep_timeouts",
@@ -422,6 +427,11 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_up_down_counter("taskq.cron.consecutive_failures", unit="1").add(1, {"actor": "a"})
     meter.create_observable_gauge(
         "taskq.cron.disabled_schedules", unit="1", callbacks=[lambda _: [Observation(0, {})]]
+    )
+    meter.create_observable_gauge(
+        "taskq.cron.failure_disabled_schedules",
+        unit="1",
+        callbacks=[lambda _: [Observation(0, {})]],
     )
     meter.create_counter("taskq.pruned.jobs", unit="1").add(
         1, {"actor": "a", "status": "succeeded"}

@@ -418,16 +418,34 @@ rows so the producer can register or hand them back instead of orphaning them.
 `converge_schedule`, `disable_schedules_for_actors`, and
 `recover_auto_disabled_schedules` were added as required members for atomic
 schedule definition convergence and bounded bulk lane-lifecycle drains (a pre-v3
-implementation lacks them and raises `AttributeError`), and `update_schedule`
-gained the atomic timing-recompute and same-value-phase contract: when
-`ScheduleUpdateArgs.next_fire_at` is `None` and at least one of `cron_expr`,
-`timezone`, or `dst_strategy` is provided, the backend must lock the target row,
-compare the effective `(cron_expr, timezone, dst_strategy)` tuple against the
-stored row, and recompute `next_fire_at` from its authoritative clock only when
-the effective tuple actually changed (same-value updates preserve the stored
-`next_fire_at`). An implementation that ignores `timezone`/`dst_strategy` or
-unconditionally re-phases on same-value updates silently misbehaves, so this
-contract change folds into the unreleased v3 contract.
+implementation lacks them and raises `AttributeError`), with explicit protocol
+obligations:
+
+- `converge_schedule` atomically inserts or updates by `(actor, name)`,
+  reporting `ScheduleConvergenceResult(schedule, created)` accurately; on
+  conflict it updates only definition columns (`cron_expr`, `timezone`,
+  `dst_strategy`, `payload_factory`, `identity_key`, and
+  `metadata['static_payload']`), preserves lifecycle/failure state (`enabled`,
+  `disabled_by`, `last_fired_at`, `last_fire_error`, `consecutive_failures`)
+  and unrelated `metadata` keys, and updates `next_fire_at` only when the
+  effective `(cron_expr, timezone, dst_strategy)` tuple changed.
+- `disable_schedules_for_actors` and `recover_auto_disabled_schedules` commit
+  in bounded batches of at most `batch_size` rows and return the exact number
+  of rows changed (not merely matched); on mid-drain failure, timeout, or
+  cancellation, earlier batches remain committed and re-running converges
+  idempotently.
+- `update_schedule` gained the atomic timing-recompute and same-value-phase
+  contract: when `ScheduleUpdateArgs.next_fire_at` is `None` and at least one
+  of `cron_expr`, `timezone`, or `dst_strategy` is provided, the backend must
+  lock the target row, compare the effective `(cron_expr, timezone,
+  dst_strategy)` tuple against the stored row, and recompute `next_fire_at`
+  from its authoritative clock only when the effective tuple actually changed
+  (same-value updates preserve the stored `next_fire_at`). When `enabled=True`
+  is combined with explicit `consecutive_failures` or `last_fire_error`, the
+  explicitly supplied fields take precedence over the default reset. An
+  implementation that ignores `timezone`/`dst_strategy` or unconditionally
+  re-phases on same-value updates silently misbehaves, so this contract change
+  folds into the unreleased v3 contract.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical

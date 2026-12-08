@@ -43,8 +43,8 @@ from taskq.connections import (
 )
 from taskq.constants import (
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
-    DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     validate_positive,
 )
 from taskq.cron import compute_next_fire_after
@@ -67,6 +67,7 @@ __all__ = [
 
 _ZERO_UUID: Final[UUID] = UUID(int=0)
 _SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS: Final[int] = 3
+_SCHEDULE_DRAIN_LOG_SAMPLE_LIMIT: Final[int] = 5
 _INT4_MAX_MS: Final[int] = 2_147_483_647
 
 
@@ -441,8 +442,10 @@ def _build_update_clause(
         sets.append(f"enabled = ${idx}")
         params.append(args.enabled)
         if args.enabled:
-            sets.append("consecutive_failures = 0")
-            sets.append("last_fire_error = NULL")
+            if args.consecutive_failures is None:
+                sets.append("consecutive_failures = 0")
+            if args.last_fire_error is None:
+                sets.append("last_fire_error = NULL")
             sets.append("disabled_by = NULL")
         else:
             sets.append("disabled_by = 'operator'")
@@ -478,8 +481,10 @@ async def update_schedule(
 ) -> ScheduleRecord:
     """Update a cron schedule row. Returns the updated row.
 
-    When ``enabled=True``: the UPDATE also sets ``consecutive_failures = 0``,
-    ``last_fire_error = NULL`` and ``disabled_by = NULL``.
+    When ``enabled=True``: the UPDATE also clears ``disabled_by = NULL`` and
+    resets ``consecutive_failures = 0`` and ``last_fire_error = NULL`` unless
+    the caller explicitly supplies ``consecutive_failures`` or
+    ``last_fire_error`` (explicitly supplied values win).
     When ``enabled=False``: the UPDATE also sets ``disabled_by = 'operator'``.
     Supplying ``args.metadata`` replaces the stored ``metadata`` map outright,
     whereas :func:`converge_schedule` merges only ``metadata['static_payload']``
@@ -586,9 +591,10 @@ async def _drain_schedule_batch(
     operation: ScheduleBulkDrainOperation,
     actors: list[str],
     *,
+    names: list[str] | None = None,
     extra_params: tuple[object, ...] = (),
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
-    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Drain a bounded keyset-ordered schedule mutation across per-batch transactions.
@@ -643,6 +649,14 @@ async def _drain_schedule_batch(
         guard.mark_wrote()
         return batch_row
 
+    target_context: dict[str, object] = {
+        "actor_count": len(actors),
+        "actors_sample": actors[:_SCHEDULE_DRAIN_LOG_SAMPLE_LIMIT],
+    }
+    if names is not None:
+        target_context["name_count"] = len(names)
+        target_context["names_sample"] = names[:_SCHEDULE_DRAIN_LOG_SAMPLE_LIMIT]
+
     cursor = _ZERO_UUID
     total_started = time.monotonic()
     batch_started = total_started
@@ -674,6 +688,7 @@ async def _drain_schedule_batch(
                         batch_size=batch_size,
                         batches_completed=batches_completed,
                         committed_affected=total_affected,
+                        **target_context,
                     )
                     await asyncio.sleep(delay)
             assert row is not None
@@ -703,6 +718,7 @@ async def _drain_schedule_batch(
             "error_type": type(exc).__name__,
             "error": repr(exc),
             "timeout": is_timeout,
+            **target_context,
         }
         if isinstance(sqlstate, str):
             log_fields["sqlstate"] = sqlstate
@@ -717,7 +733,7 @@ async def disable_schedules_for_actors(
     actors: Collection[str],
     *,
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
-    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Disable enabled schedules for *actors* with ``disabled_by = 'auto'``.
@@ -772,7 +788,7 @@ async def recover_auto_disabled_schedules(
     *,
     names: Collection[str] | None = None,
     batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
-    statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
 ) -> int:
     """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by = 'auto'``.
@@ -786,6 +802,9 @@ async def recover_auto_disabled_schedules(
     Resets ``disabled_by = NULL``, ``consecutive_failures = 0``, and
     ``last_fire_error = NULL`` while preserving ``next_fire_at``, definition
     columns, ``disabled_by = 'operator'``, and ``disabled_by IS NULL`` rows.
+    Because ``next_fire_at`` is preserved, recovered rows whose stored
+    ``next_fire_at`` still falls inside ``cron_catch_up_window`` will fire on
+    the next cron tick, while older misses skip forward past the window.
     Commits in bounded keyset-ordered batches of at most *batch_size* rows; on
     mid-drain failure or cancellation, earlier batches remain committed,
     ``schedule-bulk-drain-aborted`` logs the committed count, and re-running
@@ -805,6 +824,7 @@ async def recover_auto_disabled_schedules(
         sql.recover_batch,
         "recover_auto_disabled_schedules",
         actor_list,
+        names=name_list,
         extra_params=(name_list,),
         batch_size=batch_size,
         statement_timeout_ms=statement_timeout_ms,

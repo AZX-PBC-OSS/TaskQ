@@ -207,21 +207,22 @@ groups:
             mode will degrade to polling. Investigate Redis connectivity.
 
       - alert: TaskQCronScheduleDisabled
-        expr: taskq_cron_disabled_schedules > 0
+        expr: taskq_cron_failure_disabled_schedules > 0
         for: 0m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value }} TaskQ cron schedule(s) disabled"
+          summary: "{{ $value }} TaskQ cron schedule(s) auto-disabled by fire failures"
           description: >-
-            One or more cron schedules are disabled (enabled = false). This
-            gauge counts all disabled rows: failure-count auto-disables
-            (disabled_by = 'auto' with last_fire_error set), bulk lane
-            teardowns via disable_schedules_for_actors (disabled_by = 'auto'
-            with last_fire_error NULL), and deliberate operator disables
-            (disabled_by = 'operator', last_fire_error typically NULL).
-            Inspect cron_schedules.disabled_by, consecutive_failures, and
-            last_fire_error to identify the cause. Runbook:
+            One or more cron schedules have been auto-disabled after
+            consecutive payload_factory / fire failures (disabled_by = 'auto'
+            with last_fire_error set). Intentional operator pauses
+            (disabled_by = 'operator') and bulk lane teardowns via
+            disable_schedules_for_actors (disabled_by = 'auto' with
+            last_fire_error NULL) do not trigger this alert; monitor
+            taskq_cron_disabled_schedules for total disabled fleet inventory.
+            Inspect cron_schedules.last_fire_error and consecutive_failures to
+            identify and fix the failing schedule(s). Runbook:
             docs/guides/runbooks.md#taskqcronscheduledisabled
 
       - alert: TaskQScheduledBacklogGrowing

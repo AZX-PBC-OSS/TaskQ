@@ -887,7 +887,7 @@ class TestMarkerWriteArmsSerialize:
     committed reset (never torn, never stranded as ``'operator'``) and
     subsequent failures reach auto-disable with ``disabled_by='auto'``."""
 
-    async def test_operator_reenable_mid_blip_and_the_in_flight_strike_still_lands_auto(
+    async def test_operator_reenable_mid_blip_increments_relative_to_committed_reset_and_lands_auto(
         self,
         clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,

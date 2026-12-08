@@ -86,7 +86,13 @@ from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.clock import FakeClock
 from taskq.connections import ConnFactory, PoolFactory, RedisFactory, WorkerConnections
 from taskq.context import ItemOutcomes, JobContext
-from taskq.cron import CronDefinitionOwner, CronScheduleSpec, ScheduleHandle, cron
+from taskq.cron import (
+    CronDefinitionOwner,
+    CronScheduleOwner,
+    CronScheduleSpec,
+    ScheduleHandle,
+    cron,
+)
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -207,6 +213,7 @@ __all__ = [
     "ConcurrentConnectionError",
     "ConnFactory",
     "CronDefinitionOwner",
+    "CronScheduleOwner",
     "CronScheduleSpec",
     "DIError",
     "DeadLetterEntry",

@@ -1590,6 +1590,8 @@ class InMemoryBackend:
             # storage, PG's jsonb read-back values.
             updates["metadata"] = loads(dumps_jsonb_str(args.metadata))
         if args.consecutive_failures is not None:
+            # Explicit failure fields override the enabled=True default reset
+            # above, matching backend/_schedules._build_update_clause.
             updates["consecutive_failures"] = args.consecutive_failures
         if args.last_fire_error is not None:
             updates["last_fire_error"] = args.last_fire_error

@@ -2056,6 +2056,19 @@ class JobsClient:
                 return cast("asyncpg.Pool", pool)
         return None
 
+    def _backend_clock(self) -> Clock | None:
+        """Return the backend's own :class:`Clock` when it exposes one.
+
+        Pool-less backends (``InMemoryBackend``) own a single clock domain
+        shared across schedule creation, convergence, and updates — the
+        in-memory counterpart of PostgreSQL's server clock.
+        """
+        for attr in ("clock", "_clock"):
+            candidate = getattr(self._backend, attr, None)
+            if isinstance(candidate, Clock):
+                return candidate
+        return None
+
     async def _schedule_seed_now(self) -> datetime:
         """Read the clock that arbitrates a schedule's due-check, for
         seeding ``next_fire_at``.
@@ -2068,8 +2081,10 @@ class JobsClient:
         life. Pool-backed (Postgres) clients therefore read the server
         clock first: one row, ``SELECT clock_timestamp()``, mirroring
         the worker bootstrap's schedule seeding. Pool-less clients
-        (in-memory tests) have no second clock domain and use the
-        client's injected Clock, tests wire it to the backend's clock.
+        (in-memory tests) read the backend's own injected ``Clock`` so
+        create, converge, and update all share one backend-owned clock
+        domain (falling back to the client's ``Clock`` only if a custom
+        backend exposes none).
 
         The pool acquire + read is bounded by
         ``DEFAULT_CAPACITY_READ_TIMEOUT``, the same discipline as
@@ -2083,6 +2098,9 @@ class JobsClient:
         """
         pool = self._server_clock_pool()
         if pool is None:
+            backend_clock = self._backend_clock()
+            if backend_clock is not None:
+                return backend_clock.now()
             return self._clock.now()
 
         async def _read_server_now() -> datetime:
@@ -2415,14 +2433,18 @@ class JobsClient:
         automatically at worker startup (``_register_cron_schedules``) and
         leader takeover (``revert_stale_auto_disables``).
 
-        Preserves ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
-        Drains in bounded per-batch transactions of at most *batch_size* rows;
-        on mid-drain failure or cancellation, earlier batches remain committed
-        and re-running converges idempotently. Raises :class:`ValueError` if
-        *batch_size* is not a positive integer (``>= 1``, rejecting ``bool``)
-        or if any actor/name contains a NUL byte, and :class:`TypeError` if
-        *actors* or *names* is a bare ``str``/``bytes`` or contains non-string
-        entries. Returns the count of schedules re-enabled.
+        Preserves ``next_fire_at``, ``disabled_by='operator'``, and
+        ``disabled_by IS NULL`` rows. Because ``next_fire_at`` is preserved,
+        schedules whose stored ``next_fire_at`` falls inside
+        ``cron_catch_up_window`` will fire on the next cron tick, while older
+        misses skip forward past the window. Drains in bounded per-batch
+        transactions of at most *batch_size* rows; on mid-drain failure or
+        cancellation, earlier batches remain committed and re-running converges
+        idempotently. Raises :class:`ValueError` if *batch_size* is not a
+        positive integer (``>= 1``, rejecting ``bool``) or if any actor/name
+        contains a NUL byte, and :class:`TypeError` if *actors* or *names* is a
+        bare ``str``/``bytes`` or contains non-string entries. Returns the
+        exact count of schedules re-enabled.
         """
         return await self._backend.recover_auto_disabled_schedules(
             actors, names=names, batch_size=batch_size

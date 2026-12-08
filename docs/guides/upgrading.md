@@ -4410,10 +4410,12 @@ delete actions taken in any process self-correct on the next tick with
 due work rather than stranding residue, and the value returns to zero
 once no schedule is failing. `cron_schedules.consecutive_failures` and
 the logs remain the authoritative per-schedule record; alert on
-`taskq.cron.disabled_schedules > 0` to detect disabled schedules (the gauge
-counts all `enabled = false` rows — failure auto-disables, bulk lane teardowns,
-operator pauses, and disabled-at-birth rows — and refreshes on both due and
-idle ticks).
+`taskq.cron.failure_disabled_schedules > 0` for failure-count auto-disables
+(`TaskQCronScheduleDisabled`), and monitor `taskq.cron.disabled_schedules` for
+total disabled fleet inventory (all `enabled = false` rows — failure
+auto-disables, bulk lane teardowns, operator pauses, and disabled-at-birth
+rows — sampled on the leader's periodic metrics cadence and immediately on
+auto-disabling ticks, absent on leader demotion).
 ### The dead-connection retry no longer re-runs committed writes
 
 > **Unreleased.** Silent unless your database kills connections mid-flight;

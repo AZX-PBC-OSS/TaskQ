@@ -13,9 +13,10 @@ Closed arms:
     TaskQ's own indexes never key (cron_loop.py:1103) are unattributable
     on purpose — a strike follows only a verified colliding plan.
   - ``tick_cron``: the schema identifier guard (cron_loop.py:1312).
-  - ``_cron_table_telemetry``: the absent-row and non-dict-aggregate
-    decode arms answer the reconcile's "true zero" contract
-    (cron_loop.py:1792, 1795).
+  - ``_actor_failure_totals``: the absent-row and non-dict-aggregate
+    decode arms answer the reconcile's "true zero" contract.
+  - ``fetch_cron_disabled_counts``: empty result and missing contracted column
+    fail loudly rather than fabricating zero.
   - ``_emit_on_commit``: a connection that cannot NOTIFY (a
     transaction-pooling proxy) retires exactly its own armed emission and
     falls back to the inline emit (cron_loop.py:579).
@@ -47,10 +48,11 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import EnqueueArgs
 from taskq.settings import WorkerSettings
 from taskq.worker.cron_loop import (  # pyright: ignore[reportPrivateUsage]  # Why: the attribution and telemetry arms under test
+    _actor_failure_totals,
     _attributable_violation,
     _attribute_violation,
-    _cron_table_telemetry,
     _emit_on_commit,
+    fetch_cron_disabled_counts,
     tick_cron,
 )
 
@@ -202,18 +204,38 @@ class _StubConn:
         return self._row
 
 
-async def test_cron_table_telemetry_absent_row_is_a_true_zero() -> None:
+async def test_actor_failure_totals_absent_row_is_a_true_zero() -> None:
     """A conn that answers no row (a race with the table's creation) reads
-    as 'no failing or disabled schedule anywhere' — the reconcile's true zero."""
-    assert await _cron_table_telemetry(_StubConn(None), "taskq_test") == ({}, 0)
+    as 'no failing schedule anywhere' — the reconcile's true zero."""
+    assert await _actor_failure_totals(_StubConn(None), "taskq_test") == {}
 
 
-async def test_cron_table_telemetry_non_dict_aggregate_is_a_true_zero() -> None:
+async def test_actor_failure_totals_non_dict_aggregate_is_a_true_zero() -> None:
     """A totals column that decodes to something other than an object is
     not a shape the reconcile can read — the true zero, never a crash."""
-    assert await _cron_table_telemetry(
-        _StubConn(_FakeRecord({"totals": "[1,2]", "disabled_count": 2})), "taskq_test"
-    ) == ({}, 2)
+    assert (
+        await _actor_failure_totals(_StubConn(_FakeRecord({"totals": "[1,2]"})), "taskq_test") == {}
+    )
+
+
+async def test_fetch_cron_disabled_counts_fails_loudly_on_contract_violation() -> None:
+    """Empty results and missing contracted columns raise rather than fabricating 0."""
+
+    class _FetchStub:
+        def __init__(self, rows: list[object]) -> None:
+            self._rows = rows
+
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return self._rows
+
+    with pytest.raises(RuntimeError, match="expected 1"):
+        await fetch_cron_disabled_counts(_FetchStub([]), "taskq_test")  # type: ignore[arg-type]  # Why: minimal fetch-only test stub.
+
+    with pytest.raises(KeyError):
+        await fetch_cron_disabled_counts(
+            _FetchStub([_FakeRecord({"disabled_count": 1})]),  # type: ignore[arg-type]  # Why: minimal fetch-only test stub.
+            "taskq_test",
+        )
 
 
 # ── the commit gate's notify-failure fallback ───────────────────────────

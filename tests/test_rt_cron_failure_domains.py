@@ -445,6 +445,16 @@ class TestFailuresUpdateGuard:
             f"{[e['event'] for e in captured]}"
         )
         assert skipped[0]["skipped"] == 1
+        failed_logs = [e for e in captured if e.get("event") == "cron fire failed"]
+        assert len(failed_logs) == 1, (
+            "per-schedule failure observability must survive when the failure UPDATE is skipped: "
+            f"{captured}"
+        )
+        assert failed_logs[0]["schedule_id"] == str(schedule_id)
+        assert failed_logs[0]["strike_committed"] is False
+        assert "consecutive_failures" not in failed_logs[0]
+        assert isinstance(failed_logs[0]["error"], str) and failed_logs[0]["error"]
+        assert not any(e.get("event") == "cron schedule auto-disabled" for e in captured)
 
         after = await schedule_row(clean_pg_conn, schema, schedule_id)
         assert after["enabled"] is False, "the operator's disable must stand"
@@ -456,7 +466,7 @@ class TestFailuresUpdateGuard:
         )
         assert jobs == 0
         assert counting.matching("COUNT") == 0, (
-            "no auto-disable ran, so the disabled-schedules count must not be re-read"
+            "no auto-disable committed, so disabled-schedule counts must not be queried on this tick"
         )
         failure_updates = counting.matching("consecutive_failures = s.consecutive_failures + 1")
         assert failure_updates == 1, "exactly one batched failure UPDATE may run"

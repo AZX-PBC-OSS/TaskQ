@@ -162,6 +162,7 @@ from taskq.backend._reads import (
 from taskq.backend._records import parse_rowcount
 from taskq.backend._schedules import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     ScheduleSql,
 )
 from taskq.backend._schedules import (
@@ -2144,6 +2145,15 @@ class PostgresBackend:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         await _delete_schedule(self._worker_pool, self._schedule_sql, schedule_id)
 
+    def _schedule_drain_statement_timeout_ms(self) -> int:
+        return int(
+            getattr(
+                self._deps.settings,
+                "schedule_drain_statement_timeout_ms",
+                DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
+            )
+        )
+
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
@@ -2155,7 +2165,7 @@ class PostgresBackend:
             self._schedule_sql,
             actors,
             batch_size=batch_size,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+            statement_timeout_ms=self._schedule_drain_statement_timeout_ms(),
             acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 
@@ -2172,7 +2182,7 @@ class PostgresBackend:
             actors,
             names=names,
             batch_size=batch_size,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+            statement_timeout_ms=self._schedule_drain_statement_timeout_ms(),
             acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 

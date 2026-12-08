@@ -373,6 +373,7 @@ def test_classification_table_pins() -> None:
         "isolate-self-complete",
         "worker-watchdog-trip",
         "cron-schedule-disabled-unowned",
+        "cron-schedule-converged-remains-enabled",
         "schedule-bulk-drain-aborted",
         "schedule-bulk-drain-deadlock-retry",
         "health-request-error",

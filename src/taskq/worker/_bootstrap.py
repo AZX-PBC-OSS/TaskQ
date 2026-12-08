@@ -1366,6 +1366,7 @@ async def _register_cron_schedules(
                     )
                 else:
                     _warn_if_disabled_unowned(spec, result.schedule)
+                    _warn_if_converged_remains_enabled(spec, result.schedule)
             continue
         try:
             await backend.create_schedule(create_args)
@@ -1397,12 +1398,13 @@ def _warn_if_disabled_unowned(spec: CronScheduleSpec, row: ScheduleRecord) -> No
     """Warn when an enabled code declaration meets an unowned NULL-disabled row.
 
     Rows created disabled with ``owner='code'`` (such as a staged
-    ``CronScheduleSpec(enabled=False)``) store ``disabled_by=NULL``. Flipping
-    the declaration to ``enabled=True`` does not auto-enable them because
-    convergence preserves ``enabled`` and recovery targets only
-    ``disabled_by='auto'`` (or legacy failure-fingerprinted rows). Surface the
-    mismatch loudly so operators enable the row explicitly rather than assuming
-    the redeploy turned it on.
+    ``CronScheduleSpec(enabled=False)``) store ``disabled_by=NULL``; during
+    mixed-version rolling deploys an unmarked older-pod disable can also carry
+    ``disabled_by=NULL``. Flipping the declaration to ``enabled=True`` does not
+    auto-enable un-fingerprinted NULL-disabled rows because convergence
+    preserves ``enabled`` and recovery targets only ``disabled_by='auto'`` (or
+    legacy failure-fingerprinted rows). Surface the mismatch loudly so operators
+    enable the row explicitly rather than assuming the redeploy turned it on.
     """
     if not spec.enabled or row.enabled or row.disabled_by is not None:
         return
@@ -1415,11 +1417,39 @@ def _warn_if_disabled_unowned(spec: CronScheduleSpec, row: ScheduleRecord) -> No
         schedule_id=schedule_id,
         remedy=(
             "stored schedule is disabled with disabled_by=NULL (e.g. created "
-            "disabled with owner='code' or CronScheduleSpec(enabled=False)) "
+            "disabled with owner='code' or CronScheduleSpec(enabled=False), or "
+            "an unmarked write from an older pod during a mixed-version roll) "
             "while the code declaration has enabled=True. Worker startup does "
             "not auto-enable unowned disabled rows; call "
             f"client.update_schedule(UUID({schedule_id!r}), enabled=True) "
             "(or handle.enable()) to enable it explicitly."
+        ),
+    )
+
+
+def _warn_if_converged_remains_enabled(spec: CronScheduleSpec, row: ScheduleRecord) -> None:
+    """Warn when a ``definition_owner="code", enabled=False`` spec converges an enabled row.
+
+    Definition convergence deliberately preserves ``enabled`` so operator
+    lifecycle state survives redeploys. When code declares ``enabled=False``
+    for an existing enabled schedule, surface the mismatch loudly so operators
+    do not assume the redeploy stopped the schedule from firing.
+    """
+    if spec.enabled or not row.enabled:
+        return
+    schedule_id = str(row.id)
+    _startup_log.warning(
+        "cron-schedule-converged-remains-enabled",
+        kind="cron_schedule_converged_remains_enabled",
+        actor=spec.actor,
+        name=spec.name,
+        schedule_id=schedule_id,
+        remedy=(
+            "code declaration has definition_owner='code' and enabled=False, "
+            "but convergence preserves lifecycle state so the stored schedule "
+            "remains enabled and will keep firing. Call "
+            f"client.update_schedule(UUID({schedule_id!r}), enabled=False) "
+            "(or handle.disable()) if you intended to stop firing."
         ),
     )
 

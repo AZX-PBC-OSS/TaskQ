@@ -961,9 +961,10 @@ class _RetryGuard:
 
     * :meth:`checkout`: the bounded acquire/release the op runs its
       statements inside. Replaces a bare ``async with pool.acquire()``:
-      the acquire is unchanged (unbounded; pool-exhaustion waits are the
-      pool's own backpressure, not this guard's to cut short), but the
-      RELEASE carries :data:`_POOL_RELEASE_RESET_TIMEOUT_SECS` and never
+      when *acquire_timeout* is supplied it is forwarded to
+      :func:`_bounded_checkout` so pool-exhaustion waits are bounded, while
+      omitting it leaves the acquire unbounded (pool backpressure). The
+      RELEASE always carries :data:`_POOL_RELEASE_RESET_TIMEOUT_SECS` and never
       raises: a reset that fails or times out is pool hygiene, not part
       of the op's semantics. asyncpg's release path already terminates
       the connection on any reset failure, so swallowing costs nothing

@@ -290,6 +290,34 @@ async def test_in_memory_seeds_from_client_injected_clock(
     )
 
 
+async def test_schedule_writes_share_one_clock_domain() -> None:
+    """Create, converge, and update on a pool-less InMemoryBackend all anchor on
+    the backend's own Clock even when JobsClient uses its default SystemClock."""
+    t0 = datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
+    t1 = datetime(2025, 6, 5, 12, 0, tzinfo=UTC)
+    backend = InMemoryBackend(clock=FakeClock(t0))
+    client = JobsClient(backend)  # default SystemClock
+
+    handle = await client.create_schedule("clk_actor", "0 3 * * *")
+    assert handle.next_fire_at.astimezone(UTC) == datetime(2025, 6, 2, 3, 0, tzinfo=UTC), (
+        f"create seeded from a foreign clock: {handle.next_fire_at.isoformat()}"
+    )
+
+    converged = await client.converge_schedule("clk_actor_conv", "0 3 * * *")
+    assert converged.created is True
+    assert converged.schedule.next_fire_at.astimezone(UTC) == datetime(2025, 6, 2, 3, 0, tzinfo=UTC)
+
+    backend.advance_clock_to(t1)
+    updated = await client.update_schedule(handle.schedule_id, cron_expr="0 4 * * *")
+    assert updated.next_fire_at.astimezone(UTC) == datetime(2025, 6, 6, 4, 0, tzinfo=UTC)
+
+    converged_after = await client.converge_schedule("clk_actor_conv", "0 4 * * *")
+    assert converged_after.created is False
+    assert converged_after.schedule.next_fire_at.astimezone(UTC) == datetime(
+        2025, 6, 6, 4, 0, tzinfo=UTC
+    )
+
+
 @pytest.mark.integration
 async def test_pg_create_seeds_from_server_clock(
     clean_jobs_app: JobsApp,

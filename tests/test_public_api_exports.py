@@ -28,6 +28,7 @@ _NEW_EXPORTS = [
     "Backend",
     "Clock",
     "CronDefinitionOwner",
+    "CronScheduleOwner",
     "DeadLetterEntry",
     "DeadLetterFilter",
     "DeadLetterOwnerKind",

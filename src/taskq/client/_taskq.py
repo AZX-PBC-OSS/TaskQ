@@ -125,6 +125,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     MAX_RESULT_BYTES,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     progress_channel,
@@ -412,6 +413,7 @@ class _ClientSettings:
     # declared, the values the backend's old defensive fallbacks supplied.
     event_writer_batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE
     event_writer_statement_timeout_ms: float = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS
+    schedule_drain_statement_timeout_ms: float = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS
     event_writer_reduced_batch_divisor: int = 4
     sweep_breaker_failure_threshold: int = 3
     sweep_breaker_window_secs: float = 600.0
@@ -967,6 +969,7 @@ class TaskQ:
                 idempotency_lock_timeout_ms=bounded_lock_budget_ms(
                     settings.idempotency_lock_timeout_ms, pool_command_timeout
                 ),
+                schedule_drain_statement_timeout_ms=settings.schedule_drain_statement_timeout_ms,
                 pg_is_pooled=settings.pg_is_pooled,
             ),
             worker_pool=pool,
@@ -1828,7 +1831,10 @@ class TaskQ:
         code-declared lanes with ``owner="code", enabled=True`` also recover
         automatically at worker startup (``_register_cron_schedules``) and
         leader takeover (``revert_stale_auto_disables``). Preserves
-        ``disabled_by='operator'`` and ``disabled_by IS NULL`` rows.
+        ``next_fire_at``, ``disabled_by='operator'``, and ``disabled_by IS NULL``
+        rows; schedules whose preserved ``next_fire_at`` still falls inside
+        ``cron_catch_up_window`` fire on the next cron tick, while older misses
+        skip forward past the window.
 
         Drains in bounded batches of at most *batch_size* rows. Raises
         :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,

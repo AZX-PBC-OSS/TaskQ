@@ -495,7 +495,12 @@ When `definition_owner="code"`:
   `dst_strategy` actually changed. Unchanged restarts and payload- or
   identity-only edits preserve the exact stored `next_fire_at`.
 - `enabled`, `disabled_by`, `last_fired_at`, `last_fire_error`, and
-  `consecutive_failures` are never modified by convergence itself.
+  `consecutive_failures` are never modified by convergence itself. When a
+  `definition_owner="code"` declaration specifies `enabled=False` and converges
+  an already-enabled row, the row stays enabled and worker startup emits a
+  `cron-schedule-converged-remains-enabled` warning directing operators to call
+  `update_schedule(schedule_id, enabled=False)` (or `handle.disable()`) if they
+  intended to stop firing.
 - **Mixed-version rolling deploys:** convergence runs at worker boot only
   (leader takeover runs auto-disable recovery only). During a rolling deploy
   where old and new pods carry different `definition_owner="code"`
@@ -542,7 +547,10 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   flips only `enabled=False AND disabled_by='auto'` schedules (optionally
   scoped by `names`) back to `enabled=True, disabled_by=NULL,
   consecutive_failures=0, last_fire_error=NULL`, preserving `next_fire_at`,
-  `disabled_by='operator'`, and `disabled_by IS NULL`. Each batch commits
+  `disabled_by='operator'`, and `disabled_by IS NULL`. Because `next_fire_at`
+  is preserved, recovered schedules whose stored `next_fire_at` still falls
+  inside `TASKQ_CRON_CATCH_UP_WINDOW` will fire on the next cron tick, while
+  older misses skip forward past the window. Each batch commits
   independently; if a later batch fails or times out, earlier batches remain
   committed, a structured `schedule-bulk-drain-aborted` warning records the
   committed count, batch timing, and exception detail (and timeout aborts
@@ -620,11 +628,16 @@ a client, the CLI, the admin UI, therefore self-correct on the next tick with du
 and the value returns to zero once no schedule is failing. Per-schedule attribution lives
 on the `cron fired`, `cron fire failed`, `cron schedule auto-disabled` and
 `cron-fire-budget-deferred` log lines and
-the `taskq.cron_schedule_id` attribute of the `cron fire` span. The
-`taskq.cron.disabled_schedules` observable gauge tracks the count of all disabled
-schedules (`enabled = false`, including failure-count auto-disables, bulk lane
-teardowns, operator pauses, and disabled-at-birth rows) and refreshes on both due
-and idle leader cron ticks.
+the `taskq.cron_schedule_id` attribute of the `cron fire` span. Two leader-only
+observable gauges track disabled schedules (sampled on the leader's periodic
+metrics cadence and immediately on auto-disabling cron ticks, and cleared to
+absent on leader demotion): `taskq.cron.disabled_schedules` counts all disabled
+rows (`enabled = false`, including failure-count auto-disables, bulk lane
+teardowns, operator pauses, and disabled-at-birth rows) for fleet inventory,
+while `taskq.cron.failure_disabled_schedules` counts failure-count auto-disables
+specifically (`enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL`)
+and drives the shipped `TaskQCronScheduleDisabled` alert without paging on
+intentional operator pauses or bulk teardowns.
 
 Failure telemetry is emitted only once the tick's transaction commits, so a strike the
 database rolled back leaves no log line, span or metric delta behind, and a connection's

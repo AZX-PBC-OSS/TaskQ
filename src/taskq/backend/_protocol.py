@@ -1814,11 +1814,13 @@ class ScheduleCreateArgs:
 
     Carries every column the caller specifies at schedule creation or
     convergence time. ``next_fire_at`` is computed client-side via
-    :func:`~taskq.cron.compute_next_fire_after`, seeded from the clock
-    that arbitrates the schedule's due-check: a PG-backed client anchors
-    on the PG server clock (one-row ``SELECT clock_timestamp()`` via
+    :func:`~taskq.cron.compute_next_fire_after`, seeded from the backend's
+    authoritative clock: a PG-backed client anchors on the PG server clock
+    (one-row ``SELECT clock_timestamp()`` via
     ``JobsClient._schedule_seed_now``, the same clock domain as the
-    server-side due-check), an in-memory client on its injected ``Clock``.
+    server-side due-check), and a pool-less client anchors on the backend's
+    injected ``Clock`` (falling back to the client's ``Clock`` only if the
+    backend exposes none).
     The seed is exact, not approximate: the cron loop's normal path
     recomputes every subsequent fire from the STORED fire time (only a
     miss beyond ``cron_catch_up_window`` re-anchors on the server clock),
@@ -1871,10 +1873,11 @@ class ScheduleUpdateArgs:
     """Input struct for :meth:`Backend.update_schedule`.
 
     Only non-None fields are applied in the UPDATE SET clause.
-    When ``enabled`` is True, the UPDATE also resets
-    ``consecutive_failures = 0``, ``last_fire_error = NULL``, and
-    ``disabled_by = NULL``. When ``enabled`` is False, the UPDATE stamps
-    ``disabled_by = 'operator'``.
+    When ``enabled`` is True, the UPDATE also clears ``disabled_by = NULL``
+    and resets ``consecutive_failures = 0`` and ``last_fire_error = NULL``
+    unless the caller explicitly supplies ``consecutive_failures`` or
+    ``last_fire_error`` (explicitly supplied fields take precedence).
+    When ``enabled`` is False, the UPDATE stamps ``disabled_by = 'operator'``.
 
     When ``next_fire_at`` is ``None`` and at least one of ``cron_expr``,
     ``timezone``, or ``dst_strategy`` is provided, the backend locks the
@@ -3398,7 +3401,24 @@ class Backend(Protocol):
     async def converge_schedule(
         self,
         args: ScheduleCreateArgs,
-    ) -> ScheduleConvergenceResult: ...
+    ) -> ScheduleConvergenceResult:
+        """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
+
+        When no row exists for ``(args.actor, args.name)``, inserts a fresh row
+        with ``disabled_by = initial_schedule_disabled_by(args)`` and returns
+        ``ScheduleConvergenceResult(schedule=..., created=True)``.
+
+        On conflict with an existing ``(actor, name)`` row, updates only the
+        definition columns (``cron_expr``, ``timezone``, ``dst_strategy``,
+        ``payload_factory``, ``identity_key``, and ``metadata['static_payload']``),
+        preserves lifecycle and failure state (``enabled``, ``disabled_by``,
+        ``last_fired_at``, ``last_fire_error``, ``consecutive_failures``) and
+        unrelated ``metadata`` keys, updates ``next_fire_at`` to
+        ``args.next_fire_at`` only when the effective ``(cron_expr, timezone,
+        dst_strategy)`` tuple changed, and returns
+        ``ScheduleConvergenceResult(schedule=..., created=False)``.
+        """
+        ...
 
     async def list_schedules(
         self,
@@ -3447,7 +3467,10 @@ class Backend(Protocol):
         :meth:`update_schedule` with ``enabled=False`` (stamping
         ``disabled_by='operator'``).
 
-        Commits in bounded batches of at most *batch_size* rows. Raises
+        Commits in bounded batches of at most *batch_size* rows. Returns the
+        exact count of rows changed from enabled to disabled (not merely
+        matched). On mid-drain failure, timeout, or cancellation, earlier
+        batches remain committed and re-running converges idempotently. Raises
         :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
         rejecting ``bool``) or if any actor name contains a NUL byte, and
         :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
@@ -3471,9 +3494,15 @@ class Backend(Protocol):
         leader takeover (``revert_stale_auto_disables``). Resets
         ``disabled_by=NULL``, ``consecutive_failures=0``, and
         ``last_fire_error=NULL`` while preserving ``next_fire_at``,
-        ``disabled_by='operator'``, and ``disabled_by IS NULL`` rows.
+        ``disabled_by='operator'``, and ``disabled_by IS NULL`` rows. Because
+        ``next_fire_at`` is preserved, recovered rows whose stored
+        ``next_fire_at`` still falls inside ``cron_catch_up_window`` will fire
+        on the next cron tick, while older misses skip forward past the window.
 
-        Commits in bounded batches of at most *batch_size* rows. Raises
+        Commits in bounded batches of at most *batch_size* rows. Returns the
+        exact count of rows changed from auto-disabled to enabled (not merely
+        matched). On mid-drain failure, timeout, or cancellation, earlier
+        batches remain committed and re-running converges idempotently. Raises
         :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
         rejecting ``bool``) or if any actor/name contains a NUL byte, and
         :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``

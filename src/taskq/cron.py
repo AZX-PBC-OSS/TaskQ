@@ -40,6 +40,7 @@ from taskq.obs import get_logger
 __all__ = [
     "DST_STRATEGIES",
     "CronDefinitionOwner",
+    "CronScheduleOwner",
     "CronScheduleSpec",
     "DstStrategy",
     "ScheduleConvergenceResult",

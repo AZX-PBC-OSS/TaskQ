@@ -145,7 +145,7 @@ class _FakeCronConn(FakeConn):
         not model."""
         self.fetchrow_calls.append((sql, args))
         if "jsonb_object_agg" in sql:
-            return _FakeCronRecord({"totals": "{}", "disabled_count": self._disabled_count})
+            return _FakeCronRecord({"totals": "{}"})
         raise AssertionError(f"unexpected fetchrow: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
@@ -155,6 +155,15 @@ class _FakeCronConn(FakeConn):
         if "pg_try_advisory_xact_lock" in sql:
             # The tick's first statement: the lock probe, nothing else.
             return [_FakeCronRecord({"got": True})]
+        if "AS failure_disabled_count" in sql:
+            return [
+                _FakeCronRecord(
+                    {
+                        "disabled_count": self._disabled_count,
+                        "failure_disabled_count": self._disabled_count,
+                    }
+                )
+            ]
         if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = f.next_fire" in sql:
             ids = args[0]
             next_fires = args[1]

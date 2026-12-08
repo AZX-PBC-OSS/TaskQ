@@ -226,7 +226,7 @@ retryable client drains never page `TaskQSweepTimeouts`. See
 **How to confirm.**
 
 - Metric: `taskq_schedule_bulk_drain_timeouts_total{operation="..."}` rising.
-- Logs: look for `schedule-bulk-drain-aborted` warnings carrying `operation`, `batch_size`, `statement_timeout_ms`, `batch_elapsed_ms`, `elapsed_ms`, `batches_completed`, `committed_affected`, `error_type`, `error`, `timeout`, and `sqlstate` (when PostgreSQL returned one).
+- Logs: look for `schedule-bulk-drain-aborted` warnings carrying `operation`, `batch_size`, `statement_timeout_ms`, `batch_elapsed_ms`, `elapsed_ms`, `batches_completed`, `committed_affected`, `actor_count`, `actors_sample` (and `name_count` / `names_sample` for scoped recovery), `error_type`, `error`, `timeout`, and `sqlstate` (when PostgreSQL returned one).
 - SQL: inspect active lock holders blocking writes on `cron_schedules`:
 
   ```sql
@@ -573,12 +573,12 @@ The leader-count operand is what makes this alertable at all. A healthy multi-wo
 
 ## TaskQCronScheduleDisabled
 
-**What fired.** `taskq_cron_disabled_schedules > 0` (for 0m, immediately): one or more cron schedules are currently disabled (`enabled = false`). This gauge counts **all** disabled rows regardless of provenance — failure-count auto-disables after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` (default 3) consecutive `payload_factory` failures (`disabled_by = 'auto'` with `last_fire_error` set), bulk lane teardowns via `disable_schedules_for_actors` (`disabled_by = 'auto'` with `last_fire_error IS NULL`), deliberate operator pauses (`disabled_by = 'operator'`, where `last_fire_error` is typically `NULL`), and unowned disabled-at-birth rows (`disabled_by IS NULL`). The gauge is refreshed by the leader's cron tick from the database's own count of `enabled = false` rows on both due and idle ticks, so it settles on what every process has left behind even when zero schedules are due. A disabled schedule enqueues nothing: its jobs stop firing, silently, on the schedule's own cadence.
+**What fired.** `taskq_cron_failure_disabled_schedules > 0` (for 0m, immediately): one or more cron schedules have been auto-disabled after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` (default 3) consecutive `payload_factory` / fire failures (`enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL`). Intentional operator pauses (`disabled_by = 'operator'`) and bulk lane teardowns via `disable_schedules_for_actors` (`disabled_by = 'auto'` with `last_fire_error IS NULL`) do **not** fire this alert; monitor `taskq_cron_disabled_schedules` for total disabled fleet inventory (`enabled = false`). Both gauges are sampled on the leader's periodic metrics cadence (`TASKQ_QUEUE_DEPTH_INTERVAL`) and refreshed immediately on auto-disabling cron ticks, and both clear to absent on leader demotion so a demoted pod never keeps alerting. A disabled schedule enqueues nothing: its jobs stop firing, silently, on the schedule's own cadence.
 
 **How to confirm.**
 
-- Metric: the gauge value itself. It does not decay; it refreshes on both due and idle leader cron ticks whenever the database's set of disabled schedules changes, and it returns to 0 once the last disabled schedule is re-enabled or deleted and a subsequent tick runs.
-- SQL: inspect `disabled_by`, `consecutive_failures`, and `last_fire_error` to distinguish failure-count auto-disables from intentional bulk lane teardowns or operator pauses:
+- Metric: `taskq_cron_failure_disabled_schedules` (failure-count auto-disables) alongside `taskq_cron_disabled_schedules` (all disabled rows). Both refresh on the leader's periodic metrics cadence and immediately on auto-disabling cron ticks, returning to `0` once disabled schedules are re-enabled or deleted.
+- SQL: inspect `disabled_by`, `consecutive_failures`, and `last_fire_error` to identify the failing schedule(s) and distinguish them from intentional bulk lane teardowns or operator pauses:
 
   ```sql
   SELECT actor, name, disabled_by, consecutive_failures, last_fire_error, next_fire_at
@@ -601,7 +601,7 @@ The leader-count operand is what makes this alertable at all. A healthy multi-wo
    - **Operator pause (`disabled_by = 'operator'`):** deliberate operator intent — no restart or bulk recovery reverts it; leave it paused if intentional, or re-enable explicitly in step 3.
 2. Check whether a restart or leader takeover already resolved a code-owned `'auto'` row. Code-owned, code-enabled specs (`owner="code", enabled=True`) revert `disabled_by = 'auto'` automatically at worker boot (`cron-schedule-auto-disable-reverted`) and at leader takeover (`cron-schedule-auto-disable-reverted-at-takeover`), as well as mixed-version `disabled_by IS NULL` rows carrying the failure fingerprint (`consecutive_failures >= threshold` and `last_fire_error IS NOT NULL`). Rows with `disabled_by = 'operator'` or un-fingerprinted `disabled_by IS NULL` are never auto-reverted.
 3. Re-enable explicitly when needed: `handle.enable()` / `update_schedule(schedule_id, enabled=True)` (or the admin UI's schedules page) resets `consecutive_failures` to 0 and clears `last_fire_error` and `disabled_by`; `recover_auto_disabled_schedules(...)` re-enables only `disabled_by = 'auto'` rows in bounded batches. Missed fires inside `TASKQ_CRON_CATCH_UP_WINDOW` catch up on the next tick after enabling; older misses are skipped by design.
-4. Confirm recovery: the gauge returns to 0 on the next leader cron tick (due or idle) and `cron fired` lines resume for the re-enabled schedule.
+4. Confirm recovery: `taskq_cron_failure_disabled_schedules` returns to `0` on the next leader metrics sample (or auto-disable tick) and `cron fired` lines resume for the re-enabled schedule.
 
 Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive: the auto-disable exists so a permanently failing factory stops consuming tick budget every second, and a larger budget only delays the same silence.
 

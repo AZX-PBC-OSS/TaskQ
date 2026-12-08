@@ -355,9 +355,9 @@ async def test_a_batch_enqueue_is_one_insert_inside_its_transaction() -> None:
 
 
 async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
-    """The tick's advisory try-lock and its due+disabled read are ALWAYS two
-    statements (whether telemetry is on or off): the probe's statement reads
-    nothing else, and the due read runs only after the lock is held.
+    """The tick's advisory try-lock and its pure index-bounded due read are
+    ALWAYS two statements (whether telemetry is on or off), with no whole-table
+    disabled-schedule scan on the 1 Hz tick.
 
     The fold these two statements replace was the bug: under READ
     COMMITTED a folded statement's snapshot predates its own lock probe,
@@ -365,8 +365,7 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
     lock with a pre-advance snapshot and re-fired the batch (seen in CI
     as 3 + 3 for a 3-schedule due set). One extra round trip on the
     once-a-second idle tick buys the due read a snapshot that postdates
-    the lock, while the disabled-schedule count rides that same second
-    statement via a LEFT JOIN anchor row (zero extra round trips)."""
+    the lock."""
     import taskq.obs._otel as otel_mod
     from taskq.settings import WorkerSettings
     from taskq.testing.actor import FakeBackend, as_backend
@@ -377,7 +376,7 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
         conn = _RecordingConn(
             {
                 "pg_try_advisory_xact_lock": [_Record({"got": True})],
-                "cron_schedules": [_Record({"id": None, "disabled_count": 0})],
+                "cron_schedules": [],
             }
         )
         fired = await tick_cron(
@@ -395,7 +394,8 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
             "the probe's statement runs on that statement's pre-lock snapshot"
         )
         assert "cron_schedules" in conn.wire[1]
-        assert "enabled = false" in conn.wire[1]
+        assert "enabled = false" not in conn.wire[1]
+        assert "LEFT JOIN" not in conn.wire[1]
 
 
 async def test_a_contended_cron_tick_issues_no_due_read() -> None:
