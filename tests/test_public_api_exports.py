@@ -424,3 +424,17 @@ def test_all_is_sorted() -> None:
         "export names contain digits; this test's code-point grouping must be "
         "updated to RUF022's natural sort"
     )
+
+
+def test_migrate_exports_schema_status_without_top_level_reexport() -> None:
+    """``SchemaStatus`` and ``schema_status`` are public on ``taskq.migrate`` only."""
+    import taskq.migrate as migrate_mod
+
+    assert "SchemaStatus" in migrate_mod.__all__
+    assert "schema_status" in migrate_mod.__all__
+    assert dataclasses.is_dataclass(migrate_mod.SchemaStatus)
+    assert callable(migrate_mod.schema_status)
+    assert not hasattr(taskq, "SchemaStatus")
+    assert not hasattr(taskq, "schema_status")
+    assert "SchemaStatus" not in taskq.__all__
+    assert "schema_status" not in taskq.__all__

@@ -176,6 +176,7 @@ from taskq.testing._reads import (
 from taskq.testing._runner import (
     PassthroughPayload,
     StubFn,
+    _actor_config_with_jsonb_metadata,  # pyright: ignore[reportPrivateUsage]  # Why: co-located helper shared between in_memory.py and _runner.py
     _ArchivedJobRow,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test types shared between in_memory.py and _runner.py
     _InMemoryActorConfig,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test types shared between in_memory.py and _runner.py
     wait_for_batch,
@@ -727,6 +728,36 @@ class InMemoryBackend:
 
     def register_actor_configs(self, configs: Iterable[ActorConfig]) -> None:
         _register_actor_configs(self, configs)
+
+    def register_actor(self, ref: "ActorRef[Any, Any]") -> None:
+        """Register full actor configuration from an :class:`ActorRef`.
+
+        Mirrors ``sync_actor_config`` on PostgreSQL by projecting *ref* via
+        :func:`~taskq.actor_config.actor_config_from_ref` (dispatch, capacity,
+        retry, and result-expiry fields) and round-tripping ``metadata``
+        through :func:`~taskq._json.dumps_jsonb_str` / :func:`~taskq._json.loads`
+        so stored values match PostgreSQL ``jsonb`` materialisation (rejecting
+        unencodable values and NUL bytes, normalizing JSON shapes, and
+        preventing post-registration caller mutations from aliasing stored
+        backend state).
+
+        Re-registering an actor overwrites its stored configuration
+        (last-write-wins). Registers actor configuration only; install
+        execution stubs separately via :meth:`register_stub` when driving
+        :meth:`run_until_drained`.
+        """
+        config = _actor_config_with_jsonb_metadata(ref)
+        self._actor_configs_meta[config.actor] = config
+
+    def register_actors(self, refs: "Iterable[ActorRef[Any, Any]]") -> None:
+        """Register full actor configuration for each :class:`ActorRef` in *refs*.
+
+        Delegates each ref to :meth:`register_actor`. Install execution stubs
+        separately via :meth:`register_stub` when driving
+        :meth:`run_until_drained`.
+        """
+        for ref in refs:
+            self.register_actor(ref)
 
     # ── Dispatch ────────────────────────────────────────────────────────
 

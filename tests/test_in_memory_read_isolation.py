@@ -692,3 +692,208 @@ async def test_schedule_record_nested_metadata_does_not_alias_storage() -> None:
 
     reread = await backend.list_schedules(actor="sched_actor")
     assert reread[0].metadata == {"nested": {"origin": "initial"}}
+
+
+async def test_register_actor_nested_metadata_does_not_alias_storage() -> None:
+    """``register_actor`` stores full actor config and JSONB-materializes nested
+    metadata so mutating the ``ActorRef`` afterwards never aliases stored
+    backend state, while keeping stub registration separate."""
+    from pydantic import BaseModel
+
+    from taskq.actor import actor
+
+    class SamplePayload(BaseModel):
+        value: int = 1
+
+    nested_meta: dict[str, object] = {"routing": {"tier": "gold"}, "labels": ["a"]}
+
+    @actor(
+        name="isolated_actor",
+        queue="priority",
+        max_concurrent=2,
+        max_pending=5,
+        metadata=nested_meta,
+    )
+    async def isolated_actor(payload: SamplePayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor(isolated_actor)
+
+    # Mutate both top-level and nested containers on the ActorRef after registration.
+    assert isinstance(isolated_actor.metadata["routing"], dict)
+    assert isinstance(isolated_actor.metadata["labels"], list)
+    isolated_actor.metadata["routing"]["tier"] = "mutated"
+    isolated_actor.metadata["labels"].append("mutated")
+    isolated_actor.metadata["injected"] = True
+
+    stored = backend._actor_configs_meta["isolated_actor"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies JSONB-materialized isolation directly.
+    assert stored.queue == "priority"
+    assert stored.max_concurrent == 2
+    assert stored.max_pending == 5
+    assert stored.metadata == {"routing": {"tier": "gold"}, "labels": ["a"]}
+    assert await backend.get_actor_queues() == {"isolated_actor": "priority"}
+    assert await backend.get_actor_max_pending() == {"isolated_actor": 5}
+
+    # Execution stubs remain separate: draining without register_stub still fails loudly.
+    await backend.enqueue(_args(actor="isolated_actor", queue="priority"))
+    with pytest.raises(RuntimeError, match="no stub"):
+        await backend.run_until_drained()
+
+
+def test_register_actor_metadata_matches_jsonb_materialization() -> None:
+    """``register_actor`` materializes actor metadata through PostgreSQL's
+    ``jsonb`` encoder so tuples normalize to lists and values PostgreSQL
+    refuses (unencodable types, NUL bytes) fail at registration time."""
+    from pydantic import BaseModel
+
+    from taskq._json import NUL_JSONB_ERROR
+    from taskq.actor import actor
+    from taskq.exceptions import UnencodableValue
+
+    class MetaPayload(BaseModel):
+        value: int = 1
+
+    @actor(
+        name="tuple_meta_actor",
+        metadata={"tags": ("alpha", "beta"), "nested": {"ports": (80, 443)}},
+    )
+    async def tuple_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    @actor(
+        name="unencodable_meta_actor",
+        metadata={"labels": {"not", "json"}},
+    )
+    async def unencodable_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    @actor(
+        name="nul_meta_actor",
+        metadata={"note": "bad\x00byte"},
+    )
+    async def nul_meta_actor(payload: MetaPayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor(tuple_meta_actor)
+
+    stored = backend._actor_configs_meta["tuple_meta_actor"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies JSONB normalization directly.
+    assert stored.metadata == {"tags": ["alpha", "beta"], "nested": {"ports": [80, 443]}}
+    assert isinstance(stored.metadata["tags"], list)
+    assert isinstance(stored.metadata["nested"], dict)
+    assert isinstance(stored.metadata["nested"]["ports"], list)
+
+    with pytest.raises(UnencodableValue):
+        backend.register_actor(unencodable_meta_actor)
+    assert "unencodable_meta_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves storage untouched.
+
+    with pytest.raises(ValueError, match=r"NUL character \(U\+0000\)") as exc_info:
+        backend.register_actor(nul_meta_actor)
+    assert str(exc_info.value) == NUL_JSONB_ERROR
+    assert "nul_meta_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves storage untouched.
+
+
+async def test_register_actors_nested_metadata_does_not_alias_storage() -> None:
+    """``register_actors`` accepts any iterable of ``ActorRef`` instances,
+    registers every actor's routing/capacity config, and JSONB-materializes
+    nested metadata for each."""
+    from pydantic import BaseModel
+
+    from taskq.actor import actor
+
+    class BatchPayload(BaseModel):
+        value: int = 1
+
+    @actor(
+        name="batch_actor_one",
+        queue="alpha",
+        max_concurrent=1,
+        max_pending=3,
+        metadata={"nested": {"slot": 1}},
+    )
+    async def actor_one(payload: BatchPayload) -> None:
+        return None
+
+    @actor(
+        name="batch_actor_two",
+        queue="beta",
+        max_concurrent=4,
+        max_pending=8,
+        metadata={"nested": {"slot": 2}},
+    )
+    async def actor_two(payload: BatchPayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actors(ref for ref in (actor_one, actor_two))
+
+    assert isinstance(actor_one.metadata["nested"], dict)
+    assert isinstance(actor_two.metadata["nested"], dict)
+    actor_one.metadata["nested"]["slot"] = 99
+    actor_two.metadata["nested"]["slot"] = 99
+
+    assert await backend.get_actor_queues() == {
+        "batch_actor_one": "alpha",
+        "batch_actor_two": "beta",
+    }
+    assert await backend.get_actor_max_pending() == {
+        "batch_actor_one": 3,
+        "batch_actor_two": 8,
+    }
+    stored_one = backend._actor_configs_meta["batch_actor_one"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies concurrency cap and JSONB-materialized isolation directly.
+    stored_two = backend._actor_configs_meta["batch_actor_two"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies concurrency cap and JSONB-materialized isolation directly.
+    assert stored_one.max_concurrent == 1
+    assert stored_one.metadata == {"nested": {"slot": 1}}
+    assert stored_two.max_concurrent == 4
+    assert stored_two.metadata == {"nested": {"slot": 2}}
+
+
+async def test_register_stub_actor_ref_jsonb_materializes_nested_metadata() -> None:
+    """Stub-only registration via an ``ActorRef`` seeds actor config through the
+    same JSONB metadata materialization as ``register_actor``, preventing
+    post-registration mutation aliasing and rejecting unencodable metadata
+    without leaving partial stub state."""
+    from pydantic import BaseModel
+
+    from taskq.actor import actor
+    from taskq.exceptions import UnencodableValue
+
+    class StubMetaPayload(BaseModel):
+        value: int = 1
+
+    @actor(
+        name="stub_isolated_actor",
+        queue="priority",
+        max_concurrent=2,
+        max_pending=4,
+        metadata={"tags": ("alpha",), "nested": {"tier": "gold"}},
+    )
+    async def stub_isolated_actor(payload: StubMetaPayload) -> None:
+        return None
+
+    @actor(
+        name="stub_unencodable_actor",
+        metadata={"bad": {"not", "json"}},
+    )
+    async def stub_unencodable_actor(payload: StubMetaPayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_stub(stub_isolated_actor, lambda payload, ctx: None)
+
+    assert isinstance(stub_isolated_actor.metadata["nested"], dict)
+    stub_isolated_actor.metadata["nested"]["tier"] = "mutated"
+    stub_isolated_actor.metadata["injected"] = True
+
+    stored = backend._actor_configs_meta["stub_isolated_actor"]  # pyright: ignore[reportPrivateUsage]  # Why: actor_config metadata has no public read seam yet; inspecting the stored ActorConfig verifies JSONB-materialized isolation directly.
+    assert stored.queue == "priority"
+    assert stored.max_concurrent == 2
+    assert stored.max_pending == 4
+    assert stored.metadata == {"tags": ["alpha"], "nested": {"tier": "gold"}}
+    assert isinstance(stored.metadata["tags"], list)
+
+    with pytest.raises(UnencodableValue):
+        backend.register_stub(stub_unencodable_actor, lambda payload, ctx: None)
+    assert "stub_unencodable_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves actor-config storage untouched.
+    assert "stub_unencodable_actor" not in backend._actor_stubs  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves stub registry untouched.

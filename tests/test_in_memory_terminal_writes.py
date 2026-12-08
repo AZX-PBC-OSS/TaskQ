@@ -2008,6 +2008,50 @@ class TestMarkSucceededResultExpiryFallback:
         # from completion - not the enqueue-pinned _START + 5s (40s past).
         assert row.result_expires_at == clock.now() + ttl
 
+    async def test_register_actor_applies_declared_result_ttl_at_completion(self) -> None:
+        """``register_actor`` projects the actor's declared ``result_ttl`` into
+        stored config so completion stamps ``result_expires_at`` without needing
+        a separate fallback literal."""
+        from taskq.actor import actor
+
+        class _Payload(BaseModel):
+            value: int = 1
+
+        @actor(
+            name="registered_ttl_actor",
+            queue="default",
+            result_ttl=timedelta(days=7),
+        )
+        async def registered_ttl_actor(payload: _Payload) -> None:
+            return None
+
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        backend.register_actor(registered_ttl_actor)
+
+        args = EnqueueArgs(
+            id=new_job_id(),
+            actor="registered_ttl_actor",
+            queue="default",
+            payload={"value": 1},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=clock.now(),
+        )
+        row = await backend.enqueue(args)
+        worker_id = new_uuid()
+        claimed = await backend.dispatch_batch(
+            worker_id, ["default"], limit=1, lock_lease=timedelta(seconds=60)
+        )
+        assert [job.id for job in claimed] == [row.id]
+
+        ok = await backend.mark_succeeded(row.id, worker_id, {"ok": True}, attempt=1, claim_epoch=1)
+        assert ok is True
+
+        done = await backend.get(row.id)
+        assert done is not None
+        assert done.result_expires_at == _START + timedelta(days=7)
+
 
 class _ProbeResult(BaseModel):
     """Result model for the wait()-expiry tests (non-None R)."""

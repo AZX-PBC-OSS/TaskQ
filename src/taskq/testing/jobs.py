@@ -7,6 +7,7 @@ from uuid import UUID
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
+    DEFAULT_UNIQUE_STATES,
     CancelPhase,
     EnqueueArgs,
     ErrorInfo,
@@ -113,6 +114,8 @@ def make_enqueue_args(
     retry_kind: RetryKind = "transient",
     priority: int = 0,
     schedule_to_close: datetime | None = None,
+    unique_for: timedelta | None = None,
+    unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
     metadata: dict[str, object] | None = None,
     tags: tuple[str, ...] | None = None,
     retry_jitter: float | None = None,
@@ -135,7 +138,7 @@ def make_enqueue_args(
         id=new_job_id(),
         actor=actor,
         queue=queue,
-        payload=payload or {"value": 1},
+        payload=payload if payload is not None else {"value": 1},
         max_attempts=max_attempts,
         retry_kind=retry_kind,
         scheduled_at=scheduled_at or (datetime.now(UTC) - timedelta(seconds=1)),
@@ -144,6 +147,8 @@ def make_enqueue_args(
         idempotency_key=IdempotencyKey(idempotency_key) if idempotency_key is not None else None,
         idempotency_scope=idempotency_scope,
         identity_key=IdentityKey(identity_key) if identity_key is not None else None,
+        unique_for=unique_for,
+        unique_states=unique_states,
         metadata=metadata or {},
         tags=tags if tags is not None else (),
     )

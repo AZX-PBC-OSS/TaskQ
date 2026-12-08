@@ -373,6 +373,38 @@ middle state is the rollout window by design.
 
 For rolling deploys where actor config changes, deploy the first pod with `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` to overwrite stored config, then deploy the rest without it. See [workers.md: ActorConfig sync](workers.md#actorconfig-sync).
 
+#### Programmatic readiness checks (`schema_status`)
+
+Application health and readiness endpoints can inspect schema state without writing to the database or acquiring advisory locks via `taskq.migrate.schema_status(conn, *, schema="taskq")`, which returns a frozen `SchemaStatus` snapshot in a single `discover()` pass and at most two lightweight read-only `SELECT` queries:
+
+```python
+import asyncpg
+from taskq.migrate import SchemaStatus, schema_status
+
+
+async def check_schema_readiness(
+    conn: asyncpg.Connection,
+    *,
+    schema: str = "taskq",
+    allow_unknown: bool = True,
+) -> tuple[bool, SchemaStatus]:
+    status = await schema_status(conn, schema=schema)
+    ready = status.is_ready if allow_unknown else (status.is_ready and not status.unknown)
+    return ready, status
+```
+
+Choose the predicate that matches your deployment policy:
+
+- **`status.is_ready`** (recommended for pod readiness probes): `True` when migrations are discovered, no `pre`-phase migrations are pending (`not status.pending_pre`), and no checksum drifts exist (`not status.drifts`). Pending `post`-phase migrations and `unknown` ledger keys (for example, from a newer release) do not mark a pod unready, matching TaskQ's phased rolling-deploy contract. Note that `is_ready` is intentionally stricter than worker boot: worker startup refuses only pending `pre`-phase migrations, whereas `is_ready` also fails closed on checksum drifts.
+- **`status.is_current`**: `True` only when migrations are discovered and `pending`, `unknown`, and `drifts` are all empty — useful for post-deploy verification jobs that confirm the full `pre` + `post` set converged with no forward keys.
+- **Strict no-downgrade policy (`status.is_ready and not status.unknown`)**: compose `is_ready` with `not status.unknown` when an older application build should refuse readiness against a database that already carries ledger keys from a newer TaskQ release.
+- **Tolerated-drift policy (`bool(status.discovered) and not status.pending_pre`)**: for databases intentionally deployed under `taskq migrate up --allow-checksum-drift` (see [Upgrading: Shipped migration files are immutable](upgrading.md#shipped-migration-files-are-immutable)), `status.drifts` remains non-empty on every check because `--allow-checksum-drift` preserves the recorded ledger checksum. For pod readiness, use `bool(status.discovered) and not status.pending_pre` (optionally combined with `not status.unknown`) so replicas in a sanctioned tolerated-drift state do not remain permanently NotReady while still failing closed on empty discovery or pending `pre`-phase migrations. For post-deploy verification jobs, `status.is_current` remains `False` while sanctioned drift exists; use `bool(status.discovered) and not status.pending and not status.unknown` to verify that the full `pre` + `post` set converged with no unknown forward keys.
+
+An uninitialized schema (or missing `schema_migrations` table) returns an empty `applied` set with all discovered migrations in `pending` and `is_ready=False`, `is_current=False`. Database and discovery errors propagate directly so an unreadable ledger never reports as healthy. Because the ledger `SELECT` can queue behind in-flight migration DDL, wrap standalone `schema_status(...)` calls in `asyncio.timeout(...)` when your endpoint does not already enforce a probe budget (checks registered on the worker via `register_readiness_check` already receive `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`).
+
+!!! note "Connection type (`asyncpg.Connection`)"
+    `schema_status` expects a raw `asyncpg.Connection` (the same contract as `list_applied` and `apply_pending`). Applications backed by SQLAlchemy should pass a direct `asyncpg` connection or unwrap the raw asyncpg driver connection (for example via `await sa_conn.get_raw_connection()` and its `.driver_connection` attribute) rather than passing an `AsyncSession` or `AsyncConnection`.
+
 ### Migrations under a running fleet: what rides, what must wait
 
 Ops sometimes runs DDL against the tables while workers and admins still hold

@@ -1199,3 +1199,184 @@ async def test_consume_one_job_receives_enqueuer() -> None:
     )
 
     assert captured_enqueuer is enqueuer
+
+
+# ── register_stub(ActorRef) actor-config parity ───────────────────────
+
+
+class TestRegisterStubActorRefConfigParity:
+    async def test_stub_only_actor_ref_enforces_queue_max_concurrent_and_max_pending(
+        self,
+    ) -> None:
+        """Stub-only registration via an ``ActorRef`` seeds ``queue``,
+        ``max_concurrent``, and ``max_pending`` from the actor declaration
+        without requiring a separate ``register_actor`` call."""
+        from taskq.actor import actor
+        from taskq.exceptions import BatchMaxPendingExceededError
+
+        class _Payload(BaseModel):
+            value: int = 1
+
+        @actor(
+            name="stub_capped_actor",
+            queue="priority",
+            max_concurrent=1,
+            max_pending=2,
+        )
+        async def stub_capped_actor(payload: _Payload) -> dict[str, bool]:
+            return {"ok": True}
+
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        backend.register_stub(stub_capped_actor, lambda payload, ctx: {"ok": True})
+
+        assert await backend.get_actor_queues() == {"stub_capped_actor": "priority"}
+        assert await backend.get_actor_max_pending() == {"stub_capped_actor": 2}
+
+        batch = [
+            replace(
+                _enqueue_args(actor="stub_capped_actor", queue="priority", payload={"value": i}),
+                max_pending=99,
+            )
+            for i in range(2)
+        ]
+        admitted = await backend.enqueue_batch(batch)
+        assert len(admitted) == 2
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await backend.enqueue_batch(
+                [
+                    replace(
+                        _enqueue_args(
+                            actor="stub_capped_actor", queue="priority", payload={"value": 3}
+                        ),
+                        max_pending=99,
+                    )
+                ]
+            )
+        assert exc_info.value.refusals[0].max_pending == 2
+
+        claimed = await backend.dispatch_batch(
+            new_uuid(),
+            ["priority"],
+            limit=10,
+            lock_lease=timedelta(seconds=60),
+        )
+        assert len(claimed) == 1
+        assert claimed[0].claimed_routing_queue == "priority"
+
+    async def test_stub_only_actor_ref_preserves_declared_queue_on_repend_routing(
+        self,
+    ) -> None:
+        """Re-pended (``assignment_routed``) rows for a stub-only ``ActorRef``
+        stay routed and woken on the actor's declared queue rather than drifting
+        to ``"default"``."""
+        from taskq.actor import actor
+
+        class _Payload(BaseModel):
+            value: int = 1
+
+        @actor(
+            name="stub_repend_actor",
+            queue="priority",
+            max_concurrent=1,
+        )
+        async def stub_repend_actor(payload: _Payload) -> dict[str, bool]:
+            return {"ok": True}
+
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        backend.register_stub(stub_repend_actor, lambda payload, ctx: {"ok": True})
+
+        args = _enqueue_args(actor="stub_repend_actor", queue="priority", payload={"value": 1})
+        await backend.enqueue(args)
+
+        worker_id = new_uuid()
+        claimed = await backend.dispatch_batch(
+            worker_id,
+            ["priority"],
+            limit=10,
+            lock_lease=timedelta(seconds=60),
+        )
+        assert [row.id for row in claimed] == [args.id]
+
+        outcome = await backend.mark_retry_after(
+            args.id,
+            worker_id,
+            timedelta(seconds=5),
+            attempt=claimed[0].attempt,
+            claim_epoch=claimed[0].claim_epoch,
+        )
+        assert outcome == "scheduled"
+
+        async with (
+            backend.subscribe_wake(["priority"]) as priority_wake,
+            backend.subscribe_wake(["default"]) as default_wake,
+        ):
+            clock.advance(timedelta(seconds=10))
+            promoted = await backend.scheduled_to_pending()
+            assert promoted == 1
+            assert priority_wake.is_set()
+            assert not default_wake.is_set()
+
+        wrong_queue = await backend.dispatch_batch(
+            new_uuid(),
+            ["default"],
+            limit=10,
+            lock_lease=timedelta(seconds=60),
+        )
+        assert wrong_queue == []
+
+        reclaimed = await backend.dispatch_batch(
+            new_uuid(),
+            ["priority"],
+            limit=10,
+            lock_lease=timedelta(seconds=60),
+        )
+        assert [row.id for row in reclaimed] == [args.id]
+        assert reclaimed[0].claimed_routing_queue == "priority"
+
+    async def test_register_stub_actor_ref_preserves_preexisting_actor_config_override(
+        self,
+    ) -> None:
+        """An explicit ``register_actor_config`` override registered before
+        ``register_stub(ActorRef, ...)`` is preserved rather than clobbered."""
+        from taskq.actor import actor
+
+        class _Payload(BaseModel):
+            value: int = 1
+
+        @actor(
+            name="stub_override_actor",
+            queue="priority",
+            max_concurrent=1,
+            max_pending=2,
+        )
+        async def stub_override_actor(payload: _Payload) -> dict[str, bool]:
+            return {"ok": True}
+
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        backend.register_actor_config(
+            actor="stub_override_actor",
+            queue="override_q",
+            max_concurrent=3,
+            max_pending=9,
+        )
+        backend.register_stub(stub_override_actor, lambda payload, ctx: {"ok": True})
+
+        assert await backend.get_actor_queues() == {"stub_override_actor": "override_q"}
+        assert await backend.get_actor_max_pending() == {"stub_override_actor": 9}
+
+    async def test_register_stub_bare_name_retains_default_config_seed(self) -> None:
+        """Bare-name ``register_stub`` still seeds the uncapped ``"default"``
+        queue entry when no actor config exists."""
+        from taskq.testing.in_memory import PassthroughPayload
+
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        backend.register_stub(
+            "bare_stub_actor",
+            lambda payload, ctx: {"ok": True},
+            payload_type=PassthroughPayload,
+        )
+
+        assert await backend.get_actor_queues() == {"bare_stub_actor": "default"}
+        assert await backend.get_actor_max_pending() == {"bare_stub_actor": None}

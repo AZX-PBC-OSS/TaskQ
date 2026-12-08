@@ -1,18 +1,19 @@
-"""Unit tests for apply_pending phase-ordering guard and truncation
-interplay, using a fabricated migration set (monkeypatched ``discover``)
-and a fake connection -- no real database needed.
+"""Unit tests for the migration runner: ``apply_pending`` phase-ordering guard,
+truncation interplay, advisory-lock timeout handling, bounded teardown in
+``apply_pending_locked``, and the read-only ``schema_status`` /
+``SchemaStatus`` contract — using fabricated migration sets and fake
+connections with no real database needed.
 
 The integration scenarios against the real 01.00.03 migration set live in
-tests/test_idempotency_scope_migrations.py::TestPhaseOrderingGuard; these
-tests cover the branches that set cannot reach (a post-only version, and
-``target``/``max_steps`` truncation interacting with the guard). The tail
-section pins the bounded teardown in apply_pending_locked's ``finally``
-(dead-PG unlock-execute and owned-conn-close hangs).
+tests/test_idempotency_scope_migrations.py::TestPhaseOrderingGuard; the
+real-PostgreSQL ``schema_status`` scenarios live in
+tests/test_migrate_coverage.py.
 """
 
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import FrozenInstanceError
 from typing import Any
 
 import asyncpg
@@ -651,3 +652,210 @@ def test_strip_concurrently_for_scratch_anchors_to_leading_ddl_keyword(
 ) -> None:
     """Only leading CREATE/DROP INDEX CONCURRENTLY DDL is rewritten; string literals are untouched."""
     assert migrate_mod._strip_concurrently_for_scratch(raw) == expected  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the anchored SQL-rewrite helper directly.
+
+
+# ── schema_status and SchemaStatus unit contract ─────────────────────────
+
+
+class _ReadOnlyLedgerConn:
+    """Minimal read-only connection double for schema_status unit tests.
+
+    Rejects writes, transactions, and unexpected catalog queries so unit tests
+    prove schema_status performs only the table-existence check and optional
+    ledger read.
+    """
+
+    def __init__(
+        self,
+        *,
+        table_exists: bool,
+        rows: list[dict[str, str]] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self._table_exists = table_exists
+        self._rows = rows or []
+        self._error = error
+        self.fetchval_calls: list[str] = []
+        self.fetch_calls: list[str] = []
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.fetchval_calls.append(sql)
+        if self._error is not None:
+            raise self._error
+        if "information_schema.tables" in sql:
+            return self._table_exists
+        raise AssertionError(f"unexpected fetchval query: {sql}")
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+        self.fetch_calls.append(sql)
+        if self._error is not None:
+            raise self._error
+        if "schema_migrations" in sql:
+            return list(self._rows)
+        raise AssertionError(f"unexpected fetch query: {sql}")
+
+    async def execute(self, sql: str, *args: object) -> str:
+        raise AssertionError(f"schema_status must be read-only, attempted execute: {sql}")
+
+    def transaction(self) -> _FakeTx:
+        raise AssertionError("schema_status must not open a transaction")
+
+
+def test_schema_status_empty_discovered_fails_closed() -> None:
+    """An empty discovered set fails closed: neither ready nor current."""
+    status = migrate_mod.SchemaStatus(
+        schema="taskq",
+        discovered=(),
+        applied=frozenset(),
+        drifts=(),
+    )
+    assert status.pending == ()
+    assert status.pending_pre == ()
+    assert status.pending_post == ()
+    assert status.unknown == frozenset()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+def test_schema_status_is_frozen() -> None:
+    """SchemaStatus is a frozen snapshot whose fields reject mutation."""
+    status = migrate_mod.SchemaStatus(
+        schema="taskq",
+        discovered=("01.00.00_01:pre",),
+        applied=frozenset({"01.00.00_01:pre"}),
+        drifts=(),
+    )
+    with pytest.raises(FrozenInstanceError):
+        status.schema = "other"  # type: ignore[misc]  # Why: asserting the frozen dataclass rejects field assignment.
+
+
+async def test_schema_status_empty_discover_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """schema_status() fails closed when discover() returns no migrations."""
+    _patch_discover(monkeypatch, [])
+    conn = _ReadOnlyLedgerConn(table_exists=False)
+
+    status = await migrate_mod.schema_status(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert status.discovered == ()
+    assert status.applied == frozenset()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+async def test_schema_status_uninitialized_reads_once_and_reports_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing ledger table runs one SELECT and reports all discovered keys pending."""
+    migrations = _two_pair_migrations()
+    discover_calls = 0
+
+    def _counting_discover() -> list[Migration]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return list(migrations)
+
+    monkeypatch.setattr(migrate_mod, "discover", _counting_discover)
+    conn = _ReadOnlyLedgerConn(table_exists=False)
+
+    status = await migrate_mod.schema_status(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert discover_calls == 1
+    assert len(conn.fetchval_calls) == 1
+    assert len(conn.fetch_calls) == 0
+    assert status.schema == "taskq"
+    assert status.discovered == tuple(m.key for m in migrations)
+    assert status.applied == frozenset()
+    assert status.pending == status.discovered
+    assert status.pending_pre == ("01.00.00_01:pre", "01.00.03_01:pre", "02.00.00_01:pre")
+    assert status.pending_post == ("01.00.03_01:post", "02.00.00_01:post")
+    assert status.unknown == frozenset()
+    assert status.drifts == ()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+async def test_schema_status_single_pass_with_pre_only_unknown_and_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """schema_status() preserves discover() order for pending/drifts and enforces readiness rules."""
+    migrations = _two_pair_migrations()
+    discover_calls = 0
+
+    def _counting_discover() -> list[Migration]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return list(migrations)
+
+    monkeypatch.setattr(migrate_mod, "discover", _counting_discover)
+
+    # All pre applied, post pending, plus an unknown future ledger key.
+    pre_rows = [
+        {"version": m.key, "checksum": m.checksum("taskq")} for m in migrations if m.phase == "pre"
+    ]
+    pre_rows.append({"version": "99.00.00_01:pre", "checksum": "a" * 64})
+    conn = _ReadOnlyLedgerConn(table_exists=True, rows=pre_rows)
+
+    status = await migrate_mod.schema_status(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert discover_calls == 1
+    assert len(conn.fetchval_calls) == 1
+    assert len(conn.fetch_calls) == 1
+    assert status.pending == ("01.00.03_01:post", "02.00.00_01:post")
+    assert status.pending_pre == ()
+    assert status.pending_post == ("01.00.03_01:post", "02.00.00_01:post")
+    assert status.unknown == frozenset({"99.00.00_01:pre"})
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is False
+    assert (status.is_ready and not status.unknown) is False
+
+
+async def test_schema_status_checksum_drifts_ordered_and_blocks_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checksum drifts are ordered by discover() and set both is_ready and is_current to False."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+    rows = [
+        {"version": migrations[4].key, "checksum": "f" * 64},
+        {"version": migrations[0].key, "checksum": "0" * 64},
+        {"version": migrations[1].key, "checksum": migrations[1].checksum("taskq")},
+        {"version": migrations[2].key, "checksum": migrations[2].checksum("taskq")},
+        {"version": migrations[3].key, "checksum": migrations[3].checksum("taskq")},
+    ]
+    conn = _ReadOnlyLedgerConn(table_exists=True, rows=rows)
+
+    status = await migrate_mod.schema_status(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert [d.key for d in status.drifts] == [migrations[0].key, migrations[4].key]
+    assert status.pending == ()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+async def test_schema_status_rejects_invalid_schema_before_db_touch() -> None:
+    """Invalid schema identifier fails with ValueError without querying the connection."""
+    conn = _ReadOnlyLedgerConn(table_exists=False)
+    with pytest.raises(ValueError, match="invalid schema name"):
+        await migrate_mod.schema_status(conn, schema="bad; drop table")  # type: ignore[arg-type]
+    assert conn.fetchval_calls == []
+    assert conn.fetch_calls == []
+
+
+async def test_schema_status_propagates_database_and_discovery_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Database and discovery failures propagate directly instead of masking unhealthy state."""
+    db_err = RuntimeError("connection lost")
+    failing_conn = _ReadOnlyLedgerConn(table_exists=True, error=db_err)
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await migrate_mod.schema_status(failing_conn, schema="taskq")  # type: ignore[arg-type]
+
+    healthy_conn = _ReadOnlyLedgerConn(table_exists=False)
+
+    def _boom() -> list[Migration]:
+        raise ValueError("corrupt migration filename")
+
+    monkeypatch.setattr(migrate_mod, "discover", _boom)
+    with pytest.raises(ValueError, match="corrupt migration filename"):
+        await migrate_mod.schema_status(healthy_conn, schema="taskq")  # type: ignore[arg-type]

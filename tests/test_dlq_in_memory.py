@@ -15,11 +15,17 @@ from datetime import timedelta
 from uuid import UUID
 
 import pytest
+from pydantic import BaseModel
 
 from taskq._ids import new_uuid
+from taskq.actor import actor
 from taskq.backend._protocol import ErrorInfo, JobId
 from taskq.dlq import DeadLetterFilter
+from taskq.retry import RetryPolicy
 from taskq.testing._runner import archive_terminal_jobs
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import make_enqueue_args
 
 from ._dlq_memory import (
     START as _START,
@@ -516,3 +522,49 @@ async def test_prune_never_starves_eligible_episodes_behind_retained_redriven_ro
         kept = await backend.get_dead_letter(dead_letter_id)
         assert kept is not None and kept.state == "redriven"
         assert await backend.retry_job(source) is False
+
+
+class _ConfiguredRetryPayload(BaseModel):
+    value: int = 1
+
+
+async def test_redrive_uses_declared_max_attempts_from_register_actor() -> None:
+    """``register_actor`` projects the actor's declared retry budget into
+    stored config so an unspecified redrive resolves the actor's ``max_attempts``
+    rather than falling back to the carrier default."""
+
+    @actor(
+        name="configured_retry_actor",
+        queue="default",
+        retry=RetryPolicy(max_attempts=5),
+    )
+    async def configured_retry_actor(payload: _ConfiguredRetryPayload) -> None:
+        return None
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor(configured_retry_actor)
+
+    row = await backend.enqueue(
+        make_enqueue_args(actor="configured_retry_actor", max_attempts=1, scheduled_at=_START)
+    )
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    assert [job.id for job in claimed] == [row.id]
+    await backend.mark_failed_or_retry(
+        row.id,
+        worker_id,
+        ErrorInfo(error_class="ValueError", error_message="boom", error_traceback=None),
+        None,
+        attempt=1,
+        claim_epoch=1,
+    )
+    entry = await _single_open_entry(backend)
+
+    outcome = await backend.redrive_dead_letter(
+        entry.dead_letter_id, request_id=new_uuid(), actor_by="ops"
+    )
+    assert outcome.status == "redriven"
+    assert outcome.redriven_job_id is not None
+    clone = await backend.get(outcome.redriven_job_id)
+    assert clone is not None
+    assert clone.max_attempts == 5

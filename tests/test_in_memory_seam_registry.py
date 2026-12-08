@@ -156,6 +156,16 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
         "test_in_memory_snooze_metadata_update_stores_pg_jsonb_round_trip_values",
         True,
     ),
+    "register_actor": (
+        "tests.test_in_memory_read_isolation",
+        "test_register_actor_nested_metadata_does_not_alias_storage",
+        True,
+    ),
+    "register_actors": (
+        "tests.test_in_memory_read_isolation",
+        "test_register_actors_nested_metadata_does_not_alias_storage",
+        True,
+    ),
     # Shared-mechanism pins: the method routes its caller-held dicts through
     # a helper the named test pins at a sibling consumer.
     "mark_succeeded_with_conn": (  # delegates to _mark_succeeded
