@@ -712,12 +712,15 @@ def test_pg_container_is_only_consumed_through_pg_dsn() -> None:
 # cluster), and test_rt_cancel_deadlock.py's holder would close the
 # deadlock cycle before the drain's event INSERT parked, inverting which
 # transaction's detector arms first. Every pg_stat_activity query in the
-# test tree (and in the published testing package) must therefore scope
-# to the querying connection's own database - ``datname =
-# current_database()`` - the discipline the LISTEN-pid queries in
-# test_stream.py / test_watch_reclaims.py already follow. Product-code
-# queries are not this scan's business: they isolate by relation OID
-# (regclass), which no other database's rows can match.
+# test tree (and in the published testing package) must therefore fence the
+# view to a database - the querying connection's own
+# (``datname = current_database()``, the discipline the LISTEN-pid queries in
+# test_stream.py / test_watch_reclaims.py already follow) or the named
+# database the caller itself created under a run-token name
+# (``datname = $1``) - or to one exact backend it opened itself
+# (``pid = $1``). Product-code queries are not this scan's business: they
+# isolate by relation OID (regclass), which no other database's rows can
+# match.
 
 
 _PG_STAT_ACTIVITY_QUERY_RE = re.compile(
@@ -725,6 +728,22 @@ _PG_STAT_ACTIVITY_QUERY_RE = re.compile(
     r'(?:pg_stat_activity|"pg_stat_activity")(?![A-Za-z0-9_])',
     re.IGNORECASE,
 )
+
+#: A database fence: the cluster-wide view narrowed to one database.
+_PG_STAT_ACTIVITY_DATABASE_SCOPE_RE = re.compile(
+    r"\bdatname\s*=\s*(?:current_database\s*\(\s*\)|\$\d+)", re.IGNORECASE
+)
+
+#: A backend fence: one exact backend, by the pid of a session the caller opened.
+_PG_STAT_ACTIVITY_BACKEND_SCOPE_RE = re.compile(r"\bpid\s*=\s*\$\d+", re.IGNORECASE)
+
+
+def _scopes_pg_stat_activity(query: str) -> bool:
+    """Whether *query* fences the cluster-wide view to a database or one backend."""
+    return bool(
+        _PG_STAT_ACTIVITY_DATABASE_SCOPE_RE.search(query)
+        or _PG_STAT_ACTIVITY_BACKEND_SCOPE_RE.search(query)
+    )
 
 
 def _pg_stat_activity_string_constants(tree: ast.Module) -> list[str]:
@@ -818,9 +837,28 @@ def test_pg_stat_activity_scan_recognizes_qualified_relations_but_not_prose() ->
     )
 
 
-def test_pg_stat_activity_queries_are_scoped_to_the_current_database() -> None:
-    """No test may poll pg_stat_activity without a database scope - an
-    unscoped query is satisfied by another xdist worker's parked backend
+def test_pg_stat_activity_scope_recognizes_database_and_backend_fences() -> None:
+    """A fence is a database (own or named) or one exact backend - nothing less."""
+    assert _scopes_pg_stat_activity(
+        "SELECT pid FROM pg_catalog.pg_stat_activity WHERE datname = current_database()"
+    )
+    assert _scopes_pg_stat_activity(
+        "SELECT pid FROM pg_catalog.pg_stat_activity WHERE datname = $1 LIMIT $2"
+    )
+    assert _scopes_pg_stat_activity(
+        "SELECT wait_event_type FROM pg_catalog.pg_stat_activity WHERE pid = $1"
+    )
+    assert not _scopes_pg_stat_activity(
+        "SELECT pid FROM pg_catalog.pg_stat_activity WHERE state = 'active'"
+    )
+    assert not _scopes_pg_stat_activity(
+        "SELECT pid FROM pg_catalog.pg_stat_activity WHERE datname IS NOT NULL"
+    )
+
+
+def test_pg_stat_activity_queries_are_fenced_to_a_database_or_backend() -> None:
+    """No test or published helper may poll pg_stat_activity unfenced - an
+    unfenced query is satisfied by another xdist worker's parked backend
     on the shared cluster (see the section comment for the two failure
     modes that produced)."""
     files = [p for p in _TESTS_DIR.rglob("*.py") if p != _SELF]
@@ -828,17 +866,18 @@ def test_pg_stat_activity_queries_are_scoped_to_the_current_database() -> None:
     offenders: list[str] = []
     for path in sorted(files):
         for query in _pg_stat_activity_string_constants(_parsed_ast(path)):
-            if "datname" not in query or "current_database" not in query:
+            if not _scopes_pg_stat_activity(query):
                 offenders.append(
                     f"{path.relative_to(_TESTS_DIR.parent)}: {query.strip().splitlines()[0]}"
                 )
     assert not offenders, (
-        "Found pg_stat_activity query(ies) without a datname = current_database() "
-        "scope:\n"
+        "Found pg_stat_activity query(ies) with no database or backend fence:\n"
         + "\n".join(f"  - {f}" for f in offenders)
         + "\n\npg_stat_activity is cluster-wide and the shared container hosts every "
-        "xdist worker's database, so an unscoped query is satisfied by other "
-        "workers' backends. Scope it to the querying connection's own database."
+        "xdist worker's database, so an unfenced query is satisfied by other "
+        "workers' backends. Fence it to ``datname = current_database()``, to the "
+        "database you created (``datname = $1``), or to one backend you opened "
+        "(``pid = $1``)."
     )
 
 

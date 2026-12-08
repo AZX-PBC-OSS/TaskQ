@@ -389,7 +389,8 @@ async def ensure_migrated_template_db(
         phase=resolved_phase,
         base_template=resolved_base,
         owner=resolved_owner,
-        migrate_role=migrate_role,
+        # The URI username is the configured identity when migrate_role is omitted.
+        migrate_role=migrate.role if migrate is not None else None,
     )
     host = dsn_host(admin_dsn)
     admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)

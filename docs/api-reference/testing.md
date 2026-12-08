@@ -78,7 +78,7 @@ them from the defining module:
 | `taskq.testing.jobs` | `enqueue_and_dispatch_memory` (enqueue + dispatch against an `InMemoryBackend`), `enqueue_and_dispatch_pg` (same against a PG backend) |
 | `taskq.testing.pg` | `ROW_VISIT_COUNTER_ROLE` (role the row-visit probe runs as), `SCHEMA_DROP_TIMEOUT_SECS` (command budget for a teardown schema drop), `RowVisitCounter`, `drop_schema_bounded` (drop a schema `CASCADE` on a dedicated connection with a bounded command), `install_row_visit_counter`, `read_row_visits` |
 | `taskq.testing.settings` | `shorten_chaos_settings` (context manager: shorten heartbeat/lease timings for chaos tests) |
-| `taskq.testing.template` | `DEFAULT_TEMPLATE_PREFIX`, `create_migrated_scratch_db`, `drop_scratch_db`, `drop_template_db`, `ensure_migrated_template_db`, `migration_fingerprint`, `template_db_name` |
+| `taskq.testing.template` | `DEFAULT_TEMPLATE_PREFIX`, `clone_scratch_db`, `create_migrated_scratch_db`, `drop_scratch_db`, `drop_template_db`, `ensure_migrated_template_db`, `migration_fingerprint`, `template_db_name` |
 
 ## Package surface (fakes, assertions, settings factories)
 
@@ -164,13 +164,25 @@ template database and clones it per test module, so a suite stops replaying
 the migration set for every module. `migration_fingerprint` and
 `template_db_name` derive the name from everything that determines the
 contents; `ensure_migrated_template_db` builds and seals it once per name
-under a PostgreSQL session advisory lock; `create_migrated_scratch_db` clones
-it and returns the clone's DSN; `drop_scratch_db` and `drop_template_db` tear
-the two down behind fail-closed guards.
+under a PostgreSQL session advisory lock. The build can apply one migration
+phase (`pre` or `post`), chain onto any existing sealed template through
+`base_template`, and run migrations as a least-privilege role through
+`migrate_dsn` / `migrate_role`, with `owner`, `pre_migrate_setup`, and
+`extra_setup` shaping ownership and contents.
+
+`clone_scratch_db` clones a sealed template into a per-module or per-test
+database, applying a scratch `owner` and the `post_clone_setup` hook for the
+database-level state PostgreSQL does not copy from a template;
+`create_migrated_scratch_db` is the one-shot form that ensures the template
+first and delegates cloning to it. `drop_scratch_db` and `drop_template_db`
+tear the two down behind fail-closed guards, and a drop blocked by sessions
+holding the database reports one bounded, sanitized
+`database-drop-blocked` snapshot of those sessions before the original error
+propagates.
 
 The module is a separate opt-in surface, not re-exported from `taskq.testing`.
 Import it from `taskq.testing.template` directly;
 the [Testing guide's template-database section](../guides/testing.md#postgresql-template-databases)
-carries the downstream `conftest.py` recipe and its lifecycle guidance.
+carries the downstream `conftest.py` recipes and their lifecycle guidance.
 
 ::: taskq.testing.template
