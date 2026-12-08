@@ -104,7 +104,7 @@ async def _capped_finalizer(_payload: _Payload) -> None:
     """Finalizer actor whose max_pending=1 cap is one job deep."""
 
 
-@actor(name="rt_cs_capped_member", max_pending=1)
+@actor(name="atomic_capped_member", max_pending=1)
 async def _capped_member(_payload: _Payload) -> None:
     """Member actor whose max_pending=1 cap is one job deep, so a member
     chunk refuses admission as soon as the budget is spent."""
@@ -379,7 +379,7 @@ async def test_streaming_batch_writes_members_before_the_batch_row(tcs_app: _Tcs
         )
 
     async with app.deps.worker_pool.acquire() as conn:
-        capped_jobs = await app.count_actor_jobs(conn, "rt_cs_capped_member")
+        capped_jobs = await app.count_actor_jobs(conn, "atomic_capped_member")
 
     assert capped_jobs == 1, (
         f"the pre-existing capped job must be the only one of its actor; found "

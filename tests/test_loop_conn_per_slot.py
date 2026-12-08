@@ -15,11 +15,13 @@ default is 8 - two jobs are in flight on the same worker at once, and:
 - a failing job's ``discard_buffer()`` clears the shared enqueuer buffer
   wholesale, deleting a sibling slot's not-yet-flushed sub-jobs.
 
-Both tests drive the production dispatch path (``dispatch_one_job`` →
-``consume_one_job`` → ``_consume_transactional``) with two concurrent slots
-and assert the durable outcome a per-slot design must guarantee. The first
-needs real Postgres - the behaviour originates in asyncpg's ``_top_xact``
-handling and Postgres savepoint semantics.
+All tests drive the production dispatch path (``dispatch_one_job`` →
+``consume_one_job`` → ``_consume_transactional``); the in-memory slots cover
+the buffered lifecycle. The real-Postgres slots pin the asyncpg/Postgres
+semantics the per-slot design exists for, and extend that design to in-actor
+managed batches: two slots commit their own batch, members and finalizer
+without crossing, and a snoozing slot replays only its own interleaved scalars
+and managed batch.
 """
 
 import asyncio
@@ -34,12 +36,12 @@ from pydantic import BaseModel, ConfigDict
 
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
-from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope
-from taskq._di.solver import solve_dependencies
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef
 from taskq.backend._protocol import EnqueueArgs, JobFilter
 from taskq.backend.clock import SystemClock
+from taskq.batch import EnqueueItem
+from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.exceptions import Snooze
@@ -52,6 +54,7 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.pg import seed_actors
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.dispatch import dispatch_one_job
+from tests._di_scopes import BootstrappedScopes
 
 pytestmark = pytest.mark.integration
 
@@ -65,6 +68,38 @@ sizes (max_concurrency + 1) for a two-slot worker."""
 
 async def _open_slot_pool(dsn: str) -> asyncpg.Pool:
     return await asyncpg.create_pool(dsn=dsn, min_size=_SLOT_POOL_SIZE, max_size=_SLOT_POOL_SIZE)
+
+
+async def _rows_for_jobs(
+    conn: asyncpg.Connection, schema: str, job_ids: list[UUID]
+) -> list[asyncpg.Record]:
+    """The row shape the batch pins read: ids, actor, transaction timestamp,
+    owning parent, and the batch-membership projection of metadata."""
+    return await conn.fetch(
+        f"SELECT id, actor, created_at, parent_id, metadata->>'batch_id' AS batch_id, "  # noqa: S608 # Why: test-only; the schema is validated by WorkerSettings and every value is a bind.
+        f"metadata ? 'batch_id' AS has_batch_id FROM \"{schema}\".jobs WHERE id = ANY($1::uuid[])",
+        job_ids,
+    )
+
+
+async def _count_actor_rows(conn: asyncpg.Connection, schema: str, actor: str) -> int:
+    count = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',  # noqa: S608 # Why: test-only; the schema is validated by WorkerSettings and the actor is a bind.
+        actor,
+    )
+    assert count is not None
+    return int(count)
+
+
+async def _batch_row(dsn: str, schema: str, batch_id: UUID) -> asyncpg.Record | None:
+    conn = await asyncpg.connect(dsn)
+    try:
+        return await conn.fetchrow(
+            f'SELECT expected_size, finalizer_job_id FROM "{schema}".batches WHERE id = $1',  # noqa: S608 # Why: test-only; the schema is validated by WorkerSettings and the id is a bind.
+            batch_id,
+        )
+    finally:
+        await conn.close()
 
 
 class _SlotPayload(BaseModel):
@@ -98,56 +133,6 @@ def _make_actor_ref(
         retry=RetryPolicy(),
         result_ttl=None,
     )
-
-
-class _ScopeStack:
-    """PROCESS/THREAD/LOOP DI scopes wired like production bootstrap."""
-
-    def __init__(self, registry: ProviderRegistry) -> None:
-        self.registry = registry
-
-    async def __aenter__(self) -> "_ScopeStack":
-        self.registry.validate()
-        scope_containers: dict[Scope, Any] = {}
-
-        def _resolver(func: object) -> Any:
-            async def _resolve() -> dict[str, object]:
-                return await solve_dependencies(
-                    func=func,
-                    registry=self.registry,
-                    scope_containers=scope_containers,
-                )
-
-            return _resolve()
-
-        self.process_scope = ProcessScope(resolver=_resolver)
-        self.thread_scope = ThreadScope(resolver=_resolver)
-        self.loop_scope = LoopScope(resolver=_resolver)
-        scope_containers[Scope.PROCESS] = self.process_scope
-        scope_containers[Scope.THREAD] = self.thread_scope
-        scope_containers[Scope.LOOP] = self.loop_scope
-
-        settings = WorkerSettings.load_from_dict(
-            {
-                "PG_DSN": "postgres://u:p@localhost:5432/db",
-                "LOCK_LEASE": 60,
-                "HEARTBEAT_INTERVAL": 10,
-            },
-        )
-        await self.process_scope.bootstrap(self.registry, settings)
-        await self.thread_scope.bootstrap(self.registry, self.process_scope)
-        await self.loop_scope.bootstrap(self.registry, self.process_scope, self.thread_scope)
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: Any,
-    ) -> None:
-        await self.loop_scope.shutdown()
-        await self.thread_scope.shutdown()
-        await self.process_scope.shutdown()
 
 
 async def test_sibling_failure_does_not_roll_back_a_committed_slot(
@@ -203,7 +188,7 @@ async def test_sibling_failure_does_not_roll_back_a_committed_slot(
         # the pool must be on deps for dispatch to acquire from.
         deps.slot_pool = slot_pool
 
-        async with _ScopeStack(registry) as scopes:
+        async with BootstrappedScopes(registry) as scopes:
             # Guard the wiring: without the loop-scope connection in the
             # resolved cache the dispatch drops to the autonomous path and
             # the test would pass without exercising the transactional seam.
@@ -348,7 +333,7 @@ async def test_sibling_failure_does_not_discard_pending_sub_jobs(
         deps = _Deps()
         deps.slot_pool = slot_pool
 
-        async with _ScopeStack(registry) as scopes:
+        async with BootstrappedScopes(registry) as scopes:
             assert scopes.loop_scope.resolved_cache().get(asyncpg.Connection) is loop_conn
             assert deps.slot_pool is slot_pool
 
@@ -474,7 +459,7 @@ async def test_snoozing_slot_does_not_re_enqueue_a_siblings_committed_sub_jobs(
         actor_ref = _make_actor_ref(slot_actor, name="slot_actor", payload_type=_SlotPayload)
         deps.slot_pool = slot_pool
 
-        async with _ScopeStack(registry) as scopes:
+        async with BootstrappedScopes(registry) as scopes:
             assert scopes.loop_scope.resolved_cache().get(asyncpg.Connection) is loop_conn
             assert deps.slot_pool is slot_pool
 
@@ -590,7 +575,7 @@ async def test_cancelled_slot_never_leaks_a_live_transaction_connection(
         actor_ref = _make_actor_ref(slot_actor, name="slot_actor", payload_type=_SlotPayload)
         deps.slot_pool = slot_pool
 
-        async with _ScopeStack(registry) as scopes:
+        async with BootstrappedScopes(registry) as scopes:
             assert deps.slot_pool is slot_pool
 
             enqueuer = SubJobEnqueuer(
@@ -705,8 +690,8 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
     seed_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
         await seed_actors(seed_conn, module_pg_schema.schema_name, actors=["slot_actor"])
-        await seed_conn.execute("CREATE TABLE IF NOT EXISTS tq116_slot_marker (role text)")
-        await seed_conn.execute("TRUNCATE tq116_slot_marker")
+        await seed_conn.execute("CREATE TABLE IF NOT EXISTS slot_actor_marker (role text)")
+        await seed_conn.execute("TRUNCATE slot_actor_marker")
     finally:
         await seed_conn.close()
 
@@ -735,7 +720,7 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
                 # transaction of the actor's own. Whichever connection this
                 # is, the write must live inside this slot's transaction, so
                 # this slot's failure rolls it back.
-                await conn.execute("INSERT INTO tq116_slot_marker VALUES ('fail')")
+                await conn.execute("INSERT INTO slot_actor_marker VALUES ('fail')")
                 # Hold one in-flight statement on the injected connection:
                 # on a shared connection this is exactly the state a sibling
                 # actor's first statement cannot start against (asyncpg
@@ -744,7 +729,7 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
                 for _ in range(3):
                     await asyncio.sleep(0)
                 # The sleep task has now run to its first await - the
-                # statement is on the wire - so the sibling's probe below
+                # statement is on the wire - so the sibling's statement below
                 # contends with a genuinely in-flight operation.
                 a_in_flight.set()
                 await sleep_task
@@ -765,7 +750,7 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
         # connection registered, max_concurrency > 1).
         deps.slot_pool = slot_pool
 
-        async with _ScopeStack(registry) as scopes:
+        async with BootstrappedScopes(registry) as scopes:
             # Guard the wiring: the loop-scope cache still holds the one
             # registered connection (what every non-actor reader sees), and
             # the slot pool is what dispatch acquires from.
@@ -778,7 +763,7 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
                 backend=backend,
             )
 
-            for role in ("fail", "probe"):
+            for role in ("fail", "healthy"):
                 await backend.enqueue(
                     EnqueueArgs(
                         id=new_uuid(),
@@ -795,7 +780,7 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
             )
             assert len(claimed) == 2
             row_a = next(r for r in claimed if r.payload["role"] == "fail")
-            row_b = next(r for r in claimed if r.payload["role"] == "probe")
+            row_b = next(r for r in claimed if r.payload["role"] == "healthy")
 
             def _dispatch(row: Any) -> Any:
                 return dispatch_one_job(
@@ -829,11 +814,11 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
                 "the failing slot's actor was handed the registered LOOP-scope "
                 "connection - one object shared across every consumer slot"
             )
-            assert conns_seen["probe"] is not loop_conn, (
-                "the probing slot's actor was handed the registered LOOP-scope "
+            assert conns_seen["healthy"] is not loop_conn, (
+                "the healthy slot's actor was handed the registered LOOP-scope "
                 "connection - one object shared across every consumer slot"
             )
-            assert conns_seen["fail"] is not conns_seen["probe"], (
+            assert conns_seen["fail"] is not conns_seen["healthy"], (
                 "two concurrent transactional slots resolved the same connection for their actors"
             )
 
@@ -844,27 +829,27 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
                 "the actor's injected connection was not inside its slot's "
                 "open transaction at actor entry"
             )
-            assert entered_in_transaction["probe"] is True, (
+            assert entered_in_transaction["healthy"] is True, (
                 "the actor's injected connection was not inside its slot's "
                 "open transaction at actor entry"
             )
 
-            # No InterfaceError misattribution: the probing slot's healthy
-            # actor must succeed, not burn retry budget on the shared
-            # connection's concurrent-operation error.
+            # No InterfaceError misattribution: the healthy slot's actor must
+            # succeed, not burn retry budget on the shared connection's
+            # concurrent-operation error.
             assert outcome_b == "succeeded", (
-                "the probing slot's healthy actor failed against its sibling's "
+                "the healthy slot's actor failed against its sibling's "
                 f"in-flight statement (outcome {outcome_b!r}) - the shared "
                 "connection's InterfaceError was misattributed to the actor"
             )
             assert outcome_a in ("scheduled", "failed")
 
             # The failing slot's own write rolled back with its transaction.
-            marker_probe = await asyncpg.connect(module_pg_schema.pg_dsn)
+            marker_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
             try:
-                marker_count = await marker_probe.fetchval("SELECT count(*) FROM tq116_slot_marker")
+                marker_count = await marker_conn.fetchval("SELECT count(*) FROM slot_actor_marker")
             finally:
-                await marker_probe.close()
+                await marker_conn.close()
             assert marker_count == 0, (
                 "the failing slot's actor wrote through its injected connection "
                 "outside the slot's transaction - the rollback left the write "
@@ -877,3 +862,335 @@ async def test_concurrent_transactional_slots_each_hold_their_own_di_connection(
     finally:
         await slot_pool.close()
         await loop_conn.close()
+
+
+async def test_concurrent_slots_commit_their_own_managed_batches(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: Any,
+) -> None:
+    """Two concurrent slots each enqueue a managed batch from inside their actor
+    body, with both slot transactions open at once. Each batch's row, members and
+    finalizer must commit with the slot that enqueued it - once each, stamped
+    with that batch's own id and attributed to that slot's job - so a fan-out
+    can never be written twice or credited to the sibling slot."""
+    backend = clean_jobs_app.backend
+    deps = clean_jobs_app.deps
+    schema = module_pg_schema.schema_name
+
+    seed_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await seed_actors(seed_conn, schema, actors=["slot_actor"])
+    finally:
+        await seed_conn.close()
+
+    loop_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    slot_pool = await _open_slot_pool(module_pg_schema.pg_dsn)
+    try:
+        registry = ProviderRegistry()
+        registry.register_value(asyncpg.Connection, Scope.LOOP, loop_conn)
+
+        sub_ref = _make_actor_ref(_sub_actor, name="sub_actor", payload_type=_SubPayload)
+        finalizer_ref = _make_actor_ref(
+            _sub_actor, name="batch_finalizer", payload_type=_SubPayload
+        )
+        batches: dict[str, Any] = {}
+        slot_jobs: dict[str, UUID] = {}
+
+        # Both slot transactions are open at once, with one batch written
+        # inside each: the interleaving max_concurrency > 1 produces.
+        first_in_transaction = asyncio.Event()
+        second_batch_written = asyncio.Event()
+        first_finished = asyncio.Event()
+
+        async def slot_actor(
+            payload: _SlotPayload, ctx: JobContext[_SlotPayload]
+        ) -> dict[str, object]:
+            slot_jobs[payload.role] = ctx.job_id
+            if payload.role == "first":
+                first_in_transaction.set()
+                await asyncio.wait_for(second_batch_written.wait(), timeout=10)
+            batches[payload.role] = await ctx.jobs.enqueue_batch(
+                [EnqueueItem(actor_ref=sub_ref, payload=_SubPayload()) for _ in range(2)],
+                failure_policy=AbortBatchAfter(1),
+                finalizer=EnqueueItem(actor_ref=finalizer_ref, payload=_SubPayload()),
+            )
+            if payload.role == "second":
+                second_batch_written.set()
+                await asyncio.wait_for(first_finished.wait(), timeout=10)
+            else:
+                first_finished.set()
+            return {"ok": True}
+
+        actor_ref = _make_actor_ref(slot_actor, name="slot_actor", payload_type=_SlotPayload)
+        deps.slot_pool = slot_pool
+
+        async with BootstrappedScopes(registry) as scopes:
+            enqueuer = SubJobEnqueuer(
+                loop_scope_resolved=scopes.loop_scope.resolved_cache(),
+                worker_pool=deps.worker_pool,
+                backend=backend,
+            )
+
+            for role in ("first", "second"):
+                await backend.enqueue(
+                    EnqueueArgs(
+                        id=new_uuid(),
+                        actor="slot_actor",
+                        queue="default",
+                        payload={"role": role},
+                        max_attempts=3,
+                        retry_kind="transient",
+                        scheduled_at=None,
+                    )
+                )
+            claimed = await backend.dispatch_batch(
+                _WORKER_ID, ["default"], 2, timedelta(seconds=120)
+            )
+            assert len(claimed) == 2
+            row_first = next(r for r in claimed if r.payload["role"] == "first")
+            row_second = next(r for r in claimed if r.payload["role"] == "second")
+
+            def _dispatch(row: Any) -> Any:
+                return dispatch_one_job(
+                    backend=backend,
+                    deps=deps,
+                    job=row,
+                    worker_id=_WORKER_ID,
+                    registry=registry,
+                    process_scope=scopes.process_scope,
+                    thread_scope=scopes.thread_scope,
+                    loop_scope=scopes.loop_scope,
+                    actor_ref=actor_ref,
+                    actor_config=StubActorConfig(retry=RetryPolicy()),
+                    clock=SystemClock(),
+                    active_jobs=deps.active_jobs,
+                    enqueuer=enqueuer,
+                )
+
+            task_first = asyncio.create_task(_dispatch(row_first))
+            await asyncio.wait_for(first_in_transaction.wait(), timeout=10)
+            outcome_second = await _dispatch(row_second)
+            outcome_first = await task_first
+
+            assert outcome_first == "succeeded"
+            assert outcome_second == "succeeded"
+
+        count_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            sub_job_count = await _count_actor_rows(count_conn, schema, "sub_actor")
+            finalizer_count = await _count_actor_rows(count_conn, schema, "batch_finalizer")
+        finally:
+            await count_conn.close()
+
+    finally:
+        await slot_pool.close()
+        await loop_conn.close()
+
+    assert batches["first"].batch_id != batches["second"].batch_id
+    assert sub_job_count == 4, (
+        "each slot's two members must be written exactly once; "
+        f"found {sub_job_count} sub_actor rows for two 2-member batches"
+    )
+    assert finalizer_count == 2, (
+        f"each slot's batch carries its own finalizer; found {finalizer_count}"
+    )
+
+    check_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        for role in ("first", "second"):
+            batch = batches[role]
+            finalizer_handle = batch.finalizer_handle
+            assert finalizer_handle is not None
+            batch_row = await _batch_row(module_pg_schema.pg_dsn, schema, batch.batch_id)
+            assert batch_row is not None, f"slot {role}'s batch row did not commit"
+            assert batch_row["expected_size"] == 2
+            assert batch_row["finalizer_job_id"] == finalizer_handle.job_id, (
+                f"slot {role}'s batch row must name its own finalizer"
+            )
+
+            member_ids = [handle.job_id for handle in batch.item_handles[:2]]
+            rows = await _rows_for_jobs(check_conn, schema, [*member_ids, finalizer_handle.job_id])
+            by_id = {row["id"]: row for row in rows}
+            for job_id in [*member_ids, finalizer_handle.job_id]:
+                assert job_id in by_id, f"slot {role}'s job {job_id} did not commit with its batch"
+            for job_id in member_ids:
+                row = by_id[job_id]
+                assert row["batch_id"] == str(batch.batch_id), (
+                    f"slot {role}'s member carries the wrong batch id: {row['batch_id']!r}"
+                )
+                assert row["parent_id"] == slot_jobs[role], (
+                    "a member was attributed to the other slot's job"
+                )
+            finalizer_row = by_id[finalizer_handle.job_id]
+            assert finalizer_row["has_batch_id"] is False, (
+                "the finalizer must stay unstamped or wait_for_batch counts it as its own child"
+            )
+            assert finalizer_row["parent_id"] == slot_jobs[role]
+    finally:
+        await check_conn.close()
+
+
+async def test_snoozing_slot_replays_its_interleaved_scalar_and_managed_batch(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: Any,
+) -> None:
+    """A slot that enqueues a scalar, a managed batch and another scalar and
+    then snoozes must have all three replayed after its savepoint rollback, in
+    call order, and must leave a sibling slot's already-committed batch intact:
+    a replay that reordered the batch, lost one of its jobs, or refused the
+    sibling's batch row would reroute the snooze as a failure."""
+    backend = clean_jobs_app.backend
+    deps = clean_jobs_app.deps
+    schema = module_pg_schema.schema_name
+
+    seed_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await seed_actors(seed_conn, schema, actors=["slot_actor"])
+    finally:
+        await seed_conn.close()
+
+    loop_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    slot_pool = await _open_slot_pool(module_pg_schema.pg_dsn)
+    try:
+        registry = ProviderRegistry()
+        registry.register_value(asyncpg.Connection, Scope.LOOP, loop_conn)
+
+        sub_ref = _make_actor_ref(_sub_actor, name="sub_actor", payload_type=_SubPayload)
+        finalizer_ref = _make_actor_ref(
+            _sub_actor, name="batch_finalizer", payload_type=_SubPayload
+        )
+        batches: dict[str, Any] = {}
+        slot_jobs: dict[str, UUID] = {}
+        before: list[UUID] = []
+        after: list[UUID] = []
+        replay_members: list[UUID] = []
+        replay_finalizers: list[UUID] = []
+
+        async def slot_actor(
+            payload: _SlotPayload, ctx: JobContext[_SlotPayload]
+        ) -> dict[str, object]:
+            slot_jobs[payload.role] = ctx.job_id
+            if payload.role == "batch":
+                batches["batch"] = await ctx.jobs.enqueue_batch(
+                    [EnqueueItem(actor_ref=sub_ref, payload=_SubPayload()) for _ in range(2)],
+                    failure_policy=AbortBatchAfter(1),
+                    finalizer=EnqueueItem(actor_ref=finalizer_ref, payload=_SubPayload()),
+                )
+                return {"ok": True}
+            before.append((await ctx.jobs.enqueue(sub_ref, _SubPayload())).job_id)
+            snoozed_batch = await ctx.jobs.enqueue_batch(
+                [EnqueueItem(actor_ref=sub_ref, payload=_SubPayload()) for _ in range(2)],
+                failure_policy=AbortBatchAfter(1),
+                finalizer=EnqueueItem(actor_ref=finalizer_ref, payload=_SubPayload()),
+            )
+            batches["snooze"] = snoozed_batch
+            replay_members.extend(handle.job_id for handle in snoozed_batch.item_handles[:2])
+            assert snoozed_batch.finalizer_handle is not None
+            replay_finalizers.append(snoozed_batch.finalizer_handle.job_id)
+            after.append((await ctx.jobs.enqueue(sub_ref, _SubPayload())).job_id)
+            raise Snooze(timedelta(seconds=1))
+
+        actor_ref = _make_actor_ref(slot_actor, name="slot_actor", payload_type=_SlotPayload)
+        deps.slot_pool = slot_pool
+
+        async with BootstrappedScopes(registry) as scopes:
+            enqueuer = SubJobEnqueuer(
+                loop_scope_resolved=scopes.loop_scope.resolved_cache(),
+                worker_pool=deps.worker_pool,
+                backend=backend,
+            )
+
+            for role in ("batch", "snooze"):
+                await backend.enqueue(
+                    EnqueueArgs(
+                        id=new_uuid(),
+                        actor="slot_actor",
+                        queue="default",
+                        payload={"role": role},
+                        max_attempts=3,
+                        retry_kind="transient",
+                        scheduled_at=None,
+                    )
+                )
+            claimed = await backend.dispatch_batch(
+                _WORKER_ID, ["default"], 2, timedelta(seconds=120)
+            )
+            assert len(claimed) == 2
+            row_batch = next(r for r in claimed if r.payload["role"] == "batch")
+            row_snooze = next(r for r in claimed if r.payload["role"] == "snooze")
+
+            def _dispatch(row: Any) -> Any:
+                return dispatch_one_job(
+                    backend=backend,
+                    deps=deps,
+                    job=row,
+                    worker_id=_WORKER_ID,
+                    registry=registry,
+                    process_scope=scopes.process_scope,
+                    thread_scope=scopes.thread_scope,
+                    loop_scope=scopes.loop_scope,
+                    actor_ref=actor_ref,
+                    actor_config=StubActorConfig(retry=RetryPolicy()),
+                    clock=SystemClock(),
+                    active_jobs=deps.active_jobs,
+                    enqueuer=enqueuer,
+                )
+
+            # The sibling's batch is committed before the snooze lands.
+            outcome_batch = await _dispatch(row_batch)
+            outcome_snooze = await _dispatch(row_snooze)
+
+            assert outcome_batch == "succeeded"
+            assert outcome_snooze == "scheduled", (
+                "the snoozing slot's outcome was hijacked - a replay failure "
+                f"from a sibling's committed work (outcome {outcome_snooze!r})"
+            )
+
+        check_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            sub_job_count = await _count_actor_rows(check_conn, schema, "sub_actor")
+            finalizer_count = await _count_actor_rows(check_conn, schema, "batch_finalizer")
+            replayed = await _rows_for_jobs(
+                check_conn,
+                schema,
+                [*before, *after, *replay_members, *replay_finalizers],
+            )
+        finally:
+            await check_conn.close()
+    finally:
+        await slot_pool.close()
+        await loop_conn.close()
+
+    # The sibling's two members, the snoozing slot's two replayed members and
+    # its two replayed scalars.
+    assert sub_job_count == 6, (
+        f"expected six sub_actor rows (two batches' members plus two scalars), found {sub_job_count}"
+    )
+    assert finalizer_count == 2, f"each batch's finalizer must exist once, found {finalizer_count}"
+
+    by_id = {row["id"]: row for row in replayed}
+    for job_id in (*before, *after, *replay_members, *replay_finalizers):
+        assert job_id in by_id, f"snoozing slot's job {job_id} was not replayed"
+        assert by_id[job_id]["parent_id"] == slot_jobs["snooze"], (
+            "a replayed job was attributed to the sibling slot"
+        )
+
+    snoozed_batch_row = await _batch_row(
+        module_pg_schema.pg_dsn, schema, batches["snooze"].batch_id
+    )
+    assert snoozed_batch_row is not None
+    assert snoozed_batch_row["expected_size"] == 2
+    assert snoozed_batch_row["finalizer_job_id"] == replay_finalizers[0]
+    sibling_batch_row = await _batch_row(module_pg_schema.pg_dsn, schema, batches["batch"].batch_id)
+    assert sibling_batch_row is not None
+    assert sibling_batch_row["finalizer_job_id"] == batches["batch"].finalizer_handle.job_id
+
+    # Call order, read off the rows' server-side transaction timestamps. Each
+    # replayed operation commits separately, so the batch sits between the scalars.
+    batch_writes = [by_id[job_id]["created_at"] for job_id in (*replay_members, *replay_finalizers)]
+    assert by_id[before[0]]["created_at"] < min(batch_writes), (
+        "the managed batch was replayed before the scalar the actor enqueued before it"
+    )
+    assert max(batch_writes) < by_id[after[0]]["created_at"], (
+        "the managed batch was replayed after the scalar the actor enqueued after it"
+    )

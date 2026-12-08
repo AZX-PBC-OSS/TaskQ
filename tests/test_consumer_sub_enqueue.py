@@ -32,6 +32,7 @@ from taskq.backend._protocol import (
     BatchRow,
     EnqueueArgs,
     ErrorInfo,
+    JobFilter,
     JobRow,
 )
 from taskq.backend.clock import Clock
@@ -48,6 +49,7 @@ from taskq.testing.actor import (
     default_actor_config,
 )
 from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
 from taskq.worker._consumer import _consume_transactional, consume_one_job
 
@@ -614,6 +616,98 @@ async def test_rollback_replays_children_and_a_managed_batch_in_call_order(
     assert len(fb_result.batch_enqueue_calls[0]) == 2
     assert result_enqueuer.pending_count == 0
     assert result_enqueuer.drain_for_re_enqueue() == []
+
+
+# ── Rollback replay on the real in-memory backend ──────────────────────
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [Snooze, RetryAfter],
+    ids=["snooze", "retry_after"],
+)
+async def test_in_memory_backend_replays_interleaved_children_and_a_managed_batch(
+    signal: type[Snooze] | type[RetryAfter],
+) -> None:
+    """The in-memory twin matches the real transactional lifecycle: a
+    ``Snooze`` / ``RetryAfter`` discards the buffered scalars and managed batch
+    and replays them so each job is stored exactly once, and only the batch's
+    own members carry its ``batch_id``.
+
+    Call order is pinned where it is observable: on real PostgreSQL by the
+    rows' transaction timestamps (``tests/test_postgres_sub_enqueue.py``) and
+    with the fake backend by its ordered write log.
+    """
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    backend.register_actor_config(actor="parent")
+    await backend.enqueue(
+        EnqueueArgs(
+            id=new_uuid(),
+            actor="parent",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=None,
+        )
+    )
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved={asyncpg.Connection: _FakeConnection()},
+        worker_pool=None,
+        backend=backend,
+    )
+    claimed = await backend.dispatch_batch(_WORKER_ID, ["default"], 1, timedelta(seconds=60))
+    assert len(claimed) == 1
+    batch_id = new_uuid()
+    scalars: list[UUID] = []
+    members: list[UUID] = []
+    finalizers: list[UUID] = []
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> object:
+        assert isinstance(ctx, JobContext)
+        scalars.append((await ctx.jobs.enqueue(_child_ref(), EmptyPayload())).job_id)
+        batch = await ctx.jobs.enqueue_batch(
+            _children(2),
+            batch_id=batch_id,
+            failure_policy=AbortBatchAfter(2),
+            finalizer=EnqueueItem(actor_ref=_child_ref(), payload=EmptyPayload()),
+        )
+        members.extend(handle.job_id for handle in batch.item_handles[:2])
+        assert batch.finalizer_handle is not None
+        finalizers.append(batch.finalizer_handle.job_id)
+        scalars.append((await ctx.jobs.enqueue(_child_ref(), EmptyPayload())).job_id)
+        raise signal(timedelta(seconds=10))
+
+    with suppress(asyncio.CancelledError):
+        await consume_one_job(
+            as_backend(backend),
+            claimed[0],
+            _WORKER_ID,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            enqueuer=enqueuer,
+            transaction_conn=_FakeConnection(),
+        )
+
+    parent = await backend.get(claimed[0].id)
+    assert parent is not None and parent.status == "scheduled"
+    assert enqueuer.pending_count == 0
+
+    children = await backend.list_jobs(JobFilter(actor="child"))
+    assert sorted(str(job.id) for job in children) == sorted(
+        str(job_id) for job_id in (*scalars, *members, *finalizers)
+    ), "every buffered scalar, member and finalizer must be replayed exactly once"
+
+    batch_row = await backend.get_batch(batch_id)
+    assert batch_row is not None, "the managed batch was not replayed"
+    assert batch_row.expected_size == 2
+    assert batch_row.finalizer_job_id == finalizers[0]
+    stamped = [job for job in children if job.metadata.get("batch_id") == str(batch_id)]
+    assert len(stamped) == 2, (
+        f"exactly the batch's members carry its batch_id, found {len(stamped)}"
+    )
 
 
 async def test_managed_batch_replay_failure_reroutes_the_attempt_with_every_lost_job() -> None:

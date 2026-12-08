@@ -196,11 +196,17 @@ async def test_one_hundred_autonomous_enqueues_all_land() -> None:
     )
     ref = _make_actor_ref()
 
-    for _ in range(100):
-        await enqueuer.enqueue(ref, _Payload())
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(100):
+            await enqueuer.enqueue(ref, _Payload())
 
     assert len(backend._jobs) == 100
     assert enqueuer._autonomous_enqueue_count == 100
+    fallback_warnings = [
+        entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"
+    ]
+    assert len(fallback_warnings) == 1
+    assert fallback_warnings[0]["autonomous_enqueue_count"] == 100
 
 
 # ── Parent succeeds → buffer flushed; rows visible ──────────────
@@ -885,6 +891,28 @@ async def test_enqueue_batch_extras_autonomous_writes_row_members_and_finalizer(
     # An unstamped finalizer: a stamped one would be counted as its own
     # batch's member and wait_for_batch would wait on it.
     assert "batch_id" not in backend._jobs[batch.finalizer_handle.job_id].metadata
+
+
+async def test_autonomous_managed_batch_counts_toward_the_fallback_warning() -> None:
+    """An autonomous managed batch's members and finalizer participate in the
+    same per-100 warning as scalar and plain-batch sub-enqueues."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with structlog.testing.capture_logs() as logs:
+        batch = await enqueuer.enqueue_batch(
+            [_item(ref, str(index)) for index in range(99)],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=_finalizer_item(),
+        )
+
+    assert len(batch.job_handles) == 100
+    fallback_warnings = [
+        entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"
+    ]
+    assert len(fallback_warnings) == 1
+    assert fallback_warnings[0]["autonomous_enqueue_count"] == 100
 
 
 async def test_enqueue_batch_finalizer_without_policy_creates_the_batch_row() -> None:

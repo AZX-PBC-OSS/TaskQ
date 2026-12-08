@@ -550,6 +550,16 @@ class SubJobEnqueuer:
             return cast(_asyncpg.Connection, loop_conn), True
         return None, False
 
+    def _record_autonomous_enqueues(self, count: int) -> None:
+        """Account for autonomous writes and warn when a call crosses a 100-job boundary."""
+        previous_count = self._autonomous_enqueue_count
+        self._autonomous_enqueue_count += count
+        if self._autonomous_enqueue_count // 100 > previous_count // 100:
+            _log.warning(
+                "sub_enqueue_autonomous_fallback",
+                autonomous_enqueue_count=self._autonomous_enqueue_count,
+            )
+
     async def _do_enqueue(
         self,
         args: EnqueueArgs,
@@ -576,13 +586,7 @@ class SubJobEnqueuer:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         row = await self._backend.enqueue(args)
-        self._autonomous_enqueue_count += 1
-        if self._autonomous_enqueue_count % 100 == 0:
-            _log.warning(
-                "sub_enqueue_autonomous_fallback",
-                autonomous_enqueue_count=self._autonomous_enqueue_count,
-            )
-
+        self._record_autonomous_enqueues(1)
         return row
 
     async def enqueue_batch[R: BaseModel | None](
@@ -742,6 +746,7 @@ class SubJobEnqueuer:
                 batch_row=batch_row,
                 finalizer_args=finalizer_args,
             )
+            self._record_autonomous_enqueues(len(rows))
         elif in_transaction and self._backend.supports_transactional_simulation:
             # Deferred: the batch joins the parent's transaction without
             # touching storage, and lands on the parent's commit.

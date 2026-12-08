@@ -1,9 +1,14 @@
-"""Unit tests for batch abort + finalizer interaction (in-memory, no PG).
+"""Batch abort, finalizer and in-actor fan-out behaviour (in-memory, no PG).
 
 Tests that a finalizer actor which catches ``BatchAbortedError`` inside
 its body reaches ``succeeded`` (not ``failed``), and that the snooze
 path does not consume retry budget - proving the catch path works
 end-to-end through the consumer's exception routing.
+
+A managed batch enqueued from inside an actor body (``ctx.jobs.enqueue_batch``)
+is exercised the same way: the actor's fan-out drives the batch to ``aborted``
+when its members fail, its finalizer observes the aborted batch, and each
+failed member is captured by the dead-letter queue as a batch member.
 
 Also includes clock-skew resilience tests: a ``FakeClock`` that jumps
 forward mid-run must not cause the finalizer to fail when
@@ -13,7 +18,7 @@ actors with no ``time_budget``).
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -21,11 +26,15 @@ from pydantic import BaseModel
 
 from taskq import RetryPolicy, Snooze, actor
 from taskq._ids import new_uuid
+from taskq.actor import ActorRef
+from taskq.backend._protocol import JobFilter
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
+from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.client._jobs import JobsClient
+from taskq.dlq import DeadLetterEntry, DeadLetterFilter
 from taskq.exceptions import BatchAbortedError
-from taskq.testing._runner import register_stub
+from taskq.testing._runner import register_stub, wait_for_batch
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
@@ -78,6 +87,167 @@ def _make_finalizer_item(batch_id: UUID) -> EnqueueItem[None]:
     )
 
 
+class _FanOutPayload(BaseModel):
+    batch_id: str
+    run_id: str = "fan-out"
+    child_count: int = 5
+    abort_after: int = 3
+
+
+async def _fan_out_batch(raw_payload: dict[str, object], ctx: object) -> None:
+    """Actor body: enqueue a managed batch from inside the parent job.
+
+    The runner hands a stub its own duck-typed context; its ``jobs`` is the
+    production ``SubJobEnqueuer`` bound to the runner's backend, so this is
+    the in-actor fan-out surface a worker hands an actor body.
+    """
+    payload = _FanOutPayload.model_validate(raw_payload)
+    jobs = getattr(ctx, "jobs", None)
+    assert isinstance(jobs, SubJobEnqueuer), (
+        "the in-memory runner must hand an actor body the sub-job enqueuer"
+    )
+    batch_id = UUID(payload.batch_id)
+    await jobs.enqueue_batch(
+        [
+            EnqueueItem(actor_ref=_child_actor, payload=_ChildPayload(run_id=payload.run_id))
+            for _ in range(payload.child_count)
+        ],
+        batch_id=batch_id,
+        failure_policy=AbortBatchAfter(payload.abort_after),
+        finalizer=_make_finalizer_item(batch_id),
+    )
+
+
+_FAN_OUT_PARENT: ActorRef[_FanOutPayload, None] = ActorRef(
+    name="abort_finalizer_test_parent",
+    queue="default",
+    fn=_fan_out_batch,
+    wants_ctx=True,
+    dependencies={},
+    payload_type=_FanOutPayload,
+    result_adapter=None,  # type: ignore[arg-type]  # Why: test-only; the runner never encodes a result for these stubs.
+    retry=RetryPolicy(max_attempts=1),
+    result_ttl=None,
+)
+
+
+@dataclass
+class _FanOutOutcome:
+    """What one in-actor fan-out run left behind."""
+
+    batch_id: UUID
+    batch_status: str | None
+    failed_member_ids: list[UUID]
+    finalizer_status: str | None
+    finalizer_abort_error: BatchAbortedError | None
+    dead_letter_entries: list[DeadLetterEntry]
+
+
+async def _run_in_actor_fan_out(
+    *,
+    child_count: int = 5,
+    abort_after: int = 3,
+) -> _FanOutOutcome:
+    """Enqueue a parent job whose stub fans out to a managed batch, drain the
+    runner, and report the batch's terminal state."""
+    backend = _make_backend()
+    batch_id = new_uuid()
+    abort_error: BatchAbortedError | None = None
+
+    def _failing_member(_payload: dict[str, object], _ctx: object) -> None:
+        raise RuntimeError("intentional member failure")
+
+    async def _observing_finalizer(payload: dict[str, object], _ctx: object) -> None:
+        nonlocal abort_error
+        try:
+            await wait_for_batch(
+                backend,
+                UUID(str(payload["batch_id"])),
+                snooze_interval=timedelta(seconds=1),
+            )
+        except BatchAbortedError as exc:
+            abort_error = exc
+            return
+
+    register_stub(
+        backend,
+        _child_actor,
+        _failing_member,
+        non_retryable_exceptions=(RuntimeError,),
+    )
+    register_stub(backend, _finalizer_actor, _observing_finalizer)
+    register_stub(backend, _FAN_OUT_PARENT, _fan_out_batch)
+
+    client = _make_client(backend)
+    await client.enqueue(
+        _FAN_OUT_PARENT,
+        _FanOutPayload(
+            batch_id=str(batch_id),
+            child_count=child_count,
+            abort_after=abort_after,
+        ),
+    )
+    await backend.run_until_drained()
+
+    batch_row = await backend.get_batch(batch_id)
+    failed = [
+        job.id
+        for job in await backend.list_jobs(JobFilter(actor=_child_actor.name, status="failed"))
+    ]
+    finalizers = await backend.list_jobs(JobFilter(actor=_finalizer_actor.name, status=None))
+    page = await backend.list_dead_letters(DeadLetterFilter(), limit=50)
+    return _FanOutOutcome(
+        batch_id=batch_id,
+        batch_status=None if batch_row is None else batch_row.status,
+        failed_member_ids=failed,
+        finalizer_status=finalizers[0].status if finalizers else None,
+        finalizer_abort_error=abort_error,
+        dead_letter_entries=page.entries,
+    )
+
+
+class TestInActorFanOutBatch:
+    """A managed batch enqueued from inside an actor body."""
+
+    async def test_member_failures_abort_the_batch_and_run_its_finalizer(self) -> None:
+        """``AbortBatchAfter`` stops the in-actor batch once its members fail,
+        and the finalizer runs against the already-aborted batch (the state
+        ``wait_for_batch`` reports as ``BatchAbortedError``)."""
+        outcome = await _run_in_actor_fan_out()
+
+        assert outcome.batch_status == "aborted", (
+            "an in-actor managed batch must abort at its failure threshold, "
+            f"status is {outcome.batch_status!r}"
+        )
+        assert outcome.finalizer_abort_error is not None, (
+            "the finalizer never received BatchAbortedError - wait_for_batch "
+            "did not see the batch go aborted"
+        )
+        assert outcome.finalizer_abort_error.batch_id == outcome.batch_id
+        assert outcome.finalizer_status == "succeeded", (
+            "a finalizer that catches BatchAbortedError must succeed, got "
+            f"{outcome.finalizer_status!r}"
+        )
+        assert len(outcome.failed_member_ids) >= 3
+
+    async def test_failed_member_is_dead_lettered_as_a_batch_member(self) -> None:
+        """Every terminally failed member of the in-actor batch is captured by
+        the dead-letter queue marked as a batch member."""
+        outcome = await _run_in_actor_fan_out()
+
+        assert outcome.dead_letter_entries, (
+            "no member of the failed in-actor batch reached the dead-letter queue"
+        )
+        assert {entry.source_job_id for entry in outcome.dead_letter_entries} == set(
+            outcome.failed_member_ids
+        ), "each terminally failed member must be captured exactly once"
+        for entry in outcome.dead_letter_entries:
+            assert entry.has_batch_id is True, (
+                f"member {entry.source_job_id} of an in-actor batch was recorded "
+                "without batch membership"
+            )
+
+
 # ── Abort + finalizer: BatchAbortedError is caught → succeeded ──────────
 
 
@@ -122,16 +292,11 @@ class TestAbortFinalizerSucceeds:
 
         register_stub(
             backend,
-            _child_actor.name,
+            _child_actor,
             _fail_child,
             non_retryable_exceptions=(RuntimeError,),
         )
-        register_stub(
-            backend,
-            _finalizer_actor.name,
-            _abort_finalizer_stub,
-            non_retryable_exceptions=(),
-        )
+        register_stub(backend, _finalizer_actor, _abort_finalizer_stub)
 
         client = _make_client(backend)
         children = [_make_child_item() for _ in range(5)]
@@ -249,9 +414,9 @@ class TestClockSkewResilience:
         """RetryClassifier must never return DeadlineExceeded regardless of
         client-side clock skew.
 
-        ``decide_after_failure`` takes no clock/deadline input at all (C1/C2:
-        the ``schedule_to_close`` deadline is arbitrated server-side, inside
-        ``mark_failed_or_retry``'s SQL, never by the classifier) - so a
+        ``decide_after_failure`` takes no clock/deadline input at all: the
+        ``schedule_to_close`` deadline is arbitrated server-side, inside
+        ``mark_failed_or_retry``'s SQL, never by the classifier - so a
         client-side clock jump cannot influence its decision either way.
         """
         from taskq.retry import JobRetryState, RetryPolicy, decide_after_failure
@@ -326,16 +491,11 @@ class TestClockSkewResilience:
 
         register_stub(
             backend,
-            _child_actor.name,
+            _child_actor,
             _fail_child,
             non_retryable_exceptions=(RuntimeError,),
         )
-        register_stub(
-            backend,
-            _finalizer_actor.name,
-            _abort_finalizer_stub,
-            non_retryable_exceptions=(),
-        )
+        register_stub(backend, _finalizer_actor, _abort_finalizer_stub)
 
         client = _make_client(backend, clock=clock)
         children = [_make_child_item() for _ in range(5)]

@@ -17,9 +17,9 @@ whole unit atomically, so a guardrail they skipped would be an unbounded
 fan-out that also holds a batch transaction open.
 
 The empty-batch test instead passes a dummy `worker_pool`: with the pool present
-the fallback loop runs zero iterations and returns `[]` silently, which is the
-bug being pinned - the `worker_pool=None` guard would mask it with an unrelated
-`RuntimeError`.
+the fallback loop runs zero iterations and returns an empty batch silently, which
+is the bug being pinned - the `worker_pool=None` guard would mask it with an
+unrelated `RuntimeError`.
 """
 
 from __future__ import annotations
