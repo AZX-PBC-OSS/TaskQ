@@ -1213,3 +1213,91 @@ async def test_timescale_disable_hypertables_uses_role_reaches_pooler_for_scratc
     )
 
     assert seen_prefer_sql == [False, True]
+
+
+def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without_capture_logs(
+    monkeypatch: Any,
+) -> None:
+    """`taskq migrate up` configures structured logging at INFO by default so
+    ``migration-advisory-lock-waiting``, ``migration-concurrent-index-started``,
+    and ``migration-concurrent-index-completed`` actually reach stderr through
+    the real root logger filter (never hidden by stdlib's WARNING default),
+    while keeping stdout clean."""
+    import json
+
+    class _ConcurrentProgressConn(_FakeConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self._probes = 0
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def transaction(self) -> Any:
+            class _NoopTx:
+                async def __aenter__(self) -> None:
+                    return None
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _NoopTx()
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            self.executed.append(sql)
+            if "pg_try_advisory_lock" in sql:
+                self._probes += 1
+                return self._probes >= 2
+            if "information_schema.tables" in sql:
+                return True
+            if "pg_catalog.pg_extension" in sql:
+                return False
+            if "pg_catalog.pg_class" in sql and "relkind" in sql:
+                return "r"
+            if "current_setting('lock_timeout')" in sql:
+                return "0"
+            return None
+
+        async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
+            self.executed.append(sql)
+            if "LEFT JOIN pg_catalog.pg_index" in sql:
+                return None
+            if "ix.indisvalid" in sql:
+                return {"indisvalid": True, "indisready": True, "indislive": True}
+            return None
+
+        async def fetch(self, sql: str, *args: object) -> list[object]:
+            self.executed.append(sql)
+            return []
+
+    fake_conn = _ConcurrentProgressConn()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=fake_conn))
+    migration = cli_mod.migrate_mod.Migration(
+        version="90.50.00_01",
+        phase="pre",
+        description="concurrent_progress",
+        filename="90.50.00_01_pre_concurrent_progress.sql",
+        sql_template=(
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_prog_idx ON "{schema}".jobs (queue);\n'
+        ),
+        use_transaction=False,
+    )
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [migration])
+
+    result = runner.invoke(app, ["migrate", "up"])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "applied 1 migration(s):" in plain_cli_output(result.stdout)
+    assert "migration-concurrent-index-started" not in result.stdout
+
+    stderr_records = [
+        json.loads(line) for line in result.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    events_by_name = {r.get("event"): r for r in stderr_records}
+    assert "migration-advisory-lock-waiting" in events_by_name, stderr_records
+    assert events_by_name["migration-advisory-lock-waiting"]["level"] == "info"
+    assert "migration-concurrent-index-started" in events_by_name, stderr_records
+    assert events_by_name["migration-concurrent-index-started"]["level"] == "info"
+    assert "migration-concurrent-index-completed" in events_by_name, stderr_records
+    assert events_by_name["migration-concurrent-index-completed"]["level"] == "info"
+    assert events_by_name["migration-concurrent-index-completed"]["outcome"] == "ok"

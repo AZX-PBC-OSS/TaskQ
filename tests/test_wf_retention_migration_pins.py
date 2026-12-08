@@ -1,21 +1,15 @@
 """The flow-history retention migration's pins (h-b5, h-b6) — the
 01.00.35 index round's shape, structurally and on real PG.
 
-the (the boot-time SHARE locks → the boot-race deadlock): the file
+the (the boot-time SHARE locks → the historical boot-race deadlock): the file
 ORIGINALLY shipped in the runner's no-transaction +
 ``CREATE INDEX CONCURRENTLY`` shape and was REVERTED to the plain
-transactional shape — the 01.00.06_01 law, re-proven by the
-8-applier boot race (tests/test_attack_lifecycle_edges.py):
-``apply_pending_locked`` serializes concurrent migrators with
-``pg_advisory_lock``, a replica's blocking advisory wait is an open
-transaction the CIC's blocker scan waits on, and the winner's CIC
-cycles with the parked waiter — the deadlock detector fails the apply,
-each new winner dies against the still-parked queue (7 of 8 lost in the
-measured race), INVALID index debris left each time. A transactional
-plain ``CREATE INDEX`` cannot cycle (its locks just queue behind the
-advisory waiter) and rolls back whole on failure. The pins hold the
-file to that law: no no-transaction directive (``use_transaction is
-True`` — the ledger records how the file RAN), no CONCURRENTLY
+transactional shape (under the older blocking ``pg_advisory_lock`` protocol,
+a replica's blocking advisory wait held an open transaction that CIC's blocker
+scan waited on, deadlocking the boot race). The shipped file remains
+byte-identical for ledger checksum stability, and these pins hold it to that
+transactional shape: no no-transaction directive (``use_transaction is True``
+— the ledger records the file's declared mode), no CONCURRENTLY
 statement anywhere, the re-run clean, and the by-hand CONCURRENTLY note
 for too-large deployments present (the maintenance-window escape that
 keeps the huge-table SHARE-lock window off the boot).
@@ -161,9 +155,8 @@ def test_migration_ops_note_carries_the_measured_lock_threshold() -> None:
 async def test_migration_ran_and_reruns_clean(wf_conn: asyncpg.Connection, wf_schema: str) -> None:
     """The module schema's own ledger is the runner's ACCEPTANCE receipt:
     the file applied through the real runner (the fixtures apply the
-    bundled set) with ``use_transaction = true`` recorded — the
-    transactional shape the boot-race deadlock law demands. The file then
-    RE-RUNS clean on the live schema (every statement re-executes
+    bundled set) with its declared mode ``use_transaction = true`` recorded.
+    The file then RE-RUNS clean on the live schema (every statement re-executes
     idempotently: IF not EXISTS skips the built indexes), and the
     indexes are VALID with the redundant one absent."""
     # Why: the f-string interpolates only the fixture's settings-validated schema identifier (the runner's _IDENT_RE); the version key is the module's own constant.

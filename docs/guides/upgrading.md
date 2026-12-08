@@ -183,21 +183,31 @@ protections:
   and reports `rolled_back = true`.)
 - **Runner-owned `INVALID` index recovery and post-flight verification.**
   Before running `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`, the runner
-  inspects `pg_class` / `pg_index`: an already-valid index on the target table
-  is preserved untouched (never dropped — including on accepted legacy
+  inspects `pg_class` / `pg_index`: for a single-statement
+  `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`, an already-valid index on
+  the target table is preserved untouched (same `pg_class.oid`, never dropped);
+  for a legacy two-statement
   `DROP INDEX CONCURRENTLY IF EXISTS ...; CREATE INDEX CONCURRENTLY IF NOT EXISTS ...`
-  pairs, where the runner skips the preceding `DROP` when a valid target index
-  already exists), an `INVALID` index on the target
-  table is logged (`migration-dropping-invalid-index`) and dropped before
-  rebuilding, and a same-named index on a different table or non-index relation
-  fails loudly before dropping anything. After the build completes, the runner
-  acquires `SHARE UPDATE EXCLUSIVE` on the target table, verifies
-  `indisvalid AND indisready AND indislive` (raising
+  pair, an absent or `INVALID` index is dropped and rebuilt cleanly, while an
+  already-valid target index **fails closed before executing any DDL**
+  (`ValueError`) because a combined `DROP; CREATE` pair cannot safely
+  distinguish preserving a pre-built index from redefining it (use a
+  single-statement `CREATE INDEX CONCURRENTLY IF NOT EXISTS` migration to
+  preserve pre-built valid indexes, or replace an index definition via separate
+  migrations or a new index name). For any concurrent create, an `INVALID`
+  index on the target table is logged (`migration-dropping-invalid-index`) and
+  dropped before rebuilding, and a same-named index on a different table or
+  non-index relation fails loudly before dropping anything. After the build
+  completes, the runner acquires `SHARE UPDATE EXCLUSIVE` on the target table,
+  verifies `indisvalid AND indisready AND indislive` (raising
   `InvalidIndexAfterMigrationError` if not), and records `schema_migrations`
   atomically in the same transaction. Operators can monitor long builds via
-  `pg_stat_progress_create_index` alongside the runner's
-  `migration-concurrent-index-started` / `migration-concurrent-index-completed`
-  log events.
+  `pg_stat_progress_create_index` alongside the runner's structured log events
+  (`taskq migrate up` configures structured logging on stderr at
+  `TASKQ_LOG_LEVEL`, default `INFO`, emitting
+  `migration-concurrent-index-started`, `migration-concurrent-index-completed`
+  at `INFO` on success or `WARNING` with error context on failure, and
+  `migration-advisory-lock-waiting` when contended).
 - **Pre-execution guards.** Transaction-control statements
   (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`SET LOCAL`/`SET TRANSACTION`) and
   unsafe concurrent index definitions (unnamed, missing `IF NOT EXISTS`,
@@ -211,11 +221,17 @@ protections:
 
 Operators can see the distinction two ways: `taskq migrate status` annotates
 non-transactional migrations with `(no transaction)` and lists any `INVALID`
-indexes in the schema, and the `{schema}.schema_migrations` ledger records how
-each migration ran in its `use_transaction` column (`false` = ran outside a
-transaction). The runner adds that column when recording the next migration, so
-deployments upgraded from older TaskQ versions need no manual step; rows
-applied before the column existed read `true`.
+indexes in the schema, and the `{schema}.schema_migrations` ledger records each
+migration file's declared mode in its `use_transaction` column (`false` =
+declared `-- taskq:no-transaction`). Because a hypertable or partitioned-table
+blocking fallback still records `use_transaction = false` (preserving ledger
+and checksum parity with regular-table runs), inspect the
+`migration-concurrently-downgraded` warning event and the branch-aware failure
+state (`MigrationLockTimeoutError.rolled_back` /
+`ApplyFailureDiagnosis.ran_in_transaction`) to determine whether a particular
+execution ran transactionally. The runner adds that column when recording the
+next migration, so deployments upgraded from older TaskQ versions need no manual
+step; rows applied before the column existed read `true`.
 
 Shipped migrations `01.00.00` through `01.00.52` remain byte-identical for
 ledger checksum stability (only the four shipped `DROP INDEX CONCURRENTLY`
@@ -1276,8 +1292,9 @@ migration of a run) waits under the same bound and reports the same error,
 naming the ledger instead of a migration. Regular-table `CREATE/DROP INDEX
 CONCURRENTLY` statements in `-- taskq:no-transaction` migrations also apply a
 scoped session `SET lock_timeout` equal to `ddl_lock_timeout` (explicitly
-setting `SET lock_timeout = 0` when `ddl_lock_timeout=0`, and restoring `0`
-in `finally`), raising `MigrationLockTimeoutError(..., rolled_back=False)` if
+setting `SET lock_timeout = 0` when `ddl_lock_timeout=0`, and restoring the
+connection's prior `lock_timeout` in `finally`), raising
+`MigrationLockTimeoutError(..., rolled_back=False)` if
 a conflicting lock or old snapshot blocks acquisition past the bound; pass
 `ddl_lock_timeout=0` (or `--ddl-lock-timeout 0`) to wait indefinitely. This
 applies to the four frozen shipped `DROP INDEX CONCURRENTLY` migrations

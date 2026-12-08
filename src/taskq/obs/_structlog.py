@@ -118,7 +118,8 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
-``workgroup-health-live-recovered``)
+``workgroup-health-live-recovered``,
+``migration-concurrent-index-started``)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -218,7 +219,12 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``scoped-idempotency-migration-``
 ``pending-batch``,
 ``notify-payload-parse-failed``,
-``heartbeat-post-tx-failure``
+``heartbeat-post-tx-failure``,
+``migration-advisory-unlock-failed``,
+``migration-advisory-lock-waiting``,
+``migration-dropping-invalid-index``,
+``migration-concurrently-downgraded``,
+``migration-concurrent-index-completed``
 ``loop-lag``                           DEBUG_ONLY  The loop scheduler-lag
 ``poll-cadence``                                   trace and the producer's
                                                    poll-cadence detail: new
@@ -290,8 +296,9 @@ either (pinned by tests/test_obs_structlog.py).
 
 import hashlib
 import logging
+import sys
 import threading
-from typing import cast
+from typing import TextIO, cast
 from uuid import UUID
 
 import structlog
@@ -392,6 +399,8 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
+        # Migration lifecycle info lines.
+        "migration-concurrent-index-started",
     }
 )
 
@@ -497,6 +506,13 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "otel-span-error-record-failed",
         "scoped-idempotency-migration-pending-batch",
         "notify-payload-parse-failed",
+        # Migration anomalies / dual-level completion (WARNING on failure must
+        # survive at both `warning` and `off`).
+        "migration-advisory-unlock-failed",
+        "migration-advisory-lock-waiting",
+        "migration-dropping-invalid-index",
+        "migration-concurrently-downgraded",
+        "migration-concurrent-index-completed",
     }
 )
 
@@ -942,6 +958,26 @@ def _install_default_chain() -> None:
 _install_default_chain()
 
 
+class _StderrStreamHandler(logging.StreamHandler[TextIO]):
+    """``StreamHandler`` that tracks ``sys.stderr`` unless explicitly bound.
+
+    Tests or callers that assign ``handler.stream = buf`` keep their explicit
+    stream, while default stderr output follows ``sys.stderr`` dynamically so
+    redirected streams (such as CLI test runners) never leave the handler
+    writing to a closed temporary buffer on subsequent invocations.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(stream=None)
+        self._initial_stream: object = self.stream
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.stream is self._initial_stream or getattr(self.stream, "closed", False):
+            self.stream = sys.stderr
+            self._initial_stream = self.stream
+        super().emit(record)
+
+
 def setup_logging(
     *,
     level: str = "INFO",
@@ -1015,7 +1051,7 @@ def setup_logging(
             ],
         )
 
-        handler = logging.StreamHandler()
+        handler = _StderrStreamHandler()
         handler.setFormatter(formatter)
 
         if not any(

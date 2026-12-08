@@ -14,8 +14,9 @@ value (:data:`taskq.migrate.DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT`,
 overridable per call), and regular-table ``CONCURRENTLY`` index DDL in
 ``-- taskq:no-transaction`` migrations applies a scoped session
 ``SET lock_timeout`` (explicitly setting ``0`` when ``ddl_lock_timeout=0``
-and restoring ``0`` in ``finally``). A lock wait that outlives the bound
-fails the migration with a typed error naming the bound and the fix.
+and restoring the connection's prior ``lock_timeout`` in ``finally``). A lock
+wait that outlives the bound fails the migration with a typed error naming the
+bound and the fix.
 """
 
 import asyncio
@@ -24,6 +25,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+import structlog.testing
 from asyncpg.serverversion import split_server_version_string
 
 from taskq import migrate as migrate_mod
@@ -46,8 +48,10 @@ class _RecordingConn:
     """apply_pending stand-in that records every statement in order, with
     ``BEGIN``/``COMMIT`` markers where a transaction opens and closes."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, prior_lock_timeout: str = "0") -> None:
         self.executed: list[str] = []
+        self.executed_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.prior_lock_timeout = prior_lock_timeout
 
     def is_in_transaction(self) -> bool:
         return False
@@ -63,6 +67,8 @@ class _RecordingConn:
             return False  # vanilla PostgreSQL
         if "pg_catalog.pg_class" in sql and "relkind" in sql:
             return "r"  # ordinary heap table
+        if "current_setting('lock_timeout')" in sql:
+            return self.prior_lock_timeout
         raise AssertionError(f"unmatched fetchval: {sql}")
 
     async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
@@ -80,6 +86,7 @@ class _RecordingConn:
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append(sql)
+        self.executed_calls.append((sql, args))
         return "OK"
 
     def bounded_transactions(self) -> list[list[str]]:
@@ -217,11 +224,13 @@ async def test_non_finite_bounds_are_refused(monkeypatch: Any, bound: float) -> 
 
 
 class _AdvisoryConn:
-    """Minimal conn for migration_advisory_lock: records every statement,
-    "acquires" the advisory lock instantly."""
+    """Minimal conn for migration_advisory_lock: records every statement and
+    optionally refuses the first N ``pg_try_advisory_lock`` probes."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fail_first_probes: int = 0) -> None:
         self.executed: list[str] = []
+        self._remaining_failures = fail_first_probes
+        self.try_lock_probes = 0
 
     def get_server_version(self) -> object:
         return split_server_version_string("18.6")
@@ -229,6 +238,10 @@ class _AdvisoryConn:
     async def fetchval(self, sql: str, *args: object) -> object:
         self.executed.append(sql)
         if "pg_try_advisory_lock" in sql:
+            self.try_lock_probes += 1
+            if self._remaining_failures > 0:
+                self._remaining_failures -= 1
+                return False
             return True
         return None
 
@@ -238,49 +251,58 @@ class _AdvisoryConn:
 
 
 async def test_advisory_wait_sub_millisecond_bound_is_refused() -> None:
-    """The advisory lock's wait bound has the same integer-millisecond
-    rendering as the DDL bound, so a sub-millisecond ``lock_timeout`` would
-    render as ``SET lock_timeout = 0`` -- wait indefinitely, the inverse of
-    the bounded wait the caller asked for, silently. Refused, same rule as
-    ``ddl_lock_timeout``."""
+    """``lock_timeout`` shares :func:`_validate_timeout_bound` with
+    ``ddl_lock_timeout``, so sub-millisecond positive values are refused up
+    front before any probe or client-side deadline poll starts."""
     conn = _AdvisoryConn()
     with pytest.raises(ValueError, match="at least one millisecond"):
-        async with migrate_mod.migration_advisory_lock(conn, 0.0005, schema="taskq"):
+        async with migrate_mod.migration_advisory_lock(conn, 0.0005, schema="taskq"):  # type: ignore[arg-type]  # Why: _AdvisoryConn stands in for asyncpg.Connection.
             pass  # pragma: no cover  # Why: the cm must refuse before yielding.
     assert conn.executed == [], "a refused bound must run nothing"
 
 
-@pytest.mark.parametrize("bound", [float("nan"), float("-inf")])
+@pytest.mark.parametrize("bound", [float("nan"), float("inf"), float("-inf")])
 async def test_advisory_wait_non_finite_bound_is_refused(bound: float) -> None:
-    """NaN and -inf fail every ``> 0`` gate in the acquire path, silently
-    leaving the session's own (often unlimited) lock_timeout to govern the
-    wait; +inf dies as an OverflowError at the SET. All refuse up front."""
+    """Non-finite ``lock_timeout`` values (``nan``, ``inf``, ``-inf``) are
+    refused up front before any capability probe or client-side deadline poll
+    starts."""
     conn = _AdvisoryConn()
     with pytest.raises(ValueError, match="finite"):
-        async with migrate_mod.migration_advisory_lock(conn, bound, schema="taskq"):
+        async with migrate_mod.migration_advisory_lock(conn, bound, schema="taskq"):  # type: ignore[arg-type]  # Why: _AdvisoryConn stands in for asyncpg.Connection.
             pass  # pragma: no cover  # Why: the cm must refuse before yielding.
     assert conn.executed == [], "a refused bound must run nothing"
 
 
 async def test_advisory_wait_negative_bound_is_refused() -> None:
-    """A negative wait bound skips the SET entirely and waits on the
-    session's own lock_timeout -- unbounded on the common session. Refused,
-    mirroring apply_pending's ddl_lock_timeout >= 0 rule."""
+    """A negative advisory wait bound is meaningless as a client-side deadline
+    and is refused up front, mirroring ``ddl_lock_timeout >= 0``."""
     conn = _AdvisoryConn()
     with pytest.raises(ValueError, match=">= 0"):
-        async with migrate_mod.migration_advisory_lock(conn, -1.0, schema="taskq"):
+        async with migrate_mod.migration_advisory_lock(conn, -1.0, schema="taskq"):  # type: ignore[arg-type]  # Why: _AdvisoryConn stands in for asyncpg.Connection.
             pass  # pragma: no cover  # Why: the cm must refuse before yielding.
     assert conn.executed == [], "a refused bound must run nothing"
 
 
-async def test_advisory_wait_zero_sets_the_bound_explicitly() -> None:
-    """``lock_timeout=0`` promises an indefinite wait; delivering it on a
-    session whose role default / DSN options clause bounds ``lock_timeout``
-    requires saying so explicitly, not merely skipping the SET. The bounded
-    path's reset leaves the session at 0 too, so both paths end alike."""
-    conn = _AdvisoryConn()
-    async with migrate_mod.migration_advisory_lock(conn, 0, schema="taskq"):
-        assert "SET lock_timeout = 0" in conn.executed
+async def test_advisory_wait_zero_waits_logs_and_acquires_without_timeout() -> None:
+    """``lock_timeout=0`` disables the client-side deadline: a contended probe
+    emits ``migration-advisory-lock-waiting``, retries, and acquires cleanly
+    without raising ``SystemExit``, widening session GUCs only after winning."""
+    conn = _AdvisoryConn(fail_first_probes=1)
+    body_ran = False
+    with structlog.testing.capture_logs() as captured:
+        async with migrate_mod.migration_advisory_lock(conn, 0, schema="taskq"):  # type: ignore[arg-type]  # Why: _AdvisoryConn stands in for asyncpg.Connection.
+            body_ran = True
+            assert "SET lock_timeout = 0" in conn.executed
+
+    assert body_ran is True
+    assert conn.try_lock_probes == 2
+    waiting_logs = [e for e in captured if e.get("event") == "migration-advisory-lock-waiting"]
+    assert len(waiting_logs) == 1
+    assert waiting_logs[0]["timeout_s"] == 0
+    first_try_idx = next(i for i, sql in enumerate(conn.executed) if "pg_try_advisory_lock" in sql)
+    first_set_idx = next(i for i, sql in enumerate(conn.executed) if sql.startswith("SET "))
+    assert first_set_idx > first_try_idx
+    assert any("pg_advisory_unlock" in sql for sql in conn.executed)
 
 
 _LEDGER_UPGRADE = "ADD COLUMN IF NOT EXISTS use_transaction"
@@ -341,23 +363,25 @@ async def _no_ledger_yet(sql: str, *args: object) -> int | bool | str:
         return False
     if "pg_catalog.pg_class" in sql and "relkind" in sql:
         return "r"
+    if "current_setting('lock_timeout')" in sql:
+        return "0"
     raise AssertionError(f"unmatched fetchval: {sql}")
 
 
-async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_zero(
+async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_prior_timeout(
     monkeypatch: Any,
 ) -> None:
     """Regular-table ``CREATE INDEX CONCURRENTLY`` bounds lock acquisition
-    with a scoped session ``SET lock_timeout`` and restores ``0`` in
-    ``finally``; passing ``ddl_lock_timeout=0`` explicitly states
-    ``SET lock_timeout = 0`` before the DDL so an ambient role/session bound
-    cannot override the unlimited opt-out."""
+    with a scoped session ``SET lock_timeout`` and restores the connection's
+    prior ``lock_timeout`` via ``set_config`` in ``finally``; passing
+    ``ddl_lock_timeout=0`` explicitly states ``SET lock_timeout = 0`` before
+    the DDL and restores the caller's ambient ``lock_timeout`` afterward."""
     migration = _migration(
         '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "{schema}".t (c);',
         use_transaction=False,
     )
     monkeypatch.setattr(migrate_mod, "discover", lambda: [migration])
-    conn = _RecordingConn()
+    conn = _RecordingConn(prior_lock_timeout="150ms")
 
     await migrate_mod.apply_pending(conn, schema="taskq", ddl_lock_timeout=2.5)  # type: ignore[arg-type]
 
@@ -365,19 +389,31 @@ async def test_no_transaction_concurrent_index_bounds_lock_wait_and_restores_zer
     assert outside == [
         "SET lock_timeout = 2500",
         '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)',
-        "SET lock_timeout = 0",
+        "SELECT pg_catalog.set_config('lock_timeout', $1, false)",
     ]
+    restore_calls = [
+        args
+        for sql, args in conn.executed_calls
+        if sql == "SELECT pg_catalog.set_config('lock_timeout', $1, false)"
+    ]
+    assert restore_calls == [("150ms",)]
     assert not any(
         any("CONCURRENTLY" in sql for sql in block) for block in conn.bounded_transactions()
     )
 
-    unlimited_conn = _RecordingConn()
+    unlimited_conn = _RecordingConn(prior_lock_timeout="100ms")
     await migrate_mod.apply_pending(unlimited_conn, schema="taskq", ddl_lock_timeout=0)  # type: ignore[arg-type]
     assert unlimited_conn.statements_outside_any_transaction() == [
         "SET lock_timeout = 0",
         '-- taskq:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON "taskq".t (c)',
-        "SET lock_timeout = 0",
+        "SELECT pg_catalog.set_config('lock_timeout', $1, false)",
     ]
+    unlimited_restore_calls = [
+        args
+        for sql, args in unlimited_conn.executed_calls
+        if sql == "SELECT pg_catalog.set_config('lock_timeout', $1, false)"
+    ]
+    assert unlimited_restore_calls == [("100ms",)]
 
 
 # ── Against Postgres: a held lock fails the migration within the bound ────
@@ -511,9 +547,11 @@ async def test_held_ledger_lock_fails_the_run_within_the_bound(
 async def test_zero_ddl_lock_timeout_overrides_ambient_session_lock_timeout_for_concurrent_index(
     pg_dsn: str, monkeypatch: Any
 ) -> None:
-    """``ddl_lock_timeout=0`` must explicitly set ``SET lock_timeout = 0`` so
-    an ambient session/role ``lock_timeout`` cannot abort a concurrent index
-    migration that asked to wait indefinitely."""
+    """``ddl_lock_timeout=0`` explicitly overrides an ambient session/role
+    ``lock_timeout`` during concurrent index DDL (proven by observing the
+    ungranted lock wait in ``pg_locks`` past the ambient 100ms bound) and
+    restores the caller's prior ``100ms`` session ``lock_timeout`` afterward
+    (and also restores it on a ``MigrationLockTimeoutError`` failure)."""
     schema = f"tddl_zero_{new_base62()}".lower()
     setup = await asyncpg.connect(pg_dsn)
     try:
@@ -530,18 +568,58 @@ async def test_zero_ddl_lock_timeout_overrides_ambient_session_lock_timeout_for_
     monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, synthetic])
     holder = await asyncpg.connect(pg_dsn)
     migrator = await asyncpg.connect(pg_dsn)
+    observer = await asyncpg.connect(pg_dsn)
     try:
+        migrator_pid = await migrator.fetchval("SELECT pg_backend_pid()")
         # Ambient session lock_timeout shorter than the holder's lock window.
         await migrator.execute("SET lock_timeout = '100ms'")
         holder_tx = holder.transaction()
         await holder_tx.start()
         await holder.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
 
-        async def _release_after_ambient_bound() -> None:
-            await asyncio.sleep(0.35)
-            await holder_tx.rollback()
+        observed_wait = False
 
-        release_task = asyncio.create_task(_release_after_ambient_bound())
+        async def _release_after_observed_wait() -> None:
+            nonlocal observed_wait
+            try:
+                # Poll pg_locks deterministically until migrator is visibly
+                # queued on holder's ACCESS EXCLUSIVE lock.
+                async with asyncio.timeout(10):
+                    while True:
+                        waiting = await observer.fetchval(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM pg_locks
+                                WHERE pid = $1 AND NOT granted
+                            )
+                            """,
+                            migrator_pid,
+                        )
+                        if waiting:
+                            observed_wait = True
+                            break
+                        await asyncio.sleep(0.01)
+                # Hold past the ambient 100ms bound to prove SET lock_timeout = 0
+                # overrode it, then confirm migrator is still waiting before release.
+                await asyncio.sleep(0.2)
+                still_waiting = await observer.fetchval(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_locks
+                        WHERE pid = $1 AND NOT granted
+                    )
+                    """,
+                    migrator_pid,
+                )
+                assert still_waiting is True, (
+                    "migrator must still be waiting past its ambient 100ms lock_timeout"
+                )
+            finally:
+                await holder_tx.rollback()
+
+        release_task = asyncio.create_task(_release_after_observed_wait())
         try:
             async with asyncio.timeout(15):
                 applied = await migrate_mod.apply_pending(
@@ -550,9 +628,36 @@ async def test_zero_ddl_lock_timeout_overrides_ambient_session_lock_timeout_for_
         finally:
             await release_task
 
+        assert observed_wait is True
         assert [m.key for m in applied] == [synthetic.key]
-        assert await migrator.fetchval("SELECT current_setting('lock_timeout')") == "0"
+        assert await migrator.fetchval("SELECT current_setting('lock_timeout')") == "100ms"
+
+        # Failure path also restores the caller's ambient session lock_timeout.
+        synthetic_timeout = Migration(
+            version="09.00.01",
+            phase="pre",
+            description="fabricated_timeout",
+            filename="09.00.01_01_pre_fabricated_timeout.sql",
+            sql_template=(
+                "-- taskq:no-transaction\n"
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS tddl_fail_idx ON "{schema}".jobs (queue);'
+            ),
+            use_transaction=False,
+        )
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, synthetic, synthetic_timeout])
+        await migrator.execute("SET lock_timeout = '500ms'")
+        fail_tx = holder.transaction()
+        await fail_tx.start()
+        try:
+            await holder.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+            with pytest.raises(migrate_mod.MigrationLockTimeoutError):
+                async with asyncio.timeout(15):
+                    await migrate_mod.apply_pending(migrator, schema=schema, ddl_lock_timeout=0.1)
+        finally:
+            await fail_tx.rollback()
+        assert await migrator.fetchval("SELECT current_setting('lock_timeout')") == "500ms"
     finally:
+        await observer.close()
         await holder.close()
         await migrator.close()
         cleanup = await asyncpg.connect(pg_dsn)

@@ -701,14 +701,105 @@ async def test_apply_pending_locked_bounds_hung_unlock_execute(monkeypatch: Any)
     # Why the outer timeout: unguarded, the unlock execute was awaited
     # unbounded in the finally, so the red state hangs forever instead of
     # failing fast.
-    async with asyncio.timeout(5):
-        applied = await migrate_mod.apply_pending_locked(
-            schema="taskq",
-            conn_factory=_make_conn_factory(conn),
-        )
+    with structlog.testing.capture_logs() as captured:
+        async with asyncio.timeout(5):
+            applied = await migrate_mod.apply_pending_locked(
+                schema="taskq",
+                conn_factory=_make_conn_factory(conn),
+            )
 
     assert [m.key for m in applied] == ["01.00.00_01:pre"]
     assert conn.closed is True
+    unlock_warnings = [
+        e
+        for e in captured
+        if e.get("log_level") == "warning" and e.get("event") == "migration-advisory-unlock-failed"
+    ]
+    assert len(unlock_warnings) == 1
+    assert unlock_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
+    assert unlock_warnings[0]["reason"] == "normal_release"
+    assert unlock_warnings[0]["error_type"] == "TimeoutError"
+
+
+class _GrantLoseReplyAndFailUnlockConn(_GrantThenLoseReplyConn):
+    """_GrantThenLoseReplyConn whose compensating pg_advisory_unlock raises or hangs."""
+
+    def __init__(self, *, unlock_error: Exception | None = None, hang_unlock: bool = False) -> None:
+        super().__init__()
+        self._unlock_error = unlock_error
+        self._hang_unlock = hang_unlock
+        self._unlock_hang = asyncio.Event()
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.executed.append(sql)
+        if "pg_advisory_unlock" in sql:
+            if self._hang_unlock:
+                await self._unlock_hang.wait()
+            if self._unlock_error is not None:
+                raise self._unlock_error
+        return "OK"
+
+
+async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_original_exception(
+    monkeypatch: Any,
+) -> None:
+    """When the compensating unlock after an abandoned in-flight try-lock probe
+    fails or times out, ``migration-advisory-unlock-failed`` is emitted at
+    WARNING with lock/reason/error context while preserving the original
+    ``SystemExit`` (timeout) or ``CancelledError`` (cancellation)."""
+    monkeypatch.setattr(migrate_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+
+    # 1. Abandoned-probe timeout where unlock raises an error containing a secret URL.
+    timeout_conn = _GrantLoseReplyAndFailUnlockConn(
+        unlock_error=ConnectionError(
+            "connection lost to postgresql://admin:supersecret@db.internal:5432/taskq"
+        )
+    )
+    with (
+        structlog.testing.capture_logs() as captured_timeout,
+        pytest.raises(SystemExit, match="another process is applying migrations"),
+    ):
+        async with migrate_mod.migration_advisory_lock(  # type: ignore[arg-type]  # Why: test fake stands in for asyncpg.Connection.
+            timeout_conn, lock_timeout=0.05, schema="taskq"
+        ):
+            pytest.fail("the body must never run when acquisition timed out")
+
+    timeout_warnings = [
+        e
+        for e in captured_timeout
+        if e.get("log_level") == "warning" and e.get("event") == "migration-advisory-unlock-failed"
+    ]
+    assert len(timeout_warnings) == 1
+    assert timeout_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
+    assert timeout_warnings[0]["reason"] == "abandoned_probe_timeout"
+    assert timeout_warnings[0]["error_type"] == "ConnectionError"
+    assert "supersecret" not in str(timeout_warnings[0]["error"])
+
+    # 2. Abandoned-probe cancellation where unlock times out.
+    cancel_conn = _GrantLoseReplyAndFailUnlockConn(hang_unlock=True)
+
+    async def _acquire() -> None:
+        async with migrate_mod.migration_advisory_lock(  # type: ignore[arg-type]  # Why: test fake stands in for asyncpg.Connection.
+            cancel_conn, lock_timeout=60.0, schema="taskq"
+        ):
+            pytest.fail("the body must never run when cancelled during acquisition")
+
+    with structlog.testing.capture_logs() as captured_cancel:
+        task = asyncio.create_task(_acquire())
+        await cancel_conn.probe_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    cancel_warnings = [
+        e
+        for e in captured_cancel
+        if e.get("log_level") == "warning" and e.get("event") == "migration-advisory-unlock-failed"
+    ]
+    assert len(cancel_warnings) == 1
+    assert cancel_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
+    assert cancel_warnings[0]["reason"] == "abandoned_probe_cancelled"
+    assert cancel_warnings[0]["error_type"] == "TimeoutError"
 
 
 @pytest.mark.parametrize(

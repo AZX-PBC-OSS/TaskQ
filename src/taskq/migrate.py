@@ -65,10 +65,14 @@ malformed concurrent index definitions (unnamed, missing ``IF NOT EXISTS``,
 rejected before any statement executes. Statement splitting assumes
 ``standard_conforming_strings=on`` (the Postgres default since 9.1).
 
-The ledger column ``schema_migrations.use_transaction`` records how each
-migration ran (``false`` = outside a transaction) so operators can see which
-migrations were/are safe to run online; the runner adds the column on first
-use, so pre-upgrade ledgers need no dedicated migration.
+The ledger column ``schema_migrations.use_transaction`` records each
+migration file's declared mode (``false`` = declared ``-- taskq:no-transaction``)
+so operators can see which migrations were authored for online execution; a
+downgraded hypertable or partitioned-table blocking fallback still records
+``false`` here (inspect ``migration-concurrently-downgraded`` logs or the
+branch-aware failure state to see whether a fallback ran transactionally). The
+runner adds the column on first use, so pre-upgrade ledgers need no dedicated
+migration.
 """
 
 import asyncio
@@ -100,6 +104,7 @@ from taskq.constants import (
     schema_lock_name,
 )
 from taskq.exceptions import UnsupportedPostgresVersionError
+from taskq.obs._redact_exc import safe_exception_message
 
 __all__ = [
     "ApplyFailureDiagnosis",
@@ -199,10 +204,17 @@ class Migration:
     sql_template: str
 
     use_transaction: bool = True
-    """When False (``-- taskq:no-transaction`` header directive), apply the
-    file statement by statement with no wrapping transaction. Postgres
-    requires this for ``CREATE INDEX CONCURRENTLY`` and friends, but nothing
-    rolls back on failure, so such migrations must be idempotent."""
+    """The migration file's declared transaction mode, stored in
+    ``schema_migrations.use_transaction``.
+
+    When ``False`` (``-- taskq:no-transaction`` header directive), the runner
+    normally executes the file statement by statement outside a wrapping
+    transaction (required by PostgreSQL for ``CREATE INDEX CONCURRENTLY`` and
+    friends, with no rollback on failure, so such files must be idempotent).
+    When ``hypertable_fallback_blocking`` downgrades a hypertable or
+    partitioned-table concurrent index statement to a lock-bounded transaction,
+    execution runs transactionally while the ledger still records this declared
+    ``False`` value."""
 
     hypertable_fallback_blocking: bool = False
     """When True (``-- taskq:hypertable-fallback=blocking`` header directive),
@@ -452,22 +464,23 @@ class ChecksumDriftError(RuntimeError):
 
 
 def _validate_timeout_bound(value: float, name: str) -> None:
-    """The checks every timeout bound must survive before it becomes a
-    ``lock_timeout`` value.
+    """Validate a public migration timeout bound in seconds.
 
-    Three refusals, each for the same reason the bounds exist: a bound the
-    caller asked for that silently does the OPPOSITE.
+    Shared by ``ddl_lock_timeout`` (rendered to PostgreSQL's integer-millisecond
+    ``lock_timeout`` GUC) and ``lock_timeout`` (the advisory-lock poll loop and
+    capability-probe client-side monotonic deadline).
 
-    * Non-finite values (``nan``, ``inf``): ``nan`` fails every ``> 0``
-      gate downstream and would silently set no bound at all (an unbounded
-      wait, the exact inversion the sub-millisecond rule refuses), and an
-      infinity dies later as ``OverflowError`` from ``int(inf * 1000)``
-      mid-run, after earlier migrations of the same run already applied.
+    Three refusals, each preventing silent inversion or mid-run failure:
+
+    * Non-finite values (``nan``, ``inf``): ``nan`` fails every ``> 0`` gate
+      downstream and would silently disable the bound (an unbounded wait),
+      while ``inf`` would fail later when converting to integer milliseconds or
+      computing a finite deadline.
     * Negatives: meaningless as a wait bound.
-    * Sub-millisecond positives: ``lock_timeout`` is an integer number of
-      milliseconds, so a bound below one millisecond truncates to ``0``,
-      which Postgres reads as "wait indefinitely" -- the opposite of the
-      bound the caller asked for, silently.
+    * Sub-millisecond positives: PostgreSQL's ``lock_timeout`` GUC has
+      millisecond granularity so values below ``0.001`` would truncate to ``0``
+      (wait indefinitely), and enforcing the same minimum on the client-side
+      advisory deadline keeps both timeout contracts consistent.
     """
     if not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number of seconds, got {value}")
@@ -905,21 +918,21 @@ class _NoTransactionIndexPlan:
     create: _ConcurrentIndexCreate | None
     drops: tuple[_ConcurrentIndexDrop, ...]
     has_concurrently: bool
-    create_statement_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _PreflightResult:
     """Outcome of :func:`_preflight_concurrent_index_create`."""
 
-    preserved: bool = False
     dropped_invalid: bool = False
 
 
-def _guard_error(message: str) -> ValueError:
+def _guard_error(message: str, *, action: str | None = None) -> ValueError:
     """Build a pre-execution guard rejection tagged for failure diagnosis."""
     exc = ValueError(message)
     exc.__dict__["taskq_guard_rejection"] = True
+    if action is not None:
+        exc.__dict__["taskq_guard_action"] = action
     return exc
 
 
@@ -1164,7 +1177,6 @@ def _validate_no_transaction_index_statements(
             create=create,
             drops=tuple(drop for _, drop in drops),
             has_concurrently=True,
-            create_statement_index=create_idx,
         )
 
     return _NoTransactionIndexPlan(
@@ -1467,10 +1479,15 @@ async def _execute_concurrent_statement(
     """Execute one ``CONCURRENTLY`` DDL statement outside a transaction with a
     scoped session ``lock_timeout``.
 
+    Captures the connection's prior session ``lock_timeout`` before overriding
+    it and restores that exact prior value in ``finally``.
     ``ddl_lock_timeout == 0`` explicitly sets ``SET lock_timeout = 0`` before
     the DDL so an ambient role or session ``lock_timeout`` cannot override the
-    documented unlimited-wait opt-out, and ``finally`` always restores ``0``.
+    documented unlimited-wait opt-out; under :func:`apply_pending_locked` the
+    prior value is already ``'0'``, while direct :func:`apply_pending` callers
+    preserve their ambient session ``lock_timeout`` after return.
     """
+    prior_lock_timeout = await conn.fetchval("SELECT pg_catalog.current_setting('lock_timeout')")
     await conn.execute(f"SET lock_timeout = {int(ddl_lock_timeout * 1000)}")
     try:
         await conn.execute(statement)
@@ -1480,12 +1497,19 @@ async def _execute_concurrent_statement(
         is_closed_fn = getattr(conn, "is_closed", None)
         if not (callable(is_closed_fn) and bool(is_closed_fn())):
             try:
-                await conn.execute("SET lock_timeout = 0")
+                if prior_lock_timeout is not None:
+                    await conn.execute(
+                        "SELECT pg_catalog.set_config('lock_timeout', $1, false)",
+                        str(prior_lock_timeout),
+                    )
+                else:
+                    await conn.execute("SET lock_timeout = 0")
             except Exception as reset_exc:
                 logger.warning(
                     "migration-lock-timeout-reset-failed",
                     conn=repr(conn),
-                    error=repr(reset_exc),
+                    error_type=type(reset_exc).__name__,
+                    error=safe_exception_message(reset_exc) or type(reset_exc).__name__,
                 )
 
 
@@ -1583,15 +1607,20 @@ async def _preflight_concurrent_index_create(
     create: _ConcurrentIndexCreate,
     downgrade_reason: _ConcurrentBlockReason | None,
     ddl_lock_timeout: float,
+    has_preceding_drop: bool = False,
 ) -> _PreflightResult:
     """Inspect ``pg_class``/``pg_index`` before running ``CREATE INDEX CONCURRENTLY``.
 
-    * Absent: ready to build (``preserved=False, dropped_invalid=False``).
+    * Absent: ready to build (``dropped_invalid=False``).
     * Non-index relation or index on a different table: refuse loudly before
       dropping anything (tagged as a pre-execution guard rejection).
-    * Valid, ready, and live on the target table: preserve untouched
-      (``preserved=True``), so legacy drop-then-create pairs skip their own
-      ``DROP INDEX`` statement too.
+    * Valid, ready, and live on the target table:
+      - Single-statement ``CREATE INDEX CONCURRENTLY IF NOT EXISTS``: preserve
+        untouched (``dropped_invalid=False``).
+      - Combined ``DROP INDEX CONCURRENTLY IF EXISTS; CREATE INDEX CONCURRENTLY
+        IF NOT EXISTS`` pair: fail closed before executing any DDL with a
+        guard-tagged ``ValueError``, because a combined drop/create pair cannot
+        safely distinguish preserving a pre-built index from redefining it.
     * Invalid / incomplete debris on the target table: warn and drop first so
       ``IF NOT EXISTS`` rebuilds cleanly (``dropped_invalid=True``).
     """
@@ -1635,7 +1664,20 @@ async def _preflight_concurrent_index_create(
             "unrelated index"
         )
     if bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"]):
-        return _PreflightResult(preserved=True)
+        if has_preceding_drop:
+            raise _guard_error(
+                f"migration {migration.filename} combines DROP INDEX CONCURRENTLY IF EXISTS "
+                f'with CREATE INDEX CONCURRENTLY IF NOT EXISTS for "{schema}"."{create.index_name}", '
+                f'which already exists as a valid index on "{schema}"."{create.table_name}": '
+                "a combined DROP; CREATE pair cannot safely distinguish preserving a "
+                "pre-built index from redefining it",
+                action=(
+                    "Action: use a single-statement CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+                    "migration to preserve pre-built valid indexes, or replace an index "
+                    "definition via separate migrations or a new index name."
+                ),
+            )
+        return _PreflightResult()
 
     logger.warning(
         "migration-dropping-invalid-index",
@@ -1795,7 +1837,8 @@ async def apply_pending(
         lock (:data:`DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT`); applied as
         ``SET LOCAL lock_timeout`` inside transactional migrations and as a
         scoped session ``SET lock_timeout`` around regular-table
-        ``CONCURRENTLY`` index statements (restored to ``0`` in ``finally``).
+        ``CONCURRENTLY`` index statements (restoring the connection's prior
+        ``lock_timeout`` in ``finally``).
         A wait that outlives it raises :class:`MigrationLockTimeoutError`;
         ``0`` waits indefinitely; negative, non-finite, and sub-millisecond
         values are refused with ``ValueError``.
@@ -1955,11 +1998,11 @@ async def apply_pending(
             "apply_pending()"
         )
 
-    # The ledger must be able to record how each migration runs. An existing
-    # ledger is upgraded once, up front, outside any migration transaction
-    # (pre-upgrade ledgers lack the column); a fresh install has no ledger
-    # until the initial migration creates one mid-loop, so the ensure runs
-    # lazily on the first record instead.
+    # The ledger must be able to record each migration file's declared mode. An
+    # existing ledger is upgraded once, up front, outside any migration
+    # transaction (pre-upgrade ledgers lack the column); a fresh install has no
+    # ledger until the initial migration creates one mid-loop, so the ensure
+    # runs lazily on the first record instead.
     ledger_ready = False
     if exists and pending:
         await _upgrade_ledger_bounded(conn, schema, ddl_lock_timeout)
@@ -2080,14 +2123,7 @@ async def apply_pending(
                             create=create,
                             downgrade_reason=downgrade_reason,
                             ddl_lock_timeout=ddl_lock_timeout,
-                        )
-                        # When a valid pre-built target index is preserved, skip
-                        # any preceding legacy DROP INDEX CONCURRENTLY IF EXISTS
-                        # so the valid index is never dropped or rebuilt.
-                        exec_statements = (
-                            [statements[index_plan.create_statement_index]]
-                            if preflight.preserved and index_plan.create_statement_index is not None
-                            else statements
+                            has_preceding_drop=bool(index_plan.drops),
                         )
                         mode = "blocking_fallback" if downgrade_reason is not None else "concurrent"
                         if downgrade_reason is not None:
@@ -2109,11 +2145,12 @@ async def apply_pending(
                         )
                         started = asyncio.get_running_loop().time()
                         outcome: Literal["ok", "failed"] = "failed"
+                        failed_exc: BaseException | None = None
                         try:
                             if downgrade_reason is not None:
 
                                 async def _exec_downgraded_create(
-                                    stmts: list[str] = exec_statements,
+                                    stmts: list[str] = statements,
                                     mig: Migration = migration,
                                     target_create: _ConcurrentIndexCreate = create,
                                 ) -> None:
@@ -2137,7 +2174,7 @@ async def apply_pending(
                                     prior_preflight_drop_committed=preflight.dropped_invalid,
                                 )
                             else:
-                                for statement in exec_statements:
+                                for statement in statements:
                                     await _execute_concurrent_statement(
                                         conn,
                                         statement,
@@ -2166,19 +2203,46 @@ async def apply_pending(
                                     rolled_back=False,
                                 )
                             outcome = "ok"
+                        except BaseException as exc:
+                            failed_exc = exc
+                            raise
                         finally:
-                            logger.info(
-                                "migration-concurrent-index-completed",
-                                migration=migration.key,
-                                schema=schema,
-                                table=create.table_name,
-                                index=create.index_name,
-                                mode=mode,
-                                duration_ms=round(
-                                    (asyncio.get_running_loop().time() - started) * 1000, 2
-                                ),
-                                outcome=outcome,
+                            duration_ms = round(
+                                (asyncio.get_running_loop().time() - started) * 1000, 2
                             )
+                            if outcome == "ok":
+                                logger.info(
+                                    "migration-concurrent-index-completed",
+                                    migration=migration.key,
+                                    schema=schema,
+                                    table=create.table_name,
+                                    index=create.index_name,
+                                    mode=mode,
+                                    duration_ms=duration_ms,
+                                    outcome=outcome,
+                                )
+                            else:
+                                logger.warning(
+                                    "migration-concurrent-index-completed",
+                                    migration=migration.key,
+                                    schema=schema,
+                                    table=create.table_name,
+                                    index=create.index_name,
+                                    mode=mode,
+                                    duration_ms=duration_ms,
+                                    outcome=outcome,
+                                    error_type=(
+                                        type(failed_exc).__name__
+                                        if failed_exc is not None
+                                        else "UnknownError"
+                                    ),
+                                    error=(
+                                        safe_exception_message(failed_exc)
+                                        or type(failed_exc).__name__
+                                        if failed_exc is not None
+                                        else ""
+                                    ),
+                                )
                         applied_now.append(migration)
                         continue
 
@@ -2629,9 +2693,13 @@ async def migration_advisory_lock(
 
     The PostgreSQL floor is checked before session state changes or the lock
     wait. The lock/reset/release protocol is shared with the internal migration
-    runners, which additionally reuse the probe's capability answer.
-    *prefer_sql* asks the server for its version when the connection reaches
-    it through a pooler whose startup metadata cannot be trusted.
+    runners, which additionally reuse the probe's capability answer. Once
+    acquired, the widened unlimited (``0``) session timeout GUCs persist on the
+    winning connection after exit (callers supplying a reusable connection must
+    close it or restore those GUCs themselves), whereas a losing contender is
+    returned untouched. *prefer_sql* asks the server for its version when the
+    connection reaches it through a pooler whose startup metadata cannot be
+    trusted.
     """
     async with _migration_advisory_lock_with_capabilities(
         conn, lock_timeout, schema=schema, prefer_sql=prefer_sql
@@ -2639,13 +2707,31 @@ async def migration_advisory_lock(
         yield
 
 
-async def _release_advisory_lock_bounded(conn: asyncpg.Connection, lock_name: str) -> None:
-    """Release *lock_name* on *conn* within :data:`CLOSE_TIMEOUT_SECS`,
-    suppressing errors so teardown cannot wedge on a dead server."""
-    with contextlib.suppress(Exception):
+async def _release_advisory_lock_bounded(
+    conn: asyncpg.Connection,
+    lock_name: str,
+    *,
+    reason: str = "normal_release",
+) -> None:
+    """Release *lock_name* on *conn* within :data:`CLOSE_TIMEOUT_SECS`.
+
+    Logs ``migration-advisory-unlock-failed`` on timeout or error without
+    re-raising so teardown cannot wedge on a dead server or mask the caller's
+    original exception.
+    """
+    try:
         await asyncio.wait_for(
             conn.execute(ADVISORY_UNLOCK_SQL, lock_name),
             timeout=CLOSE_TIMEOUT_SECS,
+        )
+    except Exception as unlock_exc:
+        logger.warning(
+            "migration-advisory-unlock-failed",
+            lock_name=lock_name,
+            reason=reason,
+            conn=repr(conn),
+            error_type=type(unlock_exc).__name__,
+            error=safe_exception_message(unlock_exc) or type(unlock_exc).__name__,
         )
 
 
@@ -2691,10 +2777,14 @@ async def _migration_advisory_lock_with_capabilities(
     that transaction until :func:`apply_pending` refuses any pending
     non-transactional migration). Session timeout GUCs (``lock_timeout``,
     ``statement_timeout``, ``transaction_timeout``) are widened to unlimited
-    **only after acquiring the lock** so a caller-owned connection that loses
-    the race is returned untouched. ``0`` waits indefinitely for both the
-    probe and lock; negative, non-finite, and sub-millisecond values are
-    refused with ``ValueError``, the same rule ``ddl_lock_timeout`` follows.
+    (``0``) **only after acquiring the lock**, so a caller-owned connection
+    that loses the race is returned untouched. On the winning connection, those
+    widened ``0`` values are deliberately **not** restored on exit and persist
+    on the connection afterward; callers supplying a reusable connection must
+    close it or restore those GUCs themselves before returning it to a pool.
+    ``0`` waits indefinitely for both the probe and lock; negative, non-finite,
+    and sub-millisecond values are refused with ``ValueError``, the same rule
+    ``ddl_lock_timeout`` follows.
 
     Raises :class:`SystemExit` on contention rather than blocking until the
     container platform kills the process.
@@ -2755,11 +2845,15 @@ async def _migration_advisory_lock_with_capabilities(
             # granted the session lock before the reply reached us; release it
             # so a caller-owned connection cannot exit as a wedged holder.
             if probe_in_flight:
-                await _release_advisory_lock_bounded(conn, lock_name)
+                await _release_advisory_lock_bounded(
+                    conn, lock_name, reason="abandoned_probe_timeout"
+                )
             raise SystemExit(contention_msg) from exc
         except asyncio.CancelledError:
             if probe_in_flight:
-                await _release_advisory_lock_bounded(conn, lock_name)
+                await _release_advisory_lock_bounded(
+                    conn, lock_name, reason="abandoned_probe_cancelled"
+                )
             raise
         if acquired:
             break
@@ -2818,7 +2912,7 @@ async def _migration_advisory_lock_with_capabilities(
             )
         yield capabilities
     finally:
-        await _release_advisory_lock_bounded(conn, lock_name)
+        await _release_advisory_lock_bounded(conn, lock_name, reason="normal_release")
 
 
 async def apply_pending_locked(
@@ -2860,10 +2954,14 @@ async def apply_pending_locked(
     poll loop via a monotonic client-side deadline (contenders that time out
     leave caller-owned session GUCs untouched). Only **after** acquiring the
     lock are the session's ``lock_timeout``, ``statement_timeout``, and
-    ``transaction_timeout`` GUCs widened to unlimited (``0``) for the apply
-    phase so caller- or role-supplied defaults cannot abort a long DDL
-    statement or kill the session mid-build (either would fail identically on
-    every retry); each migration then bounds its own table-lock waits with
+    ``transaction_timeout`` GUCs widened to unlimited (``0``) so caller- or
+    role-supplied defaults cannot abort a long DDL statement or kill the
+    session mid-build (either would fail identically on every retry). On a
+    winning caller-owned connection (``conn=``), those widened ``0`` session
+    GUCs are deliberately **not** restored on exit and persist after this call
+    returns — callers reusing that connection must close it or restore those
+    GUCs themselves — whereas a losing contender connection is returned
+    untouched. Each migration then bounds its own table-lock waits with
     ``ddl_lock_timeout`` (see :func:`apply_pending`), which never interrupts a
     statement that already holds its lock. Pass ``0`` to wait indefinitely for
     both the probe and lock. A caller-owned connection that arrives already

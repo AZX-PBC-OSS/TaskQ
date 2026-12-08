@@ -366,6 +366,7 @@ def test_classification_table_pins() -> None:
         "workgroup-health-http-server-started",
         "workgroup-health-ready-recovered",
         "workgroup-health-live-recovered",
+        "migration-concurrent-index-started",
     ):
         assert name in obs_structlog._HAPPY_PATH_EVENTS
     for name in (
@@ -390,6 +391,11 @@ def test_classification_table_pins() -> None:
         "workgroup-health-request-rejected",
         "workgroup-metrics-port-ignored",
         "workgroup-otel-prometheus-pull-ignored",
+        "migration-advisory-unlock-failed",
+        "migration-advisory-lock-waiting",
+        "migration-dropping-invalid-index",
+        "migration-concurrently-downgraded",
+        "migration-concurrent-index-completed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

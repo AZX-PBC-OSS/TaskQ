@@ -960,6 +960,28 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
         )
 
 
+def _configure_migrate_logging() -> None:
+    """Configure structured logging for migration CLI commands when not already
+    configured.
+
+    Resolves only ``TASKQ_LOG_LEVEL``, ``TASKQ_LOG_FORMAT``, and
+    ``TASKQ_LOG_EVENTS_LEVEL`` so migration progress events
+    (``migration-concurrent-index-started``,
+    ``migration-concurrent-index-completed``, ``migration-advisory-lock-waiting``)
+    are visible on stderr during deploy runs without loading unrelated
+    worker-only settings.
+    """
+    log_settings = load_cli_settings(
+        WorkerSettings,
+        field_names=("log_level", "log_format", "log_events_level"),
+    )
+    setup_logging(
+        level=log_settings.log_level,
+        log_format=log_settings.log_format,
+        events_level=log_settings.log_events_level,
+    )
+
+
 async def _up(
     settings: TaskQSettings,
     *,
@@ -970,6 +992,7 @@ async def _up(
     allow_checksum_drift: bool = False,
     pg_provider_ref: str | None = None,
 ) -> None:
+    _configure_migrate_logging()
     # Why locked: the readme names `taskq migrate up` as the deploy step, and a
     # container platform will start two replicas or retry a failed job, so "run
     # it once, sequentially" is not something the caller can guarantee.
@@ -1111,6 +1134,7 @@ async def _disable_hypertables(
     disable serialize on the same migration advisory lock; WorkerSettings
     re-reads the same cascade the workers run with), with ``migrate up``'s
     loud-error exit discipline."""
+    _configure_migrate_logging()
     conn: asyncpg.Connection | None = None
     async with AsyncExitStack() as stack:
         try:
