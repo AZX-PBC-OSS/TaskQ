@@ -2286,19 +2286,15 @@ def test_worker_settings_repr_masks_health_token() -> None:
 
 
 def test_health_token_description_scopes_token_to_ui_serve() -> None:
-    """The health_token field description must scope the token to the
-    ``taskq ui serve`` endpoints, the only place it is enforced.
+    """The health_token field description must scope the token to ``taskq ui serve``
+    and the workgroup supervisor's aggregate TCP health listener — the two
+    surfaces that enforce it — while keeping standalone/child worker listeners
+    explicitly excluded.
 
-    The worker's own health listeners (the unix socket and the TCP
-    ``TASKQ_HEALTH_PORT`` listener serving ``/live`` and ``/ready``, plus the
-    scrape listener's ``/metrics``) never check the token: worker/health.py
-    has no health_token/Authorization handling at all. A description that
-    says "health and metrics routes require a matching Authorization header"
-    without that scope describes a protection the worker transport does not
-    have, so an operator reading the field (IDE tooltip, generated schema)
-    believes the TCP probe port answers 401 without a bearer. The docs
-    contract lives in docs/guides/deployment.md, whose env tables must carry
-    the same scoped wording.
+    Standalone ``taskq worker`` health listeners (the unix socket and the
+    standalone TCP ``TASKQ_HEALTH_PORT`` listener) and Prometheus scrape
+    listeners never check ``TASKQ_HEALTH_TOKEN``. Both ``TaskQSettings.health_token``
+    and ``docs/guides/deployment.md`` must state this scope accurately.
     """
     info = TaskQSettings.get_fields()["health_token"]
     description = info[1].description or ""
@@ -2308,14 +2304,20 @@ def test_health_token_description_scopes_token_to_ui_serve() -> None:
         "the field gets no scope statement at all"
     )
     assert "ui serve" in description, (
-        "the health_token description must name 'taskq ui serve' as the "
-        f"scope the token applies to; got: {description!r}"
+        "the health_token description must name 'taskq ui serve' as a "
+        f"token-gated surface; got: {description!r}"
+    )
+    assert "workgroup supervisor" in description, (
+        "the health_token description must name the workgroup supervisor TCP "
+        f"health listener as a token-gated surface; got: {description!r}"
+    )
+    assert "Standalone and child worker health listeners never check it" in description, (
+        "the health_token description must state that standalone/child worker "
+        f"listeners do not check the token; got: {description!r}"
     )
     assert "health and metrics routes require a matching 'Authorization" not in description, (
         "the health_token description must not claim the token protects "
-        "health/metrics routes unscoped: the worker's own health and metrics "
-        "transports never check it, so the unscoped phrasing documents an "
-        f"authentication the TCP probe port does not have; got: {description!r}"
+        "health/metrics routes unscoped; got: {description!r}"
     )
 
     deployment_md = Path(__file__).parent.parent / "docs" / "guides" / "deployment.md"
@@ -2325,8 +2327,12 @@ def test_health_token_description_scopes_token_to_ui_serve() -> None:
         if line.startswith("| `TASKQ_HEALTH_TOKEN` |")
     )
     assert "ui serve" in env_table_row, (
-        "the deployment.md env table row for TASKQ_HEALTH_TOKEN must carry "
-        f"the same taskq ui serve scope as the field description; got: {env_table_row!r}"
+        "the deployment.md env table row for TASKQ_HEALTH_TOKEN must name "
+        f"taskq ui serve; got: {env_table_row!r}"
+    )
+    assert "workgroup supervisor" in env_table_row, (
+        "the deployment.md env table row for TASKQ_HEALTH_TOKEN must name "
+        f"the workgroup supervisor TCP health listener; got: {env_table_row!r}"
     )
 
 

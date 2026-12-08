@@ -54,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import os
 import re
 import signal
 import sys
@@ -64,7 +65,7 @@ from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 from uuid import UUID
 
 import asyncpg
@@ -85,6 +86,11 @@ from taskq.queue_capacity import QueueCapacityPolicy, validate_queue_int_mapping
 from taskq.worker._supervisor_health_pool import (
     SupervisorHealthPool,
     open_supervisor_health_pool,
+)
+from taskq.worker._workgroup_health import (
+    ResolvedSupervisorHealthConfig,
+    WorkgroupHealthServer,
+    resolve_supervisor_health_config,
 )
 
 if TYPE_CHECKING:
@@ -208,6 +214,12 @@ class SupervisorConfig:
     health_pg_credential_provider: str | None = (
         None  # module:attr auth for the health pool; unset follows TASKQ_PG_CREDENTIAL_PROVIDER
     )
+    health_port: int | None = (
+        None  # TCP port for supervisor aggregate /live & /ready (0..65535; 0 = ephemeral)
+    )
+    health_host: str | None = (
+        None  # Bind address for supervisor aggregate TCP health listener; unset follows TASKQ_HEALTH_HOST
+    )
 
 
 @dataclass(slots=True)
@@ -241,6 +253,7 @@ class WorkerSpec:
     stream_limit: int = _STREAM_LIMIT  # per-line stdout/stderr buffer (bytes)
     health: WorkerHealthConfig = field(default_factory=WorkerHealthConfig)
     redis_credential_provider: str | None = None  # module:attr, forwarded to the child CLI
+    metrics_port: int | None = None  # per-worker Prometheus scrape port (1..65535; never inherited)
     queue_concurrency_reserved: dict[str, int] = field(default_factory=dict[str, int])
     queue_concurrency_weights: dict[str, int] = field(default_factory=dict[str, int])
 
@@ -258,6 +271,10 @@ class WorkerSpec:
             args.extend(["--pg-credential-provider", self.pg_credential_provider])
         if self.redis_credential_provider is not None:
             args.extend(["--redis-credential-provider", self.redis_credential_provider])
+        if self.metrics_port is not None:
+            args.extend(["--metrics-port", str(self.metrics_port)])
+        else:
+            args.append("--no-metrics-tcp")
         # Always forward both JSON maps (including '{}') so ambient
         # TASKQ_QUEUE_CONCURRENCY_* env vars in the supervisor's environment
         # cannot silently inject an unvalidated capacity policy into a child.
@@ -285,9 +302,9 @@ _WORKER_HEALTH_TABLE_KEYS: frozenset[str] = frozenset(
     f.name for f in dataclass_fields(WorkerHealthConfig)
 )
 #: ``[defaults]`` holds the inheritable ``WorkerSpec`` fields; the worker's
-#: own identity (``name``) and its nested table (``health``) are not
-#: inheritable.
-_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - {"name", "health"}
+#: own identity (``name``), its nested table (``health``), and per-worker
+#: scrape ports (``metrics_port``) are never inheritable.
+_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - {"name", "health", "metrics_port"}
 _TOP_LEVEL_TABLE_KEYS: frozenset[str] = frozenset({"actors", "defaults", "supervisor", "workers"})
 
 
@@ -379,6 +396,14 @@ class WorkgroupConfig:
             health_pg_credential_provider=_optional_str(
                 sup_raw, "health_pg_credential_provider", None
             ),
+            health_port=_optional_port(
+                sup_raw,
+                "health_port",
+                min_port=0,
+                max_port=65535,
+                where="supervisor.health_port",
+            ),
+            health_host=_optional_str(sup_raw, "health_host", None),
         )
 
         raw_workers: list[dict[str, Any]] = raw.get("workers", [])
@@ -430,6 +455,13 @@ class WorkgroupConfig:
                     ),
                     redis_credential_provider=_optional_str(
                         w, "redis_credential_provider", defaults.get("redis_credential_provider")
+                    ),
+                    metrics_port=_optional_port(
+                        w,
+                        "metrics_port",
+                        min_port=1,
+                        max_port=65535,
+                        where=f"worker[{name!r}].metrics_port",
                     ),
                     stream_limit=int(
                         w.get("stream_limit", defaults.get("stream_limit", _STREAM_LIMIT))
@@ -495,6 +527,42 @@ def _optional_str(cfg: dict[str, Any], key: str, fallback: str | None) -> str | 
     if val is not None and not isinstance(val, str):
         raise ValueError(f"{key!r} must be a string, got {val!r}")
     return val
+
+
+def _validate_optional_port(
+    val: object,
+    *,
+    min_port: int,
+    max_port: int = 65535,
+    where: str,
+) -> int | None:
+    """Validate an optional TCP port as a strict non-bool int in ``[min_port, max_port]``."""
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{where} must be an integer, got {val!r}")
+    if not (min_port <= val <= max_port):
+        raise ValueError(f"{where} must be between {min_port} and {max_port}, got {val}")
+    return val
+
+
+def _optional_port(
+    cfg: dict[str, Any],
+    key: str,
+    *,
+    min_port: int,
+    max_port: int = 65535,
+    where: str,
+) -> int | None:
+    """Extract an optional strict non-bool integer TCP port from *cfg*."""
+    if key not in cfg:
+        return None
+    return _validate_optional_port(
+        cfg[key],
+        min_port=min_port,
+        max_port=max_port,
+        where=where,
+    )
 
 
 def _optional_queue_int_map(
@@ -747,7 +815,18 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         scfg.health_pg_credential_provider,
         where="supervisor.health_pg_credential_provider",
     )
+    _validate_optional_port(
+        scfg.health_port,
+        min_port=0,
+        max_port=65535,
+        where="supervisor.health_port",
+    )
+    if scfg.health_host is not None and not scfg.health_host.strip():
+        raise ValueError(
+            f"supervisor.health_host must be a non-empty string, got {scfg.health_host!r}"
+        )
 
+    seen_metrics_ports: dict[int, str] = {}
     for w in cfg.workers:
         if len(w.name) > _MAX_WORKER_NAME_LEN:
             raise ValueError(
@@ -768,6 +847,29 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         _reject_unusable_provider_ref(
             w.redis_credential_provider, where=f"worker[{w.name!r}].redis_credential_provider"
         )
+        metrics_port = _validate_optional_port(
+            w.metrics_port,
+            min_port=1,
+            max_port=65535,
+            where=f"worker[{w.name!r}].metrics_port",
+        )
+        if metrics_port is not None:
+            existing_owner = seen_metrics_ports.get(metrics_port)
+            if existing_owner is not None:
+                raise ValueError(
+                    f"duplicate worker metrics_port {metrics_port}: configured on both "
+                    f"worker[{existing_owner!r}] and worker[{w.name!r}]"
+                )
+            seen_metrics_ports[metrics_port] = w.name
+            if (
+                scfg.health_port is not None
+                and scfg.health_port != 0
+                and (metrics_port == scfg.health_port)
+            ):
+                raise ValueError(
+                    f"worker[{w.name!r}].metrics_port ({metrics_port}) collides with "
+                    f"supervisor.health_port ({scfg.health_port})"
+                )
         if w.poll_interval <= 0:
             raise ValueError(f"worker[{w.name!r}].poll_interval must be > 0, got {w.poll_interval}")
         if w.max_concurrency <= 0:
@@ -988,8 +1090,16 @@ async def _spawn_child(
         str(wg_instance),
         "--health-socket-path",
         health_path,
+        "--no-health-tcp",
         *child.spec.cli_args(),
     ]
+
+    # Belt-and-suspenders alongside post-load CLI overrides (--no-health-tcp and
+    # --metrics-port / --no-metrics-tcp): strip ambient port env vars so child
+    # processes never inherit colliding TCP ports from the supervisor.
+    child_env = os.environ.copy()
+    child_env.pop("TASKQ_HEALTH_PORT", None)
+    child_env.pop("TASKQ_METRICS_PORT", None)
 
     logger.info(
         "workgroup.spawn",
@@ -1006,6 +1116,7 @@ async def _spawn_child(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=child.spec.stream_limit,
+        env=child_env,
     )
 
     child.stdout_task = asyncio.create_task(
@@ -1368,12 +1479,86 @@ async def _shutdown_children(
                 await reap_cancelled_child(task)
 
 
-async def run_forever(config_path: Path) -> None:
-    """Load config, open the health pool, and supervise until a signal arrives.
+_SUPERVISOR_HEALTH_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
+    "environment",
+    "health_enabled",
+    "health_host",
+    "health_port",
+    "health_token",
+    "health_require_token",
+    "health_request_timeout",
+    "health_max_header_bytes",
+    "metrics_port",
+)
+"""The ``WorkerSettings`` fields the supervisor resolves once at startup/validate.
 
-    The lifecycle shell: it acquires what the supervisor owns across a whole
-    run (the health-check pool and its credential rotation) and releases it on
-    the way out, whatever the exit. The supervision body itself lives in
+Narrow by design (matching ``_supervisor_health_pool._HEALTH_POOL_FIELDS``):
+loads the health, auth, and ambient-metrics knobs through the full dotenvmodel
+cascade without coupling supervisor startup to unrelated worker-only fields or
+the health pool's own DSN/TLS validation.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedWorkgroupRuntime:
+    """Resolved workgroup configuration and validated supervisor health settings."""
+
+    config: WorkgroupConfig
+    settings: WorkerSettings
+    health_config: ResolvedSupervisorHealthConfig
+    ignored_ambient_metrics_port: int | None
+
+
+def resolve_workgroup_runtime(config: WorkgroupConfig) -> ResolvedWorkgroupRuntime:
+    """Resolve the supervisor settings snapshot and validate ports and token policy.
+
+    Shared by ``taskq workgroup validate`` and ``run_forever`` so both enforce
+    the exact same resolved-env port-collision matrix and fail-closed token
+    policy without binding any listener during validation.
+    """
+    from taskq.settings import WorkerSettings
+
+    _validate_optional_port(
+        config.supervisor.health_port,
+        min_port=0,
+        max_port=65535,
+        where="supervisor.health_port",
+    )
+    for w in config.workers:
+        _validate_optional_port(
+            w.metrics_port,
+            min_port=1,
+            max_port=65535,
+            where=f"worker[{w.name!r}].metrics_port",
+        )
+
+    settings = WorkerSettings.load_with_overrides(
+        {},
+        field_names=_SUPERVISOR_HEALTH_SETTINGS_FIELDS,
+    )
+    health_config = resolve_supervisor_health_config(
+        supervisor_health_port=config.supervisor.health_port,
+        supervisor_health_host=config.supervisor.health_host,
+        worker_metrics_ports={w.name: w.metrics_port for w in config.workers},
+        settings=settings,
+    )
+    return ResolvedWorkgroupRuntime(
+        config=config,
+        settings=settings,
+        health_config=health_config,
+        ignored_ambient_metrics_port=settings.metrics_port,
+    )
+
+
+async def run_forever(config_path: Path) -> None:
+    """Load config, bind health listener, open health pool, and supervise until a signal arrives.
+
+    The lifecycle shell: it resolves the workgroup config and settings snapshot
+    once, constructs the child registry and shutdown event before binding the
+    optional supervisor TCP health listener, opens the optional DB health pool,
+    and releases every acquired resource in deterministic LIFO order on every
+    exit (normal shutdown, health-pool refusal, background failure, startup
+    error, or cancellation). The supervision body itself lives in
     :func:`_supervise`.
 
     Blocks until SIGTERM or SIGINT, then shuts down all children gracefully.
@@ -1383,9 +1568,35 @@ async def run_forever(config_path: Path) -> None:
     disposition would terminate the supervisor and orphan every child.
     Returns normally after shutdown, the CLI caller handles the exit code.
     """
+    # Step 1: Resolve workgroup config and WorkerSettings snapshot once.
     config = load_workgroup_config(config_path)
+    runtime = resolve_workgroup_runtime(config)
     scfg = config.supervisor
+    health_config = runtime.health_config
     wg_instance = new_uuid()
+
+    if runtime.ignored_ambient_metrics_port is not None:
+        logger.warning(
+            "workgroup-metrics-port-ignored",
+            port=runtime.ignored_ambient_metrics_port,
+            note=(
+                "TASKQ_METRICS_PORT from the supervisor environment is ignored and "
+                "never forwarded to workgroup children because multiple workers "
+                "cannot share one Prometheus scrape port. Configure an explicit "
+                "per-worker [[workers]].metrics_port in the workgroup TOML or use "
+                "OTLP push."
+            ),
+        )
+
+    # Step 2: Construct complete child registry and shutdown event BEFORE
+    # binding any TCP health listener so early /ready requests observe
+    # starting workers (503) and /live answers 200 immediately.
+    children: dict[str, _ChildState] = {}
+    for spec in config.workers:
+        state = _ChildState(spec=spec)
+        state.backoff = scfg.backoff_initial
+        children[spec.name] = state
+    shutting_down = asyncio.Event()
 
     logger.info(
         "workgroup.start",
@@ -1394,37 +1605,56 @@ async def run_forever(config_path: Path) -> None:
         worker_count=len(config.workers),
     )
 
-    # ── Open the health-check pool (only when some child is checked) ──
+    # Steps 3-6: Outer AsyncExitStack guarantees LIFO cleanup across all exits:
+    # children drain in _supervise, then health_pool.aclose(), then
+    # health_server.stop() (even if open_supervisor_health_pool calls sys.exit(1)
+    # or _supervise fails/cancels).
     health_workers = [w for w in config.workers if w.health.enabled]
-    health_pool: SupervisorHealthPool | None = None
-    if health_workers:
-        try:
-            health_pool = await open_supervisor_health_pool(
-                health_pg_dsn=scfg.health_pg_dsn,
-                health_pg_schema=scfg.health_pg_schema,
-                health_pg_direct_tls=scfg.health_pg_direct_tls,
-                health_pg_credential_provider=scfg.health_pg_credential_provider,
-                max_size=len(health_workers) + 1,
+    async with contextlib.AsyncExitStack() as stack:
+        # Steps 3-5: Skip both auth enforcement and binding when health_enabled=False;
+        # otherwise bind the TCP listener when resolved health_port is set.
+        if health_config.enabled and health_config.port is not None:
+            if health_config.token is None:
+                logger.warning(
+                    "workgroup-health-no-token",
+                    host=health_config.host,
+                    port=health_config.port,
+                    environment=health_config.environment,
+                    health_require_token=health_config.require_token,
+                    note=(
+                        "workgroup TCP health listener is serving /live and /ready "
+                        "without bearer-token authentication; set TASKQ_HEALTH_TOKEN "
+                        "to require Authorization: Bearer <token>."
+                    ),
+                )
+            health_server = WorkgroupHealthServer(
+                health_config,
+                children=children,
+                shutting_down=shutting_down,
+                socket_path_for=_health_socket_path,
             )
-        except Exception as exc:
-            from taskq.obs._redact_exc import mask_credentials
+            await health_server.start()
+            stack.push_async_callback(health_server.stop)
 
-            safe_err = re.sub(r"Value:\s*'[^']*'", "Value: '***'", mask_credentials(str(exc)))
-            logger.critical("workgroup.health_pool_failed", error=safe_err)
-            sys.exit(1)
+        # Step 6: Open the DB health-check pool (only when some child is checked).
+        health_pool: SupervisorHealthPool | None = None
+        if health_workers:
+            try:
+                health_pool = await open_supervisor_health_pool(
+                    health_pg_dsn=scfg.health_pg_dsn,
+                    health_pg_schema=scfg.health_pg_schema,
+                    health_pg_direct_tls=scfg.health_pg_direct_tls,
+                    health_pg_credential_provider=scfg.health_pg_credential_provider,
+                    max_size=len(health_workers) + 1,
+                )
+            except Exception as exc:
+                from taskq.obs._redact_exc import mask_credentials
 
-    # ── Supervise the children, then release the health pool ──────────
-    #
-    # The release covers the whole body after acquisition, so every exit
-    # lands on it: normal shutdown, a background-task failure, a runtime
-    # error during startup (a loop that cannot install signal handlers, a
-    # platform without them, the readiness event itself), and cancellation
-    # of the supervisor itself. The supervision body stops and reaps its
-    # children on each of those exits; ``aclose`` then holds this release
-    # against cancellation too: the rotation is stopped, the pool is
-    # bounded-closed and the credential provider released in LIFO order on
-    # this loop.
-    try:
+                safe_err = re.sub(r"Value:\s*'[^']*'", "Value: '***'", mask_credentials(str(exc)))
+                logger.critical("workgroup.health_pool_failed", error=safe_err)
+                sys.exit(1)
+            stack.push_async_callback(health_pool.aclose)
+
         if health_pool is not None:
             logger.info(
                 "workgroup.health_pool_ready",
@@ -1432,10 +1662,13 @@ async def run_forever(config_path: Path) -> None:
                 workers=[w.name for w in health_workers],
                 provider_backed=health_pool.provider_backed,
             )
-        await _supervise(config, wg_instance=wg_instance, health_pool=health_pool)
-    finally:
-        if health_pool is not None:
-            await health_pool.aclose()
+        await _supervise(
+            config,
+            wg_instance=wg_instance,
+            health_pool=health_pool,
+            children=children,
+            shutting_down=shutting_down,
+        )
 
     logger.info("workgroup-shutdown-complete")
 
@@ -1445,23 +1678,28 @@ async def _supervise(
     *,
     wg_instance: UUID,
     health_pool: SupervisorHealthPool | None,
+    children: dict[str, _ChildState] | None = None,
+    shutting_down: asyncio.Event | None = None,
 ) -> None:
     """Run the children, then stop and reap them on every exit.
 
     Split from :func:`run_forever` so the supervisor's acquired resources (the
-    health pool and its provider) are released by one ``finally`` around the
-    whole body, rather than by a tail that only the exits reaching the serving
-    loop pass through. The caller logs completion once that release is done.
+    TCP health listener, the health pool, and its provider) are released in
+    LIFO order around the whole body, rather than by a tail that only the exits
+    reaching the serving loop pass through. The caller logs completion once
+    that release is done.
     """
     scfg = config.supervisor
-    # ── Build child state machines ────────────────────────────────────
-    children: dict[str, _ChildState] = {}
-    for spec in config.workers:
-        state = _ChildState(spec=spec)
-        state.backoff = scfg.backoff_initial
-        children[spec.name] = state
+    # ── Build child state machines if not pre-constructed by run_forever ──
+    if children is None:
+        children = {}
+        for spec in config.workers:
+            state = _ChildState(spec=spec)
+            state.backoff = scfg.backoff_initial
+            children[spec.name] = state
 
-    shutting_down = asyncio.Event()
+    if shutting_down is None:
+        shutting_down = asyncio.Event()
     # Strong refs to the in-flight SIGHUP forward tasks (asyncio only holds
     # weak refs): a dropped task can be garbage-collected mid-flight.
     _sighup_tasks: set[asyncio.Task[None]] = set()

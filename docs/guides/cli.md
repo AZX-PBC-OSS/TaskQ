@@ -253,6 +253,9 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--worker-label` | `str` | `None` | `TASKQ_WORKER_LABEL` | Human-readable label stored in the workers table |
 | `--workgroup-instance` | `str` | `None` | `TASKQ_WORKGROUP_INSTANCE` | UUIDv7 identifying the workgroup orchestrator that launched this worker |
 | `--health-socket-path` | `str` | `None` | `TASKQ_HEALTH_SOCKET_PATH` | Unix socket path for the health server (use unique paths when running multiple workers) |
+| `--no-health-tcp` | `bool` | `False` | `TASKQ_HEALTH_PORT` | Disable the worker's TCP health listener (applied post-load; overrides env and `.env`) |
+| `--no-metrics-tcp` | `bool` | `False` | `TASKQ_METRICS_PORT` | Disable the worker's Prometheus TCP scrape listener (applied post-load; overrides env and `.env`; mutually exclusive with `--metrics-port`) |
+| `--metrics-port` | `int` | `None` | `TASKQ_METRICS_PORT` | TCP port (`1-65535`) for the worker's Prometheus scrape listener (applied post-load; overrides env and `.env`; mutually exclusive with `--no-metrics-tcp`) |
 | `--force-update-actor-config` | `bool` | `False` | `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | Overwrite metadata-drifted actor-config rows at startup (queue and capacity are never boot-rewritten) |
 | `--until-idle` | `bool` | `False` | n/a | Run until all subscribed queues are drained, then exit. Exit 0 if all jobs succeeded, 3 if any failed, 4 if idle-max-runtime was exceeded. Incompatible with cron-driven workloads. |
 | `--idle-settle-window` | `float` | `None` | `TASKQ_IDLE_SETTLE_WINDOW` | Seconds to wait after queues appear empty before declaring drained. Default 2.0. Only used with `--until-idle`. |

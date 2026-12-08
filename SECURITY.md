@@ -29,22 +29,32 @@ gate requiring the tagged commit's `ci.yaml` run to be green.
 
 ## Network listeners
 
-TaskQ's worker-side health transports are unauthenticated by design and are
-meant for the pod network: the health Unix socket
+Standalone and workgroup-child worker health transports are unauthenticated by
+design and are meant for the pod network: the worker health Unix socket
 (`TASKQ_HEALTH_SOCKET_PATH` — the field fallback is `/tmp/taskq_health.sock`,
 while a worker booted with no explicit path binds the per-process default
-`/tmp/taskq_health_<pid>.sock` — plus the
-optional TCP listener `TASKQ_HEALTH_PORT`) serves three process gauges, and
-the worker's Prometheus scrape (`TASKQ_METRICS_PORT` with the
+`/tmp/taskq_health_<pid>.sock` — plus a standalone `taskq worker`'s optional
+TCP listener `TASKQ_HEALTH_PORT`) serves three process gauges, and each
+worker's Prometheus scrape (`TASKQ_METRICS_PORT` on a standalone worker, or
+explicit per-worker `[[workers]].metrics_port` in a workgroup, with the
 `[prometheus]` extra) serves metric series naming actors, queues, and
 exception classes. Neither carries payloads or credentials, but neither
 authenticates its clients: bind them to a loopback or pod-network interface
 and do not expose them to untrusted networks.
 
-The admin UI's health and metrics endpoints are a different surface: they are
-served through the FastAPI application and are token-gated — in a non-dev
-environment the server refuses to boot unless `TASKQ_HEALTH_TOKEN` is set
-(or `TASKQ_HEALTH_REQUIRE_TOKEN=false` explicitly opts out).
+Two surfaces **are** token-gated by `TASKQ_HEALTH_TOKEN`:
+
+- The **admin UI** (`taskq ui serve`) health and metrics routes, served through
+  FastAPI.
+- The **workgroup supervisor's aggregate TCP health listener**
+  (`[supervisor].health_port` or `TASKQ_HEALTH_PORT` under
+  `taskq workgroup start`), serving aggregate `GET`/`HEAD` `/live` and `/ready`
+  across all managed children (workgroup children themselves never bind TCP
+  health listeners).
+
+In a non-dev environment both surfaces fail closed at startup unless
+`TASKQ_HEALTH_TOKEN` is set (or `TASKQ_HEALTH_REQUIRE_TOKEN=false` explicitly
+opts out, emitting a startup warning).
 
 ## Disclosure
 

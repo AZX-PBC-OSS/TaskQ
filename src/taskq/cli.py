@@ -605,6 +605,26 @@ def worker(
         help="Unix socket path for the health server. Overrides TASKQ_HEALTH_SOCKET_PATH. "
         "Use unique paths when running multiple workers on the same host.",
     ),
+    no_health_tcp: bool = typer.Option(
+        False,
+        "--no-health-tcp",
+        help="Disable the worker's TCP health listener (clears health_port after loading "
+        "settings). Overrides TASKQ_HEALTH_PORT and .env files.",
+    ),
+    no_metrics_tcp: bool = typer.Option(
+        False,
+        "--no-metrics-tcp",
+        help="Disable the worker's standalone Prometheus TCP scrape listener (clears "
+        "metrics_port after loading settings). Overrides TASKQ_METRICS_PORT and .env "
+        "files. Mutually exclusive with --metrics-port.",
+    ),
+    metrics_port: int | None = typer.Option(
+        None,
+        "--metrics-port",
+        help="TCP port (1-65535) for the worker's standalone Prometheus scrape listener "
+        "(applied after loading settings). Overrides TASKQ_METRICS_PORT and .env files. "
+        "Mutually exclusive with --no-metrics-tcp.",
+    ),
     until_idle: bool = typer.Option(
         False,
         "--until-idle",
@@ -653,6 +673,16 @@ def worker(
     ),
 ) -> None:
     """Start a TaskQ worker consuming from the given actor registry."""
+    if no_metrics_tcp and metrics_port is not None:
+        typer.echo("--metrics-port and --no-metrics-tcp are mutually exclusive", err=True)
+        raise typer.Exit(code=1)
+    if metrics_port is not None and not (1 <= metrics_port <= 65535):
+        typer.echo(
+            f"--metrics-port must be between 1 and 65535, got {metrics_port}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
     registry = _load_actor_registry(actors)
 
     cli_overrides: dict[str, str] = {}
@@ -697,6 +727,15 @@ def worker(
         # as the static shared path (that operator asked for the shared
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
+    # Applied after WorkerSettings.load() (and before configure_exporters /
+    # worker bootstrap) so neither inherited env vars, .env files, nor
+    # DOTENV_OVERRIDE=true can re-enable a colliding child TCP listener.
+    if no_health_tcp:
+        settings.health_port = None
+    if no_metrics_tcp:
+        settings.metrics_port = None
+    elif metrics_port is not None:
+        settings.metrics_port = metrics_port
     connections, pg_provider, redis_provider = _credential_connections(
         settings,
         resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),
@@ -2552,8 +2591,8 @@ def _ui_serve(
                 prefix="/jobs/health",
                 tags=["health"],
                 dependencies=health_deps,
-                # F6: the monitors' HEAD checks against the health
-                # endpoints must not 405.
+                # Ensure monitors' HEAD checks against the health endpoints
+                # answer 200/503 rather than 405 Method Not Allowed.
                 route_class=HeadForGetRoute,
             )
 
@@ -2869,9 +2908,17 @@ def workgroup_start(
         typer.echo(f"config file not found: {config}", err=True)
         raise typer.Exit(code=1)
 
+    import tomllib
+
+    from dotenvmodel import DotEnvModelError
+
     from taskq.worker.workgroup import run_forever
 
-    asyncio.run(run_forever(config))
+    try:
+        asyncio.run(run_forever(config))
+    except (ValueError, RuntimeError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
+        typer.echo(f"workgroup failed to start: {e}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 @workgroup_app.command("validate")
@@ -2888,11 +2935,14 @@ def workgroup_validate(
 
     import tomllib
 
-    from taskq.worker.workgroup import load_workgroup_config
+    from dotenvmodel import DotEnvModelError
+
+    from taskq.worker.workgroup import load_workgroup_config, resolve_workgroup_runtime
 
     try:
         cfg = load_workgroup_config(config)
-    except (ValueError, tomllib.TOMLDecodeError) as e:
+        resolve_workgroup_runtime(cfg)
+    except (ValueError, RuntimeError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
     except OSError as e:
@@ -2911,9 +2961,10 @@ def workgroup_validate(
     typer.echo(f"config OK, {len(cfg.workers)} worker(s), actors={cfg.actors!r}")
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
+        metrics = f" metrics_port={w.metrics_port}" if w.metrics_port is not None else ""
         typer.echo(
             f"  {w.name}: queues={w.queues} "
-            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}"
+            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}{metrics}"
         )
 
 

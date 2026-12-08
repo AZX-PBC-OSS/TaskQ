@@ -1,0 +1,1463 @@
+"""Workgroup supervisor aggregate TCP health, Unix-socket probing, and child port isolation."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import socket
+import sys
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, patch
+from uuid import UUID
+
+import pytest
+import structlog.testing
+
+from taskq._ids import new_uuid
+from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
+from taskq.worker._watchdog import LoopLiveness
+from taskq.worker._workgroup_health import (
+    ResolvedSupervisorHealthConfig,
+    WorkgroupHealthServer,
+    resolve_supervisor_health_config,
+)
+from taskq.worker.health import (
+    HealthServer,
+    HealthTcpBindError,
+    UnixHealthProbeResult,
+    probe_unix_health_socket,
+)
+from taskq.worker.shutdown import ShutdownPhase
+from taskq.worker.workgroup import (
+    SupervisorConfig,
+    WorkerHealthConfig,
+    WorkerSpec,
+    WorkgroupConfig,
+    _ChildState,
+    _handle_child_exit,
+    _health_socket_path,
+    _spawn_child,
+    run_forever,
+)
+
+_SOCK_PREFIX = f"/tmp/tqwgh-{os.getpid()}-"  # noqa: S108  # Why: AF_UNIX sun_path budget requires a short prefix under /tmp.
+_sock_seq = 0
+
+
+def _next_sock_path() -> str:
+    global _sock_seq
+    _sock_seq += 1
+    return f"{_SOCK_PREFIX}{_sock_seq}.sock"
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ipv6_loopback_available() -> bool:
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            return True
+    except OSError:
+        return False
+
+
+async def _raw_tcp_exchange(
+    host: str,
+    port: int,
+    raw_request: bytes,
+    *,
+    read_timeout: float = 5.0,
+) -> bytes:
+    reader, writer = await asyncio.open_connection(host, port)
+    try:
+        writer.write(raw_request)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(-1), timeout=read_timeout)
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+
+def _parse_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    assert sep == b"\r\n\r\n", f"missing header terminator in {raw!r}"
+    lines = head.split(b"\r\n")
+    status_parts = lines[0].decode("ascii").split(" ", 2)
+    status_code = int(status_parts[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        name, _, val = line.decode("ascii").partition(":")
+        headers[name.strip().lower()] = val.strip()
+    return status_code, headers, body
+
+
+async def _http_request(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: tuple[tuple[str, str], ...] = (),
+) -> tuple[int, dict[str, str], bytes]:
+    header_lines = [f"{method} {path} HTTP/1.1", "Host: localhost"]
+    for name, val in headers:
+        header_lines.append(f"{name}: {val}")
+    raw = ("\r\n".join(header_lines) + "\r\n\r\n").encode("latin-1")
+    resp = await _raw_tcp_exchange(host, port, raw)
+    return _parse_http_response(resp)
+
+
+class _FakeStreamReader:
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        raise asyncio.IncompleteReadError(b"", None)
+
+
+class _FakeProcess:
+    def __init__(self, returncode: int | None = None, pid: int = 20001) -> None:
+        self._returncode = returncode
+        self.pid = pid
+        self.stdout = _FakeStreamReader()
+        self.stderr = _FakeStreamReader()
+        self.signals: list[int] = []
+        self._exited = asyncio.Event()
+        if returncode is not None:
+            self._exited.set()
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    def set_returncode(self, code: int) -> None:
+        self._returncode = code
+        self._exited.set()
+
+    def send_signal(self, sig: int) -> None:
+        self.signals.append(sig)
+        if sig == signal.SIGTERM:
+            self.set_returncode(0)
+
+    def terminate(self) -> None:
+        self.set_returncode(0)
+
+    def kill(self) -> None:
+        self.set_returncode(-9)
+
+    async def wait(self) -> int:
+        await self._exited.wait()
+        assert self._returncode is not None
+        return self._returncode
+
+
+def _as_process(proc: _FakeProcess) -> asyncio.subprocess.Process:
+    return cast("asyncio.subprocess.Process", proc)
+
+
+def _make_child(
+    name: str,
+    *,
+    process: _FakeProcess | None = None,
+    spawned_at: float = 0.0,
+    gave_up: bool = False,
+) -> _ChildState:
+    state = _ChildState(spec=WorkerSpec(name=name, queues=["default"]))
+    if process is not None:
+        state.process = _as_process(process)
+        state.spawned_at = spawned_at if spawned_at > 0.0 else 1.0
+    else:
+        state.spawned_at = spawned_at
+    state.gave_up = gave_up
+    return state
+
+
+def _make_worker_deps(sock_path: str, *, pg_error: BaseException | None = None) -> SimpleNamespace:
+    class _Conn:
+        async def execute(self, query: str, *args: object) -> str:
+            return "SELECT 1"
+
+    class _Acquire:
+        async def __aenter__(self) -> _Conn:
+            if pg_error is not None:
+                raise pg_error
+            return _Conn()
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    class _Pool:
+        def acquire(self, timeout: float = 30.0) -> _Acquire:
+            return _Acquire()
+
+    settings = SimpleNamespace(
+        health_pg_ping_timeout=0.2,
+        max_heartbeat_failures=3,
+        redis_url=None,
+        health_socket_path=sock_path,
+        health_tasks_enabled=False,
+        health_host="127.0.0.1",
+        health_port=None,
+        health_request_timeout=2.0,
+        health_max_header_bytes=16 * 1024,
+        health_readiness_check_timeout=5.0,
+        sweep_interval=30.0,
+        event_writer_batch_size=100,
+    )
+    return SimpleNamespace(
+        shutdown_phase=ShutdownPhase.NONE,
+        dispatcher_pool=_Pool(),
+        slot_pool=None,
+        settings=settings,
+        is_leader=SimpleNamespace(is_set=lambda: False),
+        active_jobs=SimpleNamespace(count=lambda: 0),
+        heartbeat_failures=0,
+        redis_client=None,
+        liveness=LoopLiveness(),
+        shutdown_started_at=None,
+    )
+
+
+@contextlib.asynccontextmanager
+async def _raw_unix_responder(
+    response: bytes | None,
+    *,
+    delay_event: asyncio.Event | None = None,
+    hold_open: bool = False,
+) -> AsyncGenerator[str]:
+    sock_path = _next_sock_path()
+    stop_event = asyncio.Event()
+
+    async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            with contextlib.suppress(TimeoutError, OSError):
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            if delay_event is not None:
+                wait_delay = asyncio.create_task(delay_event.wait())
+                wait_stop = asyncio.create_task(stop_event.wait())
+                try:
+                    await asyncio.wait(
+                        (wait_delay, wait_stop),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for t in (wait_delay, wait_stop):
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await t
+            if stop_event.is_set():
+                return
+            if response is not None:
+                writer.write(response)
+                await writer.drain()
+            if hold_open:
+                await stop_event.wait()
+        except (asyncio.CancelledError, OSError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(_handler, path=sock_path)
+    try:
+        yield sock_path
+    finally:
+        stop_event.set()
+        server.close()
+        await server.wait_closed()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock_path)
+
+
+# ── 1. Transport-level Unix-socket HTTP probe helper ──────────────────────
+
+
+async def test_unix_probe_reads_real_health_server_ready_and_unready() -> None:
+    """probe_unix_health_socket classifies real HealthServer 200 and 503 responses."""
+    ready_sock = _next_sock_path()
+    unready_sock = _next_sock_path()
+    ready_server = HealthServer()
+    unready_server = HealthServer()
+    await ready_server.start(_make_worker_deps(ready_sock))  # type: ignore[arg-type]
+    await unready_server.start(_make_worker_deps(unready_sock, pg_error=OSError("db down")))  # type: ignore[arg-type]
+    try:
+        res_ok = await probe_unix_health_socket(ready_sock)
+        res_fail = await probe_unix_health_socket(unready_sock)
+    finally:
+        await ready_server.stop()
+        await unready_server.stop()
+
+    assert res_ok == UnixHealthProbeResult(outcome="ready", status_code=200)
+    assert res_fail == UnixHealthProbeResult(outcome="not_ready", status_code=503)
+
+
+async def test_unix_probe_missing_socket_returns_unreachable_without_creating_file() -> None:
+    missing = _next_sock_path()
+    result = await probe_unix_health_socket(missing)
+    assert result == UnixHealthProbeResult(outcome="socket_unreachable", status_code=None)
+    assert not Path(missing).exists()  # noqa: ASYNC240
+
+
+async def test_unix_probe_timeout_and_never_unlinks_socket() -> None:
+    never = asyncio.Event()
+    async with _raw_unix_responder(
+        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", delay_event=never
+    ) as sock:
+        result = await probe_unix_health_socket(sock, request_timeout=0.05)
+        assert result == UnixHealthProbeResult(outcome="probe_timeout", status_code=None)
+        assert Path(sock).exists()  # noqa: ASYNC240
+
+
+async def test_unix_probe_cancellation_propagates_and_preserves_socket() -> None:
+    gate = asyncio.Event()
+    async with _raw_unix_responder(
+        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", delay_event=gate
+    ) as sock:
+        task = asyncio.create_task(probe_unix_health_socket(sock, request_timeout=5.0))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert Path(sock).exists()  # noqa: ASYNC240
+
+
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        pytest.param(b"HTTP/1.0 200", id="truncated-status-line"),
+        pytest.param(
+            b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n", id="missing-header-end"
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{"ready":',
+            id="truncated-body-shorter-than-content-length",
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nMalformedHeader\r\n\r\n{"ready":true}',
+            id="header-without-colon",
+        ),
+        pytest.param(
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            id="chunked-transfer-encoding",
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{"ready":tru',
+            id="truncated-json-without-content-length",
+        ),
+        pytest.param(b"NOT_HTTP_AT_ALL\r\n\r\n", id="non-http-garbage"),
+    ],
+)
+async def test_unix_probe_rejects_malformed_or_truncated_200_as_invalid_response(
+    raw_response: bytes,
+) -> None:
+    """Truncated or malformed 200 responses must never be classified as ready."""
+    async with _raw_unix_responder(raw_response) as sock:
+        result = await probe_unix_health_socket(sock, request_timeout=2.0)
+    assert result.outcome == "invalid_response"
+
+
+async def test_unix_probe_rejects_oversized_response() -> None:
+    big_body = b"x" * 2048
+    resp = f"HTTP/1.0 200 OK\r\nContent-Length: {len(big_body)}\r\n\r\n".encode("ascii") + big_body
+    async with _raw_unix_responder(resp) as sock:
+        result = await probe_unix_health_socket(sock, max_response_bytes=512)
+    assert result.outcome == "invalid_response"
+
+
+# ── 2. Supervisor HTTP contract & aggregate truth table ──────────────────
+
+
+async def test_supervisor_http_get_head_contract_ephemeral_port_and_404_routes() -> None:
+    """GET and HEAD /live & /ready match Content-Length; HEAD has empty body; /tasks and /metrics 404."""
+    child = _make_child("api", process=_FakeProcess())
+    shutting_down = asyncio.Event()
+    sock_path = _health_socket_path("api", child.instance_id)
+
+    async def always_ready(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        assert socket_path == sock_path
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token=None,
+        require_token=False,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=shutting_down,
+        socket_path_for=_health_socket_path,
+        probe_fn=always_ready,
+    )
+    with structlog.testing.capture_logs() as logs:
+        await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None and port > 0
+        started_events = [
+            e for e in logs if e.get("event") == "workgroup-health-http-server-started"
+        ]
+        assert len(started_events) == 1
+        assert started_events[0]["host"] == "127.0.0.1"
+        assert started_events[0]["bound_port"] == port
+
+        for endpoint in ("/live", "/ready"):
+            get_status, get_headers, get_body = await _http_request("127.0.0.1", port, endpoint)
+            head_status, head_headers, head_body = await _http_request(
+                "127.0.0.1", port, endpoint, method="HEAD"
+            )
+            assert get_status == 200
+            assert head_status == 200
+            assert head_body == b""
+            assert head_headers["content-length"] == str(len(get_body))
+            assert get_headers["content-length"] == str(len(get_body))
+
+        for forbidden_path in ("/tasks", "/metrics", "/unknown"):
+            status, _, _ = await _http_request("127.0.0.1", port, forbidden_path)
+            assert status == 404
+
+        post_status, _, _ = await _http_request("127.0.0.1", port, "/live", method="POST")
+        assert post_status == 404
+    finally:
+        await server.stop()
+
+
+async def test_supervisor_http_listener_supports_ipv6_loopback() -> None:
+    """When IPv6 loopback is supported on the host, binding ::1 with port 0 serves probes."""
+    if not _ipv6_loopback_available():
+        pytest.skip("IPv6 loopback (::1) is unavailable on this host")
+
+    child = _make_child("api", process=_FakeProcess())
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="::1",
+        port=0,
+        token=None,
+        require_token=False,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=AsyncMock(return_value=UnixHealthProbeResult(outcome="ready", status_code=200)),
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None and port > 0
+        status, _, body = await _http_request("::1", port, "/live")
+        assert status == 200
+        assert json.loads(body) == {"status": "ok"}
+    finally:
+        await server.stop()
+
+
+async def test_supervisor_aggregate_truth_table() -> None:
+    """Verify starting, all-ready, per-child failure reasons, gave_up, all-gave-up, and shutdown."""
+    alpha = _make_child("alpha")  # pre-spawn: process=None, spawned_at=0.0 -> starting
+    beta = _make_child("beta")
+    shutting_down = asyncio.Event()
+    outcomes: dict[str, UnixHealthProbeResult] = {}
+    probe_calls = 0
+
+    async def stub_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal probe_calls
+        probe_calls += 1
+        for name, st in (("alpha", alpha), ("beta", beta)):
+            if socket_path == _health_socket_path(name, st.instance_id):
+                return outcomes[name]
+        return UnixHealthProbeResult(outcome="socket_unreachable")
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"alpha": alpha, "beta": beta},
+        shutting_down=shutting_down,
+        socket_path_for=_health_socket_path,
+        probe_fn=stub_probe,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+
+        # 1. Initial starting state before spawn: /live 200, /ready 503 with starting
+        live_status, _, live_body = await _http_request("127.0.0.1", port, "/live")
+        assert live_status == 200
+        assert json.loads(live_body) == {"status": "ok"}
+
+        ready_status, _, ready_body = await _http_request("127.0.0.1", port, "/ready")
+        assert ready_status == 503
+        payload = json.loads(ready_body)
+        assert payload["ready"] is False
+        assert payload["workers"]["alpha"] == {"ready": False, "reason": "starting"}
+        assert payload["workers"]["beta"] == {"ready": False, "reason": "starting"}
+
+        # 2. All children spawned and ready -> /ready 200
+        alpha.process = _as_process(_FakeProcess(pid=101))
+        alpha.spawned_at = 1.0
+        beta.process = _as_process(_FakeProcess(pid=102))
+        beta.spawned_at = 1.0
+        outcomes["alpha"] = UnixHealthProbeResult(outcome="ready", status_code=200)
+        outcomes["beta"] = UnixHealthProbeResult(outcome="ready", status_code=200)
+
+        ready_status, _, ready_body = await _http_request("127.0.0.1", port, "/ready")
+        assert ready_status == 200
+        payload = json.loads(ready_body)
+        assert payload["ready"] is True
+        assert payload["workers"] == {"alpha": {"ready": True}, "beta": {"ready": True}}
+
+        # 3. Single child failure modes
+        for outcome_name in (
+            "not_ready",
+            "socket_unreachable",
+            "probe_timeout",
+            "invalid_response",
+        ):
+            outcomes["beta"] = UnixHealthProbeResult(outcome=outcome_name)
+            status, _, body = await _http_request("127.0.0.1", port, "/ready")
+            assert status == 503
+            payload = json.loads(body)
+            assert payload["ready"] is False
+            assert payload["workers"]["alpha"] == {"ready": True}
+            assert payload["workers"]["beta"] == {"ready": False, "reason": outcome_name}
+
+        # 4. One child gave_up: /ready 503 (permanently_failed), /live STILL 200
+        beta.gave_up = True
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        assert json.loads(body)["workers"]["beta"] == {
+            "ready": False,
+            "reason": "permanently_failed",
+        }
+        live_status, _, _ = await _http_request("127.0.0.1", port, "/live")
+        assert live_status == 200
+
+        # 5. All children gave_up: /live 503 {"status": "unhealthy"}
+        alpha.gave_up = True
+        live_status, _, live_body = await _http_request("127.0.0.1", port, "/live")
+        assert live_status == 503
+        assert json.loads(live_body) == {"status": "unhealthy"}
+
+        # 6. Shutdown: reset gave_up so /live stays 200 during drain, /ready returns 503
+        #    immediately with shutting_down without invoking any child probes.
+        alpha.gave_up = False
+        beta.gave_up = False
+        probes_before_shutdown = probe_calls
+        shutting_down.set()
+
+        live_status, _, live_body = await _http_request("127.0.0.1", port, "/live")
+        assert live_status == 200
+        assert json.loads(live_body) == {"status": "ok"}
+
+        ready_status, _, ready_body = await _http_request("127.0.0.1", port, "/ready")
+        assert ready_status == 503
+        payload = json.loads(ready_body)
+        assert payload["status"] == "shutting_down"
+        assert payload["workers"]["alpha"] == {"ready": False, "reason": "shutting_down"}
+        assert payload["workers"]["beta"] == {"ready": False, "reason": "shutting_down"}
+        assert probe_calls == probes_before_shutdown
+    finally:
+        await server.stop()
+
+
+# ── 3. Five-point post-probe generation & liveness revalidation ──────────
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_reason"),
+    [
+        pytest.param("handle_child_exit", "restarting", id="cleared-process-same-instance-id"),
+        pytest.param("respawn_new_generation", "restarting", id="replaced-generation"),
+        pytest.param("process_exited_unreaped", "restarting", id="exited-returncode-non-none"),
+        pytest.param("gave_up", "permanently_failed", id="child-gave-up"),
+        pytest.param("shutting_down", "shutting_down", id="supervisor-shutting-down"),
+    ],
+)
+async def test_delayed_old_generation_200_never_marks_replacement_ready(
+    mutation: str,
+    expected_reason: str,
+) -> None:
+    """A delayed 200 from an earlier child state must fail post-probe revalidation."""
+    old_proc = _FakeProcess(returncode=None, pid=301)
+    child = _make_child("api", process=old_proc)
+    shutting_down = asyncio.Event()
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def delayed_200(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        probe_started.set()
+        await release_probe.wait()
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=shutting_down,
+        socket_path_for=_health_socket_path,
+        probe_fn=delayed_200,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+
+        req_task = asyncio.create_task(_http_request("127.0.0.1", port, "/ready"))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+        if mutation == "handle_child_exit":
+            old_proc.set_returncode(1)
+            await _handle_child_exit(
+                child,
+                "myapp.actors:registry",
+                new_uuid(),
+                SupervisorConfig(),
+                shutting_down,
+            )
+            assert child.process is None
+        elif mutation == "respawn_new_generation":
+            child.instance_id = new_uuid()
+            child.process = _as_process(_FakeProcess(returncode=None, pid=302))
+        elif mutation == "process_exited_unreaped":
+            old_proc.set_returncode(1)
+        elif mutation == "gave_up":
+            child.gave_up = True
+        elif mutation == "shutting_down":
+            shutting_down.set()
+
+        release_probe.set()
+        status, _, body = await asyncio.wait_for(req_task, timeout=2.0)
+        assert status == 503
+        payload = json.loads(body)
+        assert payload["ready"] is False
+        assert payload["workers"]["api"] == {"ready": False, "reason": expected_reason}
+    finally:
+        await server.stop()
+
+
+# ── 4. Single-flight coalescing, shield isolation, deadlines, & fan-out ──
+
+
+async def test_concurrent_ready_requests_coalesce_and_never_reuse_completed_task() -> None:
+    """10 concurrent /ready requests probe each child once; the next request runs a fresh probe."""
+    children = {
+        "alpha": _make_child("alpha", process=_FakeProcess(pid=401)),
+        "beta": _make_child("beta", process=_FakeProcess(pid=402)),
+    }
+    probe_counts: dict[str, int] = {"alpha": 0, "beta": 0}
+    both_started = asyncio.Event()
+    release_first_wave = asyncio.Event()
+
+    async def gated_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        for name, st in children.items():
+            if socket_path == _health_socket_path(name, st.instance_id):
+                probe_counts[name] += 1
+                if probe_counts["alpha"] >= 1 and probe_counts["beta"] >= 1:
+                    both_started.set()
+                if probe_counts[name] == 1:
+                    await release_first_wave.wait()
+                return UnixHealthProbeResult(outcome="ready", status_code=200)
+        return UnixHealthProbeResult(outcome="socket_unreachable")
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=gated_probe,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+
+        wave = [asyncio.create_task(_http_request("127.0.0.1", port, "/ready")) for _ in range(10)]
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        # Allow all 10 concurrent TCP connections to join the single in-flight probe.
+        await asyncio.sleep(0.05)
+        release_first_wave.set()
+
+        responses = await asyncio.gather(*wave)
+        assert all(status == 200 for status, _, _ in responses)
+        assert probe_counts == {"alpha": 1, "beta": 1}
+
+        # Subsequent sequential request MUST NOT reuse the completed task.
+        status2, _, _ = await _http_request("127.0.0.1", port, "/ready")
+        assert status2 == 200
+        assert probe_counts == {"alpha": 2, "beta": 2}
+    finally:
+        await server.stop()
+
+
+async def test_waiter_cancellation_does_not_cancel_shared_probe_for_siblings() -> None:
+    """Cancelling one waiter's shield does not abort the shared probe for sibling waiters."""
+    child = _make_child("alpha", process=_FakeProcess(pid=410))
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    was_cancelled = False
+
+    async def shielded_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal was_cancelled
+        probe_started.set()
+        try:
+            await release_probe.wait()
+        except asyncio.CancelledError:
+            was_cancelled = True
+            raise
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"alpha": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=shielded_probe,
+    )
+
+    waiter_one = asyncio.create_task(server._evaluate_ready())  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+    waiter_two = asyncio.create_task(server._evaluate_ready())  # pyright: ignore[reportPrivateUsage]
+    await asyncio.sleep(0.01)
+
+    waiter_one.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_one
+
+    release_probe.set()
+    snapshot = await asyncio.wait_for(waiter_two, timeout=2.0)
+    assert was_cancelled is False
+    assert snapshot.ready is True
+    await server.stop()
+
+
+async def test_stop_cancels_and_reaps_active_shared_ready_probe_task() -> None:
+    """stop() cancels and reaps an in-flight aggregate readiness probe without leaking tasks."""
+    child = _make_child("alpha", process=_FakeProcess(pid=411))
+    probe_started = asyncio.Event()
+    probe_cancelled = asyncio.Event()
+
+    async def hanging_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        probe_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            probe_cancelled.set()
+            raise
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"alpha": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=hanging_probe,
+        probe_deadline_secs=10.0,
+        per_child_timeout_secs=10.0,
+    )
+    await server.start()
+    port = server.bound_port
+    assert port is not None
+
+    req_task = asyncio.create_task(_http_request("127.0.0.1", port, "/ready"))
+    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+    await server.stop()
+    assert probe_cancelled.is_set()
+    assert server._inflight_ready_task is None  # pyright: ignore[reportPrivateUsage]
+    # The client task settles cleanly (connection closed by server teardown).
+    with contextlib.suppress(AssertionError, ConnectionError, OSError, asyncio.CancelledError):
+        await asyncio.wait_for(req_task, timeout=2.0)
+
+
+async def test_probe_deadline_and_bounded_fanout_isolate_slow_child() -> None:
+    """Overall deadline bounds a hanging child while healthy siblings still complete within the fan-out cap."""
+    children = {f"w{i}": _make_child(f"w{i}", process=_FakeProcess(pid=500 + i)) for i in range(6)}
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def bounded_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            if socket_path == _health_socket_path("w5", children["w5"].instance_id):
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.02)
+            return UnixHealthProbeResult(outcome="ready", status_code=200)
+        finally:
+            in_flight -= 1
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=bounded_probe,
+        probe_deadline_secs=0.25,
+        per_child_timeout_secs=0.15,
+        max_concurrent_probes=2,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        status, _, body = await _http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        payload = json.loads(body)
+        assert payload["workers"]["w5"] == {"ready": False, "reason": "probe_timeout"}
+        assert payload["workers"]["w0"] == {"ready": True}
+        assert peak_in_flight <= 2
+    finally:
+        await server.stop()
+
+
+# ── 5. Security: bearer auth, malformed/duplicate headers, no token logs ─
+
+
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        pytest.param(b"", id="missing-authorization"),
+        pytest.param(b"Authorization: Bearer wrong-token\r\n", id="wrong-token"),
+        pytest.param(b"Authorization: Bearer \r\n", id="empty-token"),
+        pytest.param(b"Authorization: Basic dXNlcjpwYXNz\r\n", id="basic-scheme"),
+        pytest.param(b"Authorization: Bearer s3cr3t extra\r\n", id="trailing-extra-token"),
+        pytest.param(b"Authorization: Bearer s3cr3t\xff\r\n", id="non-ascii-token"),
+        pytest.param(
+            b"Authorization: Bearer s3cr3t\r\nAuthorization: Bearer s3cr3t\r\n",
+            id="duplicate-authorization-both-valid",
+        ),
+        pytest.param(
+            b"Authorization: Bearer wrong\r\nAuthorization: Bearer s3cr3t\r\n",
+            id="duplicate-authorization-mixed",
+        ),
+        pytest.param(b"Authorization : Bearer s3cr3t\r\n", id="space-before-colon"),
+        pytest.param(b"Authorization: Bearer\r\n s3cr3t\r\n", id="obs-fold-continuation"),
+    ],
+)
+async def test_bearer_auth_rejects_invalid_headers_with_generic_401_on_get_and_head(
+    raw_headers: bytes,
+) -> None:
+    """Missing, wrong, duplicate, or malformed Authorization headers get generic 401 + WWW-Authenticate."""
+    secret = "s3cr3t"
+    child = _make_child("api", process=_FakeProcess(pid=601))
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=secret, require_token=True
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=AsyncMock(return_value=UnixHealthProbeResult(outcome="ready", status_code=200)),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await server.start()
+        try:
+            port = server.bound_port
+            assert port is not None
+            for endpoint in ("/live", "/ready"):
+                get_raw = await _raw_tcp_exchange(
+                    "127.0.0.1",
+                    port,
+                    f"GET {endpoint} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii")
+                    + raw_headers
+                    + b"\r\n",
+                )
+                get_status, get_hdrs, get_body = _parse_http_response(get_raw)
+                assert get_status == 401
+                assert get_hdrs.get("www-authenticate") == "Bearer"
+                assert json.loads(get_body) == {"error": "unauthorized"}
+
+                head_raw = await _raw_tcp_exchange(
+                    "127.0.0.1",
+                    port,
+                    f"HEAD {endpoint} HTTP/1.1\r\nHost: localhost\r\n".encode("ascii")
+                    + raw_headers
+                    + b"\r\n",
+                )
+                head_status, head_hdrs, head_body = _parse_http_response(head_raw)
+                assert head_status == 401
+                assert head_hdrs.get("www-authenticate") == "Bearer"
+                assert head_body == b""
+                assert head_hdrs["content-length"] == str(len(get_body))
+        finally:
+            await server.stop()
+
+    assert secret not in repr(cfg)
+    for event in logs:
+        assert secret not in repr(event), f"token leaked into log event: {event!r}"
+
+
+async def test_bearer_auth_accepts_case_insensitive_header_and_scheme_without_logging_token() -> (
+    None
+):
+    secret = "supervisor-secret-token-42"
+    child = _make_child("api", process=_FakeProcess(pid=602))
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=secret, require_token=True
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=AsyncMock(return_value=UnixHealthProbeResult(outcome="ready", status_code=200)),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await server.start()
+        try:
+            port = server.bound_port
+            assert port is not None
+            for header_name, scheme in (
+                ("Authorization", "Bearer"),
+                ("authorization", "bearer"),
+                ("AUTHORIZATION", "BEARER"),
+            ):
+                status, _, body = await _http_request(
+                    "127.0.0.1",
+                    port,
+                    "/ready",
+                    headers=((header_name, f"{scheme} {secret}"),),
+                )
+                assert status == 200
+                assert json.loads(body)["ready"] is True
+        finally:
+            await server.stop()
+
+    for event in logs:
+        assert secret not in repr(event), f"token leaked into log event: {event!r}"
+
+
+def test_resolve_supervisor_health_config_rejects_non_ascii_token() -> None:
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_HEALTH_PORT": "0",
+            "TASKQ_HEALTH_TOKEN": "caf\u00e9",
+        }
+    )
+    with pytest.raises(ValueError, match="ASCII"):
+        resolve_supervisor_health_config(
+            supervisor_health_port=None,
+            supervisor_health_host=None,
+            worker_metrics_ports={"api": None},
+            settings=settings,
+        )
+
+
+# ── 6. Startup ordering, bind failure cleanup, dev/opt-out warning ────────
+
+
+async def test_run_forever_refuses_non_dev_missing_token_before_spawning_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
+    monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1"),
+        workers=[WorkerSpec(name="api", queues=["default"])],
+    )
+    spawn_calls = 0
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProcess:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return _FakeProcess()
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        pytest.raises(RuntimeError, match="TASKQ_HEALTH_TOKEN"),
+    ):
+        await run_forever(Path("/tmp/fake-auth-refusal.toml"))  # noqa: S108
+
+    assert spawn_calls == 0
+
+
+async def test_run_forever_bind_failure_raises_before_spawn_with_no_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bind failure raises HealthTcpBindError before spawning children or opening health pool."""
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen(1)
+    taken_port = int(squatter.getsockname()[1])
+
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-token")
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(health_port=taken_port, health_host="127.0.0.1"),
+        workers=[
+            WorkerSpec(
+                name="api",
+                queues=["default"],
+                health=WorkerHealthConfig(enabled=True),
+            )
+        ],
+    )
+    spawn_calls = 0
+    pool_open_calls = 0
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProcess:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return _FakeProcess()
+
+    async def fake_open_pool(**kwargs: object) -> Any:
+        nonlocal pool_open_calls
+        pool_open_calls += 1
+        raise AssertionError("health pool must not open when TCP bind fails")
+
+    try:
+        with (
+            patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+            patch("taskq.worker.workgroup.open_supervisor_health_pool", side_effect=fake_open_pool),
+            pytest.raises(HealthTcpBindError) as exc_info,
+        ):
+            await run_forever(Path("/tmp/fake-bind-fail.toml"))  # noqa: S108
+    finally:
+        squatter.close()
+
+    assert exc_info.value.host == "127.0.0.1"
+    assert exc_info.value.port == taken_port
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert spawn_calls == 0
+    assert pool_open_calls == 0
+
+
+async def test_run_forever_closes_bound_tcp_listener_when_health_pool_open_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If open_supervisor_health_pool fails and calls sys.exit(1), the already-bound TCP listener closes."""
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-token")
+    bound_ports: list[int] = []
+    real_start = WorkgroupHealthServer.start
+
+    async def tracking_start(self: WorkgroupHealthServer) -> None:
+        await real_start(self)
+        assert self.bound_port is not None
+        bound_ports.append(self.bound_port)
+
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1"),
+        workers=[
+            WorkerSpec(
+                name="api",
+                queues=["default"],
+                health=WorkerHealthConfig(enabled=True),
+            )
+        ],
+    )
+
+    async def failing_pool(**kwargs: object) -> Any:
+        raise OSError("pg unreachable")
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch.object(WorkgroupHealthServer, "start", tracking_start),
+        patch("taskq.worker.workgroup.open_supervisor_health_pool", side_effect=failing_pool),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await run_forever(Path("/tmp/fake-pool-fail.toml"))  # noqa: S108
+
+    assert exc_info.value.code == 1
+    assert len(bound_ports) == 1
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", bound_ports[0])
+
+
+@pytest.mark.parametrize(
+    ("env_vars", "expected_require_token"),
+    [
+        pytest.param(
+            {"TASKQ_ENVIRONMENT": "dev", "TASKQ_HEALTH_REQUIRE_TOKEN": "true"}, True, id="dev-env"
+        ),
+        pytest.param({"TASKQ_HEALTH_REQUIRE_TOKEN": "false"}, False, id="explicit-opt-out"),
+    ],
+)
+async def test_run_forever_unauthenticated_mode_emits_single_no_token_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    env_vars: dict[str, str],
+    expected_require_token: bool,
+) -> None:
+    """Dev environment and TASKQ_HEALTH_REQUIRE_TOKEN=false serve unauthenticated with one warning."""
+    monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
+    monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
+    for key, val in env_vars.items():
+        monkeypatch.setenv(key, val)
+
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1"),
+        workers=[WorkerSpec(name="api", queues=["default"])],
+    )
+    spawned = asyncio.Event()
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProcess:
+        spawned.set()
+        return _FakeProcess()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as loop_mock,
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        task = asyncio.create_task(run_forever(Path("/tmp/fake-dev-warn.toml")))  # noqa: S108
+        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
+        await asyncio.wait_for(spawned.wait(), timeout=3.0)
+        signal_handlers[signal.SIGTERM]()
+        await asyncio.wait_for(task, timeout=3.0)
+
+    no_token_logs = [e for e in logs if e.get("event") == "workgroup-health-no-token"]
+    assert len(no_token_logs) == 1
+    assert no_token_logs[0]["health_require_token"] is expected_require_token
+
+
+async def test_run_forever_health_enabled_false_skips_auth_and_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKQ_HEALTH_ENABLED=false skips both token-policy enforcement and listener binding."""
+    monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
+    monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "18600")
+
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        workers=[WorkerSpec(name="api", queues=["default"])],
+    )
+    spawned = asyncio.Event()
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+
+    async def fake_exec(*args: object, **kwargs: object) -> _FakeProcess:
+        spawned.set()
+        return _FakeProcess()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    async def fail_if_tcp_bound(*args: object, **kwargs: object) -> Any:
+        raise AssertionError("TCP listener must not bind when TASKQ_HEALTH_ENABLED=false")
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.start_server", side_effect=fail_if_tcp_bound),
+        patch("asyncio.get_running_loop") as loop_mock,
+    ):
+        loop_mock.return_value.add_signal_handler = capture_handler
+        task = asyncio.create_task(run_forever(Path("/tmp/fake-health-disabled.toml")))  # noqa: S108
+        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
+        await asyncio.wait_for(spawned.wait(), timeout=3.0)
+        signal_handlers[signal.SIGTERM]()
+        await asyncio.wait_for(task, timeout=3.0)
+
+
+# ── 7. Child port isolation, env stripping, & real two-child regression ──
+
+
+async def test_spawn_child_always_isolates_tcp_ports_and_strips_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_spawn_child always passes --no-health-tcp, --no-metrics-tcp/--metrics-port, and strips env vars."""
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "18600")
+    monkeypatch.setenv("TASKQ_METRICS_PORT", "19464")
+
+    child_without_metrics = _ChildState(spec=WorkerSpec(name="alpha", queues=["default"]))
+    child_with_metrics = _ChildState(
+        spec=WorkerSpec(name="beta", queues=["default"], metrics_port=19501)
+    )
+
+    recorded: list[tuple[tuple[object, ...], dict[str, Any]]] = []
+
+    async def fake_exec(*args: object, **kwargs: Any) -> _FakeProcess:
+        recorded.append((args, kwargs))
+        return _FakeProcess()
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        await _spawn_child(child_without_metrics, "myapp.actors:registry", UUID(int=1))
+        await _spawn_child(child_with_metrics, "myapp.actors:registry", UUID(int=1))
+
+    for child in (child_without_metrics, child_with_metrics):
+        for t in (child.stdout_task, child.stderr_task):
+            if t is not None:
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+
+    args_a, kwargs_a = recorded[0]
+    assert "--no-health-tcp" in args_a
+    assert "--no-metrics-tcp" in args_a
+    assert "--metrics-port" not in args_a
+    assert "TASKQ_HEALTH_PORT" not in kwargs_a["env"]
+    assert "TASKQ_METRICS_PORT" not in kwargs_a["env"]
+
+    args_b, kwargs_b = recorded[1]
+    assert "--no-health-tcp" in args_b
+    assert "--no-metrics-tcp" not in args_b
+    idx = args_b.index("--metrics-port")
+    assert args_b[idx + 1] == "19501"
+    assert "TASKQ_HEALTH_PORT" not in kwargs_b["env"]
+    assert "TASKQ_METRICS_PORT" not in kwargs_b["env"]
+
+
+async def test_real_two_child_workgroup_with_inherited_ports_and_explicit_worker_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real two-child subprocess regression: inherited TASKQ_HEALTH_PORT + TASKQ_METRICS_PORT
+    never cause child port collisions, supervisor serves aggregate /live & /ready with bearer auth,
+    ambient TASKQ_METRICS_PORT emits one warning, and distinct [[workers]].metrics_port listeners
+    each serve independently.
+    """
+    sup_port = _free_tcp_port()
+    metrics_port_a = _free_tcp_port()
+    metrics_port_b = _free_tcp_port()
+    while len({sup_port, metrics_port_a, metrics_port_b}) < 3:
+        metrics_port_b = _free_tcp_port()
+
+    token = "integration-workgroup-token"
+    ambient_metrics_port = _free_tcp_port()
+    while ambient_metrics_port in {sup_port, metrics_port_a, metrics_port_b}:
+        ambient_metrics_port = _free_tcp_port()
+
+    # Write a .env with conflicting ports + DOTENV_OVERRIDE=true to verify children defeat .env too.
+    (tmp_path / ".env").write_text(
+        f"TASKQ_HEALTH_PORT={sup_port}\nTASKQ_METRICS_PORT={ambient_metrics_port}\n"
+    )
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+    monkeypatch.setenv("TASKQ_HEALTH_HOST", "127.0.0.1")
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", str(sup_port))
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", token)
+    monkeypatch.setenv("TASKQ_METRICS_PORT", str(ambient_metrics_port))
+
+    # Create a real importable actor registry module in tmp_path so each child
+    # runs the real `taskq.cli.app` worker command end-to-end (real Typer flag
+    # parsing, real WorkerSettings.load with .env + DOTENV_OVERRIDE=true, real
+    # post-load --no-health-tcp / --metrics-port overrides, real
+    # configure_exporters binding the real Prometheus HTTP scrape listener, and
+    # real HealthServer binding only its per-generation Unix health socket).
+    actors_mod = tmp_path / "wg_test_actors.py"
+    actors_mod.write_text(
+        "from pydantic import BaseModel\n"
+        "from taskq.actor import actor\n"
+        "class P(BaseModel):\n"
+        "    v: int\n"
+        "@actor(name='wg_smoke', queue='default')\n"
+        "async def wg_smoke(p: P) -> None: ...\n"
+        "registry = {'wg_smoke': wg_smoke}\n"
+    )
+
+    child_driver = tmp_path / "child_driver.py"
+    child_driver.write_text(
+        "import asyncio, os, signal, sys\n"
+        "from types import SimpleNamespace\n"
+        "import taskq.cli as cli_mod\n"
+        "from taskq.worker.health import HealthServer\n"
+        "from taskq.worker.shutdown import ShutdownPhase\n"
+        "from taskq.worker._watchdog import LoopLiveness\n"
+        "\n"
+        "class _Conn:\n"
+        "    async def execute(self, q, *a): return 'SELECT 1'\n"
+        "class _Acq:\n"
+        "    async def __aenter__(self): return _Conn()\n"
+        "    async def __aexit__(self, *a): pass\n"
+        "class _Pool:\n"
+        "    def acquire(self, timeout=30.0): return _Acq()\n"
+        "\n"
+        "def _run_health_only_worker(settings, **kwargs):\n"
+        "    assert settings.health_port is None, f'child got health_port={settings.health_port}'\n"
+        "    assert 'TASKQ_HEALTH_PORT' not in os.environ\n"
+        "    assert 'TASKQ_METRICS_PORT' not in os.environ\n"
+        "    async def _serve():\n"
+        "        stop = asyncio.Event()\n"
+        "        loop = asyncio.get_running_loop()\n"
+        "        loop.add_signal_handler(signal.SIGTERM, stop.set)\n"
+        "        deps = SimpleNamespace(\n"
+        "            shutdown_phase=ShutdownPhase.NONE,\n"
+        "            dispatcher_pool=_Pool(),\n"
+        "            slot_pool=None,\n"
+        "            settings=settings,\n"
+        "            is_leader=SimpleNamespace(is_set=lambda: False),\n"
+        "            active_jobs=SimpleNamespace(count=lambda: 0),\n"
+        "            heartbeat_failures=0,\n"
+        "            redis_client=None,\n"
+        "            liveness=LoopLiveness(),\n"
+        "            shutdown_started_at=None,\n"
+        "        )\n"
+        "        hs = HealthServer()\n"
+        "        await hs.start(deps)\n"
+        "        assert hs.bound_port is None\n"
+        "        try:\n"
+        "            await stop.wait()\n"
+        "        finally:\n"
+        "            await hs.stop()\n"
+        "    asyncio.run(_serve())\n"
+        "    return 0\n"
+        "\n"
+        "cli_mod._worker_main = _run_health_only_worker\n"
+        "sys.path.insert(0, os.environ['WG_TEST_ACTORS_DIR'])\n"
+        "cli_mod.app(prog_name='taskq', args=sys.argv[1:])\n"
+    )
+
+    monkeypatch.setenv("WG_TEST_ACTORS_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_METRICS_HOST", "127.0.0.1")
+
+    real_exec = asyncio.create_subprocess_exec
+
+    async def launch_real_child(*cmd: object, **kwargs: Any) -> asyncio.subprocess.Process:
+        # Redirect `python -m taskq worker ...` to child_driver running the real
+        # taskq.cli.app with ALL supervisor-built CLI args and child_env verbatim.
+        worker_idx = list(cmd).index("worker")
+        forwarded = [str(a) for a in cmd[worker_idx:]]
+        return await real_exec(sys.executable, str(child_driver), *forwarded, **kwargs)
+
+    config = WorkgroupConfig(
+        actors="wg_test_actors:registry",
+        supervisor=SupervisorConfig(shutdown_grace=5.0),
+        workers=[
+            WorkerSpec(name="alpha", queues=["default"], metrics_port=metrics_port_a),
+            WorkerSpec(name="beta", queues=["email"], metrics_port=metrics_port_b),
+        ],
+    )
+
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+    real_loop = asyncio.get_running_loop()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    auth_hdr = (("Authorization", f"Bearer {token}"),)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=launch_real_child),
+        patch.object(real_loop, "add_signal_handler", side_effect=capture_handler),
+    ):
+        sup_task = asyncio.create_task(run_forever(Path("/tmp/fake-two-child.toml")))  # noqa: S108
+        try:
+            await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
+
+            # Unauthenticated request must fail with 401.
+            unauth_status, unauth_hdrs, _ = await _http_request("127.0.0.1", sup_port, "/ready")
+            assert unauth_status == 401
+            assert unauth_hdrs.get("www-authenticate") == "Bearer"
+
+            # Wait until both real child subprocesses bind their Unix health sockets and /ready is 200.
+            async def _both_ready() -> bool:
+                st, _, body = await _http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
+                if st != 200:
+                    return False
+                data = json.loads(body)
+                return data["ready"] is True and data["workers"] == {
+                    "alpha": {"ready": True},
+                    "beta": {"ready": True},
+                }
+
+            await wait_for_condition(
+                _both_ready,
+                timeout=10.0,
+                description="both workgroup children ready over supervisor aggregate /ready",
+            )
+
+            # Verify /live is 200 and both children serve their own distinct metrics listeners.
+            live_status, _, live_body = await _http_request(
+                "127.0.0.1", sup_port, "/live", headers=auth_hdr
+            )
+            assert live_status == 200
+            assert json.loads(live_body) == {"status": "ok"}
+
+            close_hdr = (("Connection", "close"),)
+            ma_status, _, ma_body = await _http_request(
+                "127.0.0.1", metrics_port_a, "/metrics", headers=close_hdr
+            )
+            mb_status, _, mb_body = await _http_request(
+                "127.0.0.1", metrics_port_b, "/metrics", headers=close_hdr
+            )
+            assert ma_status == 200 and b"# HELP" in ma_body
+            assert mb_status == 200 and b"# HELP" in mb_body
+        finally:
+            if signal.SIGTERM in signal_handlers:
+                signal_handlers[signal.SIGTERM]()
+            else:
+                sup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(sup_task, timeout=10.0)
+
+    # Ambient TASKQ_METRICS_PORT emitted exactly one startup warning naming the port.
+    ignored_warnings = [e for e in logs if e.get("event") == "workgroup-metrics-port-ignored"]
+    assert len(ignored_warnings) == 1
+    assert ignored_warnings[0]["port"] == ambient_metrics_port
+    # Zero child exits before shutdown and zero token leaks.
+    for event in logs:
+        assert token not in repr(event)

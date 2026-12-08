@@ -77,6 +77,18 @@ This is a deliberate tradeoff, not a missing feature:
    started against a schema still missing a `pre`-phase migration refuses to
    boot rather than running against a schema behind its code.
 
+## Workgroup TCP health and metrics port ownership
+
+If you run `taskq workgroup start` with `TASKQ_HEALTH_PORT` or `TASKQ_METRICS_PORT` set in the container environment or `.env` (including single-worker workgroups), note two behavioural changes:
+
+1. **`TASKQ_HEALTH_PORT` is now owned exclusively by the workgroup supervisor and enforces bearer-token auth outside dev.**
+   - Previously, `TASKQ_HEALTH_PORT` was inherited by every child worker, causing multi-worker workgroups to fail with `HealthTcpBindError` crash loops while single-worker workgroups served an unauthenticated worker listener directly.
+   - Now, children always run with `--no-health-tcp` (using only their per-generation Unix health sockets) and the supervisor serves aggregate `GET`/`HEAD` `/live` and `/ready` on `[supervisor].health_port` / `TASKQ_HEALTH_PORT`.
+   - Outside `dev`/`development`, the supervisor fails closed at startup unless `TASKQ_HEALTH_TOKEN` is configured (send `Authorization: Bearer <token>` from your ACA/Kubernetes probes) or you explicitly opt out with `TASKQ_HEALTH_REQUIRE_TOKEN=false`.
+2. **Ambient `TASKQ_METRICS_PORT` is no longer forwarded to workgroup children.**
+   - The supervisor emits one `workgroup-metrics-port-ignored` startup warning and passes `--no-metrics-tcp` to children that do not declare a per-worker port.
+   - To scrape Prometheus metrics from workgroup children, assign distinct `metrics_port` values (`1..65535`) on each `[[workers]]` entry in the TOML file (validated by `taskq workgroup validate` against duplicates and supervisor `health_port` collisions), or migrate to OTLP push (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+
 ## PostgreSQL 18.6 is the floor
 
 TaskQ refuses to run against a PostgreSQL older than **18.6**. That is the
