@@ -55,6 +55,7 @@ from taskq.retry import BUILTIN_NON_RETRYABLE_EXCEPTIONS, _override_shape_error
 __all__ = [
     "FRAME_HEADER_STRUCT",
     "MAX_HEADER_FRAME_BYTES",
+    "MAX_INBOUND_FRAME_BYTES",
     "actor_declaration_fingerprint",
     "main",
     "resolve_isolated_actor_ref",
@@ -62,7 +63,7 @@ __all__ = [
 
 FRAME_HEADER_STRUCT: Final[struct.Struct] = struct.Struct(">I")
 MAX_HEADER_FRAME_BYTES: Final[int] = 1_048_576  # 1 MiB shared cap on child->parent header frames
-_MAX_INBOUND_FRAME_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB hard cap on parent->child frames
+MAX_INBOUND_FRAME_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB shared cap on parent->child frames
 _LINUX_PR_SET_PDEATHSIG: Final[int] = 1
 _TRUNCATED_SUFFIX: Final[str] = "... [truncated]"
 _MACH_TASK_BASIC_INFO: Final[int] = 20
@@ -173,15 +174,29 @@ def _bound_error_frame(
         skeleton["error_traceback"] = ""
 
     # If a diagnostic classifier_warning alone bloats the skeleton, trim its text first.
-    if len(_json_dumps(skeleton)) > max_frame_bytes and isinstance(
-        skeleton.get("classifier_warning"), dict
-    ):
-        warning = dict(cast("dict[str, object]", skeleton["classifier_warning"]))
-        for key in ("error", "detail"):
-            if isinstance(warning.get(key), str):
-                warning[key] = _fit_json_string(cast("str", warning[key]), 1024)
-        skeleton["classifier_warning"] = warning
-        bounded["classifier_warning"] = warning
+    if isinstance(skeleton.get("classifier_warning"), dict):
+        warning_probe = dict(skeleton)
+        if isinstance(warning_probe.get("exit_code"), str):
+            warning_probe["exit_code"] = ""
+        if len(_json_dumps(warning_probe)) > max_frame_bytes:
+            warning = dict(cast("dict[str, object]", skeleton["classifier_warning"]))
+            for key in ("error", "detail"):
+                if isinstance(warning.get(key), str):
+                    warning[key] = _fit_json_string(cast("str", warning[key]), 1024)
+            skeleton["classifier_warning"] = warning
+            bounded["classifier_warning"] = warning
+
+    # Bound string SystemExit.code before budgeting message/traceback so an
+    # oversized exit string cannot overflow the header frame cap or starve
+    # diagnostics.
+    if isinstance(skeleton.get("exit_code"), str):
+        exit_code_raw = cast("str", skeleton["exit_code"])
+        exit_probe = dict(skeleton)
+        exit_probe["exit_code"] = ""
+        exit_code_budget = min(4096, max(0, (max_frame_bytes - len(_json_dumps(exit_probe))) // 4))
+        bounded_exit_code = _fit_json_string(exit_code_raw, exit_code_budget)
+        skeleton["exit_code"] = bounded_exit_code
+        bounded["exit_code"] = bounded_exit_code
 
     base_len = len(_json_dumps(skeleton))
     available = max(0, max_frame_bytes - base_len)
@@ -349,9 +364,9 @@ def _read_frame(fd: int) -> dict[str, object] | None:
     if header is None:
         return None
     (frame_len,) = FRAME_HEADER_STRUCT.unpack(header)
-    if frame_len == 0 or frame_len > _MAX_INBOUND_FRAME_BYTES:
+    if frame_len == 0 or frame_len > MAX_INBOUND_FRAME_BYTES:
         raise ValueError(
-            f"inbound IPC frame size {frame_len} outside (0, {_MAX_INBOUND_FRAME_BYTES}]"
+            f"inbound IPC frame size {frame_len} outside (0, {MAX_INBOUND_FRAME_BYTES}]"
         )
     body = _read_exact(fd, frame_len)
     if body is None:
@@ -729,6 +744,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     slot_id: int = args.slot_id
     generation: int = args.generation
 
+    # pass_fds clears FD_CLOEXEC so this child receives the pipes across exec;
+    # immediately mark them non-inheritable so actor-spawned descendants cannot
+    # keep the response pipe open and suppress EOF if this child is killed.
+    os.set_inheritable(req_fd, False)
+    os.set_inheritable(resp_fd, False)
+
     _arm_parent_death_signal(parent_pid)
 
     try:
@@ -771,8 +792,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if msg is None:
             return 0
         op = msg.get("op")
-        if op == "shutdown":
-            return 0
         if op != "exec":
             return 2
         response, attachment = _handle_exec(

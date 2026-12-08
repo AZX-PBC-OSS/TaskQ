@@ -41,6 +41,7 @@ __all__ = [
     "IdempotencyKeyLockTimeoutError",
     "IllegalStateTransition",
     "IsolatedActorError",
+    "IsolatedPayloadTooLargeError",
     "IsolatedProcessCrashedError",
     "IsolatedResultValidationError",
     "JobFailed",
@@ -2010,6 +2011,29 @@ class IsolatedActorError(TaskQError):
         self.is_system_exit = is_system_exit
         self.exit_code = exit_code
         super().__init__(remote_error_message)
+
+
+class IsolatedPayloadTooLargeError(TaskQError):
+    """Encoded IPC request frame for an ``@actor(isolate=True)`` job exceeded the frame cap.
+
+    Raised by the parent worker before writing any bytes to the child pipe so
+    the healthy child slot stays untouched (no crash, kill, or respawn).
+    Non-retryable: the stored job payload cannot shrink across attempts, so
+    retrying would only burn budget or loop indefinitely.
+    """
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        actor: str | None = None,
+        actual_bytes: int,
+        limit_bytes: int,
+    ) -> None:
+        self.actor = actor
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(detail)
 
 
 class IsolatedResultValidationError(TaskQError):

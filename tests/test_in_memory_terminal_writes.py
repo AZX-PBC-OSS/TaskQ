@@ -1475,6 +1475,29 @@ class TestSnoozeOutcomeParameter:
         assert row.rate_limit_blocked_count == 1
         assert row.snooze_count == 0
 
+    async def test_in_memory_snooze_outcome_released_leaves_counters_untouched(self) -> None:
+        backend = _make_backend()
+        job_id, wid = await _enqueue_and_dispatch(backend)
+
+        result = await backend.mark_snoozed(
+            job_id,
+            wid,
+            timedelta(seconds=5),
+            metadata_update={"released_reason": "isolate-pool-saturated"},
+            outcome="released",
+            attempt=1,
+            claim_epoch=1,
+        )
+        assert result == "scheduled"
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.status == "scheduled"
+        assert row.attempt == 0
+        assert row.snooze_count == 0
+        assert row.rate_limit_blocked_count == 0
+        assert row.metadata.get("released_reason") == "isolate-pool-saturated"
+
 
 # ── admission denials carry 429 semantics ───────────────────────────────
 

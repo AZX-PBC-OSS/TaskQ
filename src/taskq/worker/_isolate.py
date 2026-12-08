@@ -46,6 +46,7 @@ from taskq._reaper import cancel_and_reap_tasks
 from taskq._shield import _log_detached_failure
 from taskq.exceptions import (
     IsolatedActorError,
+    IsolatedPayloadTooLargeError,
     IsolatedProcessCrashedError,
     IsolatedResultValidationError,
     ReservationUnavailable,
@@ -66,6 +67,7 @@ from taskq.retry import RetryKind, RetryOverride
 from taskq.worker._isolate_child import (
     FRAME_HEADER_STRUCT,
     MAX_HEADER_FRAME_BYTES,
+    MAX_INBOUND_FRAME_BYTES,
     actor_declaration_fingerprint,
     resolve_isolated_actor_ref,
 )
@@ -77,6 +79,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "IsolatedActorSpec",
+    "IsolatedPoolSaturatedError",
     "IsolatedPoolUnavailableError",
     "IsolatedProcessPool",
     "_PreEncodedResult",
@@ -133,6 +136,16 @@ class IsolatedPoolUnavailableError(RuntimeError):
     actor body never started, so the consumer releases the claimed row back to
     the fleet via the unstarted infrastructure release path (refunding the
     attempt instead of burning retry budget).
+    """
+
+
+class IsolatedPoolSaturatedError(RuntimeError):
+    """All healthy isolated worker slots remained busy past the slot-acquire deadline.
+
+    Distinct from :class:`IsolatedPoolUnavailableError`: the pool is open and
+    healthy slots are serving work, so the consumer releases the unstarted row
+    with ``released_reason="isolate-pool-saturated"`` instead of reporting an
+    infrastructure outage.
     """
 
 
@@ -424,6 +437,7 @@ class IsolatedProcessPool:
         self._startup_timeout = settings.isolate_startup_timeout
         self._kill_grace = settings.isolate_kill_grace
         self._max_header_frame_bytes = MAX_HEADER_FRAME_BYTES
+        self._max_inbound_frame_bytes = MAX_INBOUND_FRAME_BYTES
         self._slots: list[_WorkerSlot] = [_WorkerSlot(slot_id=i) for i in range(self._pool_size)]
         self._idle_slots: asyncio.Queue[_WorkerSlot | None] = asyncio.Queue()
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -665,10 +679,19 @@ class IsolatedProcessPool:
         *,
         send_state: _SendState | None = None,
     ) -> None:
+        body = _json_dumps(payload)
+        if len(body) > self._max_inbound_frame_bytes:
+            actor_raw = payload.get("actor")
+            raise IsolatedPayloadTooLargeError(
+                f"isolated IPC request frame ({len(body)} bytes) exceeds "
+                f"{self._max_inbound_frame_bytes} byte cap",
+                actor=actor_raw if isinstance(actor_raw, str) else None,
+                actual_bytes=len(body),
+                limit_bytes=self._max_inbound_frame_bytes,
+            )
         writer = slot.writer
         if writer is None or writer.is_closing():
             raise BrokenPipeError(f"isolated slot {slot.slot_id} request pipe is closed")
-        body = _json_dumps(payload)
         # Mark in_flight BEFORE bytes enter the write transport so cancellation
         # while paused in drain() treats the request as potentially delivered.
         if send_state is not None:
@@ -886,15 +909,31 @@ class IsolatedProcessPool:
         def _raise_acquire_timeout(cause: TimeoutError | None = None) -> NoReturn:
             elapsed = time.monotonic() - t0
             record_isolate_slot_wait(elapsed)
+            slot_states = dict(self.slot_state_counts())
+            saturated = (
+                not self._closed
+                and slot_states["starting"] == 0
+                and slot_states["respawning"] == 0
+                and (slot_states["busy"] > 0 or slot_states["recycling"] > 0)
+            )
             logger.warning(
                 "isolated-slot-acquire-timeout",
                 wait_seconds=round(elapsed, 3),
                 timeout=self._startup_timeout,
-                slot_states=dict(self.slot_state_counts()),
+                reason="saturated" if saturated else "unavailable",
+                slot_states=slot_states,
             )
-            err = IsolatedPoolUnavailableError(
-                f"no healthy isolated worker slot became available within {self._startup_timeout}s"
-            )
+            err: RuntimeError
+            if saturated:
+                err = IsolatedPoolSaturatedError(
+                    f"all {self._pool_size} isolated worker slot(s) remained busy for "
+                    f"{self._startup_timeout}s"
+                )
+            else:
+                err = IsolatedPoolUnavailableError(
+                    f"no healthy isolated worker slot became available within "
+                    f"{self._startup_timeout}s"
+                )
             if cause is not None:
                 raise err from cause
             raise err
@@ -1161,10 +1200,15 @@ class IsolatedProcessPool:
         ``Snooze`` / ``RetryAfter`` / ``ReservationUnavailable`` on control-flow
         signals, raises raw ``asyncio.CancelledError`` if the actor raised it,
         raises :class:`~taskq.exceptions.IsolatedActorError` on actor
-        exceptions, raises :class:`~taskq.exceptions.IsolatedResultValidationError`
+        exceptions, raises :class:`~taskq.exceptions.IsolatedPayloadTooLargeError`
+        if the encoded request frame exceeds the shared inbound cap before
+        writing to the child pipe, raises
+        :class:`~taskq.exceptions.IsolatedResultValidationError`
         if parent-side ``result_adapter`` validation rejects a healthy child's
         result, raises :class:`~taskq.exceptions.IsolatedProcessCrashedError`
-        on mid-flight process crashes or protocol violations, and raises
+        on mid-flight process crashes or protocol violations, raises
+        :class:`IsolatedPoolSaturatedError` when all healthy slots stay busy
+        past the slot-acquire deadline, and raises
         :class:`IsolatedPoolUnavailableError` on unrecoverable pre-send failures.
         """
         slot = await self._acquire_slot()

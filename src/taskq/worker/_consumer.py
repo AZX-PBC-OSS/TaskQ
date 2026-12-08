@@ -127,7 +127,11 @@ from taskq.worker._handlers import (
     _terminal_write_with_retry,
     _TerminalWriteFailed,
 )
-from taskq.worker._isolate import IsolatedPoolUnavailableError, _PreEncodedResult
+from taskq.worker._isolate import (
+    IsolatedPoolSaturatedError,
+    IsolatedPoolUnavailableError,
+    _PreEncodedResult,
+)
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry registration for a detached tx unwind: the designated-writer contract mirrors the ctx stash beside it; no cycle (_watchdog imports nothing from the consumer side).
     register_tracked_actor_handle,
 )
@@ -1246,7 +1250,13 @@ async def _release_shutdown_unstarted(
                 error_reporter=error_reporter,
             )
         return "failed"
-    return "cancelled" if outcome == "cancelled" else "scheduled"
+    if outcome == "cancelled":
+        return "cancelled"
+    if outcome == "scheduled":
+        return "scheduled"
+    # "noop" (fenced out) or None (write failed and row disowned): never
+    # report an unlanded release as "scheduled".
+    return "noop"
 
 
 async def consume_one_job(
@@ -1953,14 +1963,51 @@ async def consume_one_job(
             _disown_job(_disowned_jobs, job)
             return "failed"
 
-        except IsolatedPoolUnavailableError as pool_exc:
-            # Pre-send infrastructure failure: the isolated actor body never
-            # ran, so release the row via the unstarted infrastructure path
-            # (refunding the claim's attempt increment instead of burning retry
-            # budget).
+        except (IsolatedPoolSaturatedError, IsolatedPoolUnavailableError) as pool_exc:
+            # Pre-send pool saturation or infrastructure unavailability: the
+            # isolated actor body never ran, so release the row via the
+            # unstarted release path (refunding the claim's attempt increment
+            # without incrementing snooze_count or rate_limit_blocked_count).
+            is_saturated = isinstance(pool_exc, IsolatedPoolSaturatedError)
+            event_prefix = "isolate-pool-saturated" if is_saturated else "isolate-pool-unavailable"
+            release_event = (
+                "isolated-pool-saturated-release"
+                if is_saturated
+                else "isolated-pool-unavailable-release"
+            )
+            release_kind = (
+                "isolated_pool_saturated_release"
+                if is_saturated
+                else "isolated_pool_unavailable_release"
+            )
+            release_failed_event = (
+                "isolate-pool-saturated-release-failed"
+                if is_saturated
+                else "isolate-pool-unavailable-release-failed"
+            )
+            noop_event = (
+                "isolate-pool-saturated-release-noop"
+                if is_saturated
+                else "isolate-pool-unavailable-release-noop"
+            )
+            noop_kind = (
+                "isolate_pool_saturated_release_noop"
+                if is_saturated
+                else "isolate_pool_unavailable_release_noop"
+            )
+            released_event = (
+                "isolate-pool-saturated-released"
+                if is_saturated
+                else "isolate-pool-unavailable-released"
+            )
+            released_kind = (
+                "isolate_pool_saturated_released"
+                if is_saturated
+                else "isolate_pool_unavailable_released"
+            )
             job_log.warning(
-                "isolated-pool-unavailable-release",
-                kind="isolated_pool_unavailable_release",
+                release_event,
+                kind=release_kind,
                 job_id=str(job.id),
                 actor=job.actor,
                 error=str(pool_exc),
@@ -1970,20 +2017,21 @@ async def consume_one_job(
                     backend,
                     job,
                     worker_id,
-                    event_prefix="isolate-pool-unavailable",
+                    event_prefix=event_prefix,
                     snooze_for=timedelta(seconds=5),
-                    metadata_update={"released_reason": "isolate-pool-unavailable"},
+                    metadata_update={"released_reason": event_prefix},
                     log=job_log,
                     redis_client=_effective_redis,
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
-                    release_failed_event="isolate-pool-unavailable-release-failed",
+                    release_failed_event=release_failed_event,
                     cancel_failed_event="cancel-fenced-release-failed",
-                    noop_event="isolate-pool-unavailable-release-noop",
-                    noop_kind="isolate_pool_unavailable_release_noop",
-                    released_event="isolate-pool-unavailable-released",
-                    released_kind="isolate_pool_unavailable_released",
+                    noop_event=noop_event,
+                    noop_kind=noop_kind,
+                    released_event=released_event,
+                    released_kind=released_kind,
+                    outcome="released",
                 )
             )
             if release_outcome == "failed":

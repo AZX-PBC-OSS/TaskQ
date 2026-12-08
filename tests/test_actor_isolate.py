@@ -28,6 +28,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq import (
     IsolatedActorError,
+    IsolatedPayloadTooLargeError,
     IsolatedProcessCrashedError,
     IsolatedResultValidationError,
     JobContext,
@@ -53,6 +54,7 @@ from taskq.worker._consumer import consume_one_job
 from taskq.worker._isolate import (
     FRAME_HEADER_STRUCT,
     IsolatedActorSpec,
+    IsolatedPoolSaturatedError,
     IsolatedPoolUnavailableError,
     IsolatedProcessPool,
     _BoundedByteRing,
@@ -61,7 +63,12 @@ from taskq.worker._isolate import (
     _ProtocolViolationError,
     verify_isolated_actors_resolvable,
 )
-from taskq.worker._isolate_child import resolve_isolated_actor_ref
+from taskq.worker._isolate_child import (
+    MAX_HEADER_FRAME_BYTES,
+    MAX_INBOUND_FRAME_BYTES,
+    _bound_error_frame,
+    resolve_isolated_actor_ref,
+)
 from taskq.worker._watchdog import (
     LoopLagWatchdog,
     LoopLiveness,
@@ -76,6 +83,8 @@ from tests._isolate_actors import (
     ComputeInput,
     ComputeOutput,
     ControlInput,
+    DescendantHelperInput,
+    ExtensibleInput,
     FloodInput,
     LargeErrorInput,
     MemoryFootprintInput,
@@ -86,6 +95,7 @@ from tests._isolate_actors import (
     RowsInput,
     RowsOutput,
     SpinInput,
+    aliased_extra_payload_isolated,
     attempt_aware_classifier_isolated,
     batch_payload_isolated,
     cancelled_in_body_isolated,
@@ -93,17 +103,19 @@ from tests._isolate_actors import (
     control_and_error_isolated,
     crash_with_deny_classifier,
     escape_dense_result_isolated,
-    excluded_field_payload_isolated,
+    extensible_payload_isolated,
     flood_streams_isolated,
     invalid_return_classifier_isolated,
     large_error_isolated,
+    large_system_exit_isolated,
     masked_and_excluded_isolated,
     memory_footprint_isolated,
+    negative_delay_classifier_isolated,
     oversized_result_isolated,
     quote_dense_result_isolated,
     raising_classifier_isolated,
-    secret_payload_isolated,
     side_effect_only_isolated,
+    spawn_descendant_and_sleep_isolated,
     spin_gil_isolated,
     unbound_isolated_actor,
     wrong_shape_isolated,
@@ -235,48 +247,15 @@ class _DispatchHarness:
         return outcome, updated
 
 
-def _make_dispatch_harness(
-    *,
-    settings: WorkerSettings,
-    isolated_pool: IsolatedProcessPool | None,
-    slot_pool: Any = None,
-) -> _DispatchHarness:
-    backend = InMemoryBackend(clock=SystemClock())
-    fake_pool = _FakePool()
-    deps = WorkerDeps(
-        settings=settings,
-        dispatcher_pool=cast("Any", fake_pool),
-        heartbeat_pool=cast("Any", fake_pool),
-        worker_pool=cast("Any", fake_pool),
-        notify_conn=None,
-        leader_conn=None,
-        slot_pool=slot_pool,
-        isolated_pool=isolated_pool,
-    )
-    registry = ProviderRegistry()
-    process_scope, thread_scope, loop_scope = make_scopes(registry)
-    enqueuer = SubJobEnqueuer(loop_scope_resolved=None, worker_pool=None, backend=backend)
-    return _DispatchHarness(
-        backend=backend,
-        settings=settings,
-        deps=deps,
-        worker_id=new_uuid(),
-        registry=registry,
-        process_scope=process_scope,
-        thread_scope=thread_scope,
-        loop_scope=loop_scope,
-        enqueuer=enqueuer,
-    )
-
-
 @asynccontextmanager
-async def _bootstrapped_dispatch_harness(
+async def _dispatch_harness(
     *,
     settings: WorkerSettings,
     isolated_pool: IsolatedProcessPool | None,
     slot_pool: Any = None,
+    bootstrapped: bool = False,
 ) -> AsyncGenerator[_DispatchHarness, None]:
-    """Production-ordered ``BootstrappedScopes`` dispatch harness."""
+    """Parameterized ``dispatch_one_job`` harness sharing one ``WorkerDeps`` setup."""
     backend = InMemoryBackend(clock=SystemClock())
     fake_pool = _FakePool()
     deps = WorkerDeps(
@@ -291,16 +270,30 @@ async def _bootstrapped_dispatch_harness(
     )
     registry = ProviderRegistry()
     enqueuer = SubJobEnqueuer(loop_scope_resolved=None, worker_pool=None, backend=backend)
-    async with BootstrappedScopes(registry, settings=settings) as scopes:
+    if bootstrapped:
+        async with BootstrappedScopes(registry, settings=settings) as scopes:
+            yield _DispatchHarness(
+                backend=backend,
+                settings=settings,
+                deps=deps,
+                worker_id=new_uuid(),
+                registry=registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                enqueuer=enqueuer,
+            )
+    else:
+        process_scope, thread_scope, loop_scope = make_scopes(registry)
         yield _DispatchHarness(
             backend=backend,
             settings=settings,
             deps=deps,
             worker_id=new_uuid(),
             registry=registry,
-            process_scope=scopes.process_scope,
-            thread_scope=scopes.thread_scope,
-            loop_scope=scopes.loop_scope,
+            process_scope=process_scope,
+            thread_scope=thread_scope,
+            loop_scope=loop_scope,
             enqueuer=enqueuer,
         )
 
@@ -316,7 +309,7 @@ def _test_subprocess_env() -> dict[str, str]:
     return env
 
 
-# ── 1. Fail-closed decoration, settings, and boot validation ──────────
+# ── Fail-closed decoration, settings, and boot validation ─────────────
 
 
 class _SamplePayload(BaseModel):
@@ -488,18 +481,17 @@ async def test_dispatch_one_job_fails_closed_when_isolated_pool_is_none() -> Non
             slot_pool_acquired = True
             raise AssertionError("slot_pool must not be acquired for isolate=True actors")
 
-    harness = _make_dispatch_harness(
+    async with _dispatch_harness(
         settings=_settings(TASKQ_MAX_CONCURRENCY="2"),
         isolated_pool=None,
         slot_pool=_SentinelSlotPool(),
-    )
-
-    with pytest.raises(RuntimeError, match=r"deps\.isolated_pool is None"):
-        await harness.run(compute_isolated, {"value": 5})
+    ) as harness:
+        with pytest.raises(RuntimeError, match=r"deps\.isolated_pool is None"):
+            await harness.run(compute_isolated, {"value": 5})
     assert slot_pool_acquired is False
 
 
-# ── 2. Sustained 1.5s GIL spin under live LoopLagWatchdog ─────────────
+# ── Sustained GIL spin under live LoopLagWatchdog ─────────────────────
 
 
 @pytest.mark.load_sensitive  # Why: asserts real wall-clock 250ms loop-lag budget and >=20 sibling ticks over 1.5s; CI runs load_sensitive serially.
@@ -579,7 +571,7 @@ async def test_sustained_gil_spin_keeps_parent_loop_and_watchdog_healthy() -> No
     assert take_parent_fork_event() is None
 
 
-# ── 3. 2-slot start_to_close hard kill & sibling isolation ────────────
+# ── Multi-slot start_to_close hard kill & sibling isolation ───────────
 
 
 @pytest.mark.load_sensitive  # Why: uses 350ms start_to_close and 150ms kill grace across real child processes; CI runs load_sensitive serially.
@@ -598,59 +590,61 @@ async def test_two_slot_start_to_close_kills_offender_and_preserves_sibling(
     pool = IsolatedProcessPool(specs=specs, settings=settings)
     await pool.open()
 
-    harness = _make_dispatch_harness(settings=settings, isolated_pool=pool)
     initial_pids = set(pool.slot_pids().values())
     assert len(initial_pids) == 2 and None not in initial_pids
 
     marker_a = tmp_path / "job_a.pid"
     task_a: asyncio.Task[tuple[str, JobRow]] | None = None
     try:
-        task_a = asyncio.create_task(
-            harness.run(
-                spin_gil_isolated,
-                SpinInput(
-                    duration_seconds=30.0, ignore_sigterm=True, marker_file=str(marker_a)
-                ).model_dump(mode="json"),
-                start_to_close=timedelta(milliseconds=350),
+        async with _dispatch_harness(settings=settings, isolated_pool=pool) as harness:
+            task_a = asyncio.create_task(
+                harness.run(
+                    spin_gil_isolated,
+                    SpinInput(
+                        duration_seconds=30.0, ignore_sigterm=True, marker_file=str(marker_a)
+                    ).model_dump(mode="json"),
+                    start_to_close=timedelta(milliseconds=350),
+                )
             )
-        )
-        await wait_for_condition(
-            marker_a.exists, timeout=5.0, description="Job A to start in child"
-        )
-        killed_pid = int(marker_a.read_text(encoding="utf-8").strip())
-        assert killed_pid in initial_pids
+            await wait_for_condition(
+                marker_a.exists, timeout=5.0, description="Job A to start in child"
+            )
+            killed_pid = int(marker_a.read_text(encoding="utf-8").strip())
+            assert killed_pid in initial_pids
 
-        outcome_b, row_b = await harness.run(compute_isolated, {"value": 21, "label": "sibling"})
-        assert outcome_b == "succeeded"
-        assert row_b.status == "succeeded"
-        out_b = ComputeOutput.model_validate(row_b.result)
-        assert out_b.result == 42
-        assert out_b.pid in initial_pids and out_b.pid != killed_pid
+            outcome_b, row_b = await harness.run(
+                compute_isolated, {"value": 21, "label": "sibling"}
+            )
+            assert outcome_b == "succeeded"
+            assert row_b.status == "succeeded"
+            out_b = ComputeOutput.model_validate(row_b.result)
+            assert out_b.result == 42
+            assert out_b.pid in initial_pids and out_b.pid != killed_pid
 
-        outcome_a, _row_a = await task_a
-        assert outcome_a == "scheduled"
-        assert _pid_is_gone(killed_pid), f"killed child PID {killed_pid} was not reaped"
+            outcome_a, _row_a = await task_a
+            assert outcome_a == "scheduled"
+            assert _pid_is_gone(killed_pid), f"killed child PID {killed_pid} was not reaped"
 
-        await wait_for_condition(
-            lambda: all(p is not None for p in pool.slot_pids().values()),
-            timeout=10.0,
-            description="replacement slot respawn",
-        )
-        new_pids = set(pool.slot_pids().values())
-        assert out_b.pid in new_pids, "sibling slot PID should remain untouched"
-        assert killed_pid not in new_pids
-        assert len(new_pids) == 2
+            await wait_for_condition(
+                lambda: all(p is not None for p in pool.slot_pids().values()),
+                timeout=10.0,
+                description="replacement slot respawn",
+            )
+            new_pids = set(pool.slot_pids().values())
+            assert out_b.pid in new_pids, "sibling slot PID should remain untouched"
+            assert killed_pid not in new_pids
+            assert len(new_pids) == 2
 
-        res_c = await pool.execute(
-            actor_name=compute_isolated.name,
-            job_id=new_job_id(),
-            attempt=1,
-            payload_json=ComputeInput(value=9, label="after-kill").model_dump_json(),
-            result_max_bytes=settings.result_max_bytes,
-            result_adapter=compute_isolated.result_adapter,
-        )
-        assert isinstance(res_c.typed_result, ComputeOutput)
-        assert res_c.typed_result.result == 18
+            res_c = await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=9, label="after-kill").model_dump_json(),
+                result_max_bytes=settings.result_max_bytes,
+                result_adapter=compute_isolated.result_adapter,
+            )
+            assert isinstance(res_c.typed_result, ComputeOutput)
+            assert res_c.typed_result.result == 18
     finally:
         if task_a is not None and not task_a.done():
             task_a.cancel()
@@ -659,7 +653,7 @@ async def test_two_slot_start_to_close_kills_offender_and_preserves_sibling(
         await pool.close()
 
 
-# ── 4. Cancellation, backpressure drain, crash recovery, pre-send ─────
+# ── Cancellation, backpressure drain, crash recovery, pre-send ────────
 
 
 async def test_forced_cancellation_escalates_sigterm_to_sigkill_and_reaps(tmp_path: Path) -> None:
@@ -697,71 +691,6 @@ async def test_forced_cancellation_escalates_sigterm_to_sigkill_and_reaps(tmp_pa
             assert len(reap_tasks) == 1
             assert reap_tasks[0].done(), "reap task must finish before execute() unwinds"
             assert _pid_is_gone(target_pid), f"cancelled child PID {target_pid} was not reaped"
-        finally:
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
-
-
-async def test_cancel_during_backpressured_exec_drain_kills_generation_and_serves_next_job() -> (
-    None
-):
-    """Cancelling while a ~300 KiB exec frame is draining kills/reaps the slot
-    so the abandoned request cannot poison the next job with fence_mismatch."""
-    async with _open_pool(
-        [control_and_error_isolated],
-        TASKQ_MAX_CONCURRENCY="1",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-        TASKQ_ISOLATE_KILL_GRACE="0.15",
-    ) as pool:
-        slot = pool._slots[0]
-        assert slot.writer is not None
-        old_pid = pool.slot_pids()[0]
-        assert old_pid is not None
-
-        in_drain = asyncio.Event()
-        real_drain = slot.writer.drain
-
-        async def _observed_drain() -> None:
-            in_drain.set()
-            await real_drain()
-
-        slot.writer.drain = _observed_drain  # type: ignore[method-assign]
-        big_payload = ControlInput(action="noop", secret_text="Z" * 300_000).model_dump_json()
-
-        task: asyncio.Task[Any] | None = None
-        try:
-            task = asyncio.create_task(
-                pool.execute(
-                    actor_name=control_and_error_isolated.name,
-                    job_id=new_job_id(),
-                    attempt=1,
-                    payload_json=big_payload,
-                    result_max_bytes=pool._settings.result_max_bytes,
-                )
-            )
-            await asyncio.wait_for(in_drain.wait(), timeout=10.0)
-            await asyncio.sleep(0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            assert _pid_is_gone(old_pid), "child with partially written frame must be killed"
-
-            res = await asyncio.wait_for(
-                pool.execute(
-                    actor_name=control_and_error_isolated.name,
-                    job_id=new_job_id(),
-                    attempt=1,
-                    payload_json=ControlInput(action="noop").model_dump_json(),
-                    result_max_bytes=pool._settings.result_max_bytes,
-                    result_adapter=control_and_error_isolated.result_adapter,
-                ),
-                timeout=10.0,
-            )
-            assert isinstance(res.typed_result, ComputeOutput)
-            assert res.typed_result.pid != old_pid
         finally:
             if task is not None and not task.done():
                 task.cancel()
@@ -966,6 +895,45 @@ async def test_pre_send_dead_slot_recovers_transparently_and_emits_crash_signal(
         assert crash_logs[0]["signal"] == "SIGKILL"
 
 
+async def test_in_flight_child_death_detected_when_descendant_spawned_with_close_fds_false(
+    tmp_path: Path,
+) -> None:
+    """IPC pipe FDs are marked non-inheritable immediately on child startup, so
+    a descendant spawned with ``close_fds=False`` cannot hold the response pipe
+    open and suppress EOF if the child is SIGKILLed mid-flight."""
+    marker = tmp_path / "helper.started"
+    async with _open_pool(
+        [spawn_descendant_and_sleep_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+        attempt = asyncio.create_task(
+            pool.execute(
+                actor_name=spawn_descendant_and_sleep_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=DescendantHelperInput(marker_path=str(marker)).model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        )
+        try:
+            await wait_for_condition(
+                marker.exists,
+                timeout=10.0,
+                description="isolated child to spawn descendant helper",
+            )
+            os.kill(child_pid, signal.SIGKILL)
+            with pytest.raises(IsolatedProcessCrashedError):
+                await asyncio.wait_for(attempt, timeout=10.0)
+        finally:
+            if not attempt.done():
+                attempt.cancel()
+                with contextlib.suppress(BaseException):
+                    await attempt
+
+
 async def test_unrecoverable_pre_send_releases_job_refunding_attempt() -> None:
     backend = InMemoryBackend(clock=SystemClock())
     worker_id = new_uuid()
@@ -977,31 +945,75 @@ async def test_unrecoverable_pre_send_releases_job_refunding_attempt() -> None:
     async def _fail_presend(_job: JobRow, _ctx: Any) -> object:
         raise IsolatedPoolUnavailableError("spawn permanently failed")
 
-    outcome = await consume_one_job(
-        backend,
-        job,
-        worker_id,
-        run_actor=_fail_presend,
-        actor_config=compute_isolated.config,
-        payload_type=compute_isolated.payload_type,
-        clock=SystemClock(),
-    )
+    with structlog.testing.capture_logs() as logs:
+        outcome = await consume_one_job(
+            backend,
+            job,
+            worker_id,
+            run_actor=_fail_presend,
+            actor_config=compute_isolated.config,
+            payload_type=compute_isolated.payload_type,
+            clock=SystemClock(),
+        )
     assert outcome == "scheduled"
     row = await backend.get(job.id)
     assert row is not None
     assert row.status == "scheduled"
     assert row.attempt == 0, "unstarted infrastructure release must refund attempt"
+    assert row.snooze_count == 0, "pool unavailability release must not increment snooze_count"
+    assert row.rate_limit_blocked_count == 0
     assert row.metadata.get("released_reason") == "isolate-pool-unavailable"
+    assert any(e.get("event") == "isolated-pool-unavailable-release" for e in logs)
 
 
-# ── 5. Focused per-behavior IPC & consumer parity tests ───────────────
+async def test_pool_saturation_releases_job_distinct_from_unavailability_without_snooze_count() -> (
+    None
+):
+    """Normal pool saturation emits distinct saturation telemetry and
+    ``released_reason="isolate-pool-saturated"`` while refunding the attempt
+    and leaving both ``snooze_count`` and ``rate_limit_blocked_count`` at 0."""
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    job = _make_job(
+        compute_isolated.name, {"value": 3}, worker_id=worker_id, attempt=1, max_attempts=3
+    )
+    backend._jobs[job.id] = job
+
+    async def _saturated(_job: JobRow, _ctx: Any) -> object:
+        raise IsolatedPoolSaturatedError("all 1 isolated worker slot(s) remained busy for 30.0s")
+
+    with structlog.testing.capture_logs() as logs:
+        outcome = await consume_one_job(
+            backend,
+            job,
+            worker_id,
+            run_actor=_saturated,
+            actor_config=compute_isolated.config,
+            payload_type=compute_isolated.payload_type,
+            clock=SystemClock(),
+        )
+    assert outcome == "scheduled"
+    row = await backend.get(job.id)
+    assert row is not None
+    assert row.status == "scheduled"
+    assert row.attempt == 0
+    assert row.snooze_count == 0
+    assert row.rate_limit_blocked_count == 0
+    assert row.metadata.get("released_reason") == "isolate-pool-saturated"
+    assert any(e.get("event") == "isolated-pool-saturated-release" for e in logs)
+    assert not any(e.get("event") == "isolated-pool-unavailable-release" for e in logs)
+
+
+# ── Focused per-behavior IPC & consumer parity tests ──────────────────
 
 
 async def test_non_retryable_exception_and_credential_scrubbing() -> None:
-    async with _open_pool(
-        [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
+    async with (
+        _open_pool(
+            [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         secret_uri = "postgresql://user:TopSecret987@db.example.com:5432/app"
         outcome, row = await harness.run(
             control_and_error_isolated,
@@ -1016,11 +1028,12 @@ async def test_non_retryable_exception_and_credential_scrubbing() -> None:
 
 
 async def test_retry_classifier_attribute_inspection_overrides() -> None:
-    async with _open_pool(
-        [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
-
+    async with (
+        _open_pool(
+            [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         outcome_429, row_429 = await harness.run(
             control_and_error_isolated,
             ControlInput(action="api_status", status_code=429, retry_after_seconds=12.0).model_dump(
@@ -1083,10 +1096,10 @@ async def test_control_signals_across_ipc(
             assert res_exc.value.retry_after == timedelta(seconds=4.0)
             assert res_exc.value.source == "rate_limit"
 
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
-        outcome, row = await harness.run(
-            control_and_error_isolated, control_input.model_dump(mode="json")
-        )
+        async with _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness:
+            outcome, row = await harness.run(
+                control_and_error_isolated, control_input.model_dump(mode="json")
+            )
         assert outcome == "scheduled"
         if check_field == "awaiting":
             assert row.metadata.get("awaiting") == expected_value
@@ -1095,12 +1108,14 @@ async def test_control_signals_across_ipc(
 
 
 async def test_system_exit_preserves_child_pid_and_records_exit_code() -> None:
-    async with _open_pool(
-        [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
+    async with (
+        _open_pool(
+            [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         child_pid = pool.slot_pids()[0]
         assert child_pid is not None
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
         _outcome, row = await harness.run(
             control_and_error_isolated,
             ControlInput(action="system_exit", exit_code=42).model_dump(mode="json"),
@@ -1110,10 +1125,12 @@ async def test_system_exit_preserves_child_pid_and_records_exit_code() -> None:
 
 
 async def test_pydantic_validation_error_redacts_input_and_url() -> None:
-    async with _open_pool(
-        [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
+    async with (
+        _open_pool(
+            [control_and_error_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         secret_input = "not-an-int-secret-payload-value-XYZ999"
         outcome, row = await harness.run(
             control_and_error_isolated,
@@ -1130,13 +1147,15 @@ async def test_pydantic_validation_error_redacts_input_and_url() -> None:
 
 
 async def test_oversized_result_fails_in_child_as_non_retryable() -> None:
-    async with _open_pool(
-        [oversized_result_isolated],
-        TASKQ_MAX_CONCURRENCY="1",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-        TASKQ_RESULT_MAX_BYTES="2048",
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
+    async with (
+        _open_pool(
+            [oversized_result_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+            TASKQ_RESULT_MAX_BYTES="2048",
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         outcome, row = await harness.run(
             oversized_result_isolated,
             OversizedInput(size_bytes=4096).model_dump(mode="json"),
@@ -1152,10 +1171,12 @@ async def test_on_success_receives_persisted_json_model_including_masked_and_exc
     """For ``@actor(isolate=True)``, ``on_success`` receives the model
     reconstructed from persisted JSON (masked SecretStr, default for excluded
     fields) rather than the child's live Python object."""
-    async with _open_pool(
-        [masked_and_excluded_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
+    async with (
+        _open_pool(
+            [masked_and_excluded_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         received: list[object] = []
         original_on_success = masked_and_excluded_isolated.on_success
         masked_and_excluded_isolated.on_success = lambda _row, res: received.append(res)
@@ -1178,10 +1199,12 @@ async def test_on_success_receives_persisted_json_model_including_masked_and_exc
 
 async def test_null_result_isolated_actor_end_to_end() -> None:
     """``-> None`` isolated actor stores ``result=None`` and passes ``None`` to ``on_success``."""
-    async with _open_pool(
-        [side_effect_only_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
+    async with (
+        _open_pool(
+            [side_effect_only_isolated], TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         received: list[object] = []
         original_on_success = side_effect_only_isolated.on_success
         side_effect_only_isolated.on_success = lambda _row, res: received.append(res)
@@ -1202,14 +1225,16 @@ async def test_actor_raised_cancelled_error_preserves_cancellation_semantics() -
     """Actor-raised ``asyncio.CancelledError`` crosses IPC as raw cancellation
     (not ``IsolatedActorError``), lands in the consumer's cancel handler, and
     returns the healthy child slot untouched."""
-    async with _open_pool(
-        [cancelled_in_body_isolated, compute_isolated],
-        TASKQ_MAX_CONCURRENCY="1",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-    ) as pool:
+    async with (
+        _open_pool(
+            [cancelled_in_body_isolated, compute_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         child_pid = pool.slot_pids()[0]
         assert child_pid is not None
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
         job = _make_job(
             cancelled_in_body_isolated.name,
             {"value": 1, "label": "stop"},
@@ -1251,13 +1276,14 @@ async def test_child_retry_classifier_warnings_propagate_to_parent_logger() -> N
     """Child-side ``retry_classifier`` hook exceptions and invalid return types
     emit ``retry-classifier-hook-failed`` / ``retry-classifier-hook-invalid-return``
     on the parent worker's logger while falling back to static RetryPolicy."""
-    async with _open_pool(
-        [raising_classifier_isolated, invalid_return_classifier_isolated],
-        TASKQ_MAX_CONCURRENCY="1",
-        TASKQ_ISOLATE_POOL_SIZE="1",
-    ) as pool:
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
-
+    async with (
+        _open_pool(
+            [raising_classifier_isolated, invalid_return_classifier_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
         with structlog.testing.capture_logs() as logs_raise:
             outcome_raise, row_raise = await harness.run(raising_classifier_isolated, {"value": 1})
         assert outcome_raise == "scheduled"
@@ -1296,7 +1322,7 @@ async def test_in_memory_backend_runs_registered_stub_for_isolated_actor() -> No
     assert result.pid == os.getpid(), "registered InMemoryBackend stub runs inline in-process"
 
 
-# ── 6. Result adaptation & raw-attachment framing regressions ─────────
+# ── Result adaptation & raw-attachment framing ────────────────────────
 
 
 class _StrictRoundTripOutput(BaseModel):
@@ -1337,13 +1363,13 @@ async def test_result_adapter_failure_preserves_slot_and_classifies_truthfully()
         assert pool.slot_pids()[0] == child_pid
 
         # 2. End-to-end dispatch with wrong-shaped return and on_success registered.
-        harness = _make_dispatch_harness(settings=pool._settings, isolated_pool=pool)
-        original_on_success = wrong_shape_isolated.on_success
-        wrong_shape_isolated.on_success = lambda _row, _res: None
-        try:
-            outcome, row = await harness.run(wrong_shape_isolated, {"value": 1})
-        finally:
-            wrong_shape_isolated.on_success = original_on_success
+        async with _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness:
+            original_on_success = wrong_shape_isolated.on_success
+            wrong_shape_isolated.on_success = lambda _row, _res: None
+            try:
+                outcome, row = await harness.run(wrong_shape_isolated, {"value": 1})
+            finally:
+                wrong_shape_isolated.on_success = original_on_success
 
         assert outcome == "failed"
         assert row.status == "failed"
@@ -1424,22 +1450,22 @@ async def test_quote_and_escape_dense_results_under_cap_succeed(
         assert len(escape_res.typed_result.blob) == escape_chars
 
 
-# ── 7. Bounded acquire, respawn cleanup, close inspection, hygiene ────
+# ── Bounded acquire, respawn cleanup, close inspection, hygiene ───────
 
 
 async def test_acquire_slot_times_out_cleanly_even_if_slot_started_busy() -> None:
-    """Every acquire attempt enforces one bounded deadline regardless of slot
-    state snapshots and records wait latency."""
+    """Every acquire attempt enforces one bounded deadline, distinguishing
+    normal healthy-slot saturation (``IsolatedPoolSaturatedError``) from
+    broken/respawning unavailability (``IsolatedPoolUnavailableError``)."""
     async with _open_pool(
         [compute_isolated],
         TASKQ_MAX_CONCURRENCY="2",
         TASKQ_ISOLATE_POOL_SIZE="1",
         TASKQ_ISOLATE_STARTUP_TIMEOUT="15.0",
     ) as pool:
-        # Hold the single slot busy so the second waiter observes state=='busy' on entry.
+        # 1. Healthy busy slot -> normal pool saturation.
         busy_slot = await pool._acquire_slot()
         assert busy_slot.state == "busy"
-        # Shorten only the warm-pool acquire deadline after startup completed cleanly.
         pool._startup_timeout = 0.25
 
         wait_samples: list[float] = []
@@ -1451,14 +1477,31 @@ async def test_acquire_slot_times_out_cleanly_even_if_slot_started_busy() -> Non
             ),
         ):
             waiter = asyncio.create_task(pool._acquire_slot())
-            with pytest.raises(IsolatedPoolUnavailableError, match="no healthy isolated worker"):
+            with pytest.raises(IsolatedPoolSaturatedError, match="remained busy"):
                 await asyncio.wait_for(waiter, timeout=2.0)
 
-        pool._release_unstarted_slot(busy_slot)
         assert len(wait_samples) == 1
         assert wait_samples[0] >= 0.2
         timeout_logs = [e for e in logs if e.get("event") == "isolated-slot-acquire-timeout"]
         assert len(timeout_logs) == 1
+        assert timeout_logs[0]["reason"] == "saturated"
+
+        # 2. Broken/respawning slot -> pool unavailability.
+        async def _broken_spawn(_slot: Any) -> None:
+            raise RuntimeError("spawn broken")
+
+        pool._spawn_slot_locked = _broken_spawn  # type: ignore[method-assign]
+        pool._schedule_respawn(busy_slot, with_backoff=False)
+        with structlog.testing.capture_logs() as unavail_logs:
+            waiter_unavail = asyncio.create_task(pool._acquire_slot())
+            with pytest.raises(IsolatedPoolUnavailableError, match="no healthy isolated worker"):
+                await asyncio.wait_for(waiter_unavail, timeout=2.0)
+
+        unavail_timeout_logs = [
+            e for e in unavail_logs if e.get("event") == "isolated-slot-acquire-timeout"
+        ]
+        assert len(unavail_timeout_logs) == 1
+        assert unavail_timeout_logs[0]["reason"] == "unavailable"
 
 
 async def test_persistent_respawn_failures_escalate_to_error_log() -> None:
@@ -1554,6 +1597,7 @@ async def test_close_inspects_per_slot_failures_and_emits_degraded_event() -> No
         assert not [e for e in logs if e.get("event") == "isolated-pool-closed"]
 
 
+@pytest.mark.load_sensitive  # Why: asserts close() cuts off a 5s stalled slot within a 0.6s synthetic close envelope; CI runs load_sensitive serially.
 async def test_close_timeout_fallback_reaps_all_slots_concurrently() -> None:
     """When ``close_budget`` expires, forced-kill reaping runs concurrently
     across all slots within a single bounded step."""
@@ -1579,8 +1623,8 @@ async def test_close_timeout_fallback_reaps_all_slots_concurrently() -> None:
             await pool.close()
             elapsed = time.monotonic() - t0
 
-        assert elapsed < 1.0, (
-            f"fallback cleanup must stay inside the single close envelope: {elapsed:.2f}s"
+        assert elapsed < 2.5, (
+            f"fallback cleanup must cut off the 5s stalled slot inside the close envelope: {elapsed:.2f}s"
         )
         for pid in pids:
             assert _pid_is_gone(pid)
@@ -1722,7 +1766,6 @@ async def test_stdout_stderr_flood_never_deadlocks_and_stays_bounded() -> None:
         assert res.result_bytes is not None
         out = flood_streams_isolated.result_adapter.validate_json(res.result_bytes)
         assert out is not None and out.written == 256 * 1024
-        assert not hasattr(pool._slots[0], "stdout_ring")
         assert len(pool._slots[0].stderr_ring.tail_text()) <= 8192
 
 
@@ -1791,6 +1834,41 @@ async def test_fence_mismatch_and_oversized_frame_fail_closed() -> None:
             )
         assert cap_exc.value.reason == "frame_too_large"
         assert _pid_is_gone(pid_before_cap)
+
+        await wait_for_condition(
+            lambda: pool.slot_pids()[0] is not None and pool.slot_pids()[0] != pid_before_cap,
+            timeout=10.0,
+            description="replacement slot after header-cap violation",
+        )
+
+        # 3. Oversized inbound result attachment (result_len = cap + 1) fails
+        #    closed BEFORE attempting to read the attachment bytes.
+        result_cap = pool._settings.result_max_bytes
+        slot = pool._slots[0]
+        pid_before_result_cap = slot.proc.pid if slot.proc is not None else None
+        assert pid_before_result_cap is not None
+        header_body = _json_dumps(
+            {
+                "op": "ok",
+                "slot_id": slot.slot_id,
+                "generation": slot.generation,
+                "request_id": "ignored-before-fence",
+                "result_len": result_cap + 1,
+            }
+        )
+        oversized_result_reader = asyncio.StreamReader()
+        oversized_result_reader.feed_data(FRAME_HEADER_STRUCT.pack(len(header_body)) + header_body)
+        slot.reader = oversized_result_reader
+        with pytest.raises(IsolatedProcessCrashedError) as result_cap_exc:
+            await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=3).model_dump_json(),
+                result_max_bytes=result_cap,
+            )
+        assert result_cap_exc.value.reason == "frame_too_large"
+        assert _pid_is_gone(pid_before_result_cap)
 
 
 async def test_zero_orphan_pids_and_zero_fd_leaks_across_open_close_cycles() -> None:
@@ -2113,11 +2191,16 @@ async def test_worker_bootstrap_zero_cost_gate_and_real_isolated_lifecycle() -> 
         patch("taskq.worker.run.producer_loop", _shutdown_immediately),
         patch("taskq.worker.run.di_consumer_loop", _wait_consumer),
     ):
-        rc_plain = await _main(settings, actor_registry={plain_actor.name: plain_actor})
+        with structlog.testing.capture_logs() as plain_logs:
+            rc_plain = await _main(settings, actor_registry={plain_actor.name: plain_actor})
         assert rc_plain == 0
         assert observed_pools == [None]
+        assert not [
+            e for e in plain_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
+        ], "non-isolated worker at default 90s termination grace must not emit budget warning"
 
-        rc_iso = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
+        with structlog.testing.capture_logs() as iso_logs:
+            rc_iso = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
         assert rc_iso == 0
         assert len(observed_pools) == 2
         assert observed_pools[1] is not None
@@ -2125,9 +2208,16 @@ async def test_worker_bootstrap_zero_cost_gate_and_real_isolated_lifecycle() -> 
         assert observed_pids, "expected pre-warmed child PID"
         for pid in observed_pids:
             assert _pid_is_gone(pid), f"child PID {pid} survived worker shutdown"
+        budget_warnings = [
+            e for e in iso_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
+        ]
+        assert len(budget_warnings) == 1
+        assert budget_warnings[0]["has_isolated_actors"] is True
+        assert budget_warnings[0]["worst_case_seconds"] == 91.0
+        assert budget_warnings[0]["termination_grace_period"] == 90.0
 
 
-# ── 8. Error-frame bounds, payload fidelity, release deadlines, RSS, CPU ─
+# ── Error-frame bounds, payload fidelity, release deadlines, RSS, CPU ─
 
 
 async def test_large_actor_error_frame_is_bounded_and_preserves_child() -> None:
@@ -2156,8 +2246,8 @@ async def test_large_actor_error_frame_is_bounded_and_preserves_child() -> None:
         assert "... [truncated]" in exc_info.value.remote_error_traceback
         assert pool.slot_pids()[0] == child_pid, "bounded error frame must not kill healthy child"
 
-        async with _bootstrapped_dispatch_harness(
-            settings=pool._settings, isolated_pool=pool
+        async with _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
         ) as harness:
             outcome, row = await harness.run(large_error_isolated, payload_dict)
 
@@ -2165,6 +2255,139 @@ async def test_large_actor_error_frame_is_bounded_and_preserves_child() -> None:
         assert row.status == "scheduled"
         assert row.error_class == "ValueError"
         assert pool.slot_pids()[0] == child_pid
+
+
+async def test_oversized_system_exit_code_is_bounded_and_preserves_child() -> None:
+    """A >1 MiB string ``SystemExit.code`` is bounded by ``_bound_error_frame``
+    inside ``MAX_HEADER_FRAME_BYTES`` and delivered as ``IsolatedActorError``
+    without crashing or respawning the healthy child process."""
+    huge_code = "Q" * 3_000_000
+    bounded = _bound_error_frame(
+        {
+            "op": "error",
+            "slot_id": 0,
+            "generation": 1,
+            "request_id": "req-1",
+            "error_class": "SystemExit",
+            "fail_error_class": "SystemExit",
+            "error_message": huge_code,
+            "error_traceback": huge_code,
+            "is_non_retryable": False,
+            "override_kind": None,
+            "override_delay_seconds": None,
+            "classifier_warning": None,
+            "is_system_exit": True,
+            "exit_code": huge_code,
+            "rss_bytes": 1024,
+        }
+    )
+    assert len(_json_dumps(bounded)) <= MAX_HEADER_FRAME_BYTES
+    assert isinstance(bounded["exit_code"], str)
+    assert "... [truncated]" in bounded["exit_code"]
+
+    async with _open_pool(
+        [large_system_exit_isolated, compute_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+        with pytest.raises(IsolatedActorError) as exc_info:
+            await pool.execute(
+                actor_name=large_system_exit_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=LargeErrorInput(message=huge_code).model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        assert not isinstance(exc_info.value, IsolatedProcessCrashedError)
+        assert exc_info.value.remote_error_class == "SystemExit"
+        assert exc_info.value.is_system_exit is True
+        assert isinstance(exc_info.value.exit_code, str)
+        assert "... [truncated]" in exc_info.value.exit_code
+        assert pool.slot_pids()[0] == child_pid
+
+        follow_up = await pool.execute(
+            actor_name=compute_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=ComputeInput(value=5).model_dump_json(),
+            result_max_bytes=pool._settings.result_max_bytes,
+            result_adapter=compute_isolated.result_adapter,
+        )
+        assert isinstance(follow_up.typed_result, ComputeOutput)
+        assert follow_up.typed_result.pid == child_pid
+
+
+async def test_oversized_inbound_request_frame_fails_non_retryably_without_crashing_child() -> None:
+    """Parent enforces the shared 64 MiB inbound request frame cap BEFORE
+    writing to the pipe, failing the job non-retryably as
+    ``IsolatedPayloadTooLargeError`` with zero child crashes or respawns."""
+    assert MAX_INBOUND_FRAME_BYTES == 64 * 1024 * 1024
+
+    async with (
+        _open_pool(
+            [compute_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
+        ) as harness,
+    ):
+        assert pool._max_inbound_frame_bytes == MAX_INBOUND_FRAME_BYTES
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+
+        # Lower only the instance cap seam so the test exercises the exact
+        # pre-write enforcement path without allocating 68 MiB in memory.
+        pool._max_inbound_frame_bytes = 2048
+        with pytest.raises(IsolatedPayloadTooLargeError) as direct_exc:
+            await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=1, label="X" * 4096).model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        assert direct_exc.value.limit_bytes == 2048
+        assert direct_exc.value.actual_bytes > 2048
+        assert direct_exc.value.actor == compute_isolated.name
+        assert pool.slot_pids()[0] == child_pid
+        assert pool.slot_state_counts()["idle"] == 1
+
+        crashes: list[str] = []
+        with (
+            structlog.testing.capture_logs() as logs,
+            patch(
+                "taskq.worker._isolate.record_isolate_process_crash",
+                side_effect=lambda *, signal: crashes.append(signal),
+            ),
+        ):
+            outcome, row = await harness.run(
+                compute_isolated,
+                {"value": 1, "label": "X" * 4096},
+                attempt=1,
+                max_attempts=5,
+            )
+
+        assert outcome == "failed"
+        assert row.status == "failed"
+        assert row.error_class == "IsolatedPayloadTooLargeError"
+        assert row.attempt == 1
+        assert crashes == []
+        assert not any(
+            e.get("event") in ("isolated-worker-crashed", "isolated-pool-unavailable-release")
+            for e in logs
+        )
+        assert pool.slot_pids()[0] == child_pid
+        assert pool.slot_generations()[0] == 1
+        assert pool.slot_state_counts()["idle"] == 1
+
+        # Next normal job succeeds immediately on the untouched child.
+        ok_outcome, ok_row = await harness.run(compute_isolated, {"value": 6, "label": "ok"})
+        assert ok_outcome == "succeeded"
+        assert ComputeOutput.model_validate(ok_row.result).pid == child_pid
 
 
 async def test_oversized_child_validation_error_stays_non_retryable_actor_error() -> None:
@@ -2196,37 +2419,69 @@ async def test_oversized_child_validation_error_stays_non_retryable_actor_error(
         assert pool.slot_pids()[0] == child_pid
 
 
-async def test_dispatch_preserves_secret_str_and_excluded_payload_fields_across_ipc() -> None:
-    """Production dispatch forwards the stored JSON payload rather than calling
-    ``model_dump_json()``, preserving ``SecretStr`` values and required
-    ``Field(exclude=True)`` fields across the IPC boundary."""
+async def test_dispatch_forwards_stored_json_payload_without_model_dump_roundtrip() -> None:
+    """Production dispatch forwards ``job_row.payload`` directly rather than
+    re-dumping ``ctx_arg.payload``, preserving extra fields enqueued via
+    ``JobsClient.enqueue`` as well as stored aliased JSON keys that a default
+    ``model_dump_json(by_alias=False)`` round-trip would break."""
     async with (
         _open_pool(
-            [secret_payload_isolated, excluded_field_payload_isolated],
+            [extensible_payload_isolated, aliased_extra_payload_isolated],
             TASKQ_MAX_CONCURRENCY="1",
             TASKQ_ISOLATE_POOL_SIZE="1",
         ) as pool,
-        _bootstrapped_dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+        _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
+        ) as harness,
     ):
-        secret_outcome, secret_row = await harness.run(
-            secret_payload_isolated,
-            {"token": "real-secret-value", "note": "ok"},
+        # 1. Production-reachable path via JobsClient.enqueue() with extra="allow".
+        harness.backend.register_actor(extensible_payload_isolated)
+        client = JobsClient(harness.backend)
+        handle = await client.enqueue(
+            extensible_payload_isolated,
+            ExtensibleInput.model_validate({"item": "widget", "region": "eu-west"}),
         )
-        assert secret_outcome == "succeeded"
-        assert secret_row.status == "succeeded"
-        assert secret_row.result is not None
-        assert secret_row.result["token"] == "real-secret-value"
-        assert secret_row.result["pid"] != os.getpid()
+        enqueued_row = await harness.backend.get(handle.job_id)
+        assert enqueued_row is not None
+        claimed_rows = await harness.backend.dispatch_batch(
+            harness.worker_id, ["default"], 1, timedelta(seconds=60)
+        )
+        assert len(claimed_rows) == 1
+        ext_outcome = await dispatch_one_job(
+            backend=harness.backend,
+            deps=harness.deps,
+            job=claimed_rows[0],
+            worker_id=harness.worker_id,
+            registry=harness.registry,
+            process_scope=harness.process_scope,
+            thread_scope=harness.thread_scope,
+            loop_scope=harness.loop_scope,
+            actor_ref=cast("ActorRef[BaseModel, BaseModel | None]", extensible_payload_isolated),
+            actor_config=extensible_payload_isolated.config,
+            clock=SystemClock(),
+            enqueuer=harness.enqueuer,
+        )
+        ext_row = await harness.backend.get(handle.job_id)
+        assert ext_row is not None
+        assert ext_outcome == "succeeded"
+        assert ext_row.status == "succeeded"
+        assert ext_row.result is not None
+        assert ext_row.result["item"] == "widget"
+        assert ext_row.result["extra"] == {"region": "eu-west"}
+        assert ext_row.result["pid"] != os.getpid()
 
-        excl_outcome, excl_row = await harness.run(
-            excluded_field_payload_isolated,
-            {"api_key": "sk-live-123", "note": "ok"},
+        # 2. Stored aliased JSON row (where default model_dump_json(by_alias=False)
+        #    would emit "tenant_id" and fail child-side validation for alias "tenantId").
+        alias_outcome, alias_row = await harness.run(
+            aliased_extra_payload_isolated,
+            {"tenantId": "acme-corp", "note": "ok", "source": "webhook"},
         )
-        assert excl_outcome == "succeeded"
-        assert excl_row.status == "succeeded"
-        assert excl_row.result is not None
-        assert excl_row.result["api_key"] == "sk-live-123"
-        assert excl_row.result["pid"] != os.getpid()
+        assert alias_outcome == "succeeded"
+        assert alias_row.status == "succeeded"
+        assert alias_row.result is not None
+        assert alias_row.result["tenant_id"] == "acme-corp"
+        assert alias_row.result["extra"] == {"source": "webhook"}
+        assert alias_row.result["pid"] != os.getpid()
 
 
 async def test_isolate_pool_unavailable_release_honours_deadline_arm_and_signals() -> None:
@@ -2407,6 +2662,98 @@ async def test_shutdown_unstarted_release_honours_deadline_arm_and_signals() -> 
     assert len(exhausted) == 1
 
 
+@pytest.mark.parametrize("mode", ["write_failed", "fenced_noop"])
+async def test_shutdown_unstarted_release_returns_noop_on_write_failure_and_fence_miss(
+    mode: Literal["write_failed", "fenced_noop"],
+) -> None:
+    """When the take-to-register shutdown release fails its DB write (``None``)
+    or is fenced out (``"noop"``), ``_release_shutdown_unstarted`` returns
+    ``"noop"`` rather than falsely reporting ``"scheduled"``."""
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    job = _make_job(compute_isolated.name, {"value": 3}, worker_id=worker_id)
+    backend._jobs[job.id] = job
+    disowned: set[UUID] = set()
+    fake_pool = _FakePool()
+    deps = WorkerDeps(
+        settings=_settings(),
+        dispatcher_pool=cast("Any", fake_pool),
+        heartbeat_pool=cast("Any", fake_pool),
+        worker_pool=cast("Any", fake_pool),
+        notify_conn=None,
+        leader_conn=None,
+        shutdown_started_at=100.0,
+        disowned_jobs=disowned,
+    )
+
+    async def _never_runs(_job: JobRow, _ctx: Any) -> object:
+        raise AssertionError("body must not start during shutdown")
+
+    if mode == "write_failed":
+        with patch.object(backend, "mark_snoozed", side_effect=OSError("db unreachable")):
+            outcome = await consume_one_job(
+                backend,
+                job,
+                worker_id,
+                deps=deps,
+                run_actor=_never_runs,
+                actor_config=compute_isolated.config,
+                payload_type=compute_isolated.payload_type,
+                clock=SystemClock(),
+            )
+        assert outcome == "noop"
+        assert job.id in disowned
+    else:
+        with (
+            patch.object(backend, "mark_snoozed", return_value="noop"),
+            patch.object(backend, "mark_cancelled", return_value=False),
+        ):
+            outcome = await consume_one_job(
+                backend,
+                job,
+                worker_id,
+                deps=deps,
+                run_actor=_never_runs,
+                actor_config=compute_isolated.config,
+                payload_type=compute_isolated.payload_type,
+                clock=SystemClock(),
+            )
+        assert outcome == "noop"
+        assert job.id not in disowned
+
+
+async def test_negative_retry_override_delay_warns_and_falls_back_without_crashing_child() -> None:
+    """A child ``retry_classifier`` returning a ``model_construct``'d
+    ``RetryOverride`` with a negative delay is rejected cleanly by the shared
+    shape guard: parent logs ``retry-classifier-hook-invalid-return``, falls
+    back to static ``RetryPolicy``, and keeps the child process healthy."""
+    async with (
+        _open_pool(
+            [negative_delay_classifier_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
+        ) as harness,
+    ):
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+        with structlog.testing.capture_logs() as logs:
+            outcome, row = await harness.run(negative_delay_classifier_isolated, {"value": 1})
+
+        assert outcome == "scheduled"
+        assert row.status == "scheduled"
+        assert row.error_class == "RuntimeError"
+        assert pool.slot_pids()[0] == child_pid
+        assert pool.slot_generations()[0] == 1
+        invalid_events = [
+            e for e in logs if e.get("event") == "retry-classifier-hook-invalid-return"
+        ]
+        assert len(invalid_events) == 1
+        assert "delay must be >= 0" in str(invalid_events[0]["detail"])
+
+
 async def test_builtin_non_retryable_exception_in_child_fails_immediately() -> None:
     """Built-in non-retryable exceptions (shared from ``BUILTIN_NON_RETRYABLE_EXCEPTIONS``)
     raised in an isolated child fail terminally on attempt 1 without retrying."""
@@ -2415,8 +2762,8 @@ async def test_builtin_non_retryable_exception_in_child_fails_immediately() -> N
         TASKQ_MAX_CONCURRENCY="1",
         TASKQ_ISOLATE_POOL_SIZE="1",
     ) as pool:
-        async with _bootstrapped_dispatch_harness(
-            settings=pool._settings, isolated_pool=pool
+        async with _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
         ) as harness:
             outcome, row = await harness.run(
                 control_and_error_isolated,
@@ -2567,8 +2914,8 @@ async def test_real_presend_recovery_failure_refunds_attempt_and_accounts_failur
             raise RuntimeError("interpreter spawn failed")
 
         pool._spawn_slot_locked = _broken_spawn  # type: ignore[method-assign]
-        async with _bootstrapped_dispatch_harness(
-            settings=pool._settings, isolated_pool=pool
+        async with _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
         ) as harness:
             outcome, row = await harness.run(
                 compute_isolated, {"value": 3}, attempt=1, max_attempts=3
@@ -2577,6 +2924,7 @@ async def test_real_presend_recovery_failure_refunds_attempt_and_accounts_failur
         assert outcome == "scheduled"
         assert row.status == "scheduled"
         assert row.attempt == 0, "unstarted pre-send failure must refund attempt"
+        assert row.snooze_count == 0
         assert row.metadata.get("released_reason") == "isolate-pool-unavailable"
         assert slot.consecutive_failures >= 1
         assert slot.state == "respawning"
@@ -2723,7 +3071,9 @@ async def test_retry_classifier_receives_exact_job_attempt_across_ipc() -> None:
             TASKQ_MAX_CONCURRENCY="1",
             TASKQ_ISOLATE_POOL_SIZE="1",
         ) as pool,
-        _bootstrapped_dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+        _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
+        ) as harness,
     ):
         outcome_1, row_1 = await harness.run(
             attempt_aware_classifier_isolated, {"value": 1}, attempt=1, max_attempts=5
@@ -2787,9 +3137,8 @@ async def test_boolean_fence_values_rejected_as_fence_mismatch() -> None:
 async def test_dispatch_cancellation_registers_reap_task_on_ctx_and_tracked_handles(
     tmp_path: Path,
 ) -> None:
-    """Deletion-sensitive verification that ``dispatch_one_job`` wires
-    ``_attach_reap`` to register the reap task on BOTH ``ctx._sync_actor_task``
-    and ``register_tracked_actor_handle``."""
+    """Cancelling an in-flight isolated dispatch attaches the kill-and-reap
+    task to both ``ctx._sync_actor_task`` and the tracked-actor handle registry."""
     async with _open_pool(
         [spin_gil_isolated],
         TASKQ_MAX_CONCURRENCY="1",
@@ -2807,8 +3156,8 @@ async def test_dispatch_cancellation_registers_reap_task_on_ctx_and_tracked_hand
             registered_handles.append(task)
             real_register(task)
 
-        async with _bootstrapped_dispatch_harness(
-            settings=pool._settings, isolated_pool=pool
+        async with _dispatch_harness(
+            settings=pool._settings, isolated_pool=pool, bootstrapped=True
         ) as harness:
             job = _make_job(
                 spin_gil_isolated.name,

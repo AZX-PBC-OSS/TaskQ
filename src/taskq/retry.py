@@ -48,6 +48,7 @@ from taskq.constants import (
 )
 from taskq.exceptions import (
     IsolatedActorError,
+    IsolatedPayloadTooLargeError,
     IsolatedProcessCrashedError,
     IsolatedResultValidationError,
     PayloadValidationError,
@@ -101,6 +102,7 @@ BUILTIN_NON_RETRYABLE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     ValidationError,
     ResultTooLarge,
     UnencodableValue,
+    IsolatedPayloadTooLargeError,
     IsolatedResultValidationError,
     RateLimitCostError,
 )
@@ -591,11 +593,12 @@ def _override_shape_error(override: object) -> str | None:
     construction can never fail here (the model's own validators enforce
     both fields), so the check only ever rejects the bypass cases:
 
-    * a ``delay`` that is not a ``timedelta``/``None`` would raise
-      (``AttributeError``/``TypeError``) inside
-      :meth:`RetryClassifier._retry_decision`'s ceiling arithmetic —
-      an escape from the hook-isolation boundary, whose contract is that
-      a broken hook is logged and skipped, never propagated;
+    * a ``delay`` that is not a ``timedelta``/``None`` — or is a negative
+      ``timedelta`` — would raise inside
+      :meth:`RetryClassifier._retry_decision`'s ceiling arithmetic or violate
+      the isolated IPC non-negative delay contract — an escape from the
+      hook-isolation boundary, whose contract is that a broken hook is logged
+      and skipped, never propagated;
     * a ``kind`` outside the :data:`RetryKind` vocabulary would fall
       through the decision ladder's kind comparisons into its final
       branch — silently governed as ``indefinite``, the haunt class —
@@ -608,8 +611,11 @@ def _override_shape_error(override: object) -> str | None:
     if not isinstance(override, RetryOverride):
         return f"not a RetryOverride, a {type(override).__name__}"
     delay = override.delay
-    if delay is not None and not isinstance(delay, timedelta):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declared type is timedelta | None, but this guard exists precisely for a model_construct'd RetryOverride whose fields bypassed pydantic validation — at runtime delay can be anything; the isinstance is the check.
-        return f"delay is a {type(delay).__name__}, not a timedelta | None"
+    if delay is not None:
+        if not isinstance(delay, timedelta):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declared type is timedelta | None, but this guard exists precisely for a model_construct'd RetryOverride whose fields bypassed pydantic validation — at runtime delay can be anything; the isinstance is the check.
+            return f"delay is a {type(delay).__name__}, not a timedelta | None"
+        if delay < timedelta(0):
+            return f"delay must be >= 0, got {delay!r}"
     kind = override.kind
     if kind is None:
         return None

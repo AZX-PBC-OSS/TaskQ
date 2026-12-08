@@ -54,7 +54,7 @@ _LOCK_LEASE = timedelta(seconds=60)
 _ILLEGAL_OUTCOMES = ("succeeded", "failed", "cancelled", "crashed", "scheduled")
 
 #: The legal set, mirrored from the alias for the message assertion.
-_LEGAL_OUTCOMES = ("snoozed", "reservation_denied", "rate_limit_denied")
+_LEGAL_OUTCOMES = ("snoozed", "reservation_denied", "rate_limit_denied", "released")
 
 
 async def _running_job(backend: Backend) -> tuple[JobId, UUID]:

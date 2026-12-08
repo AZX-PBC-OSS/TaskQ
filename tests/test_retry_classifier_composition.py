@@ -637,3 +637,41 @@ def test_hook_override_cannot_resurrect_unconditional_fail_classes() -> None:
         override=RetryOverride(kind="non_retryable"),
     )
     assert isinstance(direct, Fail) and direct.error_class == "PayloadValidationError"
+
+
+def test_negative_delay_model_construct_override_is_rejected_and_skipped() -> None:
+    """A ``model_construct``'d ``RetryOverride`` with a negative ``timedelta``
+    delay is rejected by the shared shape guard in both composition and
+    ``decide_after_failure``, logging ``retry-classifier-hook-invalid-return``
+    and falling back to the next classifier or static policy."""
+    import structlog.testing
+
+    def bad_negative(_exc: BaseException, _attempt: int) -> RetryOverride | None:
+        return RetryOverride.model_construct(kind="transient", delay=timedelta(seconds=-5))
+
+    def fallback_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | None:
+        return RetryOverride(kind="indefinite", delay=timedelta(seconds=7))
+
+    composed = compose_retry_classifiers(bad_negative, fallback_classifier)
+    with structlog.testing.capture_logs() as comp_logs:
+        comp_override = composed(RuntimeError("boom"), 1)
+    assert comp_override == RetryOverride(kind="indefinite", delay=timedelta(seconds=7))
+    comp_invalid = [
+        e for e in comp_logs if e.get("event") == "retry-classifier-hook-invalid-return"
+    ]
+    assert len(comp_invalid) == 1
+    assert "delay must be >= 0" in str(comp_invalid[0]["detail"])
+
+    actor_config = StubActorConfig(
+        retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=5), jitter=0.0),
+        retry_classifier=bad_negative,
+    )
+    with structlog.testing.capture_logs() as decide_logs:
+        decision = decide_after_failure(actor_config, RuntimeError("boom"), _job_state())
+    assert isinstance(decision, Retry)
+    assert decision.retry_delay == timedelta(seconds=5)
+    decide_invalid = [
+        e for e in decide_logs if e.get("event") == "retry-classifier-hook-invalid-return"
+    ]
+    assert len(decide_invalid) == 1
+    assert "delay must be >= 0" in str(decide_invalid[0]["detail"])

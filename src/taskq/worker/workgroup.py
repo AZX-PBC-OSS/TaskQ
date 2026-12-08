@@ -361,6 +361,7 @@ class WorkgroupConfig:
     defaults: dict[str, Any] = field(default_factory=dict[str, Any])
     unknown_config_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
     non_inheritable_defaults_keys: tuple[str, ...] = ()
+    has_isolated_actors: bool = False
 
     @classmethod
     def from_toml(cls, path: Path) -> WorkgroupConfig:
@@ -637,10 +638,17 @@ def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
     )
 
 
+def _registry_has_isolated_actors(registry: Mapping[str, object]) -> bool:
+    """Return True when any registered actor declares ``isolate=True``."""
+    return any(getattr(ref, "isolate", False) is True for ref in registry.values())
+
+
 def load_workgroup_config(path: Path) -> WorkgroupConfig:
     """Load a workgroup configuration from a TOML file."""
     cfg = WorkgroupConfig.from_toml(path)
-    _warn_on_actor_queues_no_child_consumes(cfg, _resolve_actor_registry(cfg.actors))
+    registry = _resolve_actor_registry(cfg.actors)
+    cfg.has_isolated_actors = _registry_has_isolated_actors(registry)
+    _warn_on_actor_queues_no_child_consumes(cfg, registry)
     return cfg
 
 
@@ -734,21 +742,33 @@ def _warn_on_actor_queues_no_child_consumes(
     )
 
 
-def worst_case_shutdown_seconds(settings: WorkerSettings) -> float:
+def worst_case_shutdown_seconds(
+    settings: WorkerSettings,
+    *,
+    has_isolated_actors: bool = False,
+) -> float:
     """The children's modelled worst-case wall clock from SIGTERM to exit.
 
-    Delegates to ``WorkerSettings.worst_case_shutdown_seconds`` (cancellation
-    grace + cleanup grace + the bounded-close teardown tail + the rate-limit
-    cancellation-cleanup tail) so the
+    Delegates to ``WorkerSettings.worst_case_shutdown_seconds_for``
+    (cancellation grace + cleanup grace + the bounded-close teardown tail +
+    the rate-limit cancellation-cleanup tail, plus the isolated process pool
+    teardown envelope when *has_isolated_actors* is ``True``) so the
     supervisor surface and the worker's own model stay one number, no
     drift. Exposed here so ``taskq workgroup validate`` and operators'
     sizing scripts can compare a config's ``shutdown_grace`` against the
     floor it must cover, without importing worker bootstrap internals.
     """
-    return settings.worst_case_shutdown_seconds
+    return settings.worst_case_shutdown_seconds_for(
+        has_isolated_actors=has_isolated_actors,
+    )
 
 
-def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings) -> None:
+def _warn_shutdown_grace_window(
+    scfg: SupervisorConfig,
+    settings: WorkerSettings,
+    *,
+    has_isolated_actors: bool = False,
+) -> None:
     """Warn when the workgroup's SIGTERM-to-SIGKILL window is too short for
     the children's held release or their clean exit.
 
@@ -760,7 +780,8 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
     lease-expiry crash path instead (slower, and it spends the attempt the
     release would have refunded). The floor for a CLEAN child exit is the
     whole ``worst_case_shutdown_seconds`` (graces + bounded-close tail +
-    rate-limit cancellation-cleanup tail);
+    rate-limit cancellation-cleanup tail, plus isolated-pool teardown when
+    *has_isolated_actors* is ``True``);
     between the two floors the release lands but the SIGKILL truncates the
     exit unwind. The ceiling matters only when the children run with the
     watchdog disabled (no deadline trip bounds their exit): then the
@@ -772,7 +793,9 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
     they miss) so the remedy is a sizing decision, not a research project.
     """
     release_floor = settings.cancellation_grace_period + settings.cleanup_grace_period
-    clean_exit_floor = worst_case_shutdown_seconds(settings)
+    clean_exit_floor = worst_case_shutdown_seconds(
+        settings, has_isolated_actors=has_isolated_actors
+    )
     if scfg.shutdown_grace >= clean_exit_floor:
         return
     if scfg.shutdown_grace >= release_floor:
@@ -781,6 +804,7 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
             shutdown_grace=scfg.shutdown_grace,
             release_floor_seconds=release_floor,
             clean_exit_floor_seconds=clean_exit_floor,
+            has_isolated_actors=has_isolated_actors,
             remedy=(
                 f"shutdown_grace {scfg.shutdown_grace}s lets a child's held release land "
                 f"(release floor {release_floor}s) but still SIGKILLs it before its clean "
@@ -800,6 +824,7 @@ def _warn_shutdown_grace_window(scfg: SupervisorConfig, settings: WorkerSettings
         cleanup_grace_period=settings.cleanup_grace_period,
         release_floor_seconds=release_floor,
         clean_exit_floor_seconds=clean_exit_floor,
+        has_isolated_actors=has_isolated_actors,
         remedy=(
             f"raise supervisor.shutdown_grace to at least {release_floor}s so a "
             "child's held release lands before the SIGKILL (its clean exit "
@@ -1760,6 +1785,7 @@ async def _supervise(
             WorkerSettings.load_with_overrides(
                 {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
             ),
+            has_isolated_actors=config.has_isolated_actors,
         )
 
     # ── Signal handler, just sets the event; real cleanup follows ────

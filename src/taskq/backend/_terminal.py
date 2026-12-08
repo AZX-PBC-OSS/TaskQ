@@ -803,7 +803,7 @@ async def _mark_snoozed(
     denial_reason: DenialReason = "capacity",
     acquire_timeout: float = DEFAULT_TERMINAL_POOL_ACQUIRE_TIMEOUT_S,
 ) -> Literal["scheduled", "failed", "noop"]:
-    # The statement's arms key on exactly the three SnoozeOutcome values;
+    # The statement's arms key on the closed SnoozeOutcome vocabulary;
     # PG cannot reject an unknown bind value inside the statement itself,
     # so this boundary owns the check (the in-memory twin raises the
     # identical error), before the pool is even touched, so an illegal

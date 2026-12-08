@@ -6,11 +6,13 @@ import asyncio
 import mmap
 import os
 import signal
+import subprocess
 import sys
 import time
 from datetime import timedelta
+from pathlib import Path
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from taskq import (
     RateLimitCostError,
@@ -94,14 +96,23 @@ class PersistedHookOutput(BaseModel):
     internal_note: str = Field(default="default-note", exclude=True)
 
 
-class SecretInput(BaseModel):
-    token: SecretStr
+class AliasedExtraInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    tenant_id: str = Field(alias="tenantId")
     note: str = ""
 
 
-class ExcludedFieldInput(BaseModel):
-    api_key: str = Field(exclude=True)
-    note: str = ""
+class ExtensibleInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    item: str
+
+
+class DescendantHelperInput(BaseModel):
+    marker_path: str
+    helper_seconds: int = 10
+    block_seconds: float = 30.0
 
 
 class LargeErrorInput(BaseModel):
@@ -174,6 +185,11 @@ def raising_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | No
 
 def invalid_return_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | None:
     return "not-a-retry-override"  # type: ignore[return-value]  # Why: deliberate malformed return to verify parent warning propagation.
+
+
+def negative_delay_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | None:
+    """Returns a model_construct'd RetryOverride with a negative delay to test shape rejection."""
+    return RetryOverride.model_construct(kind="transient", delay=timedelta(seconds=-1))
 
 
 @actor(isolate=True)
@@ -361,18 +377,54 @@ def attempt_aware_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
 
 
 @actor(isolate=True)
-def secret_payload_isolated(payload: SecretInput) -> dict[str, object]:
-    return {"token": payload.token.get_secret_value(), "note": payload.note, "pid": os.getpid()}
+def aliased_extra_payload_isolated(payload: AliasedExtraInput) -> dict[str, object]:
+    return {
+        "tenant_id": payload.tenant_id,
+        "note": payload.note,
+        "extra": dict(payload.model_extra or {}),
+        "pid": os.getpid(),
+    }
 
 
 @actor(isolate=True)
-def excluded_field_payload_isolated(payload: ExcludedFieldInput) -> dict[str, object]:
-    return {"api_key": payload.api_key, "note": payload.note, "pid": os.getpid()}
+def extensible_payload_isolated(payload: ExtensibleInput) -> dict[str, object]:
+    return {
+        "item": payload.item,
+        "extra": dict(payload.model_extra or {}),
+        "pid": os.getpid(),
+    }
 
 
 @actor(isolate=True)
 def large_error_isolated(payload: LargeErrorInput) -> None:
     raise ValueError(payload.message)
+
+
+@actor(isolate=True)
+def large_system_exit_isolated(payload: LargeErrorInput) -> None:
+    raise SystemExit(payload.message)
+
+
+@actor(
+    isolate=True,
+    retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=1), jitter=0.0),
+    retry_classifier=negative_delay_classifier,
+)
+def negative_delay_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
+    raise RuntimeError(f"negative-delay failure {payload.value}")
+
+
+@actor(isolate=True)
+def spawn_descendant_and_sleep_isolated(payload: DescendantHelperInput) -> None:
+    """Spawn a descendant with ``close_fds=False`` and block so parent can SIGKILL this child."""
+    subprocess.Popen(  # noqa: S603  # Why: fixed argv invoking current Python interpreter to sleep; no untrusted input.
+        [sys.executable, "-c", f"import time; time.sleep({payload.helper_seconds})"],
+        close_fds=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    Path(payload.marker_path).write_text("helper-spawned", encoding="utf-8")
+    time.sleep(payload.block_seconds)
 
 
 @actor(isolate=True)

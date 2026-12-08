@@ -278,10 +278,20 @@ async def call_partner_api(payload: Payload) -> Result: ...
 
 **Precedence: the hook is not always consulted.** `non_retryable_exceptions` and TaskQ's
 built-in unconditional-failure classes — `PayloadValidationError`, a pydantic
-`ValidationError` from payload decoding, `ResultTooLarge`, `UnencodableValue`, and
+`ValidationError` from payload decoding, `ResultTooLarge`, `UnencodableValue`,
+`IsolatedPayloadTooLargeError`, `IsolatedResultValidationError`, and
 `RateLimitCostError` (`RateLimitCostExceededError` included) — are
 checked *before* the hook and always win: if any matches, the job fails immediately and
 `retry_classifier` is never called for that exception.
+
+!!! note "Execution boundary for `@actor(isolate=True)` sync actors"
+    For process-isolated sync actors (`@actor(isolate=True)`), `retry_classifier` runs **inside
+    the isolated child interpreter** against the live exception object before it is scrubbed and
+    framed back to the parent worker. Because it executes in the child process, parent-process
+    in-memory state — such as process-wide circuit breakers, counters, cached clients, or module
+    globals — is **not** shared with `retry_classifier` there. Mid-flight child process crashes
+    (`IsolatedProcessCrashedError`) bypass `retry_classifier` and follow the actor's static
+    `RetryPolicy`.
 
 !!! note "A broken hook can never crash the retry pipeline"
     If `retry_classifier` itself raises, the exception is caught and logged at `WARNING` by
@@ -847,6 +857,14 @@ typed_payload = actor_ref.payload_type.model_validate(job_row.payload)
 ```
 
 The hook is registered via the `@actor` decorator's `on_retry_exhausted` and `on_retry_exhausted_timeout` parameters (see [Non-retryable exceptions](#4-non-retryable-exceptions) above).
+
+!!! note "Exception carrier for `@actor(isolate=True)` sync actors"
+    For process-isolated sync actors (`@actor(isolate=True)`), `on_retry_exhausted` and
+    `ErrorReporter.report` execute in the **parent worker process** and receive an
+    `IsolatedActorError` carrier rather than the child process's raw exception instance (mid-flight
+    child process crashes deliver `IsolatedProcessCrashedError`). Inspect
+    `exc.remote_error_class` (or `job_row.error_class`) rather than
+    `isinstance(exc, OriginalError)` when branching on the actor's exception type.
 
 The hook is **not** the redrive path. The same terminal write that fires it has already opened a
 dead-letter episode ([ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient)), and

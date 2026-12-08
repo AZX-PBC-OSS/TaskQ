@@ -821,9 +821,10 @@ async def dispatch_one_job(
                                         f"isolated actor {actor_ref.name!r} cannot be dispatched: "
                                         "deps.isolated_pool is None"
                                     )
-                                # Serialize the stored JSON-safe job_row.payload rather than
-                                # ctx_arg.payload.model_dump_json() so SecretStr values are
-                                # not masked and required Field(exclude=True) fields survive.
+                                # Forward the stored JSON row payload directly rather than
+                                # re-dumping ctx_arg.payload, avoiding a redundant model_dump
+                                # round-trip and preserving stored JSON fields (aliases, extra
+                                # fields, custom serializers) for child-side model_validate_json.
                                 payload_json = _json_dumps_str(job_row.payload)
 
                                 def _attach_reap(reap_task: asyncio.Task[object]) -> None:

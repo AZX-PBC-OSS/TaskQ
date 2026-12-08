@@ -1645,7 +1645,7 @@ async def test_shutdown_release_failure_carries_its_cause() -> None:
             disowned_jobs=disowned,
         )
 
-    assert outcome == "scheduled"
+    assert outcome == "noop"
     assert job.id in disowned
     record = next(r for r in logs if r.get("event") == "shutdown-release-failed")
     assert record.get("kind") == "shutdown_release_failed"
