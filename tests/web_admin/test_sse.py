@@ -1188,28 +1188,48 @@ class _StubWorkflowReadDatabase:
 
 
 async def test_the_progress_stream_resolves_the_pool_for_its_initial_display() -> None:
-    """A rotation before the body's first iteration must not read the pool the
-    route captured when it constructed the response."""
+    """A rotation before the body's first iteration must use the live pool and
+    reset a reconnect cursor that belongs to the replaced pool's sequence space."""
     from taskq._ids import new_uuid
     from taskq.backend._protocol import JobId
     from taskq.workflows._progress_read import progress_stream_generator
     from taskq.workflows.engine import render_workflow_sql
 
     wsql = render_workflow_sql("taskq")
+    flow_id = JobId(new_uuid())
     replaced = _StubWorkflowReadDatabase(wsql, nodes=[{"id": "old-node", "status": "running"}])
-    live = _StubWorkflowReadDatabase(wsql, nodes=[{"id": "live-node", "status": "running"}])
+    live = _StubWorkflowReadDatabase(
+        wsql,
+        nodes=[{"id": "live-node", "status": "running"}],
+        events=[
+            {
+                "seq": 1,
+                "node_id": "live-node",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 10},
+                "emitted_at": None,
+            }
+        ],
+    )
     gen = progress_stream_generator(
         bounded(replaced),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
         wsql,
-        flow_id=JobId(new_uuid()),
+        flow_id=flow_id,
+        last_event_id=5,
         resolve_pool=lambda: bounded(live),  # pyright: ignore[reportArgumentType]  # Why: as above.
     )
     try:
         first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
 
-        assert first["event"] == "display"
+        assert (first["event"], first["id"]) == ("display", "0")
         assert "live-node" in first["data"]
         assert replaced.acquire_calls == 0, "the initial display used the replaced pool"
+
+        replayed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
+        assert (replayed["event"], replayed["id"]) == ("progress", "1")
+        assert live.replay_cursors == [0], "the replacement inherited the old pool's cursor"
     finally:
         await gen.aclose()
 

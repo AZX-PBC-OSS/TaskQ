@@ -1209,11 +1209,14 @@ dependency publishes the bundle's instances on `request.state` for each request,
 so its pages read and refresh the same objects.
 
 For backwards compatibility with manual wiring that does not call
-`setup_admin_state()`, the `get_*` dependencies fall back to the legacy
-unnamespaced attribute names when the corresponding `taskq_*` attribute is
-absent. `get_settings` falls back to `app.state.settings` only if that value is
-actually a `TaskQSettings` instance, so a foreign host settings object is never
-misread as TaskQ configuration.
+`setup_admin_state()`, the resource dependencies fall back to the legacy
+unnamespaced attribute names only when no TaskQ wiring marker (`taskq_client`,
+`taskq_pg_pool`, or `taskq_schema`) is present. Once any marker exists, that
+wiring is authoritative: a missing namespaced resource fails closed rather than
+silently pairing it with a legacy resource from another database.
+`get_settings` falls back to `app.state.settings` only if that value is actually
+a `TaskQSettings` instance, so a foreign host settings object is never misread as
+TaskQ configuration.
 
 Admin routes (HTML pages, fragments, SSE endpoints, static assets, and the
 nested progress routes) default to `include_in_schema=False`, keeping your

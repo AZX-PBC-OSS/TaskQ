@@ -409,7 +409,7 @@ async def test_progress_stream_cap_429_and_slot_reuse_after_disconnect() -> None
     # per request from the host's state); bound here as the dependency
     # graph would bind them.
     endpoint = next(
-        functools.partial(route.endpoint, pg_pool=pool, redis_client=redis)
+        functools.partial(route.endpoint, pg_pool=pool, redis_client=redis, schema="taskq")
         for route in router.routes
         if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
     )

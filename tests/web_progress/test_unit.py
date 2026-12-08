@@ -228,10 +228,11 @@ def _make_stream_endpoint(
     )
     for route in router.routes:
         if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
-            # The pool and Redis client are FastAPI dependencies on the
-            # endpoint (resolved per request from the host's state); bound
-            # here the way the dependency graph would bind them.
-            return functools.partial(route.endpoint, pg_pool=pg_pool, redis_client=redis)
+            # The pool, Redis client, and schema are FastAPI dependencies on
+            # the endpoint; bind them here as the dependency graph would.
+            return functools.partial(
+                route.endpoint, pg_pool=pg_pool, redis_client=redis, schema=_SCHEMA_LABEL
+            )
     raise AssertionError("progress stream route not found")
 
 
@@ -865,6 +866,7 @@ async def test_503_before_sse_uses_orjson_response_class() -> None:
         last_event_id=None,
         pg_pool=_StubPool(_pg_row()),
         redis_client=None,
+        schema=_SCHEMA_LABEL,
     )
 
     assert isinstance(resp, orjson_response_class())
@@ -1046,6 +1048,43 @@ def test_pool_resolver_admin_unavailable_error_answers_the_postgres_outage() -> 
     assert response.status_code == 503
     assert response.json() == {"detail": "postgres_unavailable"}
     assert response.headers["retry-after"] == "2"
+
+
+def test_schema_resolver_reaches_the_stream_channel_and_snapshot() -> None:
+    """A live schema resolver governs both sides of the stream's opening:
+    the Redis subscription and the Postgres snapshot must not retain the
+    router's construction-time schema."""
+    queries: list[str] = []
+
+    class _RecordingConnection(_FakeConn):
+        async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+            queries.append(query)
+            return self._row
+
+    class _RecordingPool(_StubPool):
+        def acquire(self, *, timeout: float | None = None) -> _AcquireCtx:
+            return _AcquireCtx(_RecordingConnection(self._row))
+
+    def resolve_schema(request: Request) -> str:
+        return "other_schema"
+
+    pubsub = _StubPubSub([])
+    router = create_router(
+        _RecordingPool(_pg_row(status="succeeded")),
+        _StubRedis(pubsub),
+        schema="taskq",
+        resolve_schema=resolve_schema,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    response = TestClient(app).get(f"/jobs/api/job/{_JOB_ID}/progress/stream")
+
+    assert response.status_code == 200, response.text
+    assert pubsub.subscribed_channels == [progress_channel("other_schema", _JOB_ID)]
+    assert queries == [
+        'SELECT progress_state, progress_seq, status FROM "other_schema".jobs WHERE id = $1'
+    ]
 
 
 # ── Cleanup on disconnect ───────────────────────────────────────────────

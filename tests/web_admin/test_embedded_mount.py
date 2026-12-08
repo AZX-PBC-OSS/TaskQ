@@ -900,6 +900,48 @@ async def test_switching_bundle_modes_clears_the_opposite_state_keys() -> None:
         await tq.close()
 
 
+async def test_rebuilt_bundle_schema_reaches_nested_progress_reads() -> None:
+    """Replacing a mounted bundle must move nested progress onto its schema.
+
+    The routes stay registered while ``setup_admin_state`` replaces their live
+    wiring; reading the replacement pool through the retired schema would split
+    the progress endpoint from every other admin read.
+    """
+
+    def pool_answering(schema: str, progress_seq: int) -> _StubPool:
+        return _StubPool(
+            scripts={
+                f'SELECT progress_state, progress_seq, status FROM "{schema}".jobs': [  # noqa: S608  # Why: fixture SQL keyed by the test's fixed schema labels; no external input.
+                    {
+                        "progress_state": {},
+                        "progress_seq": progress_seq,
+                        "status": "running",
+                    }
+                ]
+            }
+        )
+
+    app = FastAPI()
+    original = _deferred_bundle(pg_pool=pool_answering("taskq", 1))
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+
+    replacement_pool = pool_answering("other_schema", 2)
+    replacement_pool.scripts['SELECT progress_state, progress_seq, status FROM "taskq".jobs'] = [
+        {"progress_state": {}, "progress_seq": 1, "status": "running"}
+    ]
+    replacement = _deferred_bundle(pg_pool=replacement_pool, schema="other_schema")
+    setup_admin_state(app, replacement)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 2
+
+
 # ── Custom CSRF-protected host routes ─────────────────────────────────
 # A host adds its own form routes to the embedded admin by registering them
 # on ``bundle.router`` before ``app.include_router(...)``: every route on the

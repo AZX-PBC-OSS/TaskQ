@@ -326,7 +326,7 @@ class TestProgressSseCapFromSettings:
             for route in router.routes
             if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
         )
-        call = functools.partial(endpoint, pg_pool=pool, redis_client=redis)
+        call = functools.partial(endpoint, pg_pool=pool, redis_client=redis, schema="taskq")
 
         request = MagicMock()
         request.headers.get.return_value = None  # no Last-Event-ID header

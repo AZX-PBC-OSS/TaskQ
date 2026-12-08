@@ -1617,6 +1617,7 @@ def create_router(
         auth_dependency=auth_dependency,
         resolve_pg_pool=get_pg_pool,
         pool_readiness=_is_admin_pool_ready,
+        resolve_schema=get_schema,
         resolve_redis_client=get_redis_client,
         session_verifier=session_verifier,
         include_in_schema=include_in_schema,

@@ -541,6 +541,7 @@ def create_router(
     max_sse_connections: int | None = None,
     resolve_pg_pool: Callable[[Request], asyncpg.Pool | None] | None = None,
     pool_readiness: Callable[[Request], bool] | None = None,
+    resolve_schema: Callable[[Request], str] | None = None,
     resolve_redis_client: Callable[[Request], Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     include_in_schema: bool = False,
@@ -598,6 +599,9 @@ def create_router(
         Optional cheap, synchronous liveness check for an already-started
         stream. The embedded admin checks its live primary pool so closing its
         client ends the Redis-backed stream at the next keepalive.
+    resolve_schema:
+        Per-request schema resolver, used by the embedded admin so replacing
+        its bundle also moves these routes onto the replacement's schema.
     session_verifier:
         Optional async re-check for long-lived SSE streams
         : ``Callable[[Request], Awaitable[bool]]`` returning whether the
@@ -721,7 +725,6 @@ def create_router(
             ),
         )
 
-    _schema = schema
     _heartbeat_secs = sse_heartbeat_interval.total_seconds()
     # Why the cap: the keepalive tick is the revocation bound  -- the
     # generator re-checks the session once per tick -- so a host-configured
@@ -759,9 +762,18 @@ def create_router(
     def _constructed_pool() -> asyncpg.Pool | None:
         return pg_pool
 
+    def _constructed_schema() -> str:
+        return schema
+
     _resolve_pool: Callable[..., Any] = (
         resolve_pg_pool if resolve_pg_pool is not None else _constructed_pool
     )
+    _resolve_schema: Callable[..., Any] = (
+        resolve_schema if resolve_schema is not None else _constructed_schema
+    )
+
+    def _get_schema(resolved: str = Depends(_resolve_schema)) -> str:
+        return require_schema(resolved)
 
     def _get_pool(pool: asyncpg.Pool | None = Depends(_resolve_pool)) -> BoundedPool:
         # Every checkout below is bounded (TASKQ_ADMIN_ACQUIRE_TIMEOUT): a
@@ -791,7 +803,6 @@ def create_router(
     if max_sse_connections is None:
         max_sse_connections = settings.progress_max_sse_connections
     _max_sse = max_sse_connections
-    _progress_sql = _PROGRESS_SQL.format(schema=_schema)
 
     # ----------------------------------------------------------------
     # SSE endpoint
@@ -807,6 +818,7 @@ def create_router(
         last_event_id: int | None = None,
         pg_pool: BoundedPool = Depends(_get_pool),
         redis_client: Any = Depends(_get_redis),
+        schema: str = Depends(_get_schema),
     ) -> Response:
         """Stream progress events for a job via SSE.
 
@@ -865,6 +877,7 @@ def create_router(
                 slot_lease=slot_lease,
                 pg_pool=pg_pool,
                 redis_client=redis_client,
+                schema=schema,
                 session_verifier=session_verifier,
             )
         except BaseException:
@@ -879,10 +892,12 @@ def create_router(
         slot_lease: SlotLease,
         pg_pool: BoundedPool,
         redis_client: Any,
+        schema: str,
         session_verifier: Callable[[Request], Awaitable[bool]] | None,
     ) -> Response:
         resolved_last_event_id = _resolve_last_event_id(request, last_event_id)
-        channel = progress_channel(_schema, job_id)
+        channel = progress_channel(schema, job_id)
+        progress_sql = _PROGRESS_SQL.format(schema=schema)
 
         # ------------------------------------------------------------------
         # Phase 1: subscribe-before-query.
@@ -940,7 +955,7 @@ def create_router(
         # byte is written.
         try:
             async with pg_pool.acquire() as conn:
-                row = await conn.fetchrow(_progress_sql, job_id)
+                row = await conn.fetchrow(progress_sql, job_id)
         except BaseException:
             # Cleanup must not mask the original exception from the PG query.
             await _release_pubsub()
@@ -1027,6 +1042,7 @@ def create_router(
         job_id: UUID,
         request: Request,
         pg_pool: BoundedPool = Depends(_get_pool),
+        schema: str = Depends(_get_schema),
     ) -> Response:
         """Return the current progress state for a job (polling fallback).
 
@@ -1045,8 +1061,9 @@ def create_router(
         client's rendered state is current, nothing to download.
         HTTP 404, job not found.
         """
+        progress_sql = _PROGRESS_SQL.format(schema=schema)
         async with pg_pool.acquire() as conn:
-            row = await conn.fetchrow(_progress_sql, job_id)
+            row = await conn.fetchrow(progress_sql, job_id)
 
         if row is None:
             raise HTTPException(status_code=404, detail="job not found")

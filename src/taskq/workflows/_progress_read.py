@@ -442,7 +442,13 @@ async def progress_stream_generator(
 
     cursor = last_event_id
     if resolve_pool is not None:
-        pool = resolve_pool()
+        live_pool = resolve_pool()
+        if _pool_identity(live_pool) is not _pool_identity(pool):
+            # The request's cursor belongs to the pool captured before this
+            # first read. A replacement may be another database with its own
+            # sequence space, so the initial display starts that baseline over.
+            cursor = 0
+        pool = live_pool
     resolved_pool = _pool_identity(pool)
     display = await run_display(pool, wsql, flow_id)
     yield {
