@@ -307,9 +307,10 @@ _SHIPPED_HISTORY_CEILING: str = "01.00.52_05"
 
 
 def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
-    """Shipped history (<= 01.00.52_05) keeps its exact no-transaction set, and
-    every bundled no-transaction migration (including 01.00.53+) passes both
-    the transaction-control and concurrent-index pre-execution guards."""
+    """Shipped history (<= 01.00.52_05) keeps its exact no-transaction set;
+    newer non-allowlisted ``-- taskq:no-transaction`` files must be validated
+    concurrent-index migrations, and every bundled no-transaction migration
+    passes both pre-execution guards."""
     discovered = migrate.discover()
     assert discovered, "expected bundled migrations"
     shipped_outside_tx = {
@@ -324,7 +325,14 @@ def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
         if not m.use_transaction:
             statements = migrate.split_statements(m.render("taskq"))
             _reject_transaction_control(m, statements)
-            _validate_no_transaction_index_statements(m, statements, schema="taskq")
+            index_plan = _validate_no_transaction_index_statements(m, statements, schema="taskq")
+            if m.version > _SHIPPED_HISTORY_CEILING and m.key not in _NO_TRANSACTION_ALLOWLIST:
+                assert index_plan.has_concurrently is True, (
+                    f"non-allowlisted -- taskq:no-transaction migration {m.key} "
+                    f"({m.filename}) must contain validated CREATE/DROP INDEX "
+                    "CONCURRENTLY statements or be explicitly added to "
+                    "_NO_TRANSACTION_ALLOWLIST"
+                )
 
 
 def test_discover_marks_directive_in_leading_comment_block(
@@ -1072,20 +1080,18 @@ def test_discover_warns_on_unknown_hypertable_fallback_value(
 
 
 @pytest.mark.parametrize(
-    ("sql", "expected_index", "expected_table", "expected_unique"),
+    ("sql", "expected_index", "expected_table"),
     [
         pytest.param(
             'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON "taskq".jobs (queue)',
             "jobs_q_idx",
             "jobs",
-            False,
             id="basic-create",
         ),
         pytest.param(
             "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS Jobs_Unique_Idx ON TASKQ.Jobs (id)",
             "jobs_unique_idx",
             "jobs",
-            True,
             id="unquoted-case-folding-unique",
         ),
         pytest.param(
@@ -1094,13 +1100,12 @@ def test_discover_warns_on_unknown_hypertable_fallback_value(
             'ON "taskq"."MixedTable" (id)',
             'Mixed"Idx',
             "MixedTable",
-            True,
             id="quoted-identifiers-and-nested-comments",
         ),
     ],
 )
 def test_validate_no_transaction_index_statements_parses_valid_creates(
-    sql: str, expected_index: str, expected_table: str, expected_unique: bool
+    sql: str, expected_index: str, expected_table: str
 ) -> None:
     plan = _validate_no_transaction_index_statements(_nt_migration(), [sql], schema="taskq")
     assert plan.has_concurrently is True
@@ -1108,7 +1113,6 @@ def test_validate_no_transaction_index_statements_parses_valid_creates(
     assert plan.create.index_name == expected_index
     assert plan.create.table_schema == "taskq"
     assert plan.create.table_name == expected_table
-    assert plan.create.unique is expected_unique
 
 
 def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
@@ -1179,6 +1183,19 @@ def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_leg
             ['DROP INDEX CONCURRENTLY IF EXISTS "other".jobs_q_idx'],
             "expected 'taskq'",
             id="mismatched-drop-schema",
+        ),
+        pytest.param(
+            ['DROP INDEX CONCURRENTLY "taskq".jobs_q_idx'],
+            "IF EXISTS",
+            id="drops-only-missing-if-exists",
+        ),
+        pytest.param(
+            [
+                'DROP INDEX CONCURRENTLY "taskq".jobs_q_idx',
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_q_idx ON "taskq".jobs (queue)',
+            ],
+            "IF EXISTS",
+            id="legacy-pair-drop-missing-if-exists",
         ),
         pytest.param(
             [
@@ -1388,7 +1405,6 @@ async def test_diagnose_and_render_preflight_conflict_refusals(
         index_name="jobs_q_idx",
         table_schema="taskq",
         table_name="jobs",
-        unique=False,
     )
     with pytest.raises(RuntimeError, match=expected_fragment) as exc_info:
         await migrate._preflight_concurrent_index_create(  # pyright: ignore[reportPrivateUsage]  # Why: driving the preflight refusal helper directly.

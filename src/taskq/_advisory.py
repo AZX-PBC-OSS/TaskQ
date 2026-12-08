@@ -1,10 +1,20 @@
-"""Two-tier bounded advisory-lock acquire, zero-dependency leaf module.
+"""Two-tier bounded advisory-lock acquire and bounded session-lock release,
+zero-dependency leaf module.
 
-Shared by the two single-enqueue serialization sites (max_pending
-admission and unique_for single-flight in
-``taskq.backend._enqueue``); kept at a neutral top-level path (the
-``_json``/``_scope`` convention) so both sites import one implementation
-instead of carrying two copies of the contention machinery.
+Shared by the single-enqueue serialization sites (max_pending admission and
+unique_for single-flight in ``taskq.backend._enqueue``) for transaction-scoped
+advisory locks, and by ``taskq.migrate`` plus ``taskq.worker._leader_sweeps``
+for verdict-reading, bounded session-level advisory-lock release. Kept at a
+neutral top-level path (the ``_json``/``_scope`` convention) so callers import
+one implementation instead of carrying copies of the contention or unlock
+machinery.
+
+Session-scoped migration lock acquisition lives in ``taskq.migrate`` (polling
+non-blocking ``pg_try_advisory_lock`` so idle contenders hold no open
+transaction or snapshot that would deadlock ``CREATE INDEX CONCURRENTLY``),
+whereas :func:`acquire_advisory_xact_lock_bounded` below owns transaction-
+scoped advisory locks (``pg_advisory_xact_lock``). Both release session locks
+through :func:`release_session_advisory_lock_bounded`.
 
 The acquire is two-tier because the two failure regimes need different
 owners for the wait bound:
@@ -27,7 +37,9 @@ owners for the wait bound:
 """
 
 import asyncio
-from typing import Final
+import contextlib
+from dataclasses import dataclass
+from typing import Final, Literal, TypeAlias
 
 from taskq.backend._protocol import ConnLike
 
@@ -35,11 +47,38 @@ __all__ = [
     "ADVISORY_UNLOCK_SQL",
     "DEADLINE_ERRORS",
     "DEFAULT_ADVISORY_LOCK_CLIENT_BACKSTOP_SLACK_S",
+    "DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS",
+    "AdvisoryUnlockOutcome",
+    "AdvisoryUnlockResult",
     "acquire_advisory_xact_lock_bounded",
+    "release_session_advisory_lock_bounded",
 ]
 
 #: Session-level advisory unlock matching TaskQ's ``hashtextextended($1, 0)`` key convention.
 ADVISORY_UNLOCK_SQL: Final[str] = "SELECT pg_advisory_unlock(hashtextextended($1, 0))"
+
+#: Upper bound on the verdict-reading release drain for reentrant session holds.
+DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS: Final[int] = 8
+
+AdvisoryUnlockOutcome: TypeAlias = Literal[  # noqa: UP040  # Why: consistent with TypeAlias style across sibling leaf modules.
+    "released",
+    "not_held",
+    "session_closed",
+    "timeout",
+    "unconfirmed",
+    "error",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AdvisoryUnlockResult:
+    """Classified outcome of :func:`release_session_advisory_lock_bounded`."""
+
+    outcome: AdvisoryUnlockOutcome
+    released_count: int = 0
+    drain_exhausted: bool = False
+    initial_attempt_error: BaseException | None = None
+    error: BaseException | None = None
 
 
 def __getattr__(name: str) -> tuple[type[BaseException], ...]:
@@ -209,3 +248,123 @@ async def acquire_advisory_xact_lock_bounded(
     except (LockNotAvailableError, TimeoutError):
         return False
     return True
+
+
+async def release_session_advisory_lock_bounded(
+    conn: ConnLike,
+    lock_name: str,
+    *,
+    max_drain_rounds: int = DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS,
+    timeout_s: float | None = None,
+    use_initial_execute: bool = False,
+    transient_errors: tuple[type[BaseException], ...] | None = None,
+) -> AdvisoryUnlockResult:
+    """Release a session-level PostgreSQL advisory lock to zero, reading verdicts.
+
+    PostgreSQL session advisory locks are reentrant per session, so a single
+    pop can leave stacked holds alive on a reused connection. This helper
+    skips already-closed connections cleanly, optionally bounds total release
+    wall-clock time with *timeout_s*, and loops on ``pg_advisory_unlock``
+    boolean verdicts until the server confirms zero holds (``False``) or
+    *max_drain_rounds* is reached.
+
+    When *transient_errors* is supplied, non-transient exceptions propagate
+    unchanged (preserving leader-sweep loud-crash semantics); when ``None``,
+    all ``Exception`` failures are classified into the returned result so
+    teardown callers never mask an in-flight exception.
+    """
+    is_closed_fn = getattr(conn, "is_closed", None)
+    if callable(is_closed_fn) and bool(is_closed_fn()):
+        return AdvisoryUnlockResult(outcome="session_closed")
+
+    # Lazy driver import preserves this module's zero-dependency-leaf contract.
+    import asyncpg
+
+    session_gone_errors: tuple[type[BaseException], ...] = (
+        asyncpg.PostgresConnectionError,
+        asyncpg.InterfaceError,
+        OSError,
+    )
+
+    released_count = 0
+    initial_attempt_error: BaseException | None = None
+
+    timeout_ctx = asyncio.timeout(timeout_s) if timeout_s is not None else contextlib.nullcontext()
+    try:
+        async with timeout_ctx:
+            if use_initial_execute:
+                try:
+                    await conn.execute(ADVISORY_UNLOCK_SQL, lock_name)
+                except Exception as exc:
+                    if transient_errors is not None:
+                        if not isinstance(exc, transient_errors):
+                            raise
+                        initial_attempt_error = exc
+                    elif isinstance(exc, TimeoutError):
+                        return AdvisoryUnlockResult(outcome="timeout", error=exc)
+                    elif isinstance(exc, session_gone_errors):
+                        return AdvisoryUnlockResult(outcome="session_closed", error=exc)
+                    else:
+                        return AdvisoryUnlockResult(outcome="error", error=exc)
+
+            for _ in range(max_drain_rounds):
+                try:
+                    verdict = await conn.fetchval(ADVISORY_UNLOCK_SQL, lock_name)
+                except TimeoutError as exc:
+                    return AdvisoryUnlockResult(
+                        outcome="timeout",
+                        released_count=released_count,
+                        initial_attempt_error=initial_attempt_error,
+                        error=exc,
+                    )
+                except session_gone_errors as exc:
+                    return AdvisoryUnlockResult(
+                        outcome="session_closed",
+                        released_count=released_count,
+                        initial_attempt_error=initial_attempt_error,
+                        error=exc,
+                    )
+                except Exception as exc:
+                    if transient_errors is not None and not isinstance(exc, transient_errors):
+                        raise
+                    return AdvisoryUnlockResult(
+                        outcome="error",
+                        released_count=released_count,
+                        initial_attempt_error=initial_attempt_error,
+                        error=exc,
+                    )
+
+                if verdict is False:
+                    if use_initial_execute or released_count > 0:
+                        return AdvisoryUnlockResult(
+                            outcome="released",
+                            released_count=released_count,
+                            initial_attempt_error=initial_attempt_error,
+                        )
+                    return AdvisoryUnlockResult(
+                        outcome="not_held",
+                        released_count=0,
+                        initial_attempt_error=initial_attempt_error,
+                    )
+                if verdict is True:
+                    released_count += 1
+                    continue
+                return AdvisoryUnlockResult(
+                    outcome="unconfirmed",
+                    released_count=released_count,
+                    initial_attempt_error=initial_attempt_error,
+                )
+
+            return AdvisoryUnlockResult(
+                outcome="unconfirmed",
+                released_count=released_count,
+                drain_exhausted=True,
+                initial_attempt_error=initial_attempt_error,
+            )
+    except TimeoutError as exc:
+        return AdvisoryUnlockResult(
+            outcome="timeout",
+            released_count=released_count,
+            initial_attempt_error=initial_attempt_error,
+            error=exc,
+        )

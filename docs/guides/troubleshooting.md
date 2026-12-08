@@ -390,10 +390,10 @@ WHERE datname = current_database()
 ORDER BY state_change;
 ```
 
-- Only force-release when the holder is confirmed gone (a dead session's locks are released with it, so an unclaimed lock usually means a live holder you have not found). The unlock takes the same qualified key:
+- Only force-release a wedged holder after confirming its PID from `pg_locks` above is genuinely stuck (a dead session's advisory locks are released automatically when its backend exits; calling `pg_advisory_unlock(...)` from a different session has no effect because session advisory locks are owned per backend). Terminate the confirmed holder backend so PostgreSQL releases its lock cleanly:
 
 ```sql
-SELECT pg_advisory_unlock(hashtextextended('taskq:migrate:<schema>', 0));
+SELECT pg_terminate_backend(<holder_pid>);
 ```
 
 ---

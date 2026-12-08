@@ -858,6 +858,10 @@ async def test_concurrent_index_build_allows_live_writers_to_commit_continuously
                     assert not build_task.done(), (
                         "concurrent index build must still be in flight while writers committed"
                     )
+                    assert await migrate_mod.list_invalid_indexes(writer_conn, schema) == [], (
+                        "an active in-flight CREATE INDEX CONCURRENTLY build must not be "
+                        "reported as orphaned INVALID index debris"
+                    )
                 finally:
                     await blocker_tx.rollback()
                 async with asyncio.timeout(15):

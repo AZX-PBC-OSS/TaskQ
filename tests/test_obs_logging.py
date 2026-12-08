@@ -305,6 +305,129 @@ assert taskq.obs.is_logging_configured() is False
     assert result.returncode == 0, result.stderr
 
 
+# ── _StderrStreamHandler dynamic stderr & closed-stream recovery ─────────
+
+
+def test_stderr_stream_handler_follows_sys_stderr_reassignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default-constructed _StderrStreamHandler tracks sys.stderr dynamically."""
+    from tests._ns_patch import patch_ns
+
+    first_buf = io.StringIO()
+    second_buf = io.StringIO()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=first_buf)
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    record_one = logging.LogRecord("taskq.test", logging.INFO, "", 0, "first-msg", (), None)
+    handler.emit(record_one)
+    assert "first-msg" in first_buf.getvalue()
+
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=second_buf)
+    record_two = logging.LogRecord("taskq.test", logging.INFO, "", 0, "second-msg", (), None)
+    handler.emit(record_two)
+    assert "second-msg" in second_buf.getvalue()
+    assert "second-msg" not in first_buf.getvalue()
+
+
+def test_stderr_stream_handler_recovers_from_closed_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When its bound stream closes, _StderrStreamHandler rebinds to the active sys.stderr."""
+    from tests._ns_patch import patch_ns
+
+    closed_buf = io.StringIO()
+    fresh_stderr = io.StringIO()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=closed_buf)
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    record_init = logging.LogRecord("taskq.test", logging.INFO, "", 0, "initial-msg", (), None)
+    handler.emit(record_init)
+    closed_buf.close()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=fresh_stderr)
+
+    record = logging.LogRecord("taskq.test", logging.INFO, "", 0, "recovered-msg", (), None)
+    handler.emit(record)
+    assert "recovered-msg" in fresh_stderr.getvalue()
+
+
+def test_stderr_stream_handler_preserves_explicit_open_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicitly assigned open stream is preserved across sys.stderr reassignments,
+    and falls back to sys.stderr only if closed."""
+    from tests._ns_patch import patch_ns
+
+    explicit_buf = io.StringIO()
+    other_stderr = io.StringIO()
+    fallback_stderr = io.StringIO()
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.stream = explicit_buf
+
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=other_stderr)
+    record_open = logging.LogRecord("taskq.test", logging.INFO, "", 0, "explicit-msg", (), None)
+    handler.emit(record_open)
+    assert "explicit-msg" in explicit_buf.getvalue()
+    assert "explicit-msg" not in other_stderr.getvalue()
+
+    explicit_buf.close()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=fallback_stderr)
+    record_after_close = logging.LogRecord(
+        "taskq.test", logging.INFO, "", 0, "after-close-msg", (), None
+    )
+    handler.emit(record_after_close)
+    assert "after-close-msg" in fallback_stderr.getvalue()
+
+
+# ── configure_cli_logging_if_unconfigured host/capture safety ────────────
+
+
+def test_configure_cli_logging_if_unconfigured_preserves_capture_host_and_handlers() -> None:
+    """CLI logging bootstrap configures stderr only when neither TaskQ nor a
+    host/test already owns structlog or stdlib root handlers."""
+    # 1. capture_logs() active: must not replace LogCapture.
+    with structlog.testing.capture_logs() as captured:
+        configured = structlog_mod.configure_cli_logging_if_unconfigured()
+        obs_mod.get_logger("taskq.test").info("capture-intact")
+    assert configured is False
+    assert obs_mod.is_logging_configured() is False
+    assert [e["event"] for e in captured] == ["capture-intact"]
+
+    # 2. Host-configured structlog chain: preserved untouched.
+    host_processors: list[structlog.types.Processor] = [structlog.processors.JSONRenderer()]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    assert structlog_mod.configure_cli_logging_if_unconfigured() is False
+    assert structlog.get_config()["processors"] is host_processors
+    assert obs_mod.is_logging_configured() is False
+
+    # 3. Host-installed stdlib root handler: preserved untouched.
+    structlog.reset_defaults()
+    host_handler = logging.StreamHandler(io.StringIO())
+    logging.root.addHandler(host_handler)
+    try:
+        assert structlog_mod.configure_cli_logging_if_unconfigured() is False
+        assert obs_mod.is_logging_configured() is False
+    finally:
+        logging.root.removeHandler(host_handler)
+
+    # 4. TaskQ import-time default chain with no host root handlers: configures cleanly.
+    structlog.reset_defaults()
+    structlog_mod._install_default_chain()
+    assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
+    assert obs_mod.is_logging_configured() is True
+    # Subsequent call is a no-op.
+    assert structlog_mod.configure_cli_logging_if_unconfigured(level="DEBUG") is False
+
+
 # ── get_logger returns structlog.stdlib.BoundLogger ───────────────────────
 
 

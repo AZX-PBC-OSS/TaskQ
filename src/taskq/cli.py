@@ -145,8 +145,14 @@ from taskq.insights import (
     fetch_queue_imbalance,
     fetch_wait_distribution,
 )
-from taskq.obs import OtelExporterConfigurationError, configure_exporters, setup_logging
+from taskq.obs import (
+    OtelExporterConfigurationError,
+    configure_exporters,
+    safe_exception_message,
+    setup_logging,
+)
 from taskq.obs._exporter import neutralize_prometheus_pull_env
+from taskq.obs._structlog import configure_cli_logging_if_unconfigured
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
     TaskQSettings,
@@ -918,6 +924,8 @@ def migrate_up(
 
 
 async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None) -> None:
+    invalid_indexes: list[str] = []
+    invalid_indexes_error: str | None = None
     async with cli_pg_connection(
         settings,
         pg_provider_ref=pg_provider_ref,
@@ -930,7 +938,16 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
         # must see it here, not discover it as a deploy-time refusal. The
         # connection is the one this command owns; the call is read-only.
         drifts = await migrate_mod.checksum_drifts(conn, schema=settings.schema_name)
-        invalid_indexes = await migrate_mod.list_invalid_indexes(conn, settings.schema_name)
+        try:
+            invalid_indexes = await migrate_mod.list_invalid_indexes(conn, settings.schema_name)
+        except Exception as exc:
+            invalid_indexes_error = safe_exception_message(exc) or type(exc).__name__
+            logger.warning(
+                "migrate-status-invalid-index-check-failed",
+                schema=settings.schema_name,
+                error_type=type(exc).__name__,
+                error=invalid_indexes_error,
+            )
     typer.echo(f"schema: {settings.schema_name}")
     typer.echo(f"applied: {len(applied)}")
     for migration in migrate_mod.discover():
@@ -958,24 +975,29 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
             "index migration, or drop orphaned INVALID indexes with "
             "`DROP INDEX CONCURRENTLY`."
         )
+    elif invalid_indexes_error is not None:
+        typer.echo(
+            f"Note: could not inspect INVALID indexes ({invalid_indexes_error}); "
+            "applied, pending, and checksum status above are unaffected.",
+            err=True,
+        )
 
 
 def _configure_migrate_logging() -> None:
-    """Configure structured logging for migration CLI commands when not already
-    configured.
+    """Configure structured logging for migration CLI commands when unconfigured.
 
     Resolves only ``TASKQ_LOG_LEVEL``, ``TASKQ_LOG_FORMAT``, and
     ``TASKQ_LOG_EVENTS_LEVEL`` so migration progress events
     (``migration-concurrent-index-started``,
     ``migration-concurrent-index-completed``, ``migration-advisory-lock-waiting``)
     are visible on stderr during deploy runs without loading unrelated
-    worker-only settings.
+    worker-only settings or replacing a host/test logging configuration.
     """
     log_settings = load_cli_settings(
         WorkerSettings,
         field_names=("log_level", "log_format", "log_events_level"),
     )
-    setup_logging(
+    configure_cli_logging_if_unconfigured(
         level=log_settings.log_level,
         log_format=log_settings.log_format,
         events_level=log_settings.log_events_level,
@@ -2278,6 +2300,7 @@ async def _apply_pre_phase_migrations(
     connection dials the configured DSN, which the operator's ``pg_is_pooled``
     declaration says may be a transaction-mode pooler.
     """
+    _configure_migrate_logging()
     try:
         if conn_factory is not None:
             await migrate_mod.apply_pending_locked(

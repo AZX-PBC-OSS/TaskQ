@@ -35,10 +35,17 @@ class _FakeConn:
         self.closed = False
         self.terminated = False
         self.executed: list[str] = []
+        self._lock_holds = 0
 
     def get_server_version(self) -> object:
         """Supported metadata for the pre-lock capability probe."""
         return split_server_version_string("18.6")
+
+    def get_server_pid(self) -> int:
+        return 4242
+
+    def is_closed(self) -> bool:
+        return self.closed
 
     async def execute(self, sql: str, *args: object) -> str:
         """Record statements so the advisory-lock protocol can be asserted."""
@@ -46,9 +53,16 @@ class _FakeConn:
         return "SELECT 1"
 
     async def fetchval(self, sql: str, *args: object) -> object:
-        """The status command's drift probe (the schema_migrations EXISTS
-        check): the fake reports the ledger table present."""
+        """Serve advisory-lock acquire/release verdicts and ledger existence checks."""
         self.executed.append(sql)
+        if "pg_try_advisory_lock" in sql:
+            self._lock_holds += 1
+            return True
+        if "pg_advisory_unlock" in sql:
+            if self._lock_holds > 0:
+                self._lock_holds -= 1
+                return True
+            return False
         return True
 
     async def fetch(self, sql: str, *args: object) -> list[object]:
@@ -256,6 +270,61 @@ def test_migrate_status_surfaces_invalid_indexes(monkeypatch: Any) -> None:
     plain = plain_cli_output(result.output)
     assert 'INVALID index(es) in schema "taskq": jobs_queue_idx, jobs_status_idx' in plain
     assert "taskq migrate up" in plain
+
+
+def test_migrate_status_preserves_status_output_when_invalid_index_check_fails(
+    monkeypatch: Any,
+) -> None:
+    """A transient failure in the supplementary INVALID-index catalog check
+    must not hide applied, pending, or checksum-drift status output."""
+    import structlog.testing
+
+    _patch_connect(monkeypatch)
+    applied_migration = _make_migration("01.00.00_01", "pre", "01.00.00_01_applied.sql")
+    pending_migration = _make_migration("01.00.00_02", "pre", "01.00.00_02_pending.sql")
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "list_applied",
+        AsyncMock(return_value={applied_migration.key}),
+    )
+    monkeypatch.setattr(cli_mod.migrate_mod, "checksum_drifts", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "discover",
+        lambda: [applied_migration, pending_migration],
+    )
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "list_invalid_indexes",
+        AsyncMock(
+            side_effect=RuntimeError(
+                "permission denied on pg_stat_progress_create_index for postgresql://u:secret@h/db"
+            )
+        ),
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        result = runner.invoke(app, ["migrate", "status"])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    stdout = plain_cli_output(result.stdout)
+    stderr = plain_cli_output(result.stderr)
+    assert "schema: taskq" in stdout
+    assert "applied: 1" in stdout
+    assert "01.00.00_01_applied.sql" in stdout
+    assert "01.00.00_02_pending.sql" in stdout
+    assert "could not inspect INVALID indexes" in stderr
+    assert "secret" not in stderr
+    warnings = [
+        e
+        for e in captured
+        if e.get("log_level") == "warning"
+        and e.get("event") == "migrate-status-invalid-index-check-failed"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["schema"] == "taskq"
+    assert warnings[0]["error_type"] == "RuntimeError"
+    assert "secret" not in str(warnings[0]["error"])
 
 
 # ── migrate up ─────────────────────────────────────────────────────────────
@@ -1247,7 +1316,15 @@ def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without
             self.executed.append(sql)
             if "pg_try_advisory_lock" in sql:
                 self._probes += 1
-                return self._probes >= 2
+                if self._probes >= 2:
+                    self._lock_holds += 1
+                    return True
+                return False
+            if "pg_advisory_unlock" in sql:
+                if self._lock_holds > 0:
+                    self._lock_holds -= 1
+                    return True
+                return False
             if "information_schema.tables" in sql:
                 return True
             if "pg_catalog.pg_extension" in sql:
@@ -1301,3 +1378,49 @@ def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without
     assert "migration-concurrent-index-completed" in events_by_name, stderr_records
     assert events_by_name["migration-concurrent-index-completed"]["level"] == "info"
     assert events_by_name["migration-concurrent-index-completed"]["outcome"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [("migrate", "up"), ("migrate", "disable-hypertables")],
+    ids=["migrate-up", "migrate-disable-hypertables"],
+)
+def test_migrate_cli_preserves_host_structlog_processor_chain(
+    monkeypatch: Any,
+    argv: tuple[str, ...],
+) -> None:
+    """In-process CLI invocations must not clobber a host-configured structlog
+    processor chain (or ``capture_logs``)."""
+    import structlog
+
+    from taskq.timescale import HypertableReport
+
+    _patch_connect(monkeypatch)
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(return_value=[]))
+    monkeypatch.setattr(cli_mod, "disable_hypertables", AsyncMock(return_value=HypertableReport()))
+
+    recorded_events: list[dict[str, object]] = []
+
+    def _host_processor(
+        _logger: object, _method: str, event_dict: structlog.types.EventDict
+    ) -> structlog.types.EventDict:
+        recorded_events.append(dict(event_dict))
+        return event_dict
+
+    host_processors: list[structlog.types.Processor] = [
+        _host_processor,
+        structlog.processors.JSONRenderer(),
+    ]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+
+    result = runner.invoke(app, list(argv))
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert structlog.get_config()["processors"] is host_processors
+
+    # Host processor still intercepts subsequent events cleanly.
+    cli_mod.logger.info("host-chain-check")
+    assert any(e.get("event") == "host-chain-check" for e in recorded_events)

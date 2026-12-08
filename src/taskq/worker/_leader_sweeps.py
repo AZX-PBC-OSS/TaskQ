@@ -21,7 +21,10 @@ import asyncpg
 import croniter as cr
 import structlog
 
-from taskq._advisory import ADVISORY_UNLOCK_SQL
+from taskq._advisory import (
+    DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS,
+    release_session_advisory_lock_bounded,
+)
 from taskq.backend._protocol import ConnLike
 from taskq.backend._sql_fragments import (
     RECLAIM_CANCEL_LADDER_SQL,
@@ -1940,132 +1943,66 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         await _sleep_interruptible(shutdown, ctx.deps.settings.sweep_interval)
 
 
-#: The connection-gone family of the transient set. An unlock failing this
-#: way resolved itself: the session died and took its session-scoped locks
-#: with it, so nothing is stranded, unlike a cancel or client-side
-#: timeout, which leaves the session alive and still holding the lock.
-_SESSION_GONE_ERRORS: Final[tuple[type[BaseException], ...]] = (
-    asyncpg.PostgresConnectionError,
-    asyncpg.InterfaceError,
-    OSError,
-)
-
-#: Upper bound on the verdict-reading release drain (see
-#: ``_release_session_lock``). TaskQ's own protocol stacks at most one
-#: hold per attempt on a session, so a handful of rounds is generous;
-#: exhausting the bound is an error, never a silent partial release.
-_RELEASE_DRAIN_ROUNDS: Final[int] = 8
-
-
 async def _release_session_lock(conn: ConnLike, lock_name: str, *, kind: str) -> None:
-    """Release a session-level advisory lock on *conn*, loudly, TO ZERO.
+    """Release a session-level advisory lock on *conn*, loudly, to zero.
 
-    A session advisory lock outlives transactions and dies only with its
-    session, so an unlock failure on a connection that returns to the pool
-    strands the fleet's lock until that session is recycled, every later
-    attempt on any pod reads as lock-held for the whole retention horizon.
-    The release is therefore never a silent suppress: the plain unlock
-    statement runs first (one round trip, the pre-existing happy path),
-    and the verdict-reading drain that follows releases until the session
-    holds nothing. The drain is what makes the release total rather than
-    a single pop: ``pg_try_advisory_lock`` is REENTRANT per session, so a
-    session whose earlier release ended unconfirmed (the raced-attempt
-    shape below) and which then re-acquired carries a hold COUNT above
-    one, and popping one count would report success while the session
-    still holds the lock - every later attempt on any pod reads held
-    forever. Each drained count logs ``advisory-unlock-recovered`` with
-    the verdict, so the stack is visible in the logs as it goes.
-
-    A transient failure of the first attempt, a server-side cancel or a
-    client-side command timeout landing mid-unlock, is warned about and
-    recovered by the same drain while READING ``pg_advisory_unlock``'s
-    boolean verdict. The verdict is what makes the retry a recovery
-    rather than a second guess: after a canceled or timed-out statement
-    the attempt's effect is unknown (a client-side timeout can race the
-    statement's completion server-side), and only the verdict settles
-    whether the lock is still held, True, the retry released it; False,
-    this session no longer holds it because the raced attempt already
-    had. A drain round failing with the connection-gone family resolved
-    itself (the session died with its locks); any other drain failure
-    leaves the release unconfirmed on a live session and is logged as an
-    error naming the strand, an operator-visible condition instead of a
-    silent one. Errors outside the transient set propagate unchanged, the
-    loops' loud-crash doctrine for non-transient surprises.
-
-    The drain is bounded well above any count TaskQ's own protocol can
-    stack (one acquire per attempt); exhausting it is logged as an error,
-    not trusted as released.
-
-    The zero-confirmation is what the terminal drain round is FOR, and it
-    has a visible cost an operator must be able to explain:
-    ``pg_advisory_unlock`` on a lock the session does not hold answers
-    False and raises a server-side ``WARNING: you don't own a lock of type
-    ExclusiveLock`` — so every release whose drain reaches zero writes
-    that one line to the PostgreSQL server log (asyncpg drops the notice;
-    the server log is the surface it reaches). This is expected, once per
-    release, benign — the price of confirming zero instead of trusting a
-    pop — and there is no warning-free way to confirm zero (probing the
-    hold count through ``pg_locks`` fails on 64-bit advisory keys, whose
-    ``objid`` column cannot represent them; ``pg_try_advisory_lock`` as a
-    probe would itself re-acquire, reentrant). A steady pile of that exact
-    line from the sweep pools is this drain working, not a locking fault;
-    a DIFFERENT lock name or an unfamiliar key in the same warning is.
+    Delegates the verdict-reading bounded drain to
+    :func:`taskq._advisory.release_session_advisory_lock_bounded` and emits
+    the sweep loops' structured recovery/strand diagnostics. Non-transient
+    errors propagate unchanged.
     """
-    try:
-        await conn.execute(ADVISORY_UNLOCK_SQL, lock_name)
-    except TRANSIENT_PG_ERRORS as exc:
+    result = await release_session_advisory_lock_bounded(
+        conn,
+        lock_name,
+        max_drain_rounds=DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS,
+        use_initial_execute=True,
+        transient_errors=TRANSIENT_PG_ERRORS,
+    )
+    if result.initial_attempt_error is not None:
         log.warning(
             "advisory-unlock-attempt-failed",
             kind=kind,
             lock=lock_name,
-            error=repr(exc),
+            error=repr(result.initial_attempt_error),
         )
-    for _ in range(_RELEASE_DRAIN_ROUNDS):
-        try:
-            released = await conn.fetchval(ADVISORY_UNLOCK_SQL, lock_name)
-        except _SESSION_GONE_ERRORS:
-            log.warning(
-                "advisory-unlock-session-gone",
-                kind=kind,
-                lock=lock_name,
-            )
-            return
-        except TRANSIENT_PG_ERRORS as exc:
-            log.error(
-                "advisory-unlock-unconfirmed",
-                kind=kind,
-                lock=lock_name,
-                error=repr(exc),
-            )
-            return
-        if released is None:
-            # No verdict came back (a driver shape that returned no row): the
-            # release is unconfirmed, not recovered.
-            log.error(
-                "advisory-unlock-unconfirmed",
-                kind=kind,
-                lock=lock_name,
-                error="pg_advisory_unlock returned no verdict",
-            )
-            return
-        if released is False:
-            # The session holds nothing: the release is total. The server
-            # raises its benign "you don't own a lock" warning for this
-            # exact round (see the docstring: the unavoidable cost of
-            # confirming zero).
-            return
+    for _ in range(result.released_count):
         log.info(
             "advisory-unlock-recovered",
             kind=kind,
             lock=lock_name,
             released_by_retry=True,
         )
+    if result.outcome in ("released", "not_held"):
+        return
+    if result.outcome == "session_closed":
+        log.warning(
+            "advisory-unlock-session-gone",
+            kind=kind,
+            lock=lock_name,
+        )
+        return
+    if result.outcome == "unconfirmed" and result.drain_exhausted:
+        log.error(
+            "advisory-unlock-drain-exhausted",
+            kind=kind,
+            lock=lock_name,
+            rounds=DEFAULT_ADVISORY_UNLOCK_DRAIN_ROUNDS,
+            error="the session still holds the lock after the release drain",
+        )
+        return
+    if result.outcome == "unconfirmed":
+        log.error(
+            "advisory-unlock-unconfirmed",
+            kind=kind,
+            lock=lock_name,
+            error="pg_advisory_unlock returned no verdict",
+        )
+        return
     log.error(
-        "advisory-unlock-drain-exhausted",
+        "advisory-unlock-unconfirmed",
         kind=kind,
         lock=lock_name,
-        rounds=_RELEASE_DRAIN_ROUNDS,
-        error="the session still holds the lock after the release drain",
+        error=repr(result.error),
     )
 
 

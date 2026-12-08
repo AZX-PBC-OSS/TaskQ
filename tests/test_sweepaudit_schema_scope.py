@@ -56,7 +56,14 @@ class _RecordingConn:
     async def fetchval(self, sql: str, *args: object) -> object:
         self.executed.append((sql, args))
         if "pg_try_advisory_lock" in sql:
+            self._lock_holds = getattr(self, "_lock_holds", 0) + 1
             return True
+        if "pg_advisory_unlock" in sql:
+            holds = getattr(self, "_lock_holds", 0)
+            if holds > 0:
+                self._lock_holds = holds - 1
+                return True
+            return False
         return None
 
     async def execute(self, sql: str, *args: object) -> str:

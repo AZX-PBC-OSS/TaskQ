@@ -393,6 +393,7 @@ def test_classification_table_pins() -> None:
         "workgroup-otel-prometheus-pull-ignored",
         "migration-advisory-unlock-failed",
         "migration-advisory-lock-waiting",
+        "migration-lock-timeout-reset-failed",
         "migration-dropping-invalid-index",
         "migration-concurrently-downgraded",
         "migration-concurrent-index-completed",

@@ -322,6 +322,9 @@ class _FakeConn:
     async def execute(self, sql: str, *_args: object) -> str:
         return "OK"
 
+    async def fetch(self, sql: str, *_args: object) -> list[object]:
+        return []
+
     async def close(self) -> None:
         self.closed = True
         self.closed_event.set()
@@ -650,6 +653,22 @@ def test_migrate_up_uses_credential_provider(monkeypatch: pytest.MonkeyPatch) ->
         connected.append(kwargs)
         conn = MagicMock()
         conn.get_server_version = MagicMock(return_value=server_version_metadata())
+        conn.is_closed = MagicMock(return_value=False)
+        lock_holds = 0
+
+        async def _fetchval(sql: str, *_args: object) -> object:
+            nonlocal lock_holds
+            if "pg_try_advisory_lock" in sql:
+                lock_holds += 1
+                return True
+            if "pg_advisory_unlock" in sql:
+                if lock_holds > 0:
+                    lock_holds -= 1
+                    return True
+                return False
+            return "0"
+
+        conn.fetchval = _fetchval
         conn.execute = AsyncMock(return_value="OK")
         conn.close = AsyncMock()
         return conn

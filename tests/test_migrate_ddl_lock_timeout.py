@@ -231,9 +231,13 @@ class _AdvisoryConn:
         self.executed: list[str] = []
         self._remaining_failures = fail_first_probes
         self.try_lock_probes = 0
+        self._lock_holds = 0
 
     def get_server_version(self) -> object:
         return split_server_version_string("18.6")
+
+    def is_closed(self) -> bool:
+        return False
 
     async def fetchval(self, sql: str, *args: object) -> object:
         self.executed.append(sql)
@@ -242,7 +246,13 @@ class _AdvisoryConn:
             if self._remaining_failures > 0:
                 self._remaining_failures -= 1
                 return False
+            self._lock_holds += 1
             return True
+        if "pg_advisory_unlock" in sql:
+            if self._lock_holds > 0:
+                self._lock_holds -= 1
+                return True
+            return False
         return None
 
     async def execute(self, sql: str, *args: object) -> str:
@@ -326,6 +336,120 @@ async def test_existing_ledger_upgrade_runs_under_the_same_bound(monkeypatch: An
         any(_LEDGER_UPGRADE in sql for sql in block) and block[0] == "SET LOCAL lock_timeout = 2000"
         for block in conn.bounded_transactions()
     ), conn.executed
+
+
+# ── _execute_concurrent_statement: lock_timeout restore edge cases ───────
+
+
+async def test_execute_concurrent_statement_skips_restore_when_connection_closed() -> None:
+    """If the connection closes during concurrent DDL execution, ``finally``
+    skips ``lock_timeout`` restoration cleanly without emitting a warning."""
+
+    class _ClosingConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.executed: list[tuple[str, tuple[object, ...]]] = []
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        def get_server_pid(self) -> int:
+            return 5150
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            return "250ms"
+
+        async def execute(self, sql: str, *args: object) -> str:
+            self.executed.append((sql, args))
+            if "CREATE INDEX CONCURRENTLY" in sql:
+                self.closed = True
+            return "OK"
+
+    conn = _ClosingConn()
+    migration = _migration(
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_closed_idx ON "{schema}".jobs (queue);',
+        use_transaction=False,
+    )
+    with structlog.testing.capture_logs() as captured:
+        await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore guard directly.
+            conn,  # type: ignore[arg-type]
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_closed_idx ON "taskq".jobs (queue)',
+            migration=migration,
+            ddl_lock_timeout=1.5,
+        )
+
+    assert captured == []
+    assert not any("set_config" in sql for sql, _ in conn.executed)
+
+
+@pytest.mark.parametrize(
+    "statement_fails", [False, True], ids=["statement-ok", "statement-timeout"]
+)
+async def test_execute_concurrent_statement_logs_redacted_restore_failure_and_preserves_outcome(
+    statement_fails: bool,
+) -> None:
+    """A failure while restoring prior session ``lock_timeout`` emits
+    ``migration-lock-timeout-reset-failed`` with operation, residual/target
+    values, backend_pid, and redacted error while preserving the statement's
+    normal completion or original ``MigrationLockTimeoutError``."""
+
+    class _RestoreFailingConn:
+        def is_closed(self) -> bool:
+            return False
+
+        def get_server_pid(self) -> int:
+            return 7777
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            return "250ms"
+
+        async def execute(self, sql: str, *args: object) -> str:
+            if "CREATE INDEX CONCURRENTLY" in sql and statement_fails:
+                raise asyncpg.LockNotAvailableError("canceling statement due to lock timeout")
+            if "set_config('lock_timeout'" in sql:
+                raise RuntimeError(
+                    "restore failed on postgresql://admin:topsecret@db.internal:5432/taskq"
+                )
+            return "OK"
+
+    conn = _RestoreFailingConn()
+    migration = _migration(
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_restore_idx ON "{schema}".jobs (queue);',
+        use_transaction=False,
+    )
+    with structlog.testing.capture_logs() as captured:
+        if statement_fails:
+            with pytest.raises(migrate_mod.MigrationLockTimeoutError) as exc_info:
+                await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore failure path directly.
+                    conn,  # type: ignore[arg-type]
+                    'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_restore_idx ON "taskq".jobs (queue)',
+                    migration=migration,
+                    ddl_lock_timeout=1.5,
+                )
+            assert exc_info.value.rolled_back is False
+        else:
+            await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore failure path directly.
+                conn,  # type: ignore[arg-type]
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_restore_idx ON "taskq".jobs (queue)',
+                migration=migration,
+                ddl_lock_timeout=1.5,
+            )
+
+    warnings = [
+        e
+        for e in captured
+        if e.get("log_level") == "warning"
+        and e.get("event") == "migration-lock-timeout-reset-failed"
+    ]
+    assert len(warnings) == 1
+    w = warnings[0]
+    assert w["operation"] == "restore_prior_lock_timeout"
+    assert w["target_lock_timeout"] == "250ms"
+    assert w["residual_lock_timeout"] == "1500ms"
+    assert w["backend_pid"] == 7777
+    assert w["error_type"] == "RuntimeError"
+    assert "topsecret" not in str(w["error"])
+    assert "conn" not in w
 
 
 async def test_fresh_ledger_upgrade_after_a_no_transaction_migration_is_bounded(

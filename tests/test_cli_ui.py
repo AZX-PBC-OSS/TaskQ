@@ -1005,6 +1005,94 @@ def test_ui_serve_reports_an_unsupported_server_without_a_traceback(
     assert "17.5" in captured.err
 
 
+def test_ui_pre_phase_migrations_configures_stderr_logging_and_preserves_host_chain(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``ui serve --migrate`` (via ``_apply_pre_phase_migrations``) configures
+    stderr logging when unconfigured so migration progress events reach stderr,
+    while preserving a host-configured structlog processor chain or
+    ``capture_logs``."""
+    import json
+
+    import structlog
+
+    import taskq.cli as cli_mod
+    import taskq.obs._structlog as structlog_mod
+    from taskq.cli import _apply_pre_phase_migrations
+
+    async def _emit_progress(*_args: object, **_kwargs: object) -> list[object]:
+        cli_mod.migrate_mod.logger.info(
+            "migration-concurrent-index-started",
+            migration="90.00.00_01:pre",
+            schema="taskq",
+            table="jobs",
+            index="jobs_ui_idx",
+            mode="concurrent",
+        )
+        return []
+
+    monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending_locked", _emit_progress)
+
+    # 1. Unconfigured process: progress event reaches stderr as structured JSON.
+    asyncio.run(
+        _apply_pre_phase_migrations(
+            conn_factory=None,
+            pg_dsn="postgresql://u:p@h:5432/db",
+            schema="taskq",
+            direct_tls=False,
+            connect_timeout=10.0,
+        )
+    )
+    err_records = [
+        json.loads(line)
+        for line in capsys.readouterr().err.splitlines()
+        if line.strip().startswith("{")
+    ]
+    assert any(
+        r.get("event") == "migration-concurrent-index-started" and r.get("level") == "info"
+        for r in err_records
+    ), err_records
+
+    # Reset logging state (including cached logger pins) to simulate a
+    # host-configured caller and a capture_logs window.
+    from taskq.testing.otel import logging_configured_guard
+
+    # 2. Host-configured processor chain: preserved untouched.
+    with logging_configured_guard():
+        host_processors: list[structlog.types.Processor] = [
+            structlog.processors.JSONRenderer(),
+        ]
+        structlog.configure(
+            processors=host_processors,
+            logger_factory=structlog.stdlib.LoggerFactory(),
+            cache_logger_on_first_use=False,
+        )
+        asyncio.run(
+            _apply_pre_phase_migrations(
+                conn_factory=None,
+                pg_dsn="postgresql://u:p@h:5432/db",
+                schema="taskq",
+                direct_tls=False,
+                connect_timeout=10.0,
+            )
+        )
+        assert structlog.get_config()["processors"] is host_processors
+        assert structlog_mod.is_logging_configured() is False
+
+    # 3. capture_logs() window: preserved untouched and captures migration logs.
+    with logging_configured_guard(), structlog.testing.capture_logs() as captured:
+        asyncio.run(
+            _apply_pre_phase_migrations(
+                conn_factory=None,
+                pg_dsn="postgresql://u:p@h:5432/db",
+                schema="taskq",
+                direct_tls=False,
+                connect_timeout=10.0,
+            )
+        )
+    assert any(e.get("event") == "migration-concurrent-index-started" for e in captured)
+
+
 def test_ui_serve_lifespan_creates_redis_client_when_redis_url_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

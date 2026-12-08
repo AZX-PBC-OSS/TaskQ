@@ -44,14 +44,29 @@ class _FakeMigrateConn:
         self._applied = applied
         self._server_version_num = server_version_num
         self.executed: list[str] = []
+        self._lock_holds = 0
+        self._backend_pid = 4242
 
     def is_in_transaction(self) -> bool:
         return False
 
+    def is_closed(self) -> bool:
+        return False
+
+    def get_server_pid(self) -> int:
+        return self._backend_pid
+
     async def fetchval(self, sql: str, *args: object) -> object:
         if "pg_try_advisory_lock" in sql:
             self.executed.append(sql)
+            self._lock_holds += 1
             return True
+        if "pg_advisory_unlock" in sql:
+            self.executed.append(sql)
+            if self._lock_holds > 0:
+                self._lock_holds -= 1
+                return True
+            return False
         if "server_version_num" in sql:
             # The probe's fallback: this stand-in models a connection whose
             # version metadata is unusable (a pooler shape), so the version
@@ -397,9 +412,13 @@ async def test_migration_advisory_lock_warns_when_reset_fails() -> None:
         "the swallowed reset failure must be logged: the caller-owned "
         "connection keeps its session lock_timeout"
     )
-    assert repr(conn) in str(reset_warnings[0].get("conn", "")), (
-        "the warning must name the connection so its owner can find it"
-    )
+    warning = reset_warnings[0]
+    assert warning.get("operation") == "widen_after_advisory_lock"
+    assert warning.get("target_lock_timeout") == "0"
+    assert warning.get("residual_lock_timeout") == "unchanged"
+    assert warning.get("backend_pid") == conn.get_server_pid()
+    assert warning.get("error_type") == "RuntimeError"
+    assert "conn" not in warning
 
 
 # ── migration_advisory_lock: statement_timeout widening ──────────────
@@ -495,13 +514,13 @@ class _GrantThenLoseReplyConn(_FakeMigrateConn):
             self.held = True
             self.probe_started.set()
             await asyncio.sleep(3600)
-        return await super().fetchval(sql, *args)
-
-    async def execute(self, sql: str, *args: object) -> str:
-        self.executed.append(sql)
         if "pg_advisory_unlock" in sql:
-            self.held = False
-        return "OK"
+            self.executed.append(sql)
+            if self.held:
+                self.held = False
+                return True
+            return False
+        return await super().fetchval(sql, *args)
 
 
 async def test_abandoned_try_lock_probe_timeout_releases_server_granted_lock() -> None:
@@ -601,9 +620,9 @@ async def test_migration_advisory_lock_warns_when_statement_timeout_widen_fails(
         "connection keeps its session statement_timeout, so a long DDL step "
         "on it can still be aborted mid-statement"
     )
-    assert repr(conn) in str(widen_warnings[0].get("conn", "")), (
-        "the warning must name the connection so its owner can find it"
-    )
+    assert widen_warnings[0].get("backend_pid") == conn.get_server_pid()
+    assert widen_warnings[0].get("error_type") == "RuntimeError"
+    assert "conn" not in widen_warnings[0]
 
 
 # ── apply_pending_locked: bounded finally teardown (dead PG) ────────────
@@ -636,7 +655,7 @@ class _HangCloseMigrateConn(_FakeMigrateConn):
 
 
 class _HangUnlockMigrateConn(_FakeMigrateConn):
-    """_FakeMigrateConn whose pg_advisory_unlock execute wedges forever
+    """_FakeMigrateConn whose pg_advisory_unlock wedges forever
     (dead PG); every other SQL and close() complete normally.
     """
 
@@ -645,10 +664,10 @@ class _HangUnlockMigrateConn(_FakeMigrateConn):
         self.unlock_wait = asyncio.Event()  # never set: unlock blocks forever
         self.closed = False
 
-    async def execute(self, sql: str, *args: object) -> str:
+    async def fetchval(self, sql: str, *args: object) -> object:
         if "pg_advisory_unlock" in sql:
             await self.unlock_wait.wait()
-        return await super().execute(sql, *args)
+        return await super().fetchval(sql, *args)
 
     async def close(self) -> None:
         self.closed = True
@@ -718,7 +737,10 @@ async def test_apply_pending_locked_bounds_hung_unlock_execute(monkeypatch: Any)
     assert len(unlock_warnings) == 1
     assert unlock_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
     assert unlock_warnings[0]["reason"] == "normal_release"
+    assert unlock_warnings[0]["outcome"] == "timeout"
+    assert unlock_warnings[0]["backend_pid"] == conn.get_server_pid()
     assert unlock_warnings[0]["error_type"] == "TimeoutError"
+    assert "conn" not in unlock_warnings[0]
 
 
 class _GrantLoseReplyAndFailUnlockConn(_GrantThenLoseReplyConn):
@@ -730,14 +752,15 @@ class _GrantLoseReplyAndFailUnlockConn(_GrantThenLoseReplyConn):
         self._hang_unlock = hang_unlock
         self._unlock_hang = asyncio.Event()
 
-    async def execute(self, sql: str, *args: object) -> str:
-        self.executed.append(sql)
+    async def fetchval(self, sql: str, *args: object) -> object:
         if "pg_advisory_unlock" in sql:
+            self.executed.append(sql)
             if self._hang_unlock:
                 await self._unlock_hang.wait()
             if self._unlock_error is not None:
                 raise self._unlock_error
-        return "OK"
+            return False
+        return await super().fetchval(sql, *args)
 
 
 async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_original_exception(
@@ -772,8 +795,11 @@ async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_origina
     assert len(timeout_warnings) == 1
     assert timeout_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
     assert timeout_warnings[0]["reason"] == "abandoned_probe_timeout"
+    assert timeout_warnings[0]["outcome"] == "error"
+    assert timeout_warnings[0]["backend_pid"] == timeout_conn.get_server_pid()
     assert timeout_warnings[0]["error_type"] == "ConnectionError"
     assert "supersecret" not in str(timeout_warnings[0]["error"])
+    assert "conn" not in timeout_warnings[0]
 
     # 2. Abandoned-probe cancellation where unlock times out.
     cancel_conn = _GrantLoseReplyAndFailUnlockConn(hang_unlock=True)
@@ -799,7 +825,255 @@ async def test_abandoned_probe_unlock_failure_logs_warning_and_preserves_origina
     assert len(cancel_warnings) == 1
     assert cancel_warnings[0]["lock_name"] == migrate_mod.migration_lock_name("taskq")
     assert cancel_warnings[0]["reason"] == "abandoned_probe_cancelled"
+    assert cancel_warnings[0]["outcome"] == "timeout"
+    assert cancel_warnings[0]["backend_pid"] == cancel_conn.get_server_pid()
     assert cancel_warnings[0]["error_type"] == "TimeoutError"
+    assert "conn" not in cancel_warnings[0]
+
+
+# ── shared verdict-reading bounded advisory-lock release ─────────────────
+
+
+async def test_release_advisory_lock_verdict_drain_reentrant_unconfirmed_timeout_and_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_release_advisory_lock_bounded`` drains reentrant holds via boolean
+    verdicts, skips closed connections, distinguishes timeout from error and
+    unconfirmed/not-held releases, and logs ``backend_pid`` cleanly."""
+    from taskq._advisory import release_session_advisory_lock_bounded
+
+    lock_name = migrate_mod.migration_lock_name("taskq")
+    monkeypatch.setattr(migrate_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+
+    class _VerdictConn:
+        def __init__(
+            self,
+            verdicts: list[object],
+            *,
+            closed: bool = False,
+            hang: bool = False,
+            pid: int = 9001,
+        ) -> None:
+            self._verdicts = list(verdicts)
+            self._closed = closed
+            self._hang = hang
+            self._pid = pid
+            self.calls = 0
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def get_server_pid(self) -> int:
+            return self._pid
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            self.calls += 1
+            if self._hang:
+                await asyncio.Event().wait()
+            if self._verdicts:
+                return self._verdicts.pop(0)
+            return False
+
+        async def execute(self, sql: str, *args: object) -> str:
+            return "OK"
+
+    # 1. Single hold (True -> False): clean release, no warning.
+    single_conn = _VerdictConn([True, False])
+    with structlog.testing.capture_logs() as cap_single:
+        await migrate_mod._release_advisory_lock_bounded(single_conn, lock_name)  # type: ignore[arg-type]
+    assert single_conn.calls == 2
+    assert cap_single == []
+
+    # 2. Reentrant stacked hold (True -> True -> True -> False): drains all holds cleanly.
+    reentrant_conn = _VerdictConn([True, True, True, False])
+    reentrant_result = await release_session_advisory_lock_bounded(
+        reentrant_conn,  # type: ignore[arg-type]
+        lock_name,
+    )
+    assert reentrant_result.outcome == "released"
+    assert reentrant_result.released_count == 3
+    assert reentrant_conn.calls == 4
+
+    # 3. Normal release sees False immediately (not held): warns outcome="unconfirmed".
+    not_held_conn = _VerdictConn([False], pid=7007)
+    with structlog.testing.capture_logs() as cap_not_held:
+        await migrate_mod._release_advisory_lock_bounded(
+            not_held_conn,  # type: ignore[arg-type]
+            lock_name,
+            reason="normal_release",
+        )
+    assert len(cap_not_held) == 1
+    assert cap_not_held[0]["event"] == "migration-advisory-unlock-failed"
+    assert cap_not_held[0]["outcome"] == "unconfirmed"
+    assert cap_not_held[0]["backend_pid"] == 7007
+    assert "conn" not in cap_not_held[0]
+
+    # 4. Abandoned probe seeing False (never granted): silent clean return.
+    abandoned_conn = _VerdictConn([False])
+    with structlog.testing.capture_logs() as cap_abandoned:
+        await migrate_mod._release_advisory_lock_bounded(
+            abandoned_conn,  # type: ignore[arg-type]
+            lock_name,
+            reason="abandoned_probe_timeout",
+        )
+    assert cap_abandoned == []
+
+    # 5. Timeout: warns outcome="timeout" (distinct from "error").
+    timeout_conn = _VerdictConn([], hang=True, pid=8008)
+    with structlog.testing.capture_logs() as cap_timeout:
+        await migrate_mod._release_advisory_lock_bounded(timeout_conn, lock_name)  # type: ignore[arg-type]
+    assert len(cap_timeout) == 1
+    assert cap_timeout[0]["outcome"] == "timeout"
+    assert cap_timeout[0]["backend_pid"] == 8008
+    assert cap_timeout[0]["error_type"] == "TimeoutError"
+
+    # 6. Closed connection: skipped cleanly with zero SQL calls and no warning.
+    closed_conn = _VerdictConn([True, False], closed=True)
+    with structlog.testing.capture_logs() as cap_closed:
+        await migrate_mod._release_advisory_lock_bounded(closed_conn, lock_name)  # type: ignore[arg-type]
+    assert closed_conn.calls == 0
+    assert cap_closed == []
+
+
+# ── list_invalid_indexes excludes in-flight builds ───────────────────────
+
+
+async def test_list_invalid_indexes_excludes_in_flight_builds_in_query() -> None:
+    """``list_invalid_indexes`` excludes indexes present in
+    ``pg_stat_progress_create_index`` so live concurrent builds are not
+    misreported as orphaned INVALID debris."""
+    recorded_queries: list[tuple[str, tuple[object, ...]]] = []
+
+    class _CatalogConn:
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+            recorded_queries.append((sql, args))
+            return [{"relname": "orphaned_a_idx"}, {"relname": "orphaned_b_idx"}]
+
+    result = await migrate_mod.list_invalid_indexes(_CatalogConn(), "taskq")  # type: ignore[arg-type]
+    assert result == ["orphaned_a_idx", "orphaned_b_idx"]
+    assert len(recorded_queries) == 1
+    sql, args = recorded_queries[0]
+    assert args == ("taskq",)
+    assert "pg_stat_progress_create_index" in sql
+    assert "index_relid = i.indexrelid" in sql
+
+
+# ── _plain_concurrent_indexes inside caller transaction ──────────────────
+
+
+async def test_plain_concurrent_indexes_runs_inside_caller_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_plain_concurrent_indexes=True`` executes concurrent-index migrations
+    transactionally even when the caller connection is already inside a
+    transaction (matching ``_transactional_scratch``), while still refusing
+    non-concurrent ``-- taskq:no-transaction`` migrations."""
+
+    class _InTxConn(_FakeMigrateConn):
+        def is_in_transaction(self) -> bool:
+            return True
+
+    concurrent_migration = Migration(
+        version="90.60.00_01",
+        phase="pre",
+        description="plain_concurrent_in_tx",
+        filename="90.60.00_01_pre_plain_concurrent_in_tx.sql",
+        sql_template=(
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_tx_idx ON "{schema}".jobs (queue);\n'
+        ),
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [concurrent_migration])
+    conn = _InTxConn(applied=set())
+
+    applied = await migrate_mod.apply_pending(
+        conn,  # type: ignore[arg-type]
+        schema="taskq",
+        _plain_concurrent_indexes=True,
+    )
+    assert [m.key for m in applied] == [concurrent_migration.key]
+    assert any("CREATE INDEX IF NOT EXISTS jobs_tx_idx" in sql for sql in conn.executed)
+    assert not any("CONCURRENTLY" in sql for sql in conn.executed)
+
+    non_concurrent_nt = Migration(
+        version="90.60.00_02",
+        phase="pre",
+        description="vacuum_in_tx",
+        filename="90.60.00_02_pre_vacuum_in_tx.sql",
+        sql_template="-- taskq:no-transaction\nVACUUM;\n",
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [non_concurrent_nt])
+    conn_refused = _InTxConn(applied=set())
+    with pytest.raises(ValueError, match="already inside a transaction"):
+        await migrate_mod.apply_pending(
+            conn_refused,  # type: ignore[arg-type]
+            schema="taskq",
+            _plain_concurrent_indexes=True,
+        )
+    assert conn_refused.executed == []
+
+
+# ── invalid/absent index post-flight refuses ledger recording ────────────
+
+
+@pytest.mark.parametrize(
+    "verify_row",
+    [
+        pytest.param(None, id="absent-catalog-row"),
+        pytest.param(
+            {"indisvalid": False, "indisready": True, "indislive": True},
+            id="invalid-index-row",
+        ),
+    ],
+)
+async def test_concurrent_create_refuses_ledger_record_when_postflight_index_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+    verify_row: dict[str, bool] | None,
+) -> None:
+    """When post-flight verification observes a missing or invalid index row,
+    ``InvalidIndexAfterMigrationError`` is raised and the migration is NOT
+    recorded in ``schema_migrations``."""
+
+    class _InvalidPostflightConn(_FakeMigrateConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_catalog.pg_class" in sql and "relkind" in sql:
+                return "r"
+            if "pg_catalog.pg_extension" in sql:
+                return False
+            if "current_setting('lock_timeout')" in sql:
+                return "0"
+            return await super().fetchval(sql, *args)
+
+        async def fetchrow(self, sql: str, *args: object) -> dict[str, object] | None:
+            if "LEFT JOIN pg_catalog.pg_index" in sql:
+                return None  # preflight: index absent before build
+            if "ix.indisvalid" in sql:
+                return dict(verify_row) if verify_row is not None else None
+            raise AssertionError(f"unexpected fetchrow: {sql}")
+
+    migration = Migration(
+        version="90.70.00_01",
+        phase="pre",
+        description="invalid_postflight",
+        filename="90.70.00_01_pre_invalid_postflight.sql",
+        sql_template=(
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_bad_idx ON "{schema}".jobs (queue);\n'
+        ),
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [migration])
+    conn = _InvalidPostflightConn(applied=set())
+
+    with pytest.raises(migrate_mod.InvalidIndexAfterMigrationError) as exc_info:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert exc_info.value.migration is migration
+    assert exc_info.value.schema == "taskq"
+    assert exc_info.value.index_name == "jobs_bad_idx"
+    assert not any("INSERT INTO" in sql and "schema_migrations" in sql for sql in conn.executed)
 
 
 @pytest.mark.parametrize(
