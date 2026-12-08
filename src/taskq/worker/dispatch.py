@@ -571,7 +571,15 @@ async def dispatch_one_job(
         transaction_conn: ConnLike | None = None
         batch_reissue_owed = False
         actor_loop_slot_values: Mapping[type, object] | None = None
-        if deps.slot_pool is not None:
+        if actor_ref.isolate:
+            # Isolated sync actors always run autonomously so CPU-heavy child
+            # jobs never hold direct slot connections or pin PG xmin.
+            if deps.isolated_pool is None:
+                raise RuntimeError(
+                    f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                    "deps.isolated_pool is None"
+                )
+        elif deps.slot_pool is not None:
             slot_pool = deps.slot_pool
             acquire_timeout = deps.settings.dispatcher_command_timeout
             try:
@@ -805,6 +813,32 @@ async def dispatch_one_job(
                             job_row: JobRow,
                             ctx_arg: JobContext[BaseModel],
                         ) -> object:
+                            if actor_ref.isolate:
+                                isolated_pool = deps.isolated_pool
+                                if isolated_pool is None:
+                                    raise RuntimeError(
+                                        f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                                        "deps.isolated_pool is None"
+                                    )
+                                payload_json = ctx_arg.payload.model_dump_json()
+
+                                def _attach_reap(reap_task: asyncio.Task[object]) -> None:
+                                    ctx_arg._set_sync_actor_task(reap_task)  # pyright: ignore[reportPrivateUsage]  # Why: attach the bounded kill-and-reap task so exit-proof hold invariants cover mid-reap interruption.
+                                    register_tracked_actor_handle(reap_task)
+
+                                return await isolated_pool.execute(
+                                    actor_name=actor_ref.name,
+                                    job_id=job_row.id,
+                                    attempt=job_row.attempt,
+                                    payload_json=payload_json,
+                                    result_max_bytes=deps.settings.result_max_bytes,
+                                    result_adapter=(
+                                        actor_ref.result_adapter
+                                        if actor_ref.on_success is not None
+                                        else None
+                                    ),
+                                    on_reap_task=_attach_reap,
+                                )
                             del job_row
                             actor_kwargs: dict[str, object] = {
                                 **resolved.di_kwargs,

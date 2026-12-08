@@ -1,0 +1,594 @@
+"""Child worker process entry point for ``@actor(isolate=True)`` sync actors.
+
+Spawned by :class:`taskq.worker._isolate.IsolatedProcessPool` via
+``asyncio.create_subprocess_exec(sys.executable, "-m", "taskq.worker._isolate_child", ...)``
+with ``start_new_session=True`` and two dedicated OS pipes (``--req-fd``,
+``--resp-fd``) completely separate from ``stdout`` and ``stderr``.
+
+Wire protocol:
+    Length-prefixed UTF-8 JSON frames (``4-byte big-endian uint32`` length +
+    orjson body). Zero ``pickle``, zero ``fork``, zero ``asyncpg`` imports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import importlib
+import os
+import resource
+import signal
+import struct
+import sys
+from collections.abc import Sequence
+from typing import Any, Final, cast
+
+import structlog
+from pydantic import BaseModel, ValidationError
+
+from taskq._json import dumps as _json_dumps
+from taskq._json import loads as _json_loads
+from taskq.actor import ActorRef
+from taskq.exceptions import (
+    PayloadValidationError,
+    RateLimitCostError,
+    ReservationUnavailable,
+    ResultTooLarge,
+    RetryAfter,
+    Snooze,
+    UnencodableValue,
+)
+from taskq.obs._redact_exc import (
+    render_exception,
+    safe_repr,
+    safe_type_name,
+    set_exception_message_max_chars,
+    set_exception_redaction_enabled,
+)
+from taskq.obs._structlog import setup_logging
+from taskq.retry import _override_shape_error
+
+__all__ = [
+    "FRAME_HEADER_STRUCT",
+    "actor_declaration_fingerprint",
+    "main",
+    "resolve_isolated_actor_ref",
+]
+
+FRAME_HEADER_STRUCT: Final[struct.Struct] = struct.Struct(">I")
+_MAX_INBOUND_FRAME_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB hard cap on parent->child frames
+_LINUX_PR_SET_PDEATHSIG: Final[int] = 1
+
+_BUILTIN_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
+    PayloadValidationError,
+    ValidationError,
+    ResultTooLarge,
+    UnencodableValue,
+    RateLimitCostError,
+)
+
+
+def _arm_parent_death_signal(expected_ppid: int) -> None:
+    """Ask the Linux kernel for ``SIGKILL`` if the parent dies, and verify PPID.
+
+    Runs at the top of :func:`main` before importing any actor modules. On
+    non-Linux POSIX platforms, the ``getppid()`` check still catches an
+    already-dead parent, and EOF on the request pipe exits idle children
+    promptly.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl(_LINUX_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        except OSError:
+            pass
+    if expected_ppid > 0 and os.getppid() != expected_ppid:
+        os._exit(1)
+
+
+def actor_declaration_fingerprint(ref: ActorRef[Any, Any]) -> str:
+    """Compute a deterministic declaration fingerprint for an isolated ``ActorRef``.
+
+    Shared by worker boot verification and the child's ``init`` handshake so
+    any declaration mismatch (module shadowing, decorator drift, signature
+    drift, or different payload/retry configuration) fails closed before any
+    job is dispatched.
+    """
+    fn = ref.fn
+    classifier = ref.retry_classifier
+    classifier_id = (
+        f"{getattr(classifier, '__module__', '')}:{getattr(classifier, '__qualname__', '')}"
+        if classifier is not None
+        else None
+    )
+    material = {
+        "name": ref.name,
+        "module": getattr(fn, "__module__", ""),
+        "qualname": getattr(fn, "__qualname__", ""),
+        "is_sync": ref.is_sync,
+        "isolate": ref.isolate,
+        "wants_ctx": ref.wants_ctx,
+        "dependencies": sorted(ref.dependencies),
+        "payload_type": f"{ref.payload_type.__module__}:{ref.payload_type.__qualname__}",
+        "non_retryable": sorted(
+            f"{cls.__module__}:{cls.__qualname__}" for cls in ref.non_retryable_exceptions
+        ),
+        "retry_classifier": classifier_id,
+    }
+    return hashlib.sha256(_json_dumps(material, sort_keys=True)).hexdigest()
+
+
+def resolve_isolated_actor_ref(
+    *,
+    name: str,
+    module_name: str,
+    qualname: str,
+    expected_fingerprint: str | None = None,
+) -> ActorRef[Any, Any]:
+    """Import ``module_name`` and resolve ``qualname`` to a verified ``ActorRef``.
+
+    Fails closed (raising ``ValueError``) if the target cannot be imported, is
+    not an :class:`ActorRef`, does not match *name*, is not ``isolate=True``
+    sync payload-only, or fails *expected_fingerprint*.
+    """
+    if not module_name or module_name == "__main__":
+        raise ValueError(
+            f"isolated actor {name!r} has non-importable module {module_name!r}; "
+            "define the actor in an importable module."
+        )
+    if not qualname or "<locals>" in qualname or "<lambda>" in qualname:
+        raise ValueError(
+            f"isolated actor {name!r} has non-importable qualname {qualname!r}; "
+            "define the actor as a top-level function."
+        )
+    try:
+        mod = importlib.import_module(module_name)
+    except Exception as exc:
+        raise ValueError(
+            f"isolated actor {name!r}: failed to import module {module_name!r}: {exc}"
+        ) from exc
+
+    obj: object = mod
+    for part in qualname.split("."):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError as exc:
+            raise ValueError(
+                f"isolated actor {name!r}: cannot resolve {module_name}.{qualname} "
+                f"(missing attribute {part!r})"
+            ) from exc
+
+    if not isinstance(obj, ActorRef):
+        raise ValueError(
+            f"isolated actor {name!r}: {module_name}.{qualname} resolved to "
+            f"{type(obj).__name__!r}, expected an ActorRef (ensure the @actor(isolate=True) "
+            "decorator binds the module-level attribute)."
+        )
+    ref = cast("ActorRef[Any, Any]", obj)
+    if ref.name != name:
+        raise ValueError(
+            f"isolated actor {name!r}: {module_name}.{qualname} resolved to ActorRef "
+            f"named {ref.name!r}"
+        )
+    if not ref.isolate:
+        raise ValueError(
+            f"isolated actor {name!r}: resolved ActorRef at {module_name}.{qualname} "
+            "does not have isolate=True"
+        )
+    if not ref.is_sync or ref.wants_ctx or ref.dependencies:
+        raise ValueError(
+            f"isolated actor {name!r}: resolved ActorRef at {module_name}.{qualname} "
+            "is not a sync payload-only actor"
+        )
+    if expected_fingerprint is not None:
+        actual_fp = actor_declaration_fingerprint(ref)
+        if actual_fp != expected_fingerprint:
+            raise ValueError(
+                f"isolated actor {name!r}: declaration fingerprint mismatch for "
+                f"{module_name}.{qualname} (expected {expected_fingerprint[:12]}, "
+                f"got {actual_fp[:12]})"
+            )
+    return ref
+
+
+def _read_exact(fd: int, length: int) -> bytes | None:
+    """Read exactly *length* bytes from *fd*, returning ``None`` on clean EOF at offset 0."""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            if not chunks:
+                return None
+            raise EOFError(f"truncated IPC frame ({length - remaining}/{length} bytes read)")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _read_frame(fd: int) -> dict[str, object] | None:
+    """Read one length-prefixed JSON object frame from *fd*, or ``None`` on EOF."""
+    header = _read_exact(fd, FRAME_HEADER_STRUCT.size)
+    if header is None:
+        return None
+    (frame_len,) = FRAME_HEADER_STRUCT.unpack(header)
+    if frame_len == 0 or frame_len > _MAX_INBOUND_FRAME_BYTES:
+        raise ValueError(
+            f"inbound IPC frame size {frame_len} outside (0, {_MAX_INBOUND_FRAME_BYTES}]"
+        )
+    body = _read_exact(fd, frame_len)
+    if body is None:
+        raise EOFError("unexpected EOF reading IPC frame body")
+    parsed: object = _json_loads(body)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"IPC frame must be a JSON object, got {type(parsed).__name__}")
+    return cast("dict[str, object]", parsed)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write all bytes in *data* to *fd*."""
+    view = memoryview(data)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise BrokenPipeError("short zero-byte write on IPC response pipe")
+        written += n
+
+
+def _write_frame(fd: int, payload: dict[str, object]) -> None:
+    """Serialize *payload* with orjson and write a length-prefixed frame to *fd*."""
+    body = _json_dumps(payload)
+    _write_all(fd, FRAME_HEADER_STRUCT.pack(len(body)) + body)
+
+
+def _current_rss_bytes() -> int:
+    """Best-effort current process resident set size (RSS) in bytes."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/statm", encoding="ascii") as statm:
+                parts = statm.read().split()
+            if len(parts) >= 2:
+                return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError):
+            pass
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    if sys.platform == "darwin":
+        return int(usage.ru_maxrss)
+    return int(usage.ru_maxrss) * 1024
+
+
+def _encode_isolated_result(result: object, max_bytes: int) -> str | None:
+    """Encode an actor return value in-child, enforcing *max_bytes* before pipe transfer."""
+    storable: object
+    if isinstance(result, BaseModel):
+        storable = result.model_dump(mode="json")
+    elif isinstance(result, dict):
+        storable = cast("dict[object, object]", result)
+    else:
+        return None
+    data = _json_dumps(storable)
+    if len(data) > max_bytes:
+        raise ResultTooLarge(f"result size {len(data)} bytes exceeds {max_bytes} byte cap")
+    return data.decode("utf-8")
+
+
+def _evaluate_retry_override(
+    actor_ref: ActorRef[Any, Any],
+    exc: BaseException,
+    attempt: int,
+    *,
+    is_non_retryable: bool,
+) -> tuple[str | None, float | None]:
+    """Run ``actor_ref.retry_classifier`` on the live exception under isolation."""
+    if is_non_retryable or actor_ref.retry_classifier is None:
+        return None, None
+    try:
+        override = actor_ref.retry_classifier(exc, attempt)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as hook_exc:
+        log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
+        log.warning(
+            "retry-classifier-hook-failed",
+            hook="retry_classifier",
+            error=safe_repr(hook_exc),
+        )
+        return None, None
+    if override is None:
+        return None, None
+    shape_error = _override_shape_error(override)
+    if shape_error is not None:
+        log_invalid: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
+        log_invalid.warning(
+            "retry-classifier-hook-invalid-return",
+            hook="retry_classifier",
+            return_type=type(override).__name__,
+            detail=shape_error,
+        )
+        return None, None
+    delay_s: float | None = override.delay.total_seconds() if override.delay is not None else None
+    return override.kind, delay_s
+
+
+def _handle_init(
+    msg: dict[str, object],
+    *,
+    slot_id: int,
+    generation: int,
+) -> tuple[str, dict[str, ActorRef[Any, Any]]]:
+    """Process the ``init`` handshake, preloading and verifying all isolated actors."""
+    if msg.get("op") != "init":
+        raise ValueError(f"expected 'init' frame, got {msg.get('op')!r}")
+    if msg.get("slot_id") != slot_id or msg.get("generation") != generation:
+        raise ValueError(
+            f"init fence mismatch: expected ({slot_id}, {generation}), "
+            f"got ({msg.get('slot_id')!r}, {msg.get('generation')!r})"
+        )
+    request_id = msg.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("init frame missing valid request_id")
+
+    extra_sys_path = msg.get("extra_sys_path")
+    if isinstance(extra_sys_path, list):
+        existing = set(sys.path)
+        for entry in reversed(cast("list[object]", extra_sys_path)):
+            if isinstance(entry, str) and entry and entry not in existing:
+                sys.path.insert(0, entry)
+                existing.add(entry)
+
+    log_level = msg.get("log_level")
+    log_format = msg.get("log_format")
+    log_events_level = msg.get("log_events_level")
+    setup_logging(
+        level=log_level if isinstance(log_level, str) else "INFO",
+        log_format=log_format if isinstance(log_format, str) else "json",
+        events_level=log_events_level if isinstance(log_events_level, str) else "info",
+    )
+    redaction_enabled = msg.get("exception_redaction_enabled")
+    if isinstance(redaction_enabled, bool):
+        set_exception_redaction_enabled(redaction_enabled)
+    msg_max_chars = msg.get("exception_message_max_chars")
+    if isinstance(msg_max_chars, int) and not isinstance(msg_max_chars, bool) and msg_max_chars > 0:
+        set_exception_message_max_chars(msg_max_chars)
+
+    preload_modules = msg.get("preload_modules")
+    if isinstance(preload_modules, list):
+        for mod_name in cast("list[object]", preload_modules):
+            if isinstance(mod_name, str) and mod_name:
+                importlib.import_module(mod_name)
+
+    raw_actors = msg.get("actors")
+    if not isinstance(raw_actors, list):
+        raise ValueError("init frame missing actors list")
+    actors: dict[str, ActorRef[Any, Any]] = {}
+    for entry in cast("list[object]", raw_actors):
+        if not isinstance(entry, dict):
+            raise ValueError("init actors entry must be an object")
+        item = cast("dict[str, object]", entry)
+        name = item.get("name")
+        module_name = item.get("module")
+        qualname = item.get("qualname")
+        fingerprint = item.get("fingerprint")
+        if (
+            not isinstance(name, str)
+            or not isinstance(module_name, str)
+            or not isinstance(qualname, str)
+            or not isinstance(fingerprint, str)
+        ):
+            raise ValueError("init actor entry missing required string fields")
+        actors[name] = resolve_isolated_actor_ref(
+            name=name,
+            module_name=module_name,
+            qualname=qualname,
+            expected_fingerprint=fingerprint,
+        )
+    return request_id, actors
+
+
+def _handle_exec(
+    msg: dict[str, object],
+    *,
+    actors: dict[str, ActorRef[Any, Any]],
+    slot_id: int,
+    generation: int,
+) -> dict[str, object]:
+    """Execute one isolated sync actor invocation and build the framed response."""
+    if msg.get("slot_id") != slot_id or msg.get("generation") != generation:
+        raise ValueError(
+            f"exec fence mismatch: expected ({slot_id}, {generation}), "
+            f"got ({msg.get('slot_id')!r}, {msg.get('generation')!r})"
+        )
+    request_id = msg.get("request_id")
+    actor_name = msg.get("actor")
+    payload_json = msg.get("payload_json")
+    attempt = msg.get("attempt")
+    result_max_bytes = msg.get("result_max_bytes")
+    if (
+        not isinstance(request_id, str)
+        or not isinstance(actor_name, str)
+        or not isinstance(payload_json, str)
+        or not isinstance(attempt, int)
+        or isinstance(attempt, bool)
+        or not isinstance(result_max_bytes, int)
+        or isinstance(result_max_bytes, bool)
+        or result_max_bytes < 1
+    ):
+        raise ValueError("malformed exec frame fields")
+
+    actor_ref = actors.get(actor_name)
+    if actor_ref is None:
+        raise ValueError(f"unknown isolated actor {actor_name!r}")
+
+    try:
+        try:
+            payload = actor_ref.payload_type.model_validate_json(payload_json)
+        except ValidationError as val_exc:
+            errs: list[dict[str, object]] = val_exc.errors(  # type: ignore[assignment]  # Why: pydantic ErrorDetails TypedDicts are valid dicts at runtime.
+                include_url=False, include_input=False
+            )
+            raise PayloadValidationError(
+                f"Payload validation failed for actor {actor_name!r}: {val_exc.title}",
+                actor=actor_name,
+                validation_errors=errs,
+            ) from val_exc
+        raw_result = actor_ref.fn(payload)
+        encoded_result = _encode_isolated_result(raw_result, result_max_bytes)
+    except Snooze as exc:
+        return {
+            "op": "control",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": request_id,
+            "kind": "snooze",
+            "delay_seconds": exc.delay.total_seconds(),
+            "rss_bytes": _current_rss_bytes(),
+        }
+    except RetryAfter as exc:
+        return {
+            "op": "control",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": request_id,
+            "kind": "retry_after",
+            "delay_seconds": exc.delay.total_seconds(),
+            "consume_budget": exc.consume_budget,
+            "rss_bytes": _current_rss_bytes(),
+        }
+    except ReservationUnavailable as exc:
+        return {
+            "op": "control",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": request_id,
+            "kind": "reservation_unavailable",
+            "bucket_name": exc.bucket_name,
+            "retry_after_seconds": exc.retry_after.total_seconds(),
+            "source": exc.source,
+            "rss_bytes": _current_rss_bytes(),
+        }
+    except BaseException as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        is_system_exit = isinstance(exc, SystemExit)
+        exit_code: int | str | None = None
+        if isinstance(exc, SystemExit):
+            if isinstance(exc.code, (int, str)):
+                exit_code = exc.code
+            elif exc.code is not None:
+                exit_code = str(exc.code)
+        is_non_retryable = isinstance(
+            exc, (*actor_ref.non_retryable_exceptions, *_BUILTIN_NON_RETRYABLE)
+        )
+        remote_error_class = safe_type_name(exc)
+        fail_error_class = (
+            "PayloadValidationError"
+            if isinstance(exc, (PayloadValidationError, ValidationError))
+            else remote_error_class
+        )
+        override_kind, override_delay_seconds = _evaluate_retry_override(
+            actor_ref, exc, attempt, is_non_retryable=is_non_retryable
+        )
+        # Render and scrub once via obs/_redact_exc (tors + Pydantic
+        # include_input=False, include_url=False). Never ship raw_stacktrace,
+        # exception args, or frame locals across the pipe.
+        rendered = render_exception(exc)
+        return {
+            "op": "error",
+            "slot_id": slot_id,
+            "generation": generation,
+            "request_id": request_id,
+            "error_class": remote_error_class,
+            "fail_error_class": fail_error_class,
+            "error_message": str(rendered.message),
+            "error_traceback": str(rendered.stacktrace),
+            "is_non_retryable": is_non_retryable,
+            "override_kind": override_kind,
+            "override_delay_seconds": override_delay_seconds,
+            "is_system_exit": is_system_exit,
+            "exit_code": exit_code,
+            "rss_bytes": _current_rss_bytes(),
+        }
+
+    return {
+        "op": "ok",
+        "slot_id": slot_id,
+        "generation": generation,
+        "request_id": request_id,
+        "result_json": encoded_result,
+        "rss_bytes": _current_rss_bytes(),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for ``python -m taskq.worker._isolate_child``."""
+    parser = argparse.ArgumentParser(prog="taskq.worker._isolate_child")
+    parser.add_argument("--req-fd", type=int, required=True)
+    parser.add_argument("--resp-fd", type=int, required=True)
+    parser.add_argument("--parent-pid", type=int, required=True)
+    parser.add_argument("--slot-id", type=int, required=True)
+    parser.add_argument("--generation", type=int, required=True)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    req_fd: int = args.req_fd
+    resp_fd: int = args.resp_fd
+    parent_pid: int = args.parent_pid
+    slot_id: int = args.slot_id
+    generation: int = args.generation
+
+    _arm_parent_death_signal(parent_pid)
+
+    try:
+        init_msg = _read_frame(req_fd)
+        if init_msg is None:
+            return 0
+        request_id, actors = _handle_init(init_msg, slot_id=slot_id, generation=generation)
+        _write_frame(
+            resp_fd,
+            {
+                "op": "ready",
+                "slot_id": slot_id,
+                "generation": generation,
+                "request_id": request_id,
+                "pid": os.getpid(),
+            },
+        )
+    except Exception as exc:
+        rendered = render_exception(exc)
+        with contextlib.suppress(OSError):
+            _write_frame(
+                resp_fd,
+                {
+                    "op": "init_error",
+                    "slot_id": slot_id,
+                    "generation": generation,
+                    "error_class": safe_type_name(exc),
+                    "error_message": str(rendered.message),
+                },
+            )
+        return 1
+
+    while True:
+        try:
+            msg = _read_frame(req_fd)
+        except EOFError:
+            return 0
+        if msg is None:
+            return 0
+        op = msg.get("op")
+        if op == "shutdown":
+            return 0
+        if op != "exec":
+            return 2
+        response = _handle_exec(msg, actors=actors, slot_id=slot_id, generation=generation)
+        try:
+            _write_frame(resp_fd, response)
+        except (BrokenPipeError, OSError):
+            return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

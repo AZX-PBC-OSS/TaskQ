@@ -66,7 +66,8 @@ _BLOCKING_CALL_REMEDY = (
     "run_in_executor) or make it async"
 )
 _GIL_HELD_REMEDY = (
-    "the actor holds the GIL in a long synchronous computation: chunk it or move it off the loop"
+    "the actor holds the GIL in a long synchronous computation: use @actor(isolate=True) "
+    "for process-isolated execution, chunk it, or move it off the loop"
 )
 
 

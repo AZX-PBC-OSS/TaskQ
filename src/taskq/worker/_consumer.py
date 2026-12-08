@@ -71,6 +71,7 @@ from taskq.constants import (
 )
 from taskq.context import CancelOrigin, JobContext
 from taskq.exceptions import (
+    IsolatedActorError,
     ReservationUnavailable,
     ResultTooLarge,
     RetryAfter,
@@ -81,6 +82,7 @@ from taskq.exceptions import (
 from taskq.obs import (
     ErrorReporter,
     ExceptionText,
+    ScrubbedText,
     bind_job_context,
     get_logger,
     log_state_change,
@@ -124,6 +126,7 @@ from taskq.worker._handlers import (
     _terminal_write_with_retry,
     _TerminalWriteFailed,
 )
+from taskq.worker._isolate import IsolatedPoolUnavailableError, _PreEncodedResult
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry registration for a detached tx unwind: the designated-writer contract mirrors the ctx stash beside it; no cycle (_watchdog imports nothing from the consumer side).
     register_tracked_actor_handle,
 )
@@ -1668,7 +1671,15 @@ async def consume_one_job(
                     # the generic handler renders its traceback itself when
                     # *text* arrives None.
                     if attempt_span.is_recording():
-                        attempt_text = render_exception(exc)
+                        if isinstance(exc, IsolatedActorError):
+                            attempt_text = ExceptionText(
+                                type_name=exc.remote_error_class,
+                                raw_stacktrace=exc.remote_error_traceback,
+                                message=ScrubbedText(exc.remote_error_message),
+                                stacktrace=ScrubbedText(exc.remote_error_traceback),
+                            )
+                        else:
+                            attempt_text = render_exception(exc)
                         record_exception_text(attempt_span, attempt_text)
                     raise
 
@@ -1923,6 +1934,45 @@ async def consume_one_job(
             # error as the actor's failure).
             _disown_job(_disowned_jobs, job)
             return "failed"
+
+        except IsolatedPoolUnavailableError as pool_exc:
+            # Pre-send infrastructure failure: the isolated actor body never
+            # ran, so release the row via the unstarted infrastructure path
+            # (refunding the claim's attempt increment instead of burning retry
+            # budget).
+            job_log.warning(
+                "isolated-pool-unavailable-release",
+                kind="isolated_pool_unavailable_release",
+                job_id=str(job.id),
+                actor=job.actor,
+                error=str(pool_exc),
+            )
+            release_outcome = await shield_until_complete(
+                _release_unstarted_row(
+                    backend,
+                    job,
+                    worker_id,
+                    event_prefix="isolate-pool-unavailable",
+                    snooze_for=timedelta(seconds=5),
+                    metadata_update={"released_reason": "isolate-pool-unavailable"},
+                    log=job_log,
+                    redis_client=_effective_redis,
+                    settings=_effective_settings,
+                    progress_buffers=_progress_buffers,
+                    disowned_jobs=_disowned_jobs,
+                    release_failed_event="isolate-pool-unavailable-release-failed",
+                    cancel_failed_event="cancel-fenced-release-failed",
+                    noop_event="isolate-pool-unavailable-release-noop",
+                    noop_kind="isolate_pool_unavailable_release_noop",
+                    released_event="isolate-pool-unavailable-released",
+                    released_kind="isolate_pool_unavailable_released",
+                )
+            )
+            if release_outcome == "cancelled":
+                return "cancelled"
+            if release_outcome == "noop":
+                return "noop"
+            return "scheduled"
 
         except (
             TimeoutError,
@@ -2835,10 +2885,19 @@ async def _consume_autonomous(
     _pbuf = await _pre_terminal_flush(job, worker_id, progress_buffers, _auto_pool, _auto_settings)
     _pseq, _pstate = _seq_and_state_after_flush_attempt(_pbuf)
 
-    result_bytes = _encode_result(
-        result,
-        _auto_settings.result_max_bytes if _auto_settings is not None else MAX_RESULT_BYTES,
+    max_result_bytes = (
+        _auto_settings.result_max_bytes if _auto_settings is not None else MAX_RESULT_BYTES
     )
+    if isinstance(result, _PreEncodedResult):
+        result_bytes = result.result_bytes
+        if result_bytes is not None and len(result_bytes) > max_result_bytes:
+            raise ResultTooLarge(
+                f"result size {len(result_bytes)} bytes exceeds {max_result_bytes} byte cap"
+            )
+        hook_result: object = result.typed_result
+    else:
+        result_bytes = _encode_result(result, max_result_bytes)
+        hook_result = result
     try:
         succeeded_landed = await _terminal_write_with_retry(
             lambda: backend.mark_succeeded(
@@ -2880,7 +2939,7 @@ async def _consume_autonomous(
     await invoke_on_success(
         actor_config.on_success,
         job,
-        result,
+        hook_result,
         actor_config.on_success_timeout,
         log=log,
     )

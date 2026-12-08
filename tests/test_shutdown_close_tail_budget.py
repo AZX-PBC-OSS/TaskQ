@@ -21,6 +21,7 @@ from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     PUBLISH_DRAIN_TIMEOUT_SECS,
     RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
+    isolated_pool_close_timeout,
     worst_case_teardown_tail,
 )
 from taskq.settings import WorkerSettings
@@ -31,21 +32,30 @@ def _settings(**overrides: object) -> WorkerSettings:
 
 
 def test_teardown_tail_counts_eight_sequential_closes_plus_publish_drain() -> None:
-    """8 sequential bounded closes + the publish drain.
+    """8 sequential bounded closes + the publish drain + bounded isolated-pool close.
 
     Eight: the three role pools plus the conditional per-slot transaction
     pool (the worst case a worker can present), plus notify_conn,
     redis_client, and the two credential providers a provider-backed
     deployment resolves (pg and redis - each closed once, after every
-    resource built through it). Not nine: the leader connection is closed
-    and nulled by orchestrate_shutdown concurrently with the unwind, so
-    the exit stack's own leader guard skips it. Counting it would
-    overstate the tail.
+    resource built through it), plus one concurrent bounded teardown for the
+    conditional isolated process pool (min(CLOSE_TIMEOUT_SECS, isolate_kill_grace + 1.0)).
+    Not nine sequential closes: the leader connection is closed and nulled by
+    orchestrate_shutdown concurrently with the unwind, so the exit stack's own
+    leader guard skips it.
     """
-    assert worst_case_teardown_tail() == 8 * CLOSE_TIMEOUT_SECS + PUBLISH_DRAIN_TIMEOUT_SECS
-    assert worst_case_teardown_tail() == 42.0
+    assert worst_case_teardown_tail() == (
+        8 * CLOSE_TIMEOUT_SECS + PUBLISH_DRAIN_TIMEOUT_SECS + isolated_pool_close_timeout()
+    )
+    assert worst_case_teardown_tail() == 45.0
     # Scales with the per-resource bound rather than hard-coding it.
-    assert worst_case_teardown_tail(close_timeout=1.0) == 8 * 1.0 + PUBLISH_DRAIN_TIMEOUT_SECS
+    assert worst_case_teardown_tail(close_timeout=1.0) == (
+        8 * 1.0 + PUBLISH_DRAIN_TIMEOUT_SECS + isolated_pool_close_timeout(close_timeout=1.0)
+    )
+    # Scales with isolate_kill_grace up to the CLOSE_TIMEOUT_SECS cap.
+    assert worst_case_teardown_tail(isolate_kill_grace=10.0) == (
+        8 * CLOSE_TIMEOUT_SECS + PUBLISH_DRAIN_TIMEOUT_SECS + CLOSE_TIMEOUT_SECS
+    )
 
 
 def test_worst_case_shutdown_is_phases_plus_tail() -> None:
@@ -80,15 +90,15 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     )
     # Still passes the documented validator invariant...
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
-    # ...and now covers the real worst case instead of falling short of it.
-    assert s.worst_case_shutdown_seconds == 87.0
+    # ...and covers the real worst case (30 + 10 + 45 + 5 = 90.0).
+    assert s.worst_case_shutdown_seconds == 90.0
     assert s.shutdown_budget_is_sufficient is True
 
 
 def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -> None:
     """Workflow deps releases unwind sequentially before the role pools.
-    One hung binding adds a full close timeout to the base model, so the
-    default's three-second headroom is no longer enough."""
+    One hung binding adds a full close timeout to the base model, exceeding
+    the 90s default termination grace."""
     from taskq.worker._bootstrap import _emit_workflow_deps_shutdown_budget_warning
 
     with structlog.testing.capture_logs() as logs:
@@ -100,9 +110,9 @@ def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -
     )
     assert entry["workflow_deps_bindings"] == 1
     assert entry["workflow_deps_close_tail_seconds"] == CLOSE_TIMEOUT_SECS
-    assert entry["worst_case_seconds"] == 87.0 + CLOSE_TIMEOUT_SECS
+    assert entry["worst_case_seconds"] == 90.0 + CLOSE_TIMEOUT_SECS
     assert entry["termination_grace_period"] == 90.0
-    assert "92" in entry["remedy"]
+    assert "95" in entry["remedy"]
 
     with structlog.testing.capture_logs() as no_bindings:
         _emit_workflow_deps_shutdown_budget_warning(_settings(), 0)
@@ -121,11 +131,11 @@ def test_sufficient_budget_is_recognised() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    # The unguarded default: valid, and short of the 87s modelled worst case.
+    # The unguarded default: valid, and short of the 90s modelled worst case.
     assert s.shutdown_budget_is_sufficient is False
 
     lowered = _settings(TASKQ_CANCELLATION_GRACE_PERIOD="20", TASKQ_CLEANUP_GRACE_PERIOD="5")
-    assert lowered.worst_case_shutdown_seconds == 72.0
+    assert lowered.worst_case_shutdown_seconds == 75.0
     assert lowered.shutdown_budget_is_sufficient is True
 
 
@@ -170,8 +180,8 @@ def test_startup_warning_names_the_numbers_and_the_remedy() -> None:
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
-    assert entry["worst_case_seconds"] == 87.0
-    assert entry["close_tail_seconds"] == 42.0
+    assert entry["worst_case_seconds"] == 90.0
+    assert entry["close_tail_seconds"] == 45.0
     assert entry["rate_limit_cleanup_tail_seconds"] == RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     assert entry["log_level"] == "warning"
 

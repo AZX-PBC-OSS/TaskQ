@@ -3154,7 +3154,7 @@ def test_default_shutdown_grace_covers_the_worker_worst_case() -> None:
 
     settings = _worker_settings_for_grace_window()
     worst = worst_case_shutdown_seconds(settings)
-    assert worst == 87.0  # 30 cancellation + 10 cleanup + 42 close tail + 5 rate-limit cleanup
+    assert worst == 90.0  # 30 cancellation + 10 cleanup + 45 close tail + 5 rate-limit cleanup
     assert DEFAULT_SHUTDOWN_GRACE_SECS == 100.0
     assert worst < DEFAULT_SHUTDOWN_GRACE_SECS, (
         "the default shutdown_grace must cover the children's worst-case clean exit with margin"

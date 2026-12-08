@@ -49,6 +49,7 @@ import contextlib
 import faulthandler
 import functools
 import os
+import signal
 import sys
 import threading
 import time
@@ -78,10 +79,13 @@ __all__ = [
     "ShutdownWatchdog",
     "await_tracked_actor_reap",
     "dump_task_stacks",
+    "kill_all_isolated_pgids",
     "live_tracked_actor_handles",
     "loop_watchdog_loop",
+    "register_isolated_pgid",
     "register_tracked_actor_handle",
     "trip",
+    "unregister_isolated_pgid",
 ]
 
 EXIT_WATCHDOG = 2
@@ -357,6 +361,48 @@ def _flush_metrics_before_exit() -> None:
         thread.join(_METRICS_FLUSH_TIMEOUT_SECS)
 
 
+_isolated_pgids: set[int] = set()
+"""Process-group IDs of active isolated worker subprocesses.
+
+Updated from the event-loop thread when isolated slots spawn or are reaped.
+Read lock-free inside :func:`kill_all_isolated_pgids` immediately before
+``os._exit(EXIT_WATCHDOG)`` so a wedged event loop or crashed thread cannot
+deadlock watchdog teardown on a lock.
+"""
+
+
+def register_isolated_pgid(pgid: int) -> None:
+    """Register an active isolated worker process group ID for emergency cleanup."""
+    _isolated_pgids.add(pgid)
+
+
+def unregister_isolated_pgid(pgid: int) -> None:
+    """Remove a reaped isolated worker process group ID from emergency cleanup."""
+    _isolated_pgids.discard(pgid)
+
+
+def kill_all_isolated_pgids() -> None:
+    """Lock-free best-effort SIGKILL to every active isolated worker process group.
+
+    Called immediately before ``os._exit(EXIT_WATCHDOG)`` in :func:`trip` and
+    :meth:`LoopLagWatchdog._poll`. Covers processes remaining in each child's
+    process group (lifecycle containment, not a security sandbox).
+    """
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return
+    snapshot: tuple[int, ...] = ()
+    for _ in range(3):
+        try:
+            snapshot = tuple(_isolated_pgids)
+            break
+        except RuntimeError:
+            continue
+    for pgid in snapshot:
+        with contextlib.suppress(BaseException):
+            killpg(pgid, signal.SIGKILL)
+
+
 def trip(detector: str, reason: str) -> None:
     """Critical log + metric + dump + force-exit. Never returns."""
     try:
@@ -382,6 +428,8 @@ def trip(detector: str, reason: str) -> None:
             sys.stderr.flush()
             sys.stdout.flush()
             _flush_metrics_before_exit()
+        with contextlib.suppress(BaseException):
+            kill_all_isolated_pgids()
         os._exit(EXIT_WATCHDOG)
 
 
@@ -1219,6 +1267,8 @@ class LoopLagWatchdog:
             # reaches the exporter, and this is the trip you least want
             # to be guessing about after the fact.
             _flush_metrics_before_exit()
+            with contextlib.suppress(BaseException):
+                kill_all_isolated_pgids()
             os._exit(EXIT_WATCHDOG)
             # Unreachable in production. If os._exit is ever intercepted
             # (a test, an embedded host), stop rather than re-trip and

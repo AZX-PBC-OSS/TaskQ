@@ -105,6 +105,10 @@ from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.worker._cron_recovery import revert_stale_auto_disable
+from taskq.worker._isolate import (
+    IsolatedProcessPool,
+    verify_isolated_actors_resolvable,
+)
 from taskq.worker._watchdog import (
     LoopLagWatchdog,
     ShutdownWatchdog,
@@ -1592,7 +1596,9 @@ def _emit_startup_warnings(settings: WorkerSettings) -> None:
             termination_grace_period=settings.termination_grace_period,
             cancellation_grace_period=settings.cancellation_grace_period,
             cleanup_grace_period=settings.cleanup_grace_period,
-            close_tail_seconds=worst_case_teardown_tail(),
+            close_tail_seconds=worst_case_teardown_tail(
+                isolate_kill_grace=settings.isolate_kill_grace
+            ),
             rate_limit_cleanup_tail_seconds=RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
             remedy=(
                 "Set the pod/container termination grace to at least "
@@ -1949,6 +1955,10 @@ def _bootstrap_guards_and_registries(
             raise ValueError(
                 f"actor_registry keys must equal each ActorRef's name; mismatches: {pairs}"
             )
+        # Fail closed before opening pools or registering a worker row:
+        # verifies POSIX platform support and importability/fingerprint of
+        # every @actor(isolate=True) declaration (zero-cost when none exist).
+        verify_isolated_actors_resolvable(actor_registry)
 
     if _local_queue_seed is not None and len(_local_queue_seed) > settings.max_concurrency:
         # Why at the boundary, before any I/O: the seed loop below pushes
@@ -2857,6 +2867,16 @@ async def _main(
                     )
                 )
 
+            # Pre-warm the isolated sync-actor process pool before any producer
+            # claims a job. Zero-cost gate: zero child processes are spawned when
+            # actor_registry contains no isolate=True actors.
+            isolated_specs = verify_isolated_actors_resolvable(actor_registry)
+            if isolated_specs:
+                isolated_pool = IsolatedProcessPool(specs=isolated_specs, settings=settings)
+                await isolated_pool.open()
+                deps.isolated_pool = isolated_pool
+                stack.push_async_callback(isolated_pool.close)
+
             deps.liveness.grace_factor = settings.watchdog_tick_grace_factor
             deps.liveness.stale_floor = settings.watchdog_stale_floor
             # Stall attribution: the watchdog matches sampled code objects
@@ -3167,6 +3187,11 @@ async def _main(
                 _quit_task = asyncio.current_task()
                 while _quit_task is not None and _quit_task.cancelling():
                     _quit_task.uncancel()
+                if deps.isolated_pool is not None:
+                    try:
+                        await deps.isolated_pool.close()
+                    except Exception:
+                        _producer_log.warning("isolated-pool-close-failed", exc_info=True)
                 #
                 # ── The tracked-actor reap gate (the exit bound) ───
                 # Disarming now (the pre-existing shape) is only safe

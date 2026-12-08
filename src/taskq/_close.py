@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CLOSE_TIMEOUT_SECS",
+    "DEFAULT_ISOLATE_KILL_GRACE_SECS",
+    "ISOLATE_CLOSE_HEADROOM_SECS",
     "PUBLISH_DRAIN_TIMEOUT_SECS",
     "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
     "CloseEventFamily",
@@ -29,6 +31,7 @@ __all__ = [
     "close_pool_bounded",
     "close_provider_bounded",
     "close_redis_bounded",
+    "isolated_pool_close_timeout",
     "worst_case_teardown_tail",
 ]
 
@@ -104,31 +107,57 @@ _SEQUENTIAL_BOUNDED_CLOSES: int = 8
 # worker's teardown callback). Additive on top of the closes above.
 PUBLISH_DRAIN_TIMEOUT_SECS: float = 2.0
 
+# Default kill grace and headroom for closing the isolated sync-actor process
+# pool concurrently before disarming the shutdown watchdog. The pool close is
+# bounded by min(CLOSE_TIMEOUT_SECS, isolate_kill_grace + 1.0), so all slots
+# tear down in parallel within a single bounded step.
+DEFAULT_ISOLATE_KILL_GRACE_SECS: float = 2.0
+ISOLATE_CLOSE_HEADROOM_SECS: float = 1.0
 
-def worst_case_teardown_tail(close_timeout: float = CLOSE_TIMEOUT_SECS) -> float:
+
+def isolated_pool_close_timeout(
+    kill_grace: float = DEFAULT_ISOLATE_KILL_GRACE_SECS,
+    close_timeout: float = CLOSE_TIMEOUT_SECS,
+) -> float:
+    """Bounded wall-clock budget for closing the isolated process pool concurrently."""
+    return min(close_timeout, max(0.0, kill_grace) + ISOLATE_CLOSE_HEADROOM_SECS)
+
+
+def worst_case_teardown_tail(
+    close_timeout: float = CLOSE_TIMEOUT_SECS,
+    *,
+    isolate_kill_grace: float = DEFAULT_ISOLATE_KILL_GRACE_SECS,
+) -> float:
     """Modelled worst-case teardown tail, in seconds, against a dead backend.
 
     This tail is strictly ADDITIVE on top of the shutdown phase graces
     (``cancellation_grace_period`` + ``cleanup_grace_period``): the phases
     run inside the worker's ``open_worker_deps`` context, and this tail is
-    the exit-stack unwind that happens after they finish. A deployment
-    whose pod grace is sized only from ``termination_grace_period`` is
-    therefore under-provisioned by this amount, and gets SIGKILLed
-    mid-unwind -- truncating in-flight terminal writes so those jobs are
-    recovered later by crash reclaim instead of finalizing cleanly.
+    the isolated-pool concurrent teardown plus the exit-stack unwind that
+    happens after they finish. A deployment whose pod grace is sized only
+    from ``termination_grace_period`` is therefore under-provisioned by this
+    amount, and gets SIGKILLed mid-unwind -- truncating in-flight terminal
+    writes so those jobs are recovered later by crash reclaim instead of
+    finalizing cleanly.
 
-    Only reachable against a genuinely dead or hung Postgres/Redis; every
-    close returns promptly in the normal case. Counts the conditional
-    per-slot pool: the worst case is a worker that has one.
+    Only reachable against a genuinely dead or hung Postgres/Redis (or
+    isolated child processes that ignore SIGTERM until SIGKILL); every close
+    returns promptly in the normal case. Counts the conditional per-slot
+    pool and the conditional isolated process pool: the worst case is a
+    worker that has both.
 
     Sibling-crash caveat: on the path where a sibling crash (not an
     orchestrated shutdown) tears the worker down, the orchestrator's
     early leader-conn close never ran and the exit stack's leader guard
     closes a TaskQ-owned leader conn sequentially as well, nine
-    bounded closes, ~47s at the default bound, understated by the 42s
+    bounded closes, ~50s at the default bound, understated by the 45s
     modelled here.
     """
-    return _SEQUENTIAL_BOUNDED_CLOSES * close_timeout + PUBLISH_DRAIN_TIMEOUT_SECS
+    return (
+        _SEQUENTIAL_BOUNDED_CLOSES * close_timeout
+        + PUBLISH_DRAIN_TIMEOUT_SECS
+        + isolated_pool_close_timeout(isolate_kill_grace, close_timeout=close_timeout)
+    )
 
 
 #: How long the terminate path waits for asyncpg's cancelled maintenance task.

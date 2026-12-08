@@ -16,7 +16,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
 from types import UnionType
@@ -35,7 +35,11 @@ from dotenvmodel import (
 )
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 
-from taskq._close import RATE_LIMIT_CLEANUP_TIMEOUT_SECS, worst_case_teardown_tail
+from taskq._close import (
+    DEFAULT_ISOLATE_KILL_GRACE_SECS,
+    RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
+    worst_case_teardown_tail,
+)
 from taskq._json import check_no_nul_str
 from taskq._redis_client import validate_redis_protocol
 from taskq.backend._protocol import (
@@ -1511,6 +1515,30 @@ class TaskQSettings(DotEnvConfig):
         return tuple(dsn for dsn in (self.pg_dsn_direct, self.pg_dsn_pooled) if dsn is not None)
 
 
+def _available_cpu_count() -> int:
+    """Return the number of CPUs available to this process.
+
+    Prefers ``os.process_cpu_count()`` (Python 3.13+, cgroup/affinity aware),
+    then ``len(os.sched_getaffinity(0))`` (Linux on Python 3.12), then
+    ``os.cpu_count()``, falling back to ``1``.
+    """
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if callable(process_cpu_count):
+        count = process_cpu_count()
+        if isinstance(count, int) and count >= 1:
+            return count
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(sched_getaffinity):
+        try:
+            affinity = sched_getaffinity(0)
+            if isinstance(affinity, Sized) and len(affinity) >= 1:
+                return len(affinity)
+        except OSError:
+            pass
+    cpu_count = os.cpu_count()
+    return cpu_count if isinstance(cpu_count, int) and cpu_count >= 1 else 1
+
+
 def _parse_groups(raw: str) -> frozenset[str]:
     return frozenset(g.strip() for g in raw.split(",") if g.strip())
 
@@ -2350,12 +2378,13 @@ class WorkerSettings(TaskQSettings):
         "it down from the first shutdown signal. Must satisfy "
         "cancellation_grace + cleanup_grace < termination_grace - 5, and "
         "should cover the modelled worst case cancellation_grace + "
-        "cleanup_grace + the ~42s bounded-close teardown tail + the 5s "
+        "cleanup_grace + the ~45s bounded-close teardown tail (including the "
+        "bounded isolated-pool close) + the 5s "
         "rate-limit cancellation-cleanup tail (see "
         "WorkerSettings.worst_case_shutdown_seconds), the default does: "
-        "30 + 10 + 42 + 5 = 87s. The ~92s sibling-crash path (nine closes, "
+        "30 + 10 + 45 + 5 = 90s. The ~95s sibling-crash path (nine closes, "
         "including the conditional per-slot pool) exceeds the default by "
-        "2s on per-slot workers, that path is the documented caveat the "
+        "5s on per-slot workers, that path is the documented caveat the "
         "model understates; raise this setting when per-slot workers need "
         "a tight crash budget. A value below the worst case still "
         "loads but logs shutdown-budget-exceeds-termination-grace at "
@@ -3299,6 +3328,57 @@ class WorkerSettings(TaskQSettings):
         "resolution needs.",
     )
 
+    # ── Process-isolated sync actors (@actor(isolate=True)) ──────────────
+    isolate_pool_size: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "TASKQ_ISOLATE_POOL_SIZE. Number of pre-warmed child worker processes "
+            "for @actor(isolate=True) sync actors. When None (default), resolves "
+            "to min(max_concurrency, max(1, available_cpu_count)). Must be <= "
+            "max_concurrency. Zero child processes are spawned when no isolate=True "
+            "actors are registered."
+        ),
+    )
+    isolate_max_tasks_per_child: int | None = Field(
+        default=1000,
+        ge=1,
+        description=(
+            "TASKQ_ISOLATE_MAX_TASKS_PER_CHILD. Recycle an isolated worker child "
+            "process after this many completed tasks. None disables task-count "
+            "recycling."
+        ),
+    )
+    isolate_max_memory_mb: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "TASKQ_ISOLATE_MAX_MEMORY_MB. Post-task RSS memory ceiling in MiB for "
+            "recycling an isolated worker child process (checked after each task "
+            "returns; never sets RLIMIT_AS). None disables memory-based recycling."
+        ),
+    )
+    isolate_startup_timeout: float = Field(
+        default=30.0,
+        gt=0.0,
+        validator=_finite_float,
+        description=(
+            "TASKQ_ISOLATE_STARTUP_TIMEOUT (seconds). Deadline for an isolated "
+            "worker child process to spawn, preload actor modules, verify "
+            "declarations, and complete its init/ready handshake."
+        ),
+    )
+    isolate_kill_grace: float = Field(
+        default=DEFAULT_ISOLATE_KILL_GRACE_SECS,
+        ge=0.0,
+        validator=_finite_float,
+        description=(
+            "TASKQ_ISOLATE_KILL_GRACE (seconds). Grace period between SIGTERM and "
+            "SIGKILL when terminating an isolated worker child process group on "
+            "start_to_close expiry, forced cancellation, recycling, or shutdown."
+        ),
+    )
+
     # ── Until-idle drain mode ────────────────────────────────────────────
     idle_settle_window: float = Field(
         default=2.0,
@@ -3669,6 +3749,21 @@ class WorkerSettings(TaskQSettings):
                 )
             )
 
+        if self.isolate_pool_size is not None and self.isolate_pool_size > self.max_concurrency:
+            errors.append(
+                ValidationError(
+                    field_name="isolate_pool_size",
+                    value=self.isolate_pool_size,
+                    error_msg=(
+                        f"isolate_pool_size ({self.isolate_pool_size}) must be <= "
+                        f"max_concurrency ({self.max_concurrency}): the worker cannot "
+                        "dispatch more concurrent isolated actors than its consumer "
+                        "concurrency allows."
+                    ),
+                    env_var_name=_env_var_name(self, "isolate_pool_size"),
+                )
+            )
+
         try:
             QueueCapacityPolicy.from_settings(self)
         except QueueCapacityValidationError as exc:
@@ -3689,6 +3784,13 @@ class WorkerSettings(TaskQSettings):
     def worker_pool_size(self) -> int:
         """Derived pool size for worker_pool: int(max_concurrency * 1.5)."""
         return int(self.max_concurrency * 1.5)
+
+    @property
+    def resolved_isolate_pool_size(self) -> int:
+        """Effective number of slots in the isolated sync-actor process pool."""
+        if self.isolate_pool_size is not None:
+            return self.isolate_pool_size
+        return min(self.max_concurrency, max(1, _available_cpu_count()))
 
     @property
     def worst_case_shutdown_seconds(self) -> float:
@@ -3717,7 +3819,7 @@ class WorkerSettings(TaskQSettings):
         return (
             self.cancellation_grace_period
             + self.cleanup_grace_period
-            + worst_case_teardown_tail()
+            + worst_case_teardown_tail(isolate_kill_grace=self.isolate_kill_grace)
             + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
         )
 

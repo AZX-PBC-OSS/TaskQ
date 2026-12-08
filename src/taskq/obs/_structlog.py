@@ -414,6 +414,10 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         # is intentionally left unclassified (fail-open) so multi-hour builds
         # still leave a start record under ``warning`` and ``off``.
         "migration-concurrent-index-completed",
+        # Isolated sync-actor pool lifecycle.
+        "isolated-pool-opened",
+        "isolated-pool-closed",
+        "isolated-worker-recycling",
     }
 )
 
@@ -529,6 +533,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "migration-concurrently-downgraded",
         "migration-concurrent-index-failed",
         "migrate-status-invalid-index-check-failed",
+        # Isolated sync-actor pool anomalies.
+        "isolated-worker-crashed",
     }
 )
 

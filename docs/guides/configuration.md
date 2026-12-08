@@ -534,6 +534,18 @@ limit, so no value of this setting can turn a valid enqueue into a raw
 |---|---|---|---|---|
 | `TASKQ_RESULT_MAX_BYTES` | `int` | `65536` | Maximum serialised byte length of a job's terminal result dict. A larger result raises `ResultTooLarge`, which is **non-retryable**: the actor already ran, so a re-run returns the same oversized value. | Range: 1024-1048576 |
 
+### Process-isolated sync actors (`@actor(isolate=True)`)
+
+Workers with zero `isolate=True` actors spawn zero child processes and ignore these knobs at runtime (validation still runs at load time).
+
+| Env Var | Type | Default | Description | Validation |
+|---|---|---|---|---|
+| `TASKQ_ISOLATE_POOL_SIZE` | `int \| None` | `None` | Number of pre-warmed child worker processes for `@actor(isolate=True)` actors. When unset, resolves to `min(max_concurrency, max(1, available_cpu_count))`. | Min: 1; must be `<= TASKQ_MAX_CONCURRENCY` |
+| `TASKQ_ISOLATE_MAX_TASKS_PER_CHILD` | `int \| None` | `1000` | Recycle an isolated child process asynchronously after this many completed tasks. Set unset/`None` to disable task-count recycling. | Min: 1 when set |
+| `TASKQ_ISOLATE_MAX_MEMORY_MB` | `int \| None` | `None` | Post-task RSS memory threshold (MiB) for recycling an isolated child process (checked after each task returns; never sets `RLIMIT_AS`). `None` disables memory-based recycling. | Min: 1 when set |
+| `TASKQ_ISOLATE_STARTUP_TIMEOUT` | `float` (seconds) | `30.0` | Deadline for an isolated child process to spawn, preload actor modules, verify declaration fingerprints, and complete its `init`/`ready` handshake. | `> 0`, finite |
+| `TASKQ_ISOLATE_KILL_GRACE` | `float` (seconds) | `2.0` | Grace period between `SIGTERM` and `SIGKILL` when terminating an isolated child process group on timeout, forced cancellation, recycling, or shutdown. | `>= 0`, finite |
+
 The ceiling matches `TASKQ_PROGRESS_DATA_MAX_BYTES`, so the durable result
 can be configured as large as the transient progress payload. Raise it with
 the row size in mind: the result is stored for the job's `result_ttl`.

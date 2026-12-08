@@ -47,6 +47,8 @@ from taskq.constants import (
     check_max_attempts_domain,
 )
 from taskq.exceptions import (
+    IsolatedActorError,
+    IsolatedProcessCrashedError,
     PayloadValidationError,
     RateLimitCostError,
     ReservationUnavailable,
@@ -1465,6 +1467,9 @@ class RetryClassifier:
         max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
         override: RetryOverride | None = None,
     ) -> RetryDecision:
+        if isinstance(exception, IsolatedActorError) and exception.is_non_retryable:
+            return Fail(error_class=exception.fail_error_class, retryable=False)
+
         if isinstance(exception, non_retryable_exceptions):
             return Fail(error_class=_safe_type_name(exception), retryable=False)
 
@@ -1502,13 +1507,19 @@ class RetryClassifier:
         if isinstance(exception, ValidationError):
             return Fail(error_class="PayloadValidationError", retryable=False)
 
+        reportable_class = (
+            exception.fail_error_class
+            if isinstance(exception, IsolatedActorError)
+            else _safe_type_name(exception)
+        )
+
         effective_kind = (
             override.kind if override is not None and override.kind is not None else policy.kind
         )
         override_delay = override.delay if override is not None else None
 
         if effective_kind == "non_retryable":
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+            return Fail(error_class=reportable_class, retryable=False)
 
         if effective_kind == "transient":
             if attempt < policy.max_attempts:
@@ -1518,7 +1529,7 @@ class RetryClassifier:
                     max_retry_backoff=max_retry_backoff,
                     override_delay=override_delay,
                 )
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+            return Fail(error_class=reportable_class, retryable=False)
 
         # effective_kind == "indefinite"
         return RetryClassifier._retry_decision(
@@ -1695,7 +1706,19 @@ def decide_after_failure(
         )
 
     override: RetryOverride | None = None
-    if actor_config.retry_classifier is not None and not isinstance(
+    if isinstance(exception, IsolatedActorError):
+        # Child already evaluated non_retryable_exceptions and retry_classifier
+        # against the live exception instance; parent applies the validated
+        # override and static RetryPolicy/backoff bounds.
+        if not exception.is_non_retryable and exception.retry_override is not None:
+            shape_error = _override_shape_error(exception.retry_override)
+            if shape_error is None:
+                override = exception.retry_override
+    elif isinstance(exception, IsolatedProcessCrashedError):
+        # Process crash bypasses custom retry_classifier hooks and falls back
+        # directly to the actor's static RetryPolicy.
+        override = None
+    elif actor_config.retry_classifier is not None and not isinstance(
         exception,
         (
             *actor_config.non_retryable_exceptions,
