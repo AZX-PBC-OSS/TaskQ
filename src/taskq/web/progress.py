@@ -59,6 +59,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -429,7 +430,8 @@ def _job_authorization_gate(
 ) -> Callable[[Literal["initial", "streaming"]], Awaitable[bool]]:
     """Build a heartbeat-bounded per-job authorization gate for one SSE stream.
 
-    Re-invokes *job_authorizer* only when ``clock() - last_authorized_at >=
+    Re-invokes *job_authorizer* immediately when *last_authorized_at* is
+    ``None``, and thereafter only when ``clock() - last_authorized_at >=
     recheck_interval_secs``, bounding host authorization load to roughly one
     call per heartbeat interval regardless of event burst rate. Any
     non-``True`` return, ``HTTPException``, timeout, or unexpected exception
@@ -438,7 +440,7 @@ def _job_authorization_gate(
     authorized_at = (
         0.0
         if job_authorizer is None
-        else (clock() if last_authorized_at is None else last_authorized_at)
+        else (-math.inf if last_authorized_at is None else last_authorized_at)
     )
 
     async def _job_still_authorized(stream_phase: Literal["initial", "streaming"]) -> bool:
@@ -514,7 +516,7 @@ async def _event_generator(
     pool_readiness: Callable[[], bool] | None = None,
     job_authorizer: Callable[[], Awaitable[bool]] | None = None,
     last_authorized_at: float | None = None,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] | None = None,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
 
@@ -537,11 +539,13 @@ async def _event_generator(
 
     ``job_authorizer`` is the bound per-job authorization re-check. When given,
     it runs before yielding the initial snapshot or any streamed frame/keepalive
-    whenever ``clock() - last_authorized_at >= heartbeat_secs``. Revocation,
-    timeout, or unexpected error ends the stream immediately without emitting
+    whenever ``last_authorized_at is None`` or
+    ``clock() - last_authorized_at >= heartbeat_secs``. Revocation, timeout, or
+    unexpected error ends the stream immediately without emitting
     ``event: done`` so the finally releases pubsub and the SSE slot.
     """
 
+    clock_fn = _monotonic_clock if clock is None else clock
     _session_still_valid = session_gate(
         session_verifier,
         logger,
@@ -554,7 +558,7 @@ async def _event_generator(
         channel=channel,
         recheck_interval_secs=heartbeat_secs,
         last_authorized_at=last_authorized_at,
-        clock=clock,
+        clock=clock_fn,
     )
 
     def _pool_still_ready() -> bool:
@@ -1115,7 +1119,9 @@ def create_router(
         HTTP 404, job not found (or host authorizer chose 404).
         HTTP 429, concurrent SSE connection limit reached.
         HTTP 500, job authorization failed unexpectedly.
-        HTTP 503, job authorization timed out or Redis not configured/unavailable.
+        HTTP 503, PostgreSQL pool unavailable (for example, ``resolve_pg_pool``
+        returned ``None`` before handler entry or pool acquisition timed out),
+        job authorization timed out, or Redis not configured/unavailable.
         """
         nonlocal _degraded_mode_logged
         last_authorized_at: float | None = None
@@ -1368,7 +1374,9 @@ def create_router(
         HTTP 403, job not authorized.
         HTTP 404, job not found (or host authorizer chose 404).
         HTTP 500, job authorization failed unexpectedly.
-        HTTP 503, job authorization timed out.
+        HTTP 503, PostgreSQL pool unavailable (for example, ``resolve_pg_pool``
+        returned ``None`` before handler entry or pool acquisition timed out)
+        or job authorization timed out.
         """
         if authorize_job is not None:
             await _authorize_job_request(

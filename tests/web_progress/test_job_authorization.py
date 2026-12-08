@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -30,6 +29,7 @@ from taskq.web.progress import (
     create_router,
 )
 from tests._sse_asgi import settled_sse_shutdown_watcher
+from tests.web_progress.conftest import asgi_client
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -134,7 +134,7 @@ class _ScriptedPubSub:
             step = self._steps[self._index]
             self._index += 1
             return step() if callable(step) else step
-        return None
+        raise AssertionError("scripted pubsub exhausted without closing stream")
 
     async def unsubscribe(self, channel: str) -> None:
         _ = channel
@@ -399,10 +399,7 @@ async def test_create_router_accepts_async_callable_forms_and_enforces_timeout(
 
     # Fast authorized invocation succeeds.
     ok_app = _make_app(pool=pool, redis_client=None, authorize_job=_build(None))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=ok_app),
-        base_url="http://test",
-    ) as client:
+    async with asgi_client(ok_app) as client:
         ok_resp = await client.get(f"/jobs/api/job/{job_id}/state")
     assert ok_resp.status_code == 200
     assert ok_resp.json()["progress_seq"] == 2
@@ -410,10 +407,7 @@ async def test_create_router_accepts_async_callable_forms_and_enforces_timeout(
     # Hanging invocation of the same async callable form trips TaskQ's timeout bound.
     never = asyncio.Event()
     hung_app = _make_app(pool=pool, redis_client=None, authorize_job=_build(never))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=hung_app),
-        base_url="http://test",
-    ) as client:
+    async with asgi_client(hung_app) as client:
         timed_out_resp = await client.get(f"/jobs/api/job/{job_id}/state")
     assert timed_out_resp.status_code == 503
     assert timed_out_resp.headers.get("retry-after") == "2"
@@ -456,8 +450,7 @@ async def test_auth_dependency_request_state_flows_into_authorize_job(
         authorize_job=_authorize_by_state,
     )
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         unauthenticated = await client.get(f"/jobs/api/job/{owned_job_id}/{endpoint_suffix}")
         assert unauthenticated.status_code == 401
         assert authorizer_calls == []
@@ -509,8 +502,7 @@ async def test_stream_denial_precedes_pg_redis_and_sse_slot_acquisition() -> Non
         max_sse_connections=1,
     )
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         # Repeated denials well beyond max_sse_connections=1 must keep returning 403, never 429.
         for _ in range(5):
             resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
@@ -541,9 +533,8 @@ async def test_stream_denial_precedes_redis_none_503_and_invalid_cursor_400() ->
         return False
 
     app = _make_app(pool=pool, redis_client=None, authorize_job=_deny)
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs() as logs:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             resp_header = await client.get(
                 f"/jobs/api/job/{job_id}/progress/stream",
                 headers={"Last-Event-ID": "not-a-number"},
@@ -576,8 +567,7 @@ async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
         return allowed
 
     app = _make_app(pool=pool, redis_client=None, authorize_job=_authorizer)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         denied = await client.get(
             f"/jobs/api/job/{job_id}/state",
             headers={"If-None-Match": '"7"'},
@@ -598,6 +588,90 @@ async def test_state_denial_precedes_pg_checkout_and_conditional_304() -> None:
         assert fresh.status_code == 200
         assert fresh.json()["progress_seq"] == 7
         assert pool.acquire_calls == 2
+
+
+@pytest.mark.parametrize(
+    "endpoint_suffix",
+    ["progress/stream", "state"],
+    ids=["stream", "state"],
+)
+async def test_deferred_pool_resolver_unavailable_returns_503_before_authorize_job(
+    endpoint_suffix: str,
+) -> None:
+    """Deferred ``resolve_pg_pool`` returning ``None`` answers 503 before ``authorize_job``; once resolved, ``authorize_job`` precedes PG/Redis resource work."""
+    job_id = new_uuid()
+    events: list[str] = []
+    live_pool: _RecordingPool | None = None
+    allow_job = False
+
+    def _resolve_pool(request: Request) -> Any:
+        _ = request
+        events.append("resolve_pg_pool")
+        return live_pool
+
+    def _resolve_redis(request: Request) -> Any:
+        _ = request
+        events.append("resolve_redis_client")
+        return redis
+
+    async def _authorizer(request: Request, target_job_id: UUID) -> bool:
+        _ = request
+        assert target_job_id == job_id
+        events.append("authorize_job")
+        return allow_job
+
+    pool = _RecordingPool(
+        _pg_row(status="succeeded", progress_seq=4),
+        on_acquire=lambda: events.append("pg_acquire"),
+    )
+    pubsub = _ScriptedPubSub([], on_subscribe=lambda: events.append("redis_subscribe"))
+    redis = _RecordingRedis(pubsub)
+
+    router = create_router(
+        resolve_pg_pool=_resolve_pool,
+        resolve_redis_client=_resolve_redis,
+        schema=_TEST_SCHEMA,
+        authorize_job=_authorizer,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/jobs")
+
+    async with asgi_client(app) as client:
+        # Phase 1: deferred pool resolver returns None -> 503 before authorize_job runs.
+        unavailable = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+        assert unavailable.status_code == 503
+        assert unavailable.headers.get("retry-after") == "2"
+        assert unavailable.json() == {"detail": "postgres_unavailable"}
+        assert "authorize_job" not in events
+        assert pool.acquire_calls == 0
+        if endpoint_suffix == "progress/stream":
+            assert redis.pubsub_calls == 0
+
+        # Phase 2: deferred pool resolves, authorizer denies -> 403 before PG/Redis resource work.
+        events.clear()
+        live_pool = pool
+        denied = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+        assert denied.status_code == 403
+        assert denied.json() == {"detail": "job not authorized"}
+        assert events.index("resolve_pg_pool") < events.index("authorize_job")
+        assert pool.acquire_calls == 0
+        if endpoint_suffix == "progress/stream":
+            assert redis.pubsub_calls == 0
+
+        # Phase 3: deferred pool resolves and authorizer allows -> authorize_job precedes PG/Redis work.
+        events.clear()
+        allow_job = True
+        async with settled_sse_shutdown_watcher():
+            allowed = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
+        assert allowed.status_code == 200
+        assert events.index("resolve_pg_pool") < events.index("authorize_job")
+        assert events.index("authorize_job") < events.index("pg_acquire")
+        if endpoint_suffix == "progress/stream":
+            assert events.index("authorize_job") < events.index("redis_subscribe")
+            assert events.index("redis_subscribe") < events.index("pg_acquire")
+            assert "event: terminal" in allowed.text
+        else:
+            assert allowed.json()["progress_seq"] == 4
 
 
 # ── Request-time fail-closed outcome table ───────────────────────────────
@@ -627,14 +701,14 @@ async def test_non_true_authorizer_return_fails_closed_with_403(
         return bad_return
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_authorizer)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
 
     assert resp.status_code == 403
     assert resp.json() == {"detail": "job not authorized"}
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -672,8 +746,7 @@ async def test_authorizer_denying_foreign_and_unknown_jobs_produces_identical_re
         return False
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_authorizer)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         foreign_resp = await client.get(f"/jobs/api/job/{foreign_job_id}/{endpoint_suffix}")
         unknown_resp = await client.get(f"/jobs/api/job/{unknown_job_id}/{endpoint_suffix}")
 
@@ -682,7 +755,8 @@ async def test_authorizer_denying_foreign_and_unknown_jobs_produces_identical_re
     assert foreign_resp.json() == {"detail": expected_detail}
     assert unknown_resp.json() == {"detail": expected_detail}
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -713,16 +787,16 @@ async def test_host_http_exception_propagates_unchanged(
         )
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_raise_not_found)
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs() as logs:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
 
     assert resp.status_code == 404
     assert resp.json() == {"detail": "job not found"}
     assert resp.headers.get("x-tenant-boundary") == "hidden"
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
     assert not any(entry.get("event") == "progress-job-authorization-failed" for entry in logs)
 
 
@@ -749,9 +823,8 @@ async def test_request_authorizer_timeout_returns_503_with_retry_after_and_clean
         return True
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_hang)
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs() as logs:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             resp = await client.get(
                 f"/jobs/api/job/{job_id}/{endpoint_suffix}",
                 headers={
@@ -764,7 +837,8 @@ async def test_request_authorizer_timeout_returns_503_with_retry_after_and_clean
     assert resp.headers.get("retry-after") == "2"
     assert resp.json() == {"detail": "job authorization unavailable"}
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
 
     matches = [
         entry for entry in logs if entry.get("event") == "progress-job-authorization-timeout"
@@ -801,9 +875,8 @@ async def test_request_authorizer_unexpected_exception_returns_500_without_leaki
         )
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_explode)
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs(processors=_EXC_SCRUB_PROCESSORS) as logs:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             resp = await client.get(
                 f"/jobs/api/job/{job_id}/{endpoint_suffix}",
                 headers={
@@ -819,7 +892,8 @@ async def test_request_authorizer_unexpected_exception_returns_500_without_leaki
     assert "tok3n-secret-42" not in resp.text
     assert "header-secret-token-99" not in resp.text
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
 
     matches = [entry for entry in logs if entry.get("event") == "progress-job-authorization-failed"]
     assert len(matches) == 1
@@ -858,16 +932,16 @@ async def test_request_host_raised_timeout_error_classified_as_failure_not_taskq
         raise TimeoutError("host IdP pool timed out after 0.5s")
 
     app = _make_app(pool=pool, redis_client=redis, authorize_job=_host_pool_timeout)
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs(processors=_EXC_SCRUB_PROCESSORS) as logs:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with asgi_client(app) as client:
             resp = await client.get(f"/jobs/api/job/{job_id}/{endpoint_suffix}")
 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "job authorization failed"}
     assert "host IdP pool timed out" not in resp.text
     assert pool.acquire_calls == 0
-    assert redis.pubsub_calls == 0
+    if endpoint_suffix == "progress/stream":
+        assert redis.pubsub_calls == 0
 
     assert not any(entry.get("event") == "progress-job-authorization-timeout" for entry in logs)
     matches = [entry for entry in logs if entry.get("event") == "progress-job-authorization-failed"]
@@ -941,10 +1015,9 @@ async def test_fast_connect_and_subscribe_performs_exactly_one_authorizer_call(
         authorize_job=_authorizer,
         heartbeat=timedelta(seconds=15),
     )
-    transport = httpx.ASGITransport(app=app)
     async with (
         settled_sse_shutdown_watcher(),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        asgi_client(app) as client,
     ):
         resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
 
@@ -986,11 +1059,10 @@ async def test_slow_setup_exceeding_heartbeat_rechecks_before_first_frame_and_ab
         heartbeat=timedelta(seconds=15),
         max_sse_connections=1,
     )
-    transport = httpx.ASGITransport(app=app)
     with structlog.testing.capture_logs() as logs:
         async with (
             settled_sse_shutdown_watcher(),
-            httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+            asgi_client(app) as client,
         ):
             resp = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
 
@@ -1004,6 +1076,101 @@ async def test_slow_setup_exceeding_heartbeat_rechecks_before_first_frame_and_ab
     assert len(revocations) == 1
     assert revocations[0]["stream_phase"] == "initial"
     assert revocations[0]["job_id"] == str(job_id)
+
+
+async def test_unseeded_authorization_gate_checks_immediately_and_closes_without_frames() -> None:
+    """An unseeded gate (``last_authorized_at=None``) invokes the authorizer immediately and closes after one call."""
+    clock = _ManualClock(700.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    auth_calls = 0
+
+    async def _deny() -> bool:
+        nonlocal auth_calls
+        auth_calls += 1
+        return False
+
+    pubsub = _ScriptedPubSub([])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    with structlog.testing.capture_logs() as logs:
+        gen = _event_generator(
+            pubsub=pubsub,
+            channel=channel,
+            job_id=job_id,
+            is_terminal=False,
+            progress_seq=1,
+            progress_data="{}",
+            resolved_last_event_id=None,
+            heartbeat_secs=15.0,
+            sse_slot_semaphore=lease,
+            job_authorizer=_deny,
+            last_authorized_at=None,
+            clock=clock,
+        )
+        events = [ev async for ev in gen]
+
+    assert events == []
+    assert auth_calls == 1
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+    revocations = [e for e in logs if e.get("event") == "sse-job-authorization-revoked"]
+    assert len(revocations) == 1
+    assert revocations[0]["job_id"] == str(job_id)
+    assert revocations[0]["channel"] == channel
+    assert revocations[0]["stream_phase"] == "initial"
+
+
+async def test_direct_generator_defaults_to_module_monotonic_clock_when_clock_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ``_event_generator`` callers omitting ``clock`` observe ``progress._monotonic_clock``."""
+    clock = _ManualClock(800.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    auth_calls = 0
+
+    async def _allow_once_then_revoke() -> bool:
+        nonlocal auth_calls
+        auth_calls += 1
+        return auth_calls == 1
+
+    def _within_window() -> dict[str, Any]:
+        clock.advance(5.0)
+        return _redis_event_message(job_id, seq=2)
+
+    def _past_window() -> dict[str, Any]:
+        clock.advance(10.0)
+        return _redis_event_message(job_id, seq=3)
+
+    pubsub = _ScriptedPubSub([_within_window, _past_window])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+
+    gen = _event_generator(
+        pubsub=pubsub,
+        channel=channel,
+        job_id=job_id,
+        is_terminal=False,
+        progress_seq=1,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=15.0,
+        sse_slot_semaphore=lease,
+        job_authorizer=_allow_once_then_revoke,
+        last_authorized_at=None,
+    )
+    events = [ev async for ev in gen]
+
+    assert auth_calls == 2
+    assert [(ev.event, ev.id) for ev in events] == [("progress", "1"), ("progress", "2")]
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
 
 
 async def test_burst_within_heartbeat_window_triggers_zero_extra_authorizer_calls() -> None:
@@ -1438,8 +1605,7 @@ async def test_asgi_stream_revocation_clamped_heartbeat_releases_slot_and_refuse
     assert pubsub.unsubscribed and pubsub.closed
 
     # Reconnect after revocation is refused at the door with 403.
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         reconnect = await client.get(f"/jobs/api/job/{job_id}/progress/stream")
         assert reconnect.status_code == 403
 
@@ -1474,8 +1640,7 @@ async def test_admin_router_embedded_progress_remains_functional_without_authori
     setup_admin_state(app, admin_bundle)
     app.include_router(admin_bundle.router, prefix="/admin")
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with asgi_client(app) as client:
         resp = await client.get(f"/admin/jobs/api/job/{job_id}/state")
 
     assert resp.status_code == 200

@@ -20,7 +20,7 @@ dependency carries, mirroring the real wiring one-for-one.
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -529,41 +529,10 @@ async def test_heartbeat_interval_above_the_cap_is_clamped_and_warned(
     real_gen = progress_mod._event_generator
     captured: dict[str, Any] = {}
 
-    async def _spy(
-        pubsub: Any,
-        channel: str,
-        job_id: UUID,
-        is_terminal: bool,
-        progress_seq: int,
-        progress_data: str,
-        resolved_last_event_id: int | None,
-        heartbeat_secs: float,
-        sse_slot_semaphore: asyncio.Semaphore | sse_limit.SlotLease | None = None,
-        session_verifier: Callable[[], Awaitable[bool]] | None = None,
-        pool_readiness: Callable[[], bool] | None = None,
-        job_authorizer: Callable[[], Awaitable[bool]] | None = None,
-        last_authorized_at: float | None = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> AsyncIterator[Any]:
+    def _spy(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         # Runs when the route builds the generator, before streaming starts.
-        captured["heartbeat_secs"] = heartbeat_secs
-        async for event in real_gen(
-            pubsub,
-            channel,
-            job_id,
-            is_terminal,
-            progress_seq,
-            progress_data,
-            resolved_last_event_id,
-            heartbeat_secs,
-            sse_slot_semaphore,
-            session_verifier,
-            pool_readiness,
-            job_authorizer,
-            last_authorized_at,
-            clock,
-        ):
-            yield event
+        captured["heartbeat_secs"] = kwargs["heartbeat_secs"]
+        return real_gen(*args, **kwargs)
 
     monkeypatch.setattr(progress_mod, "_event_generator", _spy)
 
