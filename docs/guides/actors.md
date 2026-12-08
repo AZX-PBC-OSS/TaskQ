@@ -1009,13 +1009,15 @@ transaction:
 This is the correct default for fan-out patterns where sub-jobs should only exist if the parent
 completes successfully.
 
-**The post-commit flush can still fail.** On the transactional path the actor's sub-enqueues are
-buffered and replayed against the backend only after the parent's transaction has committed and
-the parent has been marked succeeded. If one or more of those replayed enqueues fails
-(a batch row that went terminal mid-flight, a capacity refusal, a driver error),
-`flush_buffer()` collects every failure and raises `SubEnqueueError` — the parent job is already
-`succeeded`, so this is the signal that **child jobs were lost**: the caller believes work exists
-that was never durably enqueued. `SubEnqueueError.failed_items` carries each failed
+**The deferred post-commit flush can still fail on simulated transactions.** With
+`InMemoryBackend` (or another backend with `supports_transactional_simulation=True`), the actor's
+sub-enqueues are buffered and replayed against the backend only after the parent's transaction has
+committed and the parent has been marked succeeded. On PostgreSQL, the writes instead join the
+parent's transaction directly; the post-commit flush only clears their replay log. If one or more
+replayed enqueues fails (a batch row that went terminal mid-flight, a capacity refusal, a driver
+error), `flush_buffer()` collects every failure and raises `SubEnqueueError` — the parent job is
+already `succeeded`, so this is the signal that **child jobs were lost**: the caller believes work
+exists that was never durably enqueued. `SubEnqueueError.failed_items` carries each failed
 `EnqueueArgs` together with the exception that sank it; re-enqueue from it. See the
 [Exceptions API reference](../api-reference/exceptions.md).
 

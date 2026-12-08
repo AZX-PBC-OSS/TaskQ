@@ -217,6 +217,11 @@ __all__ = [
 #     projection silently falls worker admission back to the historical
 #     label - the moved-actor queue-cap bypass, the same silent-misbehaviour
 #     class the bump rule covers.
+#     enqueue_batch_atomic gained the optional `connection` keyword: a
+#     documented no-bump incompatibility, a pre-v3 implementation without
+#     the keyword fails loudly with TypeError on the first
+#     connection-carrying call rather than silently writing the batch
+#     outside the caller's transaction.
 #     poll_job_events and latest_event_id added (required), the general
 #     job_events cursor. A pre-v3 implementation lacks both, so a consumer
 #     call raises AttributeError (loud, not silent). latest_event_id gained

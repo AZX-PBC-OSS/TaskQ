@@ -1182,13 +1182,14 @@ class ActorNotFoundError(ActorDeregistrationError):
 
 
 class PartialBatchError(TaskQError):
-    """Raised when an autonomous enqueue_batch partially fails.
+    """Raised when a no-extras ``SubJobEnqueuer.enqueue_batch`` partially fails.
 
-    Items enqueued before the first failure are committed; remaining
-    items are not inserted.  ``succeeded_count`` is the number of items
-    that were successfully enqueued.  ``failed_items`` maps the index
-    of each failed item to its exception.  ``total`` is the original
-    batch size.
+    The autonomous arm attempts every item independently; every successful
+    item is committed, including items after a failure. The caller-connection
+    arm converts a per-actor ``max_pending`` partition refusal to this error
+    after inserting the within-cap actors' items. ``succeeded_count`` is the
+    number of items successfully enqueued, ``failed_items`` contains
+    ``(index, exception)`` pairs, and ``total`` is the original batch size.
     """
 
     def __init__(

@@ -2108,18 +2108,49 @@ async def enqueue_batch[R: BaseModel | None](
     *,
     batch_id: UUID | None = None,
     connection: asyncpg.Connection | PoolConnectionProxy | None = None,
-) -> list[JobHandle[R]]: ...
+    failure_policy: BatchFailurePolicy | None = None,
+    finalizer: EnqueueItem[Any] | None = None,
+) -> BatchHandle[R]: ...
 ```
 
-Enqueues multiple sub-jobs and returns one `JobHandle[R]` per item, typed by the items' result
-model: a single-actor batch infers `list[JobHandle[EmailResult]]`, and a batch mixing actors
-infers `list[JobHandle[ResultA | ResultB]]` so `await handle.wait()` narrows accordingly. Each
+Enqueues multiple sub-jobs and returns a [`BatchHandle[R]`](#batchhandleresultt) — the same
+signature and return type as the client's [`enqueue_batch()`](#enqueue_batch), one call site
+down: the actor body's fan-out and the client's are one operation. `R` is typed by the items'
+result model: a single-actor batch infers `BatchHandle[EmailResult]`, and a batch mixing actors
+infers `BatchHandle[ResultA | ResultB]` so `await handle.wait()` narrows accordingly. Each
 `EnqueueItem` carries `actor_ref`, `payload`, and the per-job options (`scheduled_at`, `priority`,
 `fairness_key`, `metadata`).
+
+Read the batch through its typed accessors — the return is a handle, not a list, so index
+subscripting is gone:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+batch = await ctx.jobs.enqueue_batch(items)
+
+batch_id: UUID = batch.batch_id  # shared id stamped into every item's metadata.batch_id
+first: JobHandle[EmailResult] = batch.item_handles[0]  # one handle per item, enqueue order
+result = await first.wait()
+if batch.finalizer_handle is not None:
+    await batch.finalizer_handle.wait()
+```
 
 All items share a single `batch_id` UUID written into each job's `metadata.batch_id` field. When
 `batch_id` is omitted a UUIDv7 is auto-generated; pass it explicitly to correlate the sub-jobs
 with a finalizer job enqueued separately.
+
+**Managed batches (`failure_policy` / `finalizer`) are all-or-nothing.** With either given, the
+batch row, its members, and the finalizer are inserted as one atomic unit through
+`Backend.enqueue_batch_atomic` on every connection mode. A `max_pending` cap refusal surfaces as
+the backend's plain `MaxPendingExceededError` with nothing written (not a
+`PartialBatchError`), and any existing batch row for the id — active or terminal — raises
+`BatchIdExistsError`. The finalizer's handle is appended last in `batch.job_handles` and exposed
+as `batch.finalizer_handle`, and the finalizer is not stamped with `batch_id` metadata (see
+[Batch finalizer](#batch-finalizer)); `failure_policy` drives the abort-on-consecutive-failures
+semantics ([Batch failure policies](#batch-failure-policies)).
+
+**Without extras, the batch keeps its partial-failure and append contract.** On a LOOP-scope
+connection, an existing ACTIVE batch row keeps accepting appends (resumption); an existing
+TERMINAL row raises `BatchIdExistsError`.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import EnqueueItem
@@ -2132,10 +2163,10 @@ await ctx.jobs.enqueue_batch(
 )
 ```
 
-**Partial failure raises `PartialBatchError`.** The autonomous mode (no LOOP-scope connection)
-enqueues each item independently; items enqueued before the first failure are committed, the
-rest are not inserted, and the call raises with the house shape for partial batch admission:
-`succeeded_count` (items committed by this call), `failed_items` (a list of
+**Partial failure raises `PartialBatchError` on the no-extras arms.** The autonomous mode (no
+LOOP-scope connection) attempts every item independently; every successful item is committed,
+including items after a failure, and the call raises with the house shape for partial batch
+admission: `succeeded_count` (items committed by this call), `failed_items` (a list of
 `(index, exception)` pairs into the caller's `items` list), and `total` (the original batch
 size). The connection arm speaks the same contract: a per-actor `max_pending` partition refusal
 there is converted to `PartialBatchError` (within-cap actors' items are inserted first). Retry

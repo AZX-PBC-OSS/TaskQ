@@ -2300,7 +2300,7 @@ party who starts a login and captures the signed response for their own
 account could plant it on a cookie-less victim (login CSRF); and the
 same process-local pending-set requirement rejected every SAML login whose
 callback landed on a different admin replica or `uvicorn --workers N`
-process than the one that issued it (#239).
+process than the one that issued it.
 
 One policy fixes both: **the signed correlation cookie is the binding**;
 verifiable by every replica sharing `session_secret`, so cross-replica
@@ -2323,6 +2323,40 @@ fallback moved behind `TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK`, **default
 - Sticky sessions are **no longer required** for the default (cookie)
   path; multi-replica and `uvicorn --workers N` deployments can drop them
   for SAML logins.
+
+### `ctx.jobs.enqueue_batch()` returns `BatchHandle[R]`
+
+> **Unreleased.** Breaking for in-actor code that indexes the batch return value.
+
+`SubJobEnqueuer.enqueue_batch` — the in-actor `ctx.jobs.enqueue_batch()` — now
+returns a [`BatchHandle[R]`](jobs-clients.md#batchhandleresultt), the handle type
+the client's `enqueue_batch()` returns, instead of a bare
+`list[JobHandle[R]]`. It also accepts the client API's `failure_policy` and
+`finalizer` parameters, so the actor body's fan-out is the same operation as the
+client's, one call site down. `BatchHandle` is not subscriptable, so `batch[0]`
+raises `TypeError`; migrate to the typed accessors:
+
+```python no-exec — not executed: migration sketch, names bound at the reader's call site
+# Before: indexing the list return; batch[0].job_id was the FIRST ITEM'S OWN
+# job id, never the shared batch id.
+batch = await ctx.jobs.enqueue_batch(items)
+batch_id = batch[0].job_id
+first = batch[0]
+
+# After: the handle's typed accessors.
+batch = await ctx.jobs.enqueue_batch(items)
+batch_id = batch.batch_id  # shared id stamped into every item's metadata.batch_id
+first = batch.item_handles[0]  # one handle per item, in enqueue order
+finalizer = batch.finalizer_handle  # None unless finalizer= was given
+```
+
+`batch.job_handles` still holds one handle per item in enqueue order (with the
+finalizer's handle appended last when one was enqueued), and `batch.size` is the
+non-finalizer item count. Two contracts come with the unification: managed-batch
+arms (`failure_policy=` / `finalizer=`) are all-or-nothing and raise
+`BatchIdExistsError` on any existing batch row for the id, while the no-extras
+arms keep the historical partial-failure (`PartialBatchError`) and active-batch
+append behaviour. See [jobs-clients.md: the in-actor `enqueue_batch()`](jobs-clients.md#enqueue_batch_1).
 
 ---
 

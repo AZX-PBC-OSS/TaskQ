@@ -317,9 +317,9 @@ async def probe_subjob_batch_preserves_the_result(subjobs: SubJobEnqueuer) -> No
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): None-returning sub-job handle waits for None, not ResultB
 
 
-async def probe_subjob_batch_rejects_untyped_extras(subjobs: SubJobEnqueuer) -> None:
-    """Red face: ``failure_policy`` and ``finalizer`` are typed doors on the
-    sub-job batch, so the workflow policy literal and a bare payload cannot
+async def subjob_batch_rejects_untyped_extras(subjobs: SubJobEnqueuer) -> None:
+    """Negative case: ``failure_policy`` and ``finalizer`` are typed doors on
+    the sub-job batch, so the workflow policy literal and a bare payload cannot
     reach the enqueue path."""
     items: list[EnqueueItem[ResultA]] = [EnqueueItem(actor_ref=produce_a, payload=Payload())]
     _ = subjobs.enqueue_batch(

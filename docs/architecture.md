@@ -310,6 +310,14 @@ class Backend(Protocol):
     async def prune_old_batches(self, cutoff: datetime) -> int: ...
 ```
 
+`enqueue_batch_atomic` accepts an optional `connection`: with it, the batch row,
+finalizer, and member chunks are written on the caller's connection inside
+`connection.transaction()` — a nested `SAVEPOINT` when the caller already has a
+transaction open (asyncpg semantics: an inner failure rolls back only this call's
+rows and leaves the outer transaction usable) and a top-level transaction when the
+connection is bare. Without `connection=` the backend owns the scope (a bounded
+pool checkout).
+
 `list_jobs` accepts a `JobFilter` whose `status` field may be a single
 `JobStatus` or a sequence of statuses (e.g. `["pending", "running"]`).  The
 PG backend renders a single status as `status = $n` and a sequence as
@@ -381,6 +389,10 @@ claim-time routing queue (the actor's stored assignment for a re-pended
 defaults to `None`, so an implementation that skips the projection silently
 falls worker admission back to the historical label — the moved-actor
 queue-cap bypass — which is the silent-misbehaviour class the bump rule covers.
+`enqueue_batch_atomic` gained the optional `connection` keyword (see above) as a
+documented no-bump incompatibility: a v2 implementation without the keyword fails
+loudly with `TypeError` on the first connection-carrying call rather than silently
+writing the batch outside the caller's transaction.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
@@ -423,8 +435,19 @@ class. This means:
 ### `supports_transactional_simulation`
 
 `PostgresBackend` sets this to `False`: atomicity comes from real PG transactions.
-`InMemoryBackend` sets it to `True`: `SubJobEnqueuer` buffers sub-job `EnqueueArgs`
-and flushes on success or discards on failure to simulate rollback semantics.
+The enqueuer writes each operation immediately inside the caller's transaction —
+scalar sub-jobs directly, a managed batch (`failure_policy` / `finalizer`) as one
+atomic unit through `enqueue_batch_atomic` in a nested `SAVEPOINT` — and records
+both shapes, in call order, in an ordered replay log. The parent's commit clears
+the log without replaying it; a `Snooze` / `RetryAfter` savepoint rollback drains
+it and replays every entry — scalars via `enqueue`, managed batches atomically via
+`enqueue_batch_atomic` — in the same relative order, so nothing is written twice
+and nothing is lost.
+
+`InMemoryBackend` sets this to `True`: it has no transaction concept, so
+`SubJobEnqueuer` buffers scalar `EnqueueArgs` and managed batch entries alike,
+flushing them in call order on actor success, discarding on failure, and draining
+them for the same replay on `Snooze` / `RetryAfter` to simulate rollback semantics.
 
 ---
 
