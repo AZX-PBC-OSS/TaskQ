@@ -685,7 +685,25 @@ async def test_post_parse_value_error_returns_500_and_logs_error(
     assert len(errors) == 1
     assert errors[0]["log_level"] == "error"
     assert errors[0]["endpoint"] == "/ready"
+    assert errors[0]["error"] == "unexpected readiness serialization error"
     assert errors[0]["error_type"] == "ValueError"
+    assert isinstance(errors[0]["exc_info"], ValueError)
+
+
+async def test_unknown_path_logs_bounded_other_endpoint_on_access_log() -> None:
+    """Unknown request paths are collapsed to 'other' on health-request access logs."""
+    attacker_path = "/attacker/high-cardinality/path-999"
+    with structlog.testing.capture_logs() as logs:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), attacker_path)
+
+    assert resp.startswith(b"HTTP/1.0 404 Not Found\r\n"), resp
+    access_logs = [e for e in logs if e.get("event") == "health-request"]
+    assert len(access_logs) == 1
+    assert access_logs[0]["endpoint"] == "other"
+    assert access_logs[0]["status_code"] == 404
+    for event in logs:
+        assert attacker_path not in repr(event)
 
 
 # ── 6. Consumer-registered readiness checks ────────────────────────────

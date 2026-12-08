@@ -322,6 +322,16 @@ def test_workgroup_validate_os_error(monkeypatch: Any, tmp_path: Path) -> None:
     assert "perm denied" in plain_cli_output(result.stderr)
 
 
+def test_workgroup_start_os_error(tmp_path: Path) -> None:
+    """workgroup start reports 'failed to read config' and exits 1 cleanly on OSError (e.g. directory path)."""
+    result = runner.invoke(app, ["workgroup", "start", str(tmp_path)])
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "failed to read config" in stderr
+    assert "Traceback" not in stderr
+
+
 # ── python -m taskq entry point ───────────────────────────────────────────
 
 
@@ -512,7 +522,9 @@ def test_workgroup_validate_accepts_ephemeral_supervisor_health_port_zero(
     result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
     assert bind_called is False
-    assert "config OK" in plain_cli_output(result.output)
+    output = plain_cli_output(result.output)
+    assert "config OK" in output
+    assert "metrics_port=19464" in output
 
 
 def test_workgroup_validate_and_start_reject_env_supervisor_port_collision(
@@ -671,3 +683,81 @@ def test_defaults_table_excludes_metrics_port_and_warns(
     assert "metrics_port" in stderr
     assert "defaults" in stderr
     assert "metrics_port=9464" not in plain_cli_output(result.output)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        pytest.param("api/v2", id="forward-slash"),
+        pytest.param("api\\v2", id="backslash"),
+        pytest.param("..", id="dot-dot"),
+        pytest.param(".", id="single-dot"),
+        pytest.param("api\x00v2", id="nul-byte"),
+        pytest.param("api v2", id="whitespace"),
+    ],
+)
+def test_workgroup_validate_and_start_reject_unsafe_worker_names(
+    tmp_path: Path,
+    bad_name: str,
+) -> None:
+    """Unsafe worker names that could escape or break the child Unix socket path fail validate and start."""
+    import json
+
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[[workers]]\n"
+        f"name = {json.dumps(bad_name)}\n"
+        'queues = ["default"]\n'
+    )
+
+    for cmd in ("validate", "start"):
+        result = runner.invoke(app, ["workgroup", cmd, str(config_path)])
+        assert result.exit_code == 1, f"{cmd} stdout: {result.output}"
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "safe single path segment" in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_accepts_dotted_worker_name(tmp_path: Path) -> None:
+    """Dotted single-segment worker names such as 'api.v2' remain valid."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n[[workers]]\nname = "api.v2"\nqueues = ["default"]\n'
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "api.v2:" in plain_cli_output(result.output)
+
+
+def test_workgroup_start_exits_nonzero_on_background_loop_exception_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fatal background supervision loop crash inside run_forever exits non-zero (never 0)."""
+    from tests._workgroup_health_child import FakeChildProcess
+
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    proc = FakeChildProcess(returncode=1)
+
+    async def fake_exec(*_args: Any, **_kwargs: Any) -> FakeChildProcess:
+        return proc
+
+    async def exploding_exit(*_args: Any, **_kwargs: Any) -> float | None:
+        raise ValueError("fatal liveness monitor bug")
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("taskq.worker.workgroup._handle_child_exit", exploding_exit)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, ExceptionGroup)
+    assert any(
+        isinstance(exc, ValueError) and "fatal liveness monitor bug" in str(exc)
+        for exc in result.exception.exceptions
+    )
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)

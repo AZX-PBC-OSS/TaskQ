@@ -38,6 +38,7 @@ from taskq.obs import (
     _otel,  # pyright: ignore[reportPrivateUsage]  # Why: the sweep-health caches are module-level singletons owned by the obs layer; maintenance_health reads them directly (see its docstring for why that is the right seam).
     get_logger,
 )
+from taskq.obs._redact_exc import mask_credentials
 from taskq.settings import WorkerSettings
 from taskq.worker._watchdog import dump_task_stacks
 from taskq.worker.deps import POOL_INFRA_EXCEPTIONS, WorkerDeps
@@ -80,7 +81,7 @@ def default_worker_health_socket_path(pid: int | None = None) -> str:
     return f"/tmp/taskq_health_{os.getpid() if pid is None else pid}.sock"  # noqa: S108  # Why: per-worker socket files live in /tmp, the same prefix the workgroup supervisor's child paths use (workgroup._health_socket_path); production deployments point TASKQ_HEALTH_SOCKET_PATH at tmpfs instead.
 
 
-async def _write_response(
+async def write_http_response(
     writer: asyncio.StreamWriter,
     status: int,
     reason: bytes,
@@ -176,12 +177,16 @@ class HealthReport:
     shutdown_elapsed_seconds: float | None
 
 
-async def _check_live() -> tuple[bool, str]:
+CHECK_LIVE_TIMEOUT_SECS: Final[float] = 1.0
+"""Maximum time :func:`check_live` waits for its event-loop callback to fire."""
+
+
+async def check_live() -> tuple[bool, str]:
     """Probe event-loop responsiveness via a scheduled callback.
 
-    Schedules ``loop.call_later(0.01, ...)`` and waits up to 1.0 s for
-    the callback to fire.  Returns ``(True, "ok")`` if the loop is
-    responsive.
+    Schedules ``loop.call_later(0.01, ...)`` and waits up to
+    :data:`CHECK_LIVE_TIMEOUT_SECS` (1.0 s) for the callback to fire.
+    Returns ``(True, "ok")`` if the loop is responsive.
     """
     loop = asyncio.get_running_loop()
     responded = asyncio.Event()
@@ -191,10 +196,10 @@ async def _check_live() -> tuple[bool, str]:
 
     loop.call_later(0.01, _on_fired)
     try:
-        await asyncio.wait_for(responded.wait(), timeout=1.0)
+        await asyncio.wait_for(responded.wait(), timeout=CHECK_LIVE_TIMEOUT_SECS)
         return True, "ok"
     except TimeoutError:
-        return False, "event loop unresponsive (timeout after 1.0s)"
+        return False, f"event loop unresponsive (timeout after {CHECK_LIVE_TIMEOUT_SECS}s)"
 
 
 async def _ping_slot_pool_once(deps: WorkerDeps) -> tuple[bool, str | None]:
@@ -307,7 +312,7 @@ async def compute_health(deps: WorkerDeps) -> HealthReport:
     if phase != ShutdownPhase.NONE:
         reasons.append(f"shutdown_phase={phase.name}")
 
-    live, live_msg = await _check_live()
+    live, live_msg = await check_live()
     if not live:
         ready = False
         reasons.append(f"event_loop_unresponsive: {live_msg}")
@@ -789,6 +794,86 @@ class HealthUnixBindCollisionError(OSError):
         )
 
 
+_WORKER_HEALTH_ENDPOINTS: Final[frozenset[str]] = frozenset(
+    {"/live", "/ready", "/tasks", "/metrics"}
+)
+
+
+async def serve_http_health_connection(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    request_timeout: float,
+    max_header_bytes: int,
+    known_endpoints: frozenset[str],
+    dispatch: Callable[[ParsedHttpRequest, asyncio.StreamWriter, bool], Awaitable[int]],
+    event_logger: structlog.stdlib.BoundLogger,
+    access_event: str,
+    error_event: str,
+) -> None:
+    """Shared HTTP/1.0 health-listener connection framing, error handling, and teardown.
+
+    Used by both :class:`HealthServer` and
+    :class:`taskq.worker._workgroup_health.WorkgroupHealthServer` so request
+    parsing (strict CRLF framing), bounded low-cardinality access/error logs,
+    redacted exception + traceback reporting, best-effort ``500`` replies, and
+    deterministic writer teardown stay identical across both listeners.
+    """
+    t0 = time.perf_counter()
+    endpoint_label = "other"
+    status_code = 0
+    body_wanted = True
+    try:
+        parsed = await read_http_request(
+            reader,
+            total_timeout=request_timeout,
+            max_bytes=max_header_bytes,
+            allow_lf_terminator=False,
+        )
+        if parsed is None:
+            return
+
+        endpoint_label = parsed.path if parsed.path in known_endpoints else "other"
+        body_wanted = parsed.method != "HEAD"
+        status_code = await dispatch(parsed, writer, body_wanted)
+    except (TimeoutError, ConnectionError):
+        pass
+    except Exception as exc:  # Why: catch-all guard logs unexpected handler errors with scrubbed message and traceback, then attempts a best-effort HTTP 500; writer may already be closed.
+        event_logger.error(
+            error_event,
+            endpoint=endpoint_label,
+            error=mask_credentials(str(exc)),
+            error_type=type(exc).__name__,
+            exc_info=exc,
+        )
+        with contextlib.suppress(
+            Exception
+        ):  # Why: 500 body write is best-effort; suppress write errors when client disconnected.
+            body = _json.dumps({"error": "internal"})
+            await write_http_response(
+                writer,
+                500,
+                b"Internal Server Error",
+                body=body,
+                include_body=body_wanted,
+            )
+            status_code = 500
+    finally:
+        with contextlib.suppress(OSError):
+            await writer.drain()
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    event_logger.debug(
+        access_event,
+        endpoint=endpoint_label,
+        status_code=status_code,
+        response_time_ms=elapsed_ms,
+    )
+
+
 class HealthServer:
     """HTTP health server for orchestrator probes, over a Unix socket and optionally TCP."""
 
@@ -968,85 +1053,51 @@ class HealthServer:
         *,
         transport: Literal["unix", "tcp"],
     ) -> None:
-        t0 = time.perf_counter()
-        endpoint = ""
-        status_code = 0
-        body_wanted = True
         deps = self._deps
         assert deps is not None
-        try:
-            parsed = await read_http_request(
-                reader,
-                total_timeout=deps.settings.health_request_timeout,
-                max_bytes=deps.settings.health_max_header_bytes,
-                allow_lf_terminator=False,
-            )
-            if parsed is None:
-                return
 
-            method = parsed.method
-            path = parsed.path
-            endpoint = path
-            body_wanted = method != "HEAD"
-
-            if method not in ("GET", "HEAD"):
-                await _write_response(writer, 404, b"Not Found")
-                status_code = 404
-            elif path == "/live":
-                status_code = await self._handle_live(writer, include_body=body_wanted)
-            elif path == "/ready":
-                status_code = await self._handle_ready(writer, include_body=body_wanted)
-            elif path == "/tasks":
-                status_code = await self._handle_tasks(
-                    writer, transport=transport, include_body=body_wanted
+        async def _dispatch(
+            parsed: ParsedHttpRequest,
+            conn_writer: asyncio.StreamWriter,
+            include_body: bool,
+        ) -> int:
+            if parsed.method not in ("GET", "HEAD"):
+                await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+                return 404
+            if parsed.path == "/live":
+                return await self._handle_live(conn_writer, include_body=include_body)
+            if parsed.path == "/ready":
+                return await self._handle_ready(conn_writer, include_body=include_body)
+            if parsed.path == "/tasks":
+                return await self._handle_tasks(
+                    conn_writer, transport=transport, include_body=include_body
                 )
-            elif path == "/metrics":
-                status_code = await self._handle_metrics(writer, include_body=body_wanted)
-            else:
-                await _write_response(writer, 404, b"Not Found")
-                status_code = 404
-        except (TimeoutError, ConnectionError):
-            pass
-        except Exception as exc:  # Why: catch-all guard logs unexpected handler errors and writes best-effort HTTP 500; writer drain/write may already have failed.
-            logger.error(
-                "health-request-error",
-                endpoint=endpoint
-                if endpoint in ("/live", "/ready", "/tasks", "/metrics")
-                else "other",
-                error_type=type(exc).__name__,
-            )
-            with contextlib.suppress(
-                Exception
-            ):  # Why: 500 body write is best-effort; suppress write errors when client disconnected.
-                body = _json.dumps({"error": "internal"})
-                await _write_response(
-                    writer, 500, b"Internal Server Error", body=body, include_body=body_wanted
-                )
-                status_code = 500
-        finally:
-            with contextlib.suppress(OSError):
-                await writer.drain()
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
+            if parsed.path == "/metrics":
+                return await self._handle_metrics(conn_writer, include_body=include_body)
+            await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+            return 404
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logger.debug(
-            "health-request",
-            endpoint=endpoint,
-            status_code=status_code,
-            response_time_ms=elapsed_ms,
+        await serve_http_health_connection(
+            reader,
+            writer,
+            request_timeout=deps.settings.health_request_timeout,
+            max_header_bytes=deps.settings.health_max_header_bytes,
+            known_endpoints=_WORKER_HEALTH_ENDPOINTS,
+            dispatch=_dispatch,
+            event_logger=logger,
+            access_event="health-request",
+            error_event="health-request-error",
         )
 
     async def _handle_live(self, writer: asyncio.StreamWriter, *, include_body: bool = True) -> int:
-        ok, _msg = await _check_live()
+        ok, _msg = await check_live()
         if ok:
             body = _json.dumps({"status": "ok"})
-            await _write_response(writer, 200, b"OK", body=body, include_body=include_body)
+            await write_http_response(writer, 200, b"OK", body=body, include_body=include_body)
             return 200
         else:
             body = _json.dumps({"status": "unresponsive"})
-            await _write_response(
+            await write_http_response(
                 writer, 503, b"Service Unavailable", body=body, include_body=include_body
             )
             return 503
@@ -1060,7 +1111,7 @@ class HealthServer:
         body = build_ready_body(report, deps)
         status_code = 200 if report.ready else 503
         reason = b"OK" if status_code == 200 else b"Service Unavailable"
-        await _write_response(writer, status_code, reason, body=body, include_body=include_body)
+        await write_http_response(writer, status_code, reason, body=body, include_body=include_body)
         return status_code
 
     async def _handle_tasks(
@@ -1080,11 +1131,11 @@ class HealthServer:
             # Disabled by default (TASKQ_HEALTH_TASKS_ENABLED): the dump
             # endpoint is privileged, so a disabled state is
             # indistinguishable from a missing route.
-            await _write_response(writer, 404, b"Not Found")
+            await write_http_response(writer, 404, b"Not Found", include_body=include_body)
             return 404
         records = dump_task_stacks("http-tasks", detector="http")
         body = _json.dumps({"tasks": [rec.as_dict() for rec in records]})
-        await _write_response(
+        await write_http_response(
             writer,
             200,
             b"OK",
@@ -1115,7 +1166,7 @@ class HealthServer:
             f"taskq_shutdown_phase {phase}\n"
         )
         body_bytes = body.encode()
-        await _write_response(
+        await write_http_response(
             writer,
             200,
             b"OK",

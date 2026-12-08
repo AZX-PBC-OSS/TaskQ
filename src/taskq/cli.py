@@ -2364,7 +2364,18 @@ def _ui_serve(
     if settings.health_token is not None and settings.health_token.get_secret_value():
         from taskq.web.admin.auth import token_auth
 
-        health_deps = [Depends(token_auth(settings.health_token.get_secret_value()))]
+        try:
+            health_deps = [
+                Depends(
+                    token_auth(
+                        settings.health_token.get_secret_value(),
+                        field_name="TASKQ_HEALTH_TOKEN",
+                    )
+                )
+            ]
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from None
     elif not settings.is_dev_environment:
         if settings.health_require_token:
             raise RuntimeError(
@@ -2380,9 +2391,7 @@ def _ui_serve(
 
         from taskq import _json
         from taskq.connections import statement_cache_kwargs
-        from taskq.worker.health import (
-            _check_live,  # pyright: ignore[reportPrivateUsage]  # Why: _check_live is a shared utility consumed by both transports (Unix socket + FastAPI); the underscore signals "internal to the health subsystem" not "private to health.py".
-        )
+        from taskq.worker.health import check_live
 
         async with AsyncExitStack() as stack:
             # Pushed first so they unwind last: the pool and Redis client
@@ -2603,7 +2612,7 @@ def _ui_serve(
 
             @health_router.get("/live")
             async def _health_live() -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
-                ok, _msg = await _check_live()
+                ok, _msg = await check_live()
                 body_dict: dict[str, str] = {"status": "ok"} if ok else {"status": "unresponsive"}
                 return Response(
                     content=_json.dumps(body_dict),
@@ -2913,8 +2922,6 @@ def workgroup_start(
         typer.echo(f"config file not found: {config}", err=True)
         raise typer.Exit(code=1)
 
-    import tomllib
-
     from dotenvmodel import DotEnvModelError
 
     from taskq.worker.health import HealthTcpBindError
@@ -2927,9 +2934,11 @@ def workgroup_start(
         WorkgroupStartupError,
         HealthTcpBindError,
         DotEnvModelError,
-        tomllib.TOMLDecodeError,
     ) as e:
         typer.echo(f"workgroup failed to start: {e}", err=True)
+        raise typer.Exit(code=1) from None
+    except OSError as e:
+        typer.echo(f"failed to read config: {e}", err=True)
         raise typer.Exit(code=1) from None
 
 
@@ -2945,8 +2954,6 @@ def workgroup_validate(
         typer.echo(f"config file not found: {config}", err=True)
         raise typer.Exit(code=1)
 
-    import tomllib
-
     from dotenvmodel import DotEnvModelError
 
     from taskq.worker.workgroup import (
@@ -2958,7 +2965,7 @@ def workgroup_validate(
     try:
         cfg = load_workgroup_config(config)
         resolve_workgroup_runtime(cfg)
-    except (ValueError, WorkgroupStartupError, DotEnvModelError, tomllib.TOMLDecodeError) as e:
+    except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
     except OSError as e:

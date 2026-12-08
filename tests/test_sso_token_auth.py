@@ -85,7 +85,28 @@ def test_unpresentable_expected_token_raises_value_error(
     """Secrets with whitespace or ASCII control chars fail fast without echoing the secret."""
     with pytest.raises(ValueError, match=expected_pattern) as exc_info:
         token_auth(bad_token)
+    assert "expected_token" in str(exc_info.value)
     assert "secret" not in str(exc_info.value)
+
+
+def test_token_auth_custom_field_name_appears_in_validation_error() -> None:
+    """Callers can name the operator-facing env var in startup validation errors."""
+    with pytest.raises(ValueError, match="TASKQ_HEALTH_TOKEN") as exc_info:
+        token_auth("my-secret\n", field_name="TASKQ_HEALTH_TOKEN")
+    assert "my-secret" not in str(exc_info.value)
+
+
+def test_openapi_schema_documents_http_bearer_security() -> None:
+    """Protected routes advertise HTTPBearer in the generated OpenAPI schema."""
+    client = TestClient(_make_app(_TOKEN))
+    resp = client.get("/openapi.json")
+    assert resp.status_code == 200
+    schema = resp.json()
+    assert schema["components"]["securitySchemes"]["HTTPBearer"] == {
+        "type": "http",
+        "scheme": "bearer",
+    }
+    assert {"HTTPBearer": []} in schema["paths"]["/protected"]["get"]["security"]
 
 
 @pytest.mark.parametrize(
@@ -93,61 +114,36 @@ def test_unpresentable_expected_token_raises_value_error(
     [
         pytest.param(
             [
-                (b"authorization", f"Bearer {_TOKEN}".encode()),
-                (b"authorization", f"Bearer {_TOKEN}".encode()),
+                ("authorization", f"Bearer {_TOKEN}"),
+                ("authorization", f"Bearer {_TOKEN}"),
             ],
             id="both-valid",
         ),
         pytest.param(
             [
-                (b"authorization", b"Bearer wrong-token"),
-                (b"authorization", f"Bearer {_TOKEN}".encode()),
+                ("authorization", "Bearer wrong-token"),
+                ("authorization", f"Bearer {_TOKEN}"),
             ],
             id="invalid-then-valid",
         ),
         pytest.param(
             [
-                (b"authorization", f"Bearer {_TOKEN}".encode()),
-                (b"authorization", b"Bearer wrong-token"),
+                ("authorization", f"Bearer {_TOKEN}"),
+                ("authorization", "Bearer wrong-token"),
             ],
             id="valid-then-invalid",
         ),
     ],
 )
-async def test_duplicate_authorization_headers_rejected_with_401(
-    auth_headers: list[tuple[bytes, bytes]],
+def test_duplicate_authorization_headers_rejected_with_401(
+    auth_headers: list[tuple[str, str]],
 ) -> None:
     """Duplicate Authorization headers fail closed with 401 + WWW-Authenticate: Bearer."""
-    app = _make_app(_TOKEN)
-    statuses: list[int] = []
-    response_headers: dict[bytes, bytes] = {}
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    async def send(message: dict[str, Any]) -> None:
-        if message["type"] == "http.response.start":
-            statuses.append(int(message["status"]))
-            for name, val in message.get("headers", []):
-                response_headers[bytes(name).lower()] = bytes(val)
-
-    scope: dict[str, Any] = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": "/protected",
-        "raw_path": b"/protected",
-        "query_string": b"",
-        "root_path": "",
-        "headers": auth_headers,
-        "client": ("127.0.0.1", 1234),
-        "server": ("test", 80),
-    }
-    await app(scope, receive, send)
-    assert statuses == [401]
-    assert response_headers.get(b"www-authenticate") == b"Bearer"
+    client = TestClient(_make_app(_TOKEN))
+    resp = client.get("/protected", headers=auth_headers)
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "invalid or missing bearer token"}
+    assert resp.headers.get("www-authenticate") == "Bearer"
 
 
 async def test_non_ascii_bearer_token_returns_401_not_500() -> None:

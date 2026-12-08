@@ -102,10 +102,14 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_SHUTDOWN_GRACE_SECS",
+    "ResolvedWorkgroupRuntime",
+    "SupervisorConfig",
+    "WorkerHealthConfig",
     "WorkerSpec",
     "WorkgroupConfig",
     "WorkgroupStartupError",
     "load_workgroup_config",
+    "resolve_workgroup_runtime",
     "run_forever",
     "worst_case_shutdown_seconds",
 ]
@@ -162,6 +166,12 @@ _SUN_PATH_BUDGET: int = 104 - 1
 platform (macOS/BSD: 104 bytes including the NUL terminator). Budgeted
 for the tightest platform rather than the local one, a config authored
 on a Linux host (107 usable chars) must still bind on a macOS deploy."""
+
+
+_WORKER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._-]+")
+"""Allowed single-segment characters for ``WorkerSpec.name`` so
+:func:`_health_socket_path` stays a safe filename directly inside ``/tmp``
+and ASCII byte length equals character length."""
 
 
 _MAX_WORKER_NAME_LEN: int = _SUN_PATH_BUDGET - len(_health_socket_path("", UUID(int=0)))
@@ -820,6 +830,11 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         supervisor_port_label="supervisor.health_port",
     )
     for w in cfg.workers:
+        if not w.name or w.name in (".", "..") or _WORKER_NAME_RE.fullmatch(w.name) is None:
+            raise ValueError(
+                f"worker[{w.name!r}].name must be a safe single path segment "
+                "(ASCII letters, digits, '.', '_', or '-'; not '.' or '..')"
+            )
         if len(w.name) > _MAX_WORKER_NAME_LEN:
             raise ValueError(
                 f"worker[{w.name!r}].name must be <= {_MAX_WORKER_NAME_LEN} chars: the "
@@ -1861,6 +1876,7 @@ async def _supervise(
                 )
 
     # ── Run foreground + background loops in a TaskGroup ──────────────
+    fatal_error: ExceptionGroup[Exception] | None = None
     try:
         try:
             async with asyncio.TaskGroup() as tg:
@@ -1868,6 +1884,7 @@ async def _supervise(
                 tg.create_task(health_loop())
                 await shutting_down.wait()
         except* Exception as eg:
+            fatal_error = eg
             for exc in eg.exceptions:
                 logger.error(
                     "workgroup-background-task-failed",
@@ -1880,12 +1897,9 @@ async def _supervise(
                 async with child.restart_lock:
                     if child.process is not None and child.process.returncode is not None:
                         child.process = None
-    except BaseException:
+    finally:
         await shield_until_complete(
             _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
         )
-        raise
-    else:
-        await shield_until_complete(
-            _shutdown_children(children, scfg, shutting_down, _sighup_tasks)
-        )
+    if fatal_error is not None:
+        raise fatal_error

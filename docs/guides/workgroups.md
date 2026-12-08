@@ -183,11 +183,11 @@ In a workgroup, TCP health port ownership belongs **exclusively to the superviso
 ### Aggregate `/live` and `/ready` semantics
 
 - `GET` / `HEAD /live`: returns `200` (`{"status":"ok"}`) when the supervisor's event loop is responsive and at least one worker has not exhausted its restart burst budget; returns `503` (`{"status":"unhealthy"}`, plus `reason` when the event loop is unresponsive) if the event loop is unresponsive or every configured worker has latched `gave_up`. Remains responsive during graceful shutdown while children drain.
-- `GET` / `HEAD /ready`: returns `200` only when the supervisor is not shutting down, its event loop is responsive, every configured worker has a live current-generation process, and every worker's current-generation Unix health socket answers HTTP `200` on `/ready`. Otherwise returns `503` with a structured per-worker status using stable reason codes (`starting`, `socket_unreachable`, `probe_timeout`, `sweep_deadline_exceeded`, `not_ready`, `invalid_response`, `restarting`, `permanently_failed`, `shutting_down`), carrying bounded child `details` when a child returns `503` with readiness reasons. `probe_timeout` means that child exhausted its own per-child probe budget, whereas `sweep_deadline_exceeded` means the overall aggregate sweep deadline expired before that child could start or complete a full per-child probe. On `SIGTERM` / `SIGINT`, `/ready` returns `503` (`shutting_down`) without starting new child probes.
+- `GET` / `HEAD /ready`: returns `200` only when the supervisor is not shutting down, its event loop is responsive, every configured worker has a live current-generation process, and every worker's current-generation Unix health socket answers HTTP `200` on `/ready`. Otherwise returns `503` with a structured per-worker status using stable reason codes (`starting`, `socket_unreachable`, `probe_timeout`, `probe_error`, `sweep_deadline_exceeded`, `not_ready`, `invalid_response`, `restarting`, `permanently_failed`, `shutting_down`), carrying bounded child `details` when a child returns `503` with readiness reasons. `probe_timeout` means that child exhausted its own per-child probe budget, `probe_error` means an unexpected supervisor-side error occurred while probing that child (distinct from `invalid_response` for a malformed child HTTP response), and `sweep_deadline_exceeded` means the overall aggregate sweep deadline expired before that child could start or complete a full per-child probe. On `SIGTERM` / `SIGINT`, `/ready` returns `503` (`shutting_down`) without starting new child probes.
 - Concurrent `/ready` requests share a single in-flight aggregate probe across children, bounded by a concurrency cap of `16` concurrent Unix-socket probes (`waves = max(1, ceil(worker_count / 16))`) and a derived budget:
-  - Per-child timeout: `per_child = TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 2 * TASKQ_HEALTH_PG_PING_TIMEOUT + 0.5s` (`5.9s` at the default `5.0s` readiness-check timeout and `0.2s` PG ping timeout). Because checks registered via `register_readiness_check` execute sequentially on each child with `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` applied per check, keep multiple custom checks fast or size `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` so their combined duration stays within `per_child`.
-  - Overall aggregate deadline: `min(waves * per_child + 1.0s, max(60.0s, per_child + 1.0s))` — `6.9s` for 1–16 workers (1 wave) and `12.8s` for 17–32 workers (2 waves) at defaults, capped at `60.0s` (or one wave when a single wave exceeds `60.0s`) so large workgroups remain strictly bounded.
-  - Set your orchestrator probe `timeoutSeconds` above the aggregate deadline (for example `timeoutSeconds: 8` for 1–16 workers or `timeoutSeconds: 15` for 17–32 workers at defaults). Completed probes are never cached or reused.
+  - Per-child timeout: `per_child = TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 3 * TASKQ_HEALTH_PG_PING_TIMEOUT + 1.0s + 0.5s` (`7.1s` at the default `5.0s` readiness-check timeout and `0.2s` PG ping timeout — accounting for the child's dispatcher pool acquire + query (`2 * pg_ping_timeout`), slot-pool ping (`1 * pg_ping_timeout`), event-loop liveness check (`1.0s`), one readiness-check budget, and `0.5s` transport margin). Because checks registered via `register_readiness_check` execute sequentially on each child with `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` applied per check, keep the combined duration of all custom checks within `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (or raise `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` accordingly) so a passing child never hits `probe_timeout`.
+  - Overall aggregate deadline: `min(waves * per_child + 1.0s, max(60.0s, per_child + 1.0s))` — `8.1s` for 1–16 workers (1 wave) and `15.2s` for 17–32 workers (2 waves) at defaults, capped at `60.0s` (or one wave when a single wave exceeds `60.0s`) so large workgroups remain strictly bounded.
+  - Set your orchestrator probe `timeoutSeconds` above the aggregate deadline (for example `timeoutSeconds: 10` for 1–16 workers or `timeoutSeconds: 18` for 17–32 workers at defaults). Completed probes are never cached or reused.
 
 ### Authentication on the supervisor TCP health listener
 
@@ -199,7 +199,7 @@ The supervisor TCP health listener follows the same fail-closed bearer-token pol
 
 #### Kubernetes authenticated probe example
 
-Kubernetes does **not** expand `$(VAR)` environment-variable references inside `httpGet.httpHeaders[].value` (that syntax applies only to container `command` and `args`). Render the header value at deploy time from your secret store (for example via Helm, Kustomize, or ExternalSecrets) and set `timeoutSeconds` above the derived aggregate probe budget (`6.9s` for 1–16 workers at default `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT=5.0` and `TASKQ_HEALTH_PG_PING_TIMEOUT=0.2`, or higher for multi-wave workgroups):
+Kubernetes does **not** expand `$(VAR)` environment-variable references inside `httpGet.httpHeaders[].value` (that syntax applies only to container `command` and `args`). Render the header value at deploy time from your secret store (for example via Helm, Kustomize, or ExternalSecrets) and set `timeoutSeconds` above the derived aggregate probe budget (`8.1s` for 1–16 workers at default `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT=5.0` and `TASKQ_HEALTH_PG_PING_TIMEOUT=0.2`, or higher for multi-wave workgroups):
 
 ```yaml
 livenessProbe:
@@ -217,7 +217,7 @@ readinessProbe:
     httpHeaders:
       - name: Authorization
         value: "Bearer <rendered-health-token-from-secret>"
-  timeoutSeconds: 8
+  timeoutSeconds: 10
 ```
 
 #### Azure Container Apps authenticated probe example
@@ -239,7 +239,7 @@ probes:
       httpHeaders:
         - name: Authorization
           value: "Bearer <health-token-from-secret>"
-    timeoutSeconds: 8
+    timeoutSeconds: 10
 ```
 
 If your platform probe configuration cannot attach custom headers and your network boundary restricts access to the container port, explicitly set `TASKQ_HEALTH_REQUIRE_TOKEN=false`.

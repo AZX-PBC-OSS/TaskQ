@@ -38,13 +38,16 @@ from taskq._reaper import reap_cancelled_child
 from taskq._shield import shield_until_complete
 from taskq._token_auth import validate_bearer_token_value, verify_bearer_authorization
 from taskq.obs import get_logger
+from taskq.obs._redact_exc import mask_credentials
 from taskq.worker.health import (
+    CHECK_LIVE_TIMEOUT_SECS,
     HealthTcpBindError,
+    ParsedHttpRequest,
     UnixHealthProbeResult,
-    _check_live,  # pyright: ignore[reportPrivateUsage]  # Why: shared event-loop responsiveness probe across Unix socket, worker TCP, UI serve, and supervisor TCP.
-    _write_response,  # pyright: ignore[reportPrivateUsage]  # Why: shared minimal HTTP/1.0 response writer owned by the health transport module.
+    check_live,
     probe_unix_health_socket,
-    read_http_request,
+    serve_http_health_connection,
+    write_http_response,
 )
 
 if TYPE_CHECKING:
@@ -54,6 +57,7 @@ __all__ = [
     "ManagedWorkerSpec",
     "ManagedWorkerState",
     "ResolvedSupervisorHealthConfig",
+    "UnixProbeFn",
     "WorkerReadyReason",
     "WorkgroupHealthServer",
     "WorkgroupStartupError",
@@ -68,6 +72,9 @@ class WorkgroupStartupError(RuntimeError):
 
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+_PG_PING_BUDGET_MULTIPLIER: Final[float] = 3.0
+"""Worst-case PG ping budget inside a child's ``compute_health``: dispatcher acquire + query (2x) plus slot-pool ping (1x)."""
 
 _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS: Final[float] = 0.5
 """Transport margin added on top of child readiness work per child probe."""
@@ -87,12 +94,15 @@ _DEFAULT_MAX_CONCURRENT_PROBES: Final[int] = 16
 _DEFAULT_AUTH_FAILURE_WARN_INTERVAL_SECS: Final[float] = 60.0
 """Minimum interval between repeated supervisor health auth-failure warnings."""
 
-type EndpointLabel = Literal["/live", "/ready", "other"]
+_SUPERVISOR_HEALTH_ENDPOINTS: Final[frozenset[str]] = frozenset({"/live", "/ready"})
+
+type _EndpointLabel = Literal["/live", "/ready", "other"]
 
 type WorkerReadyReason = Literal[
     "starting",
     "socket_unreachable",
     "probe_timeout",
+    "probe_error",
     "sweep_deadline_exceeded",
     "not_ready",
     "invalid_response",
@@ -102,7 +112,7 @@ type WorkerReadyReason = Literal[
 ]
 
 
-def _endpoint_label(path: str) -> EndpointLabel:
+def _endpoint_label(path: str) -> _EndpointLabel:
     """Map an arbitrary request path to a fixed low-cardinality log label."""
     if path == "/live":
         return "/live"
@@ -385,7 +395,7 @@ def _map_probe_outcome(result: UnixHealthProbeResult) -> _WorkerReadyEntry:
 type _ReadyFailureSignature = tuple[
     str,
     str | None,
-    tuple[tuple[str, WorkerReadyReason | None, tuple[str, ...]], ...],
+    tuple[tuple[str, WorkerReadyReason | None], ...],
 ]
 
 
@@ -434,7 +444,8 @@ class WorkgroupHealthServer:
         waves = max(1, math.ceil(len(children) / self._max_concurrent_probes))
         derived_per_child = (
             config.readiness_check_timeout
-            + (2.0 * config.pg_ping_timeout)
+            + (_PG_PING_BUDGET_MULTIPLIER * config.pg_ping_timeout)
+            + CHECK_LIVE_TIMEOUT_SECS
             + _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS
         )
         self._per_child_timeout_secs = (
@@ -521,7 +532,9 @@ class WorkgroupHealthServer:
             if exc is not None:
                 logger.warning(
                     "workgroup-health-ready-probe-failed",
+                    error=mask_credentials(str(exc)),
                     error_type=type(exc).__name__,
+                    exc_info=exc,
                 )
 
     def _shutting_down_snapshot(self) -> _AggregateReadySnapshot:
@@ -596,9 +609,11 @@ class WorkgroupHealthServer:
             logger.warning(
                 "workgroup-health-child-probe-error",
                 worker=child.spec.name,
+                error=mask_credentials(str(exc)),
                 error_type=type(exc).__name__,
+                exc_info=exc,
             )
-            return _WorkerReadyEntry(ready=False, reason="invalid_response")
+            return _WorkerReadyEntry(ready=False, reason="probe_error")
 
         # Five-point post-probe generation and liveness revalidation: a delayed
         # 200 from an exited or replaced child must never report the replacement
@@ -625,7 +640,7 @@ class WorkgroupHealthServer:
             return self._shutting_down_snapshot()
 
         deadline = time.monotonic() + self._probe_deadline_secs
-        loop_ok, loop_msg = await _check_live()
+        loop_ok, loop_msg = await check_live()
         if self._shutting_down.is_set():
             return self._shutting_down_snapshot()
 
@@ -648,7 +663,7 @@ class WorkgroupHealthServer:
 
         # Preserve configured worker key order in the serialized response.
         ordered_results = {
-            name: results.get(name, _WorkerReadyEntry(ready=False, reason="invalid_response"))
+            name: results.get(name, _WorkerReadyEntry(ready=False, reason="probe_error"))
             for name in self._children
         }
         all_workers_ready = bool(ordered_results) and all(
@@ -678,9 +693,7 @@ class WorkgroupHealthServer:
             snapshot.status,
             snapshot.loop_reason,
             tuple(
-                (name, entry.reason, entry.details)
-                for name, entry in snapshot.workers.items()
-                if not entry.ready
+                (name, entry.reason) for name, entry in snapshot.workers.items() if not entry.ready
             ),
         )
         if signature == self._last_ready_failure_signature:
@@ -716,7 +729,7 @@ class WorkgroupHealthServer:
     def _record_auth_failure(
         self,
         *,
-        endpoint: EndpointLabel,
+        endpoint: _EndpointLabel,
         has_malformed_header: bool,
     ) -> None:
         """Emit an initial and then rate-limited auth failure warning without logging secrets."""
@@ -780,24 +793,12 @@ class WorkgroupHealthServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        t0 = time.perf_counter()
-        endpoint_label: EndpointLabel = "other"
-        status_code = 0
-        body_wanted = True
-        try:
-            parsed = await read_http_request(
-                reader,
-                total_timeout=self._config.request_timeout,
-                max_bytes=self._config.max_header_bytes,
-            )
-            if parsed is None:
-                return
-
-            method = parsed.method
-            path = parsed.path
-            endpoint_label = _endpoint_label(path)
-            body_wanted = method != "HEAD"
-
+        async def _dispatch(
+            parsed: ParsedHttpRequest,
+            conn_writer: asyncio.StreamWriter,
+            include_body: bool,
+        ) -> int:
+            endpoint_label = _endpoint_label(parsed.path)
             expected_token = self._config.token
             authorized = True
             if expected_token is not None:
@@ -811,58 +812,35 @@ class WorkgroupHealthServer:
                     has_malformed_header=parsed.has_malformed_header,
                 )
                 body = _json.dumps({"error": "unauthorized"})
-                await _write_response(
-                    writer,
+                await write_http_response(
+                    conn_writer,
                     401,
                     b"Unauthorized",
                     body=body,
-                    include_body=body_wanted,
+                    include_body=include_body,
                     extra_headers=((b"WWW-Authenticate", b"Bearer"),),
                 )
-                status_code = 401
-            elif method not in ("GET", "HEAD"):
-                await _write_response(writer, 404, b"Not Found", include_body=body_wanted)
-                status_code = 404
-            elif path == "/live":
-                status_code = await self._handle_live(writer, include_body=body_wanted)
-            elif path == "/ready":
-                status_code = await self._handle_ready(writer, include_body=body_wanted)
-            else:
-                await _write_response(writer, 404, b"Not Found", include_body=body_wanted)
-                status_code = 404
-        except (TimeoutError, ConnectionError):
-            pass
-        # Catch-all guard logs unexpected listener failures without headers/tokens
-        # and attempts a best-effort HTTP 500; the writer may already be closed.
-        except Exception as exc:
-            logger.error(
-                "workgroup-health-request-error",
-                endpoint=endpoint_label,
-                error_type=type(exc).__name__,
-            )
-            with contextlib.suppress(Exception):
-                body = _json.dumps({"error": "internal"})
-                await _write_response(
-                    writer,
-                    500,
-                    b"Internal Server Error",
-                    body=body,
-                    include_body=body_wanted,
-                )
-                status_code = 500
-        finally:
-            with contextlib.suppress(OSError):
-                await writer.drain()
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
+                return 401
+            if parsed.method not in ("GET", "HEAD"):
+                await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+                return 404
+            if parsed.path == "/live":
+                return await self._handle_live(conn_writer, include_body=include_body)
+            if parsed.path == "/ready":
+                return await self._handle_ready(conn_writer, include_body=include_body)
+            await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+            return 404
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logger.debug(
-            "workgroup-health-request",
-            endpoint=endpoint_label,
-            status_code=status_code,
-            response_time_ms=elapsed_ms,
+        await serve_http_health_connection(
+            reader,
+            writer,
+            request_timeout=self._config.request_timeout,
+            max_header_bytes=self._config.max_header_bytes,
+            known_endpoints=_SUPERVISOR_HEALTH_ENDPOINTS,
+            dispatch=_dispatch,
+            event_logger=logger,
+            access_event="workgroup-health-request",
+            error_event="workgroup-health-request-error",
         )
 
     async def _handle_live(
@@ -871,14 +849,14 @@ class WorkgroupHealthServer:
         *,
         include_body: bool = True,
     ) -> int:
-        loop_ok, loop_msg = await _check_live()
+        loop_ok, loop_msg = await check_live()
         all_gave_up = bool(self._children) and all(
             child.gave_up for child in self._children.values()
         )
         if loop_ok and not all_gave_up:
             self._record_live_transition(healthy=True, reason=None)
             body = _json.dumps({"status": "ok"})
-            await _write_response(writer, 200, b"OK", body=body, include_body=include_body)
+            await write_http_response(writer, 200, b"OK", body=body, include_body=include_body)
             return 200
         live_reason = loop_msg if not loop_ok else "all_workers_permanently_failed"
         self._record_live_transition(healthy=False, reason=live_reason)
@@ -886,7 +864,7 @@ class WorkgroupHealthServer:
         if not loop_ok:
             payload["reason"] = loop_msg
         body = _json.dumps(payload)
-        await _write_response(
+        await write_http_response(
             writer,
             503,
             b"Service Unavailable",
@@ -906,7 +884,7 @@ class WorkgroupHealthServer:
         body = snapshot.to_json_bytes()
         status_code = 200 if snapshot.ready else 503
         reason = b"OK" if status_code == 200 else b"Service Unavailable"
-        await _write_response(
+        await write_http_response(
             writer,
             status_code,
             reason,

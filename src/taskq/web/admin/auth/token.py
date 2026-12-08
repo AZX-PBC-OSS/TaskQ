@@ -17,7 +17,11 @@ __all__ = ["token_auth"]
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def token_auth(expected_token: str) -> Callable[..., Any]:
+def token_auth(
+    expected_token: str,
+    *,
+    field_name: str = "expected_token",
+) -> Callable[..., Any]:
     """Build a FastAPI dependency that validates a bearer token.
 
     Raises :class:`ValueError` if *expected_token* is empty, non-ASCII, or
@@ -30,7 +34,7 @@ def token_auth(expected_token: str) -> Callable[..., Any]:
     enforce identical constant-time verification and fail closed on duplicate
     ``Authorization`` headers.
     """
-    validate_bearer_token_value(expected_token, field_name="expected_token")
+    validate_bearer_token_value(expected_token, field_name=field_name)
 
     async def _dependency(
         request: Request,

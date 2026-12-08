@@ -54,7 +54,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout (including shared SAML callback replay-store checkouts) or a Redis read before answering `503` (`Retry-After: 2`) — or failing closed on SAML callback. A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
-| `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
+| `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
 
 ### Docker Compose
@@ -752,10 +752,12 @@ rules.
 
 #### Protecting health endpoints with a bearer token
 
-Set `TASKQ_HEALTH_TOKEN` to require a matching `Authorization: Bearer <token>`
-header on all health and metrics routes. This is intended for machine-to-machine
-access (Prometheus scrapers, kubelet probes, CI scripts) where an interactive
-OIDC/SAML login flow isn't practical:
+Set `TASKQ_HEALTH_TOKEN` to a non-empty printable ASCII secret (no spaces, tabs,
+or ASCII control characters `0x00`–`0x1F`/`0x7F` — trailing newlines from mounted
+secret files fail fast at startup) to require a matching
+`Authorization: Bearer <token>` header on all health and metrics routes. This is
+intended for machine-to-machine access (Prometheus scrapers, kubelet probes, CI
+scripts) where an interactive OIDC/SAML login flow isn't practical:
 
 ```sh
 export TASKQ_HEALTH_TOKEN='$(python -c "import secrets; print(secrets.token_urlsafe(32))")'

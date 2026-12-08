@@ -532,15 +532,18 @@ async def test_stop_cancels_and_reaps_active_shared_ready_probe_task() -> None:
     port = server.bound_port
     assert port is not None
 
-    req_task = asyncio.create_task(http_request("127.0.0.1", port, "/ready"))
+    req_task = asyncio.create_task(
+        raw_tcp_exchange("127.0.0.1", port, b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    )
     await asyncio.wait_for(probe_started.wait(), timeout=2.0)
 
     await server.stop()
     assert probe_cancelled.is_set()
     assert server._inflight_ready_task is None  # pyright: ignore[reportPrivateUsage]
-    # The client task settles cleanly (connection closed by server teardown).
-    with contextlib.suppress(AssertionError, ConnectionError, OSError, asyncio.CancelledError):
-        await asyncio.wait_for(req_task, timeout=2.0)
+    # The client task settles cleanly (EOF or connection reset on server teardown).
+    with contextlib.suppress(ConnectionError, OSError, asyncio.CancelledError):
+        raw_reply = await asyncio.wait_for(req_task, timeout=2.0)
+        assert raw_reply == b""
 
 
 async def test_probe_deadline_and_bounded_fanout_isolate_slow_child() -> None:
@@ -602,7 +605,7 @@ async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Default per-child probe timeout derives from TASKQ_HEALTH_READINESS_CHECK_TIMEOUT +
-    2 * TASKQ_HEALTH_PG_PING_TIMEOUT + transport margin so valid child checks succeed."""
+    3 * TASKQ_HEALTH_PG_PING_TIMEOUT + check_live (1.0s) + transport margin."""
     monkeypatch.setenv("TASKQ_HEALTH_READINESS_CHECK_TIMEOUT", "3.0")
     monkeypatch.setenv("TASKQ_HEALTH_PG_PING_TIMEOUT", "0.25")
     monkeypatch.setenv("TASKQ_HEALTH_PORT", "0")
@@ -647,10 +650,112 @@ async def test_derived_probe_budget_tracks_health_readiness_check_timeout(
         assert status == 200
         assert json.loads(body)["ready"] is True
         assert len(observed_timeouts) == 1
-        # 3.0s readiness_check_timeout + 2 * 0.25s pg_ping_timeout + 0.5s margin = 4.0s
-        assert 3.5 < observed_timeouts[0] <= 4.0
+        # 3.0s readiness_check_timeout + 3 * 0.25s pg_ping_timeout + 1.0s check_live + 0.5s margin = 5.25s
+        assert observed_timeouts[0] == pytest.approx(5.25, abs=0.05)
     finally:
         await server.stop()
+
+
+async def test_composed_slow_but_passing_child_readiness_returns_200() -> None:
+    """A real child HealthServer performing slow-but-passing dispatcher ping, slot-pool ping,
+    event-loop check, and custom readiness check returns 200 (never 503 probe_timeout)."""
+    from taskq.worker.health import (
+        HealthServer,
+        register_readiness_check,
+        unregister_readiness_check,
+    )
+    from tests._workgroup_health_child import make_stub_worker_deps, make_stub_worker_settings
+
+    class _SlowConn:
+        def __init__(self, query_delay: float) -> None:
+            self._query_delay = query_delay
+
+        async def execute(self, _query: str, *_args: object) -> str:
+            await asyncio.sleep(self._query_delay)
+            return "SELECT 1"
+
+    class _SlowAcquireCtx:
+        def __init__(self, acquire_delay: float, query_delay: float) -> None:
+            self._acquire_delay = acquire_delay
+            self._query_delay = query_delay
+
+        async def __aenter__(self) -> _SlowConn:
+            await asyncio.sleep(self._acquire_delay)
+            return _SlowConn(self._query_delay)
+
+        async def __aexit__(self, *_args: object) -> None:
+            pass
+
+    class _SlowPool:
+        def __init__(self, acquire_delay: float, query_delay: float) -> None:
+            self._acquire_delay = acquire_delay
+            self._query_delay = query_delay
+
+        def acquire(self, timeout: float = 30.0) -> _SlowAcquireCtx:
+            _ = timeout
+            return _SlowAcquireCtx(self._acquire_delay, self._query_delay)
+
+    child = _make_child("api", process=FakeChildProcess(pid=525))
+    sock_path = _health_socket_path("api", child.instance_id)
+
+    # Configured budgets: pg_ping_timeout=0.15s, readiness_check_timeout=0.30s.
+    # Combined child work below is ~1.22s (0.20s dispatcher + 0.10s slot + 0.70s loop + 0.22s check):
+    # each individual check passes inside its own bound, and total work exceeds a naive
+    # readiness + 2*pg + 0.5 budget (1.10s) while fitting comfortably inside the derived 2.25s budget.
+    child_settings = make_stub_worker_settings(
+        sock_path,
+        health_readiness_check_timeout=0.30,
+    )
+    child_settings.health_pg_ping_timeout = 0.15
+    child_deps = make_stub_worker_deps(child_settings)
+    child_deps.dispatcher_pool = _SlowPool(acquire_delay=0.10, query_delay=0.10)
+    child_deps.slot_pool = _SlowPool(acquire_delay=0.05, query_delay=0.05)
+    child_deps.slot_pool_probe_task = None
+
+    async def slow_passing_check() -> str | None:
+        await asyncio.sleep(0.22)
+        return None
+
+    async def slow_passing_child_live() -> tuple[bool, str]:
+        await asyncio.sleep(0.70)
+        return True, "ok"
+
+    child_server = HealthServer()
+    sup_cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token=None,
+        require_token=False,
+        readiness_check_timeout=0.30,
+        pg_ping_timeout=0.15,
+    )
+    sup_server = WorkgroupHealthServer(
+        sup_cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+    )
+
+    check_name = f"slow_passing_{child.instance_id.hex}"
+    register_readiness_check(check_name, slow_passing_check)
+    try:
+        await child_server.start(child_deps)  # type: ignore[arg-type]
+        await sup_server.start()
+        port = sup_server.bound_port
+        assert port is not None
+        with patch("taskq.worker.health.check_live", side_effect=slow_passing_child_live):
+            status, _, body = await http_request("127.0.0.1", port, "/ready")
+        assert status == 200, body
+        assert json.loads(body) == {
+            "ready": True,
+            "status": "ok",
+            "workers": {"api": {"ready": True}},
+        }
+    finally:
+        unregister_readiness_check(check_name)
+        await sup_server.stop()
+        await child_server.stop()
 
 
 async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency_cap() -> None:
@@ -691,8 +796,6 @@ async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency
         port=0,
         token=None,
         require_token=False,
-        readiness_check_timeout=0.3,
-        pg_ping_timeout=0.0,
     )
     server = WorkgroupHealthServer(
         cfg,
@@ -700,6 +803,7 @@ async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency
         shutting_down=asyncio.Event(),
         socket_path_for=_health_socket_path,
         probe_fn=slow_ready_probe,
+        per_child_timeout_secs=0.8,
     )
     await server.start()
     try:
@@ -812,16 +916,29 @@ async def test_failure_diagnostics_preserve_child_reasons_loop_reason_and_bounde
             port = server.bound_port
             assert port is not None
 
-            # Repeated identical unready responses emit ONE transition warning carrying child details.
+            # Repeated unready responses (including varying volatile detail strings) emit ONE
+            # transition warning carrying the initial child details while responses reflect live details.
             st1, _, body1 = await http_request("127.0.0.1", port, "/ready")
-            st2, _, _ = await http_request("127.0.0.1", port, "/ready")
-            assert st1 == 503 and st2 == 503
+            assert st1 == 503
             payload1 = json.loads(body1)
             assert payload1["workers"]["api"] == {
                 "ready": False,
                 "reason": "not_ready",
                 "details": ["pg_ping_timeout", "stale_loops=heartbeat"],
             }
+            for lag in range(1, 6):
+                current_result = UnixHealthProbeResult(
+                    outcome="not_ready",
+                    status_code=503,
+                    reasons=(f"consumer lag {lag} jobs",),
+                )
+                st_lag, _, body_lag = await http_request("127.0.0.1", port, "/ready")
+                assert st_lag == 503
+                assert json.loads(body_lag)["workers"]["api"] == {
+                    "ready": False,
+                    "reason": "not_ready",
+                    "details": [f"consumer lag {lag} jobs"],
+                }
 
             # Recovery emits one INFO transition log.
             current_result = UnixHealthProbeResult(outcome="ready", status_code=200)
@@ -831,7 +948,7 @@ async def test_failure_diagnostics_preserve_child_reasons_loop_reason_and_bounde
 
             # Unresponsive supervisor event loop preserves loop_msg on both /live and /ready.
             with patch(
-                "taskq.worker._workgroup_health._check_live",
+                "taskq.worker._workgroup_health.check_live",
                 new=AsyncMock(return_value=(False, "event loop unresponsive (timeout after 1.0s)")),
             ):
                 live_st, _, live_body = await http_request("127.0.0.1", port, "/live")
@@ -898,11 +1015,11 @@ async def test_unexpected_probe_and_handler_exceptions_are_logged_without_breaki
             assert st == 503
             payload = json.loads(body)
             assert payload["workers"]["alpha"] == {"ready": True}
-            assert payload["workers"]["beta"] == {"ready": False, "reason": "invalid_response"}
+            assert payload["workers"]["beta"] == {"ready": False, "reason": "probe_error"}
 
             # Force an unexpected handler failure on /live and verify ERROR log + 500.
             with patch(
-                "taskq.worker._workgroup_health._check_live",
+                "taskq.worker._workgroup_health.check_live",
                 new=AsyncMock(side_effect=RuntimeError("unexpected handler crash")),
             ):
                 err_st, _, err_body = await http_request(
@@ -917,13 +1034,17 @@ async def test_unexpected_probe_and_handler_exceptions_are_logged_without_breaki
     assert len(probe_errors) == 1
     assert probe_errors[0]["log_level"] == "warning"
     assert probe_errors[0]["worker"] == "beta"
+    assert probe_errors[0]["error"] == "unexpected probe bug"
     assert probe_errors[0]["error_type"] == "RuntimeError"
+    assert isinstance(probe_errors[0]["exc_info"], RuntimeError)
 
     handler_errors = [e for e in logs if e.get("event") == "workgroup-health-request-error"]
     assert len(handler_errors) == 1
     assert handler_errors[0]["log_level"] == "error"
     assert handler_errors[0]["endpoint"] == "/live"
+    assert handler_errors[0]["error"] == "unexpected handler crash"
     assert handler_errors[0]["error_type"] == "RuntimeError"
+    assert isinstance(handler_errors[0]["exc_info"], RuntimeError)
     for event in logs:
         assert "secret-500-token" not in repr(event)
 
@@ -949,7 +1070,7 @@ async def test_post_parse_value_error_returns_500_and_logs_request_error() -> No
             port = server.bound_port
             assert port is not None
             with patch(
-                "taskq.worker._workgroup_health._check_live",
+                "taskq.worker._workgroup_health.check_live",
                 new=AsyncMock(side_effect=ValueError("invalid readiness payload")),
             ):
                 status, _, body = await http_request("127.0.0.1", port, "/ready", headers=auth_hdr)
@@ -962,7 +1083,16 @@ async def test_post_parse_value_error_returns_500_and_logs_request_error() -> No
     assert len(handler_errors) == 1
     assert handler_errors[0]["log_level"] == "error"
     assert handler_errors[0]["endpoint"] == "/ready"
+    assert handler_errors[0]["error"] == "invalid readiness payload"
     assert handler_errors[0]["error_type"] == "ValueError"
+    assert isinstance(handler_errors[0]["exc_info"], ValueError)
+
+    sweep_errors = [e for e in logs if e.get("event") == "workgroup-health-ready-probe-failed"]
+    assert len(sweep_errors) == 1
+    assert sweep_errors[0]["log_level"] == "warning"
+    assert sweep_errors[0]["error"] == "invalid readiness payload"
+    assert sweep_errors[0]["error_type"] == "ValueError"
+    assert isinstance(sweep_errors[0]["exc_info"], ValueError)
     for event in logs:
         assert secret not in repr(event)
 

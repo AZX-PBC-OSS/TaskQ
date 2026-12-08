@@ -652,7 +652,7 @@ work*, not *restart me*.
     | Surface | Endpoints | Auth |
     | --- | --- | --- |
     | Worker Unix socket | `/live`, `/ready`, `/metrics`, opt-in `/tasks` | filesystem permissions on the socket (`0600` when `TASKQ_HEALTH_TASKS_ENABLED=true`), so same-pod only |
-    | Standalone worker TCP listener (`TASKQ_HEALTH_PORT`) | `/live`, `/ready` | none: keep the port pod-network-only |
+    | Standalone worker TCP listener (`TASKQ_HEALTH_PORT`) | `/live`, `/ready`, `/metrics` | none: keep the port pod-network-only |
     | Workgroup supervisor TCP listener (`[supervisor].health_port` / `TASKQ_HEALTH_PORT`) | `/live`, `/ready` | `TASKQ_HEALTH_TOKEN` (`Authorization: Bearer <token>`); fails closed outside dev unless `TASKQ_HEALTH_REQUIRE_TOKEN=false` |
     | Scrape listener (`TASKQ_METRICS_PORT` / `[[workers]].metrics_port`) | `/metrics` | none: keep it pod-network, security-group-scoped, or loopback |
 
@@ -807,9 +807,13 @@ register_readiness_check("search_index", search_index_reachable)
 Registered checks run on both transports and on `taskq health ready`. They fail closed: a check
 that raises, or that outruns `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`, makes the worker unready and
 its reason appears in the `/ready` body. Under a workgroup supervisor, the aggregate `/ready`
-probe automatically derives its per-child and overall deadlines from
-`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (plus transport margin), so checks within that timeout
-succeed under a workgroup as well as on standalone workers.
+probe derives its per-child timeout as
+`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 3 * TASKQ_HEALTH_PG_PING_TIMEOUT + 1.0s + 0.5s`
+(dispatcher acquire/query, slot-pool ping, event-loop liveness check, readiness-check budget, and
+transport margin; `7.1s` at defaults) and sizes the overall deadline across waves of 16 children
+(`min(waves * per_child + 1.0s, max(60.0s, per_child + 1.0s))`). Because multiple registered checks
+run sequentially with `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` applied per check, keep their combined
+duration within `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (or raise that setting) under a workgroup.
 
 [aca-probes]: https://learn.microsoft.com/en-us/azure/container-apps/health-probes
 [appsvc-health]: https://learn.microsoft.com/en-us/azure/app-service/monitor-instances-health-check
@@ -870,7 +874,7 @@ The worker has up to three listeners, and every one of them is **off unless you 
 | Listener | Enabled by | Serves | Auth |
 |---|---|---|---|
 | Worker Unix health socket | `TASKQ_HEALTH_ENABLED` (default `true`) | `/live`, `/ready`, `/metrics`, opt-in `/tasks` | filesystem permissions on the socket (`0600` when `TASKQ_HEALTH_TASKS_ENABLED=true`) |
-| Standalone worker TCP health listener | `TASKQ_HEALTH_PORT` (on `taskq worker`) | `/live`, `/ready` | none; `TASKQ_HEALTH_TOKEN` does not apply to standalone workers, so keep the port pod-network-only |
+| Standalone worker TCP health listener | `TASKQ_HEALTH_PORT` (on `taskq worker`) | `/live`, `/ready`, `/metrics` | none; `TASKQ_HEALTH_TOKEN` does not apply to standalone workers, so keep the port pod-network-only |
 | Workgroup supervisor TCP health listener | `[supervisor].health_port` or `TASKQ_HEALTH_PORT` (on `taskq workgroup start`) | `/live`, `/ready` (aggregate across children) | `TASKQ_HEALTH_TOKEN` (`Authorization: Bearer <token>`); fails closed outside dev unless `TASKQ_HEALTH_REQUIRE_TOKEN=false` |
 | Prometheus scrape listener | `TASKQ_METRICS_PORT` (standalone) or `[[workers]].metrics_port` (workgroup) with `taskq-py[prometheus]` + `TASKQ_OTEL_AUTOCONFIGURE=true` | `/metrics` | **unauthenticated** (see [SECURITY.md](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/SECURITY.md)); keep it on the pod network or loopback |
 
@@ -1190,7 +1194,7 @@ The slot pool exists only when a LOOP-scope `asyncpg.Connection` is registered a
 | 5432 | Postgres | Workers, admin UI, migrate jobs only |
 | 6379 | Redis | Workers, admin UI only |
 | 8080 | Admin UI | Internal operators only; never public |
-| 8600 (`TASKQ_HEALTH_PORT`) | Standalone worker or workgroup supervisor TCP health listener (`/live`, `/ready`) | Orchestrator probes / load balancer health checks only (pod network, SG or loopback plus proxy; workgroup supervisor also enforces `TASKQ_HEALTH_TOKEN`) |
+| 8600 (`TASKQ_HEALTH_PORT`) | Standalone worker (`/live`, `/ready`, `/metrics`) or workgroup supervisor (`/live`, `/ready`) TCP health listener | Orchestrator probes / load balancer health checks only (pod network, SG or loopback plus proxy; workgroup supervisor also enforces `TASKQ_HEALTH_TOKEN`) |
 | 9464 (`TASKQ_METRICS_PORT` / `[[workers]].metrics_port`) | Worker Prometheus scrape listener (`/metrics`, unauthenticated) | The scraper only: pod network, security-group-scoped, or loopback sidecar |
 | Unix socket | Worker health | Same pod only (exec probes) |
 

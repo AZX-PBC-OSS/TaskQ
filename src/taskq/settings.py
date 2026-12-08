@@ -770,14 +770,17 @@ class TaskQSettings(DotEnvConfig):
         "and the workgroup supervisor's aggregate TCP health listener "
         "(`[supervisor].health_port` / `TASKQ_HEALTH_PORT`): when set, those "
         "surfaces require a matching 'Authorization: Bearer <token>' header. "
-        "Standalone and child worker health listeners never check it - the "
-        "worker unix socket is guarded by filesystem permissions, and a "
-        "standalone `taskq worker` TCP listener (`TASKQ_HEALTH_PORT`) and "
-        "Prometheus scrape listener (`TASKQ_METRICS_PORT` / "
-        "`[[workers]].metrics_port`) answer without a credential, so keep "
-        "those ports pod-network-only. Leave empty for unauthenticated access "
-        "- but see health_require_token, which fails closed on an empty token "
-        "outside dev.",
+        "Must be a non-empty printable ASCII token with no spaces, tabs, or "
+        "ASCII control characters (0x00-0x1F, 0x7F), so secrets with trailing "
+        "newlines fail fast at startup/validation instead of booting into "
+        "permanent 401 responses. Standalone and child worker health listeners "
+        "never check it - the worker unix socket is guarded by filesystem "
+        "permissions, and a standalone `taskq worker` TCP listener "
+        "(`TASKQ_HEALTH_PORT`) and Prometheus scrape listener "
+        "(`TASKQ_METRICS_PORT` / `[[workers]].metrics_port`) answer without a "
+        "credential, so keep those ports pod-network-only. Leave empty for "
+        "unauthenticated access - but see health_require_token, which fails "
+        "closed on an empty token outside dev.",
     )
     health_require_token: bool = Field(
         default=True,

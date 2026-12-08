@@ -1,4 +1,4 @@
-"""Tests for taskq.worker.health: compute_health, HealthReport, _check_live, HealthServer, build_ready_body."""
+"""Tests for taskq.worker.health: compute_health, HealthReport, check_live, HealthServer, build_ready_body."""
 
 import asyncio
 import contextlib
@@ -15,7 +15,7 @@ import pytest
 
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import WorkerDeps
-from taskq.worker.health import HealthReport, HealthServer, _check_live, compute_health
+from taskq.worker.health import HealthReport, HealthServer, check_live, compute_health
 from taskq.worker.shutdown import ShutdownPhase
 
 pytestmark = pytest.mark.asyncio
@@ -228,12 +228,12 @@ async def test_compute_health_redis_configured_via_url() -> None:
     assert report.ready is True
 
 
-# ── _check_live() returns (True, "ok") ────────────────────────
+# ── check_live() returns (True, "ok") ────────────────────────
 
 
 async def test_check_live_responsive() -> None:
-    """_check_live() returns (True, 'ok') when the loop is responsive. (.)"""
-    live, msg = await _check_live()
+    """check_live() returns (True, 'ok') when the loop is responsive."""
+    live, msg = await check_live()
 
     assert live is True
     assert msg == "ok"

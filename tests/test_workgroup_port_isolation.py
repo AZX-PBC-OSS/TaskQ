@@ -9,7 +9,8 @@ import os
 import signal
 import socket
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 from unittest.mock import AsyncMock, patch
@@ -29,6 +30,7 @@ from taskq.worker.workgroup import (
     _ChildState,
     _shutdown_children,
     _spawn_child,
+    _validate_config,
     run_forever,
 )
 from tests._workgroup_health_child import (
@@ -131,6 +133,131 @@ async def _wait_for_bound_port(logs: list[dict[str, Any]]) -> int:
     )
     assert bound_port is not None
     return bound_port
+
+
+@dataclass(slots=True)
+class _RunningSupervisor:
+    """Handle to a running ``run_forever`` task with deterministic signal and log capture."""
+
+    task: asyncio.Task[None]
+    logs: list[dict[str, Any]]
+    signal_handlers: dict[int, Callable[[], None]]
+    spawned: asyncio.Event
+    sigterm_registered: asyncio.Event
+
+    def send_sigterm(self) -> None:
+        self.signal_handlers[signal.SIGTERM]()
+
+    async def wait_ready(self, *, timeout_secs: float = 5.0) -> None:
+        await asyncio.wait_for(self.sigterm_registered.wait(), timeout=timeout_secs)
+        await asyncio.wait_for(self.spawned.wait(), timeout=timeout_secs)
+
+    async def wait_bound_port(self) -> int:
+        return await _wait_for_bound_port(self.logs)
+
+
+@contextlib.asynccontextmanager
+async def _running_supervisor(
+    config: WorkgroupConfig,
+    *,
+    config_name: str = "fake-supervisor.toml",
+    launcher: Callable[..., Awaitable[Any]] | None = None,
+    stop_timeout: float = 10.0,
+) -> AsyncGenerator[_RunningSupervisor]:
+    """Start ``run_forever`` with captured signal handlers, logs, and guaranteed teardown."""
+    spawned = asyncio.Event()
+    signal_handlers: dict[int, Callable[[], None]] = {}
+    sigterm_registered = asyncio.Event()
+    real_loop = asyncio.get_running_loop()
+
+    async def _default_exec(*_args: object, **_kwargs: object) -> FakeChildProcess:
+        spawned.set()
+        return FakeChildProcess()
+
+    async def _wrapped_launcher(*args: object, **kwargs: object) -> Any:
+        assert launcher is not None
+        proc = await launcher(*args, **kwargs)
+        spawned.set()
+        return proc
+
+    exec_side_effect = _wrapped_launcher if launcher is not None else _default_exec
+
+    def _capture_handler(sig: int, handler: Callable[[], None]) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=exec_side_effect),
+        patch.object(real_loop, "add_signal_handler", side_effect=_capture_handler),
+    ):
+        task = asyncio.create_task(run_forever(Path("/tmp") / config_name))  # noqa: S108
+        sup = _RunningSupervisor(
+            task=task,
+            logs=logs,
+            signal_handlers=signal_handlers,
+            spawned=spawned,
+            sigterm_registered=sigterm_registered,
+        )
+        failed = False
+        try:
+            yield sup
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if not task.done():
+                if signal.SIGTERM in signal_handlers:
+                    signal_handlers[signal.SIGTERM]()
+                else:
+                    task.cancel()
+                try:
+                    await asyncio.wait_for(task, timeout=stop_timeout)
+                except BaseException:
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await task
+                    if not failed:
+                        raise
+
+
+# ── Worker name validation ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        pytest.param("api/v2", id="forward-slash"),
+        pytest.param("api\\v2", id="backslash"),
+        pytest.param("..", id="dot-dot"),
+        pytest.param(".", id="single-dot"),
+        pytest.param("api\x00v2", id="nul-byte"),
+        pytest.param("api v2", id="space"),
+        pytest.param("api\nv2", id="newline"),
+        pytest.param("api\n", id="trailing-newline"),
+    ],
+)
+def test_validate_config_rejects_unsafe_worker_name_segments(bad_name: str) -> None:
+    """Worker names that could escape /tmp or break AF_UNIX socket paths fail validation."""
+    cfg = WorkgroupConfig(
+        actors=SMOKE_REGISTRY_REF,
+        workers=[WorkerSpec(name=bad_name, queues=["default"])],
+    )
+    with pytest.raises(ValueError, match="safe single path segment"):
+        _validate_config(cfg)
+
+
+@pytest.mark.parametrize("good_name", ["api", "api.v2", "cron_worker-1"])
+def test_validate_config_accepts_safe_worker_name_segments(good_name: str) -> None:
+    """Single-segment ASCII worker names (letters, digits, '.', '_', '-') pass validation."""
+    cfg = WorkgroupConfig(
+        actors=SMOKE_REGISTRY_REF,
+        workers=[WorkerSpec(name=good_name, queues=["default"])],
+    )
+    _validate_config(cfg)
 
 
 # ── Supervisor startup, teardown ordering, and cancellation ────────────
@@ -277,10 +404,6 @@ async def test_run_forever_clean_sigterm_tears_down_children_pool_then_listener(
     )
 
     teardown_order: list[str] = []
-    spawned = asyncio.Event()
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
-    real_loop = asyncio.get_running_loop()
 
     class _RecordingHealthPool:
         schema = "taskq"
@@ -296,14 +419,84 @@ async def test_run_forever_clean_sigterm_tears_down_children_pool_then_listener(
     async def fake_open_pool(**_kwargs: object) -> _RecordingHealthPool:
         return _RecordingHealthPool()
 
-    async def fake_exec(*_args: object, **_kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
+    async def tracking_shutdown_children(*args: Any, **kwargs: Any) -> None:
+        await _shutdown_children(*args, **kwargs)
+        teardown_order.append("children_drained")
 
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
+    real_stop = WorkgroupHealthServer.stop
+
+    async def tracking_stop(self: WorkgroupHealthServer) -> None:
+        await real_stop(self)
+        teardown_order.append("listener_stopped")
+
+    with (
+        patch("taskq.worker.workgroup.open_supervisor_health_pool", side_effect=fake_open_pool),
+        patch("taskq.worker.workgroup._child_health_check", new=AsyncMock(return_value=True)),
+        patch("taskq.worker.workgroup._shutdown_children", side_effect=tracking_shutdown_children),
+        patch.object(WorkgroupHealthServer, "stop", tracking_stop),
+    ):
+        async with _running_supervisor(config, config_name="fake-sigterm-order.toml") as sup:
+            await sup.wait_ready()
+            sup_port = await sup.wait_bound_port()
+
+            live_status, _, _ = await http_request(
+                "127.0.0.1",
+                sup_port,
+                "/live",
+                headers=(("Authorization", "Bearer teardown-order-token"),),
+            )
+            assert live_status == 200
+
+            sup.send_sigterm()
+            await asyncio.wait_for(sup.task, timeout=3.0)
+            logs = list(sup.logs)
+
+    assert teardown_order == ["children_drained", "pool_closed", "listener_stopped"]
+    assert any(e.get("event") == "workgroup-shutdown-complete" for e in logs)
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", sup_port)
+
+
+async def test_run_forever_background_loop_failure_drains_children_tears_down_and_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fatal background supervision loop crash drains children, closes pool and listener in LIFO
+    order, skips workgroup-shutdown-complete, and propagates the ExceptionGroup."""
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "bg-crash-token")
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1", shutdown_grace=2.0),
+        workers=[
+            WorkerSpec(
+                name="api",
+                queues=["default"],
+                health=WorkerHealthConfig(enabled=True, check_interval=30.0, startup_grace=30.0),
+            )
+        ],
+    )
+
+    teardown_order: list[str] = []
+    child_proc = FakeChildProcess(pid=7001)
+
+    class _RecordingHealthPool:
+        schema = "taskq"
+        provider_backed = False
+        pool = object()
+
+        def request_reload(self) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            teardown_order.append("pool_closed")
+
+    async def fake_open_pool(**_kwargs: object) -> _RecordingHealthPool:
+        return _RecordingHealthPool()
+
+    async def launch_fake_child(*_args: object, **_kwargs: object) -> FakeChildProcess:
+        return child_proc
+
+    async def exploding_handle_child_exit(*_args: object, **_kwargs: object) -> float | None:
+        raise RuntimeError("background supervision loop crashed")
 
     async def tracking_shutdown_children(*args: Any, **kwargs: Any) -> None:
         await _shutdown_children(*args, **kwargs)
@@ -316,32 +509,41 @@ async def test_run_forever_clean_sigterm_tears_down_children_pool_then_listener(
         teardown_order.append("listener_stopped")
 
     with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
         patch("taskq.worker.workgroup.open_supervisor_health_pool", side_effect=fake_open_pool),
         patch("taskq.worker.workgroup._child_health_check", new=AsyncMock(return_value=True)),
+        patch("taskq.worker.workgroup._handle_child_exit", side_effect=exploding_handle_child_exit),
         patch("taskq.worker.workgroup._shutdown_children", side_effect=tracking_shutdown_children),
         patch.object(WorkgroupHealthServer, "stop", tracking_stop),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch.object(real_loop, "add_signal_handler", side_effect=capture_handler),
     ):
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-sigterm-order.toml")))  # noqa: S108
-        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        sup_port = await _wait_for_bound_port(logs)
+        async with _running_supervisor(
+            config,
+            config_name="fake-bg-crash.toml",
+            launcher=launch_fake_child,
+        ) as sup:
+            await sup.wait_ready()
+            sup_port = await sup.wait_bound_port()
 
-        live_status, _, _ = await http_request(
-            "127.0.0.1",
-            sup_port,
-            "/live",
-            headers=(("Authorization", "Bearer teardown-order-token"),),
-        )
-        assert live_status == 200
+            live_status, _, _ = await http_request(
+                "127.0.0.1",
+                sup_port,
+                "/live",
+                headers=(("Authorization", "Bearer bg-crash-token"),),
+            )
+            assert live_status == 200
 
-        signal_handlers[signal.SIGTERM]()
-        await asyncio.wait_for(task, timeout=3.0)
+            # Trigger liveness_monitor to call _handle_child_exit and crash mid-run.
+            child_proc.set_returncode(1)
+            with pytest.raises(ExceptionGroup) as exc_info:
+                await asyncio.wait_for(sup.task, timeout=5.0)
+            logs = list(sup.logs)
 
+    assert any(
+        isinstance(exc, RuntimeError) and "background supervision loop crashed" in str(exc)
+        for exc in exc_info.value.exceptions
+    )
     assert teardown_order == ["children_drained", "pool_closed", "listener_stopped"]
+    assert any(e.get("event") == "workgroup-background-task-failed" for e in logs)
+    assert not any(e.get("event") == "workgroup-shutdown-complete" for e in logs)
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", sup_port)
 
@@ -356,22 +558,10 @@ async def test_run_forever_cancellation_closes_bound_supervisor_health_listener(
         supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1", shutdown_grace=2.0),
         workers=[WorkerSpec(name="api", queues=["default"])],
     )
-    spawned = asyncio.Event()
-    real_loop = asyncio.get_running_loop()
 
-    async def fake_exec(*_args: object, **_kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
-
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch.object(real_loop, "add_signal_handler"),
-    ):
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-cancel-listener.toml")))  # noqa: S108
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        sup_port = await _wait_for_bound_port(logs)
+    async with _running_supervisor(config, config_name="fake-cancel-listener.toml") as sup:
+        await sup.wait_ready()
+        sup_port = await sup.wait_bound_port()
 
         # Confirm the ephemeral TCP listener is live before cancelling run_forever.
         live_status, _, live_body = await http_request(
@@ -383,9 +573,9 @@ async def test_run_forever_cancellation_closes_bound_supervisor_health_listener(
         assert live_status == 200
         assert json.loads(live_body) == {"status": "ok"}
 
-        task.cancel()
+        sup.task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=3.0)
+            await asyncio.wait_for(sup.task, timeout=3.0)
 
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", sup_port)
@@ -416,31 +606,12 @@ async def test_run_forever_unauthenticated_mode_emits_single_no_token_warning(
         supervisor=SupervisorConfig(health_port=0, health_host="127.0.0.1"),
         workers=[WorkerSpec(name="api", queues=["default"])],
     )
-    spawned = asyncio.Event()
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
 
-    async def fake_exec(*args: object, **kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("asyncio.get_running_loop") as loop_mock,
-    ):
-        loop_mock.return_value.add_signal_handler = capture_handler
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-dev-warn.toml")))  # noqa: S108
-        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        signal_handlers[signal.SIGTERM]()
-        await asyncio.wait_for(task, timeout=3.0)
+    async with _running_supervisor(config, config_name="fake-dev-warn.toml") as sup:
+        await sup.wait_ready()
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=3.0)
+        logs = list(sup.logs)
 
     no_token_logs = [e for e in logs if e.get("event") == "workgroup-health-no-token"]
     assert len(no_token_logs) == 1
@@ -461,34 +632,15 @@ async def test_run_forever_health_enabled_false_skips_auth_and_binding(
         actors="myapp.actors:registry",
         workers=[WorkerSpec(name="api", queues=["default"])],
     )
-    spawned = asyncio.Event()
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
-
-    async def fake_exec(*args: object, **kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
 
     async def fail_if_tcp_bound(*args: object, **kwargs: object) -> Any:
         raise AssertionError("TCP listener must not bind when TASKQ_HEALTH_ENABLED=false")
 
-    with (
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("asyncio.start_server", side_effect=fail_if_tcp_bound),
-        patch("asyncio.get_running_loop") as loop_mock,
-    ):
-        loop_mock.return_value.add_signal_handler = capture_handler
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-health-disabled.toml")))  # noqa: S108
-        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        signal_handlers[signal.SIGTERM]()
-        await asyncio.wait_for(task, timeout=3.0)
+    with patch("asyncio.start_server", side_effect=fail_if_tcp_bound):
+        async with _running_supervisor(config, config_name="fake-health-disabled.toml") as sup:
+            await sup.wait_ready()
+            sup.send_sigterm()
+            await asyncio.wait_for(sup.task, timeout=3.0)
 
 
 # ── Child spawn port isolation and environment neutralization ──────────
@@ -562,31 +714,12 @@ async def test_run_forever_warns_ambient_metrics_port_only_when_worker_omits_exp
             WorkerSpec(name="beta", queues=["email"]),
         ],
     )
-    spawned = asyncio.Event()
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
 
-    async def fake_exec(*args: object, **kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("asyncio.get_running_loop") as loop_mock,
-    ):
-        loop_mock.return_value.add_signal_handler = capture_handler
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-metrics-warn.toml")))  # noqa: S108
-        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        signal_handlers[signal.SIGTERM]()
-        await asyncio.wait_for(task, timeout=3.0)
+    async with _running_supervisor(config, config_name="fake-metrics-warn.toml") as sup:
+        await sup.wait_ready()
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=3.0)
+        logs = list(sup.logs)
 
     ignored_warnings = [e for e in logs if e.get("event") == "workgroup-metrics-port-ignored"]
     assert len(ignored_warnings) == 1
@@ -629,31 +762,12 @@ async def test_run_forever_warns_ambient_otel_prometheus_pull_only_when_worker_o
     monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
 
     config = WorkgroupConfig(actors=SMOKE_REGISTRY_REF, workers=workers)
-    spawned = asyncio.Event()
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
 
-    async def fake_exec(*args: object, **kwargs: object) -> FakeChildProcess:
-        spawned.set()
-        return FakeChildProcess()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("asyncio.get_running_loop") as loop_mock,
-    ):
-        loop_mock.return_value.add_signal_handler = capture_handler
-        task = asyncio.create_task(run_forever(Path("/tmp/fake-otel-prom-warn.toml")))  # noqa: S108
-        await asyncio.wait_for(sigterm_registered.wait(), timeout=3.0)
-        await asyncio.wait_for(spawned.wait(), timeout=3.0)
-        signal_handlers[signal.SIGTERM]()
-        await asyncio.wait_for(task, timeout=3.0)
+    async with _running_supervisor(config, config_name="fake-otel-prom-warn.toml") as sup:
+        await sup.wait_ready()
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=3.0)
+        logs = list(sup.logs)
 
     otel_warnings = [e for e in logs if e.get("event") == "workgroup-otel-prometheus-pull-ignored"]
     if not expect_warning:
@@ -713,67 +827,51 @@ async def test_real_two_child_workgroup_isolates_inherited_health_and_metrics_po
             WorkerSpec(name="beta", queues=["email"]),
         ],
     )
-
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
-    real_loop = asyncio.get_running_loop()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
     auth_hdr = (("Authorization", f"Bearer {token}"),)
 
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=launch_real_child),
-        patch.object(real_loop, "add_signal_handler", side_effect=capture_handler),
-    ):
-        sup_task = asyncio.create_task(run_forever(Path("/tmp/fake-two-child-iso.toml")))  # noqa: S108
-        try:
-            await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
-            sup_port = await _wait_for_bound_port(logs)
+    async with _running_supervisor(
+        config,
+        config_name="fake-two-child-iso.toml",
+        launcher=launch_real_child,
+    ) as sup:
+        await sup.wait_ready()
+        sup_port = await sup.wait_bound_port()
 
-            # Unauthenticated request must fail with 401.
-            unauth_status, unauth_hdrs, _ = await http_request("127.0.0.1", sup_port, "/ready")
-            assert unauth_status == 401
-            assert unauth_hdrs.get("www-authenticate") == "Bearer"
+        # Unauthenticated request must fail with 401.
+        unauth_status, unauth_hdrs, _ = await http_request("127.0.0.1", sup_port, "/ready")
+        assert unauth_status == 401
+        assert unauth_hdrs.get("www-authenticate") == "Bearer"
 
-            async def _both_ready() -> bool:
-                st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
-                if st != 200:
-                    return False
-                data = json.loads(body)
-                return data["ready"] is True and data["workers"] == {
-                    "alpha": {"ready": True},
-                    "beta": {"ready": True},
-                }
+        async def _both_ready() -> bool:
+            st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
+            if st != 200:
+                return False
+            data = json.loads(body)
+            return data["ready"] is True and data["workers"] == {
+                "alpha": {"ready": True},
+                "beta": {"ready": True},
+            }
 
-            await _wait_for_ready_with_child_diagnostics(
-                _both_ready,
-                logs=logs,
-                timeout_secs=10.0,
-                description="both workgroup children ready with inherited ports isolated",
-            )
+        await _wait_for_ready_with_child_diagnostics(
+            _both_ready,
+            logs=sup.logs,
+            timeout_secs=10.0,
+            description="both workgroup children ready with inherited ports isolated",
+        )
 
-            live_status, _, live_body = await http_request(
-                "127.0.0.1", sup_port, "/live", headers=auth_hdr
-            )
-            assert live_status == 200
-            assert json.loads(live_body) == {"status": "ok"}
+        live_status, _, live_body = await http_request(
+            "127.0.0.1", sup_port, "/live", headers=auth_hdr
+        )
+        assert live_status == 200
+        assert json.loads(live_body) == {"status": "ok"}
 
-            # Ambient TASKQ_METRICS_PORT must remain unbound.
-            with pytest.raises(OSError):
-                await asyncio.open_connection("127.0.0.1", ambient_metrics_port)
-        finally:
-            if signal.SIGTERM in signal_handlers:
-                signal_handlers[signal.SIGTERM]()
-            else:
-                sup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait_for(sup_task, timeout=10.0)
+        # Ambient TASKQ_METRICS_PORT must remain unbound.
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", ambient_metrics_port)
+
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=10.0)
+        logs = list(sup.logs)
 
     child_exits = [e for e in logs if e.get("event") == "workgroup-child-exit"]
     assert child_exits == []
@@ -824,64 +922,48 @@ async def test_real_two_child_workgroup_serves_distinct_explicit_worker_metrics_
             WorkerSpec(name="beta", queues=["email"], metrics_port=metrics_port_b),
         ],
     )
-
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
-    real_loop = asyncio.get_running_loop()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
     auth_hdr = (("Authorization", f"Bearer {token}"),)
 
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=launch_real_child),
-        patch.object(real_loop, "add_signal_handler", side_effect=capture_handler),
-    ):
-        sup_task = asyncio.create_task(run_forever(Path("/tmp/fake-two-child-metrics.toml")))  # noqa: S108
-        try:
-            await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
-            sup_port = await _wait_for_bound_port(logs)
+    async with _running_supervisor(
+        config,
+        config_name="fake-two-child-metrics.toml",
+        launcher=launch_real_child,
+    ) as sup:
+        await sup.wait_ready()
+        sup_port = await sup.wait_bound_port()
 
-            async def _both_ready() -> bool:
-                st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
-                if st != 200:
-                    return False
-                data = json.loads(body)
-                return data["ready"] is True and data["workers"] == {
-                    "alpha": {"ready": True},
-                    "beta": {"ready": True},
-                }
+        async def _both_ready() -> bool:
+            st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
+            if st != 200:
+                return False
+            data = json.loads(body)
+            return data["ready"] is True and data["workers"] == {
+                "alpha": {"ready": True},
+                "beta": {"ready": True},
+            }
 
-            await _wait_for_ready_with_child_diagnostics(
-                _both_ready,
-                logs=logs,
-                timeout_secs=10.0,
-                description="both workgroup children ready with explicit metrics_port listeners",
-            )
+        await _wait_for_ready_with_child_diagnostics(
+            _both_ready,
+            logs=sup.logs,
+            timeout_secs=10.0,
+            description="both workgroup children ready with explicit metrics_port listeners",
+        )
 
-            close_hdr = (("Connection", "close"),)
-            ma_status, _, ma_body = await http_request(
-                "127.0.0.1", metrics_port_a, "/metrics", headers=close_hdr
-            )
-            mb_status, _, mb_body = await http_request(
-                "127.0.0.1", metrics_port_b, "/metrics", headers=close_hdr
-            )
-            assert ma_status == 200 and b"# HELP" in ma_body
-            assert mb_status == 200 and b"# HELP" in mb_body
-            with pytest.raises(OSError):
-                await asyncio.open_connection("127.0.0.1", ambient_metrics_port)
-        finally:
-            if signal.SIGTERM in signal_handlers:
-                signal_handlers[signal.SIGTERM]()
-            else:
-                sup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait_for(sup_task, timeout=10.0)
+        close_hdr = (("Connection", "close"),)
+        ma_status, _, ma_body = await http_request(
+            "127.0.0.1", metrics_port_a, "/metrics", headers=close_hdr
+        )
+        mb_status, _, mb_body = await http_request(
+            "127.0.0.1", metrics_port_b, "/metrics", headers=close_hdr
+        )
+        assert ma_status == 200 and b"# HELP" in ma_body
+        assert mb_status == 200 and b"# HELP" in mb_body
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", ambient_metrics_port)
+
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=10.0)
+        logs = list(sup.logs)
 
     # Every worker configured an explicit metrics_port, so no misleading warning was emitted.
     ignored_warnings = [e for e in logs if e.get("event") == "workgroup-metrics-port-ignored"]
@@ -920,56 +1002,40 @@ async def test_real_two_child_workgroup_neutralizes_inherited_otel_prometheus_pu
             WorkerSpec(name="beta", queues=["email"]),
         ],
     )
-
-    signal_handlers: dict[int, Any] = {}
-    sigterm_registered = asyncio.Event()
-    real_loop = asyncio.get_running_loop()
-
-    def capture_handler(sig: int, handler: Any) -> None:
-        signal_handlers[sig] = handler
-        if sig == signal.SIGTERM:
-            sigterm_registered.set()
-
     auth_hdr = (("Authorization", f"Bearer {token}"),)
 
-    with (
-        structlog.testing.capture_logs() as logs,
-        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
-        patch("asyncio.create_subprocess_exec", side_effect=launch_real_child),
-        patch.object(real_loop, "add_signal_handler", side_effect=capture_handler),
-    ):
-        sup_task = asyncio.create_task(run_forever(Path("/tmp/fake-otel-two-child.toml")))  # noqa: S108
-        try:
-            await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
-            sup_port = await _wait_for_bound_port(logs)
+    async with _running_supervisor(
+        config,
+        config_name="fake-otel-two-child.toml",
+        launcher=launch_real_child,
+    ) as sup:
+        await sup.wait_ready()
+        sup_port = await sup.wait_bound_port()
 
-            async def _both_ready() -> bool:
-                st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
-                if st != 200:
-                    return False
-                data = json.loads(body)
-                return data["ready"] is True and data["workers"] == {
-                    "alpha": {"ready": True},
-                    "beta": {"ready": True},
-                }
+        async def _both_ready() -> bool:
+            st, _, body = await http_request("127.0.0.1", sup_port, "/ready", headers=auth_hdr)
+            if st != 200:
+                return False
+            data = json.loads(body)
+            return data["ready"] is True and data["workers"] == {
+                "alpha": {"ready": True},
+                "beta": {"ready": True},
+            }
 
-            await _wait_for_ready_with_child_diagnostics(
-                _both_ready,
-                logs=logs,
-                timeout_secs=10.0,
-                description="both children ready with OTEL_METRICS_EXPORTER=prometheus neutralized",
-            )
+        await _wait_for_ready_with_child_diagnostics(
+            _both_ready,
+            logs=sup.logs,
+            timeout_secs=10.0,
+            description="both children ready with OTEL_METRICS_EXPORTER=prometheus neutralized",
+        )
 
-            # Inherited Prometheus scrape port must stay unbound.
-            with pytest.raises(OSError):
-                await asyncio.open_connection("127.0.0.1", inherited_prom_port)
-        finally:
-            if signal.SIGTERM in signal_handlers:
-                signal_handlers[signal.SIGTERM]()
-            else:
-                sup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait_for(sup_task, timeout=10.0)
+        # Inherited Prometheus scrape port must stay unbound.
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", inherited_prom_port)
+
+        sup.send_sigterm()
+        await asyncio.wait_for(sup.task, timeout=10.0)
+        logs = list(sup.logs)
 
     child_exits = [e for e in logs if e.get("event") == "workgroup-child-exit"]
     assert child_exits == []
