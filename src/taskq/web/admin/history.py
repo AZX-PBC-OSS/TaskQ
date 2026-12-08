@@ -14,22 +14,20 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment
 
+from taskq._json_response import orjson_response_class
 from taskq.backend._protocol import ConnLike
-from taskq.client._taskq import orjson_response_class
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import fetch_actor_stats, resolve_stats_window
 from taskq.web.admin._constants import (
     _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    parse_cursor_timestamp,
     parse_job_statuses,
     parse_text_filter,
-    parse_time_filter,
     reject_unknown_query_params,
 )
-from taskq.web.admin._error_handling import (
-    _PG_UNAVAILABLE_FAMILY,  # pyright: ignore[reportPrivateUsage]  # Why: the admin's one declaration of the Postgres-unreachable family; private prefix scopes it within the admin package.
-)
+from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_realtime_ctx,
@@ -287,7 +285,7 @@ _ERROR_CLASS_FACET_SQL = (
 #: suggestion list, not a page the operator cannot triage from.
 _FACET_DEGRADED_FAMILY: tuple[type[BaseException], ...] = (
     asyncpg.PostgresError,
-    *_PG_UNAVAILABLE_FAMILY,
+    *PG_UNAVAILABLE_FAMILY,
 )
 
 #: How long one facet answer is shared before it is queried again. Thirty
@@ -479,8 +477,8 @@ def register(router: APIRouter) -> None:
             if cursor_at == _CURSOR_NULL_SENTINEL:
                 parsed_at = _CURSOR_FAR_FUTURE
             else:
-                parsed_at = parse_time_filter(cursor_at, "cursor_at")
-            parsed_created = parse_time_filter(cursor_created, "cursor_created")
+                parsed_at = parse_cursor_timestamp(cursor_at, "cursor_at")
+            parsed_created = parse_cursor_timestamp(cursor_created, "cursor_created")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

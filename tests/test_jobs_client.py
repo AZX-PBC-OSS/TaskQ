@@ -1765,8 +1765,7 @@ class TestRedisCloseBounded:
     async def test_close_bounds_hung_redis_aclose(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A hung Redis aclose() is bounded: JobsClient.close() logs and
         continues (no terminate on Redis) instead of hanging. The timeout
-        event carries ``label=jobs-client`` identifying which client hung
-        (review N7)."""
+        event carries ``label=jobs-client`` identifying which client hung."""
         import redis.asyncio as redis_async
         import structlog.testing
 
@@ -1845,6 +1844,34 @@ class TestRedisCloseBounded:
 
         assert fake.initialize_calls == 1
         assert fake.aclose_calls == 1
+
+
+class TestRedisClientAccessor:
+    """JobsClient.redis_client: the read-only view of the live Redis handle."""
+
+    def test_redis_client_is_none_when_redis_is_unconfigured(self) -> None:
+        _backend, client = _make_client()
+        assert client.redis_client is None
+
+    async def test_redis_client_serves_the_url_opened_client_until_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """After _open_redis() builds the client from redis_url, the
+        property hands back that live client; close() clears it."""
+        import redis.asyncio as redis_async
+
+        from taskq.settings import TaskQSettings
+
+        _backend, client = _make_client()
+        fake = _FakeRedisClient()
+        monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: fake)
+
+        settings = TaskQSettings.load_from_dict({"TASKQ_REDIS_URL": "redis://localhost:6379/0"})
+        await client._open_redis(settings)
+        assert client.redis_client is fake
+
+        await client.close()
+        assert client.redis_client is None
 
 
 # ── Explicit trace context overrides the ambient span ──────────────────

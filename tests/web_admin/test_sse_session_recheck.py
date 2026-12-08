@@ -1,4 +1,4 @@
-"""Post-revocation auth re-check for the admin /sse/{topic} endpoint (#316).
+"""Post-revocation auth re-check for the admin /sse/{topic} endpoint.
 
 Same hole as the progress SSE bridge: the stream authenticated once at
 request acceptance and never again, so an admin stream opened before the
@@ -43,7 +43,9 @@ async def test_sse_generator_revoked_before_open_yields_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A session already invalid yields no frame at all, not even the
-    awaiting_progress_backend sentinel, and releases the slot."""
+    awaiting_progress_backend sentinel, and releases the slot. The revocation
+    line names the stream's own topic and schema, so an operator filtering by
+    the topic they opened finds the incident."""
     monkeypatch.setattr(_sse_mod, "_KEEPALIVE_INTERVAL", _TICK)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
@@ -52,7 +54,7 @@ async def test_sse_generator_revoked_before_open_yields_nothing(
         return False
 
     with structlog.testing.capture_logs() as logs:
-        gen = _sse_generator(sem, lambda: None, None, _revoked)
+        gen = _sse_generator(sem, lambda: None, "taskq", _revoked, topic="queues")
         frames: list[str] = []
         async with asyncio.timeout(2.0):
             async for frame in gen:
@@ -60,7 +62,9 @@ async def test_sse_generator_revoked_before_open_yields_nothing(
 
     assert frames == [], f"no frame may be emitted on a revoked session, got {frames!r}"
     assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: no public API to read the permit state; the release is the assertion.
-    assert any(log["event"] == "admin-sse-session-revoked" for log in logs)
+    revoked = [log for log in logs if log["event"] == "admin-sse-session-revoked"]
+    assert revoked, "the revocation must be logged"
+    assert (revoked[0]["topic"], revoked[0]["schema"]) == ("queues", "taskq")
 
 
 async def test_sse_generator_flip_ends_stream_at_next_tick(
@@ -260,7 +264,7 @@ async def test_admin_sse_stream_opened_before_revocation_ends_after_recheck(
 
         assert task.done(), (
             "CONTRACT: an admin /sse stream whose session is revoked must end "
-            "at the next re-check tick. REGRESSION (#316): a stream that "
+            "at the next re-check tick. REGRESSION: a stream that "
             f"authenticates only at subscribe keeps delivering "
             f"frames after revocation; tail: {b''.join(received[tail_len:])!r}"
         )

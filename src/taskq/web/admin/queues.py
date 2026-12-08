@@ -13,8 +13,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq.backend._dispatch import (
-    set_queue_max_concurrent,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-cap seam (name rule, cap guard, row + slot-bucket transaction and cache invalidation live with the write); the worker's wrapper would make the admin package depend on taskq.worker (test_no_worker_import).
-    set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would make the admin package depend on taskq.worker (test_no_worker_import).
+    set_queue_max_concurrent,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-cap seam (name rule, cap guard, row + slot-bucket transaction and cache invalidation live with the write); the worker's wrapper would violate the admin package's import boundary.
+    set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would violate the admin package's import boundary.
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
@@ -28,7 +28,11 @@ from taskq.web.admin._audit import (
     TARGET_TYPE_QUEUE,
     record_admin_action,
 )
-from taskq.web.admin._constants import parse_text_filter, reject_unknown_query_params
+from taskq.web.admin._constants import (
+    parse_cursor_timestamp,
+    parse_text_filter,
+    reject_unknown_query_params,
+)
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_base_path,
@@ -642,13 +646,7 @@ def register(router: APIRouter) -> None:
                     status_code=400,
                     detail="both cursor_at and cursor_id must be provided together",
                 )
-            try:
-                parsed_at = datetime.fromisoformat(cursor_at)
-            except (ValueError, TypeError):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"cursor_at is not a valid ISO 8601 timestamp: {cursor_at!r}",
-                ) from None
+            parsed_at = parse_cursor_timestamp(cursor_at, "cursor_at")
             try:
                 parsed_id = uuid.UUID(cursor_id)
             except (ValueError, TypeError):

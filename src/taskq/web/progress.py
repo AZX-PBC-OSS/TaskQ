@@ -64,9 +64,9 @@ from sse_starlette.sse import EventSourceResponse
 
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
+from taskq._json_response import orjson_response_class
 from taskq._shield import shield_with_retrieval
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.client._taskq import orjson_response_class
 from taskq.constants import (
     progress_channel,
     require_schema,
@@ -74,6 +74,7 @@ from taskq.constants import (
 from taskq.obs import get_meter, record_sse_connection_closed
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
+from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
 from taskq.web._sse_limit import (
     ManagedEventSourceResponse,
@@ -116,6 +117,12 @@ _SSE_SEPARATOR = "\n"
 
 # Returned when Redis is not configured or unreachable at subscribe time.
 _REDIS_503_BODY: dict[str, str] = {"error": "redis_not_configured"}
+
+# The machine envelope the admin error boundary renders for a database outage;
+# the standalone progress router answers the same status and detail so a host
+# sees one contract whether or not the admin mount is present.
+_PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
+_PG_UNAVAILABLE_RETRY_AFTER_SECS: str = "2"
 
 # Grace added to the delegated heartbeat timeout to form the app-level
 # deadline on each broker read in the streaming loop. get_message's own
@@ -163,6 +170,15 @@ _PROGRESS_SQL = 'SELECT progress_state, progress_seq, status FROM "{schema}".job
 # ------------------------------------------------------------------
 # Internal helpers
 # ------------------------------------------------------------------
+
+
+def _postgres_unavailable() -> HTTPException:
+    """The 503 every route answers when no live PostgreSQL pool is available."""
+    return HTTPException(
+        status_code=503,
+        detail=_PG_UNAVAILABLE_DETAIL,
+        headers={"Retry-After": _PG_UNAVAILABLE_RETRY_AFTER_SECS},
+    )
 
 
 def _make_sse_event(*, event: str, seq: int, data: str) -> ServerSentEvent:
@@ -267,6 +283,7 @@ async def _event_generator(
     heartbeat_secs: float,
     sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
+    pool_readiness: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
 
@@ -282,6 +299,10 @@ async def _event_generator(
     releases the SSE slot and unsubscribes/closes the Redis subscription. Any
     exception out of the verifier is treated as revocation (fail closed); the
     browser's EventSource reconnects and is refused at the door.
+
+    ``pool_readiness`` is the host admin's cheap live-primary-pool check. It
+    runs at the same cadence so closing the client ends even a stream whose
+    ongoing transport is a caller-owned Redis client rather than Postgres.
     """
 
     _session_still_valid = session_gate(
@@ -290,6 +311,17 @@ async def _event_generator(
         timeout_warning="sse-session-recheck-timeout",
         timeout_fields={"job_id": str(job_id), "channel": channel},
     )
+
+    def _pool_still_ready() -> bool:
+        if pool_readiness is None or pool_readiness():
+            return True
+        logger.warning(
+            "sse-pool-unavailable",
+            job_id=str(job_id),
+            channel=channel,
+            stream_phase="streaming",
+        )
+        return False
 
     try:
         if not await _session_still_valid():
@@ -338,6 +370,8 @@ async def _event_generator(
                 last_emitted_seq = max(0, resolved_last_event_id)
 
         while True:
+            if not _pool_still_ready():
+                return
             try:
                 raw_msg = await asyncio.wait_for(
                     pubsub.get_message(
@@ -359,6 +393,9 @@ async def _event_generator(
                     read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
                 )
                 raise
+
+            if not _pool_still_ready():
+                return
 
             # Session re-check : once per streaming-loop iteration --
             # this point is both the keepalive tick and "before each yielded
@@ -495,14 +532,16 @@ async def _event_generator(
 
 
 def create_router(
-    pg_pool: asyncpg.Pool,
-    redis_client: Any,  # redis.asyncio.Redis | None, typed Any at erasure boundary; redis is an optional dep
+    pg_pool: asyncpg.Pool | None = None,
+    redis_client: Any = None,  # redis.asyncio.Redis | None, typed Any at erasure boundary; redis is an optional dep
     *,
     schema: str = "taskq",
     auth_dependency: Callable[..., Any] | None = None,
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
     max_sse_connections: int | None = None,
-    resolve_pg_pool: Callable[[Request], asyncpg.Pool] | None = None,
+    resolve_pg_pool: Callable[[Request], asyncpg.Pool | None] | None = None,
+    pool_readiness: Callable[[Request], bool] | None = None,
+    resolve_schema: Callable[[Request], str] | None = None,
     resolve_redis_client: Callable[[Request], Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     include_in_schema: bool = False,
@@ -519,6 +558,8 @@ def create_router(
     ----------
     pg_pool:
         asyncpg connection pool for snapshot reads and poll-state queries.
+        May be ``None`` when *resolve_pg_pool* supplies the live pool per
+        request (the admin router always does); one of the two is required.
     redis_client:
         ``redis.asyncio.Redis`` instance, or ``None`` when Redis is not
         configured.  If ``None``, the SSE endpoint returns HTTP 503.
@@ -550,7 +591,17 @@ def create_router(
         credential rotation - resolves the live one from its own state on
         every request rather than serving from the pool this router was
         constructed with, which that rotation has closed. Each is a
-        FastAPI dependency: it may declare ``request: Request``.
+        FastAPI dependency: it may declare ``request: Request``. A resolver
+        that reports no pool (``None``, or the admin state's
+        ``AdminPoolUnavailableError`` for a closed client) answers the same
+        ``503 postgres_unavailable`` the database outage does.
+    pool_readiness:
+        Optional cheap, synchronous liveness check for an already-started
+        stream. The embedded admin checks its live primary pool so closing its
+        client ends the Redis-backed stream at the next keepalive.
+    resolve_schema:
+        Per-request schema resolver, used by the embedded admin so replacing
+        its bundle also moves these routes onto the replacement's schema.
     session_verifier:
         Optional async re-check for long-lived SSE streams
         : ``Callable[[Request], Awaitable[bool]]`` returning whether the
@@ -625,6 +676,32 @@ def create_router(
     if auth_dependency is not None:
         router_kwargs["dependencies"] = [Depends(auth_dependency)]
 
+    # Checked after the auth gate, so a router that also fails closed on
+    # authentication reports that first: an app left open is the more
+    # serious mistake. One of the two pool sources must exist, but a deferred
+    # wiring is a real shape - the pool arrives per request from the host's
+    # state - so only the absence of both is refused.
+    if pg_pool is None and resolve_pg_pool is None:
+        raise ValueError(
+            "progress create_router: pass pg_pool or resolve_pg_pool; the routes "
+            "have nothing to read without a PostgreSQL pool"
+        )
+
+    class _PoolReadinessRoute(route_class):
+        """Translate pool readiness failures without wrapping FastAPI dependencies."""
+
+        def get_route_handler(self) -> Callable[..., Any]:
+            original_handler = super().get_route_handler()
+
+            async def translate_pool_readiness(request: Request) -> Response:
+                try:
+                    return await original_handler(request)
+                except AdminPoolUnavailableError as exc:
+                    raise _postgres_unavailable() from exc
+
+            return translate_pool_readiness
+
+    router_kwargs["route_class"] = _PoolReadinessRoute
     router = APIRouter(**router_kwargs)
 
     # Session re-check derivation : prefer the explicit parameter, fall
@@ -648,7 +725,6 @@ def create_router(
             ),
         )
 
-    _schema = schema
     _heartbeat_secs = sse_heartbeat_interval.total_seconds()
     # Why the cap: the keepalive tick is the revocation bound  -- the
     # generator re-checks the session once per tick -- so a host-configured
@@ -680,21 +756,46 @@ def create_router(
     # flood that gets filtered out, which is the same as being silent).
     _degraded_mode_logged = False
 
-    def _constructed_pool() -> asyncpg.Pool:
-        return pg_pool
-
     def _constructed_redis() -> Any:
         return redis_client
+
+    def _constructed_pool() -> asyncpg.Pool | None:
+        return pg_pool
+
+    def _constructed_schema() -> str:
+        return schema
 
     _resolve_pool: Callable[..., Any] = (
         resolve_pg_pool if resolve_pg_pool is not None else _constructed_pool
     )
+    _resolve_schema: Callable[..., Any] = (
+        resolve_schema if resolve_schema is not None else _constructed_schema
+    )
 
-    def _get_pool(pool: asyncpg.Pool = Depends(_resolve_pool)) -> BoundedPool:
+    def _get_schema(resolved: str = Depends(_resolve_schema)) -> str:
+        return require_schema(resolved)
+
+    def _get_pool(pool: asyncpg.Pool | None = Depends(_resolve_pool)) -> BoundedPool:
         # Every checkout below is bounded (TASKQ_ADMIN_ACQUIRE_TIMEOUT): a
         # pool with nothing to give answers 503 instead of hanging the
-        # request and every request behind it.
+        # request and every request behind it. A resolver that reports no
+        # pool is the same outage to the caller, so it answers the same 503.
+        if pool is None:
+            raise _postgres_unavailable()
         return BoundedPool(pool, acquire_timeout=_acquire_timeout, role="progress")
+
+    def _stream_pool_readiness(request: Request) -> Callable[[], bool] | None:
+        readiness = pool_readiness
+        if readiness is None:
+            return None
+
+        def _ready() -> bool:
+            try:
+                return readiness(request)
+            except AdminPoolUnavailableError:
+                return False
+
+        return _ready
 
     _get_redis: Callable[..., Any] = (
         resolve_redis_client if resolve_redis_client is not None else _constructed_redis
@@ -702,7 +803,6 @@ def create_router(
     if max_sse_connections is None:
         max_sse_connections = settings.progress_max_sse_connections
     _max_sse = max_sse_connections
-    _progress_sql = _PROGRESS_SQL.format(schema=_schema)
 
     # ----------------------------------------------------------------
     # SSE endpoint
@@ -718,6 +818,7 @@ def create_router(
         last_event_id: int | None = None,
         pg_pool: BoundedPool = Depends(_get_pool),
         redis_client: Any = Depends(_get_redis),
+        schema: str = Depends(_get_schema),
     ) -> Response:
         """Stream progress events for a job via SSE.
 
@@ -776,6 +877,7 @@ def create_router(
                 slot_lease=slot_lease,
                 pg_pool=pg_pool,
                 redis_client=redis_client,
+                schema=schema,
                 session_verifier=session_verifier,
             )
         except BaseException:
@@ -790,10 +892,12 @@ def create_router(
         slot_lease: SlotLease,
         pg_pool: BoundedPool,
         redis_client: Any,
+        schema: str,
         session_verifier: Callable[[Request], Awaitable[bool]] | None,
     ) -> Response:
         resolved_last_event_id = _resolve_last_event_id(request, last_event_id)
-        channel = progress_channel(_schema, job_id)
+        channel = progress_channel(schema, job_id)
+        progress_sql = _PROGRESS_SQL.format(schema=schema)
 
         # ------------------------------------------------------------------
         # Phase 1: subscribe-before-query.
@@ -851,7 +955,7 @@ def create_router(
         # byte is written.
         try:
             async with pg_pool.acquire() as conn:
-                row = await conn.fetchrow(_progress_sql, job_id)
+                row = await conn.fetchrow(progress_sql, job_id)
         except BaseException:
             # Cleanup must not mask the original exception from the PG query.
             await _release_pubsub()
@@ -910,6 +1014,7 @@ def create_router(
                     sse_slot_semaphore=slot_lease,
                     heartbeat_secs=_effective_heartbeat_secs,
                     session_verifier=_session_verifier,
+                    pool_readiness=_stream_pool_readiness(request),
                 ),
                 leases=(slot_lease,),
                 on_close=_release_pubsub,
@@ -937,6 +1042,7 @@ def create_router(
         job_id: UUID,
         request: Request,
         pg_pool: BoundedPool = Depends(_get_pool),
+        schema: str = Depends(_get_schema),
     ) -> Response:
         """Return the current progress state for a job (polling fallback).
 
@@ -955,8 +1061,9 @@ def create_router(
         client's rendered state is current, nothing to download.
         HTTP 404, job not found.
         """
+        progress_sql = _PROGRESS_SQL.format(schema=schema)
         async with pg_pool.acquire() as conn:
-            row = await conn.fetchrow(_progress_sql, job_id)
+            row = await conn.fetchrow(progress_sql, job_id)
 
         if row is None:
             raise HTTPException(status_code=404, detail="job not found")

@@ -123,7 +123,10 @@ _BACKOFF_KINDS = st.sampled_from(["exponential", "linear", "fixed"])
 BackoffKind = Literal["exponential", "linear", "fixed"]
 
 
-@settings(max_examples=200)
+# deadline=None: each example loops compute_backoff ~500 times under a
+# fresh RNG, and the wall-clock per-example budget Hypothesis applies by
+# default flakes on contended CI runners even though the invariants hold.
+@settings(max_examples=200, deadline=None)
 @given(
     kind=_BACKOFF_KINDS,
     base_s=st.floats(min_value=1.0, max_value=3600.0, allow_nan=False, allow_infinity=False),
@@ -172,15 +175,15 @@ def test_backoff_properties(
             assert means[i] <= means[i + 1] + base_s * 0.1
 
 
-# ── Backoff overflow: high attempt counts are capped, not panicking ──────────
+# ── Backoff overflow: high attempt counts are capped, not panicking ─
 
 
 def test_exponential_high_attempt_capped_not_overflow() -> None:
     """Large exponents (2^100) are clamped to effective_cap, not floats that overflow.
 
     Python integer exponentiation is arbitrary-precision; the min(cap_s,...)
-    guard fires before the huge integer reaches timedelta(). This is an
-    explicit regression guard for the backoff-overflow edge case (Focus K).
+    guard fires before the huge integer reaches timedelta(). Regression
+    guard for the backoff-overflow edge case.
     """
     policy = RetryPolicy(
         backoff="exponential",
@@ -192,11 +195,11 @@ def test_exponential_high_attempt_capped_not_overflow() -> None:
     assert result == timedelta(hours=1), f"expected 1h cap, got {result}"
 
 
-# ── B-TG-13: jitter=0.0 special case (raw timedelta returned, not zero) ─────
+# ── jitter=0.0 special case (raw timedelta returned, not zero) ──────
 
 
 def test_jitter_zero_returns_raw_not_zero_exponential() -> None:
-    """B-TG-13: with jitter=0.0, compute_backoff returns the raw delay
+    """With jitter=0.0, compute_backoff returns the raw delay
     (timedelta(seconds=10) for attempt=1, base=10s, exponential), not zero.
 
     The multiplicative-symmetric formula: delay = raw * uniform(1-0, 1+0) = raw*1.0.
@@ -213,7 +216,7 @@ def test_jitter_zero_returns_raw_not_zero_exponential() -> None:
 
 
 def test_jitter_zero_returns_raw_not_zero_linear() -> None:
-    """B-TG-13 linear variant: with jitter=0.0, compute_backoff returns base*attempt."""
+    """Linear variant: with jitter=0.0, compute_backoff returns base*attempt."""
     policy = RetryPolicy(
         backoff="linear",
         base=timedelta(seconds=5),
@@ -225,7 +228,7 @@ def test_jitter_zero_returns_raw_not_zero_linear() -> None:
 
 
 def test_jitter_zero_returns_raw_not_zero_fixed() -> None:
-    """B-TG-13 fixed variant: with jitter=0.0, compute_backoff returns base."""
+    """Fixed variant: with jitter=0.0, compute_backoff returns base."""
     policy = RetryPolicy(
         backoff="fixed",
         base=timedelta(seconds=7),
@@ -246,7 +249,7 @@ def test_jitter_zero_property_never_returns_zero_when_base_positive(
     attempt: int,
     kind: BackoffKind,
 ) -> None:
-    """B-TG-13 property: for all positive base values and jitter=0.0,
+    """For all positive base values and jitter=0.0,
     compute_backoff must return > 0. The result should equal the raw delay
     formula (up to floating-point precision).
     """

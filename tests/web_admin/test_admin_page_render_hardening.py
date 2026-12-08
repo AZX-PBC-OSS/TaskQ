@@ -1,32 +1,30 @@
-"""The re-attack pass over the review-UI fixes (73c8690f).
+"""Hostile-input and exhaustive-coverage pins for the admin pages' render
+contracts - the hardening tier over ``test_admin_page_render_pins.py``,
+pinning the seams its matrix left thin:
 
-The reviewer's own pins left cells unpinned and claims under-proven. This
-module attacks each claim where the original pass stopped:
-
-1. the refresh-transport matrix, EXHAUSTIVE: every served page (the pass
-   pinned 8 pages in "real-time mode" through a monkeypatch that FastAPI's
-   ``Depends`` never reads, so those realtime cells were vacuous; the jobs
-   page, queue detail, and batch detail had no pin in either mode) - each
-   cell pinned to its EXACT transport, forced through the real seam
+1. the refresh-transport matrix, EXHAUSTIVE: every served page (the
+   render pins covered only part of the matrix - some realtime cells
+   were pinned through a monkeypatch that FastAPI's ``Depends`` never
+   reads, so they were vacuous, and the jobs page, queue detail, and
+   batch detail had no pin in either mode) - each cell pinned to its
+   EXACT transport, forced through the real seam
    (``_factory.get_realtime_mode``, the function ``get_realtime_ctx``
    looks up at call time);
-2. inline event handlers: the pass fixed one handler (the rate-limits
-   bucket reset) - a whole-repo render scan finds the others (the job
-   detail page's cancel/retry confirms interpolate ``job.id`` into inline
+2. inline event handlers: the rate-limits bucket reset was the first
+   fixed - a whole-repo render scan finds the others (the job detail
+   page's cancel/retry confirms interpolate ``job.id`` into inline
    ``onclick`` JS strings, the same attribute-entity-decodes-before-JS
-   class the pass itself named);
+   class);
 3. the tojson edges: the ``</script>`` break-out and the entity
-   round-trip, evaluated under Node - and the one config string the pass
-   missed (``window.TASKQ_BASE_PATH`` is still HTML-escaped inside a
-   script context);
+   round-trip, evaluated under Node - and ``window.TASKQ_BASE_PATH``,
+   still HTML-escaped inside a script context;
 4. the cap's uniformity: one LIMIT value across every capped surface, and
    a truncation notice on every capped render that says so;
-5. the offline pin: every page's script graph must be LOCAL (the pass
-   moved Alpine off its CDN and left lucide on unpkg - the air-gapped
-   deployment the Alpine move names renders every icon as an empty
-   ``<i>`` again), and the prefix-deployment walk must cover the
-   URL-bearing attributes ``src``/``href`` alone miss (``action``,
-   ``hx-get``, ``sse-connect``).
+5. the offline pin: every page's script graph must be LOCAL (lucide was
+   still loaded from unpkg, and a CDN script renders every icon as an
+   empty ``<i>`` again on the air-gapped deployment), and the
+   prefix-deployment walk must cover the URL-bearing attributes
+   ``src``/``href`` alone miss (``action``, ``hx-get``, ``sse-connect``).
 """
 
 from __future__ import annotations
@@ -50,7 +48,7 @@ from fastapi.testclient import TestClient
 from taskq.web.admin import create_router, setup_admin_state
 
 from . import StubBackend, StubRecord
-from .test_review_ui_pins import _ClockConn, _ClockPool
+from .test_admin_page_render_pins import _ClockConn, _ClockPool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -273,7 +271,7 @@ def test_no_page_serves_an_inline_event_handler(
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
 
     class _HostileConn(_ClockConn):
-        """fail-closed-exempt: the XSS/hostile-input ATTACK injection: metacharacter rows no honest writer produces"""
+        """fail-closed-exempt: the hostile-input injection: metacharacter rows no honest writer produces"""
 
         async def fetch(self, query: str, *args: object) -> list[StubRecord]:
             if "rate_limit_buckets" in query:
@@ -490,14 +488,14 @@ def test_every_capped_sql_limit_equals_its_constant() -> None:
 def test_every_capped_page_announces_when_the_cap_bites(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every capped page says so when the cap bites (the pass pinned the
-    schedules and held-slots notices only): workers, rate-limit buckets
-    and reservation buckets get the same parametrized pin, plus the
-    under-cap must not cry wolf."""
+    """Every capped page says so when the cap bites (the render pins
+    cover the schedules and held-slots notices only): workers, rate-limit
+    buckets and reservation buckets get the same parametrized pin, plus
+    the under-cap must not cry wolf."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
 
     class _WorkersConn(_ClockConn):
-        """fail-closed-exempt: the hostile-input attack's scripted worker rows"""
+        """fail-closed-exempt: the hostile-input suite's scripted worker rows"""
 
         def __init__(self, n: int) -> None:
             self._n = n
@@ -530,7 +528,7 @@ def test_every_capped_page_announces_when_the_cap_bites(
     )
 
     class _BucketsConn(_ClockConn):
-        """fail-closed-exempt: the hostile-input attack's scripted bucket rows"""
+        """fail-closed-exempt: the hostile-input suite's scripted bucket rows"""
 
         def __init__(self, n: int) -> None:
             self._n = n
@@ -562,7 +560,7 @@ def test_every_capped_page_announces_when_the_cap_bites(
     )
 
     class _ReservationsConn(_ClockConn):
-        """fail-closed-exempt: the hostile-input attack's scripted reservation rows"""
+        """fail-closed-exempt: the hostile-input suite's scripted reservation rows"""
 
         def __init__(self, n: int) -> None:
             self._n = n
@@ -600,8 +598,8 @@ def test_every_page_loads_only_local_scripts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every <script src> on every page must resolve to the served
-    /static dir. The pass moved Alpine off its CDN citing the air-gapped
-    ops deployment and left lucide on unpkg - that same deployment renders
+    /static dir. Alpine was moved off its CDN for the air-gapped ops
+    deployment while lucide stayed on unpkg - that same deployment renders
     every data-lucide icon as an EMPTY <i>, the defect the icon boot was
     supposed to fix."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
@@ -635,10 +633,10 @@ def test_every_page_loads_only_local_scripts(
 def test_prefix_walk_covers_every_url_bearing_attribute(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The pass's prefix walk read only src=/href=. The forms (``action=``),
-    the htmx navigation (``hx-get=``) and the SSE console
-    (``sse-connect=``) carry URLs too - a prefix-blind URL there breaks
-    only when deployed, which is where the pin has to hold."""
+    """A prefix-deployment walk reading only src=/href= misses the forms
+    (``action=``), the htmx navigation (``hx-get=``) and the SSE console
+    (``sse-connect=``), which carry URLs too - a prefix-blind URL there
+    breaks only when deployed, which is where the pin has to hold."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     external_prefix = "/taskq"
     base_path = f"{external_prefix}/admin"
@@ -679,14 +677,14 @@ def test_prefix_walk_covers_every_url_bearing_attribute(
     assert checked > 0, "the walk must have collected URL-bearing attributes"
 
 
-# ── 6. the re-attack's own hardening: the cells the re-attack left unpinned ─
+# ── 6. this suite's own hardening: the cells its earlier pins left unpinned ─
 #
-# Three pins over the re-attack's own fixes, found while attacking them:
-# the base-path literal was pinned for the ampersand prefix only (the
-# ``</script>`` break-out and the empty root-deployment prefix were not),
-# and the vendored lucide file had no integrity pin at all - a silently
-# corrupted vendor is the air-gap failure the move was made to prevent,
-# discovered only when the icons never render.
+# Three pins over the gaps the earlier pins left: the base-path literal
+# was pinned for the ampersand prefix only (the ``</script>`` break-out
+# and the empty root-deployment prefix were not), and the vendored lucide
+# file had no integrity pin at all - a silently corrupted vendor is the
+# air-gap failure the local-only move was made to prevent, discovered
+# only when the icons never render.
 
 _LUCIDE_UNPKG_SHA256 = (
     # The hash of the bytes https://unpkg.com/lucide@0.544.0/dist/umd/lucide.min.js

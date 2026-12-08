@@ -396,6 +396,17 @@ class JobsClient:
         """
         return self._backend
 
+    @property
+    def redis_client(self) -> Any | None:
+        """The live Redis client, or ``None`` when Redis is unconfigured.
+
+        Whichever producer produced it: a caller-supplied client
+        forwarded by :class:`TaskQ`, or the one :meth:`_open_redis`
+        built from ``redis_url``. Read-only view; :meth:`close` drops the
+        reference, and TaskQ closes only the URL-created handle it owns.
+        """
+        return self._redis_client
+
     @contextmanager
     def _translate_schema_errors(self) -> Generator[None, None, None]:
         """Translate a missing-schema asyncpg error into an actionable one.
@@ -489,8 +500,8 @@ class JobsClient:
 
     async def close(self) -> None:
         """Close the Redis client and release resources via the exit stack."""
-        await self._exit_stack.aclose()
         self._redis_client = None
+        await self._exit_stack.aclose()
 
     def invalidate_actor_capacity_cache(self) -> None:
         """Drop the cached ``actor_config.max_pending`` snapshot.
@@ -1055,11 +1066,11 @@ class JobsClient:
             finalizer_row = all_rows[len(items) :][0] if finalizer is not None else None
         else:
             # Caller-owned transaction or no extras: use regular enqueue_batch.
-            # M3: create the batch row before job inserts so the row exists
+            # Create the batch row before job inserts so the row exists
             # when the first terminal write triggers the batch hook (on an
             # autocommit conn, jobs can dispatch and fail before the row
             # exists otherwise). Insert the finalizer first so its returned
-            # row id is known for finalizer_job_id (M4: idempotency collision
+            # row id is known for finalizer_job_id (an idempotency collision
             # may return a different id than finalizer_args.id).
             # The guard spans the finalizer + batch-row + children writes as
             # ONE in-flight unit: they share the caller's transaction, and
@@ -1427,7 +1438,7 @@ class JobsClient:
             # returns (0, None, 0) and the failure is not counted toward
             # failure_policy (see the docstring disclosure above). Insert
             # the finalizer first so its returned row id is known for
-            # finalizer_job_id (M4).
+            # finalizer_job_id.
             # The guard spans the finalizer + every chunk + the batch-row
             # write as ONE in-flight unit: the chunks share the caller's
             # transaction, and the sequential internal calls must not
@@ -1437,7 +1448,7 @@ class JobsClient:
                 finalizer_row = None
                 if finalizer is not None:
                     assert finalizer_args is not None
-                    # The finalizer writes first here (M4), before the chunk
+                    # The finalizer writes first here, before the chunk
                     # loop's first awaited refresh — so this path's strict
                     # verdict needs the refresh spent on it explicitly (free
                     # when warm, the single-refresh-per-TTL budget; a failed
@@ -1467,7 +1478,7 @@ class JobsClient:
                 # NUL guard and the per-actor cap partition from the backend call
                 # , crosses one remapping boundary below (_ITEM_ERROR_REMAPS) and
                 # leaves annotated at stream-global indices, keeping the
-                # index-annotated PayloadValidationError contract (M6) without a
+                # index-annotated PayloadValidationError contract without a
                 # second validation on the happy path.
                 while True:
                     chunk_items = list(islice(stream, chunk_size))

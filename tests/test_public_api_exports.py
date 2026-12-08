@@ -362,6 +362,17 @@ def test_testing_template_export_is_declared_and_resolvable(name: str) -> None:
         assert callable(symbol)
 
 
+def test_client_not_open_error_is_public_in_exceptions_module() -> None:
+    """``ClientNotOpenError`` is exported from ``taskq.exceptions`` as a
+    ``RuntimeError`` subclass without expanding the frozen top-level
+    ``taskq.__all__``."""
+    import taskq.exceptions as exc_mod
+
+    assert "ClientNotOpenError" in exc_mod.__all__
+    assert issubclass(exc_mod.ClientNotOpenError, RuntimeError)
+    assert "ClientNotOpenError" not in taskq.__all__
+
+
 # -- All __all__ entries are importable --
 
 

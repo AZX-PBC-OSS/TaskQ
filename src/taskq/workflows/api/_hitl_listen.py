@@ -2,7 +2,7 @@
 broadcast — one dedicated connection, LISTEN → BACKFILL → TAIL — fanning
 out to N concurrent subscribers.
 
-the ZERO-WINDOW CONSTRUCTION (the #316 mid-stream re-check pattern
+the ZERO-WINDOW CONSTRUCTION (the mid-stream re-check pattern
 generalized to the open): the connection LISTENS first, then the
 backfill snapshot reads the still-``held`` rows. Any hold visible to
 the snapshot either notified before we listened (no notify will ever
@@ -25,7 +25,7 @@ card whose ``hold_id`` the snapshot disowns. This is also the death of
 the STALE events — a dead hold's ``HoldCreated`` still sitting in the
 replayed history or the pre-outage raw queue (the ghost) is dropped by
 the same reconcile: the ghost may cross the stream; its card cannot
-survive the snapshot (P6).
+survive the snapshot.
 
 The fan-out, not a partition (the product
 shape is one backend listener fanning out to N watching users, the
@@ -69,12 +69,12 @@ the guide's HITL section carries the same four):
 ``pg_notify`` is per-database and the schema-per-module estate shares
 one database across many schemas — the listener filters by the
 payload's ``schema`` field, never by channel arithmetic; that payload
-filter IS the isolation between the estate's schemas — P8).
+filter IS the isolation between the estate's schemas).
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Annotated, Literal, cast
 
 import asyncpg
@@ -216,7 +216,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
     typed stream; :meth:`holds` filters to one run; :meth:`frames` is
     the SSE face's keepalive form (yields ``None`` on the keepalive
     tick). every subscriber gets its own queue and its own end sentinel
-    — the fan-out, never a partition (P7)."""
+    — the fan-out, never a partition."""
 
     _log = logger
     _task_name = "taskq-hitl-listener"
@@ -235,6 +235,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
         max_consecutive_failures: int | None = None,
+        resolve_pool: Callable[[], asyncpg.Pool] | None = None,
     ) -> None:
         super().__init__(
             pool,
@@ -244,6 +245,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
             max_consecutive_failures=max_consecutive_failures,
+            resolve_pool=resolve_pool,
         )
         self._backfilled: set[str] = set()
 
@@ -366,7 +368,7 @@ class HitlListener(_BroadcastListener[HoldEvent]):
             return None
         doc = cast("dict[str, object]", parsed)  # pyright: ignore[reportUnknownVariableType]  # Why: the notify payload's jsonb walk — the isinstance guard above is the runtime shape check.
         if doc.get("schema") != self._schema:
-            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter, P8)
+            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter)
         hold_id = doc.get("hold_id")
         run_id = doc.get("run_id") or doc.get("flow_id")
         if not isinstance(hold_id, str) or not isinstance(run_id, str):

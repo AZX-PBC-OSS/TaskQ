@@ -1,8 +1,10 @@
 """SSE endpoint for the admin UI.
 
 Wires PG LISTEN/NOTIFY to SSE so the admin UI receives real-time
-state_change events. Falls back to keepalive-only when no PG pool
-or schema is available. Total concurrent admin SSE connections are
+state_change events. The route fails closed (503 ``postgres_unavailable``)
+when the admin's primary pool is not live, and a running feed ends on the same
+condition; the generators themselves fall back to keepalive-only when handed no
+PG pool or schema. Total concurrent admin SSE connections are
 bounded globally by ``settings.admin_max_sse_connections`` (and
 dedicated PG LISTEN connections are further bounded by pool capacity)
 returning HTTP 503 with ``Retry-After`` when exhausted.
@@ -40,8 +42,18 @@ from taskq.web.admin._factory import (
     get_schema,
     get_session_verifier,
     get_settings,
+    get_stream_pool,
+    has_dedicated_stream_pool,
 )
-from taskq.web.admin._listen import listen_with_reconnect
+
+# Re-exported for the SSE generator tests, which patch this module's binding
+# as their seam; the ``as`` spelling marks it a deliberate re-export.
+from taskq.web.admin._listen import listen_with_reconnect as listen_with_reconnect
+from taskq.web.admin._state import (
+    AdminPoolUnavailableError,
+    admin_pool_ready,
+    resolve_live_schema,
+)
 
 logger = structlog.get_logger("taskq.web.admin.sse")
 
@@ -57,14 +69,59 @@ _SSE_HEADERS: dict[str, str] = {
 }
 
 
+def _admin_readiness(request: Request, *, expected_schema: str | None = None) -> Callable[[], bool]:
+    """Whether the admin's primary pool and schema are still live for a running stream.
+
+    A dedicated ``stream_pool`` isolates LISTEN capacity, not the admin's
+    lifecycle: when the host's ``TaskQ`` client closes, every admin request
+    fails closed, so a stream on the isolated pool must end rather than keep
+    delivering frames a page can no longer fetch. A rebuilt bundle installed
+    with a different schema likewise invalidates open feeds so browsers
+    reconnect cleanly onto the new schema's channel instead of receiving
+    keepalives on a retired one. Delegates to the shared
+    :func:`~taskq.web.admin._state.admin_pool_ready` and
+    :func:`~taskq.web.admin._state.resolve_live_schema` helpers (no query, no
+    checkout).
+    """
+    state = request.app.state
+
+    def _ready() -> bool:
+        if not admin_pool_ready(state):
+            return False
+        return expected_schema is None or resolve_live_schema(state) == expected_schema
+
+    return _ready
+
+
+def _admin_unavailable(
+    admin_ready: Callable[[], bool] | None, *, topic: str, schema: str | None
+) -> bool:
+    """Whether a running stream should end because the admin's pool is gone."""
+    if admin_ready is None or admin_ready():
+        return False
+    logger.warning(
+        "admin-sse-client-unavailable",
+        topic=topic,
+        schema=schema,
+        stream_phase="streaming",
+    )
+    return True
+
+
 async def _sse_generator(
     semaphore: asyncio.Semaphore | SlotLease,
     resolve_pool: Callable[[], asyncpg.Pool | None],
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     topic: str = "",
+    admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream admin state_change events (or keepalives) as SSE strings.
+
+    ``admin_ready`` is the admin's primary-pool liveness check, re-run every
+    loop iteration: a closed ``TaskQ`` client (or an unbound deferred wiring)
+    ends the stream at the next keepalive or event even when the LISTEN
+    transport rides a host-owned ``stream_pool``.
 
     ``session_verifier`` is the request-scoped re-check for post-revocation
     auth : it runs before the first frame and once per loop iteration --
@@ -80,17 +137,35 @@ async def _sse_generator(
         session_verifier,
         logger,
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": schema},
+        timeout_fields={"topic": topic, "schema": schema},
     )
 
     try:
         if not await _session_still_valid():
-            logger.warning("admin-sse-session-revoked", topic=schema, stream_phase="initial")
+            logger.warning(
+                "admin-sse-session-revoked",
+                topic=topic,
+                schema=schema,
+                stream_phase="initial",
+            )
             return
 
         yield 'event: status\ndata: {"status":"awaiting_progress_backend"}\n\n'
 
-        pool = resolve_pool()
+        try:
+            pool = resolve_pool()
+        except AdminPoolUnavailableError as exc:
+            # The headers are already sent: the stream can only end. The
+            # managed response's finalizer releases the permits; an unhandled
+            # exception here would crash the ASGI call instead.
+            logger.warning(
+                "admin-sse-no-pool",
+                topic=topic,
+                schema=schema,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
         use_pg = pool is not None and schema is not None
 
         if use_pg:
@@ -98,9 +173,18 @@ async def _sse_generator(
 
             def _live_pool() -> asyncpg.Pool:
                 # Re-resolved on every LISTEN (re)connect: a credential
-                # rotation replaces the admin pool under a running stream.
+                # rotation replaces the admin pool under a running stream, and
+                # a closed client or rebuilt-bundle schema change ends the feed
+                # before it can attach to the replacement on a retired channel.
+                if admin_ready is not None and not admin_ready():
+                    raise AdminPoolUnavailableError(
+                        "the admin stream's pool or schema is no longer active"
+                    )
                 current = resolve_pool()
-                assert current is not None, "the admin pool was unset under a live SSE stream"
+                if current is None:
+                    raise AdminPoolUnavailableError(
+                        "the admin pool was unset under a live SSE stream"
+                    )
                 return current
 
             feed = listen_with_reconnect(
@@ -113,11 +197,16 @@ async def _sse_generator(
             )
             try:
                 async for payload in feed:
+                    if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                        return
                     # Once per iteration: bounds post-revocation staleness at one
                     # keepalive interval (payload None) and gates every event.
                     if not await _session_still_valid():
                         logger.warning(
-                            "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                            "admin-sse-session-revoked",
+                            topic=topic,
+                            schema=schema,
+                            stream_phase="streaming",
                         )
                         return
                     if payload is None:
@@ -181,15 +270,21 @@ async def _sse_generator(
                     # shield_with_retrieval above.
                     logger.warning(
                         "admin-sse-listen-close-failed",
-                        topic=schema,
+                        topic=topic,
+                        schema=schema,
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
         else:
             while True:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
@@ -210,6 +305,7 @@ async def _holds_generator(
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
     topic: str = "holds",
+    admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream the HITL broadcast as SSE ``hold`` frames — the
     TYPED listener's events (``HoldCreated`` / ``HoldResolved`` /
@@ -234,38 +330,83 @@ async def _holds_generator(
         session_verifier,
         logger,
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": schema},
+        timeout_fields={"topic": topic, "schema": schema},
     )
     try:
         if not await _session_still_valid():
-            logger.warning("admin-sse-session-revoked", topic=schema, stream_phase="initial")
+            logger.warning(
+                "admin-sse-session-revoked",
+                topic=topic,
+                schema=schema,
+                stream_phase="initial",
+            )
             return
-        pool = resolve_pool()
+        try:
+            pool = resolve_pool()
+        except AdminPoolUnavailableError as exc:
+            # The headers are already sent: end the stream instead of crashing
+            # the ASGI call. The managed response's finalizer owns the permits.
+            logger.warning(
+                "admin-sse-no-pool",
+                topic=topic,
+                schema=schema,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            return
         if pool is None or schema is None:
             # The polling-degraded mode: keepalives only (the state feed's
             # own shape — a page that rendered degraded upgrades on
             # reload).
             while True:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
+
+        def _live_pool() -> asyncpg.Pool:
+            # Re-resolved on every LISTEN (re)connect: a rotation replaces
+            # the stream pool under a running holds stream, and a closed client
+            # or rebuilt-bundle schema change ends the feed before it can
+            # attach to the replacement on a retired schema.
+            if admin_ready is not None and not admin_ready():
+                raise AdminPoolUnavailableError(
+                    "the holds stream's pool or schema is no longer active"
+                )
+            current = resolve_pool()
+            if current is None:
+                raise AdminPoolUnavailableError(
+                    "the stream pool was unset under a live holds stream"
+                )
+            return current
+
         listener = HitlListener(
             pool,
             schema=schema,
             keepalive_interval=_KEEPALIVE_INTERVAL,
             max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
+            resolve_pool=_live_pool,
         )
         frames = listener.frames()
         try:
             await listener.start()
             async for frame in frames:
+                if _admin_unavailable(admin_ready, topic=topic, schema=schema):
+                    return
                 if not await _session_still_valid():
                     logger.warning(
-                        "admin-sse-session-revoked", topic=schema, stream_phase="streaming"
+                        "admin-sse-session-revoked",
+                        topic=topic,
+                        schema=schema,
+                        stream_phase="streaming",
                     )
                     return
                 if frame is None:
@@ -306,7 +447,8 @@ async def _holds_generator(
                 except Exception as exc:
                     logger.warning(
                         "admin-sse-holds-close-failed",
-                        topic=schema,
+                        topic=topic,
+                        schema=schema,
                         error_type=type(exc).__name__,
                         error=str(exc),
                     )
@@ -359,6 +501,11 @@ def register(router: APIRouter) -> None:
         _valid_topics = frozenset({"queues", "jobs", "workers", "history", "holds"})
         if topic not in _valid_topics:
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")
+        # The primary pool is authoritative for the whole admin surface: a
+        # dedicated stream_pool isolates LISTEN capacity, not the client
+        # lifecycle. A closed client refuses a new stream before it takes any
+        # permit, exactly as it refuses the pages.
+        get_pg_pool(request)
         # Every permit below is a SlotLease released exactly once: by this
         # handler's except-arm on the exits that never returned a response,
         # or by the managed response's finalizer once ASGI owns it (the
@@ -384,9 +531,10 @@ def register(router: APIRouter) -> None:
             if schema is not None:
                 listen_lease = await acquire_pool_listen_slot(
                     request.app.state,
-                    get_pg_pool(request),
+                    get_stream_pool(request),
                     topic=topic,
                     fail_fast=True,
+                    dedicated=has_dedicated_stream_pool(request),
                 )
                 if listen_lease is not None:
                     leases.append(listen_lease)
@@ -400,21 +548,26 @@ def register(router: APIRouter) -> None:
             )
             if topic == "holds":
                 # the typed listener's events — backfilled at subscribe, then the
-                # live NOTIFYs.
+                # live NOTIFYs. The pool is re-resolved on every LISTEN
+                # (re)connect: a rotation (the primary pool in shared mode, or a
+                # host-swapped dedicated stream pool) replaces it under the
+                # stream.
                 gen = _holds_generator(
                     sse_lease,
-                    lambda: get_pg_pool(request),
+                    lambda: get_stream_pool(request),
                     schema,
                     _session_verifier,
                     topic=topic,
+                    admin_ready=_admin_readiness(request, expected_schema=schema),
                 )
             else:
                 gen = _sse_generator(
                     sse_lease,
-                    lambda: get_pg_pool(request),
+                    lambda: get_stream_pool(request),
                     schema,
                     _session_verifier,
                     topic=topic,
+                    admin_ready=_admin_readiness(request, expected_schema=schema),
                 )
             return ManagedStreamingResponse(
                 content=gen,

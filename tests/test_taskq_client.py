@@ -15,6 +15,7 @@ Test plan IDs map to the spec in the task description:
 """
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -34,7 +35,7 @@ from taskq.backend._sql_templates import render as render_sql
 from taskq.backend.clock import SystemClock
 from taskq.client._handle import JobHandle
 from taskq.client._taskq import JobEvent, _stream_pg, _stream_redis
-from taskq.exceptions import IdempotencyKeyLockTimeoutError
+from taskq.exceptions import ClientNotOpenError, IdempotencyKeyLockTimeoutError
 from taskq.migrate import apply_pending
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
@@ -259,7 +260,7 @@ class TestSchemaResolution:
         self, pg_dsn: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """End to end: a schema-less client enqueues into the env-configured
-        schema its workers migrated - the finding's reproduced divergence
+        schema its workers migrated - the env-schema divergence
         (job in `taskq`, worker listening on the adopter's schema) pinned
         shut at the row level."""
         schema = f"ttc_env_{new_base62()}".lower()
@@ -316,8 +317,81 @@ class _StubPool:
     """Duck-typed pool for the open() seam: its one checkout serves the
     capability probe (see tests/_pg_capability_stub)."""
 
+    def __init__(self) -> None:
+        self.closed = False
+
     def acquire(self, timeout: float | None = None) -> Any:
         return pg_capability_checkout()
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def terminate(self) -> None:
+        self.closed = True
+
+
+class _ClosingPoolCheckout:
+    """An ``acquire()`` context that refuses checkouts once its pool closed."""
+
+    def __init__(self, pool: "_AsyncpgShapedClosingPool") -> None:
+        self._pool = pool
+        self._cm: Any = None
+
+    async def __aenter__(self) -> Any:
+        if self._pool.closed:
+            raise asyncpg.InterfaceError("pool is closed")
+        self._cm = pg_capability_checkout()
+        return await self._cm.__aenter__()
+
+    async def __aexit__(self, *exc: object) -> Any:
+        return await self._cm.__aexit__(*exc)
+
+
+class _AsyncpgShapedClosingPool:
+    """Pool stand-in whose interrupted ``close()`` marks the pool closed."""
+
+    def __init__(self, *, block_on_close: bool = True) -> None:
+        self.block_on_close = block_on_close
+        self.close_entered = asyncio.Event()
+        self.closed = False
+
+    def acquire(self, *, timeout: float | None = None) -> _ClosingPoolCheckout:
+        return _ClosingPoolCheckout(self)
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.close_entered.set()
+        if not self.block_on_close:
+            self.closed = True
+            return
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.closed = True
+            raise
+
+    def terminate(self) -> None:
+        self.closed = True
+
+
+class _CancellableRedisClient:
+    """Redis stand-in whose ``aclose()`` blocks until cancelled."""
+
+    def __init__(self) -> None:
+        self.close_entered = asyncio.Event()
+        self.closed = False
+
+    async def initialize(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        self.close_entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.closed = True
+            raise
 
 
 class TestCloseBounded:
@@ -349,10 +423,117 @@ class TestCloseBounded:
         assert fake_pool.terminated is True
         assert tq._pool is None
 
+    async def test_open_after_cancelled_pool_close_rebuilds_the_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation during owned-pool teardown detaches the pool so a later
+        ``open()`` builds a fresh pool instead of probing a closed one."""
+        import taskq.client._taskq as taskq_mod
+
+        monkeypatch.setattr(taskq_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        built: list[_AsyncpgShapedClosingPool] = []
+
+        async def factory() -> asyncpg.Pool:
+            pool = _AsyncpgShapedClosingPool(block_on_close=True)
+            built.append(pool)
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(pool_factory=factory, schema=_SCHEMA_LABEL)
+        await tq.open()
+        assert len(built) == 1
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(built[0].close_entered.wait(), timeout=5.0)
+        close_task.cancel()
+        await asyncio.gather(close_task, return_exceptions=True)
+
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+
+        await tq.open()
+        try:
+            assert len(built) == 2
+            assert tq.pg_pool is cast(asyncpg.Pool, built[1])
+            assert tq.pg_pool is not cast(asyncpg.Pool, built[0])
+        finally:
+            await tq.close()
+
+    async def test_open_after_cancelled_client_close_rebuilds_cleanly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation while closing the underlying client (Redis exit stack)
+        still leaves ``TaskQ`` coherently closed so a later ``open()`` succeeds
+        instead of raising 'TaskQ is already open'."""
+        import redis.asyncio as redis_async
+
+        import taskq.client._jobs as jobs_mod
+        import taskq.client._taskq as taskq_mod
+
+        monkeypatch.setattr(taskq_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        monkeypatch.setattr(jobs_mod, "CLOSE_TIMEOUT_SECS", 5.0)
+
+        redis_handles: list[_CancellableRedisClient] = []
+
+        def fake_from_url(*args: object, **kwargs: object) -> _CancellableRedisClient:
+            handle = _CancellableRedisClient()
+            redis_handles.append(handle)
+            return handle
+
+        monkeypatch.setattr(redis_async, "from_url", fake_from_url)
+        built: list[_AsyncpgShapedClosingPool] = []
+
+        async def factory() -> asyncpg.Pool:
+            pool = _AsyncpgShapedClosingPool(block_on_close=False)
+            built.append(pool)
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(
+            pool_factory=factory,
+            redis_url="redis://localhost:6379/0",
+            schema=_SCHEMA_LABEL,
+        )
+        await tq.open()
+        assert len(built) == 1
+        assert len(redis_handles) == 1
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(redis_handles[0].close_entered.wait(), timeout=5.0)
+        close_task.cancel()
+        await asyncio.gather(close_task, return_exceptions=True)
+
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+        assert built[0].closed is True
+
+        monkeypatch.setattr(jobs_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+        await tq.open()
+        try:
+            assert len(built) == 2
+            assert len(redis_handles) == 2
+            assert tq.pg_pool is cast(asyncpg.Pool, built[1])
+            assert tq.redis_client is redis_handles[1]
+        finally:
+            await tq.close()
+
 
 # ---------------------------------------------------------------------------
 # TestRedisUrlWiring - redis_url is coerced via settings, never stored raw
 # ---------------------------------------------------------------------------
+
+
+class _UnavailableRedisClient:
+    """Redis stand-in whose eager broker initialization fails."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def initialize(self) -> None:
+        raise ConnectionError("broker down")
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class TestRedisUrlWiring:
@@ -406,6 +587,75 @@ class TestRedisUrlWiring:
         for blank in ("", "   "):
             with pytest.raises(ValueError, match="non-empty"):
                 TaskQ(pool=fake_pool, redis_url=blank)
+
+    async def test_open_redis_failure_releases_owned_pool_and_restores_closed_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A broker failure after pool creation must unwind the partial open.
+
+        The failed client is closed to resource accessors, and its owned pool
+        is released just as it is when the capability probe fails.
+        """
+        import redis.asyncio as redis_async
+
+        redis_client = _UnavailableRedisClient()
+        monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: redis_client)
+        pool = _StubPool()
+
+        async def _pool_factory() -> asyncpg.Pool:
+            return cast(asyncpg.Pool, pool)
+
+        tq = TaskQ(
+            pool_factory=_pool_factory,
+            redis_url="redis://localhost:6379/0",
+            schema=_SCHEMA_LABEL,
+        )
+        with pytest.raises(ConnectionError, match="broker down"):
+            await tq.open()
+
+        assert redis_client.closed
+        assert pool.closed
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+
+
+# ---------------------------------------------------------------------------
+# TestLiveResourceAccessors - schema / pg_pool / redis_client against real PG+Redis
+# ---------------------------------------------------------------------------
+
+
+class TestLiveResourceAccessors:
+    """TaskQ's read-only live accessors against real PostgreSQL and Redis."""
+
+    async def test_pg_pool_returns_the_live_pool_and_is_lifecycle_guarded(
+        self, pg_dsn: str
+    ) -> None:
+        tq = TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL)
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+        await tq.open()
+        try:
+            assert isinstance(tq.pg_pool, asyncpg.Pool)
+        finally:
+            await tq.close()
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.pg_pool
+
+    async def test_redis_client_returns_the_url_opened_live_client(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """With redis_url configured, the accessor serves the client
+        _open_redis() built - the same handle the JobsClient holds, and
+        one that reaches the broker."""
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            redis_client = tq.redis_client
+            assert redis_client is not None
+            # One Redis handle, no copy: the same object the open JobsClient holds.
+            assert tq._client is not None  # pyright: ignore[reportPrivateUsage]  # Why: proves the accessor delegates to the live client rather than a TaskQ-side copy.
+            assert redis_client is tq._client.redis_client  # pyright: ignore[reportPrivateUsage]  # Why: same.
+            assert await redis_client.ping() is True
 
 
 # ---------------------------------------------------------------------------
@@ -848,6 +1098,68 @@ class TestStream:
         with pytest.raises(RuntimeError, match=r"tq\.open"):
             async for _ in tq.stream(new_job_id()):
                 pass
+
+    async def test_stream_uses_redis_transport_when_configured_via_redis_url(
+        self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A client opened with ``redis_url=`` selects the Redis pub/sub
+        transport in ``stream()``, matching caller-supplied ``redis_client=``."""
+        import taskq.client._taskq as taskq_mod
+
+        class _TransportSelectedError(Exception):
+            pass
+
+        def _recorder(name: str) -> Any:
+            def _f(*_args: object, **_kwargs: object) -> Any:
+                raise _TransportSelectedError(name)
+
+            return _f
+
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            assert tq.redis_client is not None
+            monkeypatch.setattr(taskq_mod, "_stream_pg", _recorder("pg"))
+            monkeypatch.setattr(taskq_mod, "_stream_redis", _recorder("redis"))
+            handle = await tq.enqueue(_test_actor, _Payload(value=41))
+            selected: str | None = None
+            async with contextlib.aclosing(tq.stream(handle.job_id)) as gen:  # type: ignore[type-var]  # Why: stream() is an async generator annotated as AsyncIterator[JobEvent] on the public surface.
+                await anext(gen)
+                try:
+                    await anext(gen)
+                except _TransportSelectedError as exc:
+                    selected = str(exc.args[0])
+
+        assert selected == "redis"
+
+    async def test_watch_reclaims_uses_poll_transport_when_configured_via_redis_url(
+        self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A client opened with ``redis_url=`` selects the poll transport in
+        ``watch_reclaims()``, matching caller-supplied ``redis_client=``."""
+        import taskq.client._taskq as taskq_mod
+
+        class _TransportSelectedError(Exception):
+            pass
+
+        def _recorder(name: str) -> Any:
+            def _f(*_args: object, **_kwargs: object) -> Any:
+                raise _TransportSelectedError(name)
+
+            return _f
+
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            assert tq.redis_client is not None
+            monkeypatch.setattr(taskq_mod, "_watch_reclaims_pg", _recorder("pg"))
+            monkeypatch.setattr(taskq_mod, "_watch_reclaims_poll", _recorder("poll"))
+            selected: str | None = None
+            async with contextlib.aclosing(tq.watch_reclaims()) as gen:  # type: ignore[type-var]  # Why: watch_reclaims() is an async generator annotated as AsyncIterator[EventRow] on the public surface.
+                try:
+                    await anext(gen)
+                except _TransportSelectedError as exc:
+                    selected = str(exc.args[0])
+
+        assert selected == "poll"
 
 
 # ---------------------------------------------------------------------------

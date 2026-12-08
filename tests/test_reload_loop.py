@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import structlog.testing
 
-from taskq._reaper import cancel_and_reap_tasks
+from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
 from taskq._reload_loop import run_reload_schedule
 from taskq.auth import PgCredential, ReloadSchedule, make_pg_pool_factory
 from taskq.testing.clock import FakeClock
@@ -267,3 +267,53 @@ async def test_cancel_and_reap_tasks_preserves_the_callers_own_cancellation() ->
 
     assert first.cancelled() and first.done(), "the first waiter was orphaned mid-reap"
     assert second.cancelled() and second.done(), "the own cancellation skipped the second reap"
+
+
+async def test_reap_cancelled_child_distinguishes_stale_and_fresh_caller_cancellation() -> None:
+    """A pre-existing ``cancelling() > 0`` count on the caller does not
+    misclassify the child's cancellation, while a fresh cancellation arriving
+    mid-reap still propagates."""
+    import contextlib
+
+    async def caller_with_stale_count() -> None:
+        me = asyncio.current_task()
+        assert me is not None
+        me.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        assert me.cancelling() == 1
+
+        child = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        child.cancel()
+        await reap_cancelled_child(child)
+        assert child.cancelled() and child.done()
+
+    await asyncio.create_task(caller_with_stale_count())
+
+    reap_target: asyncio.Task[None] | None = None
+
+    async def child_that_cancels_caller() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            assert reap_target is not None
+            reap_target.cancel()
+            raise
+
+    async def caller_cancelled_again_mid_reap() -> None:
+        me = asyncio.current_task()
+        assert me is not None
+        me.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        assert me.cancelling() == 1
+
+        child = asyncio.create_task(child_that_cancels_caller())
+        await asyncio.sleep(0)
+        child.cancel()
+        await reap_cancelled_child(child)
+
+    reap_target = asyncio.create_task(caller_cancelled_again_mid_reap())
+    with pytest.raises(asyncio.CancelledError):
+        await reap_target

@@ -34,6 +34,7 @@ __all__ = [
     "AuthBundle",
     "IdentityClaims",
     "SessionManager",
+    "ascii_tokens_match",
     "create_auth_dependency",
     "create_session_verifier",
     "current_sso_logout_token",
@@ -82,6 +83,23 @@ def logout_csrf_token(session_secret: str, session_cookie: str) -> str:
     ).hexdigest()
 
 
+def ascii_tokens_match(presented: object, expected: str) -> bool:
+    """Constant-time compare a caller-supplied ASCII token against *expected*.
+
+    ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII ``str`` inputs;
+    rejecting non-ASCII or empty values up front turns malformed caller input
+    into a clean mismatch instead of an unhandled server error.
+    """
+    return (
+        isinstance(presented, str)
+        and bool(presented)
+        and bool(expected)
+        and presented.isascii()
+        and expected.isascii()
+        and compare_digest(presented, expected)
+    )
+
+
 async def require_logout_csrf(request: Request, session_manager: "SessionManager") -> None:
     """Gate a POST on a live session and its matching logout CSRF token.
 
@@ -99,7 +117,7 @@ async def require_logout_csrf(request: Request, session_manager: "SessionManager
     form = await request.form()
     submitted = form.get("csrf_token")
     expected = logout_csrf_token(session_manager.secret, cookie)
-    if not isinstance(submitted, str) or not compare_digest(submitted, expected):
+    if not ascii_tokens_match(submitted, expected):
         raise HTTPException(
             status_code=403,
             detail="logout CSRF token missing or mismatched — the page's token "

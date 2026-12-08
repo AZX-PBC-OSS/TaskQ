@@ -389,8 +389,18 @@ class _BroadcastListener[EventT]:
         backoff_max: float = 30.0,
         acquire_timeout: float = 5.0,
         max_consecutive_failures: int | None = None,
+        resolve_pool: Callable[[], asyncpg.Pool] | None = None,
     ) -> None:
         self._pool = pool
+        # Re-resolved on every (re)connect: a credential rotation (or a host
+        # swapping the dedicated stream pool) replaces the pool under a live
+        # stream, and a reconnect must not retry the replaced one. The
+        # explicit callable, never a ``callable(pool)`` sniff: a pool is not
+        # obliged to be callable and a callable double must not be mistaken
+        # for a resolver.
+        self._resolve_pool: Callable[[], asyncpg.Pool] = (
+            resolve_pool if resolve_pool is not None else lambda: self._pool
+        )
         self._schema = schema
         self._keepalive = keepalive_interval
         self._backoff_initial = backoff_initial
@@ -522,7 +532,7 @@ class _BroadcastListener[EventT]:
     async def _pump_loop(self) -> None:
         try:
             async for item in pump(
-                lambda: self._pool,
+                self._resolve_pool,
                 self._channels(),
                 on_connect=self._backfill,
                 keepalive=self._keepalive,

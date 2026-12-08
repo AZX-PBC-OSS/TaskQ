@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from html import escape
 from typing import Annotated, Any
 
 import asyncpg
@@ -35,6 +36,7 @@ from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq import TaskQ
 from taskq._fire_policy import ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
 from taskq.dlq import DeadLetterEntry
@@ -43,14 +45,23 @@ from taskq.web.admin import (
     AdminBundle,
     create_router,
     get_base_path,
+    get_csrf_token,
     get_pg_pool,
     get_redis_client,
     get_schema,
     get_settings,
+    get_stream_pool,
     get_templates,
     setup_admin_state,
+    validate_csrf,
 )
-from taskq.web.admin._factory import get_actor_fire_policies  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract.
+from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract and the backend dependency.
+    get_actor_fire_policies,
+    get_backend,
+)
+from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
+    AdminPoolUnavailableError,
+)
 from taskq.web.progress import create_router as create_progress_router
 
 from . import StubBackend, _StubPool
@@ -315,7 +326,12 @@ def _ledger_entries_backend(entered_at: datetime) -> StubBackend:
 
 
 class _RedisProbe:
-    """Redis-client double whose verdict (and ping count) the test owns."""
+    """Redis-client double whose verdict (and ping count) the test owns.
+
+    Speaks the two lifecycle calls a TaskQ client makes on a caller-supplied
+    or URL-opened handle: nothing for a probe-only use, ``initialize()`` at
+    open and ``aclose()`` at teardown.
+    """
 
     def __init__(self, *, reachable: bool) -> None:
         self._reachable = reachable
@@ -326,6 +342,13 @@ class _RedisProbe:
         if not self._reachable:
             raise ConnectionError("redis unreachable")
         return True
+
+    async def initialize(self) -> _RedisProbe:
+        """The eager first round trip ``JobsClient._open_redis()`` performs."""
+        return self
+
+    async def aclose(self) -> None:
+        """Teardown hook ``close_redis_bounded`` calls."""
 
 
 async def _read(client: httpx.AsyncClient, url: str) -> str:
@@ -414,6 +437,770 @@ async def test_legacy_manual_wiring_keeps_each_app_redis_verdict(
         "each app caches its own verdict: one probe per app per TTL, and no "
         "app's failing client decides the other's mode"
     )
+
+
+# ── Deferred and TaskQ-client wiring ────────────────────────────────────
+#
+# A host may build the admin router before its lifespan opens anything and
+# bind the live resources at setup_admin_state, or hand the router a TaskQ
+# client whose pool, backend, and Redis client rotate underneath it. These
+# tests drive the served pages, so resolution is proven where it is used, and
+# a closed client must fail closed exactly like a dead database.
+
+
+def _request_for(app: FastAPI) -> Request:
+    """A request bound to *app*, so a dependency resolves the app's own state."""
+    return Request(scope={"type": "http", "app": app})
+
+
+def _deferred_bundle(**router_kwargs: Any) -> AdminBundle:
+    """The router a host builds before its lifespan opens anything."""
+    return create_router(base_path="/admin", **router_kwargs)
+
+
+def test_deferred_raw_wiring_binds_the_live_resources_at_readiness(
+    stub_pool: _StubPool,
+) -> None:
+    """``create_router()`` with no pool succeeds before the lifespan; the
+    pool, backend, and Redis client are bound in ``setup_admin_state`` and the
+    pages read through them."""
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    assert bundle.pg_pool is None, "construction must not invent a pool"
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app.include_router(bundle.router, prefix="/admin")
+
+    assert app.state.taskq_client is None
+    assert app.state.taskq_pg_pool is stub_pool
+    assert app.state.taskq_stream_pool is None
+    assert app.state.taskq_backend is None
+    assert app.state.taskq_redis_client is None
+    response = TestClient(app).get("/admin/queues")
+    assert response.status_code == 200, response.text[:200]
+
+
+def test_setup_publishes_a_dedicated_stream_pool_and_normalizes_the_primary(
+    stub_pool: _StubPool,
+) -> None:
+    """A dedicated ``stream_pool`` reaches ``app.state.taskq_stream_pool`` (the
+    LISTEN consumers' normalized input); passing the live primary pool itself
+    is shared mode and publishes ``None``."""
+    dedicated = _StubPool()
+    app = FastAPI()
+    bundle = _deferred_bundle()
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+    assert app.state.taskq_stream_pool is dedicated
+    assert bundle.stream_pool is dedicated
+
+    shared_app = FastAPI()
+    shared_bundle = _deferred_bundle()
+    setup_admin_state(shared_app, shared_bundle, pg_pool=stub_pool, stream_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # same object: shared mode
+    assert shared_app.state.taskq_stream_pool is None
+    assert shared_bundle.stream_pool is None
+
+
+def test_repeated_setup_retains_the_bound_stream_pool_and_refuses_a_different_one(
+    stub_pool: _StubPool,
+) -> None:
+    """The stream pool is a persisted binding like the primary pool: a repeated
+    no-argument setup keeps serving it, and rebinding the bundle to a different
+    one is refused (the LISTEN streams would be split between two pools)."""
+    dedicated = _StubPool()
+    app = FastAPI()
+    bundle = _deferred_bundle()
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    setup_admin_state(app, bundle)
+    assert app.state.taskq_stream_pool is dedicated
+
+    with pytest.raises(ValueError, match="already bound to a stream pool"):
+        setup_admin_state(app, bundle, stream_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_repeated_setup_retains_the_bound_resources(stub_pool: _StubPool) -> None:
+    """A second ``setup_admin_state(app, bundle)`` with no arguments keeps
+    serving every resource binding the first call persisted on the bundle."""
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    backend = StubBackend()
+    redis_client = object()
+    setup_admin_state(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        app,
+        bundle,
+        pg_pool=stub_pool,
+        backend=backend,
+        redis_client=redis_client,
+    )
+    setup_admin_state(app, bundle)
+
+    assert app.state.taskq_pg_pool is stub_pool
+    assert app.state.taskq_backend is backend
+    assert app.state.taskq_redis_client is redis_client
+    assert bundle.pg_pool is stub_pool
+    assert bundle.backend is backend
+    assert bundle.redis_client is redis_client
+
+
+async def test_repeated_setup_preserves_live_swapped_resources_on_app_state() -> None:
+    """A host that rotates ``app.state.taskq_pg_pool`` (or swaps
+    ``taskq_stream_pool``, ``taskq_redis_client``, or ``taskq_backend``) and
+    later re-runs ``setup_admin_state(app, bundle)`` keeps serving the live
+    replacement handles rather than restoring retired handles cached on the
+    bundle."""
+    retired_pool = _ClosableStubPool(progress_seq=1)
+    rotated_pool = _ClosableStubPool(progress_seq=2)
+    initial_stream = _StubPool()
+    rotated_stream = _StubPool()
+    initial_backend = StubBackend()
+    rotated_backend = StubBackend()
+    initial_redis = _RedisProbe(reachable=False)
+    rotated_redis = _RedisProbe(reachable=True)
+
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    setup_admin_state(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+        app,
+        bundle,
+        pg_pool=retired_pool,
+        stream_pool=initial_stream,
+        backend=initial_backend,
+        redis_client=initial_redis,
+    )
+    app.include_router(bundle.router, prefix="/admin")
+
+    # Simulate live rotation directly on app.state followed by retiring the old pool.
+    app.state.taskq_pg_pool = rotated_pool
+    app.state.taskq_stream_pool = rotated_stream
+    app.state.taskq_backend = rotated_backend
+    app.state.taskq_redis_client = rotated_redis
+    await retired_pool.close()
+
+    # Re-running setup_admin_state for the active bundle with no replacement args
+    # must adopt the live swapped resources instead of restoring retired_pool.
+    setup_admin_state(app, bundle)
+
+    assert app.state.taskq_pg_pool is rotated_pool
+    assert app.state.taskq_stream_pool is rotated_stream
+    assert app.state.taskq_backend is rotated_backend
+    assert app.state.taskq_redis_client is rotated_redis
+    assert bundle.pg_pool is rotated_pool
+    assert bundle.stream_pool is rotated_stream
+    assert bundle.backend is rotated_backend
+    assert bundle.redis_client is rotated_redis
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        page = await client.get("/admin/queues")
+        assert page.status_code == 200, page.text[:200]
+        assert "real-time mode" in page.text
+        progress = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+        assert progress.status_code == 200
+        assert progress.json()["progress_seq"] == 2
+
+
+@pytest.mark.parametrize("supplied", ["pg_pool", "client"], ids=["pool", "client"])
+async def test_rebinding_a_bound_bundle_to_another_resource_is_refused(
+    supplied: str, stub_pool: _StubPool
+) -> None:
+    """A bundle already bound to a pool (or a client) cannot be rebound to a
+    different one: the router would be split between two live resources.
+    Repeating the same object is the supported no-op."""
+    app = FastAPI()
+    if supplied == "pg_pool":
+        bundle = _deferred_bundle(pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        setup_admin_state(app, bundle)
+        setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # same object: allowed
+        with pytest.raises(ValueError, match="already bound to a PostgreSQL pool"):
+            setup_admin_state(app, bundle, pg_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        return
+
+    tq = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    other = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: as above.
+    await tq.open()
+    await other.open()
+    try:
+        bundle = _deferred_bundle(client=tq)
+        setup_admin_state(app, bundle)
+        setup_admin_state(app, bundle, client=tq)
+        with pytest.raises(ValueError, match="already serves from a TaskQ client"):
+            setup_admin_state(app, bundle, client=other)
+    finally:
+        await tq.close()
+        await other.close()
+
+
+def test_setup_without_any_pool_fails_fast() -> None:
+    """A deferred client-less bundle whose readiness call binds no pool stops
+    the host at startup instead of serving pages with nothing to read."""
+    app = FastAPI()
+    with pytest.raises(RuntimeError, match="no PostgreSQL pool"):
+        setup_admin_state(app, _deferred_bundle())
+
+
+def test_setup_refuses_an_unopened_client() -> None:
+    """The readiness boundary is where an unopened client must surface: the
+    pages would otherwise fail on the first request instead of at startup."""
+    app = FastAPI()
+    bundle = _deferred_bundle(client=TaskQ(pool=_StubPool(), schema="taskq"))  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    with pytest.raises(RuntimeError, match="not open"):
+        setup_admin_state(app, bundle)
+
+
+@pytest.mark.parametrize(
+    ("resource", "value"),
+    [
+        pytest.param("pg_pool", _StubPool(), id="pool"),
+        pytest.param("backend", StubBackend(), id="backend"),
+        pytest.param("redis_client", object(), id="redis-client"),
+    ],
+)
+def test_setup_refuses_a_client_alongside_resources_it_owns(resource: str, value: Any) -> None:
+    """A client carries its own pool, backend, and Redis client: supplying any
+    of them at readiness would leave two live resources competing."""
+    app = FastAPI()
+    bundle = _deferred_bundle(client=TaskQ(pool=_StubPool(), schema="taskq"))  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    with pytest.raises(ValueError, match=f"client= supplies its own {resource}"):
+        setup_admin_state(app, bundle, **{resource: value})
+
+
+def test_setup_refuses_a_client_on_another_schema(stub_pool: _StubPool) -> None:
+    """The bundle's SQL and state schema are fixed at construction, so a
+    client that reads another schema is refused at readiness."""
+    app = FastAPI()
+    bundle = _deferred_bundle()  # schema "taskq"
+    tq = TaskQ(pool=_StubPool(), schema="other_schema")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    with pytest.raises(ValueError, match="does not match this bundle's schema"):
+        setup_admin_state(app, bundle, client=tq)
+
+
+class _ClosableStubPool(_StubPool):
+    """A render-capable pool that refuses checkouts after its owner closes it."""
+
+    def __init__(self, *, progress_seq: int) -> None:
+        super().__init__()
+        self.closed = False
+        self.scripts["SELECT progress_state, progress_seq, status"] = [
+            {
+                "progress_state": {"step": progress_seq},
+                "progress_seq": progress_seq,
+                "status": "running",
+            }
+        ]
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        if self.closed:
+            raise RuntimeError("pool is closed")
+        return super().acquire(timeout=timeout)
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def terminate(self) -> None:
+        self.closed = True
+
+
+async def test_client_wiring_follows_pool_rotation_across_admin_and_progress() -> None:
+    """An already-mounted client-wired router resolves the replacement pool
+    after ``reload_credentials()`` instead of retaining the closed original."""
+    pools = [_ClosableStubPool(progress_seq=1), _ClosableStubPool(progress_seq=2)]
+    built: list[_ClosableStubPool] = []
+
+    async def pool_factory() -> _ClosableStubPool:
+        pool = pools[len(built)]
+        built.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq")
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = _deferred_bundle(client=tq)
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (await client.get("/admin/queues")).status_code == 200
+            first = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+            assert first.status_code == 200
+            assert first.json()["progress_seq"] == 1
+
+            await tq.reload_credentials()
+
+            assert pools[0].closed
+            assert get_pg_pool(_request_for(app)) is pools[1]
+            assert (await client.get("/admin/queues")).status_code == 200
+            rotated = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+            assert rotated.status_code == 200
+            assert rotated.json()["progress_seq"] == 2
+    finally:
+        await tq.close()
+
+
+async def test_client_wiring_serves_from_the_live_client_resources() -> None:
+    """``client=`` writes the client and clears the raw resource keys; the
+    page dependencies and the rendered mode badge read the client's own pool
+    and Redis handle on every request."""
+    redis_probe = _RedisProbe(reachable=True)
+    tq = TaskQ(pool=_StubPool(), schema="taskq", redis_client=redis_probe)  # type: ignore[arg-type]  # Why: caller-owned resources at construction, the established convention.
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = _deferred_bundle(client=tq)
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+
+        assert app.state.taskq_client is tq
+        assert app.state.taskq_pg_pool is None
+        assert app.state.taskq_backend is None
+        assert app.state.taskq_redis_client is None
+        assert get_pg_pool(_request_for(app)) is tq.pg_pool
+        assert get_backend(_request_for(app)) is tq.backend
+        assert get_redis_client(_request_for(app)) is redis_probe
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/admin/queues")
+        assert response.status_code == 200, response.text[:200]
+        assert "real-time mode" in response.text, (
+            "the client's Redis handle must reach the rendered mode badge"
+        )
+        assert redis_probe.ping_calls >= 1
+    finally:
+        await tq.close()
+
+
+async def test_client_wiring_publishes_a_dedicated_stream_pool_and_normalizes_the_clients_pool() -> (
+    None
+):
+    """With ``client=``, a separate ``stream_pool`` is published for the LISTEN
+    transport while the primary pool stays the client's; naming the client's own
+    pool as the stream pool is shared mode and publishes ``None``."""
+    tq = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    await tq.open()
+    try:
+        dedicated = _StubPool()
+        dedicated_app = FastAPI()
+        dedicated_bundle = _deferred_bundle(client=tq)
+        setup_admin_state(dedicated_app, dedicated_bundle, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        assert dedicated_app.state.taskq_stream_pool is dedicated
+        assert get_stream_pool(_request_for(dedicated_app)) is dedicated
+
+        shared_app = FastAPI()
+        shared_bundle = _deferred_bundle(client=tq)
+        setup_admin_state(shared_app, shared_bundle, stream_pool=tq.pg_pool)
+        assert shared_app.state.taskq_stream_pool is None, (
+            "the client's own pool is not a second pool: the streams share it"
+        )
+        assert get_stream_pool(_request_for(shared_app)) is tq.pg_pool
+    finally:
+        await tq.close()
+
+
+async def test_client_wiring_serves_redis_opened_from_the_clients_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``redis_url``-opened client is as live a handle as a caller-supplied
+    one: the badge reads real-time mode from it."""
+    import redis.asyncio as redis_async
+
+    redis_probe = _RedisProbe(reachable=True)
+    monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: redis_probe)
+    tq = TaskQ(pool=_StubPool(), schema="taskq", redis_url="redis://localhost:6379/0")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = _deferred_bundle(client=tq)
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/admin/queues")
+        assert response.status_code == 200, response.text[:200]
+        assert "real-time mode" in response.text
+    finally:
+        await tq.close()
+
+
+async def test_closed_client_fails_closed_across_the_admin_surfaces(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Closing the client is the same outage to a caller as a dead database:
+    every admin and nested-progress route answers ``503`` with
+    ``postgres_unavailable`` (branded page ``Retry-After: 5``, machine
+    envelope ``Retry-After: 2``) and the dependencies refuse - never a stale
+    pool, and never a 500."""
+    tq = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    await tq.open()
+    app = FastAPI()
+    bundle = _deferred_bundle(client=tq)
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    await tq.close()
+
+    for dependency in (get_pg_pool, get_backend, get_redis_client):
+        with pytest.raises(AdminPoolUnavailableError):
+            dependency(_request_for(app))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        page = await client.get("/admin/queues", headers={"Accept": "text/html"})
+        assert page.status_code == 503, page.text[:200]
+        assert "unreachable" in page.text
+        assert page.headers["retry-after"] == "5"
+
+        envelope = await client.get("/admin/jobs/count")
+        assert envelope.status_code == 503
+        assert envelope.json() == {"detail": "postgres_unavailable"}
+        assert envelope.headers["retry-after"] == "2"
+
+        for path in (
+            f"/admin/jobs/api/job/{new_uuid()}/state",
+            f"/admin/jobs/api/job/{new_uuid()}/progress/stream",
+        ):
+            progress = await client.get(path)
+            assert progress.status_code == 503
+            assert progress.json() == {"detail": "postgres_unavailable"}
+            assert progress.headers["retry-after"] == "2"
+
+    assert _admin_outage_logs(structlog_capture), (
+        "a closed client must leave the operator the same outage trace a dead database does"
+    )
+
+
+def test_namespaced_wiring_never_falls_back_to_legacy_resources() -> None:
+    """A TaskQ namespace marker makes its lifecycle authoritative.
+
+    Legacy resources are a compatibility path for bare apps, not a fallback
+    that can silently pair deferred TaskQ wiring with another database.
+    """
+    app = FastAPI()
+    app.state.taskq_client = None
+    app.state.pg_pool = object()
+    app.state.backend = object()
+    app.state.redis_client = object()
+
+    with pytest.raises(AdminPoolUnavailableError):
+        get_pg_pool(_request_for(app))
+    assert get_backend(_request_for(app)) is None
+    assert get_redis_client(_request_for(app)) is None
+
+
+def test_a_client_failure_that_is_not_its_lifecycle_state_propagates() -> None:
+    """Only the client's not-open lifecycle error is the outage: an unrelated
+    RuntimeError raised around it is a bug and must not be dressed as a 503."""
+
+    class _FailingClient:
+        schema = "taskq"
+
+        @property
+        def pg_pool(self) -> Any:
+            raise RuntimeError("a host bug, not a lifecycle state")
+
+    app = FastAPI()
+    app.state.taskq_client = _FailingClient()
+    app.state.taskq_pg_pool = None
+
+    with pytest.raises(RuntimeError) as raised:
+        get_pg_pool(_request_for(app))
+    assert not isinstance(raised.value, AdminPoolUnavailableError)
+
+
+async def test_switching_bundle_modes_clears_the_opposite_state_keys() -> None:
+    """Installing a rebuilt bundle in the other wiring mode replaces the state
+    completely: no key from the previous mode survives to be read by a route."""
+    tq = TaskQ(pool=_StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    await tq.open()
+    try:
+        app = FastAPI()
+        raw_backend = StubBackend()
+        raw_redis = object()
+        raw_bundle = _deferred_bundle(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            pg_pool=_StubPool(),
+            schema="taskq",
+            backend=raw_backend,
+            redis_client=raw_redis,
+        )
+        setup_admin_state(app, raw_bundle)
+        assert app.state.taskq_client is None
+        assert app.state.taskq_pg_pool is raw_bundle.pg_pool
+        assert app.state.taskq_backend is raw_backend
+        assert app.state.taskq_redis_client is raw_redis
+
+        setup_admin_state(app, _deferred_bundle(client=tq))
+        assert app.state.taskq_client is tq
+        assert app.state.taskq_pg_pool is None
+        assert app.state.taskq_backend is None
+        assert app.state.taskq_redis_client is None
+
+        rebuilt_backend = StubBackend()
+        rebuilt_redis = object()
+        rebuilt_raw = _deferred_bundle(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            pg_pool=_StubPool(),
+            schema="other_schema",
+            backend=rebuilt_backend,
+            redis_client=rebuilt_redis,
+        )
+        setup_admin_state(app, rebuilt_raw)
+        assert app.state.taskq_client is None
+        assert app.state.taskq_pg_pool is rebuilt_raw.pg_pool
+        assert app.state.taskq_backend is rebuilt_backend
+        assert app.state.taskq_redis_client is rebuilt_redis
+        assert app.state.taskq_schema == "other_schema"
+    finally:
+        await tq.close()
+
+
+async def test_rebuilt_bundle_schema_reaches_nested_progress_reads() -> None:
+    """Replacing a mounted bundle must move nested progress onto its schema.
+
+    The routes stay registered while ``setup_admin_state`` replaces their live
+    wiring; reading the replacement pool through the retired schema would split
+    the progress endpoint from every other admin read.
+    """
+
+    def pool_answering(schema: str, progress_seq: int) -> _StubPool:
+        return _StubPool(
+            scripts={
+                f'SELECT progress_state, progress_seq, status FROM "{schema}".jobs': [  # noqa: S608  # Why: fixture SQL keyed by the test's fixed schema labels; no external input.
+                    {
+                        "progress_state": {},
+                        "progress_seq": progress_seq,
+                        "status": "running",
+                    }
+                ]
+            }
+        )
+
+    app = FastAPI()
+    original = _deferred_bundle(pg_pool=pool_answering("taskq", 1))
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+
+    replacement_pool = pool_answering("other_schema", 2)
+    replacement_pool.scripts['SELECT progress_state, progress_seq, status FROM "taskq".jobs'] = [
+        {"progress_state": {}, "progress_seq": 1, "status": "running"}
+    ]
+    replacement = _deferred_bundle(pg_pool=replacement_pool, schema="other_schema")
+    setup_admin_state(app, replacement)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+
+    assert response.status_code == 200
+    assert response.json()["progress_seq"] == 2
+
+
+# ── Custom CSRF-protected host routes ─────────────────────────────────
+# A host adds its own form routes to the embedded admin by registering them
+# on ``bundle.router`` before ``app.include_router(...)``: every route on the
+# admin router is served through the admin's CSRF route class, so the first
+# GET mints the synchronizer token and its HttpOnly cookie, and the host's
+# POST validates the pair with the public ``validate_csrf`` dependency. The
+# CSRF check is protection only: it is independent of authentication and of
+# ``TASKQ_ADMIN_ACTIONS_ENABLED`` (a host route's policy is the host's own).
+
+
+_CSRF_COOKIE_NAME = "taskq_csrf_token"
+
+# The host auth gate's own refusal status, distinct from the CSRF 403 so a
+# test can tell which boundary answered.
+_HOST_AUTH_STATUS = 401
+
+
+def _custom_csrf_form_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """A host app whose admin mount carries a custom GET→POST form route.
+
+    Builds the bundle the deferred way (no pool yet), registers the custom
+    routes on ``bundle.router`` before the include, and mounts at ``/admin``.
+    The bundle also carries the host's own auth gate (a header check
+    answering 401), so the tests can prove the auth boundary and the CSRF
+    boundary refuse independently of each other on routes registered after
+    ``create_router``.
+    """
+    # The custom POST must succeed with actions disabled: its policy is the
+    # host's own, never the admin's ``TASKQ_ADMIN_ACTIONS_ENABLED``.
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
+
+    def require_host_session(request: Request) -> None:
+        if request.headers.get("X-Host-Session") != "secret":
+            raise HTTPException(status_code=_HOST_AUTH_STATUS, detail="host auth required")
+
+    bundle = create_router(base_path="/admin", auth_dependency=require_host_session)
+
+    @bundle.router.get("/broadcast")
+    def broadcast_form(token: Annotated[str, Depends(get_csrf_token)]) -> HTMLResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        return HTMLResponse(
+            '<form method="post" action="/admin/broadcast">'
+            f'<input type="hidden" name="csrf_token" value="{escape(token)}">'
+            '<label for="broadcast-message">Message</label>'
+            '<input id="broadcast-message" name="message">'
+            '<button type="submit">Send</button></form>'
+        )
+
+    @bundle.router.post("/broadcast")
+    async def broadcast(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        _csrf: Annotated[None, Depends(validate_csrf)],
+    ) -> PlainTextResponse:
+        return PlainTextResponse("broadcast accepted")
+
+    app = FastAPI()
+    setup_admin_state(app, bundle, pg_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app.include_router(bundle.router, prefix="/admin")
+    return TestClient(app, headers={"X-Host-Session": "secret"})
+
+
+def _rendered_token(form_html: str) -> str:
+    """The token the form's hidden field carries."""
+    return form_html.split('name="csrf_token" value="', 1)[1].split('"', 1)[0]
+
+
+def test_custom_csrf_form_route_mints_matching_token_and_cookie_on_first_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first GET on a custom admin-router route mints the CSRF cookie and
+    renders a token that matches it, via the public ``get_csrf_token``."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.get("/admin/broadcast")
+
+    assert response.status_code == 200
+    assert _rendered_token(response.text) == response.cookies[_CSRF_COOKIE_NAME]
+
+
+def test_custom_csrf_form_escapes_an_existing_cookie_before_rendering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-supplied CSRF cookie is untrusted input to the HTML attribute;
+    the form must render its escaped text, never markup from the cookie."""
+    client = _custom_csrf_form_app(monkeypatch)
+    client.cookies.set(_CSRF_COOKIE_NAME, '"><script>alert(1)</script>')
+
+    response = client.get("/admin/broadcast")
+
+    assert response.status_code == 200
+    assert "<script>alert(1)</script>" not in response.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
+
+
+def test_custom_csrf_post_with_matching_token_succeeds_while_actions_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST carrying the minted token and cookie is accepted even with
+    ``TASKQ_ADMIN_ACTIONS_ENABLED=false``: the actions gate governs the
+    admin's own mutation routes, never a host's custom CSRF-protected one."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": token},
+        headers={"X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 200
+    assert response.text == "broadcast accepted"
+
+
+@pytest.mark.parametrize(
+    "submission",
+    [
+        pytest.param({}, id="missing-form-token"),
+        pytest.param({"csrf_token": "stale"}, id="token-not-the-minted-one"),
+    ],
+)
+def test_custom_csrf_post_without_the_minted_token_is_refused(
+    monkeypatch: pytest.MonkeyPatch, submission: dict[str, str]
+) -> None:
+    """A POST whose form token is missing or does not match the cookie is a
+    403, even from an authenticated caller: passing the host's auth gate
+    never vouches for the CSRF token."""
+    client = _custom_csrf_form_app(monkeypatch)
+    client.get("/admin/broadcast")  # mint the cookie; submit a token that isn't its pair
+
+    response = client.post(
+        "/admin/broadcast", data=submission, headers={"X-Host-Session": "secret"}
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_without_the_cookie_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST with a valid-shaped token but no CSRF cookie is a 403: the
+    synchronizer pattern needs both halves."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+    client.cookies.clear()
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": token},
+        headers={"X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_empty_token_halves_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty cookie and empty form field are missing tokens, not a
+    matching pair that should pass the synchronizer check."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": ""},
+        headers={"Cookie": "taskq_csrf_token=", "X-Host-Session": "secret"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_a_non_ascii_cookie_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed non-ASCII cookie is a CSRF refusal, not a 500 from the
+    constant-time comparison's ASCII-only string input contract."""
+    client = _custom_csrf_form_app(monkeypatch)
+
+    response = client.post(
+        "/admin/broadcast",
+        data={"csrf_token": "é"},
+        # Raw bytes reach Starlette without the client's ASCII header guard;
+        # a malformed cookie is still untrusted input to the validator.
+        headers=[(b"Cookie", b"taskq_csrf_token=\xe9"), (b"X-Host-Session", b"secret")],
+    )
+
+    assert response.status_code == 403
+
+
+def test_custom_csrf_post_with_invalid_authentication_gets_the_auth_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST with the minted token but an invalid host credential gets the
+    host auth gate's own refusal: a valid CSRF token never vouches for the
+    caller's identity, so the two boundaries stay independent."""
+    client = _custom_csrf_form_app(monkeypatch)
+    token = _rendered_token(client.get("/admin/broadcast").text)
+
+    response = client.post(
+        "/admin/broadcast", data={"csrf_token": token}, headers={"X-Host-Session": "invalid"}
+    )
+
+    assert response.status_code == _HOST_AUTH_STATUS
+    assert response.text != "broadcast accepted"
 
 
 # ── Host exception handling outside the admin mount ──────────────────────

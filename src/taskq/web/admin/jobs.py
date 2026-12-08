@@ -27,7 +27,7 @@ from taskq.backend._sql_fragments import (
     workflow_retry_excluded_row,
 )
 from taskq.exceptions import WorkflowCancellationRequiredError
-from taskq.obs import record_sse_connection_closed
+from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._sse_limit import (
@@ -57,20 +57,26 @@ from taskq.web.admin._constants import (
     parse_time_filter,
     reject_unknown_query_params,
 )
+from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
     get_admin_pool,
     get_backend,
     get_base_path,
     get_csrf_token,
+    get_pg_pool,
     get_principal,
     get_realtime_ctx,
     get_schema,
     get_settings,
+    get_stream_pool,
     get_templates,
+    has_dedicated_stream_pool,
+    live_admin_pool_resolver,
     require_actions_enabled,
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
+from taskq.web.admin._state import AdminPoolUnavailableError
 
 logger = structlog.get_logger("taskq.web.admin.jobs")
 
@@ -324,8 +330,13 @@ def _is_descending(order: str) -> bool:
 
     ``_build_order`` and the keyset predicate must agree exactly: a
     predicate derived independently of the ORDER BY is how ascending Next
-    ended up filtering backwards.
+    ended up filtering backwards. Unknown values fail closed with 400.
     """
+    if order not in ("asc", "desc"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid order {order!r}; expected one of: asc, desc",
+        )
     return order == "desc"
 
 
@@ -336,9 +347,20 @@ def _build_order(sort: str, order: str, sortable: dict[str, SortColumn]) -> JobO
     against it: the keyset predicate is a row-wise tuple comparison, which
     can only describe a page seam when every column of the tuple sorts the
     same way.  ``id`` is UUIDv7 and therefore time-ordered, so ordering it
-    with the primary column reorders nothing in practice.
+    with the primary column reorders nothing in practice. An empty ``sort``
+    selects the tab's default column; an unknown column name fails closed
+    with 400.
     """
-    col = sortable.get(sort) or next(iter(sortable.values()))
+    if sort == "":
+        col = next(iter(sortable.values()))
+    else:
+        col = sortable.get(sort)
+        if col is None:
+            valid = ", ".join(sortable)
+            raise HTTPException(
+                status_code=400,
+                detail=f"invalid sort {sort!r}; expected one of: {valid}",
+            )
     descending = _is_descending(order)
     return JobOrdering(
         (
@@ -545,9 +567,15 @@ def _parse_time_range(
     precedence the pair always had: the caller's explicit instants are
     the more specific ask.
     """
+    if time_range and time_range not in _TIME_RANGE_MAP:
+        valid = ", ".join(_TIME_RANGE_MAP)
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid time_range {time_range!r}; expected one of: {valid}",
+        )
     if time_from is not None or time_to is not None:
         return time_from, time_to, None
-    if time_range and time_range in _TIME_RANGE_MAP:
+    if time_range:
         return None, None, _TIME_RANGE_MAP[time_range]
     return None, None, None
 
@@ -624,7 +652,10 @@ async def _resolve_filter_args(
     shared ``_build_where``. Returns ``(where, params, resolved_tab)``.
     """
     if tab not in ("live", "archived"):
-        tab = "live"
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid tab {tab!r}; expected one of: live, archived",
+        )
     actor = parse_text_filter(raw_actor, "actor")
     queue = parse_text_filter(raw_queue, "queue")
     identity_key = parse_text_filter(raw_identity_key, "identity_key")
@@ -792,8 +823,8 @@ def register(router: APIRouter) -> None:
         prev_cursor_at: str = ""
         prev_cursor_id: str = ""
         if display_rows:
-            # Use the active sort column as the cursor key
-            cursor_col = (sortable.get(sort) or next(iter(sortable.values()))).name
+            # Derive the cursor column directly from the validated ordering.
+            cursor_col = page.ordering.columns[0].name
             last = display_rows[-1]
             next_cursor_at = _cursor_field(last.get(cursor_col))
             next_cursor_id = str(last["id"])
@@ -1145,7 +1176,7 @@ def register(router: APIRouter) -> None:
     async def flow_progress_stream(  # pyright: ignore[reportUnusedFunction, reportUntypedFunctionDecorator]  # Why: registered via FastAPI decorator; pyright cannot see the route registration, and the router's `.get` is the untyped decorator shape the file's other registrations already carry their ignores for.
         flow_id: uuid.UUID,
         request: Request,
-        pool: BoundedPool = Depends(get_admin_pool),
+        stream_pool: asyncpg.Pool = Depends(get_stream_pool),
         schema: str = Depends(get_schema),
         settings: TaskQSettings = Depends(get_settings),
         last_event_id: int | None = Query(default=None),
@@ -1160,6 +1191,14 @@ def register(router: APIRouter) -> None:
         and — when the ring pruned past the reconnecting cursor — the NAMED
         ``resync`` frame (the partial mode + the state payload) before the
         tail, never a silent empty-success.
+
+        The transport splits in two: the optional ``ProgressListener`` is a
+        LISTEN consumer and takes its connection from the stream pool (a
+        dedicated ``stream_pool`` when the host wired one), while every poll's
+        short-lived read stays on the bounded *primary* pool, re-resolved per
+        iteration so the stream follows a credential rotation. On a dedicated
+        mode rotation the LISTEN side stays on the host-owned stream pool and
+        only the reads move.
 
         The workflows imports are lazy — this module
         never imports ``taskq.workflows`` at module scope.
@@ -1196,6 +1235,11 @@ def register(router: APIRouter) -> None:
 
         wsql = render_workflow_sql(schema)
 
+        # The admin's primary pool is authoritative for this stream's read side:
+        # a closed client refuses it before any permit is taken, exactly as it
+        # refuses the pages, instead of opening a 200 stream that ends at once.
+        get_pg_pool(request)
+
         # All admin SSE routes share one global concurrency budget so concurrent
         # streams cannot multiply across endpoints. Every permit below is a
         # SlotLease released exactly once: by this handler's except-arm on the
@@ -1217,38 +1261,76 @@ def register(router: APIRouter) -> None:
             )
             leases.append(sse_lease)
             # ProgressListener is an optional latency accelerator on top of
-            # progress_stream_generator's 1s bounded poll. Only reserve a
-            # dedicated LISTEN connection when the pool has safe headroom;
-            # otherwise the acquire degrades loudly to short-lived
-            # BoundedPool reads with zero held connections across idle ticks.
+            # progress_stream_generator's 1s bounded poll. Its LISTEN connection
+            # is the stream pool's (a dedicated stream_pool may spend its whole
+            # max_size on streams); only reserve one when the pool has safe
+            # headroom, otherwise the acquire degrades loudly to the polling
+            # reads alone, with zero held connections across idle ticks.
             listen_lease = await acquire_pool_listen_slot(
                 request.app.state,
-                pool.pool,
+                stream_pool,
                 topic="flow-progress-stream",
                 fail_fast=False,
+                dedicated=has_dedicated_stream_pool(request),
             )
             if listen_lease is not None:
                 leases.append(listen_lease)
 
+            read_pool = live_admin_pool_resolver(request)
+
             async def _frames() -> AsyncGenerator[ServerSentEvent, None]:
                 listener: Any = None
+
+                async def _stop_listener() -> None:
+                    nonlocal listener
+                    active = listener
+                    listener = None
+                    if active is None:
+                        return
+                    try:
+                        await shield_with_retrieval(
+                            asyncio.wait_for(active.stop(), timeout=CLOSE_TIMEOUT_SECS)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "flow-progress-listener-stop-failed",
+                            flow_id=str(flow_id),
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+
+                async def _drop_listener_and_release_lease() -> None:
+                    try:
+                        await _stop_listener()
+                    finally:
+                        if listen_lease is not None:
+                            listen_lease.release()
+                        record_sse_listen_degraded(
+                            "flow-progress-stream", reason="listener_stopped"
+                        )
+
                 try:
                     if listen_lease is not None:
                         from taskq.workflows.api._progress_listen import ProgressListener
 
                         listener = ProgressListener(
-                            pool.pool,
+                            stream_pool,
                             schema,
                             flow_id=JobId(flow_id),
                             max_consecutive_failures=MAX_STREAM_CONSECUTIVE_FAILURES,
+                            resolve_pool=lambda: get_stream_pool(request),
                         )
                         await listener.start()
                     async for frame in progress_stream_generator(
-                        cast("asyncpg.Pool", pool),
+                        read_pool(),
                         wsql,
                         flow_id=JobId(flow_id),
                         last_event_id=cursor,
                         listener=listener,
+                        resolve_pool=read_pool,
+                        on_listener_closed=_drop_listener_and_release_lease,
                     ):
                         yield ServerSentEvent(
                             event=frame["event"], id=frame["id"], data=frame["data"]
@@ -1258,28 +1340,34 @@ def register(router: APIRouter) -> None:
                         logger.warning("flow-progress-stream-pool-exhausted", flow_id=str(flow_id))
                         return
                     raise
+                except AdminPoolUnavailableError as exc:
+                    # Post-headers: no live pool can serve this stream again
+                    # (a closed client, an unbound deferred wiring). End it
+                    # rather than crash the ASGI call.
+                    logger.warning(
+                        "flow-progress-stream-no-pool",
+                        flow_id=str(flow_id),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                except PG_UNAVAILABLE_FAMILY as exc:
+                    # The database is unreachable mid-stream: the client's
+                    # EventSource reconnects and either resumes or gets the
+                    # route's own 503. Ending the stream cleanly here keeps
+                    # the outage out of the ASGI error log.
+                    logger.warning(
+                        "flow-progress-stream-degraded",
+                        flow_id=str(flow_id),
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
                 finally:
-                    if listener is not None:
-                        # Bounded and shielded: the pump stop is what returns
-                        # the dedicated LISTEN connection, so it must survive
-                        # the cancellation that can land on this teardown.
-                        # The LISTEN lease itself is the managed response's
-                        # innermost finally — after this close completes — so
-                        # a stop that fails or hangs past the bound can never
-                        # strand the permit.
-                        try:
-                            await shield_with_retrieval(
-                                asyncio.wait_for(listener.stop(), timeout=CLOSE_TIMEOUT_SECS)
-                            )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            logger.warning(
-                                "flow-progress-listener-stop-failed",
-                                flow_id=str(flow_id),
-                                error_type=type(exc).__name__,
-                                error=str(exc),
-                            )
+                    # Bounded and shielded: the pump stop is what returns the
+                    # dedicated LISTEN connection, so it must survive any
+                    # cancellation landing on teardown. The managed response's
+                    # innermost finally releases all remaining leases even if
+                    # stop times out.
+                    await _stop_listener()
 
             return ManagedEventSourceResponse(
                 _frames(),

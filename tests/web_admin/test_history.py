@@ -132,14 +132,14 @@ def test_jobs_time_range_filter(
     assert response.status_code == 200
 
 
-def test_jobs_invalid_tab_defaults_to_live(
+def test_jobs_invalid_tab_returns_400(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
-    """Invalid tab value defaults to 'live' silently."""
+    """Unknown tab value fails closed with HTTP 400."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = make_app()
     response = client.get("/jobs?tab=bogus")
-    assert response.status_code == 200
+    assert response.status_code == 400
 
 
 # ── GET /jobs/count ─────────────────────────────────────────────────────

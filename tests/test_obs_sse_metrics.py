@@ -275,11 +275,13 @@ def test_listen_gauge_is_bounded_by_the_closed_vocabulary(
 def test_listen_degradations_counter_labels_topic_and_reason(
     gauge_reader: InMemoryMetricReader,
 ) -> None:
-    """The degradation counter separates the two pool-side causes
-    (listen_cap, pool_saturated) per topic, and never counts a rejection:
-    a degraded stream still serves, so this counter is its only trace."""
+    """The degradation counter separates the degradation causes
+    (listen_cap, pool_saturated, listener_stopped) per topic, and never counts
+    a rejection: a degraded stream still serves, so this counter is its only
+    trace."""
     record_sse_listen_degraded("jobs", reason="listen_cap")
     record_sse_listen_degraded("flow-progress-stream", reason="pool_saturated")
+    record_sse_listen_degraded("flow-progress-stream", reason="listener_stopped")
 
     names = {
         metric.name: list(metric.data.data_points)  # type: ignore[union-attr]
@@ -295,6 +297,7 @@ def test_listen_degradations_counter_labels_topic_and_reason(
     assert reported == {
         ("jobs", "listen_cap"): 1,
         ("flow-progress-stream", "pool_saturated"): 1,
+        ("flow-progress-stream", "listener_stopped"): 1,
     }
     assert "taskq.admin.sse.rejections" not in names or not [
         dp

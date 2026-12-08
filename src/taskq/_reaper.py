@@ -1,19 +1,16 @@
-"""the REAPER (the silent-swallow class's one legal home).
+"""Task cancellation reaper helpers.
 
-``reap_cancelled_child`` awaits a just-CANCELLED child task: the
-``task.cancel()`` + ``await task`` reaper shape needs the await's
-CancelledError contained — but a BARE
-``contextlib.suppress(asyncio.CancelledError)`` also contains the
-REAPER'S own concurrent cancellation (the shutdown's cancel dies inside
-the suppress and the reaper runs on — the F-DEMO-2 finding). The
-helper suppresses only the CHILD'S cancel: the uncancel accounting
-distinguishes the two (the child's cancel never touched this task's
-count; the reaper's own did) and re-raises what belongs to the reaper.
+``reap_cancelled_child`` awaits a just-cancelled child task and suppresses only
+the child's own cancellation. A bare ``contextlib.suppress(asyncio.CancelledError)``
+would also swallow a concurrent cancellation of the caller task itself; the
+reaper compares the caller's ``cancelling()`` count across the await (and checks
+whether the awaited future is still pending) so a pre-existing cancellation
+count on the caller never misclassifies the child's cancellation while a fresh
+cancellation of the caller always propagates.
 
-``cancel_and_reap_tasks`` is the multi-waiter form callers reach for at
-every teardown: cancel every pending waiter, reap every one of them, and
-re-raise the caller's own concurrent cancellation only after the last
-child is settled.
+``cancel_and_reap_tasks`` is the multi-waiter form used at teardown: cancel
+every pending waiter, reap every one of them, and re-raise any concurrent
+cancellation of the caller only after the last child has settled.
 """
 
 from __future__ import annotations
@@ -32,14 +29,23 @@ type TaskLike = Awaitable[object] | Coroutine[object, object, object]
 
 
 async def reap_cancelled_child(task: TaskLike) -> None:
-    """Await a just-CANCELLED child task, suppressing only the CHILD'S
-    own cancellation. A concurrent cancellation of THIS task (the
-    shutdown's own cut) propagates — never swallowed."""
+    """Await a cancelled child task, suppressing only the child's cancellation.
+
+    A new cancellation arriving on the caller task during the await propagates
+    instead of being swallowed, while a pre-existing cancellation count on the
+    caller (for example during ``async with`` unwinding or an
+    ``except asyncio.CancelledError`` cleanup block) does not misclassify the
+    child's cancellation as a fresh cancellation of the caller.
+    """
+    me = asyncio.current_task()
+    before_cancelling = me.cancelling() if me is not None else 0
     try:
         await task
     except asyncio.CancelledError:
-        me = asyncio.current_task()
-        if me is not None and me.cancelling():
+        if me is not None and (
+            me.cancelling() > before_cancelling
+            or (isinstance(task, asyncio.Future) and not task.done())
+        ):
             raise
 
 

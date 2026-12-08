@@ -17,7 +17,7 @@ the knock). A consumer that misses everything still converges by the
 seq-cursor read (:func:`taskq.workflows._progress_read.progress_sse_face`);
 the listener buys LATENCY, never correctness.
 
-FAN-out, not A PARTITION (P7's law, carried): every subscriber —
+FAN-out, not A PARTITION: every subscriber —
 ``async for event in listener``, ``updates()``, ``frames()`` — gets its
 own queue and its own end-of-stream sentinel; two concurrent consumers
 each see every event.
@@ -36,7 +36,7 @@ fork); and the run-scoped backfill is bounded by THIS run's node count
 — one listener per RUN is the shape (the SSE face's own scope), never
 one per browser tab beyond that.
 
-The channel is global; the schema rides the payload (P8): the listener
+The channel is global; the schema rides the payload: the listener
 filters by the payload's ``schema`` field — the isolation between the
 estate's schemas IS this filter. and the run filter is the listener's
 own scope: a knock whose ``flow_id`` is another run's is dropped here,
@@ -48,7 +48,7 @@ own connect/reconnect backfill.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
@@ -133,7 +133,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     backfill re-runs on every (re)connect and each backfill ends with
     one :class:`ProgressBackfilled` reconcile snapshot. every subscriber
     gets its own queue and its own end sentinel — the fan-out, never a
-    partition (P7). :meth:`wait` is the SSE face's knock-wait (the push
+    partition. :meth:`wait` is the SSE face's knock-wait (the push
     primary's own primitive; the poll tick is the belt)."""
 
     _log = logger
@@ -155,6 +155,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         acquire_timeout: float = 5.0,
         max_consecutive_failures: int | None = None,
         wsql: WorkflowSql | None = None,
+        resolve_pool: Callable[[], asyncpg.Pool] | None = None,
     ) -> None:
         super().__init__(
             pool,
@@ -164,6 +165,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             backoff_max=backoff_max,
             acquire_timeout=acquire_timeout,
             max_consecutive_failures=max_consecutive_failures,
+            resolve_pool=resolve_pool,
         )
         self._flow_id = str(flow_id)
         if wsql is not None:
@@ -199,6 +201,11 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
         # dropped (another run's, another schema's) emits no event and owes no
         # replay, so it never knocks.
         self._knock.set()
+
+    @property
+    def closed(self) -> bool:
+        """Whether the listener's current pump has stopped."""
+        return self._fanout.closing
 
     # ── the surfaces ─────────────────────────────────────────────────
 
@@ -284,7 +291,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             return None
         doc = cast("dict[str, object]", parsed)  # pyright: ignore[reportUnknownVariableType]  # Why: the notify payload's jsonb walk — the isinstance guard above is the runtime shape check.
         if doc.get("schema") != self._schema:
-            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter, P8)
+            return None  # another SCHEMA'S event (global channels — the payload routes; the isolation is this filter)
         flow_id = doc.get("flow_id")
         node_id = doc.get("node_id")
         seq = doc.get("seq")

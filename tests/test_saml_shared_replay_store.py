@@ -1,4 +1,4 @@
-"""Cross-replica shared replay store for the SAML admin auth (defect #264).
+"""Cross-replica shared replay store for the SAML admin auth.
 
 The SAML auth's assertion-replay gate and answered-AuthnRequest gate were
 process-local dicts: in any deployment with more than one process, bundle A's
@@ -231,6 +231,61 @@ def test_a_fresh_assertion_answering_an_answered_request_is_refused_on_the_sibli
     assert "taskq_session=" not in replayed.headers.get("set-cookie", "")
 
 
+@pytest.mark.integration
+def test_answered_request_claim_allows_only_one_concurrent_winner(
+    migrated_dsn: str, saml_schema: str
+) -> None:
+    """Two distinct assertions can race past the answered-request read; the
+    atomic write must still refuse the loser rather than minting two sessions."""
+
+    async def _run() -> None:
+        from taskq._ids import new_uuid
+        from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the shared store's atomic admission contract is the subject.
+            _PostgresSamlReplayStore,
+        )
+
+        pool = await asyncpg.create_pool(migrated_dsn, min_size=2, max_size=2)
+        assert pool is not None
+        try:
+            store = _PostgresSamlReplayStore(pool, saml_schema)
+            request_id = str(new_uuid())
+            now = time.time()
+
+            outcomes = await asyncio.gather(
+                store.record_answered(request_id, ttl=300, now=now),
+                store.record_answered(request_id, ttl=300, now=now),
+                return_exceptions=True,
+            )
+
+            assert sum(isinstance(outcome, ValueError) for outcome in outcomes) == 1, (
+                f"both concurrent answers were recorded: {outcomes!r}"
+            )
+            assert await store.already_answered(request_id, now=now + 1)
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())
+
+
+def test_in_process_answered_request_claim_rejects_a_second_live_claim() -> None:
+    """The bare-app fallback enforces the same first-wins answered contract."""
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the fallback's half of the shared store contract.
+        _InProcessSamlReplayStore,
+    )
+
+    async def _run() -> None:
+        store = _InProcessSamlReplayStore()
+        now = time.time()
+        await store.record_answered("request-live", ttl=300, now=now)
+        with pytest.raises(ValueError, match="already answered"):
+            await store.record_answered("request-live", ttl=300, now=now + 1)
+
+        await store.record_answered("request-expired", ttl=1, now=now)
+        await store.record_answered("request-expired", ttl=300, now=now + 2)
+
+    asyncio.run(_run())
+
+
 # ── Flood eviction is structurally impossible on the shared store ─────────
 
 
@@ -364,12 +419,18 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     request, so every SAML callback served through it shares the Postgres
     store. Bare apps -- embedders mounting the router on their own app, and
     the bare test fixtures -- carry neither key and keep the bundle-local
-    in-process store. A pool without a schema does not half-share: it stays
-    in-process rather than guessing a schema. The legacy un-namespaced
-    keys still select the shared store (the fallback keeps hand-assembled
+    in-process store. A legacy pool without a schema does not half-share: it
+    stays in-process rather than guessing a schema. Namespaced wiring instead
+    fails closed when either half is absent. The legacy un-namespaced keys
+    still select the shared store (the fallback keeps hand-assembled
     ``app.state`` setups working), and when both sets exist the namespaced
     keys win.
+
+    A TaskQ-wired app is different: its siblings share the Postgres rows, so
+    a process-local fallback would silently accept a replay on this replica.
+    No resolvable live pool there refuses the store instead of falling back.
     """
+    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the readiness refusal under test; a private leaf, not a public surface.
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; these are not public API.
         _InProcessSamlReplayStore,
         _PostgresSamlReplayStore,
@@ -408,7 +469,109 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     )
     assert selected._schema == saml_schema  # pyright: ignore[reportPrivateUsage]  # Why: the schema half of the same precedence contract.
 
-    half_wired = _request_with_state(taskq_pg_pool=object())
-    assert isinstance(_replay_store_for(half_wired, fallback), _InProcessSamlReplayStore), (
-        "a pool without a schema must not half-share; the store needs both keys"
+    namespaced_without_schema = _request_with_state(taskq_pg_pool=object())
+    with pytest.raises(AdminPoolUnavailableError, match="schema"):
+        _replay_store_for(namespaced_without_schema, fallback)
+
+    legacy_without_schema = _request_with_state(pg_pool=object())
+    assert isinstance(
+        _replay_store_for(legacy_without_schema, fallback), _InProcessSamlReplayStore
+    ), "the legacy pool-only wiring keeps its in-process fallback"
+
+
+def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
+    """A TaskQ-wired app never falls back to process-local replay state.
+
+    Every sibling replica writes the shared rows, so a local store here would
+    accept a replay the other replicas refuse. An unbound deferred wiring and
+    a closed client both refuse the login instead.
+    """
+    from taskq.exceptions import ClientNotOpenError
+    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the refusal under test; a private leaf, not a public surface.
+    from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; not public API.
+        _InProcessSamlReplayStore,
+        _replay_store_for,
     )
+
+    class _ClosedClient:
+        """A TaskQ client after ``close()``: its live resources refuse."""
+
+        schema = "taskq"
+
+        @property
+        def pg_pool(self) -> Any:
+            raise ClientNotOpenError("TaskQ is not open, call open() before pg_pool")
+
+    fallback = _InProcessSamlReplayStore()
+
+    for unbound in (
+        _request_with_state(taskq_client=None),
+        _request_with_state(taskq_client=None, pg_pool=object(), schema="taskq"),
+        _request_with_state(taskq_schema="taskq"),
+        _request_with_state(taskq_schema="taskq", pg_pool=object(), schema="legacy"),
+        _request_with_state(taskq_pg_pool=None),
+        _request_with_state(taskq_pg_pool=None, pg_pool=object(), schema="taskq"),
+        _request_with_state(taskq_client=None, taskq_pg_pool=None, taskq_schema="taskq"),
+    ):
+        with pytest.raises(AdminPoolUnavailableError):
+            _replay_store_for(unbound, fallback)
+
+    closed = _request_with_state(
+        taskq_client=_ClosedClient(), taskq_pg_pool=None, taskq_schema="taskq"
+    )
+    with pytest.raises(AdminPoolUnavailableError):
+        _replay_store_for(closed, fallback)
+
+
+@pytest.mark.integration
+def test_callback_refuses_a_session_when_taskq_wiring_has_no_live_pool(
+    migrated_dsn: str,
+    saml_schema: str,
+) -> None:
+    """The fail-closed selection reaches the served callback: driving a valid,
+    signed SAML response against a TaskQ-wired app with no live pool refuses
+    the login with the error redirect and mints no session, while the same
+    signed login flow succeeds against both a live-pool replica and a bare app.
+    """
+    from taskq.web.admin.auth._session import SESSION_COOKIE_NAME  # pyright: ignore[reportPrivateUsage]  # Why: the cookie whose absence proves no session was minted.
+
+    def _callback_client(**state: Any) -> TestClient:
+        bundle = create_saml_auth(_config(), base_path="/admin")
+        app = FastAPI()
+        for key, value in state.items():
+            setattr(app.state, key, value)
+        app.include_router(bundle.router, prefix="/admin")
+        return TestClient(app, base_url=_TEST_BASE_URL, raise_server_exceptions=False)
+
+    # Control 1: a TaskQ-wired replica with a live pool accepts a valid signed response.
+    with TestClient(
+        _replica(_config(), migrated_dsn, saml_schema), base_url=_TEST_BASE_URL
+    ) as live_client:
+        live_request_id = _do_login(live_client)
+        live_response = build_saml_response(nameid="user-saml-1", in_response_to=live_request_id)
+        accepted = _post_response(live_client, live_response)
+    assert accepted.status_code == 302
+    assert accepted.headers.get("location") == "/admin"
+    assert f"{SESSION_COOKIE_NAME}=" in accepted.headers.get("set-cookie", "")
+
+    # Control 2: a bare app (no TaskQ wiring) accepts via its in-process fallback.
+    with _callback_client() as bare_client:
+        bare_request_id = _do_login(bare_client)
+        bare_response = build_saml_response(nameid="user-saml-1", in_response_to=bare_request_id)
+        bare_accepted = _post_response(bare_client, bare_response)
+    assert bare_accepted.status_code == 302
+    assert bare_accepted.headers.get("location") == "/admin"
+    assert f"{SESSION_COOKIE_NAME}=" in bare_accepted.headers.get("set-cookie", "")
+
+    # Subject: namespaced TaskQ wiring with no live pool fails closed even for
+    # an otherwise valid, properly signed SAML response.
+    with _callback_client(taskq_pg_pool=None, taskq_schema=saml_schema) as wired_client:
+        wired_request_id = _do_login(wired_client)
+        wired_response = build_saml_response(nameid="user-saml-1", in_response_to=wired_request_id)
+        refused = _post_response(wired_client, wired_response)
+    assert refused.status_code == 302, refused.text[:200]
+    assert "error=authentication+failed" in refused.headers.get("location", ""), (
+        "a TaskQ-wired app with no live pool must land on the auth-failure redirect"
+    )
+    assert f"{SESSION_COOKIE_NAME}=" not in refused.headers.get("set-cookie", "")
+    assert SESSION_COOKIE_NAME not in refused.cookies, "no session may be minted"

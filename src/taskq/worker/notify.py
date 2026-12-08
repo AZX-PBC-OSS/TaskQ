@@ -421,7 +421,7 @@ def _make_leader_wake_callback(
 def _make_wf_emit_capacity_callback(
     backend: PostgresBackend,
 ) -> Callable[[asyncpg.Connection, int, str, str], None]:
-    """The #718 emit-capacity channel's listener (leadership-gated): a
+    """The workflow emit-capacity channel's listener (leadership-gated): a
     committed capacity notification arms the leader's drain event. The
     callback is total with respect to local delivery — it sets its own
     events FIRST and does only non-raising bookkeeping after; a raising
@@ -816,7 +816,7 @@ async def notify_listener_loop(
             _make_queue_control_callback(backend),
             reconnect_backfill=True,
         ),
-        # The #718 emit-capacity channel: the same registry, a known NON-ZERO
+        # The workflow emit-capacity channel: the same registry, a known NON-ZERO
         # index, its own leadership-gated callback, and its own
         # reconnect-backfill hook. Only the current fenced leader arms the
         # drain event; every listener retains its ordinary duties.

@@ -1,5 +1,5 @@
-"""Ending sse-starlette's per-thread shutdown watcher after a test drives
-a real SSE response through ASGI.
+"""Driving an SSE response through ASGI in a test, and ending sse-starlette's
+per-thread shutdown watcher afterwards.
 
 ``EventSourceResponse.__call__`` — the non-HEAD path every
 ``ManagedEventSourceResponse`` stream takes — starts the library's
@@ -39,8 +39,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Set
+from typing import Any
 
+import pytest
 from sse_starlette.sse import AppStatus
+from starlette.requests import ClientDisconnect
 
 #: The watcher polls every 0.5 s; four poll cycles of headroom for a
 #: loaded runner before the minted tasks are left to the leak guard.
@@ -107,3 +110,132 @@ async def settled_sse_shutdown_watcher() -> AsyncGenerator[None, None]:
         yield
     finally:
         await settle_sse_library_watcher(before)
+
+
+def _asgi_http_scope(path: str, *, method: str = "GET") -> dict[str, Any]:
+    """A minimal ASGI 2.3 HTTP scope matching uvicorn's advertised spec version."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+
+
+async def open_sse_stream(
+    app: Any,
+    path: str,
+    *,
+    method: str = "GET",
+    hold_until: asyncio.Event | None = None,
+    opened: asyncio.Event | None = None,
+    frames: list[str] | None = None,
+    timeout: float = 10.0,  # noqa: ASYNC109  # Why: the bound is the drive's span, not an awaited operation's timeout.
+) -> int:
+    """Drive one ASGI request on a streaming route, returning its HTTP status.
+
+    ``hold_until`` keeps the response open until the test releases it; with no
+    hold the drive disconnects after the first frame (an ordinary client
+    hang-up). ``opened`` fires on the first status or body message, ``frames``
+    collects the body chunks, and ``method`` drives the HEAD short-circuit.
+    ``timeout`` bounds a drive the test never releases, so a regression cannot
+    park the suite forever. The shutdown watcher each drive mints is settled on
+    every exit.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    disconnect = hold_until if hold_until is not None else asyncio.Event()
+    status = 0
+    first_receive = True
+
+    async def receive() -> dict[str, Any]:
+        nonlocal first_receive
+        if first_receive:
+            first_receive = False
+            return {"type": "http.request", "body": b"", "more_body": False}
+        remaining = max(deadline - loop.time(), 0.001)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(disconnect.wait(), timeout=remaining)
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status
+        kind = message["type"]
+        if kind == "http.response.start":
+            status = int(message["status"])
+            if status != 200:
+                if opened is not None:
+                    opened.set()
+                if hold_until is None:
+                    disconnect.set()
+            return
+        if kind != "http.response.body":
+            return
+        body: bytes = message.get("body", b"")
+        if body:
+            text = body.decode("utf-8", "replace")
+            if frames is not None:
+                frames.append(text)
+            if opened is not None:
+                opened.set()
+        if not message.get("more_body", False) or hold_until is None:
+            disconnect.set()
+
+    async with settled_sse_shutdown_watcher():
+        await app(_asgi_http_scope(path, method=method), receive, send)
+    return status
+
+
+class _ClientDisconnectError(OSError):
+    """Sentinel raised by the test ASGI ``send`` callable on a forced abort."""
+
+
+def _is_expected_disconnect(exc: BaseException) -> bool:
+    """Whether *exc* consists solely of expected ASGI disconnect exceptions.
+
+    Starlette's exception middleware wraps an ``OSError`` raised by ``send``
+    after ``http.response.start`` in ``RuntimeError(...) from exc`` when an
+    app registers an ``OSError`` handler; inspecting ``__cause__`` preserves
+    only that exact wrapper while letting genuine route ``RuntimeError``s fail.
+    """
+    if isinstance(exc, (_ClientDisconnectError, ClientDisconnect)):
+        return True
+    if isinstance(exc, RuntimeError) and exc.__cause__ is not None:
+        return _is_expected_disconnect(exc.__cause__)
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(_is_expected_disconnect(sub) for sub in exc.exceptions)
+    return False
+
+
+async def abort_before_first_chunk(app: Any, path: str) -> None:
+    """Drive an ASGI GET whose client disconnects before the first body chunk."""
+    first_receive = True
+
+    async def receive() -> dict[str, Any]:
+        nonlocal first_receive
+        if first_receive:
+            first_receive = False
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(_message: dict[str, Any]) -> None:
+        raise _ClientDisconnectError("client disconnected")
+
+    try:
+        async with settled_sse_shutdown_watcher():
+            await app(_asgi_http_scope(path), receive, send)
+    except (_ClientDisconnectError, ClientDisconnect):
+        return
+    except (RuntimeError, BaseExceptionGroup) as exc:
+        if _is_expected_disconnect(exc):
+            return
+        raise
+    pytest.fail(f"abort_before_first_chunk({path!r}) returned without raising a disconnect error")

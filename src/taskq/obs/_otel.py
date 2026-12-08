@@ -4401,7 +4401,7 @@ maps to: it cannot spare a dedicated LISTEN connection at all). A closed
 enum, never caller-supplied text.
 """
 
-type SseListenDegradationReason = Literal["listen_cap", "pool_saturated"]
+type SseListenDegradationReason = Literal["listen_cap", "pool_saturated", "listener_stopped"]
 """Why a stream degraded to short-lived polling instead of holding a
 dedicated LISTEN connection: the same two pool-side causes as the
 rejection reasons minus the SSE-cap one (a full SSE cap rejects the
@@ -4623,9 +4623,11 @@ def record_sse_listen_degraded(topic: str, *, reason: SseListenDegradationReason
     A degradation is not a rejection: the stream still serves, but on
     bounded pool checkouts per tick instead of a LISTEN feed — the
     operator-side signal that live updates are quietly slower, which no
-    rejection or 5xx ever surfaces. *reason* is ``listen_cap`` or
-    ``pool_saturated``, the two pool-side causes. Respects
-    ``_otel_enabled``, no-op when False.
+    rejection or 5xx ever surfaces. *reason* is ``listen_cap`` (the pool's
+    LISTEN budget was full), ``pool_saturated`` (the pool had no capacity
+    to spare), or ``listener_stopped`` (a granted LISTEN listener stopped or
+    exhausted its reconnect budget mid-stream and fell back to polling).
+    Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
         return
@@ -4636,10 +4638,12 @@ def record_sse_listen_degraded(topic: str, *, reason: SseListenDegradationReason
             "holding a dedicated LISTEN connection, by cause. Attributes: "
             "topic (the closed vocabulary shared with taskq.admin.sse."
             "connections) and reason — listen_cap (the pool's LISTEN "
-            "budget was full) or pool_saturated (the pool had no capacity "
-            "to spare). The stream still serves, so no rejection is "
-            "counted; this counter is the only visible trace of live "
-            "updates quietly slowing down."
+            "budget was full), pool_saturated (the pool had no capacity "
+            "to spare), or listener_stopped (a granted LISTEN listener "
+            "stopped mid-stream and released its lease to continue polling). "
+            "The stream still serves, so no rejection is counted; this "
+            "counter is the only visible trace of live updates quietly "
+            "slowing down."
         ),
     ).add(1, {"topic": _bounded_sse_topic(topic), "reason": reason})
 

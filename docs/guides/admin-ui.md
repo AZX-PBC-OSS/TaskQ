@@ -51,7 +51,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
-| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the pool's `max_size`. |
+| `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout or a Redis read before answering `503` (`Retry-After: 2`). A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, health and metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
@@ -353,7 +353,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists.
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf` — see [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound: a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -386,11 +386,11 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 | Parameter | Required | Description |
 |---|---|---|
 | `status` | No (default `pending`) | Filter by job status. |
-| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. |
+| `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. Read as UTC: a timestamp without an offset is taken as UTC and any explicit offset is normalized, so the page turn keys the same rows regardless of the server's local zone. |
 | `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, or if the request carries a query parameter the page does not declare (the declared set is exactly the table above).
+Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, if a non-empty `cursor_at` is not a valid ISO 8601 timestamp (whitespace-only values included), or if the request carries a query parameter the page does not declare (the declared set is exactly the table above). An empty `cursor_at` retains its clearing behaviour; a whitespace-only cursor paired with `cursor_id` never falls back to page 1.
 
 **The undeclared-filter contract.** FastAPI silently drops query parameters a route does not declare, so a mistyped filter (`actr=` for `actor=`) would render the page 200-unfiltered — the ask ignored without a word. The routes that share this contract — including the jobs list and count, history page, queues overview and detail, batches pages, and workers overview and detail — refuse instead: any query parameter outside the route's declared set is a `400` naming the offending key and what the route accepts. A bookmarked URL or integration carrying an undeclared parameter receives the `400`; remove the stale parameter from the URL.
 
@@ -448,12 +448,12 @@ The **Error** column carries the job's `error_class` as a monospace badge (`—`
 | `actor` | No | Substring match on actor name (case-insensitive `ILIKE '%...%'`), the same match the jobs page applies. |
 | `queue` | No | Exact match on queue name. |
 | `error_class` | No | Exact match on the job's `error_class`. Blank means no filter; over 128 characters is `422`. |
-| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. |
+| `cursor_at` | No | ISO 8601 `finished_at` cursor for the page turn (the `__NULL__` sentinel for a row with no `finished_at`). All three cursor parameters must be provided together. Read as UTC, offsets normalized — the same rule the queue detail page applies. |
 | `cursor_created` | No | ISO 8601 `created_at` cursor — the sort key's middle column. |
 | `cursor_id` | No | UUID cursor — the sort key's final tie-breaker. |
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
-Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a cursor value does not parse, or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored.
+Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a non-empty cursor timestamp does not parse as ISO 8601 (whitespace-only values included), or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored. Empty cursor parameters retain their clearing behaviour; whitespace-only timestamps in a complete cursor never fall back to page 1.
 
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 
@@ -475,13 +475,17 @@ The header's "Showing 1–N of M results" counts the filtered set: `M` is the se
 
 | Parameter | Default | Description |
 |---|---|---|
-| `tab` | `live` | `live` (jobs table) or `archived` (jobs_archive table). |
-| `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. |
+| `tab` | `live` | Closed set: `live` (jobs table) or `archived` (jobs_archive table). Blank or unknown values return `400`. |
+| `status` | all (live) or terminal (archived) | Repeatable status filter: `?status=pending&status=running`. Values outside the eight job statuses return `400`. |
 | `actor` | n/a | Substring match on actor name (ILIKE). |
 | `queue` | n/a | Exact match on queue name. |
 | `error_class` | n/a | Exact match on the job's `error_class` (ignores rows with no class). Blank means no filter; over 128 characters is `422`. |
-| `sort` / `order` | `created_at` / `desc` | Sort column and direction. |
-| `cursor_at` / `cursor_id` | n/a | Keyset pagination cursor (both required together). |
+| `time_range` | n/a | Named lookback window (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`, `30d`). Blank or omitted means no named range; any other value returns `400`. Explicit `time_from` / `time_to` (ISO 8601 UTC; malformed values return `400`) override `time_range`. |
+| `sort` | `created_at` (live) / `finished_at` (archived) | Closed set per tab: `created_at`, `started_at`, `actor`, `queue`, `status`, `attempt` on `live` (plus `finished_at` on `archived`). Blank selects the tab's default column; any unknown column name returns `400`. |
+| `order` | `desc` | Closed set: `asc` or `desc`. Blank or unknown values return `400`. |
+| `cursor_at` / `cursor_id` / `cursor_dir` | n/a / n/a / `next` | Keyset pagination cursor. Unlike `/admin/history` and `/admin/queues/{queue}` (which return `400` on partial or malformed cursors), `/admin/jobs` resets to unpaged page 1 (`200`) when `cursor_id` is absent/empty (including a lone `cursor_at`) or when a paired cursor is malformed or out of column range. On nullable sort columns (`started_at`, `finished_at`), an empty `cursor_at` paired with a valid `cursor_id` pages within the `NULLS LAST` tail. |
+
+Returns `400` on unknown `tab`, `status`, `sort`, `order`, or `time_range` values (including blank `tab` or `order`, whereas blank `sort` and `time_range` select their defaults), malformed `time_from`/`time_to`, NUL bytes in text/tag filters, oversized tag items, or any undeclared query parameter.
 
 ### `GET /admin/jobs/{job_id}`
 
@@ -517,9 +521,11 @@ route always sees the number the jobs page's header shows. The page itself
 does not poll this route: the header's "Showing 1–N of M results" reads the
 filtered total the server already computed for the table fragment it renders
 (the `data-total` attribute on `#job-table-container`), refreshed on every
-swap and poll from that same fragment. Like the page, the route refuses any
-parameter it does not count with (`400`) — the jobs page's table-only live
-toggle is not a filter and is refused here.
+swap and poll from that same fragment. Like the page, the route enforces the same closed-set `400` validation (`tab`,
+`status`, `time_range`, `time_from`/`time_to`, NUL text/tag filters, and blank
+`tab` rejection, with blank `time_range` still meaning no range) and refuses any
+parameter it does not count with (`400`) — the jobs page's pagination, sort, and
+table-only live toggle parameters are not filters and are refused here.
 
 ### `GET /admin/api/history/stats`
 
@@ -865,7 +871,7 @@ deployment stands:
 
 | Log line | When | Meaning |
 |---|---|---|
-| `admin-ui-no-redis-client` | startup, once | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the router was created without the client: the wiring gap. Set the client through `create_router` to close it. |
+| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no client: the gap. Set the client through `create_router`/`setup_admin_state`, or wire a `TaskQ` client, to close it. |
 | `progress-stream-polling-degraded` | first refused progress stream, once per router | The progress stream answered `503 redis_not_configured` and the dashboard polls the state endpoint instead. Fires with or without `TASKQ_REDIS_URL`; it names what actually happened. |
 
 A deployment with no TaskQ Redis configured at all is the legitimate polling mode: the badge
@@ -913,11 +919,42 @@ streams are additionally bounded to at most half of the pool's `max_size`
 (`max_size // 2`, leaving at least half of the pool available for regular
 queries) and fail fast with `503 Service Unavailable` (`Retry-After: 2`) when
 that budget is full or the pool is already saturated (`size >= max_size` with
-zero idle connections). Mid-stream, repeated database acquisition failures
-terminate the stream after a small bounded retry count and release all SSE
-slots cleanly rather than spinning indefinitely on keepalives. Flow progress
-streams degrade cleanly to short-lived `BoundedPool` polling when no dedicated
-`LISTEN` slot is available.
+zero idle connections). A host that wires a dedicated `stream_pool` (see
+[`create_router()`](#create_router-embedding-in-your-own-fastapi-app)) moves
+those `LISTEN` connections off the primary pool entirely, and the whole
+`stream_pool`'s `max_size` becomes the budget — the pool is reserved for
+streams, so it has no page renders to protect. Mid-stream, repeated database
+acquisition failures terminate `/sse/{topic}` `LISTEN` feeds after a small
+bounded retry count and release all SSE slots cleanly rather than spinning
+indefinitely on keepalives. Flow progress streams degrade cleanly to
+short-lived `BoundedPool` polling both when no dedicated `LISTEN` slot is
+available at subscribe time and if a granted `ProgressListener` later exhausts
+its reconnect budget mid-stream — the dead listener is stopped and its `LISTEN`
+slot is released immediately while the stream continues on the poll cadence.
+
+Every `LISTEN` stream re-resolves its pool on each (re)connect, and every
+long-lived workflow/progress poll re-resolves the primary pool on each
+iteration, so a credential rotation (`TaskQ.reload_credentials()`, `taskq ui
+serve`'s own rotation, or a host swapping `app.state.taskq_pg_pool` /
+`app.state.taskq_stream_pool`) moves the live streams onto the replacement
+without a restart. A progress stream whose resolved pool is a different object
+re-emits its `display` frame and restarts its sequence cursor, because a
+replacement pool may answer from another database whose sequence space the old
+baseline says nothing about. Keep the replacement pool's `max_size` and
+dedicated/shared mode unchanged while streams are live; a host resizing a pool
+or changing modes must drain the old streams first, because the old and new
+LISTEN budgets can otherwise overlap until those streams close.
+
+The admin surface's lifecycle is authoritative for its streams. When a
+`TaskQ` client is closed (or a deferred binding was never satisfied), a new
+stream is refused with the same `503 postgres_unavailable` outage as the pages,
+and a running admin or holds feed ends at its next keepalive or event,
+returning its SSE and `LISTEN` permits. That holds even when the stream's
+`LISTEN` transport rides a host-owned `stream_pool`, which TaskQ never closes;
+streams that read the primary pool directly (the flow progress and workflow
+run streams) end through those reads as soon as the pool is gone. The nested
+per-job progress stream checks the same primary-pool readiness at its Redis
+keepalive cadence, including when the Redis client itself is caller-owned.
 
 The per-job progress stream (`GET /admin/jobs/api/job/{job_id}/progress/stream`)
 releases its Postgres connection immediately after the initial snapshot read
@@ -1065,7 +1102,11 @@ Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-ru
 update the active base path and templates in place, without reinstalling anything or
 touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates
 every host middleware, which would discard a stateful middleware instance's accumulated
-state. The stack is rebuilt only when a handler slot must be installed for the first time
+state. When re-running `setup_admin_state(app, bundle)` for the already-active bundle with
+no replacement resource arguments after a live swap on `app.state` (`taskq_pg_pool`,
+`taskq_stream_pool`, `taskq_redis_client`, or `taskq_backend`), the live handles already
+published on `app.state` are preserved and adopted onto the bundle rather than overwritten
+with retired handles. The stack is rebuilt only when a handler slot must be installed for the first time
 after the stack is already built, or reclaimed after the host overwrote one of the admin's
 exception keys. Calling `setup_admin_state()` while constructing the app, before the
 server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below
@@ -1099,8 +1140,9 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool` | required | Asyncpg connection pool. Must be open for the lifetime of the router. |
-| `schema` | `str` | `"taskq"` | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds it in `setup_admin_state()`. |
+| `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), and its live pool, backend, and Redis client serve every route, following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
+| `schema` | `str \| None` | `None` (`"taskq"` without `client`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
@@ -1108,11 +1150,12 @@ bundle = create_router(
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin `/sse/{topic}` streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
+| `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client` (the short-lived reads stay on the client's primary pool), and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`) normalizes to shared mode. TaskQ never closes it: the pool belongs to the host. |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 
-`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it inside your lifespan so the pool is already open, then populate `app.state` via `setup_admin_state()` and mount the router:
+`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router:
 
 ```python
 from contextlib import asynccontextmanager
@@ -1148,11 +1191,13 @@ app = FastAPI(lifespan=lifespan)
 ### Host `app.state` isolation and OpenAPI hygiene
 
 `setup_admin_state()` stores all TaskQ admin state under TaskQ-namespaced
-attributes on `app.state`: `taskq_pg_pool`, `taskq_schema`,
-`taskq_redis_client`, `taskq_templates`, `taskq_settings`, `taskq_base_path`,
-`taskq_backend`, `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
-`taskq_session_verifier`, `taskq_workflow_app`, `taskq_db_clock_offset`, and
-`taskq_redis_health_cache`. A host application that
+attributes on `app.state`: `taskq_pg_pool`, `taskq_stream_pool` (the host's
+dedicated LISTEN pool, or `None` in shared mode), `taskq_schema`,
+`taskq_redis_client`, `taskq_client` (the `TaskQ` client when the router was
+wired with `client=`, otherwise `None`), `taskq_templates`, `taskq_settings`,
+`taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,
+`taskq_actor_fire_policies`, `taskq_session_verifier`, `taskq_workflow_app`,
+`taskq_db_clock_offset`, and `taskq_redis_health_cache`. A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
 without clobbering any host attributes. `taskq_exception_handlers` is internal
@@ -1176,11 +1221,14 @@ dependency publishes the bundle's instances on `request.state` for each request,
 so its pages read and refresh the same objects.
 
 For backwards compatibility with manual wiring that does not call
-`setup_admin_state()`, the `get_*` dependencies fall back to the legacy
-unnamespaced attribute names when the corresponding `taskq_*` attribute is
-absent. `get_settings` falls back to `app.state.settings` only if that value is
-actually a `TaskQSettings` instance, so a foreign host settings object is never
-misread as TaskQ configuration.
+`setup_admin_state()`, the resource dependencies fall back to the legacy
+unnamespaced attribute names only when no TaskQ wiring marker (`taskq_client`,
+`taskq_pg_pool`, or `taskq_schema`) is present. Once any marker exists, that
+wiring is authoritative: a missing namespaced resource fails closed rather than
+silently pairing it with a legacy resource from another database.
+`get_settings` falls back to `app.state.settings` only if that value is actually
+a `TaskQSettings` instance, so a foreign host settings object is never misread as
+TaskQ configuration.
 
 Admin routes (HTML pages, fragments, SSE endpoints, static assets, and the
 nested progress routes) default to `include_in_schema=False`, keeping your
@@ -1207,3 +1255,95 @@ When your host app registers an SPA catch-all route such as
 slash) redirects (`307`) to `/admin/` (preserving any query string) instead of
 falling through to the SPA 404.
 
+### Adding your own CSRF-protected form routes
+
+The admin's CSRF machinery is public: `validate_csrf` and `get_csrf_token` are
+exported from `taskq.web.admin` alongside `create_router`, `setup_admin_state`,
+and `get_stream_pool`, so a host's custom form routes never import from a
+private module.
+
+**`validate_csrf` is CSRF protection only.** It compares the `taskq_csrf_token`
+cookie against the submitted `csrf_token` form field and refuses a missing or
+mismatched pair with a self-describing `403` (reload the page and submit
+again). It is independent of `auth_dependency`, which stays the boundary for
+who may reach the route at all, and independent of `TASKQ_ADMIN_ACTIONS_ENABLED`,
+which gates the admin's own mutation routes only — a host's custom route runs
+by the host's own policy, and a deployment with actions disabled still serves
+its CSRF-protected custom forms.
+
+Register custom routes on `bundle.router` **before** `app.include_router(...)`:
+every route registered on the admin router is served through its CSRF route
+class, so the first `GET` issues the synchronizer token — as an `HttpOnly`,
+`Secure` (per `TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and
+the same value to the page through the `get_csrf_token` dependency for the
+hidden form field. The `POST` then declares `validate_csrf` and compares the
+halves:
+
+```python no-exec — not executed: needs a live pool and a running server; the behaviour is pinned end-to-end by the embedded-mount tests
+import asyncpg
+import uvicorn
+from contextlib import asynccontextmanager
+from html import escape
+
+from fastapi import Depends, FastAPI
+from fastapi.responses import HTMLResponse, PlainTextResponse
+
+from taskq.web.admin import (
+    create_router,
+    get_csrf_token,
+    setup_admin_state,
+    validate_csrf,
+)
+
+bundle = create_router(
+    base_path="/admin",
+    auth_dependency=None,  # dev only; pass a FastAPI dependency outside dev
+)
+
+
+@bundle.router.get("/broadcast")
+def broadcast_form(token=Depends(get_csrf_token)) -> HTMLResponse:
+    # The admin's route class minted the token for this GET: `get_csrf_token`
+    # returns the same value the response is setting as the cookie.
+    return HTMLResponse(
+        '<form method="post" action="/admin/broadcast">'
+        f'<input type="hidden" name="csrf_token" value="{escape(token)}">'
+        '<label for="broadcast-message">Message</label>'
+        '<input id="broadcast-message" name="message">'
+        '<button type="submit">Announce</button></form>'
+    )
+
+
+@bundle.router.post("/broadcast")
+async def broadcast(_csrf=Depends(validate_csrf)) -> PlainTextResponse:
+    return PlainTextResponse("announced")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pool = await asyncpg.create_pool("postgresql://user:pass@localhost:5432/taskq")
+    try:
+        setup_admin_state(app, bundle, pg_pool=pool)
+        # Included only after the custom routes above are registered, so the
+        # admin's CSRF route class serves them.
+        app.include_router(bundle.router, prefix="/admin")
+        yield
+    finally:
+        await pool.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8090)
+```
+
+When building HTML directly, escape the token for its attribute context as
+above (Jinja's autoescape does this for template-rendered forms): an existing
+cookie is request-controlled input.
+
+Declare the host's own authentication on the custom routes exactly as on any
+other host route (a route dependency, or `auth_dependency` on the bundle): the
+two boundaries stay independent. A caller who passes authentication still needs
+the minted cookie-and-form pair, and a valid token pair never vouches for the
+caller's identity.

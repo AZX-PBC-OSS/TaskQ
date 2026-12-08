@@ -1,21 +1,20 @@
-"""The consolidated admin-UI fix wave's pins (B1-B5, U1-U7, D1/D2/D4).
+"""Behavioural regression pins for the repaired admin-UI defects.
 
-Every pin is the mutation-checked teeth of one finding from the admin-UI
-audit: revert the fix and the pin reds. The findings live in the review
-ledger; this file holds the UI-side half, ``tests/test_api_fix_wave.py``
-the API-side half.
+Every test here is the mutation-checked teeth of one repair: revert the
+repair and the pin reds. The pins drive the served pages and their served
+JS.
 
-B1 - the shipped deployments never passed a backend to ``create_router``,
-     so every backend-mediated mutation button (cancel / retry / run-now)
-     posted to a route that answered 503. The server-side half: a
-     deployment with no backend must not RENDER the dead buttons at all
-     (the templates read the bundle off the render context).
-B2 - ``TASKQ_ADMIN_ACTIONS_ENABLED=false`` (the default) still rendered
-     every action form, and the POST refusal came out as a CSRF error
-     (the CSRF dependency ran before the enabled-check) - a config state
-     reported as a token problem. The enabled-check now runs first with
-     an actionable message, and disabled deployments render a banner and
-     no forms.
+The shipped deployments never passed a backend to ``create_router``, so
+every backend-mediated mutation button (cancel / retry / run-now)
+posted to a route that answered 503. A deployment
+with no backend must not RENDER the dead buttons at all (the templates
+read the bundle off the render context).
+
+``TASKQ_ADMIN_ACTIONS_ENABLED=false`` (the default) still rendered every
+action form, and the POST refusal came out as a CSRF error (the CSRF
+dependency ran before the enabled-check) - a config state reported as a
+token problem. The enabled-check now runs first with an actionable
+message, and disabled deployments render a banner and no forms.
 """
 
 # ruff: noqa: S608  # Why: every schema interpolation is a fixture-derived test
@@ -114,7 +113,7 @@ def _actions_env(monkeypatch: pytest.MonkeyPatch, actions_enabled: bool | None) 
     monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
 
 
-# ── B1: no backend on the bundle → the backend-mediated buttons must not render ─
+# ── no backend on the bundle → the backend-mediated buttons must not render ─────
 
 
 async def test_job_detail_without_backend_renders_no_backend_buttons(
@@ -159,7 +158,7 @@ async def test_job_detail_with_backend_renders_the_buttons(
     assert "Cancel Job" in resp.text
 
 
-# ── B2: disabled actions → no forms, one banner, an actionable POST refusal ─
+# ── disabled actions → no forms, one banner, an actionable POST refusal ──────
 
 
 async def test_job_detail_with_actions_disabled_renders_no_forms_and_one_banner(
@@ -225,34 +224,12 @@ async def test_enabled_actions_post_still_requires_csrf(
     assert "CSRF" in resp.text
 
 
-# ── B1: the shipped example deployments pass a backend ────────────────────
+# The shipped examples' backend wiring is exercised through their real apps:
+# the embedded trigger's lifespan smoke asserts its live Backend, and the
+# compose stack cancels a job through the sidecar's admin route.
 
 
-_EXAMPLES = (
-    ("examples/app.py", "the embedded-shape trigger app"),
-    ("examples/admin_app.py", "the sidecar-shape admin app"),
-)
-
-
-@pytest.mark.parametrize(("path", "role"), _EXAMPLES)
-def test_example_deployments_pass_a_backend(path: str, role: str) -> None:
-    """B1's wiring half: both shipped example deployments hand the admin
-    router a Backend, so their action buttons WORK (the compose-stack e2e
-    drives a live cancel through them)."""
-    import inspect
-
-    import examples.admin_app
-    import examples.app
-
-    module = examples.app if path.endswith("app.py") else examples.admin_app
-    source = inspect.getsource(module)
-    assert re.search(r"create_router\([^)]*backend=", source, re.DOTALL), (
-        f"{role} ({path}) mounts the admin router without backend=: every "
-        "backend-mediated action button on that deployment posts to a 503"
-    )
-
-
-# ── B3: the live progress nodes carry the server template's classes ──────
+# ── the live progress nodes carry the server template's classes ──────────
 
 _REALTIME_JS = (
     Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "realtime.js"
@@ -263,7 +240,7 @@ _REALTIME_JS = (
 # and the poll answers a changed snapshot, so the first live event must
 # replace the snapshot entry (no stale twin) with nodes carrying the same
 # Tailwind classes the template renders.
-_B3_HARNESS = r"""
+_REALTIME_PROGRESS_HARNESS = r"""
 const fs = require("fs");
 const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
 
@@ -381,13 +358,13 @@ main();
 
 @requires_node
 def test_live_progress_entry_uses_the_server_templates_classes() -> None:
-    """B3's styling half: the first live progress event renders with the
+    """Styling half of the live-progress pin: the first live progress event renders with the
     same Tailwind classes the server template renders the snapshot entry
     with - the visible bar (track + fill), not an unstyled skeleton."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and path are this file's own constants.
-        [node, "-e", _B3_HARNESS, "--", str(_REALTIME_JS)],
+        [node, "-e", _REALTIME_PROGRESS_HARNESS, "--", str(_REALTIME_JS)],
         capture_output=True,
         text=True,
         check=True,
@@ -401,13 +378,13 @@ def test_live_progress_entry_uses_the_server_templates_classes() -> None:
 
 @requires_node
 def test_first_live_event_replaces_the_server_rendered_snapshot() -> None:
-    """B3's twin half: the first live event REPLACES the server-rendered
+    """Twin half of the live-progress pin: the first live event REPLACES the server-rendered
     snapshot entry - appending next to it froze the boot snapshot above
     the live bar forever (the stale twin)."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and path are this file's own constants.
-        [node, "-e", _B3_HARNESS, "--", str(_REALTIME_JS)],
+        [node, "-e", _REALTIME_PROGRESS_HARNESS, "--", str(_REALTIME_JS)],
         capture_output=True,
         text=True,
         check=True,
@@ -418,11 +395,11 @@ def test_first_live_event_replaces_the_server_rendered_snapshot() -> None:
     assert len(out["liveClasses"]) == 1, out["liveClasses"]
 
 
-# ── B5: the Alpine tab race ───────────────────────────────────────────────
+# ── the Alpine tab race ───────────────────────────────────────────────────
 
 _ADMIN_JS = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "admin.js"
 
-_B5_HARNESS = r"""
+_TAB_SWITCH_HARNESS = r"""
 const fs = require("fs");
 const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
 
@@ -467,14 +444,14 @@ process.stdout.write(JSON.stringify(log));
 
 @requires_node
 def test_switch_tab_submits_the_clicked_tab_not_the_previous_one() -> None:
-    """B5: switchTab sets the hidden input's value DIRECTLY before
+    """switchTab sets the hidden input's value DIRECTLY before
     requestSubmit - Alpine's :value binding flushes asynchronously, so the
     submitted form carried the PREVIOUS tab and the server rendered (and
     the poll kept re-serving) the tab the operator just left."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
-        [node, "-e", _B5_HARNESS, "--", str(_ADMIN_JS)],
+        [node, "-e", _TAB_SWITCH_HARNESS, "--", str(_ADMIN_JS)],
         capture_output=True,
         text=True,
         check=True,
@@ -483,7 +460,7 @@ def test_switch_tab_submits_the_clicked_tab_not_the_previous_one() -> None:
     assert log == ["submit:tab=archived:live=on"], log
 
 
-# ── D2: one source for the status colors ──────────────────────────────────
+# ── one source for the status colors ──────────────────────────────────────
 
 
 def test_status_classes_blob_is_served_from_the_single_python_source(
@@ -505,7 +482,7 @@ def test_status_classes_blob_is_served_from_the_single_python_source(
     assert "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300" in macro
 
 
-_B5_D2_HARNESS = r"""
+_STATUS_MAP_HARNESS = r"""
 const fs = require("fs");
 const src = fs.readFileSync(process.argv[process.argv.length - 2], "utf8");
 const mode = process.argv[process.argv.length - 1];
@@ -554,12 +531,12 @@ process.stdout.write(JSON.stringify({
 
 @requires_node
 def test_admin_js_derives_its_status_maps_from_the_server_blob() -> None:
-    """D2: the three JS maps are DERIVED views of the server's blob - a
+    """The three JS maps are DERIVED views of the server's blob - a
     status that exists only in the server map still renders correctly."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
-        [node, "-e", _B5_D2_HARNESS, "--", str(_ADMIN_JS), "with-blob"],
+        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "with-blob"],
         capture_output=True,
         text=True,
         check=True,
@@ -575,12 +552,12 @@ def test_admin_js_derives_its_status_maps_from_the_server_blob() -> None:
 
 @requires_node
 def test_admin_js_has_no_hand_maintained_status_map_fallback() -> None:
-    """D2's mutation tooth: with the blob absent, the maps answer NOTHING
+    """Mutation tooth of the derived-maps pin: with the blob absent, the maps answer NOTHING
     (there is no hardcoded copy left to fall back to - the four maps died)."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
-        [node, "-e", _B5_D2_HARNESS, "--", str(_ADMIN_JS), "no-blob"],
+        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "no-blob"],
         capture_output=True,
         text=True,
         check=True,
@@ -591,7 +568,7 @@ def test_admin_js_has_no_hand_maintained_status_map_fallback() -> None:
     assert out["badge"] == "", out
 
 
-# ── D4: the a11y attributes ───────────────────────────────────────────────
+# ── the a11y attributes ─────────────────────────────────────────────────────
 
 
 def test_status_combobox_carries_a11y_state(
@@ -619,11 +596,12 @@ def test_row_view_action_carries_an_accessible_name(
     assert 'aria-label="View job {{ job.id }}"' in source
 
 
-# ── U1: the Postgres-unreachable handler ─────────────────────────────────
+# ── the Postgres-unreachable handler ─────────────────────────────────────
 
 
 def _make_broken_pg_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    """An admin app whose PG is unreachable, the deployment U1's proof runs."""
+    """An admin app whose PG is unreachable - the deployment the
+    Postgres-unreachable pins run against."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     pool = UnreachablePgPool()
     bundle = create_router(pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
@@ -636,7 +614,7 @@ def _make_broken_pg_app(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 def test_pg_down_html_routes_render_the_branded_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U1: with Postgres unreachable, an HTML page request renders the
+    """With Postgres unreachable, an HTML page request renders the
     branded error page (a 503 that says the queue database is unreachable
     and retries itself), never a bare wall."""
     client = _make_broken_pg_app(monkeypatch)
@@ -650,7 +628,7 @@ def test_pg_down_html_routes_render_the_branded_page(
 def test_pg_down_json_routes_get_the_503_envelope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U1: a JSON route answers the machine envelope + Retry-After, so
+    """A JSON route answers the machine envelope + Retry-After, so
     monitors and scripts get a status to react to."""
     client = _make_broken_pg_app(monkeypatch)
     resp = client.get("/jobs/count")
@@ -703,7 +681,7 @@ def _make_server_ordered_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 def test_the_branded_400_survives_the_server_boot_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U2 under the server's boot order: the lifespan-scope middleware
+    """The branded 400 under the server's boot order: the lifespan-scope middleware
     snapshot must not strand the error handlers in dead code.
 
     Live (compose sidecar, uvicorn): a refused status filter answered the
@@ -720,6 +698,7 @@ def test_the_branded_400_survives_the_server_boot_order(
         assert state.json() == {"state": "open"}, "requests must execute while the lifespan is live"
 
         resp = client.get("/jobs", params={"status": "pendng"}, headers={"Accept": "text/html"})
+        assert resp.status_code == 400, resp.text[:200]
         assert resp.headers.get("content-type", "").startswith("text/html"), (
             f"a browser's bad filter must render the error page under the "
             f"server's boot order, got: {resp.status_code} {resp.text[:200]}"
@@ -734,7 +713,7 @@ def test_the_branded_400_survives_the_server_boot_order(
 def test_the_branded_503_survives_the_server_boot_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U1 under the server's boot order: PG unreachable + a browser ask
+    """The branded 503 under the server's boot order: PG unreachable + a browser ask
     renders the self-retrying branded page, never the bare 500 wall - with
     the requests running against the live lifespan."""
     app = _make_server_ordered_app(monkeypatch)
@@ -753,7 +732,7 @@ def test_the_branded_503_survives_the_server_boot_order(
     )
 
 
-# ── U2: HTML-wanting requests get rendered error pages ───────────────────
+# ── HTML-wanting requests get rendered error pages ───────────────────────
 
 
 async def test_missing_job_renders_a_404_page_not_a_json_wall(
@@ -761,7 +740,7 @@ async def test_missing_job_renders_a_404_page_not_a_json_wall(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U2: a job id that does not exist renders the error page for a
+    """A job id that does not exist renders the error page for a
     browser; the JSON shape stays for the API-ish routes."""
 
     _actions_env(monkeypatch, None)
@@ -783,7 +762,7 @@ async def test_bad_filter_renders_a_400_page_naming_the_accepted_values(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U2: a bogus status filter renders the 400 page whose body carries
+    """A bogus status filter renders the 400 page whose body carries
     the refusal's detail (which already names the accepted set)."""
     _actions_env(monkeypatch, None)
     schema = module_pg_schema.schema_name
@@ -802,7 +781,7 @@ async def test_malformed_uuid_renders_a_422_page(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U2: a path parameter FastAPI cannot parse (a non-UUID job id) is a
+    """A path parameter FastAPI cannot parse (a non-UUID job id) is a
     rendered 422 page for a browser, not the raw JSON validation dump."""
     _actions_env(monkeypatch, None)
     schema = module_pg_schema.schema_name
@@ -817,7 +796,7 @@ async def test_api_ish_routes_stay_json_on_validation_errors(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U2's boundary: the machine routes (/jobs/count, /jobs/api/*) never
+    """The machine-route boundary: /jobs/count and /jobs/api/* never
     render HTML - a script's 422 stays JSON."""
     _actions_env(monkeypatch, None)
     schema = module_pg_schema.schema_name
@@ -827,7 +806,7 @@ async def test_api_ish_routes_stay_json_on_validation_errors(
     assert resp.headers.get("content-type", "").startswith("application/json")
 
 
-# ── U3: the direction-aware prev/next pair on history + queue detail ─────
+# ── the direction-aware prev/next pair on history + queue detail ─────
 
 
 async def _seed_history_rows(conn: asyncpg.Connection, schema: str, count: int) -> None:
@@ -874,8 +853,8 @@ async def test_history_page_reached_by_a_cursor_renders_a_previous_link(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """U3 (history): a paged-into page carries a Previous link that walks
-    BACKWARD (cursor_dir=prev). The one-way pagination finding: the page
+    """History pagination: a paged-into page carries a Previous link that walks
+    BACKWARD (cursor_dir=prev). The one-way pagination defect: the page
     only ever rendered Next, so an operator who paged deep had to walk
     the browser back button through stale filters to return."""
     schema = module_pg_schema.schema_name
@@ -898,7 +877,7 @@ async def test_first_history_page_renders_previous_as_disabled(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """U3: the unpaged first page has no previous - the control renders
+    """The unpaged first page has no previous - the control renders
     disabled, not absent (the pair's shape matches the jobs table's). The
     page is paged-INTO-able (a full page of rows, a Next below it), so the
     pair renders with Previous disabled."""
@@ -913,7 +892,7 @@ async def test_first_history_page_renders_previous_as_disabled(
     assert 'aria-disabled="true"' in resp.text
 
 
-# ── U4: the jobs-table header counts the filtered set ────────────────────
+# ── the jobs-table header counts the filtered set ─────────────────────
 
 
 async def test_jobs_header_shows_the_range_with_the_total(
@@ -921,7 +900,7 @@ async def test_jobs_header_shows_the_range_with_the_total(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """U4: the header renders the "1-N of M" range server-side (the count
+    """The header renders the "1-N of M" range server-side (the count
     over the same filters the rows came from) instead of a bare page-row
     number the footer duplicated."""
     schema = module_pg_schema.schema_name
@@ -939,7 +918,7 @@ async def test_jobs_footer_no_longer_duplicates_the_count(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """U4: the pagination footer's page-only "Showing N results" is gone
+    """The pagination footer's page-only "Showing N results" is gone
     (the header owns the count; two numbers read as two contradicting
     counts)."""
     schema = module_pg_schema.schema_name
@@ -957,7 +936,7 @@ async def test_jobs_count_route_applies_the_tag_filter(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """U4: /jobs/count honors every filter the /jobs page honors - the
+    """The /jobs/count route honors every filter the /jobs page honors - the
     header's "of N" must describe the filtered set. A NUL in a tag is the
     clean 400 the shared parser gives (before the route grew the filter,
     the parameter was dropped in silence)."""
@@ -1076,7 +1055,7 @@ def test_admin_js_refreshes_the_total_from_the_swapped_fragment() -> None:
     assert out["range"] == "1\u20130 of 3,210", out["range"]
 
 
-# ── U5: rate-limit buckets outside this process's registry render read-only ─
+# ── rate-limit buckets outside this process's registry render read-only ─────
 
 
 class _RLRedisPipeline:
@@ -1173,7 +1152,7 @@ async def test_registry_absent_bucket_renders_read_only_no_dead_reset(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U5: a bucket that exists only as worker-published PG state (the
+    """A bucket that exists only as worker-published PG state (the
     registry in THIS process has no primitive) renders read-only - the
     reset route answers 404 for it, so a rendered button is a dead one."""
     await _seed_worker_published_bucket(
@@ -1192,7 +1171,7 @@ async def test_registry_absent_bucket_renders_read_only_no_dead_reset(
     assert "managed by the worker process" in row[:2000]
 
 
-# ── U6: the empty redis-state cell is an em-dash ─────────────────────────
+# ── the empty redis-state cell is an em-dash ─────────────────────────────
 
 
 async def test_empty_redis_state_cell_renders_an_em_dash(
@@ -1201,7 +1180,7 @@ async def test_empty_redis_state_cell_renders_an_em_dash(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U6: a bucket with no Redis state renders an em-dash in the cell -
+    """A bucket with no Redis state renders an em-dash in the cell -
     the Python dict repr ({}) that leaked before is a debugging artifact,
     not a value."""
     await _seed_worker_published_bucket(
@@ -1216,7 +1195,7 @@ async def test_empty_redis_state_cell_renders_an_em_dash(
     assert "{}" not in resp.text, "the raw dict repr must not render as a cell value"
 
 
-# ── U7: the job-detail timestamps are humanized, absolute in title ────────
+# ── the job-detail timestamps are humanized, absolute in title ──────────
 
 
 async def _seed_job_with_event_and_audit(conn: asyncpg.Connection, schema: str) -> Any:
@@ -1248,7 +1227,7 @@ async def test_job_detail_humanizes_the_event_log_and_audit_trail(
     module_pg_schema: ModulePgSchema,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """U7: the event log and the audit trail render the humanized age
+    """The event log and the audit trail render the humanized age
     (the same time_ago filter the lists use) with the absolute instant in
     the title attribute - the two raw ISO columns read as noise where
     every other page says '9 months ago'."""
@@ -1268,7 +1247,7 @@ async def test_job_detail_humanizes_the_event_log_and_audit_trail(
 
 
 def test_job_card_dead_time_ago_macro_is_deleted() -> None:
-    """U7's cleanup: the dead time_ago MACRO in job_card.html (a shadow of
+    """Cleanup pin: the dead time_ago MACRO in job_card.html (a shadow of
     the factory's real time_ago FILTER every template actually uses) is
     gone - a second definition of the same name is a drift trap."""
     from pathlib import Path
@@ -1286,7 +1265,7 @@ def test_job_card_dead_time_ago_macro_is_deleted() -> None:
 
 
 def test_dead_sse_console_partial_is_deleted() -> None:
-    """D1: the never-included SSE console partial is gone; nothing
+    """The never-included SSE console partial is gone; nothing
     extends or includes it."""
     from pathlib import Path
 

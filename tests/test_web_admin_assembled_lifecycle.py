@@ -1,0 +1,1115 @@
+"""Assembled admin lifecycle integration tests against real PostgreSQL and Redis.
+
+Drives the host's real assembly: a :class:`~taskq.TaskQ` client, a FastAPI app
+whose lifespan opens it and binds the bundle via :func:`setup_admin_state`,
+real PostgreSQL pools rotated via :meth:`~taskq.TaskQ.reload_credentials`, a
+dedicated host ``stream_pool``, and a real Redis broker. Every request reaches
+the production entry points with no hand-assembled ``app.state`` and no
+doubled internal collaborators.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
+
+import asyncpg
+import httpx
+import pytest
+from pydantic import BaseModel
+
+pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
+import pytest_asyncio
+from fastapi import Depends, FastAPI
+
+from taskq import TaskQ
+from taskq._ids import new_base62, new_job_id, new_uuid
+from taskq._json import dumps_str
+from taskq.actor import actor
+from taskq.migrate import apply_pending
+from taskq.testing.assertions import wait_for_condition
+from taskq.web.admin import (
+    AdminBundle,
+    create_router,
+    get_csrf_token,
+    get_pg_pool,
+    get_redis_client,
+    setup_admin_state,
+    validate_csrf,
+)
+from taskq.web.progress import create_router as create_progress_router
+from tests._sse_asgi import (
+    abort_before_first_chunk as _abort_before_first_admin_chunk,
+)
+from tests._sse_asgi import (
+    open_sse_stream as _drive_admin_stream,
+)
+from tests.web_admin._fixtures import live_lifespan
+
+pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
+
+_SCHEMA_LABEL = f"twa_life_{new_base62()}".lower()
+
+
+@pytest.fixture(autouse=True)
+def _dev_environment(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: pytest autouse fixture consumed by test runner, not called directly.
+    """Exercise assembled lifecycle wiring without requiring auth boilerplate."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+
+
+@pytest_asyncio.fixture
+async def pool(pg_dsn: str) -> AsyncIterator[asyncpg.Pool]:
+    """Fresh migrated schema + asyncpg pool per test."""
+    setup = await asyncpg.connect(pg_dsn)
+    try:
+        await setup.execute(f'DROP SCHEMA IF EXISTS "{_SCHEMA_LABEL}" CASCADE')
+        await apply_pending(setup, schema=_SCHEMA_LABEL)
+    finally:
+        await setup.close()
+
+    pg_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=4)
+    assert pg_pool is not None
+    try:
+        yield pg_pool
+    finally:
+        await pg_pool.close()
+
+
+async def _seed_running_job(
+    conn: asyncpg.Connection, *, queue: str, worker_id: uuid.UUID
+) -> uuid.UUID:
+    jid = new_job_id()
+    expires_at = datetime.now(UTC) + timedelta(seconds=60)
+    await conn.execute(
+        f"""INSERT INTO {_SCHEMA_LABEL}.jobs (
+            id, actor, queue, payload, max_attempts, retry_kind,
+            status, priority, attempt, scheduled_at, schedule_to_close,
+            locked_by_worker, lock_expires_at, started_at, last_heartbeat_at
+        ) VALUES (
+            $1, $2, $3, $4::jsonb, 3, 'transient',
+            'running', 0, 1, now(), now() + interval '60 seconds',
+            $5, $6, now(), now()
+        )""",  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+        jid,
+        "test_actor",
+        queue,
+        '{"key": "value"}',
+        worker_id,
+        expires_at,
+    )
+    return jid
+
+
+class _AssembledPayload(BaseModel):
+    value: int = 1
+
+
+@actor(name="assembled_admin_actor")
+async def _assembled_actor(_payload: _AssembledPayload) -> None:
+    pass
+
+
+def _rotating_client(
+    pg_dsn: str,
+    *,
+    max_size: int = 2,
+    redis_url: str | None = None,
+    redis_client: Any | None = None,
+) -> tuple[TaskQ, list[asyncpg.Pool]]:
+    """A TaskQ client whose pool factory builds the real pools it rotates to."""
+    built: list[asyncpg.Pool] = []
+
+    async def _build_pool() -> asyncpg.Pool:
+        pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=max_size)
+        assert pool is not None
+        built.append(pool)
+        return pool
+
+    client = TaskQ(
+        pool_factory=_build_pool,
+        schema=_SCHEMA_LABEL,
+        redis_url=redis_url,
+        redis_client=redis_client,
+    )
+    return client, built
+
+
+def _client_wired_admin_app(
+    tq: TaskQ,
+    *,
+    stream_pool: asyncpg.Pool | None = None,
+    mount_progress: bool = False,
+    host_routes: Callable[[AdminBundle], None] | None = None,
+) -> tuple[FastAPI, AdminBundle]:
+    """The host's assembly: router and bundle built before the lifespan opens
+    anything, with the live resources bound by ``setup_admin_state`` at startup.
+    """
+    bundle = create_router(client=tq, base_path="/admin", stream_pool=stream_pool)
+    app = FastAPI()
+    if host_routes is not None:
+        host_routes(bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    if mount_progress:
+        app.include_router(
+            create_progress_router(
+                schema=tq.schema,
+                resolve_pg_pool=get_pg_pool,
+                resolve_redis_client=get_redis_client,
+            ),
+            prefix="/jobs",
+        )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        await tq.open()
+        try:
+            setup_admin_state(application, bundle)
+            yield
+        finally:
+            await tq.close()
+
+    app.router.lifespan_context = lifespan
+    return app, bundle
+
+
+@asynccontextmanager
+async def _admin_client(
+    app: FastAPI, *, base_url: str = "http://test"
+) -> AsyncGenerator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=base_url
+    ) as client:
+        yield client
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+@pytest.mark.parametrize("redis_shape", ["url", "client"])
+async def test_client_wired_admin_serves_the_assembled_host_from_real_services(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, redis_shape: str
+) -> None:
+    """A router built before the lifespan serves the host's pages, JSON, Redis
+    views, and DLQ reads from the real client once ``setup_admin_state`` binds
+    it - both for a Redis URL the client opens and a caller-supplied handle.
+
+    ``pool`` only migrates and seeds this test's schema; every admin read below
+    goes through the client's own pool.
+    """
+    supplied_redis: Any | None = None
+    if redis_shape == "client":
+        import redis.asyncio as redis_async
+
+        supplied_redis = redis_async.from_url(redis_url)
+    tq, built = _rotating_client(
+        pg_dsn,
+        redis_url=redis_url if redis_shape == "url" else None,
+        redis_client=supplied_redis,
+    )
+    app, bundle = _client_wired_admin_app(tq)
+    try:
+        async with (
+            live_lifespan(app),
+            _admin_client(app) as client,
+        ):
+            assert bundle.client is tq
+            assert app.state.taskq_client is tq
+            assert app.state.taskq_stream_pool is None, "no dedicated stream pool was wired"
+            assert len(built) == 1
+
+            queues = await client.get("/admin/queues")
+            assert queues.status_code == 200, queues.text[:200]
+            assert "real-time mode" in queues.text, (
+                "the client's Redis handle must reach the rendered mode badge"
+            )
+
+            empty = await client.get("/admin/jobs/count")
+            assert empty.status_code == 200
+            assert empty.json() == {"count": 0}
+
+            await tq.enqueue(_assembled_actor, _AssembledPayload(value=1))
+            counted = await client.get("/admin/jobs/count")
+            assert counted.status_code == 200
+            assert counted.json() == {"count": 1}, (
+                "the page's live pool must see the job the same client enqueued"
+            )
+
+            dead_letters = await client.get("/admin/dead-letters")
+            assert dead_letters.status_code == 200, dead_letters.text[:200]
+
+            mode = await client.get("/admin/sse/mode")
+            assert mode.status_code == 200
+            assert mode.json() == {"realtime": True}
+    finally:
+        if supplied_redis is not None:
+            await supplied_redis.aclose()
+
+
+async def _seed_progress_job(pool: asyncpg.Pool, *, progress_seq: int) -> uuid.UUID:
+    """One running job carrying a progress snapshot the nested router serves."""
+    async with pool.acquire() as conn:
+        job_id = await _seed_running_job(conn, queue="default", worker_id=new_uuid())
+        await conn.execute(
+            f"UPDATE {_SCHEMA_LABEL}.jobs SET progress_seq = $2, progress_state = $3::jsonb "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+            "WHERE id = $1",
+            job_id,
+            progress_seq,
+            dumps_str({"step": progress_seq}),
+        )
+    return job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_client_wiring_follows_rotation_across_pages_dead_letters_and_nested_progress(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str
+) -> None:
+    """A mid-flight ``reload_credentials()`` moves every read the admin serves
+    onto the replacement pool, with the old pool closed before the first
+    post-rotation request.
+
+    The admin router and the nested progress router both resolve the client's
+    live pool per request, so a read that still used the closed original would
+    fail rather than quietly answer from a captured handle.
+    """
+    tq, built = _rotating_client(pg_dsn, max_size=4, redis_url=redis_url)
+    app, _bundle = _client_wired_admin_app(tq, mount_progress=True)
+    async with live_lifespan(app), _admin_client(app) as client:
+        job_id = await _seed_progress_job(tq.pg_pool, progress_seq=1)
+
+        before = await client.get(f"/jobs/api/job/{job_id}/state")
+        assert before.status_code == 200, before.text[:200]
+        assert before.json()["progress_seq"] == 1
+
+        await tq.reload_credentials()
+
+        assert built[0].is_closing(), "the rotation must close the pool it replaced"
+        assert tq.pg_pool is built[1]
+        assert app.state.taskq_client is tq
+
+        async with tq.pg_pool.acquire() as conn:
+            await conn.execute(
+                f"UPDATE {_SCHEMA_LABEL}.jobs SET progress_seq = $2, "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+                "progress_state = $3::jsonb WHERE id = $1",
+                job_id,
+                2,
+                dumps_str({"step": 2}),
+            )
+
+        rotated = await client.get(f"/jobs/api/job/{job_id}/state")
+        assert rotated.status_code == 200, rotated.text[:200]
+        assert rotated.json()["progress_seq"] == 2, (
+            "the nested progress router must read the replacement pool"
+        )
+
+        pages = await client.get("/admin/queues")
+        assert pages.status_code == 200, pages.text[:200]
+        dead_letters = await client.get("/admin/dead-letters")
+        assert dead_letters.status_code == 200, dead_letters.text[:200]
+        assert app.state.taskq_stream_pool is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_shared_streams_follow_rotation_and_keep_their_listen_budget(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In shared mode a live state feed reconnects onto the replacement pool
+    after ``reload_credentials()`` and still draws on the same bounded LISTEN
+    budget: one surviving stream leaves room for exactly one more, not a fresh
+    full allowance from a second semaphore."""
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+    import taskq.web.admin.sse as sse_module
+
+    # The rotation waits out an acquired LISTEN connection before terminating
+    # the pool; tests shrink that bound at its declared seam. The feed notices a
+    # silently terminated LISTEN session at its keepalive tick, so the tick is
+    # shrunk to the test's scale too.
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_module, "_KEEPALIVE_INTERVAL", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    max_size = 4
+    tq, built = _rotating_client(pg_dsn, max_size=max_size, redis_url=redis_url)
+    app, _bundle = _client_wired_admin_app(tq)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+
+    async with live_lifespan(app), _admin_client(app):
+        async with built[0].acquire() as seed_conn:
+            running_job = await _seed_running_job(seed_conn, queue="default", worker_id=new_uuid())
+        survivor = asyncio.create_task(
+            _drive_admin_stream(
+                app, "/admin/sse/queues", hold_until=hold, opened=opened, frames=frames
+            )
+        )
+        await asyncio.wait_for(opened.wait(), timeout=5.0)
+        # Wait until the feed genuinely checks out a LISTEN connection from the
+        # retiring pool so rotation proves reconnection rather than starting
+        # directly on the replacement pool.
+        await wait_for_condition(
+            lambda: built[0].get_size() - built[0].get_idle_size() >= 1,
+            description="the live feed checked out its LISTEN connection on the retiring pool",
+            timeout=10.0,
+        )
+
+        await tq.reload_credentials()
+        assert built[0].is_closing()
+        assert tq.pg_pool is built[1]
+
+        # The pump notices the terminated LISTEN session at its keepalive and
+        # reconnects through the replacement pool; once that connection is
+        # checked out, a real cancel reaches the surviving feed.
+        await wait_for_condition(
+            lambda: built[1].get_size() - built[1].get_idle_size() >= 1,
+            description="the surviving feed reconnected to the replacement pool",
+            timeout=10.0,
+        )
+        await tq.cancel(running_job)
+        await wait_for_condition(
+            lambda: any("state_change" in frame for frame in frames),
+            description="the rotated feed delivered the fleet's cancel event",
+            timeout=5.0,
+        )
+
+        second_hold = asyncio.Event()
+        second_opened = asyncio.Event()
+        second = asyncio.create_task(
+            _drive_admin_stream(
+                app, "/admin/sse/jobs", hold_until=second_hold, opened=second_opened
+            )
+        )
+        await asyncio.wait_for(second_opened.wait(), timeout=5.0)
+
+        refused = await asyncio.wait_for(
+            _drive_admin_stream(app, "/admin/sse/workers", timeout=5.0), timeout=10.0
+        )
+        assert refused == 503, (
+            "the rotation minted a second LISTEN budget: a third stream was admitted "
+            f"over the shared pool's limit of {max_size // 2}; got {refused}"
+        )
+
+        hold.set()
+        second_hold.set()
+        statuses = await asyncio.wait_for(asyncio.gather(survivor, second), timeout=10.0)
+        assert statuses == [200, 200]
+
+    assert len(built) == 2
+
+
+async def _assert_dedicated_stream_budget_available(app: FastAPI) -> None:
+    """Open both permits of a dedicated pool's whole-max-size budget and
+    release them, proving the previous stream left no permit behind."""
+    holds = [asyncio.Event(), asyncio.Event()]
+    opened = [asyncio.Event(), asyncio.Event()]
+    drives = [
+        asyncio.create_task(
+            _drive_admin_stream(
+                app, topic, hold_until=holds[index], opened=opened[index], timeout=5.0
+            )
+        )
+        for index, topic in enumerate(("/admin/sse/queues", "/admin/sse/jobs"))
+    ]
+    try:
+        for event in opened:
+            await asyncio.wait_for(event.wait(), timeout=5.0)
+    finally:
+        for hold in holds:
+            hold.set()
+        statuses = await asyncio.wait_for(asyncio.gather(*drives), timeout=10.0)
+    assert statuses == [200, 200], f"a leaked stream permit refused one of two streams: {statuses}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_dedicated_stream_pool_carries_the_whole_max_size_budget_while_pages_render(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-dedicated ``stream_pool`` spends its whole ``max_size`` on LISTEN
+    streams while page renders keep the (tiny) primary pool, and a primary
+    rotation leaves the isolated streams untouched - they keep receiving
+    events, and the host's pool is never closed by TaskQ.
+    """
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+    import taskq.web.admin.sse as sse_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_module, "_KEEPALIVE_INTERVAL", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    stream_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
+    assert stream_pool is not None
+    tq, built = _rotating_client(pg_dsn, max_size=1, redis_url=redis_url)
+    app, bundle = _client_wired_admin_app(tq, stream_pool=stream_pool)
+    frames: list[str] = []
+    holds = [asyncio.Event(), asyncio.Event()]
+    opened = [asyncio.Event(), asyncio.Event()]
+    drives: list[asyncio.Task[int]] = []
+    try:
+        async with live_lifespan(app), _admin_client(app) as client:
+            assert bundle.stream_pool is stream_pool
+            assert app.state.taskq_stream_pool is stream_pool
+            async with built[0].acquire() as seed_conn:
+                running_job = await _seed_running_job(
+                    seed_conn, queue="default", worker_id=new_uuid()
+                )
+
+            for index, topic in enumerate(("/admin/sse/queues", "/admin/sse/jobs")):
+                drives.append(
+                    asyncio.create_task(
+                        _drive_admin_stream(
+                            app,
+                            topic,
+                            hold_until=holds[index],
+                            opened=opened[index],
+                            frames=frames if index == 0 else None,
+                        )
+                    )
+                )
+            for event in opened:
+                await asyncio.wait_for(event.wait(), timeout=5.0)
+
+            page = await client.get("/admin/queues")
+            assert page.status_code == 200, (
+                "the page render must stay on the primary pool while the dedicated "
+                f"pool's whole budget is in LISTEN streams; got {page.status_code}"
+            )
+
+            refused = await _drive_admin_stream(app, "/admin/sse/workers", timeout=5.0)
+            assert refused == 503, (
+                f"the dedicated pool admitted a third stream over max_size=2: {refused}"
+            )
+
+            await tq.reload_credentials()
+            assert built[0].is_closing(), "the primary rotation must close the pool it replaced"
+
+            # The stream's LISTEN session lives on the host's pool, so a real
+            # cancel published through the rotated primary still reaches it.
+            await wait_for_condition(
+                lambda: stream_pool.get_size() - stream_pool.get_idle_size() >= 2,
+                description="both dedicated LISTEN sessions are checked out",
+                timeout=10.0,
+            )
+            await tq.cancel(running_job)
+            await wait_for_condition(
+                lambda: any("state_change" in frame for frame in frames),
+                description="the isolated LISTEN stream received the fleet's cancel event",
+                timeout=5.0,
+            )
+            rotated_page = await client.get("/admin/queues")
+            assert rotated_page.status_code == 200, (
+                "page reads must follow the rotated primary while the LISTEN streams stay put"
+            )
+            assert not stream_pool.is_closing(), "TaskQ must never close the host's stream pool"
+
+        for hold in holds:
+            hold.set()
+        assert await asyncio.wait_for(asyncio.gather(*drives), timeout=10.0) == [200, 200]
+        assert not stream_pool.is_closing(), (
+            "TaskQ must leave the host's stream pool open after the admin teardown"
+        )
+    finally:
+        for hold in holds:
+            hold.set()
+        for drive in drives:
+            if not drive.done():
+                drive.cancel()
+        await asyncio.gather(*drives, return_exceptions=True)
+        await stream_pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_dedicated_stream_permits_are_released_on_every_exit(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normal completion, HEAD, a pre-first-chunk disconnect, and cancellation
+    each hand both the SSE and LISTEN permits back to the dedicated pool's
+    whole-max_size budget."""
+    import taskq.web._sse_limit as sse_limit_module
+
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    stream_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
+    assert stream_pool is not None
+    tq, _built = _rotating_client(pg_dsn, max_size=1, redis_url=redis_url)
+    app, _bundle = _client_wired_admin_app(tq, stream_pool=stream_pool)
+    try:
+        async with live_lifespan(app):
+            assert await _drive_admin_stream(app, "/admin/sse/queues") == 200
+            await _assert_dedicated_stream_budget_available(app)
+
+            assert await _drive_admin_stream(app, "/admin/sse/queues", method="HEAD") == 200
+            await _assert_dedicated_stream_budget_available(app)
+
+            await _abort_before_first_admin_chunk(app, "/admin/sse/queues")
+            await _assert_dedicated_stream_budget_available(app)
+
+            hold = asyncio.Event()
+            opened = asyncio.Event()
+            cancelled = asyncio.create_task(
+                _drive_admin_stream(app, "/admin/sse/queues", hold_until=hold, opened=opened)
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            await _assert_dedicated_stream_budget_available(app)
+    finally:
+        await stream_pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+@pytest.mark.parametrize("dedicated", [False, True], ids=["shared", "dedicated"])
+@pytest.mark.parametrize("stream_topic", ["queues", "holds"])
+async def test_closing_the_client_fails_closed_and_leaves_the_host_stream_pool_open(
+    pool: asyncpg.Pool,
+    pg_dsn: str,
+    redis_url: str,
+    dedicated: bool,
+    stream_topic: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TaskQ.close()`` under a live app fails every admin surface closed -
+    branded HTML outage, machine envelope, DLQ, nested progress, and the
+    active stream - in both wiring modes, and a reopened client serves again,
+    proving the close left no lease stranded.
+
+    The dedicated ``stream_pool`` isolates LISTEN capacity, not the client
+    lifecycle: its streams end with the admin surface, hand back their LISTEN
+    connections, and the host's pool is never closed.
+    """
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+    import taskq.web.admin.sse as sse_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_module, "_KEEPALIVE_INTERVAL", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    stream_pool: asyncpg.Pool | None = None
+    if dedicated:
+        stream_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=4)
+        assert stream_pool is not None
+    tq, _built = _rotating_client(pg_dsn, max_size=4, redis_url=redis_url)
+    app, _bundle = _client_wired_admin_app(tq, stream_pool=stream_pool, mount_progress=True)
+    job_id = await _seed_progress_job(pool, progress_seq=1)
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    survivor: asyncio.Task[int] | None = None
+    try:
+        async with live_lifespan(app), _admin_client(app) as client:
+            survivor = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/admin/sse/{stream_topic}",
+                    hold_until=hold,
+                    opened=opened,
+                    timeout=30.0,
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+
+            await tq.close()
+
+            page = await client.get("/admin/queues", headers={"Accept": "text/html"})
+            assert page.status_code == 503, page.text[:200]
+            assert page.headers["retry-after"] == "5"
+
+            envelope = await client.get("/admin/jobs/count")
+            assert envelope.status_code == 503
+            assert envelope.json() == {"detail": "postgres_unavailable"}
+            assert envelope.headers["retry-after"] == "2"
+
+            dead_letters = await client.get("/admin/dead-letters")
+            assert dead_letters.status_code == 503, dead_letters.text[:200]
+
+            nested = await client.get(f"/jobs/api/job/{job_id}/state")
+            assert nested.status_code == 503, nested.text[:200]
+            assert nested.json() == {"detail": "postgres_unavailable"}
+            assert nested.headers["retry-after"] == "2"
+
+            flow_stream = await _drive_admin_stream(
+                app, f"/admin/api/flow/{new_uuid()}/progress/stream", timeout=5.0
+            )
+            assert flow_stream == 503, (
+                "the flow progress stream must be refused before headers, not opened empty"
+            )
+
+            # A drive that never ended would fall back to its own 30 s deadline;
+            # the client close must end it long before that in both modes.
+            assert await asyncio.wait_for(survivor, timeout=8.0) == 200, (
+                "a closed client must end the active stream cleanly in both wiring modes"
+            )
+            if stream_pool is not None:
+                await wait_for_condition(
+                    lambda: stream_pool.get_size() - stream_pool.get_idle_size() == 0,
+                    description="the ended stream released its dedicated LISTEN connection",
+                    timeout=10.0,
+                )
+                assert not stream_pool.is_closing(), "TaskQ must never close the host's stream pool"
+
+            # A new stream is refused before it can take a permit.
+            assert await _drive_admin_stream(app, "/admin/sse/queues", timeout=5.0) == 503
+
+            # The closed client's leases were released: a reopened client serves
+            # a fresh stream instead of 503.
+            await tq.open()
+            assert await _drive_admin_stream(app, "/admin/sse/queues") == 200
+            assert (await client.get("/admin/queues")).status_code == 200
+    finally:
+        hold.set()
+        if survivor is not None and not survivor.done():
+            survivor.cancel()
+            await asyncio.gather(survivor, return_exceptions=True)
+        if stream_pool is not None:
+            await stream_pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+@pytest.mark.parametrize("redis_shape", ["client", "url"], ids=["caller-owned", "client-owned"])
+async def test_closing_client_ends_nested_progress_stream(
+    pool: asyncpg.Pool,
+    pg_dsn: str,
+    redis_url: str,
+    redis_shape: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the client ends an active nested progress stream for either
+    Redis ownership mode, without relying on the broker handle being closed."""
+    import redis.asyncio as redis_async
+
+    import taskq.web.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.05)
+    supplied_redis = redis_async.from_url(redis_url) if redis_shape == "client" else None
+    tq, _built = _rotating_client(
+        pg_dsn,
+        redis_url=redis_url if redis_shape == "url" else None,
+        redis_client=supplied_redis,
+    )
+    app, _bundle = _client_wired_admin_app(tq)
+    job_id = await _seed_progress_job(pool, progress_seq=1)
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    drive: asyncio.Task[int] | None = None
+    try:
+        async with live_lifespan(app):
+            drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/admin/jobs/api/job/{job_id}/progress/stream",
+                    hold_until=hold,
+                    opened=opened,
+                    timeout=30.0,
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+
+            await tq.close()
+
+            assert await asyncio.wait_for(drive, timeout=2.0) == 200
+    finally:
+        hold.set()
+        if drive is not None:
+            if not drive.done():
+                drive.cancel()
+            await asyncio.gather(drive, return_exceptions=True)
+        if supplied_redis is not None:
+            await supplied_redis.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_deferred_raw_wiring_binds_live_resources_and_follows_a_host_rotation(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str
+) -> None:
+    """The deferred raw shape a host builds before its lifespan: the readiness
+    boundary publishes the pool and Redis handle, DLQ reads go through the
+    live-pool read adapter, and a host rotation of ``taskq_pg_pool`` (the
+    ``taskq ui serve`` shape) is followed without re-wiring."""
+    import redis.asyncio as redis_async
+
+    redis_client = redis_async.from_url(redis_url)
+    bundle = create_router(schema=_SCHEMA_LABEL, base_path="/admin")
+    assert bundle.pg_pool is None, "construction must not invent a pool"
+    app = FastAPI()
+    app.include_router(bundle.router, prefix="/admin")
+    replacement: asyncpg.Pool | None = None
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        setup_admin_state(application, bundle, pg_pool=pool, redis_client=redis_client)
+        yield
+
+    app.router.lifespan_context = lifespan
+    try:
+        async with live_lifespan(app), _admin_client(app) as client:
+            assert app.state.taskq_pg_pool is pool
+            assert app.state.taskq_redis_client is redis_client
+            assert app.state.taskq_client is None
+
+            dead_letters = await client.get("/admin/dead-letters")
+            assert dead_letters.status_code == 200, dead_letters.text[:200]
+
+            replacement = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
+            assert replacement is not None
+            app.state.taskq_pg_pool = replacement
+            await pool.close()
+
+            assert (await client.get("/admin/dead-letters")).status_code == 200, (
+                "the read adapter must resolve the live pool, not the closed original"
+            )
+            assert (await client.get("/admin/queues")).status_code == 200
+    finally:
+        if replacement is not None:
+            await replacement.close()
+        await redis_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_custom_csrf_form_route_runs_on_a_client_wired_admin_app(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host's custom GET→POST form registered on ``bundle.router`` uses the
+    public ``get_csrf_token``/``validate_csrf`` surface through the real
+    assembled app, independent of the admin's own actions gate."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
+
+    def _register_broadcast(bundle: AdminBundle) -> None:
+        @bundle.router.get("/host/broadcast")
+        def broadcast_form(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+            token: Annotated[str, Depends(get_csrf_token)],
+        ) -> dict[str, str]:
+            return {"token": token}
+
+        @bundle.router.post("/host/broadcast")
+        async def broadcast(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+            _csrf: Annotated[None, Depends(validate_csrf)],
+        ) -> dict[str, bool]:
+            return {"accepted": True}
+
+    tq, _built = _rotating_client(pg_dsn, max_size=2, redis_url=redis_url)
+    app, _bundle = _client_wired_admin_app(tq, host_routes=_register_broadcast)
+    async with live_lifespan(app), _admin_client(app) as client:
+        form = await client.get("/admin/host/broadcast")
+        assert form.status_code == 200, form.text[:200]
+        token = form.json()["token"]
+        assert client.cookies.get("taskq_csrf_token") == token
+
+        accepted = await client.post("/admin/host/broadcast", data={"csrf_token": token})
+        assert accepted.status_code == 200, accepted.text[:200]
+        assert accepted.json() == {"accepted": True}
+
+        refused = await client.post("/admin/host/broadcast", data={"csrf_token": "stale"})
+        assert refused.status_code == 403
+
+
+@pytest.mark.integration
+@pytest.mark.saml
+def test_saml_replay_store_is_shared_through_client_wired_admin_replicas(
+    pool: asyncpg.Pool, pg_dsn: str
+) -> None:
+    """Two admin replicas wired through their own ``TaskQ`` clients share the
+    Postgres SAML replay store: an assertion replica A consumed is refused on
+    replica B, and the consumed rows are visible in the schema A wrote."""
+    pytest.importorskip("onelogin.saml2.auth")
+    from fastapi.testclient import TestClient
+
+    from taskq.web.admin.auth.saml import create_saml_auth
+    from tests._sso_saml_crypto import build_saml_response
+    from tests.test_sso_saml import (
+        _TEST_BASE_URL,  # pyright: ignore[reportPrivateUsage]  # Why: shared fixture constant, the base URL the fixture crypto is built for.
+        _correlation_cookie,  # pyright: ignore[reportPrivateUsage]  # Why: shared helper, the same capture semantics as the single-bundle suites.
+        _do_login,  # pyright: ignore[reportPrivateUsage]  # Why: shared helper (spies OneLogin's login to return the issued request ID).
+    )
+
+    def _replica() -> TestClient:
+        tq = TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL)
+        app, _bundle = _client_wired_admin_app(tq)
+        sso = create_saml_auth(_saml_config(), base_path="/admin")
+        app.include_router(sso.router, prefix="/admin")
+        return TestClient(app, base_url=_TEST_BASE_URL)
+
+    with _replica() as client_a, _replica() as client_b:
+        request_id = _do_login(client_a)
+        correlation_cookie = _correlation_cookie(client_a)
+        response = build_saml_response(nameid="shared-replay-user", in_response_to=request_id)
+
+        accepted = client_a.post(
+            "/admin/callback", data={"SAMLResponse": response}, follow_redirects=False
+        )
+        assert accepted.headers.get("location") == "/admin", (
+            "the honest login must be accepted; the repro is void otherwise"
+        )
+        assert "taskq_session=" in accepted.headers.get("set-cookie", "")
+
+        client_b.cookies.set("taskq_saml_request", correlation_cookie)
+        replayed = client_b.post(
+            "/admin/callback", data={"SAMLResponse": response}, follow_redirects=False
+        )
+
+    assert "error=authentication+failed" in replayed.headers.get("location", ""), (
+        "the sibling replica must refuse the assertion the first replica consumed; "
+        f"got redirect to {replayed.headers.get('location')!r}"
+    )
+    assert "taskq_session=" not in replayed.headers.get("set-cookie", "")
+    assert asyncio.run(_saml_replay_rows(pg_dsn, _SCHEMA_LABEL)) > 0, (
+        "the replay gate must have written its shared Postgres rows"
+    )
+
+
+async def _saml_replay_rows(dsn: str, schema: str) -> int:
+    conn = await asyncpg.connect(dsn)
+    try:
+        rows = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".saml_replay_store'  # noqa: S608  # Why: fixture-owned schema identifier; the query binds no values.
+        )
+    finally:
+        await conn.close()
+    return int(rows or 0)
+
+
+def _saml_config() -> Any:
+    """The fixture IdP's SAML service-provider config.
+
+    Imported lazily and typed ``Any`` at the optional-extra boundary: the
+    ``saml`` extra is not a base dependency, so importing the config class at
+    module scope would make this whole integration module require it. The
+    owning tests guard with ``importorskip``.
+    """
+    from taskq.web.admin.auth.saml import SAMLAuthConfig
+    from tests._sso_saml_crypto import (
+        ACS_URL,
+        IDP_CERT_PEM,
+        IDP_ENTITY_ID,
+        SP_ENTITY_ID,
+    )
+
+    return SAMLAuthConfig(
+        entity_id=SP_ENTITY_ID,
+        acs_url=ACS_URL,
+        idp_entity_id=IDP_ENTITY_ID,
+        idp_sso_url="https://idp.test.invalid/sso",
+        idp_x509_cert=IDP_CERT_PEM,
+        session_secret="s" * 32,
+        secure_cookie=False,
+    )
+
+
+async def _issue_saml_login(client: httpx.AsyncClient) -> str:
+    """Start a SAML login and return the AuthnRequest ID it issued."""
+    from onelogin.saml2.auth import OneLogin_Saml2_Auth
+
+    issued: list[str] = []
+    original_login = OneLogin_Saml2_Auth.login
+
+    def spy_login(self: Any, *args: Any, **kwargs: Any) -> Any:
+        url = original_login(self, *args, **kwargs)
+        request_id = self.get_last_request_id()
+        if isinstance(request_id, str):
+            issued.append(request_id)
+        return url
+
+    OneLogin_Saml2_Auth.login = spy_login
+    try:
+        response = await client.get("/admin/login", follow_redirects=False)
+        assert response.status_code == 302
+    finally:
+        OneLogin_Saml2_Auth.login = original_login
+    assert issued, "/admin/login issued no AuthnRequest ID"
+    return issued[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.saml
+async def test_saml_callback_refuses_a_session_after_the_client_closes(
+    pool: asyncpg.Pool, pg_dsn: str
+) -> None:
+    """A client-wired SAML callback discovered after ``TaskQ.close()`` answers
+    the auth-failure redirect and mints no session: it refuses rather than
+    falling back to process-local replay state."""
+    pytest.importorskip("onelogin.saml2.auth")
+    from taskq.web.admin.auth.saml import create_saml_auth
+    from tests._sso_saml_crypto import build_saml_response
+    from tests.test_sso_saml import _TEST_BASE_URL  # pyright: ignore[reportPrivateUsage]  # Why: the ACS URL the fixture crypto is built for.
+
+    tq = TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL)
+    app, _bundle = _client_wired_admin_app(tq)
+    app.include_router(create_saml_auth(_saml_config(), base_path="/admin").router, prefix="/admin")
+
+    async with live_lifespan(app), _admin_client(app, base_url=_TEST_BASE_URL) as client:
+        request_id = await _issue_saml_login(client)
+        response = build_saml_response(nameid="closed-client-user", in_response_to=request_id)
+
+        await tq.close()
+        refused = await client.post(
+            "/admin/callback",
+            data={"SAMLResponse": response},
+            follow_redirects=False,
+        )
+
+    assert refused.status_code == 302, refused.text[:200]
+    assert refused.headers["location"].startswith("/admin?error="), (
+        "a closed client must refuse the callback through the auth-failure redirect"
+    )
+    assert "taskq_session=" not in refused.headers.get("set-cookie", ""), (
+        "no session may be minted on a replay store that could not resolve a live pool"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.saml
+async def test_saml_replay_store_follows_pool_rotation(pool: asyncpg.Pool, pg_dsn: str) -> None:
+    """The SAML callback resolves the shared replay store from the client's
+    live pool: an honest login accepted before ``reload_credentials()`` and a
+    second one accepted after it both mint a session, so the callback is not
+    pinned to the closed original pool."""
+    pytest.importorskip("onelogin.saml2.auth")
+    from taskq.web.admin.auth.saml import create_saml_auth
+    from tests._sso_saml_crypto import build_saml_response
+    from tests.test_sso_saml import _TEST_BASE_URL  # pyright: ignore[reportPrivateUsage]  # Why: the ACS URL the fixture crypto is built for.
+
+    tq, built = _rotating_client(pg_dsn, max_size=4)
+    app, _bundle = _client_wired_admin_app(tq)
+    app.include_router(create_saml_auth(_saml_config(), base_path="/admin").router, prefix="/admin")
+
+    async with live_lifespan(app), _admin_client(app, base_url=_TEST_BASE_URL) as client:
+
+        async def _login_and_callback(name_id: str) -> httpx.Response:
+            request_id = await _issue_saml_login(client)
+            response = build_saml_response(nameid=name_id, in_response_to=request_id)
+            return await client.post(
+                "/admin/callback",
+                data={"SAMLResponse": response},
+                follow_redirects=False,
+            )
+
+        first = await _login_and_callback("before-rotation")
+        assert first.headers.get("location") == "/admin", (
+            "the honest login must be accepted before the rotation"
+        )
+
+        await tq.reload_credentials()
+        assert built[0].is_closing(), "the rotation must close the pool it replaced"
+
+        second = await _login_and_callback("after-rotation")
+
+    assert second.headers.get("location") == "/admin", (
+        "the callback must resolve the replacement pool's replay store; got "
+        f"{second.headers.get('location')!r}"
+    )
+    assert "taskq_session=" in second.headers.get("set-cookie", "")
+
+
+@pytest.mark.asyncio
+async def test_flow_progress_stream_rebuilds_its_display_after_primary_rotation(
+    pool: asyncpg.Pool, pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flow progress stream re-resolves its primary pool on every poll:
+    after ``reload_credentials()`` it emits the replacement pool's fresh
+    ``display`` frame (identity change resets the baseline) instead of polling
+    the closed original."""
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    tq, built = _rotating_client(pg_dsn, max_size=4)
+    app, _bundle = _client_wired_admin_app(tq)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    async with live_lifespan(app), _admin_client(app):
+        drive = asyncio.create_task(
+            _drive_admin_stream(
+                app,
+                f"/admin/api/flow/{new_uuid()}/progress/stream",
+                hold_until=hold,
+                opened=opened,
+                frames=frames,
+                timeout=40.0,
+            )
+        )
+        await asyncio.wait_for(opened.wait(), timeout=5.0)
+        await wait_for_condition(
+            lambda: sum("event: display" in frame for frame in frames) >= 1,
+            description="the flow progress stream sent its first display frame",
+            timeout=10.0,
+        )
+
+        await tq.reload_credentials()
+        assert built[0].is_closing()
+
+        await wait_for_condition(
+            lambda: sum("event: display" in frame for frame in frames) >= 2,
+            description="the flow progress stream rebuilt its display on the replacement pool",
+            timeout=10.0,
+        )
+
+        hold.set()
+        assert await asyncio.wait_for(drive, timeout=10.0) == 200
+
+
+@pytest.mark.asyncio
+async def test_holds_feed_rebackfills_after_primary_rotation(
+    pool: asyncpg.Pool, pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The holds feed's ``HitlListener`` reconnects onto the client's
+    replacement pool and re-runs its backfill after ``reload_credentials()``,
+    proving the LISTEN+backfill transport follows rotation, not a captured
+    pool."""
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+    import taskq.web.admin.sse as sse_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_module, "_KEEPALIVE_INTERVAL", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    tq, _built = _rotating_client(pg_dsn, max_size=4)
+    app, _bundle = _client_wired_admin_app(tq)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    async with live_lifespan(app), _admin_client(app):
+        drive = asyncio.create_task(
+            _drive_admin_stream(
+                app,
+                "/admin/sse/holds",
+                hold_until=hold,
+                opened=opened,
+                frames=frames,
+                timeout=60.0,
+            )
+        )
+        await asyncio.wait_for(opened.wait(), timeout=5.0)
+        await wait_for_condition(
+            lambda: sum("backfilled" in frame for frame in frames) >= 1,
+            description="the holds feed sent its first backfill snapshot",
+            timeout=10.0,
+        )
+        backfills = sum("backfilled" in frame for frame in frames)
+
+        await tq.reload_credentials()
+
+        await wait_for_condition(
+            lambda: sum("backfilled" in frame for frame in frames) > backfills,
+            description="the holds feed re-backfilled on the replacement pool",
+            timeout=20.0,
+        )
+
+        hold.set()
+        assert await asyncio.wait_for(drive, timeout=10.0) == 200

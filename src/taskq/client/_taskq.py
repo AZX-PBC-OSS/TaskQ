@@ -38,19 +38,16 @@ import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import lru_cache, partial
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import UUID
 
 import structlog
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-from taskq._json import dumps
-
 if TYPE_CHECKING:
     import asyncpg
     import redis.asyncio as redis_async
-    from starlette.responses import JSONResponse
 
     from taskq._redis_client import RedisProtocol
     from taskq.auth import PgCredentialProvider, ReloadSchedule
@@ -60,6 +57,8 @@ if TYPE_CHECKING:
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
 from taskq._forkguard import guarded_connection_class, install_fork_guard
+from taskq._json_response import orjson_response_class
+from taskq._reaper import reap_cancelled_child
 from taskq._redis_client import validate_redis_protocol
 from taskq.actor import ActorRef
 from taskq.backend._pg_capabilities import (
@@ -128,6 +127,7 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
+from taskq.exceptions import ClientNotOpenError
 from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
@@ -323,70 +323,6 @@ def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
     )
 
 
-@lru_cache(maxsize=1)
-def _orjson_json_response_class() -> "type[JSONResponse]":
-    """Build (once) the orjson-backed :class:`starlette.responses.JSONResponse`.
-
-    Defined inside a factory rather than at module scope because starlette
-    is an *optional* dependency (the ``fastapi`` extra): importing it at
-    module level would make :class:`TaskQ` unusable without the extra, and
-    this module is the core client entry point. :func:`lru_cache` keeps the
-    class a process-wide singleton so ``issubclass``/``isinstance`` checks
-    and FastAPI response-model wiring see one type.
-
-    Why not ``fastapi.responses.ORJSONResponse``: FastAPI is not (and must
-    not become) a dependency of the client module; the subclass below
-    carries the identical contract against starlette alone.
-    """
-    from starlette.responses import JSONResponse
-
-    class OrjsonJSONResponse(JSONResponse):
-        """JSONResponse whose body is rendered by :func:`taskq._json.dumps`.
-
-        Why the override: starlette's ``JSONResponse.render`` calls stdlib
-        ``json.dumps`` internally, which violates the project rule that no
-        taskq module serialises through stdlib ``json`` (module docstring
-        of :mod:`taskq._json`), and lands the slowest serializer on the
-        response hot path.
-
-        Contract versus the stdlib renderer (pinned by tests):
-        byte-identical bodies and the same ``application/json`` media type
-        for every JSON-representable payload (orjson emits raw UTF-8 like
-        ``ensure_ascii=False`` and compact separators like starlette's
-        ``separators=(",", ":")``); datetimes render as ISO-8601 where
-        stdlib raises ``TypeError``. One deliberate divergence: a
-        non-finite float serialises to ``null`` (orjson semantics) where
-        stdlib's ``allow_nan=False`` would raise, the same trade
-        ``ORJSONResponse`` makes.
-        """
-
-        def render(self, content: object) -> bytes:
-            return dumps(content)
-
-    return OrjsonJSONResponse
-
-
-def orjson_response_class() -> "type[JSONResponse]":
-    """Return the orjson-backed :class:`starlette.responses.JSONResponse`.
-
-    Drop-in replacement for starlette's stdlib-json ``JSONResponse`` (same
-    constructor, same ``application/json`` media type, byte-identical
-    bodies for JSON-representable payloads), bodies are rendered through
-    :func:`taskq._json.dumps` per the project's never-import-stdlib-json
-    rule. Requires the ``fastapi`` extra (starlette) at call time.
-
-    Usage with :class:`TaskQ`, see the :class:`JobEvent` docstring for the
-    full pattern::
-
-        OrjsonJSONResponse = orjson_response_class()
-
-        @app.get("/tasks/{job_id}")
-        async def read_task(job_id: UUID) -> Response:
-            return OrjsonJSONResponse(await tq.get_state(job_id))
-    """
-    return _orjson_json_response_class()
-
-
 class JobEvent(BaseModel):
     """A single event yielded by :meth:`TaskQ.stream`.
 
@@ -505,6 +441,13 @@ class _ClientDeps:
     heartbeat_pool: "asyncpg.Pool"
     dispatcher_pool: "asyncpg.Pool | None" = None
     pg_capabilities: PgCapabilities | None = None
+
+
+def _not_open_error() -> ClientNotOpenError:
+    """The not-open error every pre-open/post-close accessor raises."""
+    return ClientNotOpenError(
+        "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
+    )
 
 
 class TaskQ:
@@ -1032,18 +975,18 @@ class TaskQ:
         )
         self._client = JobsClient(backend, settings=settings)
         self._actors_client = ActorsClient(pool, schema=self._schema)
-        if self._redis_client is not None:
-            self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
-        elif self._redis_url is not None:
-            try:
+        try:
+            if self._redis_client is not None:
+                self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
+            elif self._redis_url is not None:
                 await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
-            except BaseException:
-                # A failed __aenter__ gets no later __aexit__: unwind the
-                # owned pool and the Redis client's already-registered close
-                # callback now, and leave the client retryable.
-                await self.close()
-                raise
-        self._start_credential_rotation()
+            self._start_credential_rotation()
+        except BaseException:
+            # The client is published before Redis setup so close() can unwind
+            # its exit stack; a failed open must not leave resources or an
+            # apparently open client behind.
+            await self.close()
+            raise
 
     def _start_credential_rotation(self) -> None:
         """Run :meth:`reload_credentials` on the pool's :class:`ReloadSchedule`.
@@ -1077,27 +1020,42 @@ class TaskQ:
         """Close the client and release the pool if owned.
 
         Called automatically by ``__aexit__``. Safe to call explicitly.
-        No-op if already closed.
+        No-op if already closed. Detaches live handles before awaiting
+        teardown so cancellation mid-close leaves a coherent closed state
+        and a subsequent :meth:`open` cleanly rebuilds owned resources.
         """
-        if self._reload_task is not None:
-            self._reload_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reload_task
-            self._reload_task = None
-        if self._client is not None:
-            await self._client.close()
+        reload_task = self._reload_task
+        self._reload_task = None
+        if reload_task is not None:
+            reload_task.cancel()
+            await reap_cancelled_child(reload_task)
+        # An explicit reload is not the scheduled task cancelled above. Share
+        # its lock so close cannot clear the client while a rebuild is halfway
+        # through publishing its replacement pool.
+        async with self._reload_lock:
+            client = self._client
             self._client = None
             self._actors_client = None
             self._deps = None
-        if self._owns_pool and self._pool is not None:
-            # Why bounded: an enqueue in flight at close time can stall
-            # Pool.close() indefinitely against a dead PG.
-            await close_pool_bounded(self._pool, "client", CLOSE_TIMEOUT_SECS)
-            self._pool = None
-        if self._pool_drain_tasks:
+            pool = self._pool if self._owns_pool else None
+            if self._owns_pool:
+                self._pool = None
+            try:
+                if client is not None:
+                    await client.close()
+            finally:
+                if pool is not None:
+                    # Why bounded: an enqueue in flight at close time can stall
+                    # Pool.close() indefinitely against a dead PG.
+                    await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
+        while pending := tuple(task for task in self._pool_drain_tasks if not task.done()):
             # A cancelled reload leaves its old-pool close running by design.
-            # Join those bounded closes before declaring the client closed.
-            await asyncio.gather(*tuple(self._pool_drain_tasks), return_exceptions=True)
+            # Shield each tracked drain while joining so cancelling close()
+            # keeps in-flight drains running and tracked for a retry close().
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending),
+                return_exceptions=True,
+            )
 
     async def reload_credentials(self) -> None:
         """Rebuild the pool from ``pool_factory`` and swap it in, live.
@@ -1120,9 +1078,11 @@ class TaskQ:
         already does per physical connection. Concurrent calls (the
         scheduled rotation and an explicit one) are serialized.
 
-        Raises :class:`RuntimeError` if the client is not open, or if the pool
-        is caller-owned (``pool=``) - TaskQ must never close a pool it does not
-        own, so the caller rotates that one itself.
+        Raises :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if the client is not open, or
+        :class:`RuntimeError` if the pool is caller-owned (``pool=``) - TaskQ
+        must never close a pool it does not own, so the caller rotates that
+        one itself.
 
         If the factory fails, or the pool it returns stands in front of a
         server below TaskQ's PostgreSQL floor, the exception propagates and
@@ -1130,15 +1090,18 @@ class TaskQ:
         token-endpoint outage, or a failover target the schema migrations
         cannot run on, must not turn into a client outage.
         """
-        if self._client is None or self._deps is None:
-            raise RuntimeError("TaskQ is not open, call open() before reload_credentials()")
-        if self._pool_factory is None:
-            raise RuntimeError(
-                "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
-                "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
-            )
-
         async with self._reload_lock:
+            # close() may have won the lock while this call waited. Do not build
+            # a replacement for a client that is no longer open.
+            if self._client is None or self._deps is None:
+                raise ClientNotOpenError(
+                    "TaskQ is not open, call open() before reload_credentials()"
+                )
+            if self._pool_factory is None:
+                raise RuntimeError(
+                    "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
+                    "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
+                )
             old_pool = self._pool
             # Built before anything is swapped, so a factory failure leaves the
             # live pool in place, see the docstring. Why bounded: a hung token
@@ -1247,9 +1210,7 @@ class TaskQ:
 
     def _require_open(self) -> JobsClient:
         if self._client is None:
-            raise RuntimeError(
-                "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
-            )
+            raise _not_open_error()
         return self._client
 
     # ── Actor configuration ────────────────────────────────────────────────
@@ -1258,13 +1219,12 @@ class TaskQ:
     def actors(self) -> ActorsClient:
         """Actor configuration client, list, get, set capacity, deregister.
 
-        Raises RuntimeError if called before ``open()`` or outside an
-        ``async with`` block.
+        Raises :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if called before ``open()`` or outside
+        an ``async with`` block.
         """
         if self._actors_client is None:
-            raise RuntimeError(
-                "TaskQ is not open. Call 'await tq.open()' or use 'async with TaskQ(...) as tq:'"
-            )
+            raise _not_open_error()
         return self._actors_client
 
     @property
@@ -1276,11 +1236,59 @@ class TaskQ:
         portal's backend-mediated mutations (job cancel, job retry,
         schedule run-now) serve from the same backend the trigger app
         enqueues through, instead of the 503 "not configured" the router
-        answers when it has none. Raises RuntimeError if called before
-        ``open()`` or outside an ``async with`` block, like the other
-        accessors.
+        answers when it has none. Raises
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or outside an ``async with``
+        block, like the other accessors.
         """
         return self._require_open().backend
+
+    @property
+    def schema(self) -> str:
+        """The PostgreSQL schema this client was configured with.
+
+        Readable before ``open()`` (and always): an embedder composes
+        the admin UI's schema argument from it before any connection
+        exists.
+        """
+        return self._schema
+
+    @property
+    def pg_pool(self) -> "asyncpg.Pool":
+        """The live PostgreSQL pool, read-only.
+
+        Returns the pool currently serving: :meth:`reload_credentials`
+        swaps ``self._pool`` for the rebuilt one before closing the old
+        pool, so a read immediately after rotation observes the
+        replacement, never the closed pool. Raises
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or after ``close()``.
+        """
+        self._require_open()
+        pool = self._pool
+        # open() builds the pool before publishing the client and close()
+        # clears the client first, so an open client always has one. A guard
+        # rather than an assert: under -O an assert would hand back a None
+        # typed as Pool (WorkerSettings.resolved_pg_dsn_direct's pattern).
+        if pool is None:  # pragma: no cover - an open client always has a pool
+            raise RuntimeError(
+                "TaskQ.pg_pool read no pool on an open client; open() builds the "
+                "pool before publishing the client and close() clears the client "
+                "first, so this is a TaskQ lifecycle bug."
+            )
+        return pool
+
+    @property
+    def redis_client(self) -> Any | None:
+        """The live Redis client, or ``None`` when Redis is unconfigured.
+
+        Delegates to the open :class:`JobsClient` (no second copy of the
+        handle), so it observes both a caller-supplied ``redis_client``
+        and the one ``open()`` builds from ``redis_url``. Raises
+        :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
+        subclass) if called before ``open()`` or after ``close()``.
+        """
+        return self._require_open().redis_client
 
     # ── Job operations ─────────────────────────────────────────────────────
 
@@ -1775,9 +1783,10 @@ class TaskQ:
         if event.terminal:
             return
 
+        redis_client = client.redis_client
         gen: AsyncGenerator[JobEvent, None] = (
             _stream_redis(
-                self._redis_client,
+                redis_client,
                 self._schema,
                 job_id,
                 client,
@@ -1785,7 +1794,7 @@ class TaskQ:
                 last_seq=row.progress_seq,
                 last_status=row.status,
             )
-            if self._redis_client is not None
+            if redis_client is not None
             else _stream_pg(
                 job_id,
                 client,
@@ -1932,7 +1941,7 @@ class TaskQ:
             or self._pg_conn_factory is not None
             or self._listen_conn is not None
         )
-        if self._redis_client is None and has_listen_source:
+        if client.redis_client is None and has_listen_source:
             gen: AsyncGenerator[EventRow, None] = _watch_reclaims_pg(
                 self._dsn,
                 self._schema,

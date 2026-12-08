@@ -729,8 +729,8 @@ def test_jobs_route_rejects_unknown_filter_params(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
     """A query param the page does not declare is a clean 400, not a
-    200-unfiltered render (issue #337: FastAPI drops undeclared params, so
-    a mistyped filter read as "show me everything" without a word)."""
+    200-unfiltered render: FastAPI drops undeclared params, so a mistyped
+    filter would otherwise read as "show me everything" without a word."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = make_app()
     response = client.get("/jobs?actr=send_email")
@@ -741,18 +741,28 @@ def test_jobs_route_rejects_unknown_filter_params(
     assert ok.status_code == 200
 
 
-# ── _build_order: unknown sort falls back to first entry ────────────────
+# ── _build_order: blank sort defaults, unknown sort/order raises 400 ────
 
 
-def test_build_order_unknown_sort_falls_back() -> None:
-    """_build_order uses the first sortable column when sort is not recognized."""
+def test_build_order_blank_uses_default_and_unknown_sort_or_order_raises_400() -> None:
+    """Blank sort picks the tab's default column; unknown sort or order fails closed with 400."""
+    from fastapi import HTTPException
+
     from taskq.web.admin.jobs import _SORTABLE_LIVE, _build_order
 
-    ordering = _build_order("nonexistent", "asc", _SORTABLE_LIVE)
+    ordering = _build_order("", "asc", _SORTABLE_LIVE)
     first = next(iter(_SORTABLE_LIVE.values()))
     assert ordering.columns[0].name == first.name
     assert ordering.columns[0].kind == first.kind
     assert "ASC" in ordering.order_by_sql()
+
+    with pytest.raises(HTTPException) as bad_sort:
+        _build_order("nonexistent", "asc", _SORTABLE_LIVE)
+    assert bad_sort.value.status_code == 400
+
+    with pytest.raises(HTTPException) as bad_order:
+        _build_order("created_at", "sideways", _SORTABLE_LIVE)
+    assert bad_order.value.status_code == 400
 
 
 def test_build_order_ties_the_id_tiebreaker_to_the_sort_direction() -> None:
@@ -937,9 +947,10 @@ def test_parse_time_range_explicit_from_to() -> None:
 def test_parse_time_range_named_range_resolves_to_interval() -> None:
     """A named range resolves to a timedelta (``within``) that _build_where
     evaluates against clock_timestamp() server-side, never to an absolute
-    app-clock bound (7565d3f: created_at is DB-clock-written; an app-clock
-    bound would shift the window by the skew). Unknown ranges and no filter
-    resolve to no within at all."""
+    app-clock bound. Blank or absent values resolve to no within, and unknown
+    values fail closed with HTTP 400."""
+    from fastapi import HTTPException
+
     from taskq.web.admin.jobs import _parse_time_range
 
     assert _parse_time_range(time_range="1h", time_from=None, time_to=None) == (
@@ -947,7 +958,7 @@ def test_parse_time_range_named_range_resolves_to_interval() -> None:
         None,
         timedelta(hours=1),
     )
-    assert _parse_time_range(time_range="bogus", time_from=None, time_to=None) == (
+    assert _parse_time_range(time_range="", time_from=None, time_to=None) == (
         None,
         None,
         None,
@@ -957,6 +968,9 @@ def test_parse_time_range_named_range_resolves_to_interval() -> None:
         None,
         None,
     )
+    with pytest.raises(HTTPException) as exc_info:
+        _parse_time_range(time_range="bogus", time_from=None, time_to=None)
+    assert exc_info.value.status_code == 400
 
 
 def test_build_where_binds_a_named_range_as_a_duration_not_an_instant() -> None:
@@ -1317,7 +1331,7 @@ def test_started_at_sort_header_links_to_the_column(stub_pool: _StubPool) -> Non
 
 # ── Archived job detail: the event timeline reads the ledger ─────────────
 #
-# Issue #337: the detail route's archive arm renders events from the
+# The detail route's archive arm renders events from the
 # ledger read -- ``job_events`` is the one place the timeline lives (there
 # is no job_events_archive), so the arm must read it exactly as the live
 # arm does. The production-reachable state for an archived job is an empty

@@ -3437,6 +3437,10 @@ error, not a crash, but a caller that exceeded the bound will now fail.
 | `SubJobEnqueuer.enqueue_batch(items)` | at least 1 item | `ValueError` |
 | `BatchFilter(limit=...)` | `<= 500` (default 100, `0` still means "no rows") | `ValueError` at construction |
 | Admin `/jobs`, `/jobs/count`, `/history` (`status`) | values outside the closed status set | HTTP 400 |
+| Admin `/jobs`, `/jobs/count` (`tab`) | values outside `live`, `archived` (including blank `tab=`) | HTTP 400 |
+| Admin `/jobs`, `/jobs/count` (`time_range`) | values outside `5m`, `15m`, `1h`, `6h`, `24h`, `7d`, `30d` (blank still means no range) | HTTP 400 |
+| Admin `/jobs` (`sort`) | column names outside the active tab's sortable columns (blank selects the tab default) | HTTP 400 |
+| Admin `/jobs` (`order`) | values outside `asc`, `desc` (including blank `order=`) | HTTP 400 |
 | Admin `/jobs` (`tags`) | 255 chars each (no item-count cap) | HTTP 400 |
 | `JobFilter`: `queue`, `actor`, `identity_key`, `tags` | no NUL bytes | `ValueError` in `__post_init__` |
 | `ScheduleCreateArgs`: `actor`, `name`, `timezone`, `payload_factory`, `identity_key` | no NUL bytes | `ValueError` in `__post_init__` |
@@ -3462,6 +3466,16 @@ Notes:
   rows: only requests containing a value outside the closed status set are
   rejected, and the dedup alone bounds the list to the set's eight members,
   however long the request is.
+- **Admin `/jobs` and `/jobs/count` closed-set parameters (`tab`, `sort`,
+  `order`, `time_range`).** Unrecognized values previously fell back silently
+  to defaults (`live`, `created_at`/`finished_at`, `desc`, or no time window).
+  They now fail closed with HTTP `400`. Blank `sort=` and `time_range=` keep
+  their default/no-filter meaning, while blank `tab=` and `order=` return `400`.
+  Bookmarks or scripts passing legacy or misspelled parameter values must be
+  updated to valid closed-set values. (`/admin/jobs` cursor parameters still
+  fall back to unpaged page 1 on absent `cursor_id` or malformed paired
+  cursors, unlike `/admin/history` and `/admin/queues/{queue}` which return
+  `400`.)
 - **NUL bytes.** Previously these reached Postgres and came back as an opaque
   asyncpg `22021`: a 500 from the admin routes. The values were never
   storable; the rejection surfaces the fault at the boundary instead.

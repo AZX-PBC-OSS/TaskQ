@@ -211,6 +211,23 @@ def test_state_mismatch_rejected() -> None:
     assert "taskq_session=" not in resp.headers.get("set-cookie", "")
 
 
+def test_non_ascii_state_rejected() -> None:
+    """Percent-decoded non-ASCII callback state must redirect cleanly without 500."""
+    config = _config()
+    app = _make_app(config)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    with _mock_provider():
+        _do_login(client)
+        resp = client.get(
+            "/admin/callback?code=fake-code&state=caf%C3%A9",
+            follow_redirects=False,
+        )
+    assert resp.status_code == 302
+    assert "error=authentication+failed" in resp.headers["location"]
+    assert "taskq_session=" not in resp.headers.get("set-cookie", "")
+
+
 def test_missing_state_cookie_rejected() -> None:
     config = _config()
     app = _make_app(config)

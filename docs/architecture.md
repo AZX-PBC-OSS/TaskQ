@@ -723,7 +723,9 @@ that consumer.
 empty if the event hasn't cleared the visibility-delay margin yet; it then
 retries on a short, bounded cadence (`_catch_up_after_notify`) until the
 margin elapses, rather than falling back to a full (possibly much longer)
-`poll_timeout` wait.
+`poll_timeout` wait. Redis-configured `TaskQ` clients (whether constructed
+with `redis_url=` or `redis_client=`) use the bounded `poll_timeout` poll loop
+instead of opening an additional PostgreSQL `LISTEN` connection.
 This is the standard "polling publisher" mitigation for the transactional
 outbox pattern's well-known bigserial-ordering hazard; the alternative,
 fully exact fix is to read commit order directly off the WAL (logical
@@ -855,28 +857,78 @@ to `strict_fifo` within that cohort. See [guides/jobs-clients.md](guides/jobs-cl
 
 ### Common CTE structure
 
-Both variants share the same CTE shape up to the `candidates` phase:
+Both variants are rendered from one shared template (`_DISPATCH_SQL_TEMPLATE`);
+the only per-mode differences are the label-routed keys enumeration, the
+`fairness_rank` the two candidate arms produce, and the `ORDER BY` prefixes in
+`ranked` and `eligible_candidates`. The full pipeline, in statement order:
 
 ```
-params              → bind $1 queues, $2 limit_n, $3 worker_id, $4 lock_lease, $5 oversample
-running_per_actor   → count running jobs per actor (for max_concurrent cap)
-running_identities  → set of (actor, identity_key) in running status
-per_actor_capacity  → residual = max_concurrent - in_flight per actor
-candidates          → CROSS JOIN LATERAL per-actor, filtered by queue/status/scheduled_at,
-                      limited to residual * oversample per actor
+params               → $1 queues (pause-filtered: paused queues leave the array
+                       before any fan-out), $2 limit_n, $3 worker_id, $4 lock_lease,
+                       $5 oversample
+wf_exec_capable      → this round's worker's workflow-execution capability
+pa_keys / rr_keys    → recursive loose index scans enumerating the round's
+                       producer-placed (queue, actor) [strict_fifo] or
+                       (actor, queue, fairness cohort) [round_robin] keys —
+                       one bounded index seek per distinct key, never a backlog scan
+pa_actors            → the DISTINCT actor set of that enumeration
+rr_tail_keys         → the same geometry over the re-pended population (pending
+                       rows carrying assignment_routed), keyed (actor, cohort)
+capped_running       → one row per live actor; the running-count subplan executes
+                       only for capped actors (an uncapped fleet pays zero
+                       running-row work per round); on `wf` the count subtracts
+                       live flow roots, which hold no unit of the cap
+running_identities   → (actor, identity_key) of running rows, for identity
+                       serialization
+reservation_holdings → live worker-held reservation slots, resolved to their
+                       holder actors
+reservation_headroom → per-actor MIN of acquirable slots across that actor's held
+                       STATIC reservation buckets
+queue_cap_headroom   → per-(actor, queue) MIN of acquirable slots across held
+                       QUEUE-CAP buckets
+per_actor_capacity   → label-routed per-actor residual: max_concurrent − in_flight
+                       (or limit_n when uncapped), LEAST-ed with static reservation
+                       headroom
+repend_capacity      → the same residual for re-pended actors, additionally
+                       LEAST-ed with the actor's assignment queue's cap headroom
 ```
 
-The `candidates` CTE differs between modes:
-- **`strict_fifo`:** sorts by `priority DESC, scheduled_at, id`; `fairness_rank` is `NULL`.
-- **`round_robin`:** computes `fairness_rank` via `ROW_NUMBER() OVER (PARTITION BY COALESCE(fairness_key, '__null__') …)`.
+`candidates` then reads two disjoint populations (the routing contract: a
+producer-placed row routes by its own queue label; a re-pended row routes by its
+actor's current assignment — `actor_config.queue` — so a moved actor's tails
+drain through the target queue's consumers and never strand on a retired one):
+
+```
+candidates → label-routed arm: per_actor_capacity × the round's queues × a
+             per-(actor, queue) LATERAL probe
+             UNION ALL
+             assignment-routed arm: repend_capacity × rr_tail_keys cohorts, same bound
+```
+
+- **`strict_fifo`:** sorts each probe by `priority DESC, scheduled_at, id`;
+  `fairness_rank` is `NULL`.
+- **`round_robin`:** computes `fairness_rank` via `ROW_NUMBER() OVER
+  (PARTITION BY COALESCE(fairness_key, '__null__') …)`.
+
+Every candidate probe carries two bounds in different units: the SCAN bound
+(`$2 * $5`, a foldable parameter expression the planner can price exactly — an
+unfoldable `residual * oversample` keeps the plan's ESTIMATED cost
+depth-proportional even though execution stops at the bound, which arms JIT),
+and the ADMISSION window (`residual * oversample`, re-imposed one level up over
+the bounded probe output by a rank-window cut). Label-routed probes first
+LEAST the residual with that `(actor, queue)` pair's queue-cap headroom; the
+re-pended residual already includes its assignment queue's headroom. The rank
+cut sits before `identity_dedup` deliberately, so identity-duplicate rows do not
+widen the window.
 
 After `candidates`, both variants share identical downstream CTEs:
 
 ```
 identity_dedup      → DISTINCT ON (actor, identity_key) for identity-gated jobs
-                      UNION ALL non-identity jobs
+                      whose identity is not already running, UNION ALL non-identity jobs
 ranked              → ROW_NUMBER() OVER (PARTITION BY actor ORDER BY …) as pending_rank
-                      (round_robin: ORDER BY fairness_rank, priority; strict_fifo: ORDER BY priority)
+                      (round_robin: ORDER BY fairness_rank, priority;
+                       strict_fifo: ORDER BY priority)
                       MATERIALIZED: the optimization fence that finalizes ranks before the cut
 capped_ranked       → the ranked rows of actors carrying a max_concurrent cap
 top_ids             → capped actors only: the pre-lock window, LIMIT limit_n
@@ -885,48 +937,86 @@ sliding_locked      → uncapped: ORDER BY + LIMIT limit_n + FOR UPDATE SKIP LOC
                       query level, so the lock node slides past peers' locked rows down
                       the window instead of stopping at it
 claimed             → locked UNION ALL sliding_locked
-eligible_candidates → LEFT JOIN actor_config for max_concurrent
-                      LEFT JOIN running_per_actor for in_flight count
-                      BOOLEAN gate: in_flight < max_concurrent
-                      ROW_NUMBER() OVER (PARTITION BY actor …) for per-actor ranking
+eligible_candidates → ROW_NUMBER() OVER (PARTITION BY actor …) as actor_rank, plus the
+                      capped_running in_flight value (the same statement snapshot the
+                      residual arithmetic read, so the post-lock re-check sees the
+                      identical count)
 eligible            → cap: actor_rank <= max_concurrent - in_flight
                       ORDER BY pending_rank, fairness_rank, priority DESC,
                                actor_claimed_at, scheduled_at; LIMIT limit_n
                       (the rotation order the lock stages cut on: each eligible
                        actor's rank-1 job admits before any actor's rank-2)
-UPDATE jobs         → WHERE j.id IN eligible AND j.status = 'pending'
-                      SET status='running', started_at=clock_timestamp(), attempt=attempt+1, …
+stamp_rows / stamp  → statement_timestamp() written to actor_config.last_claimed_at
+                      for each admitted actor whose registry row the SKIP LOCKED
+                      driver acquires (a peer-held row skips only the stamp, never
+                      the claim); the cross-round rotation key the ORDER BYs read
+                      (never-claimed actors first, then least-recently-claimed)
+UPDATE jobs         → WHERE j.id = ANY(ARRAY(SELECT id FROM eligible))
+                      AND j.status = 'pending'
+                      SET status='running', started_at=clock_timestamp(),
+                      attempt = LEAST(attempt + 1, 32767), claim_epoch = claim_epoch + 1, …
+                      RETURNING … claimed_routing_queue (the queue the consumer's
+                      admission gate reads: the actor's current assignment for a
+                      re-pended row, the row's own label otherwise)
 ```
+
+One additional claim render hangs off the same template:
+`DISPATCH_STRICT_FIFO_CURSOR_SQL` adds a `$6::uuid` id lower bound — the
+worker's per-queue claim cursor — to the strict-FIFO label-routed and
+capacity probes; re-pended rows stay exempt from that cursor bound. The
+separate, standalone `DISPATCH_CLAIMABLE_PROBE_SQL` and
+`DISPATCH_CLAIMABLE_PROBE_CURSOR_SQL`
+statements answer "does any routable row remain" for the window-expansion loop
+described in invariant 5; they are not renders of the claim CTE template.
 
 ### Key correctness invariants
 
 1. `FOR UPDATE SKIP LOCKED` is confined to the two lock-step CTEs (`locked` for
-   capped actors, `sliding_locked` for uncapped). PostgreSQL forbids
-   window functions and `FOR UPDATE` in the same `SELECT`; the `candidates`
-   passthrough CTE is mandatory.
+   capped actors, `sliding_locked` for uncapped) and the rotation stamp's
+   registry driver (`stamp_rows`). PostgreSQL forbids window functions and
+   `FOR UPDATE` in the same `SELECT`; the materialized `ranked` passthrough
+   keeps the lock steps window-free.
 
-2. The boolean gate (`in_flight < max_concurrent`) is necessary but not sufficient
-   alone. Two concurrent producers seeing `in_flight=0` would both dispatch up to
-   `limit_n` jobs for the same actor. The `actor_rank <= max_concurrent - in_flight`
-   cap in `eligible` closes this gap.
+2. The snapshot gate (`in_flight < max_concurrent` in `eligible_candidates`) is
+   necessary but not sufficient alone. The `actor_rank <= max_concurrent -
+   in_flight` cap in `eligible` re-checks admission after locking, so a single
+   producer never exceeds the cap even when the pre-lock window oversampled
+   past it.
 
 3. The final `WHERE j.status = 'pending'` race guard prevents re-dispatch if
    another producer transitioned the row between lock acquisition and the UPDATE.
 
-4. Expected over-count: `(num_producers - 1) * max_concurrent` jobs may be
-   dispatched beyond the cap per round under concurrent producers. This is a
-   documented, bounded tradeoff: the sweep loop reclaims stale locks.
+4. `max_concurrent` is a best-effort per-round admission damper, NOT a hard
+   fleet-wide cap. The in_flight count is read once per claim statement under
+   that statement's snapshot and is never re-checked after the lock steps take
+   their row locks: two concurrent dispatchers can see the same count, each admit
+   up to `max_concurrent - in_flight`, and SKIP LOCKED hands them disjoint rows,
+   so both succeed. Over-dispatch bound: `(num_producers - 1) * max_concurrent`
+   jobs beyond the cap per round, and those jobs genuinely run — stale-lock
+   reclaim does not undo an over-dispatch while its holders remain live. Only
+   after a lease or heartbeat liveness deadline fails does reclaim re-pend or
+   terminalize the abandoned jobs. Callers that need a strict fleet-wide cap use
+   the leased-slot queue-level concurrency cap (`queues.max_concurrent`), where
+   the free-slot read and slot write are atomic in one statement and no such
+   window exists.
 
-5. Per-actor oversampling (`LIMIT pac.residual * oversample`, default `oversample=2`
-   via `TASKQ_DISPATCH_OVERSAMPLE`) absorbs filtering from max_concurrent caps and
-   identity serialization. `residual` is the actor's remaining dispatch slots this
-   round; oversampling reads a multiple of that per-actor LATERAL, not a multiple of
-   the overall `limit_n`. Under pathological workloads (all candidates share one
-   identity) the producer retries on the next tick. The window also bounds the
-   SKIP LOCKED slide under concurrent dispatchers: a round whose whole window is
-   row-locked by peers re-runs the claim with a geometrically doubled window (up to
-   8×, gated by a bounded `LIMIT 1` claimable-rows probe so idle rounds stay one
-   statement), then defers to the next tick.
+5. Per-probe oversampling (admission window `residual * oversample`, default
+   `oversample=2` via `TASKQ_DISPATCH_OVERSAMPLE`) absorbs filtering from
+   max_concurrent caps, reservation headroom, and identity serialization.
+   `residual` is the actor's remaining dispatch slots this attempt (capacity minus
+   in-flight, LEAST-ed with static reservation headroom; the label-routed probe's
+   admission LIMIT additionally LEASTs in that pair's queue-cap headroom, while the
+   re-pended residual already includes its assignment queue's headroom);
+   oversampling reads a multiple of that per candidate LATERAL probe
+   (per actor/queue, and per fairness cohort where applicable), not a multiple of
+   the overall `limit_n`. If every candidate shares an already-running identity,
+   the claimable probe deliberately still answers true, so the round can spend
+   its bounded expansions before deferring to the next tick. The window also
+   bounds the SKIP LOCKED slide under concurrent dispatchers: a round whose whole
+   window is row-locked by peers re-runs the claim with a geometrically doubled
+   window (up to 8× the initial window, gated by a bounded `LIMIT 1`
+   claimable-rows probe so an idle round pays one claim plus one probe), then
+   defers to the next tick.
 
 ---
 

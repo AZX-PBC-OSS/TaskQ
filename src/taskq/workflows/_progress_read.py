@@ -33,20 +33,25 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
+import structlog
 
 from taskq._json import dumps_str as _dumps_str
 from taskq._json import loads as _loads
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.connections import CheckoutPool
+from taskq.obs import get_logger
 from taskq.workflows._progress import CLASS_USER, KIND_PROGRESS
 from taskq.workflows._sql import WorkflowSql
 
 if TYPE_CHECKING:
     from taskq.workflows.api._progress_listen import ProgressListener
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 __all__ = [
     "AggregateRead",
@@ -86,7 +91,7 @@ class ReplayFace:
 
 
 async def progress_sse_face(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
     flow_id: JobId | None = None,
@@ -244,7 +249,7 @@ def rebuild_display(
 
 
 async def run_display(
-    pool: asyncpg.Pool, wsql: WorkflowSql, flow_id: JobId
+    pool: CheckoutPool, wsql: WorkflowSql, flow_id: JobId
 ) -> dict[str, dict[str, Any]]:
     """The run explorer's display READ (the connect shape): the LEDGER +
     the STATE channel — the replayed tail applies on top via
@@ -383,8 +388,20 @@ async def map_progress_line(
 # ── the SSE stream generator (the face's wire shape) ─────────────────────
 
 
+def _pool_identity(pool: CheckoutPool) -> object:
+    """The pool object whose identity names the database behind *pool*.
+
+    A ``BoundedPool`` is a per-request (and, for a long-lived stream, a
+    per-poll) wrapper around a raw ``asyncpg.Pool``: a fresh wrapper is not a
+    new database, so identity decisions read the raw pool behind it. A bare
+    ``asyncpg.Pool`` is its own identity.
+    """
+    wrapped = getattr(pool, "pool", None)
+    return wrapped if wrapped is not None else pool
+
+
 async def progress_stream_generator(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
     flow_id: JobId,
@@ -392,7 +409,9 @@ async def progress_stream_generator(
     poll_s: float = 1.0,
     stop: asyncio.Event | None = None,
     listener: ProgressListener | None = None,
-) -> AsyncIterator[dict[str, str]]:
+    resolve_pool: Callable[[], CheckoutPool] | None = None,
+    on_listener_closed: Callable[[], Awaitable[None]] | None = None,
+) -> AsyncGenerator[dict[str, str], None]:
     """The run's progress SSE stream — the frames the HTTP face maps onto
     ``sse-starlette`` (the route is the thin mapping; this generator is
     the testable machine, the seq-cursor law applied to the progress
@@ -413,18 +432,67 @@ async def progress_stream_generator(
     frames still the seq-cursor read's own (the read is the truth, the
     push buys latency). The poll tick stays as the FALLBACK BELT: a
     missed knock (the PgBouncer landmine, a dead session) costs one
-    ``poll_s`` interval, never correctness."""
+    ``poll_s`` interval, never correctness.
+
+    *resolve_pool* makes the stream follow its pool's replacement: the
+    initial display and each poll iteration re-resolve it, and when the
+    resolved raw pool is a different object the display and seq cursor
+    rebuild from scratch (a fresh ``display`` frame with cursor 0) before the
+    tail resumes. A replacement pool may answer from another database —
+    or a failover target — whose seq space and rows the old baseline says
+    nothing about, and a cursor carried over would name a position that
+    database never had ("the silent-gap" shape by a second route).
+    """
     import asyncio as _asyncio
 
     cursor = last_event_id
+    if resolve_pool is not None:
+        live_pool = resolve_pool()
+        if _pool_identity(live_pool) is not _pool_identity(pool):
+            # The request's cursor belongs to the pool captured before this
+            # first read. A replacement may be another database with its own
+            # sequence space, so the initial display starts that baseline over.
+            cursor = 0
+        pool = live_pool
+    resolved_pool = _pool_identity(pool)
     display = await run_display(pool, wsql, flow_id)
     yield {
         "event": "display",
         "id": str(cursor),
         "data": _dumps_str({"nodes": display}),
     }
+
+    async def _drop_closed_listener() -> None:
+        nonlocal listener
+        if listener is None or not listener.closed:
+            return
+        # A listener that exhausted its reconnect budget stops being a
+        # latency accelerator; drop it, let the owner stop/release its
+        # LISTEN lease immediately, and continue serving on the poll belt.
+        listener = None
+        logger.warning(
+            "progress-stream-listener-degraded-to-polling",
+            flow_id=str(flow_id),
+            poll_s=poll_s,
+        )
+        if on_listener_closed is not None:
+            await on_listener_closed()
+
     while stop is None or not stop.is_set():
-        face = await progress_sse_face(pool, wsql, flow_id=flow_id, last_event_id=cursor)
+        await _drop_closed_listener()
+        read_pool = resolve_pool() if resolve_pool is not None else pool
+        if _pool_identity(read_pool) is not resolved_pool:
+            # The connect shape, re-applied: a replacement pool's display is
+            # the only honest frame to send, and its seq space starts over.
+            resolved_pool = _pool_identity(read_pool)
+            cursor = 0
+            display = await run_display(read_pool, wsql, flow_id)
+            yield {
+                "event": "display",
+                "id": str(cursor),
+                "data": _dumps_str({"nodes": display}),
+            }
+        face = await progress_sse_face(read_pool, wsql, flow_id=flow_id, last_event_id=cursor)
         if face.mode == "partial":
             # the window was pruned under the cursor — the re-sync rides before
             # the tail (the display converges from the state rows; latest-wins
@@ -454,4 +522,11 @@ async def progress_stream_generator(
         if listener is None:
             await _asyncio.sleep(poll_s)
         else:
-            await listener.wait(poll_s)
+            waited = False
+            if not listener.closed:
+                await listener.wait(poll_s)
+                waited = True
+            if listener.closed:
+                await _drop_closed_listener()
+                if not waited:
+                    await _asyncio.sleep(poll_s)

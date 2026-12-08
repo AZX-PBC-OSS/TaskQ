@@ -1,15 +1,11 @@
-"""Attack: the admin jobs list's pagination/filter edges, against real PG.
+"""Admin jobs list pagination and filter edge contracts against real PostgreSQL.
 
-The list page's contract for hostile query strings is documented on
-:func:`taskq.web.admin.jobs._cursor_values`: "A malformed cursor -- hand-edited
-URL, stale bookmark ... returns None so the caller falls back to the unpaged
-first page rather than surfacing a driver error". Every junk parameter the
-page accepts must therefore land on a 4xx (the family's clean 400) or a
-rendered first page -- never a 500.
-
-Also pins the row-vanishing race: rows swept/pruned between two page turns of
-a live poll sequence must not 500 or re-serve a stale page, and the duration
-cell's edge states (zero-length span, running row, archived row).
+Verifies the list page's handling of malformed cursors, closed-set query
+parameters, NUL bytes, row vanishing between page turns, and duration cell
+edge states. As documented on :func:`taskq.web.admin.jobs._cursor_values`,
+malformed cursors fall back to the unpaged first page (200) rather than
+surfacing driver errors, while unknown closed-set filter values and NUL bytes
+fail closed with 400 — never 500.
 """
 
 import re
@@ -42,8 +38,8 @@ class _Payload(BaseModel):
     value: int = 1
 
 
-@actor(name="_atk_list_edges_actor")
-async def _atk_list_edges_actor(payload: _Payload) -> None:
+@actor(name="_list_filter_edges_actor")
+async def _list_filter_edges_actor(payload: _Payload) -> None:
     pass
 
 
@@ -66,63 +62,161 @@ def _admin_client(
     setup_admin_state(app, bundle)
     app.include_router(bundle.router)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)  # type: ignore[arg-type]  # Why: ASGITransport takes the ASGI app; FastAPI satisfies it, pyright's protocol view disagrees.
-    return httpx.AsyncClient(transport=transport, base_url="http://atkweb.local")
+    return httpx.AsyncClient(transport=transport, base_url="http://admin.local")
 
 
-_JUNK: list[tuple[str, str]] = [
-    ("cursor_at", "not-a-timestamp"),
-    ("cursor_at", "99999999999999"),  # parses as an int, out of int4 range
-    ("cursor_at", "-99999999999999"),
-    ("cursor_at", "2025-01-01T00:00:00+99:00"),  # bogus offset
-    ("cursor_id", "not-a-uuid"),
-    ("cursor_id", "99999999999999"),
-    ("cursor_dir", "sideways"),
-    ("sort", "old_sort_not_a_column"),
-    ("order", "sideways"),
-    ("status", "bogus_status"),
-    ("time_range", "13mo"),
-    ("time_from", "garbage"),
-    ("time_to", "garbage"),
-    ("actor", "a\x00b"),  # NUL: asyncpg 22021 unless guarded
-    ("queue", "\x00"),
-    ("search", "\x00"),
+_JUNK_LIST_EXPECTATIONS: list[tuple[str, str, int]] = [
+    ("cursor_at", "not-a-timestamp", 200),
+    ("cursor_at", "99999999999999", 200),  # parses as an int, out of int4 range
+    ("cursor_at", "-99999999999999", 200),
+    ("cursor_at", "2025-01-01T00:00:00+99:00", 200),  # bogus offset
+    ("cursor_id", "not-a-uuid", 200),
+    ("cursor_id", "99999999999999", 200),
+    ("cursor_dir", "sideways", 200),
+    ("sort", "old_sort_not_a_column", 400),
+    ("order", "sideways", 400),
+    ("tab", "bogus_tab", 400),
+    ("status", "bogus_status", 400),
+    ("time_range", "13mo", 400),
+    ("time_range", "12h", 400),
+    ("time_from", "garbage", 400),
+    ("time_to", "garbage", 400),
+    ("actor", "a\x00b", 400),  # NUL: asyncpg 22021 unless guarded
+    ("queue", "\x00", 400),
+    ("search", "\x00", 400),
 ]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("param,value", _JUNK)
+@pytest.mark.parametrize(("param", "value", "expected_status"), _JUNK_LIST_EXPECTATIONS)
 async def test_junk_jobs_list_params_are_never_a_500(
     clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
     param: str,
     value: str,
+    expected_status: int,
 ) -> None:
-    """Every junk query parameter lands on 4xx or a rendered first page.
-
-    The documented malformed-cursor contract names hand-edited URLs and
-    stale bookmarks: an operator-facing page must answer them, not 500.
-    """
+    """Unknown closed-set filter values and NUL bytes fail closed with 400;
+    malformed cursors fall back to the unpaged first page (200), never 500."""
     deps, backend = clean_jobs_app
     client = _admin_client(deps, backend)
     response = await client.get("/jobs", params={param: value})
-    assert response.status_code < 500, (
-        f"/jobs?{param}={value!r} -> {response.status_code}: the page 500'd "
-        "on junk input instead of the documented 4xx/first-page fallback"
+    assert response.status_code == expected_status, (
+        f"/jobs?{param}={value!r} -> {response.status_code}: expected {expected_status}"
     )
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("param,value", _JUNK)
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"time_range": "1h"},
+        {"time_range": ""},
+        {"sort": "actor"},
+        {"sort": ""},
+        {"order": "asc"},
+        {"order": "desc"},
+        {"tab": "live"},
+        {"tab": "archived"},
+        {"tab": "archived", "sort": "finished_at"},
+    ],
+)
+async def test_valid_closed_set_jobs_list_params_return_200(
+    clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
+    params: dict[str, str],
+) -> None:
+    """Valid closed-set filter values and documented blank defaults render cleanly."""
+    deps, backend = clean_jobs_app
+    client = _admin_client(deps, backend)
+    response = await client.get("/jobs", params=params)
+    assert response.status_code == 200, f"/jobs?{params!r} -> {response.status_code}"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [
+        ("tab", "bogus_tab"),
+        ("status", "bogus_status"),
+        ("time_range", "12h"),
+        ("time_from", "garbage"),
+        ("time_to", "garbage"),
+        ("actor", "a\x00b"),
+        ("queue", "\x00"),
+        ("search", "\x00"),
+        ("sort", "old_sort_not_a_column"),  # undeclared on /jobs/count -> 400
+    ],
+)
 async def test_junk_jobs_count_params_are_never_a_500(
     clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
     param: str,
     value: str,
 ) -> None:
-    """The poll endpoint the live refresh drives takes the same junk battery:
-    a polling refresh must never surface a driver error either."""
+    """The poll endpoint rejects invalid filter values and undeclared params with 400."""
     deps, backend = clean_jobs_app
     client = _admin_client(deps, backend)
     response = await client.get("/jobs/count", params={param: value})
-    assert response.status_code < 500, f"/jobs/count?{param}={value!r} -> {response.status_code}"
+    assert response.status_code == 400, f"/jobs/count?{param}={value!r} -> {response.status_code}"
+
+
+_PAIRED_CURSOR_AT_JUNK: list[tuple[str, str]] = [
+    ("created_at", "not-a-timestamp"),
+    ("created_at", "2025-01-01T00:00:00+99:00"),
+    ("created_at", "0001-01-01T00:00:00+05:30"),  # UTC underflow (OverflowError on astimezone)
+    ("created_at", "9999-12-31T23:59:59-05:00"),  # UTC overflow (OverflowError on astimezone)
+    ("attempt", "99999999999999"),
+    ("attempt", "-99999999999999"),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("sort_col", "cursor_at"), _PAIRED_CURSOR_AT_JUNK)
+async def test_hostile_paired_jobs_cursors_fall_back_to_first_page(
+    clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
+    sort_col: str,
+    cursor_at: str,
+) -> None:
+    """Hostile ``cursor_at`` values paired with a valid ``cursor_id`` actually
+    reach timestamp/int parsing and asyncpg binding; malformed or UTC-overflowing
+    values must fall back to the first page (200) instead of 500ing."""
+    deps, backend = clean_jobs_app
+    client = _admin_client(deps, backend)
+    any_uuid = "00000000-0000-0000-0000-00000000000f"
+    response = await client.get(  # pyright: ignore[reportUnknownVariableType]
+        "/jobs",
+        params={
+            "tab": "live",
+            "sort": sort_col,
+            "order": "desc",
+            "cursor_at": cursor_at,
+            "cursor_id": any_uuid,
+        },
+    )
+    assert response.status_code == 200, (
+        f"/jobs?sort={sort_col}&cursor_at={cursor_at!r}&cursor_id={any_uuid} -> "
+        f"{response.status_code}: expected first-page fallback, not 500"
+    )
+
+
+@pytest.mark.integration
+async def test_valid_offset_bearing_jobs_cursor_normalizes_and_serves(
+    clean_jobs_app: tuple[WorkerDeps, PostgresBackend],
+) -> None:
+    """A valid in-range offset-bearing ``cursor_at`` paired with ``cursor_id``
+    normalizes to aware UTC and executes cleanly against PostgreSQL."""
+    deps, backend = clean_jobs_app
+    client = _admin_client(deps, backend)
+    any_uuid = "00000000-0000-0000-0000-00000000000f"
+    response = await client.get(  # pyright: ignore[reportUnknownVariableType]
+        "/jobs",
+        params={
+            "tab": "live",
+            "sort": "created_at",
+            "order": "desc",
+            "cursor_at": "2026-01-01T05:30:00+05:30",
+            "cursor_id": any_uuid,
+        },
+    )
+    assert response.status_code == 200
 
 
 @pytest.mark.integration
@@ -178,7 +272,7 @@ async def test_rows_vanishing_between_page_turns_do_not_500_or_replay_the_page(
     handle_ids: list[str] = []
     job_client = JobsClient(backend)
     for _ in range(55):
-        handle = await job_client.enqueue(_atk_list_edges_actor, _Payload())
+        handle = await job_client.enqueue(_list_filter_edges_actor, _Payload())
         handle_ids.append(str(handle.job_id))
     schema = deps.settings.schema_name
     base = dt(2026, 1, 1, tzinfo=UTC)
@@ -225,7 +319,7 @@ def _admin_env() -> Any:
     env.filters["iso_attr"] = _iso_attr
     env.globals["base_path"] = ""
     env.globals["sso_logout_token"] = lambda: None
-    # The status colors' single source (D2): the factory registers these as
+    # The status colors' single source: the factory registers these as
     # globals; this hand-built env mirrors that so the macro renders.
     from taskq.web.admin._constants import (
         BADGE_CHIP_BASE,
