@@ -102,6 +102,7 @@ __all__ = [
     "MigrationConnectionError",
     "MigrationLockTimeoutError",
     "Phase",
+    "SchemaStatus",
     "apply_pending",
     "apply_pending_locked",
     "checksum_drifts",
@@ -113,6 +114,7 @@ __all__ = [
     "migration_lock_name",
     "render",
     "render_apply_failure_lines",
+    "schema_status",
     "split_statements",
 ]
 
@@ -739,11 +741,63 @@ def _reject_transaction_control(migration: Migration, statements: list[str]) -> 
             raise exc
 
 
-async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
-    """Return ``{version}:{phase}`` keys recorded in ``schema_migrations``.
+@dataclass(frozen=True, slots=True)
+class SchemaStatus:
+    """Phase-aware migration status snapshot for one PostgreSQL schema.
 
-    Returns an empty set if the schema or table does not yet exist, a
-    fresh database is the common case on first ``migrate up``.
+    Returned by :func:`schema_status`. Captures the discovered bundled
+    migrations, the ledger keys recorded in ``{schema}.schema_migrations``,
+    and any applied checksum drifts from a single read-only pass.
+    """
+
+    schema: str
+    discovered: tuple[str, ...]
+    applied: frozenset[str]
+    drifts: tuple[ChecksumDrift, ...]
+
+    @property
+    def pending(self) -> tuple[str, ...]:
+        """Discovered migration keys absent from ``applied``, in ``discover()`` order."""
+        return tuple(key for key in self.discovered if key not in self.applied)
+
+    @property
+    def pending_pre(self) -> tuple[str, ...]:
+        """Pending migration keys belonging to the ``pre`` phase."""
+        return tuple(key for key in self.pending if key.endswith(":pre"))
+
+    @property
+    def pending_post(self) -> tuple[str, ...]:
+        """Pending migration keys belonging to the ``post`` phase."""
+        return tuple(key for key in self.pending if key.endswith(":post"))
+
+    @property
+    def unknown(self) -> frozenset[str]:
+        """Ledger keys present in ``applied`` that are unknown to this package version."""
+        return self.applied - frozenset(self.discovered)
+
+    @property
+    def is_current(self) -> bool:
+        """True when discovered migrations exist and the ledger has no pending, unknown, or drifted keys."""
+        return bool(self.discovered) and not self.pending and not self.unknown and not self.drifts
+
+    @property
+    def is_ready(self) -> bool:
+        """True when discovered migrations exist with no pending ``pre`` migrations and no checksum drifts.
+
+        Pending ``post`` migrations and forward ``unknown`` ledger keys do not
+        block readiness, matching TaskQ's phased rolling-deploy contract.
+        Callers that want a strict no-downgrade policy can check
+        ``status.is_ready and not status.unknown``.
+        """
+        return bool(self.discovered) and not self.pending_pre and not self.drifts
+
+
+async def _read_ledger_checksums(conn: asyncpg.Connection, schema: str) -> dict[str, str]:
+    """Read ``version -> checksum`` rows from ``{schema}.schema_migrations``.
+
+    Returns an empty dict when the schema or ledger table does not yet exist.
+    Read-only: runs at most two lightweight ``SELECT`` queries with no writes,
+    transactions, or advisory locks.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
@@ -757,12 +811,18 @@ async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
         schema,
     )
     if not exists:
-        return set()
+        return {}
     rows = await conn.fetch(f'SELECT version, checksum FROM "{schema}".schema_migrations')
-    applied_keys: set[str] = set()
-    for r in rows:
-        applied_keys.add(r["version"])
-    return applied_keys
+    return {r["version"]: r["checksum"] for r in rows}
+
+
+async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
+    """Return ``{version}:{phase}`` keys recorded in ``schema_migrations``.
+
+    Returns an empty set if the schema or table does not yet exist, a
+    fresh database is the common case on first ``migrate up``.
+    """
+    return set(await _read_ledger_checksums(conn, schema))
 
 
 def _variant_templates(filename: str) -> list[str]:
@@ -838,23 +898,39 @@ async def checksum_drifts(conn: asyncpg.Connection, *, schema: str) -> dict[str,
     which is why callers should surface the result prominently rather
     than bury it among pending entries.
     """
-    if not _IDENT_RE.match(schema):
-        raise ValueError(f"invalid schema name {schema!r}")
-    exists = await conn.fetchval(
-        """
-        SELECT EXISTS (
-            SELECT 1 FROM information_schema.tables
-            WHERE table_schema = $1 AND table_name = 'schema_migrations'
-        )
-        """,
-        schema,
-    )
-    if not exists:
+    applied_checksums = await _read_ledger_checksums(conn, schema)
+    if not applied_checksums:
         return {}
-    rows = await conn.fetch(f'SELECT version, checksum FROM "{schema}".schema_migrations')
-    applied_checksums: dict[str, str] = {r["version"]: r["checksum"] for r in rows}
     drift_list = _detect_checksum_drifts(discover(), applied_checksums, schema)
     return {d.key: d for d in drift_list}
+
+
+async def schema_status(
+    conn: asyncpg.Connection,
+    *,
+    schema: str = "taskq",
+) -> SchemaStatus:
+    """Inspect migration readiness and currency for *schema*.
+
+    Read-only: performs one :func:`discover` pass and at most two lightweight
+    ``SELECT`` queries against ``information_schema.tables`` and
+    ``{schema}.schema_migrations`` with zero writes, zero transactions, and
+    zero advisory locks.
+
+    An uninitialized schema (or missing ``schema_migrations`` table) returns an
+    empty ``applied`` set with all discovered migrations in ``pending``,
+    ``is_ready=False``, and ``is_current=False``. Database and discovery errors
+    propagate directly so an unreadable ledger never reports as healthy.
+    """
+    applied_checksums = await _read_ledger_checksums(conn, schema)
+    all_migrations = discover()
+    drifts = tuple(_detect_checksum_drifts(all_migrations, applied_checksums, schema))
+    return SchemaStatus(
+        schema=schema,
+        discovered=tuple(m.key for m in all_migrations),
+        applied=frozenset(applied_checksums),
+        drifts=drifts,
+    )
 
 
 async def list_invalid_indexes(conn: asyncpg.Connection, schema: str) -> list[str]:

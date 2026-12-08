@@ -62,6 +62,7 @@ production behavior named here:
 """
 
 import asyncio
+import copy
 from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
@@ -727,6 +728,35 @@ class InMemoryBackend:
 
     def register_actor_configs(self, configs: Iterable[ActorConfig]) -> None:
         _register_actor_configs(self, configs)
+
+    def register_actor(self, ref: "ActorRef[Any, Any]") -> None:
+        """Register dispatch and capacity configuration from an :class:`ActorRef`.
+
+        Mirrors ``sync_actor_config`` on PostgreSQL by copying ``name``,
+        ``queue``, ``max_concurrent``, ``max_pending``, and a deep copy of
+        ``metadata`` into the backend's actor-config registry.
+
+        Registers dispatch and capacity configuration only. Install execution
+        stubs separately via :meth:`register_stub` when driving
+        :meth:`run_until_drained`.
+        """
+        self.register_actor_config(
+            actor=ref.name,
+            queue=ref.queue,
+            max_concurrent=ref.max_concurrent,
+            max_pending=ref.max_pending,
+            metadata=copy.deepcopy(ref.metadata),
+        )
+
+    def register_actors(self, refs: "Iterable[ActorRef[Any, Any]]") -> None:
+        """Register dispatch and capacity configuration for each :class:`ActorRef` in *refs*.
+
+        Delegates each ref to :meth:`register_actor`. Install execution stubs
+        separately via :meth:`register_stub` when driving
+        :meth:`run_until_drained`.
+        """
+        for ref in refs:
+            self.register_actor(ref)
 
     # ── Dispatch ────────────────────────────────────────────────────────
 

@@ -138,7 +138,23 @@ not need to test enqueue/dispatch behaviour. See
 ### Actor-config registration
 
 When using `JobsClient` with `InMemoryBackend`, register actor configs so the
-backend knows each actor's `max_concurrent`, `queue`, and `metadata`:
+backend knows each actor's `max_concurrent`, `max_pending`, `queue`, and `metadata`.
+If you already have `@actor` references, pass them directly to `register_actor`
+or `register_actors`:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+backend = InMemoryBackend(clock=clock)
+backend.register_actor(double_value)
+# or register an iterable of ActorRefs at once:
+backend.register_actors([double_value])
+```
+
+`register_actor` and `register_actors` register dispatch and capacity
+configuration only (deep-copying `metadata` so post-registration mutations do not
+alias backend state). Execution stubs are still installed separately via
+`register_stub` when driving `run_until_drained()`.
+
+You can also register raw `ActorConfig` rows directly:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.pg import DEFAULT_ACTORS

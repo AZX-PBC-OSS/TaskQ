@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from taskq.backend._protocol import CancelPhase
+from datetime import timedelta
+
+from taskq.backend._protocol import DEFAULT_UNIQUE_STATES, CancelPhase
 from taskq.testing.jobs import error_info, make_enqueue_args, make_job_row
 
 
@@ -40,6 +42,19 @@ def test_make_enqueue_args_defaults() -> None:
     assert args.payload == {"value": 1}
     assert args.idempotency_key is None
     assert args.identity_key is None
+    assert args.unique_for is None
+    assert args.unique_states == DEFAULT_UNIQUE_STATES
+
+
+def test_make_enqueue_args_unique_for_and_unique_states_overrides() -> None:
+    args = make_enqueue_args(
+        identity_key="order-42",
+        unique_for=timedelta(minutes=5),
+        unique_states=("pending", "running"),
+    )
+    assert args.identity_key == "order-42"
+    assert args.unique_for == timedelta(minutes=5)
+    assert args.unique_states == ("pending", "running")
 
 
 def test_error_info_defaults() -> None:

@@ -540,3 +540,97 @@ async def test_job_events_reclaim_partial_index_applies_and_is_usable(pg_dsn: st
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
+
+
+# ── schema_status (real PostgreSQL) ──────────────────────────────────────
+
+
+async def test_schema_status_lifecycle_against_real_pg(pg_dsn: str) -> None:
+    """schema_status reflects uninitialized, pre-only, fully applied, unknown-key,
+    and checksum-drift states accurately against real PostgreSQL."""
+    schema = f"mig_cov_status_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        discovered_keys = tuple(m.key for m in migrate_mod.discover())
+        expected_pre = tuple(k for k in discovered_keys if k.endswith(":pre"))
+        expected_post = tuple(k for k in discovered_keys if k.endswith(":post"))
+        assert expected_pre and expected_post, "bundled migrations must include both pre and post"
+
+        # 1. Uninitialized schema
+        uninit = await migrate_mod.schema_status(conn, schema=schema)
+        assert uninit.schema == schema
+        assert uninit.discovered == discovered_keys
+        assert uninit.applied == frozenset()
+        assert uninit.pending == discovered_keys
+        assert uninit.pending_pre == expected_pre
+        assert uninit.pending_post == expected_post
+        assert uninit.unknown == frozenset()
+        assert uninit.drifts == ()
+        assert uninit.is_ready is False
+        assert uninit.is_current is False
+
+        # 2. Only pre-phase applied, post-phase pending
+        await migrate_mod.apply_pending(conn, schema=schema, phase="pre")
+        pre_only = await migrate_mod.schema_status(conn, schema=schema)
+        assert pre_only.applied == frozenset(expected_pre)
+        assert pre_only.pending == expected_post
+        assert pre_only.pending_pre == ()
+        assert pre_only.pending_post == expected_post
+        assert pre_only.unknown == frozenset()
+        assert pre_only.drifts == ()
+        assert pre_only.is_ready is True
+        assert pre_only.is_current is False
+
+        # 3. Fully applied (pre + post)
+        await migrate_mod.apply_pending(conn, schema=schema, phase="post")
+        current = await migrate_mod.schema_status(conn, schema=schema)
+        assert current.applied == frozenset(discovered_keys)
+        assert current.pending == ()
+        assert current.pending_pre == ()
+        assert current.pending_post == ()
+        assert current.unknown == frozenset()
+        assert current.drifts == ()
+        assert current.is_ready is True
+        assert current.is_current is True
+
+        # 4. Unknown future ledger key (rolling upgrade from newer package)
+        future_key = "99.00.00_01:pre"
+        await conn.execute(
+            f'INSERT INTO "{schema}".schema_migrations (version, checksum) VALUES ($1, $2)',  # noqa: S608  # Why: schema is a test-generated identifier, not user input.
+            future_key,
+            "a" * 64,
+        )
+        with_unknown = await migrate_mod.schema_status(conn, schema=schema)
+        assert with_unknown.unknown == frozenset({future_key})
+        assert future_key in with_unknown.applied
+        assert with_unknown.pending == ()
+        assert with_unknown.drifts == ()
+        assert with_unknown.is_ready is True
+        assert with_unknown.is_current is False
+        assert (with_unknown.is_ready and not with_unknown.unknown) is False
+
+        # 5. Checksum drift on applied keys (ordered by discover())
+        first_key = discovered_keys[0]
+        second_key = discovered_keys[1]
+        await conn.execute(
+            f'UPDATE "{schema}".schema_migrations SET checksum = $1 WHERE version = ANY($2::text[])',  # noqa: S608  # Why: schema is a test-generated identifier, not user input.
+            "0" * 64,
+            [second_key, first_key],
+        )
+        drifted = await migrate_mod.schema_status(conn, schema=schema)
+        assert [d.key for d in drifted.drifts] == [first_key, second_key]
+        assert drifted.is_ready is False
+        assert drifted.is_current is False
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_schema_status_rejects_invalid_schema_name(pg_dsn: str) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        with pytest.raises(ValueError, match="invalid schema name"):
+            await migrate_mod.schema_status(conn, schema="bad; drop table")
+    finally:
+        await conn.close()
