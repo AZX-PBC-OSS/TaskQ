@@ -78,6 +78,7 @@ __all__ = [
     "BudgetedDispatchStage",
     "ConsumedOutcome",
     "QueueClaimTranche",
+    "ScheduleBulkDrainOperation",
     "SseListenDegradationReason",
     "SseRejectionReason",
     "SseSurface",
@@ -125,6 +126,7 @@ __all__ = [
     "record_reservation_reclaim_drain_failure",
     "record_reservation_reclaim_drain_rows",
     "record_reservation_reclaim_heal_failure",
+    "record_schedule_bulk_drain_timeout",
     "record_sse_connection_closed",
     "record_sse_connection_opened",
     "record_sse_listen_closed",
@@ -3036,6 +3038,38 @@ def record_cron_fired_to_paused_queue(actor: str) -> None:
             "rides the cron fired to paused queue log line."
         ),
     ).add(1, {"actor": label})
+
+
+type ScheduleBulkDrainOperation = Literal[
+    "disable_schedules_for_actors",
+    "recover_auto_disabled_schedules",
+]
+"""Closed ``operation`` label set for ``taskq.schedule.bulk_drain_timeouts``."""
+
+
+def record_schedule_bulk_drain_timeout(operation: ScheduleBulkDrainOperation) -> None:
+    """Count a foreground schedule bulk-drain batch aborted by a timeout.
+
+    Called from ``taskq.backend._schedules._drain_schedule_batch`` on the
+    deadline/cancellation timeout path (``TimeoutError``,
+    ``QueryCanceledError``, or transaction timeout). Kept distinct from
+    ``taskq.maintenance_leader.sweep_timeouts`` so retryable foreground client
+    drains never fire the maintenance-leader ``TaskQSweepTimeouts`` alert with
+    undocumented ``sweep_name`` labels.
+    Respects ``_otel_enabled``: no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.schedule.bulk_drain_timeouts",
+        description=(
+            "Foreground schedule bulk-drain batches aborted by a deadline or "
+            "server-side statement/transaction timeout. Attributes: operation "
+            "('disable_schedules_for_actors' | 'recover_auto_disabled_schedules'). "
+            "Kept separate from taskq.maintenance_leader.sweep_timeouts so "
+            "retryable foreground client calls do not trigger leader-sweep alerts."
+        ),
+    ).add(1, {"operation": operation})
 
 
 def record_cron_failure(actor: str, delta: int) -> None:

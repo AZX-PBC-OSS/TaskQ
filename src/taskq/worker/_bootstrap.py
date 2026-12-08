@@ -52,7 +52,7 @@ from taskq.auth import (
     make_pg_pool_factory,
     reload_schedule_of,
 )
-from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs
+from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
 from taskq.backend.clock import Clock, SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._enqueuer import SubJobEnqueuer
@@ -1364,6 +1364,8 @@ async def _register_cron_schedules(
                         actor=spec.actor,
                         name=spec.name,
                     )
+                else:
+                    _warn_if_disabled_unowned(spec, result.schedule)
             continue
         try:
             await backend.create_schedule(create_args)
@@ -1378,7 +1380,9 @@ async def _register_cron_schedules(
                     actor=spec.actor,
                     name=spec.name,
                 )
-            await _warn_on_cron_drift(backend, spec)
+            existing_row = await _warn_on_cron_drift(backend, spec)
+            if not reverted and existing_row is not None:
+                _warn_if_disabled_unowned(spec, existing_row)
         else:
             _startup_log.info(
                 "cron-schedule-registered",
@@ -1389,7 +1393,37 @@ async def _register_cron_schedules(
             )
 
 
-async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
+def _warn_if_disabled_unowned(spec: CronScheduleSpec, row: ScheduleRecord) -> None:
+    """Warn when an enabled code declaration meets an unowned NULL-disabled row.
+
+    Rows created disabled with ``owner='code'`` (such as a staged
+    ``CronScheduleSpec(enabled=False)``) store ``disabled_by=NULL``. Flipping
+    the declaration to ``enabled=True`` does not auto-enable them because
+    convergence preserves ``enabled`` and recovery targets only
+    ``disabled_by='auto'`` (or legacy failure-fingerprinted rows). Surface the
+    mismatch loudly so operators enable the row explicitly rather than assuming
+    the redeploy turned it on.
+    """
+    if not spec.enabled or row.enabled or row.disabled_by is not None:
+        return
+    _startup_log.warning(
+        "cron-schedule-disabled-unowned",
+        kind="cron_schedule_disabled_unowned",
+        actor=spec.actor,
+        name=spec.name,
+        schedule_id=str(row.id),
+        remedy=(
+            "stored schedule is disabled with disabled_by=NULL (e.g. created "
+            "disabled with owner='code' or CronScheduleSpec(enabled=False)) "
+            "while the code declaration has enabled=True. Worker startup does "
+            "not auto-enable unowned disabled rows; call "
+            f"update_schedule({row.id!r}, enabled=True) (or handle.enable()) "
+            "to enable it explicitly."
+        ),
+    )
+
+
+async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> ScheduleRecord | None:
     """Compare a create-only (``definition_owner="operator"``) cron spec against
     its stored row and warn on structural drift.
 
@@ -1400,6 +1434,8 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
     runtime (the admin UI and CLI toggle it), so a disabled schedule is an
     intentional state, not drift, and warning about it every startup would train
     operators to ignore the event.
+
+    Returns the matched stored :class:`ScheduleRecord` when found, else ``None``.
 
     Never raises. Drift detection must not be able to prevent a worker from
     starting -- unlike the actor_config equivalent, whose fail-fast is
@@ -1417,11 +1453,11 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
             name=spec.name,
             error=repr(exc),
         )
-        return
+        return None
 
     if not stored:
         # Raced with a delete, or the conflict came from another constraint.
-        return
+        return None
     row = stored[0]
 
     drifted: dict[str, dict[str, str]] = {}
@@ -1441,7 +1477,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
             name=spec.name,
             expr=spec.cron_expr,
         )
-        return
+        return row
 
     _startup_log.warning(
         "cron-schedule-drift",
@@ -1459,6 +1495,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
             "definition_owner='code' to converge definitions at worker startup."
         ),
     )
+    return row
 
 
 def _emit_workflow_deps_shutdown_budget_warning(

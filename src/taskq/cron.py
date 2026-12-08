@@ -30,6 +30,8 @@ from taskq.backend._protocol import (
     ScheduleConvergenceResult,
     ScheduleRecord,
     ScheduleUpdateArgs,
+    validate_cron_expr,
+    validate_cron_owner,
     validate_timezone,
 )
 from taskq.exceptions import SystemExitCarrierError
@@ -50,7 +52,6 @@ __all__ = [
 
 type CronDefinitionOwner = Literal["operator", "code"]
 
-_CRON_OWNERS: Final[frozenset[str]] = frozenset(get_args(CronScheduleOwner))
 _CRON_DEFINITION_OWNERS: Final[frozenset[str]] = frozenset(get_args(CronDefinitionOwner.__value__))
 
 _log = get_logger(__name__)
@@ -731,10 +732,7 @@ class CronScheduleSpec:
     definition_owner: CronDefinitionOwner = "operator"
 
     def __post_init__(self) -> None:
-        if self.owner not in _CRON_OWNERS:
-            raise ValueError(
-                f"Invalid owner: {self.owner!r}; valid owners are {sorted(_CRON_OWNERS)}"
-            )
+        validate_cron_owner(self.owner)
         if self.definition_owner not in _CRON_DEFINITION_OWNERS:
             raise ValueError(
                 f"Invalid definition_owner: {self.definition_owner!r}; "
@@ -837,12 +835,7 @@ def cron(
             definitions untouched (``"operator"``, default) or converges
             them to match the declaration (``"code"``).
     """
-    # Lazy import (see compute_next_fire_after): validated on first
-    # decoration, not at module import.
-    from croniter import croniter
-
-    if not croniter.is_valid(expression):
-        raise ValueError(f"Invalid cron expression: {expression!r}")
+    validate_cron_expr(expression)
     if payload_factory is not None and static_payload is not None:
         raise ValueError(
             "payload_factory and static_payload are mutually exclusive; "

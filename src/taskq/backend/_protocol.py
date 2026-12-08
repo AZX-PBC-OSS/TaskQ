@@ -68,6 +68,7 @@ from taskq.queue_capacity import BudgetedDispatchState, QueueCapacityBudgets
 
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
+    "CRON_SCHEDULE_OWNERS",
     "DEFAULT_UNIQUE_STATES",
     "DST_STRATEGIES",
     "EVENT_KIND_CANCEL_REQUEST",
@@ -115,6 +116,7 @@ __all__ = [
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "initial_schedule_disabled_by",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
     "normalize_schedule_text_collection",
@@ -122,9 +124,13 @@ __all__ = [
     "parse_cancel_phase",
     "parse_outcome_branch",
     "parse_retry_kind",
+    "validate_cron_expr",
+    "validate_cron_owner",
     "validate_denial_reason",
+    "validate_dst_strategy",
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
+    "validate_schedule_definition_fields",
     "validate_snooze_outcome",
     "validate_timezone",
 ]
@@ -254,6 +260,21 @@ __all__ = [
 #     raises AttributeError when budgets are enabled, while an implementation
 #     that omits either obligation silently misaccounts occupancy or strands
 #     committed claims, so it folds into the unreleased v3 contract.
+#     converge_schedule, disable_schedules_for_actors, and
+#     recover_auto_disabled_schedules added (required), the atomic schedule
+#     definition convergence and bounded bulk lane-lifecycle seams: a pre-v3
+#     implementation lacks them and raises AttributeError when called (loud,
+#     not silent). update_schedule gained the atomic timing-recompute and
+#     same-value-phase contract: when ScheduleUpdateArgs.next_fire_at is None
+#     and at least one of cron_expr, timezone, or dst_strategy is provided,
+#     the backend must lock the target row, compare the effective
+#     (cron_expr, timezone, dst_strategy) tuple against the stored row, and
+#     recompute next_fire_at from its authoritative clock only when that
+#     effective tuple actually changed (preserving next_fire_at on same-value
+#     updates). An older implementation that ignores timezone/dst_strategy or
+#     unconditionally re-phases on same-value updates silently misbehaves, so
+#     this existing-member contract change folds into the unreleased v3
+#     contract as well.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1670,10 +1691,41 @@ class JobFilter:
 #: registration pass never touches their enable state.
 CronScheduleOwner = Literal["code", "operator"]
 
+#: Runtime membership set of every :data:`CronScheduleOwner` literal value,
+#: derived from the canonical Literal declaration so validation cannot drift.
+CRON_SCHEDULE_OWNERS: Final[frozenset[CronScheduleOwner]] = frozenset(get_args(CronScheduleOwner))
+
 #: Who disabled a cron schedule: ``auto`` is the cron loop's failure-count
-#: auto-disable (recoverable at registration), ``operator`` is a deliberate
-#: disable that no boot reverts. NULL on an enabled row.
+#: auto-disable or bulk lane teardown (recoverable at registration or via
+#: ``recover_auto_disabled_schedules``), ``operator`` is a deliberate
+#: disable that no boot reverts. NULL on an enabled row, a code-owned
+#: disabled-at-birth row, or a pre-ownership legacy row.
 ScheduleDisabledBy = Literal["auto", "operator"]
+
+
+def validate_cron_expr(cron_expr: str) -> None:
+    """Validate a cron expression string (NUL-free and valid croniter syntax)."""
+    check_no_nul_str(cron_expr, what="cron_expr")
+    from croniter import croniter
+
+    if not croniter.is_valid(cron_expr):
+        raise ValueError(f"Invalid cron expression: {cron_expr!r}")
+
+
+def validate_dst_strategy(dst_strategy: str) -> None:
+    """Validate that *dst_strategy* is a member of :data:`DST_STRATEGIES`."""
+    if dst_strategy not in DST_STRATEGIES:
+        raise ValueError(
+            f"Invalid dst_strategy: {dst_strategy!r}; valid strategies are {sorted(DST_STRATEGIES)}"
+        )
+
+
+def validate_cron_owner(owner: str) -> None:
+    """Validate that *owner* is a member of :data:`CRON_SCHEDULE_OWNERS`."""
+    if owner not in CRON_SCHEDULE_OWNERS:
+        raise ValueError(
+            f"Invalid owner: {owner!r}; valid owners are {sorted(CRON_SCHEDULE_OWNERS)}"
+        )
 
 
 def validate_timezone(timezone: str) -> ZoneInfo:
@@ -1691,6 +1743,33 @@ def validate_timezone(timezone: str) -> ZoneInfo:
         return ZoneInfo(timezone)
     except ZoneInfoNotFoundError as exc:
         raise ValueError(f"Invalid timezone: {timezone!r}") from exc
+
+
+def validate_schedule_definition_fields(
+    *,
+    cron_expr: str,
+    timezone: str,
+    dst_strategy: str,
+    owner: str,
+) -> None:
+    """Validate the four shared cron schedule definition fields at the boundary."""
+    validate_cron_expr(cron_expr)
+    validate_timezone(timezone)
+    validate_dst_strategy(dst_strategy)
+    validate_cron_owner(owner)
+
+
+def initial_schedule_disabled_by(args: "ScheduleCreateArgs") -> ScheduleDisabledBy | None:
+    """Create-time ``disabled_by`` provenance shared across create and converge.
+
+    An operator-owned schedule created disabled (``enabled=False,
+    owner="operator"``) carries ``disabled_by='operator'`` from birth so no
+    worker boot reverts it; a code-owned schedule created disabled starts with
+    ``disabled_by=None``.
+    """
+    if not args.enabled and args.owner == "operator":
+        return "operator"
+    return None
 
 
 def _require_schedule_text(value: object, *, what: str) -> str:
@@ -1758,21 +1837,12 @@ class ScheduleCreateArgs:
     metadata: dict[str, object] = field(default_factory=dict[str, object])
 
     def __post_init__(self) -> None:
-        from croniter import croniter
-
-        if not croniter.is_valid(self.cron_expr):
-            raise ValueError(f"Invalid cron expression: {self.cron_expr!r}")
-        validate_timezone(self.timezone)
-        if self.dst_strategy not in DST_STRATEGIES:
-            raise ValueError(
-                f"Invalid dst_strategy: {self.dst_strategy!r}; "
-                f"valid strategies are {sorted(DST_STRATEGIES)}"
-            )
-        if self.owner not in get_args(CronScheduleOwner):
-            raise ValueError(
-                f"Invalid owner: {self.owner!r}; "
-                f"valid owners are {sorted(get_args(CronScheduleOwner))}"
-            )
+        validate_schedule_definition_fields(
+            cron_expr=self.cron_expr,
+            timezone=self.timezone,
+            dst_strategy=self.dst_strategy,
+            owner=self.owner,
+        )
         self._check_no_nul_text()
 
     def _check_no_nul_text(self) -> None:
@@ -1831,17 +1901,11 @@ class ScheduleUpdateArgs:
     def __post_init__(self) -> None:
         self._check_no_nul_text()
         if self.cron_expr is not None:
-            from croniter import croniter
-
-            if not croniter.is_valid(self.cron_expr):
-                raise ValueError(f"Invalid cron expression: {self.cron_expr!r}")
+            validate_cron_expr(self.cron_expr)
         if self.timezone is not None:
             validate_timezone(self.timezone)
-        if self.dst_strategy is not None and self.dst_strategy not in DST_STRATEGIES:
-            raise ValueError(
-                f"Invalid dst_strategy: {self.dst_strategy!r}; "
-                f"valid strategies are {sorted(DST_STRATEGIES)}"
-            )
+        if self.dst_strategy is not None:
+            validate_dst_strategy(self.dst_strategy)
         if self.clear_payload_factory and self.payload_factory is not None:
             raise ValueError(
                 "clear_payload_factory and payload_factory are mutually exclusive; "

@@ -1717,7 +1717,12 @@ class TaskQ:
     ) -> ScheduleConvergenceResult:
         """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
 
-        Delegates to :meth:`JobsClient.converge_schedule`.
+        Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
+        metadata on conflict. On a fresh insert with ``enabled=False``,
+        ``owner="operator"`` (default) records ``disabled_by='operator'`` while
+        ``owner="code"`` inserts an unowned disabled row (``disabled_by=None``)
+        that requires an explicit ``update_schedule(..., enabled=True)`` to
+        enable. Delegates to :meth:`JobsClient.converge_schedule`.
         """
         return await self._require_open().converge_schedule(
             actor,

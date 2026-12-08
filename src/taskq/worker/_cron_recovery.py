@@ -51,18 +51,22 @@ async def revert_stale_auto_disable(
     deregistration) and is never reverted by a boot, exactly the intent the
     create-only registration design guards.
 
-    A disabled row with a NULL marker is read in two populations (issue #460).
-    Rows disabled before the column existed were stamped ``'operator'`` by the
+    A disabled row with a NULL marker falls into two populations. Rows
+    disabled before the column existed were stamped ``'operator'`` by the
     backfill migration (``01.00.19_05``), so they land in the operator case
-    above. A residual NULL-disabled row can then only come from an OLD pod
-    during a mixed-version rolling deploy: the previous release's failure
-    UPDATE writes ``enabled=false`` and cannot name this column. When such a
-    row also carries that arm's fingerprint (``consecutive_failures`` at or
-    past the auto-disable threshold, ``last_fire_error`` set), it IS an old
-    pod's auto-disable -- the deploy's own transient state -- and the recovery
-    reverts it like an ``'auto'`` row. A NULL-disabled row without the
-    fingerprint reads as an old pod's operator disable during the window and
-    stays untouched.
+    above. A residual NULL-disabled row can then come from either:
+
+    - an old pod during a mixed-version rolling deploy whose failure UPDATE
+      wrote ``enabled=false`` without naming ``disabled_by``; when that row
+      also carries the failure arm's fingerprint (``consecutive_failures`` at
+      or past the auto-disable threshold, ``last_fire_error`` set), recovery
+      reverts it like an ``'auto'`` row; or
+    - a code-owned schedule created disabled at birth (``owner='code',
+      enabled=False`` or ``CronScheduleSpec(enabled=False)``), or an old pod's
+      operator disable during a rolling deploy — neither carries the failure
+      fingerprint, so recovery leaves both untouched (and worker startup warns
+      loudly via ``cron-schedule-disabled-unowned`` when an enabled code
+      declaration encounters one).
 
     Only a code-owned, code-enabled spec may revert: an ``owner='operator'``
     spec merely ships the declaration, and a spec declared ``enabled=False``

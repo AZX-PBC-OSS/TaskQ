@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import asyncio
 import json as _json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -71,7 +71,7 @@ from taskq._ids import new_uuid
 from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import deregister_actor
 from taskq.backend._cancel_bulk import _cancel_where
-from taskq.backend._protocol import ErrorInfo, JobFilter, JobId
+from taskq.backend._protocol import ErrorInfo, JobFilter, JobId, ScheduleCreateArgs
 from taskq.backend._sweeps import (
     sweep_deadline_exceeded,
     sweep_expired_locks,
@@ -1568,3 +1568,81 @@ async def test_write_cancel_request_removes_the_reservation_key_only_when_termin
     assert parse_detail(rows[running_id]["metadata"])["wf_emit_reservation"] == (
         _json.loads(reservation)
     ), "the running arm only requests cancellation: the live row keeps its charge"
+
+
+async def test_converge_schedule_reports_created_via_returning_old_and_new(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """``_SCHEDULE_CONVERGE_SQL`` uses PostgreSQL 18 ``RETURNING (OLD.id IS NULL) AS created, NEW.*``
+    to distinguish inserts from conflict updates atomically on PostgreSQL 18.6+."""
+    backend = clean_jobs_app.backend
+    first_fire = datetime(2027, 1, 1, 3, 0, tzinfo=UTC)
+    second_fire = datetime(2027, 1, 1, 5, 0, tzinfo=UTC)
+
+    inserted = await backend.converge_schedule(
+        ScheduleCreateArgs(
+            actor="pg18_converge_actor",
+            name="daily",
+            cron_expr="0 3 * * *",
+            timezone="UTC",
+            dst_strategy="skip",
+            next_fire_at=first_fire,
+            enabled=False,
+            owner="operator",
+            metadata={"static_payload": {"v": 1}, "retained": "yes"},
+        )
+    )
+    assert inserted.created is True
+    assert inserted.schedule.cron_expr == "0 3 * * *"
+    assert inserted.schedule.timezone == "UTC"
+    assert inserted.schedule.dst_strategy == "skip"
+    assert inserted.schedule.next_fire_at == first_fire
+    assert inserted.schedule.enabled is False
+    assert inserted.schedule.disabled_by == "operator"
+    assert inserted.schedule.metadata == {"static_payload": {"v": 1}, "retained": "yes"}
+
+    # Conflict update with unchanged timing: OLD.id IS NOT NULL -> created=False,
+    # NEW.* reflects merged metadata while preserving stored next_fire_at and disabled state.
+    unchanged_timing = await backend.converge_schedule(
+        ScheduleCreateArgs(
+            actor="pg18_converge_actor",
+            name="daily",
+            cron_expr="0 3 * * *",
+            timezone="UTC",
+            dst_strategy="skip",
+            next_fire_at=second_fire,
+            enabled=True,
+            owner="code",
+            metadata={"static_payload": {"v": 2}},
+        )
+    )
+    assert unchanged_timing.created is False
+    assert unchanged_timing.schedule.id == inserted.schedule.id
+    assert unchanged_timing.schedule.next_fire_at == first_fire
+    assert unchanged_timing.schedule.enabled is False
+    assert unchanged_timing.schedule.disabled_by == "operator"
+    assert unchanged_timing.schedule.metadata == {"static_payload": {"v": 2}, "retained": "yes"}
+
+    # Conflict update with changed timing: created=False, NEW.* returns the new timing and next_fire_at.
+    changed_timing = await backend.converge_schedule(
+        ScheduleCreateArgs(
+            actor="pg18_converge_actor",
+            name="daily",
+            cron_expr="0 5 * * *",
+            timezone="America/New_York",
+            dst_strategy="allof",
+            next_fire_at=second_fire,
+            enabled=True,
+            owner="code",
+            metadata={},
+        )
+    )
+    assert changed_timing.created is False
+    assert changed_timing.schedule.id == inserted.schedule.id
+    assert changed_timing.schedule.cron_expr == "0 5 * * *"
+    assert changed_timing.schedule.timezone == "America/New_York"
+    assert changed_timing.schedule.dst_strategy == "allof"
+    assert changed_timing.schedule.next_fire_at == second_fire
+    assert changed_timing.schedule.enabled is False
+    assert changed_timing.schedule.disabled_by == "operator"
+    assert changed_timing.schedule.metadata == {"retained": "yes"}

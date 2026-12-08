@@ -14,13 +14,16 @@ import asyncio
 import contextlib
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
 import structlog.testing
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 
+import taskq.obs._otel as otel_mod
 from taskq import (
     CronScheduleSpec,
     ScheduleConvergenceResult,
@@ -41,6 +44,7 @@ from taskq.backend._protocol import (
 from taskq.backend.postgres import PostgresBackend
 from taskq.client import JobsClient
 from taskq.cron import compute_next_fire_after
+from taskq.obs import record_schedule_bulk_drain_timeout
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
@@ -102,6 +106,24 @@ async def _fetch_schedule(
     rows = [r for r in await backend.list_schedules(actor=actor) if r.name == name]
     assert len(rows) == 1, f"expected 1 schedule for ({actor!r}, {name!r}), got {len(rows)}"
     return rows[0]
+
+
+def _counter_points(
+    reader: InMemoryMetricReader,
+    metric_name: str,
+) -> list[tuple[dict[str, object], int]]:
+    data = reader.get_metrics_data()
+    if data is None:
+        return []
+    return [
+        (dict(p.attributes or {}), int(p.value))
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for m in sm.metrics
+        if m.name == metric_name
+        for p in m.data.data_points
+        if isinstance(p, NumberDataPoint)
+    ]
 
 
 # ── Unit: Spec, decorator & boundary validation ────────────────────────────
@@ -280,11 +302,110 @@ class TestClientBoundaryValidationNoDbWork:
         with pytest.raises(ValueError, match="names contains a NUL"):
             await backend.recover_auto_disabled_schedules(["good"], names=["bad\x00name"])
 
+    async def test_pool_backed_create_and_converge_validate_before_pool_acquire_or_clock_read(
+        self,
+    ) -> None:
+        """On a pool-backed client, invalid create_schedule / converge_schedule
+        inputs must fail BEFORE pool.acquire() or SELECT clock_timestamp()."""
+
+        class _FailOnAcquirePool:
+            def __init__(self) -> None:
+                self.acquire_calls = 0
+
+            def acquire(self) -> object:
+                self.acquire_calls += 1
+                raise AssertionError(
+                    "pool.acquire() must not be called before schedule input validation"
+                )
+
+        class _PoolBackedBackend:
+            supports_transactional_simulation: ClassVar[bool] = False
+
+            def __init__(self) -> None:
+                self.worker_pool = _FailOnAcquirePool()
+
+            async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
+                raise AssertionError("create_schedule must not be reached on invalid input")
+
+            async def converge_schedule(
+                self, args: ScheduleCreateArgs
+            ) -> ScheduleConvergenceResult:
+                raise AssertionError("converge_schedule must not be reached on invalid input")
+
+        backend = _PoolBackedBackend()
+        client = JobsClient(backend)  # type: ignore[arg-type]  # Why: narrow pool-backed test double exercising only the pre-clock validation boundary
+
+        invalid_calls: list[tuple[tuple[str, str], dict[str, Any], str]] = [
+            (("actor_a", "not-a-cron"), {}, "Invalid cron expression"),
+            (("actor_a", "0\x00 * * * *"), {}, "cron_expr contains a NUL"),
+            (("actor_a", "0 * * * *"), {"timezone": "Mars/Base"}, "Invalid timezone"),
+            (("actor_a", "0 * * * *"), {"timezone": "UTC\x00"}, "timezone contains a NUL"),
+            (("actor_a", "0 * * * *"), {"dst_strategy": "bogus"}, "Invalid dst_strategy"),
+            (("actor_a", "0 * * * *"), {"owner": "bogus"}, "Invalid owner"),
+            (
+                ("actor_a", "0 * * * *"),
+                {"payload_factory": "pkg.fn", "static_payload": {"k": 1}},
+                "mutually exclusive",
+            ),
+            (("bad\x00actor", "0 * * * *"), {}, "actor contains a NUL"),
+            (("actor_a", "0 * * * *"), {"name": "bad\x00name"}, "name contains a NUL"),
+            (
+                ("actor_a", "0 * * * *"),
+                {"payload_factory": "pkg.\x00fn"},
+                "payload_factory contains a NUL",
+            ),
+            (
+                ("actor_a", "0 * * * *"),
+                {"identity_key": "id\x00key"},
+                "identity_key contains a NUL",
+            ),
+        ]
+
+        for method in (client.create_schedule, client.converge_schedule):
+            for (actor, expr), kwargs, match in invalid_calls:
+                with pytest.raises(ValueError, match=match):
+                    await method(actor, expr, **kwargs)
+
+        assert backend.worker_pool.acquire_calls == 0
+
+    def test_bulk_drain_timeout_metric_is_isolated_from_leader_sweep_timeouts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """record_schedule_bulk_drain_timeout emits taskq.schedule.bulk_drain_timeouts
+        with operation, respects _otel_enabled, and never touches sweep_timeouts."""
+        reader = InMemoryMetricReader()
+        meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-bulk-drain-unit")
+        monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+        monkeypatch.setattr(
+            otel_mod,
+            "_sweep_timeouts",
+            meter.create_counter("taskq.maintenance_leader.sweep_timeouts", unit="1"),
+        )
+        monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+        record_schedule_bulk_drain_timeout("disable_schedules_for_actors")
+        record_schedule_bulk_drain_timeout("recover_auto_disabled_schedules")
+        monkeypatch.setattr(otel_mod, "_otel_enabled", False)
+        record_schedule_bulk_drain_timeout("disable_schedules_for_actors")
+
+        bulk_points = _counter_points(reader, "taskq.schedule.bulk_drain_timeouts")
+        assert bulk_points == [
+            ({"operation": "disable_schedules_for_actors"}, 1),
+            ({"operation": "recover_auto_disabled_schedules"}, 1),
+        ]
+        assert _counter_points(reader, "taskq.maintenance_leader.sweep_timeouts") == []
+
 
 # ── Differential Parity: InMemoryBackend vs PostgresBackend ────────────────
 
 
-@pytest.fixture(params=["in_memory", "postgres"])
+@pytest.fixture(
+    params=[
+        "in_memory",
+        pytest.param("postgres", marks=pytest.mark.integration),
+    ]
+)
 def parity_backend(
     request: pytest.FixtureRequest,
 ) -> Backend:
@@ -300,7 +421,6 @@ def _now_for_backend(backend: Backend) -> datetime:
     return datetime.now(UTC)
 
 
-@pytest.mark.integration
 class TestScheduleUpdateParity:
     """Atomic update_schedule semantics across InMemoryBackend and PostgresBackend."""
 
@@ -428,7 +548,6 @@ async def test_in_memory_dst_only_update_recomputes_across_overlap_seed() -> Non
     assert updated.next_fire_at.astimezone(UTC) == datetime(2025, 11, 2, 6, 30, 0, tzinfo=UTC)
 
 
-@pytest.mark.integration
 class TestConvergenceParity:
     """converge_schedule semantics across InMemoryBackend and PostgresBackend."""
 
@@ -544,7 +663,6 @@ class TestConvergenceParity:
         assert fourth.schedule.consecutive_failures == 4
 
 
-@pytest.mark.integration
 class TestBulkDisableAndRecoverParity:
     """disable_schedules_for_actors & recover_auto_disabled_schedules parity."""
 
@@ -872,14 +990,15 @@ class TestPostgresConcurrencyAndWiring:
         # Batch 1 updates ordered_ids[0:2] and commits; batch 2 blocks on ordered_ids[2].
         blocked_id = ordered_ids[2]
 
-        recorded_timeouts: list[str] = []
-        real_record_sweep_timeout = schedules_mod.record_sweep_timeout
-
-        def _spy_timeout(name: str) -> None:
-            recorded_timeouts.append(name)
-            real_record_sweep_timeout(name)
-
-        monkeypatch.setattr(schedules_mod, "record_sweep_timeout", _spy_timeout)
+        reader = InMemoryMetricReader()
+        meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-bulk-drain-pg")
+        monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+        monkeypatch.setattr(
+            otel_mod,
+            "_sweep_timeouts",
+            meter.create_counter("taskq.maintenance_leader.sweep_timeouts", unit="1"),
+        )
+        monkeypatch.setattr(otel_mod, "_otel_enabled", True)
 
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
         try:
@@ -909,9 +1028,14 @@ class TestPostgresConcurrencyAndWiring:
         assert abort["batches_completed"] == 1
         assert abort["committed_affected"] == 2
         assert abort["error_type"] == "QueryCanceledError"
+        assert isinstance(abort["error"], str) and "QueryCanceledError" in abort["error"]
+        assert abort["sqlstate"] == "57014"
         assert abort["timeout"] is True
         assert isinstance(abort["elapsed_ms"], int) and abort["elapsed_ms"] >= 0
-        assert recorded_timeouts == ["disable_schedules_for_actors"]
+        assert _counter_points(reader, "taskq.schedule.bulk_drain_timeouts") == [
+            ({"operation": "disable_schedules_for_actors"}, 1),
+        ]
+        assert _counter_points(reader, "taskq.maintenance_leader.sweep_timeouts") == []
 
         # Earlier batch remained durably committed.
         mid_rows = {r.id: r for r in await backend.list_schedules(actor="abort_drain_actor")}
@@ -1358,7 +1482,8 @@ class TestPostgresConcurrencyAndWiring:
         assert row_cc_off.cron_expr == "0 4 * * *"
         assert (row_cc_off.enabled, row_cc_off.disabled_by) == (False, "auto")
 
-        # 4. definition_owner="operator" (default): remains create-only and warns on drift.
+        # 4. definition_owner="operator", owner="code" (default): remains create-only,
+        #    warns on drift, and reverts stale auto-disable.
         spec_oc_v1 = CronScheduleSpec(
             actor="boot_oc",
             cron_expr="0 3 * * *",
@@ -1366,6 +1491,7 @@ class TestPostgresConcurrencyAndWiring:
             definition_owner="operator",
         )
         await _register_cron_schedules(backend, deps, settings, [spec_oc_v1])
+        assert await backend.disable_schedules_for_actors(["boot_oc"]) == 1
         spec_oc_v2 = CronScheduleSpec(
             actor="boot_oc",
             cron_expr="0 8 * * *",
@@ -1377,8 +1503,120 @@ class TestPostgresConcurrencyAndWiring:
         assert any(
             e["event"] == "cron-schedule-drift" and e.get("actor") == "boot_oc" for e in logs_drift
         )
+        assert any(
+            e["event"] == "cron-schedule-auto-disable-reverted" and e.get("actor") == "boot_oc"
+            for e in logs_drift
+        )
         row_oc = await _fetch_schedule(backend, "boot_oc")
         assert row_oc.cron_expr == "0 3 * * *"
+        assert (row_oc.enabled, row_oc.disabled_by) == (True, None)
+
+        # 5. definition_owner="operator", owner="operator": create-only with drift warning
+        #    and NEVER reverts auto-disable.
+        spec_oo_v1 = CronScheduleSpec(
+            actor="boot_oo",
+            cron_expr="0 2 * * *",
+            owner="operator",
+            definition_owner="operator",
+        )
+        await _register_cron_schedules(backend, deps, settings, [spec_oo_v1])
+        assert await backend.disable_schedules_for_actors(["boot_oo"]) == 1
+        spec_oo_v2 = CronScheduleSpec(
+            actor="boot_oo",
+            cron_expr="0 9 * * *",
+            owner="operator",
+            definition_owner="operator",
+        )
+        with structlog.testing.capture_logs() as logs_oo:
+            await _register_cron_schedules(backend, deps, settings, [spec_oo_v2])
+        assert any(
+            e["event"] == "cron-schedule-drift" and e.get("actor") == "boot_oo" for e in logs_oo
+        )
+        assert not any(
+            e["event"] == "cron-schedule-auto-disable-reverted" and e.get("actor") == "boot_oo"
+            for e in logs_oo
+        )
+        row_oo = await _fetch_schedule(backend, "boot_oo")
+        assert row_oo.cron_expr == "0 2 * * *"
+        assert (row_oo.enabled, row_oo.disabled_by) == (False, "auto")
+
+    async def test_staged_disabled_at_birth_schedule_warns_unowned_when_flipped_enabled(
+        self,
+        clean_jobs_app: JobsApp,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        """Flipping a staged CronScheduleSpec(enabled=False) to enabled=True
+        leaves the unowned NULL-disabled row disabled and emits a loud
+        cron-schedule-disabled-unowned warning with the update_schedule remedy,
+        while staying silent for operator pauses and enabled schedules."""
+        settings = _settings_for(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
+        pool = clean_jobs_app.deps.worker_pool
+        backend = pool_backend(settings, pool)
+        deps = WorkerDeps(
+            settings=settings,
+            dispatcher_pool=pool,
+            heartbeat_pool=pool,
+            worker_pool=pool,
+            notify_conn=None,
+            leader_conn=None,
+        )
+
+        for def_owner in ("operator", "code"):
+            actor = f"staged_{def_owner}_actor"
+            staged_off = CronScheduleSpec(
+                actor=actor,
+                name="primary",
+                cron_expr="0 3 * * *",
+                owner="code",
+                definition_owner=def_owner,
+                enabled=False,
+            )
+            # First boot creates an unowned disabled-at-birth row (enabled=False, disabled_by=None).
+            await _register_cron_schedules(backend, deps, settings, [staged_off])
+            created = await _fetch_schedule(backend, actor, "primary")
+            assert (created.enabled, created.disabled_by) == (False, None)
+
+            # Re-booting while still declared enabled=False must NOT warn.
+            with structlog.testing.capture_logs() as still_off_logs:
+                await _register_cron_schedules(backend, deps, settings, [staged_off])
+            assert not any(e["event"] == "cron-schedule-disabled-unowned" for e in still_off_logs)
+
+            # Flipping the code declaration to enabled=True does NOT auto-enable the row,
+            # and surfaces cron-schedule-disabled-unowned at WARNING with update_schedule remedy.
+            flipped_on = CronScheduleSpec(
+                actor=actor,
+                name="primary",
+                cron_expr="0 3 * * *",
+                owner="code",
+                definition_owner=def_owner,
+                enabled=True,
+            )
+            with structlog.testing.capture_logs() as flip_logs:
+                await _register_cron_schedules(backend, deps, settings, [flipped_on])
+            warnings = [e for e in flip_logs if e["event"] == "cron-schedule-disabled-unowned"]
+            assert len(warnings) == 1
+            warn = warnings[0]
+            assert warn["log_level"] == "warning"
+            assert warn["actor"] == actor
+            assert warn["name"] == "primary"
+            assert warn["schedule_id"] == str(created.id)
+            assert "update_schedule" in str(warn["remedy"])
+            assert "enabled=True" in str(warn["remedy"])
+
+            after_flip = await _fetch_schedule(backend, actor, "primary")
+            assert (after_flip.enabled, after_flip.disabled_by) == (False, None)
+
+            # Explicit operator pause (disabled_by='operator') must NOT emit the unowned warning.
+            await backend.update_schedule(created.id, ScheduleUpdateArgs(enabled=False))
+            with structlog.testing.capture_logs() as op_logs:
+                await _register_cron_schedules(backend, deps, settings, [flipped_on])
+            assert not any(e["event"] == "cron-schedule-disabled-unowned" for e in op_logs)
+
+            # Explicit update_schedule(enabled=True) clears the warning on subsequent boots.
+            await backend.update_schedule(created.id, ScheduleUpdateArgs(enabled=True))
+            with structlog.testing.capture_logs() as enabled_logs:
+                await _register_cron_schedules(backend, deps, settings, [flipped_on])
+            assert not any(e["event"] == "cron-schedule-disabled-unowned" for e in enabled_logs)
 
     async def test_bulk_disable_auto_recovery_contract_for_boot_and_leader_takeover(
         self,

@@ -178,6 +178,7 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``cron-fire-budget-deferred``,
 ``cron-schedule-drift``,
 ``cron-schedule-drift-check-failed``,
+``cron-schedule-disabled-unowned``,
 ``cron-schedule-auto-disable-*``,
 ``cron-*-recovery-failed``,
 ``schedule-bulk-drain-aborted``
@@ -434,6 +435,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "cron-fire-budget-deferred",
         "cron-schedule-drift",
         "cron-schedule-drift-check-failed",
+        "cron-schedule-disabled-unowned",
         "cron-schedule-auto-disable-reverted",
         "cron-schedule-auto-disable-reverted-at-takeover",
         "cron-schedule-takeover-recovery-failed",

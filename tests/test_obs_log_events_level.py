@@ -372,6 +372,7 @@ def test_classification_table_pins() -> None:
         "job-failed",
         "isolate-self-complete",
         "worker-watchdog-trip",
+        "cron-schedule-disabled-unowned",
         "schedule-bulk-drain-aborted",
         "health-request-error",
         "health-request-rejected",

@@ -538,7 +538,8 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   `disabled_by='operator'`, and `disabled_by IS NULL`. Each batch commits
   independently; if a later batch fails or times out, earlier batches remain
   committed, a structured `schedule-bulk-drain-aborted` warning records the
-  committed count (and timeout telemetry records the operation name), and
+  committed count and exception detail (and timeout aborts increment
+  `taskq.schedule.bulk_drain_timeouts` labeled by `operation`), and
   re-running the call converges idempotently.
 
   **Important:** Because worker boot (`_register_cron_schedules`) and leader
@@ -633,8 +634,24 @@ disabled need opposite treatment at worker restart:
 | `disabled_by` | Meaning | At the next worker restart |
 |---|---|---|
 | `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)), or bulk lane teardown via `disable_schedules_for_actors` | **Reverted** for code-owned, code-enabled specs (`owner="code", enabled=True`): the boot or leader takeover is proof the `@cron` declaration is live again, so the disable is recovered automatically (dynamic/undeclared schedules stay disabled until `recover_auto_disabled_schedules`) |
-| `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration | **Never reverted**, whatever owns the spec |
-| NULL | Enabled, or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint it reads as an old pod's operator disable and is untouched |
+| `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration, or a disabled-at-birth operator schedule (`owner="operator", enabled=False`) | **Never reverted**, whatever owns the spec |
+| NULL | Enabled, a code-owned disabled-at-birth row (`owner="code", enabled=False` or `CronScheduleSpec(enabled=False)`), or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint (either a code-owned disabled-at-birth row or an old pod's operator disable), the row stays disabled; if a booting worker declares `enabled=True` for it, startup emits a `cron-schedule-disabled-unowned` warning naming the schedule and the explicit `update_schedule(schedule_id, enabled=True)` remedy |
+
+Disabled-at-birth provenance follows the same `owner` split on fresh inserts
+(`create_schedule` and `converge_schedule`):
+
+- **`enabled=False, owner="operator"`** (the default on `JobsClient` / `TaskQ`
+  calls) inserts `disabled_by='operator'` — a durable operator pause that worker
+  boot and `recover_auto_disabled_schedules` never revert.
+- **`enabled=False, owner="code"`** (including `CronScheduleSpec(enabled=False)`
+  and `cron(..., enabled=False)`) inserts `enabled=false, disabled_by=NULL` — an
+  unowned disabled row. Flipping a staged declaration from `enabled=False` to
+  `enabled=True` in code does **not** auto-enable the stored row (convergence
+  preserves `enabled`, and recovery targets only `disabled_by='auto'` or legacy
+  failure-fingerprinted rows); worker boot leaves the row disabled and emits a
+  `cron-schedule-disabled-unowned` warning directing operators to enable it
+  explicitly with `update_schedule(schedule_id, enabled=True)` (or
+  `handle.enable()`).
 
 The revert runs at **every** re-declaration of ownership over the cron table:
 the boot's registration pass, and each new-release leader's assumption of

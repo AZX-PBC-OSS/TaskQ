@@ -105,10 +105,10 @@ from taskq.backend._protocol import (
     QueueMode,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
-    ScheduleDisabledBy,
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    initial_schedule_disabled_by,
     normalize_schedule_text_collection,
 )
 from taskq.backend.clock import Clock
@@ -1440,12 +1440,6 @@ class InMemoryBackend:
                     f"schedule for actor {args.actor!r} name {args.name!r} already exists"
                 )
         sid = new_uuid()
-        # Same create-time provenance rule as backend/_schedules.py: an
-        # operator-owned schedule created disabled carries operator intent
-        # from birth; a code-owned one starts unowned (NULL).
-        disabled_by: ScheduleDisabledBy | None = None
-        if not args.enabled and args.owner == "operator":
-            disabled_by = "operator"
         record = ScheduleRecord(
             id=sid,
             actor=args.actor,
@@ -1456,7 +1450,7 @@ class InMemoryBackend:
             payload_factory=args.payload_factory,
             identity_key=args.identity_key,
             enabled=args.enabled,
-            disabled_by=disabled_by,
+            disabled_by=initial_schedule_disabled_by(args),
             last_fired_at=None,
             last_fire_error=None,
             consecutive_failures=0,
@@ -1481,9 +1475,6 @@ class InMemoryBackend:
 
         if existing is None:
             sid = new_uuid()
-            disabled_by: ScheduleDisabledBy | None = None
-            if not args.enabled and args.owner == "operator":
-                disabled_by = "operator"
             record = ScheduleRecord(
                 id=sid,
                 actor=args.actor,
@@ -1494,7 +1485,7 @@ class InMemoryBackend:
                 payload_factory=args.payload_factory,
                 identity_key=args.identity_key,
                 enabled=args.enabled,
-                disabled_by=disabled_by,
+                disabled_by=initial_schedule_disabled_by(args),
                 last_fired_at=None,
                 last_fire_error=None,
                 consecutive_failures=0,

@@ -2450,9 +2450,11 @@ raises, so nothing points you at the call site; audit for them explicitly.
   backend now locks the row (`FOR UPDATE`), compares the effective
   `(cron_expr, timezone, dst_strategy)` tuple against the stored values, and
   recomputes `next_fire_at` from the server clock only when that tuple actually
-  changed — idempotent updates keep the stored schedule phase intact. Callers
-  that explicitly want to re-phase a schedule without changing its definition
-  can pass `ScheduleUpdateArgs(next_fire_at=...)` directly. Custom third-party
+  changed — idempotent updates keep the stored schedule phase intact. Direct
+  `Backend` callers that explicitly want to re-phase a schedule without changing
+  its definition can pass `ScheduleUpdateArgs(next_fire_at=...)` directly
+  (`TaskQ.update_schedule` and `JobsClient.update_schedule` do not expose
+  `next_fire_at`). Custom third-party
   `Backend.update_schedule` implementations should match this contract: when
   `args.next_fire_at` is `None`, recompute from the backend's authoritative
   clock only when the effective `(cron_expr, timezone, dst_strategy)` tuple
@@ -4146,6 +4148,35 @@ nothing was lost, the move is documented here).
 
 ### Cron, queries, and admin
 
+- **Code-owned cron definition convergence, atomic schedule timing updates, and
+  bounded bulk lane teardown/recovery**:
+  - `definition_owner` (`CronDefinitionOwner = "operator" | "code"`, default
+    `"operator"`) on `cron()` and `CronScheduleSpec`: orthogonal to lifecycle
+    `owner`, opts into converging stored definition columns (`cron_expr`,
+    `timezone`, `dst_strategy`, `payload_factory`, `identity_key`, and
+    `metadata["static_payload"]`) on worker startup via `converge_schedule()`
+    while preserving `enabled`, `disabled_by`, failure counters, and unrelated
+    metadata keys.
+  - `converge_schedule(...) -> ScheduleConvergenceResult` on `TaskQ`,
+    `JobsClient`, and `Backend`: atomic definition-only insert-or-update by
+    `(actor, name)`, recomputing `next_fire_at` only when `cron_expr`,
+    `timezone`, or `dst_strategy` actually changed.
+  - `owner=` on `TaskQ.create_schedule` / `JobsClient.create_schedule` (and
+    `converge_schedule`), defaulting to `"operator"` on client calls.
+  - `update_schedule(schedule_id, *, timezone=..., dst_strategy=...)`: atomic
+    row-locked (`FOR UPDATE`) timing updates that recompute `next_fire_at` from
+    the backend's authoritative clock only when the effective
+    `(cron_expr, timezone, dst_strategy)` tuple changes.
+  - `disable_schedules_for_actors(actors)` and
+    `recover_auto_disabled_schedules(actors, *, names=None)`: bounded
+    keyset-draining bulk lifecycle operations. `disable_schedules_for_actors`
+    stamps `disabled_by='auto'` for feature-flagged / off-lane teardown (so
+    re-deployed live `owner="code", enabled=True` declarations recover
+    automatically at worker boot and leader takeover) rather than acting as a
+    durable incident pause — for a durable operator pause that survives
+    restarts and leader takeovers, use `update_schedule(schedule_id,
+    enabled=False)` (which stamps `disabled_by='operator'`). See
+    [cron.md](cron.md#auto-discovery-at-startup-and-definition-convergence).
 - **Cron schedule ownership model (`disabled_by`, migration `01.00.19_02`)**:
   `cron_schedules` gains a nullable `disabled_by text` column recording WHO
   disabled a schedule: `'auto'` (the cron loop's failure-count auto-disable),

@@ -20,7 +20,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
-from typing import TYPE_CHECKING, Any, NoReturn, cast, get_args
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from uuid import UUID
 
 import structlog
@@ -32,7 +32,6 @@ from taskq._json import check_no_nul_str
 from taskq.actor import ActorRef
 from taskq.backend._cursor import encode_job_cursor
 from taskq.backend._protocol import (
-    DST_STRATEGIES,
     MAX_JOB_LIST_LIMIT,
     Backend,
     BatchFilter,
@@ -51,7 +50,7 @@ from taskq.backend._protocol import (
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
-    validate_timezone,
+    validate_schedule_definition_fields,
 )
 from taskq.backend._records import (
     _nul_item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: the shared per-item jsonb NUL annotation helper, the same contract the streaming boundary re-locates; redefining it here would let client and backend drift
@@ -2113,24 +2112,14 @@ class JobsClient:
         owner: CronScheduleOwner,
     ) -> ScheduleCreateArgs:
         """Validate schedule definition inputs before reading the seed clock and build args."""
-        # Lazy import: croniter (+ dateutil) costs ~16ms at import time and
-        # is only needed on the cron-schedule path, not for ``import taskq``.
-        from croniter import croniter
-
         from taskq.cron import compute_next_fire_after
 
-        if not croniter.is_valid(cron_expr):
-            raise ValueError(f"Invalid cron expression: {cron_expr!r}")
-        validate_timezone(timezone)
-        if dst_strategy not in DST_STRATEGIES:
-            raise ValueError(
-                f"Invalid dst_strategy: {dst_strategy!r}; "
-                f"valid strategies are {sorted(DST_STRATEGIES)}"
-            )
-        if owner not in get_args(CronScheduleOwner):
-            raise ValueError(
-                f"Invalid owner: {owner!r}; valid owners are {sorted(get_args(CronScheduleOwner))}"
-            )
+        validate_schedule_definition_fields(
+            cron_expr=cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            owner=owner,
+        )
         if payload_factory is not None and static_payload is not None:
             raise ValueError(
                 "payload_factory and static_payload are mutually exclusive; "
@@ -2275,6 +2264,19 @@ class JobsClient:
         ``disabled_by``, failure counters, and unrelated metadata keys.
         Recomputes ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
         ``dst_strategy`` actually changed.
+
+        Insert-time disabled provenance (when creating a brand-new row with
+        ``enabled=False``):
+
+        * ``owner="operator"`` (default): inserts ``disabled_by='operator'``
+          (a durable operator pause that worker boot never reverts).
+        * ``owner="code"`` (or ``CronScheduleSpec(enabled=False)``): inserts
+          ``enabled=False, disabled_by=None`` (an unowned disabled row).
+          Flipping a later declaration to ``enabled=True`` does NOT
+          auto-enable it because convergence preserves ``enabled`` and
+          auto-disable recovery targets only ``disabled_by='auto'`` (or
+          legacy failure-fingerprinted rows); enable it explicitly with
+          :meth:`update_schedule` (``enabled=True``).
         """
         args = await self._prepare_schedule_create_args(
             actor,

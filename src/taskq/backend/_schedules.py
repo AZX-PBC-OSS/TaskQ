@@ -23,6 +23,7 @@ from taskq.backend._protocol import (
     ScheduleCreateArgs,
     ScheduleRecord,
     ScheduleUpdateArgs,
+    initial_schedule_disabled_by,
     normalize_schedule_text_collection,
 )
 from taskq.backend._records import jsonb_param
@@ -32,7 +33,7 @@ from taskq.connections import (
 )
 from taskq.constants import DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS, validate_positive
 from taskq.cron import compute_next_fire_after
-from taskq.obs import get_logger, record_sweep_timeout
+from taskq.obs import ScheduleBulkDrainOperation, get_logger, record_schedule_bulk_drain_timeout
 
 if TYPE_CHECKING:
     import asyncpg
@@ -277,17 +278,13 @@ class ScheduleSql:
 def schedule_record_from_record(rec: "asyncpg.Record") -> ScheduleRecord:
     """Convert an asyncpg Record from ``cron_schedules`` into ScheduleRecord."""
     d: dict[str, object] = dict(rec)
+    # converge_schedule projects ``(OLD.id IS NULL) AS created`` alongside the
+    # table columns; drop it explicitly rather than relying on extra="ignore".
+    d.pop("created", None)
     raw_meta: object = d.get("metadata")
     if raw_meta is not None and not isinstance(raw_meta, dict):
         d["metadata"] = loads(str(raw_meta))
     return ScheduleRecord.model_validate(d)
-
-
-def _initial_disabled_by(args: ScheduleCreateArgs) -> str | None:
-    """Create-time ``disabled_by`` provenance shared by create and converge."""
-    if not args.enabled and args.owner == "operator":
-        return "operator"
-    return None
 
 
 async def create_schedule(
@@ -310,7 +307,7 @@ async def create_schedule(
 
     sid = new_uuid()
     metadata_json = jsonb_param(args.metadata) or "{}"
-    disabled_by = _initial_disabled_by(args)
+    disabled_by = initial_schedule_disabled_by(args)
     async with _bounded_checkout(pool, "create_schedule") as conn:
         row = await conn.fetchrow(
             sql.create,
@@ -349,7 +346,7 @@ async def converge_schedule(
 
     sid = new_uuid()
     metadata_json = jsonb_param(args.metadata) or "{}"
-    disabled_by = _initial_disabled_by(args)
+    disabled_by = initial_schedule_disabled_by(args)
     async with _bounded_checkout(pool, "converge_schedule") as conn:
         row = await conn.fetchrow(
             sql.converge,
@@ -538,7 +535,7 @@ def _is_drain_timeout(exc: BaseException) -> bool:
 async def _drain_schedule_batch(
     pool: "asyncpg.Pool",
     batch_sql: str,
-    operation: str,
+    operation: ScheduleBulkDrainOperation,
     actors: list[str],
     *,
     extra_params: tuple[object, ...] = (),
@@ -549,9 +546,10 @@ async def _drain_schedule_batch(
 
     Each batch commits independently before the next starts. On mid-drain
     failure or cancellation, earlier batches remain committed; this helper
-    records timeout telemetry when applicable, emits a structured
-    ``schedule-bulk-drain-aborted`` warning with committed progress, and
-    re-raises so callers can re-run idempotently to converge.
+    records timeout telemetry on ``taskq.schedule.bulk_drain_timeouts`` when
+    applicable, emits a structured ``schedule-bulk-drain-aborted`` warning
+    with committed progress and exception detail, and re-raises so callers
+    can re-run idempotently to converge.
     """
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
@@ -588,16 +586,20 @@ async def _drain_schedule_batch(
         elapsed_ms = int((time.monotonic() - started) * 1000)
         is_timeout = _is_drain_timeout(exc)
         if is_timeout:
-            record_sweep_timeout(operation)
-        logger.warning(
-            "schedule-bulk-drain-aborted",
-            operation=operation,
-            elapsed_ms=elapsed_ms,
-            batches_completed=batches_completed,
-            committed_affected=total_affected,
-            error_type=type(exc).__name__,
-            timeout=is_timeout,
-        )
+            record_schedule_bulk_drain_timeout(operation)
+        sqlstate = getattr(exc, "sqlstate", None)
+        log_fields: dict[str, object] = {
+            "operation": operation,
+            "elapsed_ms": elapsed_ms,
+            "batches_completed": batches_completed,
+            "committed_affected": total_affected,
+            "error_type": type(exc).__name__,
+            "error": repr(exc),
+            "timeout": is_timeout,
+        }
+        if isinstance(sqlstate, str):
+            log_fields["sqlstate"] = sqlstate
+        logger.warning("schedule-bulk-drain-aborted", **log_fields)
         raise
     return total_affected
 

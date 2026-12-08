@@ -211,6 +211,15 @@ Extra workers consume `pending` jobs faster but promote nothing.
    `TaskQSweepDegraded` is firing alongside this alert, the worker has
    already latched to reduced batches and the database problem is still there.
 
+**Note on foreground schedule bulk drains:** Foreground client bulk operations
+(`disable_schedules_for_actors` and `recover_auto_disabled_schedules`) are
+deliberately excluded from `taskq.maintenance_leader.sweep_timeouts` so
+retryable client drains never page `TaskQSweepTimeouts`. Their timeout aborts
+increment `taskq.schedule.bulk_drain_timeouts` (labeled by `operation`) and emit
+a `schedule-bulk-drain-aborted` warning with `committed_affected`, `error`, and
+`sqlstate`; inspect lock contention on `cron_schedules` (`pg_blocking_pids()`)
+and re-run the client call to converge idempotently over any remaining rows.
+
 ---
 
 ## TaskQSweepUnexpectedErrors
