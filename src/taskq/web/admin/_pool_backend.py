@@ -135,6 +135,6 @@ def read_backend_over_pool(
     construction (startup) rather than on the first page view.
     """
     return PostgresReadBackend(
-        lambda: BoundedPool(resolve_pool(), acquire_timeout=acquire_timeout(), role="admin"),
+        lambda: BoundedPool(resolve_pool(), acquire_timeout=acquire_timeout(), role="admin-read"),
         schema=schema,
     )

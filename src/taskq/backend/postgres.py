@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import ClassVar, Literal, Protocol, TypedDict, Unpack
+from typing import ClassVar, Literal
 from uuid import UUID
 
 import asyncpg
@@ -289,20 +289,22 @@ class PostgresReadBackend:
     """The read-only slice of the backend the admin pages read through.
 
     A standalone admin mount (``taskq ui serve``) supplies no ``Backend`` and
-    hands its pages its own bounded pool instead. The pages need three reads,
-    and they must be the *same* reads :class:`PostgresBackend` answers -- the
-    keyset DLQ pagination, the filter SQL, and the ``jobs`` -> ``jobs_archive``
-    fallback -- so this adapter calls the shared read seams rather than
-    re-implementing them.
+    hands its pages its own bounded pool instead. Concrete
+    :class:`PostgresBackend` and ``client=`` admin mounts also read through
+    this adapter over the live admin pool so every PostgreSQL read checkout
+    stays bounded. The pages need three reads, and they must be the *same*
+    reads :class:`PostgresBackend` answers -- the keyset DLQ pagination, the
+    filter SQL, and the ``jobs`` -> ``jobs_archive`` fallback -- so this
+    adapter calls the shared read seams rather than re-implementing them.
 
     It implements only those three reads on purpose: the full backend also
     sweeps, dispatches, and writes through pools and a dispatcher this mount
     does not configure, so exposing them would turn an honest ``503`` into a
     runtime ``TypeError`` on the first request that reached one.
 
-    *resolve_pool* answers the pool at every checkout: the standalone mount
-    swaps its pool on a credential rotation, and an adapter that captured the
-    pool it was built with would keep reading from a closed one. *schema* is
+    *resolve_pool* answers the pool at every checkout: the admin mount swaps
+    its pool on a credential rotation, and an adapter that captured the pool
+    it was built with would keep reading from a closed one. *schema* is
     validated here, at construction (startup), rather than on the first page
     view.
     """
@@ -336,152 +338,385 @@ class PostgresReadBackend:
         return await _get_dead_letter(self._resolve_pool(), self._schema_name, dead_letter_id)
 
 
-class _RedriveDeadLetterKwargs(TypedDict, total=False):
-    request_id: UUID | None
-    actor_by: str | None
-    max_attempts: int | None
-    time_budget: timedelta | None
+_DLQ_BULK_LIMIT_DEFAULT = 100
+_DLQ_BULK_BATCH_SIZE_DEFAULT = 100
 
 
-class _RedriveDeadLettersKwargs(TypedDict, total=False):
-    limit: int
-    batch_size: int
-    request_id: UUID | None
-    actor_by: str | None
-    max_attempts: int | None
-    time_budget: timedelta | None
-    dry_run: bool
+async def _write_cancel_request(
+    pool: CheckoutPool,
+    sql: SqlTemplates,
+    schema_name: str,
+    job_id: JobId,
+    reason: str | None,
+) -> bool:
+    # The reason's shape law (the same one the workflow cancel's audit leaf
+    # applies): a lone surrogate — a legal ``str`` no UTF-8 encoder accepts,
+    # exactly what ``os.fsdecode`` yields for a non-UTF-8 argv byte — is
+    # escaped to its visible form. ``backslashreplace`` is the identity for
+    # every encodable string, so no ordinary reason's bytes move; the
+    # alternative is the text bind refusing the whole cancel, i.e. an
+    # operator's safety verb aborted by an unencodable reason. NUL gets
+    # the same visible-escape treatment: PostgreSQL rejects it in text.
+    reason = sanitize_nul_str(sanitize_surrogates(reason)) if reason is not None else None
+    _prev_status: str | None = None
+    _cancel_phase: int | None = None
+    _locked_by_worker: UUID | None = None
+
+    async with _bounded_checkout(pool, "write_cancel_request") as conn:
+        async with conn.transaction():
+            # ONE statement decides: the UPDATE's row lock and EPQ
+            # re-check choose the arm from the locked row, so a consumer
+            # re-queue cannot slip between the pending/scheduled arm and
+            # the running arm and escape both (the two-statement form's
+            # vanished-request race; see cancel_request's template
+            # comment). Both arms' events are written by the same
+            # statement, so the report and the state can never disagree.
+            rec = await conn.fetchrow(sql.cancel_request, job_id, reason)
+            if rec is None:
+                return False
+            if rec["applied_status"] is None:
+                # The statement decided not to write. A non-terminal
+                # workflow row is a refusal with an owner, not a no-op:
+                # the operator aimed a generic verb at a row the workflow
+                # engine settles against its ledger. Raise inside the
+                # transaction so it rolls back cleanly (nothing was
+                # written either way). Terminal and already-cancelling
+                # vanilla rows keep the historical False.
+                if rec["is_workflow_excluded"] and rec["prev_status"] in (
+                    "pending",
+                    "scheduled",
+                    "running",
+                ):
+                    raise WorkflowCancellationRequiredError(
+                        job_id=job_id,
+                        step_key=rec["step_key"],
+                        flow_id=rec["flow_ref"],
+                    )
+                return False
+            prev_status: str = rec["applied_status"]
+            if prev_status in ("pending", "scheduled"):
+                _prev_status = prev_status
+            else:
+                _cancel_phase = 1
+                _locked_by_worker = rec["locked_by_worker"]
+
+    if _prev_status is not None:
+        log_state_change(
+            logger,
+            from_state=_prev_status,
+            to_state="cancelled",
+            job_id=str(job_id),
+        )
+    elif _cancel_phase is not None:
+        log_cancel_phase_change(
+            logger,
+            from_phase=0,
+            to_phase=_cancel_phase,
+            job_id=str(job_id),
+        )
+        if _locked_by_worker is not None:
+            payload = _cancel_notify_payload(job_id, _locked_by_worker)
+            cancel_channels = _cancel_notify_channels(schema_name, _locked_by_worker)
+            fleet_ch, worker_ch = cancel_channels
+            try:
+                async with _bounded_checkout(pool, "write_cancel_request_notify") as notify_conn:
+                    await _fire_cancel_notify(
+                        notify_conn,
+                        "SELECT pg_notify($1, $2), pg_notify($3, $4)",
+                        fleet_ch,
+                        payload,
+                        worker_ch,
+                        payload,
+                    )
+                _record_cancel_notify_sent(schema_name, len(cancel_channels))
+            except Exception:
+                # The cancel flag is already committed, the transaction
+                # block above has exited by the time the NOTIFY fires ,
+                # so a NOTIFY failure must not surface to the caller as
+                # a failed cancel: the request is recorded. Same
+                # swallow-and-warn as cancel_where below; the heartbeat
+                # poll remains authoritative for signal delivery.
+                logger.warning(
+                    "cancel-request-notify-failed",
+                    job_id=str(job_id),
+                    exc_info=True,
+                )
+    return True
 
 
-class _DiscardDeadLettersKwargs(TypedDict, total=False):
-    actor_by: str | None
-    limit: int
-    batch_size: int
-    dry_run: bool
+async def _retry_job(
+    pool: CheckoutPool,
+    sql: SqlTemplates,
+    schema_name: str,
+    job_id: JobId,
+) -> bool:
+    async with _bounded_checkout(pool, "retry_job") as conn:
+        async with conn.transaction():
+            rec = await conn.fetchrow(sql.retry_job, job_id)
+            if rec is None:
+                # The guarded UPDATE matched nothing. A row the workflow
+                # ownership partition reserves is a refusal with an owner,
+                # not the historical indistinguishable ``False``: classify
+                # it on the same connection and transaction the empty write
+                # used (the happy path stays a single statement).
+                refusal = await conn.fetchrow(sql.retry_refusal_diagnostic, job_id)
+                if refusal is not None and refusal["is_workflow_excluded"]:
+                    raise WorkflowRetryRequiredError(
+                        job_id=job_id,
+                        step_key=refusal["step_key"],
+                        flow_id=refusal["flow_ref"],
+                    )
+                return False
+            await conn.execute(
+                sql.wake_notify,
+                wake_channel(schema_name),
+            )
+    # The statement's reopened CTE (see retry_job in
+    # _sql_templates.py) reconciles a terminal batch row back to
+    # 'active' when the retried job is one of its members -- an
+    # operator who watched a batch complete and then saw it go active
+    # again needs the admin retry that caused it named in the log,
+    # not a mystery status flip.
+    if rec["reopened_batch"]:
+        logger.info(
+            "retry_job_reopened_batch",
+            kind="batch",
+            job_id=str(job_id),
+            batch_id=str(UUID(str(rec["batch_id"]))),
+        )
+    return True
 
 
-class _RedriveDeadLetterOn(Protocol):
-    def __call__(
+class _PostgresMutationOps:
+    """Pool-parameterized execution of the seven admin-reachable backend verbs.
+
+    Owned by :class:`PostgresBackend` and shared with
+    :class:`PostgresMutationView`, so both surfaces run the exact same query
+    bodies and live settings/SQL resolution while keeping explicit public
+    signatures and zero cross-class private attribute access.
+    """
+
+    __slots__ = (
+        "_clock",
+        "_enqueue_lock_budgets",
+        "_resolve_sql",
+        "_schema_name",
+        "_statement_timeout_ms",
+    )
+
+    def __init__(
+        self,
+        *,
+        schema_name: str,
+        clock: Clock,
+        resolve_sql: Callable[[], SqlTemplates],
+        enqueue_lock_budgets: Callable[[], tuple[float, float, float]],
+        statement_timeout_ms: Callable[[], int],
+    ) -> None:
+        self._schema_name = schema_name
+        self._clock = clock
+        self._resolve_sql = resolve_sql
+        self._enqueue_lock_budgets = enqueue_lock_budgets
+        self._statement_timeout_ms = statement_timeout_ms
+
+    async def get(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
+        return await _get(pool, self._resolve_sql(), job_id)
+
+    async def enqueue(self, pool: CheckoutPool, args: EnqueueArgs) -> JobRow:
+        max_pending_ms, unique_for_ms, idempotency_ms = self._enqueue_lock_budgets()
+        return await _enqueue(
+            pool,
+            self._resolve_sql(),
+            self._schema_name,
+            self._clock,
+            args,
+            max_pending_lock_timeout_ms=max_pending_ms,
+            unique_for_lock_timeout_ms=unique_for_ms,
+            idempotency_lock_timeout_ms=idempotency_ms,
+        )
+
+    async def write_cancel_request(
+        self,
+        pool: CheckoutPool,
+        job_id: JobId,
+        reason: str | None,
+    ) -> bool:
+        return await _write_cancel_request(
+            pool, self._resolve_sql(), self._schema_name, job_id, reason
+        )
+
+    async def retry_job(self, pool: CheckoutPool, job_id: JobId) -> bool:
+        return await _retry_job(pool, self._resolve_sql(), self._schema_name, job_id)
+
+    async def redrive_dead_letter(
         self,
         pool: CheckoutPool,
         dead_letter_id: UUID,
         *,
-        request_id: UUID | None = ...,
-        actor_by: str | None = ...,
-        max_attempts: int | None = ...,
-        time_budget: timedelta | None = ...,
-    ) -> Awaitable[RedriveOutcome]: ...
+        request_id: UUID | None,
+        actor_by: str | None,
+        max_attempts: int | None,
+        time_budget: timedelta | None,
+    ) -> RedriveOutcome:
+        return await _redrive_dead_letter(
+            pool,
+            self._schema_name,
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        )
 
-
-class _RedriveDeadLettersOn(Protocol):
-    def __call__(
+    async def redrive_dead_letters(
         self,
         pool: CheckoutPool,
         filters: DeadLetterFilter,
         *,
-        limit: int = ...,
-        batch_size: int = ...,
-        request_id: UUID | None = ...,
-        actor_by: str | None = ...,
-        max_attempts: int | None = ...,
-        time_budget: timedelta | None = ...,
-        dry_run: bool = ...,
-    ) -> Awaitable[RedriveBatchResult]: ...
+        limit: int,
+        batch_size: int,
+        request_id: UUID | None,
+        actor_by: str | None,
+        max_attempts: int | None,
+        time_budget: timedelta | None,
+        dry_run: bool,
+    ) -> RedriveBatchResult:
+        return await _redrive_dead_letters(
+            pool,
+            self._schema_name,
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        )
 
-
-class _DiscardDeadLettersOn(Protocol):
-    def __call__(
+    async def discard_dead_letters(
         self,
         pool: CheckoutPool,
         target: DeadLetterFilter | Sequence[UUID],
         *,
         reason: str,
-        actor_by: str | None = ...,
-        limit: int = ...,
-        batch_size: int = ...,
-        dry_run: bool = ...,
-    ) -> Awaitable[DiscardBatchResult]: ...
+        actor_by: str | None,
+        limit: int,
+        batch_size: int,
+        dry_run: bool,
+    ) -> DiscardBatchResult:
+        return await _discard_dead_letters(
+            pool,
+            self._schema_name,
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        )
 
 
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
     Exposes only the seven ``CheckoutPool``-safe verbs the admin UI invokes
-    through its backend dependency, delegating to the owning backend's
-    pool-parameterized helpers while resolving and wrapping the live worker
-    pool on every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
+    through its backend dependency, delegating to the owning backend's shared
+    mutation operations while resolving and wrapping the live worker pool on
+    every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
     """
 
-    __slots__ = (
-        "_discard_dead_letters_on",
-        "_enqueue_on",
-        "_get_on",
-        "_pool",
-        "_redrive_dead_letter_on",
-        "_redrive_dead_letters_on",
-        "_retry_job_on",
-        "_write_cancel_request_on",
-    )
+    __slots__ = ("_ops", "_pool")
 
     def __init__(
         self,
         *,
         resolve_pool: Callable[[], CheckoutPool],
-        get_on: Callable[[CheckoutPool, JobId], Awaitable[JobRow | None]],
-        enqueue_on: Callable[[CheckoutPool, EnqueueArgs], Awaitable[JobRow]],
-        write_cancel_request_on: Callable[[CheckoutPool, JobId, str | None], Awaitable[bool]],
-        retry_job_on: Callable[[CheckoutPool, JobId], Awaitable[bool]],
-        redrive_dead_letter_on: _RedriveDeadLetterOn,
-        redrive_dead_letters_on: _RedriveDeadLettersOn,
-        discard_dead_letters_on: _DiscardDeadLettersOn,
+        ops: _PostgresMutationOps,
     ) -> None:
         self._pool = resolve_pool
-        self._get_on = get_on
-        self._enqueue_on = enqueue_on
-        self._write_cancel_request_on = write_cancel_request_on
-        self._retry_job_on = retry_job_on
-        self._redrive_dead_letter_on = redrive_dead_letter_on
-        self._redrive_dead_letters_on = redrive_dead_letters_on
-        self._discard_dead_letters_on = discard_dead_letters_on
+        self._ops = ops
 
     async def get(self, job_id: JobId) -> JobRow | None:
-        return await self._get_on(self._pool(), job_id)
+        return await self._ops.get(self._pool(), job_id)
 
     async def enqueue(self, args: EnqueueArgs) -> JobRow:
-        return await self._enqueue_on(self._pool(), args)
+        return await self._ops.enqueue(self._pool(), args)
 
     async def write_cancel_request(
         self,
         job_id: JobId,
         reason: str | None,
     ) -> bool:
-        return await self._write_cancel_request_on(self._pool(), job_id, reason)
+        return await self._ops.write_cancel_request(self._pool(), job_id, reason)
 
     async def retry_job(self, job_id: JobId) -> bool:
-        return await self._retry_job_on(self._pool(), job_id)
+        return await self._ops.retry_job(self._pool(), job_id)
 
     async def redrive_dead_letter(
         self,
         dead_letter_id: UUID,
-        **kwargs: Unpack[_RedriveDeadLetterKwargs],
+        *,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
     ) -> RedriveOutcome:
-        return await self._redrive_dead_letter_on(self._pool(), dead_letter_id, **kwargs)
+        return await self._ops.redrive_dead_letter(
+            self._pool(),
+            dead_letter_id,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+        )
 
     async def redrive_dead_letters(
         self,
         filters: DeadLetterFilter,
-        **kwargs: Unpack[_RedriveDeadLettersKwargs],
+        *,
+        limit: int = _DLQ_BULK_LIMIT_DEFAULT,
+        batch_size: int = _DLQ_BULK_BATCH_SIZE_DEFAULT,
+        request_id: UUID | None = None,
+        actor_by: str | None = None,
+        max_attempts: int | None = None,
+        time_budget: timedelta | None = None,
+        dry_run: bool = False,
     ) -> RedriveBatchResult:
-        return await self._redrive_dead_letters_on(self._pool(), filters, **kwargs)
+        return await self._ops.redrive_dead_letters(
+            self._pool(),
+            filters,
+            limit=limit,
+            batch_size=batch_size,
+            request_id=request_id,
+            actor_by=actor_by,
+            max_attempts=max_attempts,
+            time_budget=time_budget,
+            dry_run=dry_run,
+        )
 
     async def discard_dead_letters(
         self,
         target: DeadLetterFilter | Sequence[UUID],
         *,
         reason: str,
-        **kwargs: Unpack[_DiscardDeadLettersKwargs],
+        actor_by: str | None = None,
+        limit: int = _DLQ_BULK_LIMIT_DEFAULT,
+        batch_size: int = _DLQ_BULK_BATCH_SIZE_DEFAULT,
+        dry_run: bool = False,
     ) -> DiscardBatchResult:
-        return await self._discard_dead_letters_on(self._pool(), target, reason=reason, **kwargs)
+        return await self._ops.discard_dead_letters(
+            self._pool(),
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
+        )
 
 
 class PostgresBackend:
@@ -632,6 +867,13 @@ class PostgresBackend:
         self._capabilities: PgCapabilities | None = (
             deps_capabilities if isinstance(deps_capabilities, PgCapabilities) else None
         )
+        self._mutation_ops = _PostgresMutationOps(
+            schema_name=self._schema_name,
+            clock=self._clock,
+            resolve_sql=lambda: self._sql,
+            enqueue_lock_budgets=self._enqueue_lock_budgets,
+            statement_timeout_ms=lambda: int(self._deps.settings.event_writer_statement_timeout_ms),
+        )
 
     @property
     def _sql(self) -> SqlTemplates:
@@ -690,13 +932,7 @@ class PostgresBackend:
         """Return a narrow mutation view wrapping every pool checkout via *wrap_pool*."""
         return PostgresMutationView(
             resolve_pool=lambda: wrap_pool(self._worker_pool),
-            get_on=self._get_on,
-            enqueue_on=self._enqueue_on,
-            write_cancel_request_on=self._write_cancel_request_on,
-            retry_job_on=self._retry_job_on,
-            redrive_dead_letter_on=self._redrive_dead_letter_on,
-            redrive_dead_letters_on=self._redrive_dead_letters_on,
-            discard_dead_letters_on=self._discard_dead_letters_on,
+            ops=self._mutation_ops,
         )
 
     # ── Pool accessors (dynamic via self._deps for hot-reload) ────────
@@ -769,21 +1005,8 @@ class PostgresBackend:
             idempotency_lock_timeout_ms=idempotency_ms,
         )
 
-    async def _enqueue_on(self, pool: CheckoutPool, args: EnqueueArgs) -> JobRow:
-        max_pending_ms, unique_for_ms, idempotency_ms = self._enqueue_lock_budgets()
-        return await _enqueue(
-            pool,
-            self._sql,
-            self._schema_name,
-            self._clock,
-            args,
-            max_pending_lock_timeout_ms=max_pending_ms,
-            unique_for_lock_timeout_ms=unique_for_ms,
-            idempotency_lock_timeout_ms=idempotency_ms,
-        )
-
     async def enqueue(self, args: EnqueueArgs) -> JobRow:
-        return await self._enqueue_on(self._worker_pool, args)
+        return await self._mutation_ops.enqueue(self._worker_pool, args)
 
     async def enqueue_batch(
         self,
@@ -1329,114 +1552,12 @@ class PostgresBackend:
 
     # ── Cancel signals ──────────────────────────────────────────────────
 
-    async def _write_cancel_request_on(
-        self,
-        pool: CheckoutPool,
-        job_id: JobId,
-        reason: str | None,
-    ) -> bool:
-        # The reason's shape law (the same one the workflow cancel's audit leaf
-        # applies): a lone surrogate — a legal ``str`` no UTF-8 encoder accepts,
-        # exactly what ``os.fsdecode`` yields for a non-UTF-8 argv byte — is
-        # escaped to its visible form. ``backslashreplace`` is the identity for
-        # every encodable string, so no ordinary reason's bytes move; the
-        # alternative is the text bind refusing the whole cancel, i.e. an
-        # operator's safety verb aborted by an unencodable reason. NUL gets
-        # the same visible-escape treatment: PostgreSQL rejects it in text.
-        reason = sanitize_nul_str(sanitize_surrogates(reason)) if reason is not None else None
-        _prev_status: str | None = None
-        _cancel_phase: int | None = None
-        _locked_by_worker: UUID | None = None
-
-        async with _bounded_checkout(pool, "write_cancel_request") as conn:
-            async with conn.transaction():
-                # ONE statement decides: the UPDATE's row lock and EPQ
-                # re-check choose the arm from the locked row, so a consumer
-                # re-queue cannot slip between the pending/scheduled arm and
-                # the running arm and escape both (the two-statement form's
-                # vanished-request race; see cancel_request's template
-                # comment). Both arms' events are written by the same
-                # statement, so the report and the state can never disagree.
-                rec = await conn.fetchrow(self._sql.cancel_request, job_id, reason)
-                if rec is None:
-                    return False
-                if rec["applied_status"] is None:
-                    # The statement decided not to write. A non-terminal
-                    # workflow row is a refusal with an owner, not a no-op:
-                    # the operator aimed a generic verb at a row the workflow
-                    # engine settles against its ledger. Raise inside the
-                    # transaction so it rolls back cleanly (nothing was
-                    # written either way). Terminal and already-cancelling
-                    # vanilla rows keep the historical False.
-                    if rec["is_workflow_excluded"] and rec["prev_status"] in (
-                        "pending",
-                        "scheduled",
-                        "running",
-                    ):
-                        raise WorkflowCancellationRequiredError(
-                            job_id=job_id,
-                            step_key=rec["step_key"],
-                            flow_id=rec["flow_ref"],
-                        )
-                    return False
-                prev_status: str = rec["applied_status"]
-                if prev_status in ("pending", "scheduled"):
-                    _prev_status = prev_status
-                else:
-                    _cancel_phase = 1
-                    _locked_by_worker = rec["locked_by_worker"]
-
-        if _prev_status is not None:
-            log_state_change(
-                logger,
-                from_state=_prev_status,
-                to_state="cancelled",
-                job_id=str(job_id),
-            )
-        elif _cancel_phase is not None:
-            log_cancel_phase_change(
-                logger,
-                from_phase=0,
-                to_phase=_cancel_phase,
-                job_id=str(job_id),
-            )
-            if _locked_by_worker is not None:
-                payload = _cancel_notify_payload(job_id, _locked_by_worker)
-                cancel_channels = _cancel_notify_channels(self._schema_name, _locked_by_worker)
-                fleet_ch, worker_ch = cancel_channels
-                try:
-                    async with _bounded_checkout(
-                        pool, "write_cancel_request_notify"
-                    ) as notify_conn:
-                        await _fire_cancel_notify(
-                            notify_conn,
-                            "SELECT pg_notify($1, $2), pg_notify($3, $4)",
-                            fleet_ch,
-                            payload,
-                            worker_ch,
-                            payload,
-                        )
-                    _record_cancel_notify_sent(self._schema_name, len(cancel_channels))
-                except Exception:
-                    # The cancel flag is already committed, the transaction
-                    # block above has exited by the time the NOTIFY fires ,
-                    # so a NOTIFY failure must not surface to the caller as
-                    # a failed cancel: the request is recorded. Same
-                    # swallow-and-warn as cancel_where below; the heartbeat
-                    # poll remains authoritative for signal delivery.
-                    logger.warning(
-                        "cancel-request-notify-failed",
-                        job_id=str(job_id),
-                        exc_info=True,
-                    )
-        return True
-
     async def write_cancel_request(
         self,
         job_id: JobId,
         reason: str | None,
     ) -> bool:
-        return await self._write_cancel_request_on(self._worker_pool, job_id, reason)
+        return await self._mutation_ops.write_cancel_request(self._worker_pool, job_id, reason)
 
     async def poll_cancel_flags(
         self,
@@ -1503,45 +1624,8 @@ class PostgresBackend:
 
     # ── Admin operations ──────────────────────────────────────────────
 
-    async def _retry_job_on(self, pool: CheckoutPool, job_id: JobId) -> bool:
-        async with _bounded_checkout(pool, "retry_job") as conn:
-            async with conn.transaction():
-                rec = await conn.fetchrow(self._sql.retry_job, job_id)
-                if rec is None:
-                    # The guarded UPDATE matched nothing. A row the workflow
-                    # ownership partition reserves is a refusal with an owner,
-                    # not the historical indistinguishable ``False``: classify
-                    # it on the same connection and transaction the empty write
-                    # used (the happy path stays a single statement).
-                    refusal = await conn.fetchrow(self._sql.retry_refusal_diagnostic, job_id)
-                    if refusal is not None and refusal["is_workflow_excluded"]:
-                        raise WorkflowRetryRequiredError(
-                            job_id=job_id,
-                            step_key=refusal["step_key"],
-                            flow_id=refusal["flow_ref"],
-                        )
-                    return False
-                await conn.execute(
-                    self._sql.wake_notify,
-                    wake_channel(self._schema_name),
-                )
-        # The statement's reopened CTE (see retry_job in
-        # _sql_templates.py) reconciles a terminal batch row back to
-        # 'active' when the retried job is one of its members -- an
-        # operator who watched a batch complete and then saw it go active
-        # again needs the admin retry that caused it named in the log,
-        # not a mystery status flip.
-        if rec["reopened_batch"]:
-            logger.info(
-                "retry_job_reopened_batch",
-                kind="batch",
-                job_id=str(job_id),
-                batch_id=str(UUID(str(rec["batch_id"]))),
-            )
-        return True
-
     async def retry_job(self, job_id: JobId) -> bool:
-        return await self._retry_job_on(self._worker_pool, job_id)
+        return await self._mutation_ops.retry_job(self._worker_pool, job_id)
 
     # ── Scheduling / sweeps ─────────────────────────────────────────────
     # No `now` parameter: every predicate is evaluated server-side
@@ -1810,11 +1894,8 @@ class PostgresBackend:
 
     # ── Read ────────────────────────────────────────────────────────────
 
-    async def _get_on(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
-        return await _get(pool, self._sql, job_id)
-
     async def get(self, job_id: JobId) -> JobRow | None:
-        return await self._get_on(self._worker_pool, job_id)
+        return await self._mutation_ops.get(self._worker_pool, job_id)
 
     async def list_jobs(self, filters: JobFilter) -> list[JobRow]:
         return await _list_jobs(self._worker_pool, self._schema_name, filters)
@@ -1835,9 +1916,8 @@ class PostgresBackend:
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         return await _get_dead_letter(self._worker_pool, self._schema_name, dead_letter_id)
 
-    async def _redrive_dead_letter_on(
+    async def redrive_dead_letter(
         self,
-        pool: CheckoutPool,
         dead_letter_id: UUID,
         *,
         request_id: UUID | None = None,
@@ -1845,40 +1925,29 @@ class PostgresBackend:
         max_attempts: int | None = None,
         time_budget: timedelta | None = None,
     ) -> RedriveOutcome:
-        return await _redrive_dead_letter(
-            pool,
-            self._schema_name,
+        return await self._mutation_ops.redrive_dead_letter(
+            self._worker_pool,
             dead_letter_id,
             request_id=request_id,
             actor_by=actor_by,
             max_attempts=max_attempts,
             time_budget=time_budget,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
         )
 
-    async def redrive_dead_letter(
+    async def redrive_dead_letters(
         self,
-        dead_letter_id: UUID,
-        **kwargs: Unpack[_RedriveDeadLetterKwargs],
-    ) -> RedriveOutcome:
-        return await self._redrive_dead_letter_on(self._worker_pool, dead_letter_id, **kwargs)
-
-    async def _redrive_dead_letters_on(
-        self,
-        pool: CheckoutPool,
         filters: DeadLetterFilter,
         *,
-        limit: int = 100,
-        batch_size: int = 100,
+        limit: int = _DLQ_BULK_LIMIT_DEFAULT,
+        batch_size: int = _DLQ_BULK_BATCH_SIZE_DEFAULT,
         request_id: UUID | None = None,
         actor_by: str | None = None,
         max_attempts: int | None = None,
         time_budget: timedelta | None = None,
         dry_run: bool = False,
     ) -> RedriveBatchResult:
-        return await _redrive_dead_letters(
-            pool,
-            self._schema_name,
+        return await self._mutation_ops.redrive_dead_letters(
+            self._worker_pool,
             filters,
             limit=limit,
             batch_size=batch_size,
@@ -1887,37 +1956,6 @@ class PostgresBackend:
             max_attempts=max_attempts,
             time_budget=time_budget,
             dry_run=dry_run,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
-        )
-
-    async def redrive_dead_letters(
-        self,
-        filters: DeadLetterFilter,
-        **kwargs: Unpack[_RedriveDeadLettersKwargs],
-    ) -> RedriveBatchResult:
-        return await self._redrive_dead_letters_on(self._worker_pool, filters, **kwargs)
-
-    async def _discard_dead_letters_on(
-        self,
-        pool: CheckoutPool,
-        target: DeadLetterFilter | Sequence[UUID],
-        *,
-        reason: str,
-        actor_by: str | None = None,
-        limit: int = 100,
-        batch_size: int = 100,
-        dry_run: bool = False,
-    ) -> DiscardBatchResult:
-        return await _discard_dead_letters(
-            pool,
-            self._schema_name,
-            target,
-            reason=reason,
-            actor_by=actor_by,
-            limit=limit,
-            batch_size=batch_size,
-            dry_run=dry_run,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
         )
 
     async def discard_dead_letters(
@@ -1925,10 +1963,19 @@ class PostgresBackend:
         target: DeadLetterFilter | Sequence[UUID],
         *,
         reason: str,
-        **kwargs: Unpack[_DiscardDeadLettersKwargs],
+        actor_by: str | None = None,
+        limit: int = _DLQ_BULK_LIMIT_DEFAULT,
+        batch_size: int = _DLQ_BULK_BATCH_SIZE_DEFAULT,
+        dry_run: bool = False,
     ) -> DiscardBatchResult:
-        return await self._discard_dead_letters_on(
-            self._worker_pool, target, reason=reason, **kwargs
+        return await self._mutation_ops.discard_dead_letters(
+            self._worker_pool,
+            target,
+            reason=reason,
+            actor_by=actor_by,
+            limit=limit,
+            batch_size=batch_size,
+            dry_run=dry_run,
         )
 
     async def prune_closed_dead_letters(

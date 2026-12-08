@@ -450,7 +450,7 @@ def get_backend(request: Request) -> AdminMutationBackend | None:
             lambda p: BoundedPool(
                 p,
                 acquire_timeout=resolve_live_admin_acquire_timeout(state),
-                role="admin",
+                role="admin-mutation",
             )
         )
     return configured

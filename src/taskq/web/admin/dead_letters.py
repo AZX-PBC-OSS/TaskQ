@@ -175,6 +175,7 @@ class _ListView:
     entries: list[DeadLetterEntry]
     next_page_url: str | None
     installed: bool
+    refresh_unavailable: bool = False
 
 
 # ── input narrowing ────────────────────────────────────────────────────
@@ -386,6 +387,39 @@ async def _read_list(
     return _ListView(entries=page.entries, next_page_url=next_page_url, installed=True)
 
 
+async def _read_list_post_commit(
+    backend: AdminReadBackend,
+    filters: DeadLetterFilter,
+    *,
+    limit: int,
+    base_path: str,
+    action: str,
+) -> _ListView:
+    """Re-read the list after a committed bulk mutation, degrading cleanly on 503.
+
+    Once the bulk mutation has committed, a saturated admin read pool must not
+    turn the completed action into a generic 503 failure response. Return a
+    degraded view so the handler renders the exact committed summary alongside
+    a reload prompt.
+    """
+    try:
+        return await _read_list(backend, filters, limit=limit, cursor=None, base_path=base_path)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        logger.warning(
+            "admin-dlq-post-mutation-list-unavailable",
+            action=action,
+            detail=str(exc.detail)[:200],
+        )
+        return _ListView(
+            entries=[],
+            next_page_url=None,
+            installed=True,
+            refresh_unavailable=True,
+        )
+
+
 def _render_list(
     tmpl: Environment,
     *,
@@ -398,6 +432,7 @@ def _render_list(
     csrf_token: str,
     settings: TaskQSettings,
     backend_configured: bool,
+    refresh_list_url: str | None = None,
 ) -> HTMLResponse:
     realtime_mode, mode_label = realtime_ctx
     html = tmpl.get_template("dead_letters.html").render(
@@ -409,6 +444,8 @@ def _render_list(
         next_page_url=view.next_page_url,
         dlq_installed=view.installed,
         dlq_not_installed_text=_DLQ_NOT_INSTALLED_TEXT,
+        list_refresh_unavailable=view.refresh_unavailable,
+        refresh_list_url=refresh_list_url,
         dlq_reasons=sorted(DEAD_LETTER_REASONS),
         owner_kinds=sorted(DEAD_LETTER_OWNER_KINDS),
         filter_fields=_FILTER_FIELDS,
@@ -685,13 +722,18 @@ def register(router: APIRouter) -> None:
         # The bulk bound is deliberately wider than the browsable page cap.
         # Keep the response's filter controls and cursor links valid for GET.
         page_limit = min(limit, _PAGE_SIZE_MAX)
-        view = await _read_list(
-            read_backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        view = await _read_list_post_commit(
+            read_backend,
+            filters,
+            limit=page_limit,
+            base_path=base_path,
+            action="redrive",
         )
-        # The response renders entered-at ages, and the router-level
-        # dependency skips POST: refresh this app's offset here, before the
-        # render.
-        await refresh_admin_clock_offset(request, pool)
+        if not view.refresh_unavailable:
+            # The response renders entered-at ages, and the router-level
+            # dependency skips POST: refresh this app's offset here, before the
+            # render.
+            await refresh_admin_clock_offset(request, pool)
         return _render_list(
             tmpl,
             view=view,
@@ -703,6 +745,11 @@ def register(router: APIRouter) -> None:
             csrf_token=csrf_token,
             settings=settings,
             backend_configured=True,
+            refresh_list_url=(
+                _list_url(base_path, filters, limit=page_limit)
+                if view.refresh_unavailable
+                else None
+            ),
         )
 
     @router.post("/dead-letters/discard", response_class=HTMLResponse)
@@ -765,13 +812,18 @@ def register(router: APIRouter) -> None:
                 detail={"limit": limit, "discarded": result.discarded},
             )
         page_limit = min(limit, _PAGE_SIZE_MAX)
-        view = await _read_list(
-            read_backend, filters, limit=page_limit, cursor=None, base_path=base_path
+        view = await _read_list_post_commit(
+            read_backend,
+            filters,
+            limit=page_limit,
+            base_path=base_path,
+            action="discard",
         )
-        # The response renders entered-at ages, and the router-level
-        # dependency skips POST: refresh this app's offset here, before the
-        # render.
-        await refresh_admin_clock_offset(request, pool)
+        if not view.refresh_unavailable:
+            # The response renders entered-at ages, and the router-level
+            # dependency skips POST: refresh this app's offset here, before the
+            # render.
+            await refresh_admin_clock_offset(request, pool)
         return _render_list(
             tmpl,
             view=view,
@@ -783,6 +835,11 @@ def register(router: APIRouter) -> None:
             csrf_token=csrf_token,
             settings=settings,
             backend_configured=True,
+            refresh_list_url=(
+                _list_url(base_path, filters, limit=page_limit)
+                if view.refresh_unavailable
+                else None
+            ),
         )
 
 
