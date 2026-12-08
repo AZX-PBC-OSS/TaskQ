@@ -42,7 +42,7 @@ health_port = 8600          # optional TCP port (0..65535; 0 = ephemeral) for ag
 
 # Required: at least one worker definition.
 [[workers]]
-name = "api"                # unique label, <= 43 chars (health socket path budget); used for DB correlation
+name = "api"                # unique ASCII segment [A-Za-z0-9._-]+ (not "."/".."), <= 43 bytes (health socket budget); used for DB correlation
 queues = ["default"]        # >= 1 queue this worker consumes; omit to inherit [defaults].queues / ["default"]
 max_concurrency = 8         # concurrent job limit
 poll_interval = 0.5         # producer polling cadence (seconds)
@@ -66,6 +66,8 @@ max_concurrency = 6
 queue_concurrency_reserved = { email = 2 }
 queue_concurrency_weights = { email = 2, report = 2, cleanup = 1 }
 ```
+
+Each `[[workers]].name` must be unique within the workgroup, non-empty, match the single-segment ASCII charset `[A-Za-z0-9._-]+`, not be `.` or `..`, and stay within the 43-byte `AF_UNIX` `sun_path` budget so each child's per-generation Unix health socket (`/tmp/taskq_health_<name>_<uuid>.sock`) remains a safe filename directly inside `/tmp` on all supported platforms.
 
 `queue_concurrency_reserved` and `queue_concurrency_weights` are supported on both `[defaults]` and `[[workers]]` tables. A worker-level table replaces the `[defaults]` map wholesale (no implicit per-key merge). If a worker overrides `queues` while inheriting `[defaults]` capacity maps whose keys are not in that worker's `queues`, validation fails — override the map or clear it explicitly with `{}` on that worker. The supervisor validates the resolved policy at `taskq workgroup validate` and startup, and always passes explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags (including `'{}'`) to each child so ambient environment variables cannot inject an unvalidated policy.
 
@@ -159,17 +161,19 @@ Unknown keys in the TOML are a warning, never a failure: the supervisor logs `wo
 Validation imports the `actors` module to resolve that reference, so run it where the application is importable: the deployment image, not a bare CI checkout. Resolving up front turns a spawn-crash-and-respawn cascade, whose real cause is buried under the restarts, into one message naming the reference. It also lets validate warn about an actor whose queue no `[[workers]]` entry consumes; that stays a warning, because another workgroup or deployment may consume it and no single supervisor knows the whole fleet.
 
 On shutdown:
-1. SIGTERM is forwarded to every child process.
+1. `SIGTERM` is forwarded to every child process (and `/ready` immediately answers `503` `shutting_down` while `/live` remains `200`).
 2. The supervisor waits up to `shutdown_grace` seconds for children to exit.
-3. Any remaining children are force-killed with SIGKILL.
-4. The supervisor cleans up stream tasks and the health-check PG pool, then exits 0.
+3. Any remaining children are force-killed with `SIGKILL` and stream/respawn tasks are reaped.
+4. Owned supervisor resources tear down in LIFO order: the health-check PG pool closes first (if opened), then the supervisor's TCP health listener stops (cancelling any in-flight readiness probe and closing the listening socket).
+5. On clean signal shutdown, the supervisor logs `workgroup-shutdown-complete` and exits `0`. If a background supervision loop (`liveness_monitor` or `health_loop`) crashes fatally, the supervisor logs `workgroup-background-task-failed`, runs the same child drain and LIFO resource teardown (closing the health-check PG pool and TCP health listener), omits `workgroup-shutdown-complete`, and propagates the `ExceptionGroup` so the process exits non-zero with a traceback.
 
 ### Exit codes
 
 | Code | Condition |
 |---|---|
-| `0` | Clean shutdown after signal |
-| `1` | Config file not found, invalid config, or health-check PG pool failed to initialise |
+| `0` | Clean shutdown after `SIGTERM` or `SIGINT` |
+| `1` | Startup refusal: config file not found or unreadable (`OSError`), invalid config (including unsafe worker names or resolved supervisor/worker port collisions), invalid settings-cascade environment value (`DotEnvModelError`), missing non-dev `TASKQ_HEALTH_TOKEN` when TCP health is enabled, supervisor TCP health port bind failure (`HealthTcpBindError`), or health-check PG pool initialization failure |
+| Non-zero (traceback) | Fatal background supervision loop crash (`ExceptionGroup`) or unexpected mid-run error after draining children and closing the health-check PG pool and owned TCP health listener in LIFO order |
 
 ## Supervisor aggregate TCP health & child port isolation
 

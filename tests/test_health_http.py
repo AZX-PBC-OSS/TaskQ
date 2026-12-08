@@ -868,9 +868,9 @@ async def _raw_unix_responder(
             os.unlink(sock_path)
 
 
-async def test_read_http_request_parses_headers_and_enforces_lf_terminator_option() -> None:
-    """Shared ``read_http_request`` collects duplicate Authorization headers, flags malformed
-    headers, strips query strings, and respects ``allow_lf_terminator``."""
+async def test_read_http_request_parses_headers_and_enforces_strict_crlf_framing() -> None:
+    """Shared ``read_http_request`` collects duplicate Authorization headers (redacted from repr),
+    flags malformed headers, strips query strings, and rejects bare-LF framing."""
     reader = asyncio.StreamReader()
     reader.feed_data(
         b"GET /ready?probe=1 HTTP/1.1\r\n"
@@ -887,32 +887,18 @@ async def test_read_http_request_parses_headers_and_enforces_lf_terminator_optio
     assert parsed.path == "/ready"
     assert parsed.authorization_headers == (" Bearer one", " Bearer two")
     assert parsed.has_malformed_header is True
+    assert "Bearer one" not in repr(parsed)
+    assert "Bearer two" not in repr(parsed)
 
-    lf_reader_strict = asyncio.StreamReader()
-    lf_reader_strict.feed_data(b"GET /live HTTP/1.1\r\nHost: localhost\r\n\n")
-    lf_reader_strict.feed_eof()
-    assert (
-        await read_http_request(
-            lf_reader_strict,
-            total_timeout=2.0,
-            max_bytes=4096,
-            allow_lf_terminator=False,
-        )
-        is None
-    )
-
-    lf_reader_tolerant = asyncio.StreamReader()
-    lf_reader_tolerant.feed_data(b"GET /live HTTP/1.1\r\nHost: localhost\r\n\n")
-    lf_reader_tolerant.feed_eof()
-    parsed_lf = await read_http_request(
-        lf_reader_tolerant,
-        total_timeout=2.0,
-        max_bytes=4096,
-        allow_lf_terminator=True,
-    )
-    assert parsed_lf is not None
-    assert parsed_lf.method == "GET"
-    assert parsed_lf.path == "/live"
+    for raw_bare_lf in (
+        b"GET /live HTTP/1.1\r\nHost: localhost\r\n\n",
+        b"GET /live HTTP/1.1\r\nHost: localhost\n\r\n",
+        b"GET /live HTTP/1.1\nHost: localhost\r\n\r\n",
+    ):
+        lf_reader = asyncio.StreamReader()
+        lf_reader.feed_data(raw_bare_lf)
+        lf_reader.feed_eof()
+        assert await read_http_request(lf_reader, total_timeout=2.0, max_bytes=4096) is None
 
 
 async def test_unix_probe_reads_real_health_server_ready_and_unready() -> None:

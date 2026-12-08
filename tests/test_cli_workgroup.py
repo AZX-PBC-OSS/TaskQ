@@ -84,20 +84,24 @@ def test_workgroup_validate_config_not_found(tmp_path: Path) -> None:
 
 
 def test_workgroup_start_happy_path(monkeypatch: Any, tmp_path: Path) -> None:
-    """workgroup start loads config and awaits run_forever with the config path."""
+    """workgroup start loads config once and awaits run_forever with the loaded WorkgroupConfig."""
+    from taskq.worker.workgroup import WorkgroupConfig
+
     config_path = tmp_path / "workgroup.toml"
     config_path.write_text(_MINIMAL_VALID_TOML)
 
     captured: dict[str, Any] = {}
 
-    async def fake_run_forever(config: Path) -> None:
+    async def fake_run_forever(config: Path | WorkgroupConfig) -> None:
         captured["config"] = config
 
     monkeypatch.setattr("taskq.worker.workgroup.run_forever", fake_run_forever)
 
     result = runner.invoke(app, ["workgroup", "start", str(config_path)])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
-    assert captured["config"] == config_path
+    assert isinstance(captured["config"], WorkgroupConfig)
+    assert captured["config"].actors == "myapp.actors:registry"
+    assert [w.name for w in captured["config"].workers] == ["api"]
 
 
 # ── workgroup validate ─────────────────────────────────────────────────────
@@ -626,6 +630,28 @@ def test_workgroup_start_propagates_unexpected_mid_run_runtime_error(
     assert isinstance(result.exception, RuntimeError)
     assert "unexpected mid-run supervisor fault" in str(result.exception)
     assert "workgroup failed to start" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_start_does_not_mislabel_mid_run_os_error_as_config_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-config OSError escaping _supervise propagates instead of being mislabeled as config read."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def failing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("unexpected mid-run socket fault")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", failing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, OSError)
+    assert "unexpected mid-run socket fault" in str(result.exception)
+    assert "failed to read config" not in plain_cli_output(result.stderr)
 
 
 def test_workgroup_validate_skips_token_policy_when_health_disabled(

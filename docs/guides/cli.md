@@ -1687,8 +1687,9 @@ taskq workgroup start workgroup.toml
 
 | Code | Condition |
 |---|---|
-| `0` | Clean shutdown after SIGTERM or SIGINT |
-| `1` | Config file not found, invalid config, or health-check PG pool initialization failure |
+| `0` | Clean shutdown after `SIGTERM` or `SIGINT` |
+| `1` | Startup refusal: missing or unreadable config file (`OSError`), invalid config or unsafe worker name, resolved supervisor/worker port collision, invalid settings-cascade environment value (`DotEnvModelError`), missing `TASKQ_HEALTH_TOKEN` in a non-dev environment when TCP health is enabled, supervisor TCP health port bind failure (`HealthTcpBindError`), or health-check PG pool initialization failure |
+| Non-zero (traceback) | Fatal background supervision loop crash (`ExceptionGroup`) or unexpected mid-run error after draining children and closing the health-check PG pool and owned TCP health listener in LIFO order (without logging `workgroup-shutdown-complete`) |
 
 ---
 
@@ -1704,7 +1705,7 @@ taskq workgroup start workgroup.toml
 
 The `taskq worker` command exits with the code returned by `worker_main()`. On clean SIGTERM, `worker_main()` returns `0`. With `--until-idle`, `worker_main()` returns `0` (all jobs succeeded), `3` (some jobs failed), or `4` (idle-max-runtime exceeded). A third SIGTERM calls `sys.exit(1)` while the worker's event loop is running; after a clean drain, the CLI ignores redundant SIGTERM through the rest of process exit.
 
-The `taskq workgroup start` command exits 0 on clean shutdown. It exits 1 if the config file is missing, invalid, or if the optional health-check PG pool fails to initialise.
+The `taskq workgroup start` command exits `0` on clean shutdown after `SIGTERM`/`SIGINT`. It exits `1` on startup refusals (missing or unreadable config file, invalid config or unsafe worker name, resolved port collision, invalid settings-cascade environment value, missing non-dev `TASKQ_HEALTH_TOKEN`, supervisor TCP health bind failure, or health-check PG pool initialization failure). If a background supervision loop crashes fatally mid-run, the supervisor drains children, closes the health-check PG pool and owned TCP health listener in LIFO order (omitting `workgroup-shutdown-complete`), and exits non-zero with the propagating `ExceptionGroup` traceback.
 
 ---
 

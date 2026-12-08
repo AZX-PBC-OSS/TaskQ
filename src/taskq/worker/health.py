@@ -28,7 +28,7 @@ import os
 import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Literal, TypedDict, cast
 
 import structlog
@@ -457,7 +457,7 @@ class ParsedHttpRequest:
 
     method: str
     path: str
-    authorization_headers: tuple[str, ...]
+    authorization_headers: tuple[str, ...] = field(repr=False)
     has_malformed_header: bool = False
 
 
@@ -466,7 +466,6 @@ async def read_http_request(
     *,
     total_timeout: float,
     max_bytes: int,
-    allow_lf_terminator: bool = True,
 ) -> ParsedHttpRequest | None:
     """Read and parse the request line and headers, bounded in *time* and *bytes*.
 
@@ -476,27 +475,27 @@ async def read_http_request(
     connection and server task open indefinitely; ``max_bytes`` covers the mirror
     case of many tiny lines sent quickly inside the deadline.
 
+    Enforces strict CRLF (``\\r\\n``) framing on both listeners: the request line
+    and every header line must end with ``\\r\\n``, and only ``\\r\\n`` or EOF
+    terminates the header section (bare-LF lines and terminators are rejected).
     Collects all ``Authorization`` header values case-insensitively without
     coalescing duplicates (so authenticated listeners can reject duplicate or
     malformed authorization headers) and flags any malformed header line
     (missing colon, obs-fold continuation, or invalid header name such as
-    trailing whitespace before the colon). When *allow_lf_terminator* is
-    ``False``, only ``\\r\\n`` or EOF terminates the header section (preserving
-    strict CRLF-only framing on the worker listener). Returns ``None`` on
-    timeout, disconnect, oversized head, or unparseable request line.
+    trailing whitespace before the colon). Returns ``None`` on timeout,
+    disconnect, oversized head, non-CRLF framing, or unparseable request line.
     """
     auth_values: list[str] = []
     has_malformed_header = False
-    head_terminators = (b"\r\n", b"\n", b"") if allow_lf_terminator else (b"\r\n", b"")
     try:
         async with asyncio.timeout(total_timeout):
             request_line = await reader.readline()
-            if not request_line or not request_line.endswith(b"\n"):
+            if not request_line or not request_line.endswith(b"\r\n"):
                 return None
             seen = len(request_line)
             if seen > max_bytes:
                 return None
-            parts = request_line.decode("ascii", errors="replace").split()
+            parts = request_line[:-2].decode("ascii", errors="replace").split()
             if len(parts) < 2:
                 return None
             method = parts[0]
@@ -508,14 +507,11 @@ async def read_http_request(
                 seen += len(line)
                 if seen > max_bytes:
                     return None
-                if line in head_terminators:
+                if line in (b"\r\n", b""):
                     break
-                if line.endswith(b"\r\n"):
-                    raw_header = line[:-2]
-                elif allow_lf_terminator and line.endswith(b"\n"):
-                    raw_header = line[:-1]
-                else:
+                if not line.endswith(b"\r\n"):
                     return None
+                raw_header = line[:-2]
                 if raw_header.startswith((b" ", b"\t")):
                     has_malformed_header = True
                     continue
@@ -828,7 +824,6 @@ async def serve_http_health_connection(
             reader,
             total_timeout=request_timeout,
             max_bytes=max_header_bytes,
-            allow_lf_terminator=False,
         )
         if parsed is None:
             return

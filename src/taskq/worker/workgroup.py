@@ -1523,8 +1523,12 @@ def resolve_workgroup_runtime(config: WorkgroupConfig) -> ResolvedWorkgroupRunti
     )
 
 
-async def run_forever(config_path: Path) -> None:
+async def run_forever(config_path: Path | WorkgroupConfig) -> None:
     """Load config, bind health listener, open health pool, and supervise until a signal arrives.
+
+    Accepts either a TOML :class:`~pathlib.Path` or a pre-loaded
+    :class:`WorkgroupConfig` (used by ``taskq workgroup start`` so the file is
+    read and load-time warnings are emitted once).
 
     The lifecycle shell: it resolves the workgroup config and settings snapshot
     once, constructs the child registry and shutdown event before binding the
@@ -1542,7 +1546,11 @@ async def run_forever(config_path: Path) -> None:
     Returns normally after shutdown, the CLI caller handles the exit code.
     """
     # Step 1: Resolve workgroup config and WorkerSettings snapshot once.
-    config = load_workgroup_config(config_path)
+    config = (
+        config_path
+        if isinstance(config_path, WorkgroupConfig)
+        else load_workgroup_config(config_path)
+    )
     runtime = resolve_workgroup_runtime(config)
     scfg = config.supervisor
     health_config = runtime.health_config

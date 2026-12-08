@@ -758,6 +758,47 @@ async def test_composed_slow_but_passing_child_readiness_returns_200() -> None:
         await child_server.stop()
 
 
+@pytest.mark.parametrize(
+    ("worker_count", "readiness_check_timeout", "expected_deadline"),
+    [
+        pytest.param(1, 5.0, 8.1, id="1-worker-one-wave"),
+        pytest.param(16, 5.0, 8.1, id="16-workers-one-wave-boundary"),
+        pytest.param(17, 5.0, 15.2, id="17-workers-two-waves"),
+        pytest.param(49, 5.0, 29.4, id="49-workers-four-waves"),
+        pytest.param(150, 5.0, 60.0, id="150-workers-capped-at-60s"),
+        pytest.param(32, 65.0, 68.1, id="single-wave-above-60s-not-truncated"),
+    ],
+)
+def test_derived_aggregate_probe_deadline_scales_by_waves_and_caps_at_60s(
+    worker_count: int,
+    readiness_check_timeout: float,
+    expected_deadline: float,
+) -> None:
+    """Derived aggregate sweep deadline scales with ceil(workers / 16) waves and caps at 60s
+    (or one wave when a single per-child probe + overhead already exceeds 60s)."""
+    children = {
+        f"w{i}": _make_child(f"w{i}", process=FakeChildProcess(pid=600 + i))
+        for i in range(worker_count)
+    }
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token=None,
+        require_token=False,
+        readiness_check_timeout=readiness_check_timeout,
+        pg_ping_timeout=0.2,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+    )
+    assert server._probe_deadline_secs == pytest.approx(expected_deadline, abs=1e-9)  # pyright: ignore[reportPrivateUsage]
+    assert server._waiter_timeout_secs == pytest.approx(expected_deadline + 0.5, abs=1e-9)  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency_cap() -> None:
     """Workgroups with >16 workers size the aggregate deadline across fan-out waves from len(children)."""
     worker_count = 49  # 4 waves under default max_concurrent_probes=16

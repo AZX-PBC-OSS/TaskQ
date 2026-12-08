@@ -52,16 +52,23 @@ def _make_real_child_launcher(
     real_exec: Callable[..., Awaitable[asyncio.subprocess.Process]],
 ) -> Callable[..., Awaitable[asyncio.subprocess.Process]]:
     """Build a subprocess launcher that redirects ``taskq worker`` to the checked-in child harness
-    with the repository root prepended to ``PYTHONPATH`` so tests work from any working directory."""
+    with ``<repo_root>/src`` and ``<repo_root>`` prepended to ``PYTHONPATH`` so children always
+    import ``taskq`` from this checkout regardless of working directory or shared virtualenv."""
 
     async def launch_real_child(*cmd: object, **kwargs: Any) -> asyncio.subprocess.Process:
         worker_idx = list(cmd).index("worker")
         forwarded = [str(a) for a in cmd[worker_idx:]]
         base_env = kwargs.get("env")
         env = dict(base_env) if base_env is not None else os.environ.copy()
-        repo_root = str(_REPO_ROOT)
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        env["PYTHONPATH"] = os.pathsep.join(
+            part
+            for part in (
+                os.fspath(_REPO_ROOT / "src"),
+                os.fspath(_REPO_ROOT),
+                env.get("PYTHONPATH"),
+            )
+            if part
+        )
         child_kwargs = {**kwargs, "env": env}
         return await real_exec(
             sys.executable,
@@ -1047,3 +1054,120 @@ async def test_real_two_child_workgroup_neutralizes_inherited_otel_prometheus_pu
         "OTEL_EXPORTER_PROMETHEUS_PORT",
         "OTEL_METRICS_EXPORTER",
     ]
+
+
+async def test_cli_workgroup_start_subprocess_logs_ephemeral_bound_port_and_exits_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Real ``taskq workgroup start`` CLI subprocess initializes TaskQ logging and renders
+    ``workgroup-health-http-server-started`` with the live OS-assigned ``bound_port`` for
+    ``health_port = 0``, then exits 0 cleanly on SIGTERM."""
+    token = "cli-ephemeral-port-token"
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        f'actors = "{SMOKE_REGISTRY_REF}"\n'
+        "[supervisor]\n"
+        'health_host = "127.0.0.1"\n'
+        "health_port = 0\n"
+        "backoff_initial = 30.0\n"
+        "backoff_max = 30.0\n"
+        "shutdown_grace = 5.0\n"
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TASKQ_")}
+    env.update(
+        {
+            "DOTENV_READ_DOTFILES": "false",
+            "TASKQ_ENVIRONMENT": "production",
+            "TASKQ_HEALTH_TOKEN": token,
+            "TASKQ_LOG_FORMAT": "json",
+            "TASKQ_LOG_LEVEL": "INFO",
+            "PYTHONPATH": os.pathsep.join(
+                part
+                for part in (
+                    os.fspath(_REPO_ROOT / "src"),
+                    os.fspath(_REPO_ROOT),
+                    env.get("PYTHONPATH"),
+                )
+                if part
+            ),
+        }
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "taskq",
+        "workgroup",
+        "start",
+        str(config_path),
+        cwd=os.fspath(_REPO_ROOT),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    stderr_lines: list[str] = []
+    stdout_task = asyncio.create_task(proc.stdout.read())
+    bound_port: int | None = None
+    try:
+        async with asyncio.timeout(15.0):
+            while True:
+                raw_line = await proc.stderr.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                stderr_lines.append(line)
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and record.get("event") == "workgroup-health-http-server-started"
+                ):
+                    port_val = record.get("bound_port")
+                    if isinstance(port_val, int) and port_val > 0:
+                        bound_port = port_val
+                        break
+
+        assert bound_port is not None, (
+            "did not observe workgroup-health-http-server-started with bound_port "
+            f"(rc={proc.returncode}); stderr:\n" + "\n".join(stderr_lines)
+        )
+
+        live_status, _, live_body = await http_request(
+            "127.0.0.1",
+            bound_port,
+            "/live",
+            headers=(("Authorization", f"Bearer {token}"),),
+        )
+        assert live_status == 200
+        assert json.loads(live_body) == {"status": "ok"}
+
+        proc.send_signal(signal.SIGTERM)
+        remaining_stderr = await asyncio.wait_for(proc.stderr.read(), timeout=10.0)
+        if remaining_stderr:
+            stderr_lines.extend(remaining_stderr.decode("utf-8", errors="replace").splitlines())
+        rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
+        stdout_bytes = await asyncio.wait_for(stdout_task, timeout=5.0)
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if not stdout_task.done():
+            stdout_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stdout_task
+
+    assert rc == 0, f"workgroup start exited {rc} on SIGTERM; stderr:\n" + "\n".join(stderr_lines)
+    rendered = "\n".join(stderr_lines) + "\n" + stdout_bytes.decode("utf-8", errors="replace")
+    assert "workgroup-shutdown-complete" in rendered
+    assert token not in rendered

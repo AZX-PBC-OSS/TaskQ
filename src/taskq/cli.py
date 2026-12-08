@@ -2925,10 +2925,37 @@ def workgroup_start(
     from dotenvmodel import DotEnvModelError
 
     from taskq.worker.health import HealthTcpBindError
-    from taskq.worker.workgroup import WorkgroupStartupError, run_forever
+    from taskq.worker.workgroup import (
+        WorkgroupStartupError,
+        load_workgroup_config,
+        run_forever,
+    )
 
     try:
-        asyncio.run(run_forever(config))
+        log_settings = WorkerSettings.load_with_overrides(
+            {},
+            field_names=("log_level", "log_format", "log_events_level"),
+        )
+        setup_logging(
+            level=log_settings.log_level,
+            log_format=log_settings.log_format,
+            events_level=log_settings.log_events_level,
+        )
+    except (ValueError, DotEnvModelError) as e:
+        typer.echo(f"workgroup failed to start: {e}", err=True)
+        raise typer.Exit(code=1) from None
+
+    try:
+        loaded_config = load_workgroup_config(config)
+    except OSError as e:
+        typer.echo(f"failed to read config: {e}", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as e:
+        typer.echo(f"workgroup failed to start: {e}", err=True)
+        raise typer.Exit(code=1) from None
+
+    try:
+        asyncio.run(run_forever(loaded_config))
     except (
         ValueError,
         WorkgroupStartupError,
@@ -2936,9 +2963,6 @@ def workgroup_start(
         DotEnvModelError,
     ) as e:
         typer.echo(f"workgroup failed to start: {e}", err=True)
-        raise typer.Exit(code=1) from None
-    except OSError as e:
-        typer.echo(f"failed to read config: {e}", err=True)
         raise typer.Exit(code=1) from None
 
 
