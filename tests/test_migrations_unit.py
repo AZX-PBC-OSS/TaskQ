@@ -14,11 +14,15 @@ import pytest
 import structlog.testing
 
 from taskq import migrate
-from taskq.migrate import (  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the guards directly; the end-to-end path is pinned separately in test_migrate_no_transaction.py.
-    Migration,
-    _reject_transaction_control,
-    _validate_no_transaction_index_statements,
+from taskq._migrate_concurrent import (
+    ConcurrentIndexCreate,
+    attach_failure_context,
+    get_failure_context,
+    preflight_concurrent_index_create,
+    reject_transaction_control,
+    validate_no_transaction_index_statements,
 )
+from taskq.migrate import Migration
 
 
 def _fake_package(files: dict[str, str]) -> type:
@@ -324,8 +328,8 @@ def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
     for m in discovered:
         if not m.use_transaction:
             statements = migrate.split_statements(m.render("taskq"))
-            _reject_transaction_control(m, statements)
-            index_plan = _validate_no_transaction_index_statements(m, statements, schema="taskq")
+            reject_transaction_control(m, statements)
+            index_plan = validate_no_transaction_index_statements(m, statements, schema="taskq")
             if m.version > _SHIPPED_HISTORY_CEILING and m.key not in _NO_TRANSACTION_ALLOWLIST:
                 assert index_plan.has_concurrently is True, (
                     f"non-allowlisted -- taskq:no-transaction migration {m.key} "
@@ -664,28 +668,28 @@ def _nt_migration() -> Migration:
     )
 
 
-def test_reject_transaction_control_accepts_plain_statements() -> None:
-    _reject_transaction_control(_nt_migration(), ["SELECT 1", "CREATE TABLE t (id int)"])
+def testreject_transaction_control_accepts_plain_statements() -> None:
+    reject_transaction_control(_nt_migration(), ["SELECT 1", "CREATE TABLE t (id int)"])
 
 
 @pytest.mark.parametrize(
     "keyword", ["BEGIN", "begin", "COMMIT", "ROLLBACK", "END", "ABORT", "START"]
 )
-def test_reject_transaction_control_rejects_keywords(keyword: str) -> None:
+def testreject_transaction_control_rejects_keywords(keyword: str) -> None:
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(_nt_migration(), [f"{keyword} WORK"])
+        reject_transaction_control(_nt_migration(), [f"{keyword} WORK"])
 
 
-def test_reject_transaction_control_rejects_after_leading_comments() -> None:
+def testreject_transaction_control_rejects_after_leading_comments() -> None:
     """split_statements keeps leading comments attached; the guard must see
     past them or a ``-- comment\\nBEGIN`` would slip through."""
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(_nt_migration(), ["-- explain\n/* plus */\nBEGIN"])
+        reject_transaction_control(_nt_migration(), ["-- explain\n/* plus */\nBEGIN"])
 
 
-def test_reject_transaction_control_message_names_migration_and_keyword() -> None:
+def testreject_transaction_control_message_names_migration_and_keyword() -> None:
     with pytest.raises(ValueError, match=r"f\.sql.*'COMMIT'"):
-        _reject_transaction_control(_nt_migration(), ["COMMIT"])
+        reject_transaction_control(_nt_migration(), ["COMMIT"])
 
 
 @pytest.mark.parametrize(
@@ -698,7 +702,7 @@ def test_reject_transaction_control_message_names_migration_and_keyword() -> Non
         "set local statement_timeout = 0",  # lowercase variant
     ],
 )
-def test_reject_transaction_control_rejects_transaction_scoped_statements(
+def testreject_transaction_control_rejects_transaction_scoped_statements(
     statement: str,
 ) -> None:
     """``SAVEPOINT``/``RELEASE`` would fail loudly at execution outside a
@@ -707,29 +711,29 @@ def test_reject_transaction_control_rejects_transaction_scoped_statements(
     they are SILENT no-ops (server WARNING only), so the author believes e.g.
     the statement timeout was disabled for a long build when it was not."""
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(_nt_migration(), [statement])
+        reject_transaction_control(_nt_migration(), [statement])
 
 
-def test_reject_transaction_control_rejects_set_local_after_leading_comments() -> None:
+def testreject_transaction_control_rejects_set_local_after_leading_comments() -> None:
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(
+        reject_transaction_control(
             _nt_migration(), ["-- tune for the long build\nSET LOCAL statement_timeout = 0"]
         )
 
 
-def test_reject_transaction_control_message_names_set_local_keyword() -> None:
+def testreject_transaction_control_message_names_set_local_keyword() -> None:
     with pytest.raises(ValueError, match=r"f\.sql.*'SET LOCAL'"):
-        _reject_transaction_control(_nt_migration(), ["SET LOCAL statement_timeout = 0"])
+        reject_transaction_control(_nt_migration(), ["SET LOCAL statement_timeout = 0"])
 
 
-def test_reject_transaction_control_accepts_session_set_and_checkpoint() -> None:
+def testreject_transaction_control_accepts_session_set_and_checkpoint() -> None:
     # Deliberate allowlist: plain set / set session is session-scoped, it
     # behaves identically inside and outside a transaction, so opting out
     # changes nothing about it and it is not deceptive. checkpoint is a
     # cluster-level maintenance statement with no transaction semantics at
     # all. Neither pretends the runner is managing a transaction, so the
     # guard stays out of the way.
-    _reject_transaction_control(
+    reject_transaction_control(
         _nt_migration(),
         ["SET work_mem = '1GB'", "SET SESSION work_mem = '1GB'", "CHECKPOINT"],
     )
@@ -744,32 +748,32 @@ def test_reject_transaction_control_accepts_session_set_and_checkpoint() -> None
         "/* a /* b */ c */ SET LOCAL statement_timeout = 0",
     ],
 )
-def test_reject_transaction_control_rejects_comment_trivia_bypasses(statement: str) -> None:
+def testreject_transaction_control_rejects_comment_trivia_bypasses(statement: str) -> None:
     """Comments are valid trivia here because Postgres treats them as
     whitespace between keywords, ``SET /* x */ LOCAL`` is the same statement
     to the server as ``SET LOCAL`` (and /* */ comments NEST), so the guard
     must skip them too or these forms slip past as silent no-ops."""
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(_nt_migration(), [statement])
+        reject_transaction_control(_nt_migration(), [statement])
 
 
-def test_reject_transaction_control_rejects_begin_after_nested_comment() -> None:
+def testreject_transaction_control_rejects_begin_after_nested_comment() -> None:
     """A nested /* ... /* ... */ ... */ block comment before BEGIN must not
     hide it, Postgres sees straight through to the keyword."""
     with pytest.raises(ValueError, match="transaction-control"):
-        _reject_transaction_control(_nt_migration(), ["/* a /* b */ c */ BEGIN"])
+        reject_transaction_control(_nt_migration(), ["/* a /* b */ c */ BEGIN"])
 
 
-def test_reject_transaction_control_message_names_set_local_through_comments() -> None:
+def testreject_transaction_control_message_names_set_local_through_comments() -> None:
     """The rejection message names the keyword even when comments intervene."""
     with pytest.raises(ValueError, match=r"f\.sql.*'SET LOCAL'"):
-        _reject_transaction_control(_nt_migration(), ["SET /* tune */ LOCAL statement_timeout = 0"])
+        reject_transaction_control(_nt_migration(), ["SET /* tune */ LOCAL statement_timeout = 0"])
 
 
-def test_reject_transaction_control_allows_session_set_through_comments() -> None:
+def testreject_transaction_control_allows_session_set_through_comments() -> None:
     """Comments between SET and a session-scoped keyword keep it ALLOWED:
     the keyword is what decides, not the trivia around it."""
-    _reject_transaction_control(
+    reject_transaction_control(
         _nt_migration(),
         ["SET /* tune */ work_mem = '1GB'", "SET -- tune\nSESSION work_mem = '1GB'"],
     )
@@ -985,7 +989,7 @@ async def test_diagnose_apply_failure_prefers_tagged_migration(
     monkeypatch.setattr(migrate, "discover", lambda: [earlier_pending_post, later_failing_pre])
     monkeypatch.setattr(migrate, "list_applied", AsyncMock(return_value=set()))
     exc = RuntimeError("boom")
-    migrate._attach_failure_context(exc, failed_migration=later_failing_pre)  # pyright: ignore[reportPrivateUsage]
+    attach_failure_context(exc, failed_migration=later_failing_pre)
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: the tagged path never touches the conn (transactional tag), so a stand-in suffices.
 
@@ -1025,7 +1029,7 @@ async def test_diagnose_apply_failure_tagged_no_transaction_gathers_invalid_inde
     )
     monkeypatch.setattr(migrate, "list_invalid_indexes", AsyncMock(return_value=["jobs_queue_idx"]))
     exc = RuntimeError("boom")
-    migrate._attach_failure_context(exc, failed_migration=tagged)  # pyright: ignore[reportPrivateUsage]
+    attach_failure_context(exc, failed_migration=tagged)
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: list_invalid_indexes is monkeypatched, so the conn stand-in is never used.
 
@@ -1104,10 +1108,10 @@ def test_discover_warns_on_unknown_hypertable_fallback_value(
         ),
     ],
 )
-def test_validate_no_transaction_index_statements_parses_valid_creates(
+def testvalidate_no_transaction_index_statements_parses_valid_creates(
     sql: str, expected_index: str, expected_table: str
 ) -> None:
-    plan = _validate_no_transaction_index_statements(_nt_migration(), [sql], schema="taskq")
+    plan = validate_no_transaction_index_statements(_nt_migration(), [sql], schema="taskq")
     assert plan.has_concurrently is True
     assert plan.create is not None
     assert plan.create.index_name == expected_index
@@ -1115,8 +1119,8 @@ def test_validate_no_transaction_index_statements_parses_valid_creates(
     assert plan.create.table_name == expected_table
 
 
-def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
-    multi_drop = _validate_no_transaction_index_statements(
+def testvalidate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
+    multi_drop = validate_no_transaction_index_statements(
         _nt_migration(),
         [
             'DROP INDEX CONCURRENTLY IF EXISTS "taskq".idx_a',
@@ -1128,7 +1132,7 @@ def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_leg
     assert multi_drop.has_concurrently is True
     assert len(multi_drop.drops) == 2
 
-    legacy_pair = _validate_no_transaction_index_statements(
+    legacy_pair = validate_no_transaction_index_statements(
         _nt_migration(),
         [
             'DROP INDEX CONCURRENTLY IF EXISTS "taskq".jobs_q_idx',
@@ -1231,12 +1235,12 @@ def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_leg
         ),
     ],
 )
-def test_validate_no_transaction_index_statements_rejects_unsafe_forms(
+def testvalidate_no_transaction_index_statements_rejects_unsafe_forms(
     statements: list[str], match: str
 ) -> None:
     with pytest.raises(ValueError, match=match) as exc_info:
-        _validate_no_transaction_index_statements(_nt_migration(), statements, schema="taskq")
-    ctx = migrate._get_failure_context(exc_info.value)  # pyright: ignore[reportPrivateUsage]
+        validate_no_transaction_index_statements(_nt_migration(), statements, schema="taskq")
+    ctx = get_failure_context(exc_info.value)
     assert ctx is not None and ctx.is_guard_error is True
 
 
@@ -1401,13 +1405,13 @@ async def test_diagnose_and_render_preflight_conflict_refusals(
             return row
 
     m = _nt_migration()
-    create = migrate._ConcurrentIndexCreate(  # pyright: ignore[reportPrivateUsage]  # Why: driving the preflight refusal helper directly to pin its diagnosis contract.
+    create = ConcurrentIndexCreate(
         index_name="jobs_q_idx",
         table_schema="taskq",
         table_name="jobs",
     )
     with pytest.raises(RuntimeError, match=expected_fragment) as exc_info:
-        await migrate._preflight_concurrent_index_create(  # pyright: ignore[reportPrivateUsage]  # Why: driving the preflight refusal helper directly.
+        await preflight_concurrent_index_create(
             _PreflightConn(),  # type: ignore[arg-type]
             migration=m,
             schema="taskq",
@@ -1416,7 +1420,7 @@ async def test_diagnose_and_render_preflight_conflict_refusals(
             ddl_lock_timeout=5.0,
         )
     exc = exc_info.value
-    migrate._attach_failure_context(exc, failed_migration=m)  # pyright: ignore[reportPrivateUsage]
+    attach_failure_context(exc, failed_migration=m)
 
     d = await migrate.diagnose_apply_failure(object(), "taskq", exc)  # type: ignore[arg-type]  # Why: guard rejection skips connection reads.
     assert d.guard_rejected is True

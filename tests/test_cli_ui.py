@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Generator
@@ -17,6 +16,7 @@ from typer.testing import CliRunner
 from taskq.cli import app
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1017,8 +1017,7 @@ def test_ui_pre_phase_migrations_configures_stderr_logging_in_clean_process() ->
     ``_apply_pre_phase_migrations``) configures stderr logging so
     ``migration-concurrent-index-started`` reaches stderr as structured JSON."""
     src_dir = str(_REPO_ROOT / "src")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
+    env = clean_cli_subprocess_env(_REPO_ROOT)
     script = """
 import asyncio
 import logging

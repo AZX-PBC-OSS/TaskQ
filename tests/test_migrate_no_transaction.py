@@ -43,6 +43,7 @@ from typer.testing import CliRunner
 from taskq import migrate as migrate_mod
 from taskq._close import close_conn_bounded
 from taskq._ids import new_base62
+from taskq._migrate_concurrent import get_failure_context
 from taskq.cli import app
 from taskq.migrate import Migration
 from taskq.testing.assertions import plain_cli_output
@@ -1339,7 +1340,7 @@ async def test_legacy_drop_and_create_pair_fails_closed_when_valid_index_exists(
             await migrate_mod.apply_pending(conn, schema=schema)
 
         exc = exc_info.value
-        ctx = migrate_mod._get_failure_context(exc)  # pyright: ignore[reportPrivateUsage]
+        ctx = get_failure_context(exc)
         assert ctx is not None and ctx.is_guard_error is True
         action = ctx.guard_action
         assert isinstance(action, str)

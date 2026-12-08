@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -793,7 +793,7 @@ def parse_concurrent_index_statement(
 
 def validate_no_transaction_index_statements(
     migration: Migration,
-    statements: list[str],
+    statements: Sequence[str],
     *,
     schema: str,
 ) -> NoTransactionIndexPlan:
@@ -898,7 +898,7 @@ def _transaction_control_word(statement: str) -> str | None:
     return None
 
 
-def reject_transaction_control(migration: Migration, statements: list[str]) -> None:
+def reject_transaction_control(migration: Migration, statements: Sequence[str]) -> None:
     """Forbid transaction-control statements in a non-transactional migration.
 
     ``BEGIN``/``COMMIT`` and friends would silently re-open an explicit

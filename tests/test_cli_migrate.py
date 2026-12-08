@@ -1,7 +1,6 @@
 """Tests for taskq migrate CLI subcommand: status and up."""
 
 import asyncio
-import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,12 +12,14 @@ from typer.testing import CliRunner
 
 import taskq._cli_common as cli_common_mod
 import taskq.cli as cli_mod
+from taskq._migrate_concurrent import attach_failure_context
 from taskq.cli import app
 from taskq.exceptions import UnsupportedPostgresVersionError
 from taskq.migrate import Migration
 from taskq.settings import TaskQSettings
 from taskq.testing.assertions import plain_cli_output
 from tests._advisory_fake import AdvisoryLockState
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
@@ -854,7 +855,7 @@ def test_migrate_up_phase_failure_report_names_tagged_migration(
     earlier_pending_post = _make_migration("01.00.00_01", "post", "01.00.00_01_post_pending.sql")
     failing_pre = _make_migration("01.00.02_01", "pre", "01.00.02_01_pre_failing.sql")
     exc = RuntimeError("deadlock detected")
-    cli_mod.migrate_mod._attach_failure_context(exc, failed_migration=failing_pre)  # pyright: ignore[reportPrivateUsage]
+    attach_failure_context(exc, failed_migration=failing_pre)
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(side_effect=exc))
     monkeypatch.setattr(
         cli_mod.migrate_mod,
@@ -1298,80 +1299,22 @@ def test_migrate_up_emits_concurrent_progress_and_waiting_logs_to_stderr_without
     import sys
 
     src_dir = str(_REPO_ROOT / "src")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
+    env = clean_cli_subprocess_env(_REPO_ROOT)
     script = """
 import logging
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
-from asyncpg.serverversion import split_server_version_string
 import taskq
 import taskq.cli as cli_mod
 from taskq.cli import app
 from taskq.migrate import Migration
-from tests._advisory_fake import AdvisoryLockState
+from tests._migrate_cli_fakes import ConcurrentProgressConn
 
 assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
 assert logging.root.handlers == [], logging.root.handlers
 
-class _NoopTx:
-    async def __aenter__(self):
-        return None
-    async def __aexit__(self, *args):
-        return None
-
-class _ConcurrentProgressConn:
-    def __init__(self):
-        self._advisory = AdvisoryLockState(fail_first_attempts=1)
-        self.closed = False
-
-    def get_server_version(self):
-        return split_server_version_string("18.6")
-
-    def get_server_pid(self):
-        return 4242
-
-    def is_closed(self):
-        return self.closed
-
-    def is_in_transaction(self):
-        return False
-
-    def transaction(self):
-        return _NoopTx()
-
-    async def execute(self, sql, *args):
-        return "OK"
-
-    async def fetchval(self, sql, *args):
-        verdict = self._advisory.handle_fetchval(sql)
-        if verdict is not None:
-            return verdict
-        if "information_schema.tables" in sql:
-            return True
-        if "pg_catalog.pg_extension" in sql:
-            return False
-        if "pg_catalog.pg_class" in sql and "relkind" in sql:
-            return "r"
-        if "current_setting('lock_timeout')" in sql:
-            return "0"
-        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
-
-    async def fetchrow(self, sql, *args):
-        if "LEFT JOIN pg_catalog.pg_index" in sql:
-            return None
-        if "ix.indisvalid" in sql:
-            return {"indisvalid": True, "indisready": True, "indislive": True}
-        raise AssertionError(f"unexpected SQL in fetchrow: {sql!r}")
-
-    async def fetch(self, sql, *args):
-        return []
-
-    async def close(self):
-        self.closed = True
-
-cli_mod.asyncpg.connect = AsyncMock(return_value=_ConcurrentProgressConn())
+cli_mod.asyncpg.connect = AsyncMock(return_value=ConcurrentProgressConn())
 migration = Migration(
     version="90.50.00_01",
     phase="pre",
@@ -1421,50 +1364,22 @@ def test_migrate_disable_hypertables_emits_info_logs_to_stderr_when_unconfigured
     import sys
 
     src_dir = str(_REPO_ROOT / "src")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
+    env = clean_cli_subprocess_env(_REPO_ROOT)
     script = """
 import logging
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
-from asyncpg.serverversion import split_server_version_string
 import taskq
 import taskq.cli as cli_mod
 from taskq.cli import app
 from taskq.timescale import HypertableReport
-from tests._advisory_fake import AdvisoryLockState
+from tests._migrate_cli_fakes import ContendedDisableConn
 
 assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
 assert logging.root.handlers == [], logging.root.handlers
 
-class _ContendedDisableConn:
-    def __init__(self):
-        self._advisory = AdvisoryLockState(fail_first_attempts=1)
-        self.closed = False
-
-    def get_server_version(self):
-        return split_server_version_string("18.6")
-
-    def get_server_pid(self):
-        return 4242
-
-    def is_closed(self):
-        return self.closed
-
-    async def execute(self, sql, *args):
-        return "OK"
-
-    async def fetchval(self, sql, *args):
-        verdict = self._advisory.handle_fetchval(sql)
-        if verdict is not None:
-            return verdict
-        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
-
-    async def close(self):
-        self.closed = True
-
-cli_mod.asyncpg.connect = AsyncMock(return_value=_ContendedDisableConn())
+cli_mod.asyncpg.connect = AsyncMock(return_value=ContendedDisableConn())
 cli_mod.disable_hypertables = AsyncMock(return_value=HypertableReport())
 app(["migrate", "disable-hypertables"], standalone_mode=False)
 """

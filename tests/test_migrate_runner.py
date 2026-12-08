@@ -21,6 +21,11 @@ import pytest
 import structlog.testing
 
 from taskq import migrate as migrate_mod
+from taskq._migrate_concurrent import (
+    get_failure_context,
+    strip_concurrently,
+    validate_no_transaction_index_statements,
+)
 from taskq.migrate import Migration
 from tests._advisory_fake import AdvisoryLockState
 
@@ -257,7 +262,7 @@ async def test_apply_pending_tags_exception_with_failing_transactional_migration
     with pytest.raises(RuntimeError, match="synthetic apply failure") as excinfo:
         await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
 
-    ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+    ctx = get_failure_context(excinfo.value)
     assert ctx is not None and ctx.failed_migration is failing
 
 
@@ -274,7 +279,7 @@ async def test_apply_pending_tags_exception_from_no_transaction_statement(
     with pytest.raises(RuntimeError, match="synthetic apply failure") as excinfo:
         await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
 
-    ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+    ctx = get_failure_context(excinfo.value)
     assert ctx is not None and ctx.failed_migration is failing
 
 
@@ -1200,19 +1205,226 @@ def test_split_statements_and_concurrent_index_parser_lexical_agreement(
         sql_template=script,
         use_transaction=False,
     )
-    plan = migrate_mod._validate_no_transaction_index_statements(  # pyright: ignore[reportPrivateUsage]
-        migration, statements, schema="taskq"
-    )
+    plan = validate_no_transaction_index_statements(migration, statements, schema="taskq")
     assert plan.create is not None
     assert plan.create.index_name == expected_index
     assert plan.create.table_schema == "taskq"
     assert plan.create.table_name == expected_table
-    stripped = migrate_mod._strip_concurrently(statements[0])  # pyright: ignore[reportPrivateUsage]
+    stripped = strip_concurrently(statements[0])
     assert "CONCURRENTLY" not in stripped.split("ON")[0].upper()
     assert "$tag$body;here$tag$" in stripped or "$$semi;colon$$" in stripped
 
 
-# ── _plain_concurrent_indexes inside caller transaction ──────────────────
+# ── unified migration execution plan & caller-transaction boundary ───────
+
+
+@pytest.mark.parametrize(
+    (
+        "use_transaction",
+        "sql_template",
+        "transactional_scratch",
+        "plain_concurrent_indexes",
+        "expected_mode",
+        "expected_in_tx_outcome",
+    ),
+    [
+        pytest.param(
+            True,
+            'CREATE TABLE "{schema}".demo (id int);\n',
+            False,
+            False,
+            "transactional",
+            "applied",
+            id="tx-default",
+        ),
+        pytest.param(
+            True,
+            'CREATE TABLE "{schema}".demo (id int);\n',
+            True,
+            True,
+            "transactional",
+            "applied",
+            id="tx-with-both-flags",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_plan_idx ON "{schema}".jobs (queue);\n',
+            False,
+            False,
+            "non_transactional",
+            "refused_in_tx",
+            id="nt-concurrent-create-default",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\n"
+            'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_plan_idx;\n',
+            False,
+            False,
+            "non_transactional",
+            "refused_in_tx",
+            id="nt-concurrent-drop-default",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_plan_idx ON "{schema}".jobs (queue);\n',
+            False,
+            True,
+            "transactional_stripped",
+            "applied",
+            id="nt-concurrent-create-plain-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\n"
+            'DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_plan_idx;\n',
+            False,
+            True,
+            "transactional_stripped",
+            "applied",
+            id="nt-concurrent-drop-plain-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\nVACUUM;\n",
+            False,
+            True,
+            "non_transactional",
+            "refused_in_tx",
+            id="nt-non-concurrent-plain-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\nVACUUM;\n",
+            True,
+            False,
+            "transactional_stripped",
+            "applied",
+            id="nt-non-concurrent-scratch-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\n"
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_plan_idx ON "{schema}".jobs (queue);\n',
+            True,
+            False,
+            "transactional_stripped",
+            "applied",
+            id="nt-concurrent-create-scratch-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\nBEGIN;\nSELECT 1;\n",
+            False,
+            False,
+            "guard_error",
+            "guard_error",
+            id="nt-malformed-tx-control-default",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\nBEGIN;\nSELECT 1;\n",
+            False,
+            True,
+            "guard_error",
+            "guard_error",
+            id="nt-malformed-tx-control-plain-mode",
+        ),
+        pytest.param(
+            False,
+            "-- taskq:no-transaction\nBEGIN;\nSELECT 1;\n",
+            True,
+            False,
+            "guard_error",
+            "guard_error",
+            id="nt-malformed-tx-control-scratch-mode",
+        ),
+    ],
+)
+async def test_execution_plan_flag_combinations_and_caller_transaction_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    use_transaction: bool,
+    sql_template: str,
+    transactional_scratch: bool,
+    plain_concurrent_indexes: bool,
+    expected_mode: str,
+    expected_in_tx_outcome: str,
+) -> None:
+    """``_plan_migration_execution`` and ``apply_pending`` share one resolved
+    execution mode across all flag combinations (``use_transaction``,
+    ``_transactional_scratch``, ``_plain_concurrent_indexes``, concurrent vs
+    non-concurrent vs malformed SQL, and caller-owned transactions), and
+    split/parse each no-transaction migration at most once."""
+
+    class _InTxConn(_FakeMigrateConn):
+        def is_in_transaction(self) -> bool:
+            return True
+
+    migration = Migration(
+        version="90.61.00_01",
+        phase="pre",
+        description="plan_matrix",
+        filename="90.61.00_01_pre_plan_matrix.sql",
+        sql_template=sql_template,
+        use_transaction=use_transaction,
+    )
+
+    plan = migrate_mod._plan_migration_execution(  # pyright: ignore[reportPrivateUsage]
+        migration,
+        schema="taskq",
+        transactional_scratch=transactional_scratch,
+        plain_concurrent_indexes=plain_concurrent_indexes,
+    )
+    assert plan.mode == expected_mode
+
+    _patch_discover(monkeypatch, [migration])
+    split_calls = 0
+    real_split = migrate_mod.split_statements
+
+    def _counting_split(sql: str) -> list[str]:
+        nonlocal split_calls
+        split_calls += 1
+        return real_split(sql)
+
+    monkeypatch.setattr(migrate_mod, "split_statements", _counting_split)
+    conn = _InTxConn(applied=set())
+
+    if expected_in_tx_outcome == "refused_in_tx":
+        with pytest.raises(ValueError, match="already inside a transaction"):
+            await migrate_mod.apply_pending(
+                conn,  # type: ignore[arg-type]
+                schema="taskq",
+                _transactional_scratch=transactional_scratch,
+                _plain_concurrent_indexes=plain_concurrent_indexes,
+            )
+        assert conn.executed == []
+    elif expected_in_tx_outcome == "guard_error":
+        with pytest.raises(ValueError, match="transaction-control") as exc_info:
+            await migrate_mod.apply_pending(
+                conn,  # type: ignore[arg-type]
+                schema="taskq",
+                _transactional_scratch=transactional_scratch,
+                _plain_concurrent_indexes=plain_concurrent_indexes,
+            )
+        ctx = get_failure_context(exc_info.value)
+        assert ctx is not None
+        assert ctx.is_guard_error is True
+        assert ctx.failed_migration is migration
+    else:
+        applied = await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            _transactional_scratch=transactional_scratch,
+            _plain_concurrent_indexes=plain_concurrent_indexes,
+        )
+        assert [m.key for m in applied] == [migration.key]
+        if expected_mode == "transactional_stripped":
+            assert not any("CONCURRENTLY" in sql for sql in conn.executed)
+
+    expected_splits = 0 if use_transaction else 1
+    assert split_calls == expected_splits
 
 
 async def test_plain_concurrent_indexes_runs_inside_caller_transaction(
@@ -1353,7 +1565,7 @@ async def test_concurrent_create_refuses_ledger_record_when_postflight_index_inv
 )
 def test_strip_concurrently_anchors_to_leading_ddl_keyword(raw: str, expected: str) -> None:
     """Only leading CREATE/DROP INDEX CONCURRENTLY DDL is rewritten; string literals are untouched."""
-    assert migrate_mod._strip_concurrently(raw) == expected  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the anchored SQL-rewrite helper directly.
+    assert strip_concurrently(raw) == expected
 
 
 # ── schema_status and SchemaStatus unit contract ─────────────────────────

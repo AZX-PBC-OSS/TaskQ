@@ -431,6 +431,8 @@ def test_classification_table_pins() -> None:
         "migration-advisory-unlock-failed",
         "migration-advisory-lock-waiting",
         "migration-lock-timeout-reset-failed",
+        "migration-statement-timeout-widen-failed",
+        "migration-transaction-timeout-widen-failed",
         "migration-dropping-invalid-index",
         "migration-concurrently-downgraded",
         "migration-concurrent-index-failed",

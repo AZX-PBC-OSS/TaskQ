@@ -30,6 +30,7 @@ from asyncpg.serverversion import split_server_version_string
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_base62
+from taskq._migrate_concurrent import execute_concurrent_statement, get_failure_context
 from taskq.migrate import Migration
 
 
@@ -366,7 +367,7 @@ async def test_execute_concurrent_statement_skips_restore_when_connection_closed
         use_transaction=False,
     )
     with structlog.testing.capture_logs() as captured:
-        await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore guard directly.
+        await execute_concurrent_statement(
             conn,  # type: ignore[arg-type]
             'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_closed_idx ON "taskq".jobs (queue)',
             migration=migration,
@@ -415,7 +416,7 @@ async def test_execute_concurrent_statement_logs_redacted_restore_failure_and_pr
     with structlog.testing.capture_logs() as captured:
         if statement_fails:
             with pytest.raises(migrate_mod.MigrationLockTimeoutError) as exc_info:
-                await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore failure path directly.
+                await execute_concurrent_statement(
                     conn,  # type: ignore[arg-type]
                     'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_restore_idx ON "taskq".jobs (queue)',
                     migration=migration,
@@ -423,7 +424,7 @@ async def test_execute_concurrent_statement_logs_redacted_restore_failure_and_pr
                 )
             assert exc_info.value.rolled_back is False
         else:
-            await migrate_mod._execute_concurrent_statement(  # pyright: ignore[reportPrivateUsage]  # Why: unit-testing the concurrent lock_timeout restore failure path directly.
+            await execute_concurrent_statement(
                 conn,  # type: ignore[arg-type]
                 'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_restore_idx ON "taskq".jobs (queue)',
                 migration=migration,
@@ -581,7 +582,7 @@ async def test_held_table_lock_fails_the_migration_within_the_bound(
         assert "ddl_lock_timeout" in message
         assert isinstance(excinfo.value.__cause__, asyncpg.LockNotAvailableError)
         assert excinfo.value.migration is synthetic
-        ctx = migrate_mod._get_failure_context(excinfo.value)  # pyright: ignore[reportPrivateUsage]
+        ctx = get_failure_context(excinfo.value)
         assert ctx is not None and ctx.failed_migration is synthetic
 
         # Nothing recorded, nothing applied, and the queue behind the DDL
