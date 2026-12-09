@@ -525,6 +525,75 @@ for tests and simulators.
 | `dependencies` | `dict[str, type[object]]` | DI parameter names mapped to their annotated types. |
 | `fn` | `Callable[..., object]` | The underlying handler (sync or async). Prefer `__call__` for invocation. |
 
+### Deriving variants with `with_options()`
+
+`ActorRef.with_options(...)` returns a new `ActorRef[P, R]` with operational options overridden. It
+reuses the handler-derived identity (`fn`, `payload_type`, `result_adapter`, `is_sync`, `wants_ctx`,
+`dependencies`) and `isolate` without re-running signature introspection, so a deployment- or
+test-specific variant costs one object construction rather than a re-decoration. The clone is not
+registered anywhere; pass it to `JobsClient.enqueue` directly. Put the clone in the worker's
+`actor_registry` when changing dispatch-side options such as `max_concurrent`, `rate_limits`,
+`reservations` or lifecycle hooks; enqueue-only use cannot change how the worker executes its
+registered actor. A clone that overrides `name` is a distinct actor identity: register it under that
+name, otherwise its jobs enqueue but no worker dispatches them.
+
+```python
+from pydantic import BaseModel
+
+from taskq import RetryPolicy, actor
+
+
+class ReportPayload(BaseModel):
+    account_id: str
+
+
+class ReportResult(BaseModel):
+    url: str
+
+
+@actor(queue="default", max_concurrent=4, max_pending=100)
+async def build_report(payload: ReportPayload) -> ReportResult:
+    return ReportResult(url=f"https://reports.example.com/{payload.account_id}")
+
+
+# A code-owned dispatch variant: register this in the worker's actor_registry.
+draining = build_report.with_options(max_concurrent=0, capacity_owner="code")
+
+# A test variant with its own queue and a cheaper retry curve.
+test_variant = build_report.with_options(
+    queue="reports-test", retry=RetryPolicy(max_attempts=1), metadata={"purpose": "test"}
+)
+
+assert draining is not build_report
+assert build_report.max_concurrent == 4
+assert draining.max_concurrent == 0
+assert test_variant.queue == "reports-test"
+assert test_variant.fn is build_report.fn
+assert test_variant.payload_type is build_report.payload_type
+```
+
+Omitted options keep the parent's value. `None` clears a nullable option: `retry` resets to a
+fresh `RetryPolicy()`, `name` re-derives `fn.__qualname__`, `metadata` becomes `{}`,
+`rate_limits`/`reservations` become `[]`, and the TTLs, lifecycle hooks, `retry_classifier`,
+`unique_for` and `start_to_close` clear. `max_pending` is tri-state: omit it to preserve the
+parent's declaration (including an omitted cap), pass `UNSET` (imported from
+`taskq.actor_config`) to declare it omitted, or pass `None` to record an explicit clear to SQL
+`NULL` under the capacity-ownership rules above. Handler-derived fields and `isolate` are not
+overridable.
+
+Container copies are shallow, at the top level only: a clone gets its own `metadata`, `dependencies`,
+`rate_limits` and `reservations` containers, so mutating one does not affect the other, but nested
+metadata values and list elements are shared. Use `copy.deepcopy` at the call site if a variant must
+own those too.
+
+An isolated actor (`isolate=True`) is resolved in the child process by the handler's module and
+qualname and verified against `actor_declaration_fingerprint` at boot, so `with_options` refuses to
+change the fingerprinted fields `name`, `retry_classifier` or `non_retryable_exceptions` (even
+indirectly via `name=None`) and raises `ValueError`. Every parent-owned option (`queue`, `retry`,
+`priority`, `max_concurrent`, hooks, and so on) stays overridable.
+
+The effective configuration goes through the same validation and retry warnings as `@actor(...)`.
+
 ### Direct invocation (`__call__`)
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence

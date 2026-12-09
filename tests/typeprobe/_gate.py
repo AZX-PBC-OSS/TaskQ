@@ -139,6 +139,12 @@ _CORPUS: tuple[str, ...] = (
     # typing: valid ``asyncpg.Connection`` and ``None`` preserve ``JobHandle[R]``,
     # while wrong connection types and positional passing fail on both checkers.
     "enqueue_connection_negative_types.py",
+    # ``ActorRef.with_options`` clones keep their payload/result
+    # specialization: the green face types a clone and its enqueued
+    # ``JobHandle[R]``, while a positional option, a wrongly typed option,
+    # a wrong payload/result specialization, and a wrong enqueue payload red
+    # on both checkers.
+    "actor_with_options_negative_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
