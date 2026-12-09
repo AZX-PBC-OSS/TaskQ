@@ -386,6 +386,28 @@ def _slot_is_sendable(slot: _WorkerSlot) -> bool:
     )
 
 
+async def _wait_for_child_exit(proc: asyncio.subprocess.Process) -> int:
+    """Wait until *proc* has exited, even if a fork-only descendant holds pipes open.
+
+    CPython < 3.13 (gh-119710) delays waking ``proc.wait()`` until stdout/stderr
+    pipes close even though ``proc.returncode`` is populated immediately on
+    child exit. Bounding each wait slice on 3.12 wakes immediately on normal
+    exits and within 50 ms when a fork-only descendant retains pipe descriptors.
+    """
+    if sys.version_info >= (3, 13):
+        return await proc.wait()
+    wait_task: asyncio.Task[int] = asyncio.create_task(proc.wait())
+    try:
+        while proc.returncode is None:
+            try:
+                return await asyncio.wait_for(asyncio.shield(wait_task), timeout=0.05)
+            except TimeoutError:
+                continue
+        return proc.returncode
+    finally:
+        await cancel_and_reap_tasks((wait_task,))
+
+
 async def _await_or_child_exit[T](
     slot: _WorkerSlot,
     coro: Coroutine[Any, Any, T],
@@ -421,7 +443,7 @@ async def _await_or_child_exit[T](
         )
 
     io_task: asyncio.Task[T] = asyncio.create_task(coro)
-    wait_task: asyncio.Task[int] = asyncio.create_task(proc.wait())
+    wait_task: asyncio.Task[int] = asyncio.create_task(_wait_for_child_exit(proc))
     try:
         done, _ = await asyncio.wait(
             (io_task, wait_task),
