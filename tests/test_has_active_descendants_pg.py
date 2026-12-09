@@ -40,7 +40,6 @@ from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.migrate import apply_pending
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
-from taskq.web._pool import BoundedPool
 from tests._dispatch_explain import plan_nodes
 
 from ._read_bounds import plan_index_usage as _plan_index_usage
@@ -525,6 +524,9 @@ async def test_has_active_descendants_accepts_the_checkout_only_pool_the_progres
     ``taskq.web._pool.BoundedPool`` exposes, with no ``timeout`` keyword) runs the
     same statement and returns the same answer.
     """
+    pytest.importorskip("fastapi")
+    from taskq.web._pool import BoundedPool
+
     schema = _schema(clean_jobs_app)
     root_job_id = new_job_id()
     async with _pool(clean_jobs_app).acquire() as conn:
