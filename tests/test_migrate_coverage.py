@@ -298,8 +298,8 @@ async def test_apply_pending_rejects_unknown_target_loudly(pg_dsn: str) -> None:
     apply the whole stack.
 
     The truncation only stops when it SEES the target, so before this
-    guard a stale version, a deleted or renumbered migration, e.g. this
-    round's removed 01.00.11_01, was a silent apply-everything flag:
+    guard a stale version, a deleted or renumbered migration such as
+    01.00.11_01, was a silent apply-everything flag:
     the exact inversion of what a caller passing a target means.
     """
     schema = f"mig_cov_stale_{new_base62()}".lower()
@@ -322,6 +322,112 @@ async def test_apply_pending_rejects_unknown_target_loudly(pg_dsn: str) -> None:
             schema,
         )
         assert schema_exists is False
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_apply_pending_already_applied_target_leaves_ledger_and_schema_untouched(
+    pg_dsn: str,
+) -> None:
+    """A bounded rerun whose target is already applied applies nothing beyond
+    it and runs no schema/ledger DDL: a pre-upgrade ledger stays without the
+    ``use_transaction`` column instead of being upgraded by an empty apply."""
+    schema = f"mig_cov_target_applied_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+
+    async def _ledger_has_use_transaction() -> bool:
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS ("
+                "  SELECT 1 FROM information_schema.columns"
+                "  WHERE table_schema = $1 AND table_name = 'schema_migrations'"
+                "  AND column_name = 'use_transaction'"
+                ")",
+                schema,
+            )
+        )
+
+    try:
+        await _drop_schema(conn, schema)
+        first = await migrate_mod.apply_pending(conn, schema=schema, target="01.00.04_01")
+        assert first and first[-1].version == "01.00.04_01"
+
+        await conn.execute(f'ALTER TABLE "{schema}".schema_migrations DROP COLUMN use_transaction')
+        assert await _ledger_has_use_transaction() is False
+
+        reapplied = await migrate_mod.apply_pending(conn, schema=schema, target="01.00.04_01")
+
+        assert reapplied == [], "an already-applied target must not cross into later migrations"
+        assert await _ledger_has_use_transaction() is False, (
+            "an empty apply ran the ledger upgrade DDL"
+        )
+        recorded = await migrate_mod.list_applied(conn, schema)
+        assert "01.00.05_01:pre" not in recorded, "a bounded rerun crossed its target"
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_apply_pending_paired_version_target_applies_both_phases_then_noop(
+    pg_dsn: str,
+) -> None:
+    """With no phase filter, a target naming a version with both pre and post
+    files applies the complete version and leaves later versions pending; the
+    immediate rerun is an idempotent empty apply."""
+    schema = f"mig_cov_target_pair_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        applied = await migrate_mod.apply_pending(conn, schema=schema, target="01.00.03_01")
+
+        keys = [m.key for m in applied]
+        assert "01.00.03_01:pre" in keys
+        assert "01.00.03_01:post" in keys
+        assert keys[-1] == "01.00.03_01:post", "the inclusive bound ends at the target's post file"
+
+        recorded = await migrate_mod.list_applied(conn, schema)
+        assert "01.00.04_01:pre" not in recorded, "the run crossed its target"
+
+        assert await migrate_mod.apply_pending(conn, schema=schema, target="01.00.03_01") == []
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("phase", "target", "actual_phase"),
+    [
+        pytest.param("pre", "01.00.37_01", "post", id="post-only-target-under-pre"),
+        pytest.param("post", "01.00.04_01", "pre", id="pre-only-target-under-post"),
+    ],
+)
+async def test_apply_pending_phase_mismatched_target_creates_no_schema(
+    pg_dsn: str, phase: str, target: str, actual_phase: str
+) -> None:
+    """A target that exists only in the other phase is refused before any DDL,
+    naming the requested and actual phases and the status command."""
+    schema = f"mig_cov_phase_mismatch_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        with pytest.raises(ValueError, match=f"has no {phase}-phase migration") as exc_info:
+            await migrate_mod.apply_pending(
+                conn,
+                schema=schema,
+                phase=phase,
+                target=target,  # type: ignore[arg-type]
+            )
+
+        message = str(exc_info.value)
+        assert target in message
+        assert f"exists only in the {actual_phase} phase" in message
+        assert "taskq migrate status" in message
+        schema_exists = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)",
+            schema,
+        )
+        assert schema_exists is False, "a refused run created the schema anyway"
     finally:
         await _drop_schema(conn, schema)
         await conn.close()

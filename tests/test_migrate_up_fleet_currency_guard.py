@@ -223,7 +223,7 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         schema = settings.schema_name
 
         # Step 1: mid-rollout steady state after the manifest's `--phase pre`.
-        await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.03_01")
+        await migrate_mod.apply_pending(pg_conn, schema=schema, phase="pre", target="01.00.03_01")
         applied = await migrate_mod.list_applied(pg_conn, schema)
         assert "01.00.03_01:pre" in applied
         assert "01.00.03_01:post" not in applied
