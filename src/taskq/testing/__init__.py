@@ -18,6 +18,10 @@ Pytest fixtures are not re-exported here, they live in
 OTel test utilities (``ListSpanExporter``, ``setup_tracer``, ``setup_meter``)
 are not re-exported here, import them from ``taskq.testing.otel`` directly.
 They require the ``[otel]`` extra (``opentelemetry-sdk``).
+
+``isolated_logging_state`` (from :mod:`taskq.testing.logging`) runs a test
+block against a clean TaskQ/structlog logging sandbox and restores the host's
+exact state on exit; it pulls in no heavy dependency of its own.
 """
 
 from taskq.testing.actor import (
@@ -46,6 +50,7 @@ from taskq.testing.health import unique_health_sock_path
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.job_context import JobContext
 from taskq.testing.jobs import error_info, make_enqueue_args, make_job_row
+from taskq.testing.logging import isolated_logging_state
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
     JobTriple,
@@ -87,6 +92,7 @@ __all__ = [
     "default_actor_config",
     "error_info",
     "get_job_triple",
+    "isolated_logging_state",
     "make_enqueue_args",
     "make_integration_settings",
     "make_integration_settings_dict",

@@ -23,12 +23,13 @@ application code never pulls in test-only helpers.
 4. [run_until_drained](#run_until_drained)
 5. [Testing cancellation](#testing-cancellation)
 6. [Pytest fixtures](#pytest-fixtures)
-7. [OTel test utilities](#otel-test-utilities)
-8. [Assertions](#assertions)
-9. [Chaos testing](#chaos-testing)
-10. [Property-based testing](#property-based-testing)
-11. [Integration tests](#integration-tests)
-12. [PostgreSQL template databases](#postgresql-template-databases)
+7. [Isolating logging state](#isolating-logging-state)
+8. [OTel test utilities](#otel-test-utilities)
+9. [Assertions](#assertions)
+10. [Chaos testing](#chaos-testing)
+11. [Property-based testing](#property-based-testing)
+12. [Integration tests](#integration-tests)
+13. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -594,6 +595,48 @@ settings = make_integration_settings(
 
 ---
 
+## Isolating logging state
+
+TaskQ's logging bootstrap is process-global: `setup_logging()` arms the
+`ProcessorFormatter` root handler and the configured flag and sets the shared
+events level, while `install_events_level_filter()` mutates the active structlog
+processor list in place. `taskq.testing.logging.isolated_logging_state()` (also
+re-exported from `taskq.testing`) runs a block against a clean sandbox and
+restores the host's exact pre-entry state on exit — by return, by exception,
+and across nested blocks — so one test's logging configuration can never leak
+into the next or clobber the host application's own setup.
+
+Inside the block the sandbox starts from structlog's built-in defaults: no
+bound contextvars, no TaskQ `ProcessorFormatter` handler on the root logger (a
+`caplog`/`LogCaptureHandler` stays — it is the
+test's own capture surface), `is_logging_configured()` `False`, the events
+level `"info"`, and the `"taskq"` logger level `NOTSET`.
+
+```python
+from taskq.obs import get_events_level, is_logging_configured, setup_logging
+from taskq.testing import isolated_logging_state
+
+setup_logging(level="WARNING", events_level="warning")
+
+with isolated_logging_state():
+    # A clean sandbox: nothing of the host's configuration is active.
+    assert not is_logging_configured()
+    setup_logging(level="DEBUG", events_level="off")
+
+# The host's exact state is back, flags included.
+assert is_logging_configured()
+assert get_events_level() == "warning"
+```
+
+It imports no `pytest`, database driver, broker, or OTel SDK, so the sandbox is
+usable from the lightest unit test. The sandbox is process-global; do not enter
+it concurrently from threads or async tasks. The `_logging_configured_guard`
+autouse fixture in `taskq.testing.otel` delegates its reset and structlog
+lazy-proxy sweep to the same TaskQ-owned helpers, which also keeps a proxy pinned
+under `cache_logger_on_first_use` from bypassing a later `capture_logs` window.
+
+---
+
 ## OTel test utilities
 
 `taskq.testing.otel` provides a self-contained OTel stack so individual tests
@@ -668,10 +711,12 @@ Metric query helpers:
   each test.
 - `_logging_configured_guard`: resets structlog configuration, removes
   `ProcessorFormatter` handlers, and restores the root and `"taskq"` logger
-  levels around each test.
+  levels around each test. The reset and lazy-proxy sweep are the same
+  TaskQ-owned helpers `isolated_logging_state()` drives.
 
-These run automatically for any test that imports from `taskq.testing.otel`.
-See [Observability: testing observability](observability.md#6-testing-observability)
+They apply suite-wide only when registered through `conftest.py`, as in TaskQ's own
+suite; importing another helper from `taskq.testing.otel` does not register them with
+pytest. See [Observability: testing observability](observability.md#6-testing-observability)
 for the full trace-context-propagation pattern.
 
 ---

@@ -4,10 +4,11 @@
 run_until_drained, or tick_cancel_polling. ``taskq.testing`` must
 expose these names.
 
-``taskq.testing`` must not transitively import asyncpg, redis,
-or testcontainers, and ``taskq.testing.template`` must import without the
-driver or the test-only stack until a database is touched. Verified via
-subprocess to avoid polluting the running test process's ``sys.modules``.
+``taskq.testing`` and the ``taskq.testing.logging`` sandbox must not
+transitively import pytest, asyncpg, redis, testcontainers, or the OTel SDK,
+and ``taskq.testing.template`` must import without the driver or the test-only
+stack until a database is touched. Verified via subprocess to avoid polluting
+the running test process's ``sys.modules``.
 
 Sanity: ``memory_jobs`` yields an InMemoryBackend whose clock starts at
 ``datetime(2025, 1, 1, tzinfo=UTC)``.
@@ -15,11 +16,13 @@ Sanity: ``memory_jobs`` yields an InMemoryBackend whose clock starts at
 
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
 from taskq.testing import InMemoryBackend
 from taskq.testing.clock import FakeClock as _FakeClock
+from taskq.testing.fixtures import backend_pair
 from taskq.testing.in_memory import InMemoryBackend as _InMemoryBackend
 from taskq.testing.job_context import JobContext as _JobContext
 
@@ -96,58 +99,31 @@ def test_testing_exposes_job_context() -> None:
 
 
 # ── taskq.testing must not transitively import heavy deps ────
+#
+# Verified in a subprocess so the running test process's ``sys.modules`` is
+# not polluted by the import under test.
+
+_HEAVY_DEPENDENCIES = ("pytest", "asyncpg", "redis", "testcontainers", "opentelemetry.sdk")
 
 
-def test_testing_no_transitive_asyncpg() -> None:
-    """importing taskq.testing does not pull in asyncpg.
-
-    Verified via subprocess so the running test process's sys.modules
-    is not polluted (research Approach A).
-    """
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import taskq.testing; import sys; "
-            "assert 'asyncpg' not in sys.modules, 'asyncpg leaked into sys.modules'",
-        ],
-        check=True,
+@pytest.mark.parametrize("module", ["taskq.testing", "taskq.testing.logging"])
+def test_testing_surface_imports_without_heavy_dependencies(module: str) -> None:
+    """The test-support namespace and its logging sandbox import no heavy dependency."""
+    script = (
+        "import sys\n"
+        f"import {module}\n"
+        "leaked = [name for name in "
+        f"{_HEAVY_DEPENDENCIES!r} "
+        "if name in sys.modules]\n"
+        "assert not leaked, leaked\n"
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        timeout=60,
     )
-    assert result.returncode == 0
-
-
-def test_testing_no_transitive_redis() -> None:
-    """importing taskq.testing does not pull in redis."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import taskq.testing; import sys; "
-            "assert 'redis' not in sys.modules, 'redis leaked into sys.modules'",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
-
-
-def test_testing_no_transitive_testcontainers() -> None:
-    """importing taskq.testing does not pull in testcontainers."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import taskq.testing; import sys; "
-            "assert 'testcontainers' not in sys.modules, 'testcontainers leaked into sys.modules'",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
+    assert result.returncode == 0, result.stderr
 
 
 def test_public_retention_floor_imports_without_heavy_deps() -> None:
@@ -215,23 +191,38 @@ def test_template_module_imports_without_the_driver_or_test_stack() -> None:
     assert result.returncode == 0
 
 
-# ── Regression: backend_pair pg param must not boot containers in unit tier ──
+# ── Regression: backend_pair memory param needs no containers in the unit tier ──
 
 
+@pytest.mark.parametrize("backend_pair", ["memory"], indirect=True)
 @pytest.mark.asyncio
 async def test_backend_pair_memory_without_integration_marker(
     backend_pair: object,
 ) -> None:
-    """Regression: backend_pair's memory param
-    works without ``@pytest.mark.integration``. The pg param is
-    automatically skipped via ``pytest.skip`` so the unit tier stays
-    container-free.
+    """Regression: backend_pair's memory param works without
+    ``@pytest.mark.integration``, so the unit tier stays container-free.
 
-    This test is intentionally not marked ``@pytest.mark.integration``.
-    When collected, pytest will produce two variants:
-    - ``memory``: passes (runs this body).
-    - ``pg``: SKIPPED (the guard in the fixture fires).
+    The fixture's ``pg`` param is narrowed out here on purpose: it skips
+    itself without the integration marker (the guard lives in
+    ``taskq.testing.fixtures.backend_pair``), and a deliberately skipped
+    variant is still a skip report — which ``--fail-on-skip`` evidence lanes
+    refuse. The pg branch is exercised by every integration-marked consumer.
     """
     from taskq.testing.in_memory import InMemoryBackend
 
     assert isinstance(backend_pair, InMemoryBackend)
+
+
+@pytest.mark.asyncio
+async def test_backend_pair_pg_without_integration_marker_skips_before_resolving_pg() -> None:
+    """The unit-tier guard runs before the container-providing fixture chain."""
+    request = Mock(spec=pytest.FixtureRequest)
+    request.param = "pg"
+    request.node.get_closest_marker.return_value = None
+    request.getfixturevalue.side_effect = AssertionError("pg_dsn must not be resolved")
+    fixture = backend_pair.__wrapped__(request)  # type: ignore[reportFunctionMemberAccess]  # Why: pytest's runtime fixture wrapper preserves __wrapped__, but its stub exposes only FunctionType.
+
+    with pytest.raises(pytest.skip.Exception, match=r"requires @pytest\.mark\.integration"):
+        await anext(fixture)
+
+    request.getfixturevalue.assert_not_called()

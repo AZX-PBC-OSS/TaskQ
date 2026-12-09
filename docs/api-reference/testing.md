@@ -38,7 +38,7 @@ backcompat and keeps working.
 
 ## Namespace surface
 
-`taskq.testing.__all__` is the package contract: 38 names, each re-exported
+`taskq.testing.__all__` is the package contract: 39 names, each re-exported
 from the module that defines it:
 
 | Home module | Names |
@@ -50,11 +50,12 @@ from the module that defines it:
 | `taskq.testing.health` | `unique_health_sock_path` |
 | `taskq.testing.job_context` | `JobContext` |
 | `taskq.testing.jobs` | `error_info`, `make_enqueue_args`, `make_job_row` |
+| `taskq.testing.logging` | `isolated_logging_state` |
 | `taskq.testing.pg` | `DEFAULT_ACTORS`, `JobTriple`, `create_pending_job`, `create_running_job`, `create_worker`, `create_workered_running_job`, `get_job_triple`, `reset_schema`, `seed_actors`, `setup_running_job`, `truncate_schema` |
 | `taskq.testing.settings` | `make_integration_settings`, `make_integration_settings_dict` |
 | `taskq.testing.spy` | `WarningSpy` |
 
-All 38 render under the package directive below. Four more surfaces are
+All 39 render under the package directive below. Four more surfaces are
 also **not** in the package `__all__` and have their own sections:
 the pytest fixtures (`taskq.testing.fixtures` — keeps `pytest`/`asyncpg` off
 the package import path), the OTel test utilities (`taskq.testing.otel` —
@@ -83,6 +84,24 @@ them from the defining module:
 ## Package surface (fakes, assertions, settings factories)
 
 ::: taskq.testing
+
+## Logging-state isolation: taskq.testing.logging
+
+`isolated_logging_state()` runs a block against a clean TaskQ/structlog
+logging sandbox and restores the host's exact pre-entry state on exit —
+structlog's configuration or unconfigured reset state (preserving a configured
+processor sequence's identity), the root handler list and level, the `"taskq"`
+logger level, bound contextvars,
+`is_logging_configured()`, and the events level — by return, by exception, and
+across nested blocks. It imports no `pytest`, database driver, broker, or OTel
+SDK, and is re-exported from `taskq.testing`. It is process-global and must not
+be entered concurrently from threads or async tasks; the
+[Testing guide's logging-state section](../guides/testing.md#isolating-logging-state)
+carries the usage example. The `logging_configured_guard` context manager and
+`_logging_configured_guard` autouse fixture in `taskq.testing.otel` delegate to
+the same TaskQ-owned reset helpers in `taskq.obs._structlog`.
+
+::: taskq.testing.logging
 
 ## FakeClock home: taskq.clock
 
@@ -132,10 +151,11 @@ context manager the `_logging_configured_guard` autouse fixture delegates
 to — usable directly when a test needs the structlog/logging reset outside
 the fixture sweep), `reset_otel_gauge_caches`, `restore_otel_enabled`,
 `restore_logging_configured`, and `attribute_str`.
-The module also exports three `autouse` pytest fixtures —
+The module also defines three `autouse` pytest fixtures —
 `_otel_enabled_guard`, `_otel_gauge_cache_guard`, and
-`_logging_configured_guard` — that activate automatically for any test
-importing from it:
+`_logging_configured_guard`. They apply suite-wide only when imported into
+`conftest.py`, as in TaskQ's own suite; importing another helper from
+`taskq.testing.otel` does not register them with pytest.
 
 `__all__` on the module is exactly that public surface: the autouse guards
 are deliberately left private (the test conftest imports them directly, not

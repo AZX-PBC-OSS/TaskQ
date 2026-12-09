@@ -6,12 +6,10 @@ need to set up providers, exporters, or patching themselves.
 
 import contextlib
 import logging
-import sys
 from collections.abc import Generator, Sequence
 from typing import Any
 
 import pytest
-import structlog
 from opentelemetry import trace
 from opentelemetry.sdk.metrics.export import (
     HistogramDataPoint,
@@ -22,11 +20,11 @@ from opentelemetry.sdk.metrics.export import (
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.util.types import AttributeValue
-from structlog._config import BoundLoggerLazyProxy
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
-import taskq.obs._structlog as structlog_mod
+from taskq.obs._structlog import _reset_logging_state, _restore_logging_configured
+from taskq.testing.logging import _unpin_cached_loggers
 
 __all__ = [
     "ListSpanExporter",
@@ -331,86 +329,8 @@ def _otel_gauge_cache_guard() -> Generator[None, None, None]:  # pyright: ignore
 
 
 def restore_logging_configured(saved: bool) -> None:
-    """Restore ``obs._structlog._logging_configured`` to a previously saved value."""
-    structlog_mod._logging_configured = saved  # type: ignore[reportPrivateUsage]  # Why: testing utility restores private module flag from snapshot.
-
-
-# ── structlog lazy-proxy pin sweep ─────────────────────────────────────────
-#
-# ``setup_logging`` configures structlog with ``cache_logger_on_first_use=True``.
-# A module-level ``structlog.get_logger(...)`` proxy whose ``bind`` first runs
-# while that flag is in force gets an instance-level ``bind`` closure wrapping
-# the assembled logger, the production processor chain frozen onto the proxy
-# (``structlog._config.BoundLoggerLazyProxy.bind``). ``structlog.reset_defaults()``
-# replaces the configuration but cannot reach those closures: the pinned proxy
-# keeps rendering through the frozen chain forever, so a later test's
-# ``structlog.testing.capture_logs``, which swaps only the current config's
-# processor list, captures none of its events. The victim test then fails on
-# an empty capture with no hint why, and only when a polluter test happened to
-# run earlier in the same process (the event still reaches stdlib handlers,
-# which is what makes the failure order-dependent rather than total).
-#
-# Resetting defaults at both ends of the guard therefore cannot isolate this
-# suite on its own; the pin must be deleted from the proxy instance. Deleting
-# the instance attribute restores the class's lazy ``bind``, so the proxy
-# rebinds against whatever configuration the next caller runs under. This is
-# the revert ``tests/test_obs_structlog_integration.py`` documents for its
-# file-local fixture, promoted here so every test file gets it.
-
-_known_lazy_proxies: list[BoundLoggerLazyProxy] = []
-_proxy_scan_module_count: int = -1
-
-
-def _refresh_lazy_proxy_registry() -> None:
-    """Rebuild the registry of module-level lazy proxies when ``sys.modules`` changed.
-
-    Module-level proxies are created by a module's own import-time statements,
-    so a full rescan is only needed when the set of imported modules changes ,
-    which, after collection, is the occasional lazy import rather than every
-    test. The count comparison is what keeps the per-test sweep at O(#proxies)
-    instead of O(#module-attributes).
-    """
-    global _proxy_scan_module_count
-    count = len(sys.modules)
-    if count == _proxy_scan_module_count:
-        return
-    _proxy_scan_module_count = count
-    _known_lazy_proxies.clear()
-    for module in list(sys.modules.values()):
-        if module is None:  # pyright: ignore[reportUnnecessaryComparison]  # Why: sys.modules can hold None entries (blocked/stale imports) at runtime; the stubs model it as ModuleType only.
-            continue
-        try:
-            namespace = vars(module)
-        except TypeError:
-            continue  # a non-module object a test stuffed into sys.modules
-        for value in namespace.values():
-            if isinstance(value, BoundLoggerLazyProxy):
-                _known_lazy_proxies.append(value)
-
-
-def _unpin_cached_loggers() -> None:
-    """Delete instance-pinned ``bind`` closures from every module-level lazy proxy.
-
-    A proxy pinned under ``cache_logger_on_first_use=True`` renders through its
-    frozen processor chain regardless of later configuration, bypassing any
-    ``capture_logs`` window. Removing the instance attribute restores lazy
-    class-level dispatch so the next use rebinds against the current config.
-    Proxies not (or no longer) pinned are untouched; rebinding rather than
-    deleting would freeze a stale chain onto them instead.
-    """
-    _refresh_lazy_proxy_registry()
-    for proxy in _known_lazy_proxies:
-        if "bind" in vars(proxy):
-            del proxy.bind
-
-
-def _remove_processor_formatter_handlers() -> None:
-    """Remove every root ``ProcessorFormatter`` handler ``setup_logging`` installs."""
-    for handler in list(logging.root.handlers):
-        if isinstance(handler, logging.StreamHandler) and isinstance(
-            handler.formatter, structlog.stdlib.ProcessorFormatter
-        ):
-            logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler generic from isinstance check on handlers list; the handler is always a valid Handler.
+    """Restore TaskQ's configured-logging flag to a previously saved value."""
+    _restore_logging_configured(saved)
 
 
 @contextlib.contextmanager
@@ -423,24 +343,21 @@ def logging_configured_guard() -> Generator[None, None, None]:
     the configuration itself but cannot reach the proxies) can never poison
     the next test either. The suite's autouse ``_logging_configured_guard``
     fixture delegates here, so every test runs inside this guard.
+
+    Delegates the pin sweep and TaskQ's state reset to
+    :mod:`taskq.testing.logging` and :mod:`taskq.obs._structlog`; this guard
+    additionally restores the root and ``"taskq"`` logger levels it captured.
     """
-    _unpin_cached_loggers()
-    structlog.reset_defaults()
-    structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: test guard resets private module flag for isolation, following _otel_enabled_guard precedent.
-    structlog_mod._events_level = "info"  # type: ignore[reportPrivateUsage]  # Why: the events-level knob is process-global state a worker-configuring test must not leak forward; reset alongside the flag it is set with.
-    _remove_processor_formatter_handlers()
     original_level = logging.root.level
     taskq_logger = logging.getLogger("taskq")
     original_taskq_level = taskq_logger.level
-    taskq_logger.setLevel(logging.NOTSET)
+    _unpin_cached_loggers()
+    _reset_logging_state()
     try:
         yield
     finally:
         _unpin_cached_loggers()
-        structlog.reset_defaults()
-        structlog_mod._logging_configured = False  # type: ignore[reportPrivateUsage]  # Why: teardown-side reset, matching the setup-side backstop above.
-        structlog_mod._events_level = "info"  # type: ignore[reportPrivateUsage]  # Why: teardown-side reset of the events-level knob, matching the setup-side backstop above.
-        _remove_processor_formatter_handlers()
+        _reset_logging_state()
         logging.root.setLevel(original_level)
         taskq_logger.setLevel(original_taskq_level)
 
