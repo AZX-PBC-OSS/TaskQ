@@ -2201,7 +2201,17 @@ async def _main(
 
     _emit_startup_warnings(settings, has_isolated_actors=bool(isolated_specs))
 
-    async with open_worker_deps(settings, connections=connections) as deps:
+    # ``di_scope_teardown`` owns the DI scope containers for the whole run:
+    # it is entered with the deps context, so it unwinds before
+    # ``open_worker_deps`` closes the per-slot pool, the hot-reload swaps and
+    # the role pools - a provider built on a worker pool or a loop-scoped
+    # connection still finds it open. Each scope's shutdown is pushed
+    # immediately before its bootstrap below, so every provider that opened
+    # is released on a failure anywhere between here and the TaskGroup.
+    async with (
+        open_worker_deps(settings, connections=connections) as deps,
+        contextlib.AsyncExitStack() as di_scope_teardown,
+    ):
         # The capacity gauges read the registry the consumers fill; pointed
         # here, before the TaskGroup opens, so the first scrape after boot
         # already reports 0 of max_concurrency rather than nothing.
@@ -2357,16 +2367,19 @@ async def _main(
             resolver=resolver, factory_timeout=settings.reload_factory_timeout
         )
         scope_containers[Scope.PROCESS] = process_scope
+        di_scope_teardown.push_async_callback(process_scope.shutdown)
         await process_scope.bootstrap(registry, settings)
 
         thread_scope = ThreadScope(
             resolver=resolver, factory_timeout=settings.reload_factory_timeout
         )
         scope_containers[Scope.THREAD] = thread_scope
+        di_scope_teardown.push_async_callback(thread_scope.shutdown)
         await thread_scope.bootstrap(registry, process_scope)
 
         loop_scope = LoopScope(resolver=resolver, factory_timeout=settings.reload_factory_timeout)
         scope_containers[Scope.LOOP] = loop_scope
+        di_scope_teardown.push_async_callback(loop_scope.shutdown)
         await loop_scope.bootstrap(registry, process_scope, thread_scope)
 
         _clock_obj = process_scope.get(Clock)
@@ -2812,10 +2825,11 @@ async def _main(
             for job in _local_queue_seed:
                 await local_queue.put(job)
 
+        # The run-time teardown (health server, cancel wake, workflow deps):
+        # entered once every startup check has passed and unwound before
+        # ``di_scope_teardown`` and the deps stacks, so each release still
+        # finds its loops, DI scopes and pools open.
         async with contextlib.AsyncExitStack() as stack:
-            stack.push_async_callback(process_scope.shutdown)
-            stack.push_async_callback(thread_scope.shutdown)
-            stack.push_async_callback(loop_scope.shutdown)
             if wf_execution_capable and _wf_execution is not None:
                 # the workflow deps lifecycle's ONE teardown owner: this stack
                 # unwinds after the TaskGroup below has drained (a graceful
@@ -2823,10 +2837,10 @@ async def _main(
                 # ``open_worker_deps`` closes the role pools — so a
                 # factory-created resource releases exactly once while its
                 # loop, its pools and the app-registered loop-scope connection
-                # are all still open. Pushed after ``loop_scope.shutdown``: the
-                # stack is LIFO, so the deps release runs before the scopes
-                # (and everything a scope owns) tear down. A worker whose boot
-                # never resolved one pays a single no-op call.
+                # are all still open. This stack unwinds before
+                # ``di_scope_teardown``, so the deps release runs before every
+                # scope (and everything a scope owns) tears down. A worker
+                # whose boot never resolved one pays a single no-op call.
                 stack.push_async_callback(_wf_execution.teardown_worker_workflow_state, worker_id)
 
                 # The reload counterpart: registering on the deps shell makes
