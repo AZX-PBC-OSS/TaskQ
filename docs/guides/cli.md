@@ -280,6 +280,7 @@ taskq worker --actors MODULE:ATTR [OPTIONS]
 | `--idle-max-runtime` | `float` | `None` | `TASKQ_IDLE_MAX_RUNTIME` | Maximum wall-clock seconds before forcing exit (code 4). Only used with `--until-idle`. |
 | `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` (an instance, a zero-arg factory, or the provider class also work). Every Postgres pool and dedicated connection is then built through it, so SIGHUP / `TASKQ_RELOAD_INTERVAL` rotate real credentials. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
 | `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`, in the same shapes as `--pg-credential-provider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
+| `--di-registry` | `str` | `None` | `TASKQ_DI_REGISTRY` | `module:attr` reference to this worker's application `ProviderRegistry` — either an instance or a synchronous zero-arg factory returning one, left unvalidated (the worker registers its own providers and validates the merged graph). Resolved during startup, before any credential provider or OTel exporter is configured, so a bad ref exits `1` without opening a connection. Name `taskq.di:NO_DI_REGISTRY` to declare that no application providers exist, defeating an ambient `TASKQ_DI_REGISTRY`. An empty value is refused rather than read as unset. See [Dependency injection](dependency-injection.md#wiring-a-registry-through-the-cli-environment-or-workgroup). |
 
 All remaining worker settings not listed in the table above are read from environment variables (and workgroup supervisors always forward explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags, including `'{}'`, so ambient environment variables cannot inject an unvalidated capacity policy). Non-worker commands (`taskq doctor`, `taskq migrate up`/`disable-hypertables`, `taskq health live`/`ready`/`metrics`) and the workgroup supervisor's own settings loads deliberately ignore `TASKQ_QUEUE_CONCURRENCY_RESERVED` and `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` so shared environments carrying worker-only capacity maps never fail non-worker operations; those two maps are validated by worker startup and `taskq workgroup validate`. See [workers.md](workers.md#workersettings-reference) for the full list.
 
@@ -794,7 +795,7 @@ in `|| true` and then ignored. Gate CI on drift with
 | `3` | `--until-idle`: some jobs failed during the drain |
 | `4` | `--until-idle`: idle-max-runtime exceeded before drain completed |
 
-`ActorConfigDriftList` is caught by the CLI and produces a clean one-line error message on stderr. Other bootstrap failures (import errors, wrong attribute type, etc.) produce a Python traceback on stderr. Both exit with code 1.
+The startup refusals the CLI recognises are caught and print a clean error message on stderr naming the option or the cause, with no traceback: `ActorConfigDriftList`, an unusable `--di-registry` / `--pg-credential-provider` / `--redis-credential-provider` reference, a DI graph failure (`MissingProvider`, `ScopeViolation`, `DependencyCycle`), and an authentication failure against the resolved DSN. Other bootstrap failures (import errors, wrong attribute type, etc.) produce a Python traceback on stderr. Both exit with code 1.
 
 ---
 
@@ -1650,14 +1651,22 @@ Validation **imports the `actors` module**, so it must run where the application
 
 Resolving the reference is also what lets validate warn about an actor whose queue no `[[workers]]` entry consumes. That is a warning, never an exit-1 condition: another workgroup or deployment may consume the queue, and no single supervisor can know the whole fleet.
 
+#### DI registry checks
+
+Validate also resolves each worker's effective DI registry: the worker's own `di_registry` (inherited from `[defaults]` when unset, see [workgroups.md](workgroups.md#di-registry-for-the-workers)) or, when no TOML key names one, the ambient `TASKQ_DI_REGISTRY` this process's environment and `.env` cascade would pass on to the child. For every worker with an effective reference, validate runs the same startup resolution `taskq worker --di-registry` performs and then the child's DI graph check — missing providers, scope violations, dependency cycles, and Redis-backed rate limits with no Redis configured — without starting anything: no provider is registered, no registry is sealed or otherwise mutated.
+
+Unlike the syntax-only check `workgroup start` runs on the same keys, the DI check invokes application code: the `module:attr` ref (an instance or a synchronous zero-arg factory) is imported and called here, so run validate where the application is importable. A worker with neither a TOML `di_registry` nor an ambient `TASKQ_DI_REGISTRY` is skipped, so validating a config whose registry is supplied at deploy time does not false-fail in an env-less CI checkout. A DI failure is an exit-1 config error, reported as `invalid config: worker['name'].di_registry (ref): reason`.
+
 **Example:**
 
 ```shell
 taskq workgroup validate workgroup.toml
 # config OK, 2 worker(s), actors='billing.actors:registry'
-#   api: queues=['default'] poll=0.5s concurrency=8 health=off
+#   api: queues=['default'] poll=0.5s concurrency=8 health=off di_registry=myapp.di:build_registry
 #   batch: queues=['email', 'report'] poll=5.0s concurrency=2 health=on
 ```
+
+A summary line without `di_registry=` means that worker resolved no reference from either the TOML or the environment, so its child will run on the worker's built-in providers alone.
 
 ---
 
@@ -1675,7 +1684,7 @@ taskq workgroup start CONFIG
 |---|---|---|
 | `CONFIG` | `PATH` | Path to the workgroup TOML configuration file. |
 
-The supervisor spawns one `taskq worker` subprocess per `[[workers]]` entry, manages their lifecycle, and cleanly shuts them down on SIGTERM/SIGINT. See [workgroups.md](workgroups.md) for the full configuration reference and operational guidance.
+The supervisor spawns one `taskq worker` subprocess per `[[workers]]` entry, manages their lifecycle, and cleanly shuts them down on SIGTERM/SIGINT. See [workgroups.md](workgroups.md) for the full configuration reference and operational guidance. Workers can name a DI registry via `[defaults].di_registry` / `[[workers]].di_registry`; here the key is syntax-checked only — each child resolves the ref in its own interpreter at startup.
 
 **Example config:**
 

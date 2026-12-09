@@ -9,11 +9,14 @@
 # The supervisor spawns one child process per [[workers]] entry, monitors
 # them for crashes, and restarts with exponential backoff.
 
-# Children are plain `taskq worker` subprocesses, which build no DI
-# registry: examples.worker:ACTORS includes DI actors (fetch, db_lookup,
-# send_digest_email) that would fail bootstrap validation with
-# MissingProvider. CLI_ACTORS is the DI-free subset — see
-# examples/worker.py.
+# Children are plain `taskq worker` subprocesses, but they CAN register
+# application DI providers. To serve the DI actors that CLI_ACTORS excludes
+# (fetch, db_lookup, send_digest_email), change the actors key below to
+# examples.worker:ACTORS and add di_registry =
+# "examples.actors.di:build_registry" under [defaults] (or per worker). Both
+# actor sets serve Redis-backed rate limits (window_rate_limited,
+# token_rate_limited), so the children need TASKQ_REDIS_URL either way (see
+# examples/worker.py and docs/guides/workgroups.md).
 actors = "examples.worker:CLI_ACTORS"
 
 [defaults]

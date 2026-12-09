@@ -25,6 +25,7 @@ actors = "myapp.actors:registry"
 poll_interval = 1.0
 max_concurrency = 4
 worker_group = "default"
+di_registry = "myapp.di:build_registry"                     # application DI registry served by every child
 pg_credential_provider = "myapp.auth:pg_credentials"        # managed-identity Postgres auth
 redis_credential_provider = "myapp.auth:redis_credentials"  # managed-identity Redis auth
 
@@ -120,6 +121,50 @@ queues = ["reports"]
 pg_credential_provider = "myapp.auth:reports_credentials"
 ```
 
+### DI registry for the workers
+
+`di_registry` accepts a `module:attr` reference to an application
+`ProviderRegistry` — an instance or a synchronous zero-arg factory returning
+one — either per worker or once under `[defaults]` (a worker key overrides the
+default for that worker). Each ref is forwarded to the child as
+`--di-registry`, so the child resolves it during its own startup and serves
+DI actors exactly as a hand-started `taskq worker --di-registry` would.
+Environment inheritance (`TASKQ_DI_REGISTRY`) covers a fleet-wide
+registry; per-worker keys let children use different registries. When
+`[defaults]` names a registry, a worker can opt out explicitly with the
+`taskq.di:NO_DI_REGISTRY` sentinel, which defeats both the inherited default
+and the ambient `TASKQ_DI_REGISTRY`.
+
+The opt-out is valid only when the workgroup's shared actor mapping needs no
+application providers. Every child imports and validates that entire mapping,
+including actors on queues it does not consume, so `NO_DI_REGISTRY` cannot make
+one child plain while siblings serve DI actors from the same mapping. Split
+plain and DI-backed actors into separate workgroups for that deployment shape.
+A ref that is not a `module:attr` reference is refused at load time;
+`taskq workgroup validate` additionally resolves each effective ref and runs
+the child's DI graph check without mutating anything (see the
+[CLI reference](cli.md#taskq-workgroup-validate)).
+
+The supervisor itself only syntax-checks the key — it never imports the ref
+or invokes a factory, so `workgroup start` stays a thin orchestrator. A child
+that cannot resolve or validate its registry exits 1 at startup and is
+restarted under the normal backoff policy; catch that shape before deploy
+with `taskq workgroup validate`.
+
+```toml
+[defaults]
+di_registry = "myapp.di:build_registry"
+
+[[workers]]
+name = "api"
+queues = ["default"]
+
+[[workers]]
+name = "reports"
+queues = ["reports"]
+di_registry = "myapp.reports_di:build_registry"
+```
+
 ### `[workers.health]` options
 
 | Key | Type | Default | Description |
@@ -150,19 +195,9 @@ The supervisor blocks until SIGTERM or SIGINT. SIGHUP is not a stop signal: it i
 taskq workgroup validate workgroup.toml
 ```
 
-Prints a summary of the config and each worker without starting any processes. Exits 1 if the config is invalid, including an `actors` reference that cannot be resolved.
+Prints a summary of the config and each worker without starting any processes. Exits 1 if the config is invalid, including an `actors` reference that cannot be resolved or a worker DI registry (`di_registry`) that cannot be resolved or fails its DI graph check.
 
 Unknown keys in the TOML are a warning, never a failure: the supervisor logs `workgroup.unknown_config_keys` naming the table (and the worker, when the typo is in a `[[workers]]` entry) at startup, and `workgroup validate` prints the same entries on stderr while still exiting 0. A typo'd key reads as configured but never reaches the setting it resembles - `check_intervl` leaves `check_interval` at its default - so treat the warning as a prompt to fix the spelling; stderr stays empty when a config names nothing unknown.
-
-!!! warning "DI actors cannot be served by workgroup children"
-    Children are plain `taskq worker` subprocesses built from the `--actors`
-    registry reference, and the subprocess path registers no DI providers. An
-    actor that declares a DI dependency fails bootstrap validation with
-    `MissingProvider`, and the supervisor restart-loops it until the burst
-    limit trips. Serve DI actors through a Python entrypoint that passes
-    `di_registry=` to `worker_main` (see `examples/worker.py`, which keeps a
-    DI-free `CLI_ACTORS` registry for exactly this), and point the workgroup
-    config at that registry.
 
 Validation imports the `actors` module to resolve that reference, so run it where the application is importable: the deployment image, not a bare CI checkout. Resolving up front turns a spawn-crash-and-respawn cascade, whose real cause is buried under the restarts, into one message naming the reference. It also lets validate warn about an actor whose queue no `[[workers]]` entry consumes; that stays a warning, because another workgroup or deployment may consume it and no single supervisor knows the whole fleet.
 

@@ -254,6 +254,89 @@ call (including the worker's) is a no-op.
 
 ---
 
+## Wiring a registry through the CLI, environment, or workgroup
+
+Passing `di_registry=` to `worker_main` is the in-process path. A deployed
+`taskq worker` names its registry with `--di-registry`; the ref is the same
+`module:attr` syntax as `--actors` and may resolve to either an unsealed
+`ProviderRegistry` **instance** or a **synchronous zero-arg factory**
+returning one:
+
+```python
+import os
+
+from taskq.di import NO_DI_REGISTRY, ProviderRegistry, Scope
+
+
+class HttpClient:
+    async def aclose(self) -> None: ...
+
+
+def build_registry() -> object:
+    """The factory `--di-registry myapp.di:build_registry` resolves."""
+    if os.getenv("SMTP_DSN") is None:
+        return NO_DI_REGISTRY
+    registry = ProviderRegistry()
+    registry.register_class(HttpClient, Scope.LOOP)
+    return registry
+```
+
+The factory must be a plain `def` taking no arguments: resolution runs during
+synchronous worker startup, where an `async def` or generator factory cannot
+be awaited or iterated (those lifecycles belong on `register_factory`, which
+runs inside the scope). Leave the registry **unsealed** — do not call
+`validate()` in the module — because the worker registers its own providers
+(`WorkerSettings`, `Clock`, the asyncpg pool, and when configured Redis and
+the rate-limit registry) before validating the merged graph.
+
+The flag's environment twin is `TASKQ_DI_REGISTRY` (resolved through the
+ordinary `.env` cascade; see
+[configuration.md](configuration.md#dependency-injection)). An empty
+`TASKQ_DI_REGISTRY` reads as unset; the flag is stricter, so
+`--di-registry "$SMTP_REGISTRY"` with the shell variable empty is refused
+rather than silently dropped. Set `taskq.di:NO_DI_REGISTRY` when you mean
+"no application providers":
+
+```shell
+# Explicit opt-out: the actors declare no DI dependencies, and an ambient
+# TASKQ_DI_REGISTRY must not apply. Inside a workgroup the same opt-out is the
+# worker's own di_registry key, which the supervisor forwards as this flag.
+taskq worker --actors myapp.actors:registry --di-registry taskq.di:NO_DI_REGISTRY
+```
+
+A factory can return the same sentinel conditionally (for example when the
+resources its providers need are not configured), and `NO_DI_REGISTRY` can be
+the ref itself in `TASKQ_DI_REGISTRY` and a workgroup TOML. The distinction
+matters where values are inherited: an unset ref falls through to the next
+tier, while `NO_DI_REGISTRY` is a deliberate "none" that defeats every tier it
+outranks (`--di-registry` over the process environment over the `.env`
+cascade; a workgroup worker's own key over its `[defaults]`). A bad ref —
+unimportable module, wrong target shape, already-sealed registry — exits `1`
+before any credential provider or OTel exporter is touched. A registry that
+resolves but fails the worker's graph validation
+(`MissingProvider`, `ScopeViolation`, `DependencyCycle`) also refuses the
+boot with exit `1`; that check runs after the worker's own pools are open,
+so their teardown runs too, and the CLI prints the DI error plus, when no
+registry was configured, the `--di-registry` / `TASKQ_DI_REGISTRY` hint.
+
+### Workgroups and `taskq dev`
+
+A workgroup TOML takes `di_registry` per worker or under `[defaults]`
+(precedence: worker key, then `[defaults]`, then the child's ambient
+`TASKQ_DI_REGISTRY`); the supervisor syntax-checks the key and each child
+resolves it in its own interpreter. Every child validates the whole shared
+actor mapping, so a `NO_DI_REGISTRY` opt-out is valid only when no actor in
+that mapping needs application providers — it cannot make one child plain
+while its siblings serve DI actors from the same mapping.
+`taskq workgroup validate CONFIG` additionally resolves every effective ref
+and runs the child's DI graph check without mutating anything.
+`taskq dev --di-registry` is syntax-checked
+in the watcher and forwarded to every spawned (and restarted) child worker.
+See [workgroups.md](workgroups.md#di-registry-for-the-workers) and the [CLI
+reference](cli.md#taskq-workgroup-validate).
+
+---
+
 ## See also
 
 - [Actors](actors.md): `@actor` decorator, `JobContext`, handler signatures

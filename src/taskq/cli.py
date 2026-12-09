@@ -780,18 +780,8 @@ def worker(
         # as the static shared path (that operator asked for the shared
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
-    # Applied after WorkerSettings.load() (and before configure_exporters /
-    # worker bootstrap) so neither inherited env vars, .env files,
-    # DOTENV_OVERRIDE=true, nor OTel-native Prometheus pull env vars can
-    # re-enable a colliding child TCP listener.
     if no_health_tcp:
         settings.health_port = None
-    if no_metrics_tcp:
-        settings.metrics_port = None
-        neutralize_prometheus_pull_env(os.environ, strip_exporter=True)
-    elif metrics_port is not None:
-        settings.metrics_port = metrics_port
-        neutralize_prometheus_pull_env(os.environ, strip_exporter=False)
 
     # Resolved outside dotenvmodel on purpose: an empty optional value coerces
     # to None on the way through the cascade, which would silently drop a
@@ -801,14 +791,26 @@ def worker(
     effective_di_ref = resolve_provider_ref(di_registry, settings.di_registry)
     if di_registry is not None:
         settings.di_registry = di_registry
-    # Before any credential provider is opened or OTel exporter configured: a
-    # bad DI ref must exit 1 without fetching a token or mutating global
-    # exporter state this process would then have to tear back down.
+    # Before any credential provider is opened or OTel state changes: a bad DI
+    # ref must exit 1 without fetching a token, configuring an exporter, or
+    # neutralizing Prometheus environment variables this process would then
+    # have to restore.
     resolved_di_registry = (
         load_di_registry(effective_di_ref, option="--di-registry")
         if effective_di_ref is not None
         else None
     )
+
+    # Applied after WorkerSettings.load() (and before configure_exporters /
+    # worker bootstrap) so neither inherited env vars, .env files,
+    # DOTENV_OVERRIDE=true, nor OTel-native Prometheus pull env vars can
+    # re-enable a colliding child TCP listener.
+    if no_metrics_tcp:
+        settings.metrics_port = None
+        neutralize_prometheus_pull_env(os.environ, strip_exporter=True)
+    elif metrics_port is not None:
+        settings.metrics_port = metrics_port
+        neutralize_prometheus_pull_env(os.environ, strip_exporter=False)
     connections, pg_provider, redis_provider = _credential_connections(
         settings,
         resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),

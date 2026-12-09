@@ -896,6 +896,42 @@ def test_a_bad_di_reference_exits_before_credentials_or_exporters_are_touched(
     assert "module not found" in plain_cli_output(result.stderr)
 
 
+@pytest.mark.parametrize(
+    "metrics_args",
+    [
+        pytest.param(["--no-metrics-tcp"], id="metrics-disabled"),
+        pytest.param(["--metrics-port", "19501"], id="metrics-port"),
+    ],
+)
+def test_a_bad_di_reference_leaves_the_otel_environment_untouched(
+    monkeypatch: pytest.MonkeyPatch, metrics_args: list[str]
+) -> None:
+    """Metrics flag handling must not mutate global OTel state before DI refusal."""
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "prometheus")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_PORT", "9464")
+    monkeypatch.setenv("OTEL_EXPORTER_PROMETHEUS_HOST", "127.0.0.1")
+
+    result = runner.invoke(
+        app,
+        [
+            "worker",
+            "--actors",
+            _REGISTRY_PATH,
+            *metrics_args,
+            "--di-registry",
+            "no.such.module:REGISTRY",
+        ],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    # Pin the refusal reason: the environment assertions below would also hold
+    # on an unrelated early exit, which would prove nothing about the ordering.
+    assert "module not found" in plain_cli_output(result.stderr)
+    assert os.environ["OTEL_METRICS_EXPORTER"] == "prometheus"
+    assert os.environ["OTEL_EXPORTER_PROMETHEUS_PORT"] == "9464"
+    assert os.environ["OTEL_EXPORTER_PROMETHEUS_HOST"] == "127.0.0.1"
+
+
 _DI_STARTUP_ERRORS = [
     pytest.param(
         MissingProvider(type_name="Clock", required_by="myapp.actors:run"),
