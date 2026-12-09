@@ -14,8 +14,8 @@ Design notes
 - Subscribe-before-query: the Redis channel is subscribed before the PG
   snapshot read to eliminate the race window where an event published between
   the PG read and the subscribe would be silently lost.
-- The PG connection is released immediately after the initial row fetch; no
-  PG connection is held during streaming.
+- PG connections are short-lived: neither the opening snapshot nor tree-mode
+  reconciliation checkouts are held across a broker wait.
 - The Redis subscribe and PG query happen in the handler body (before
   the response is created) so that 404/503 errors produce proper
   HTTP status codes rather than appearing inside an already-started SSE stream.
@@ -53,17 +53,26 @@ Design notes
   authorization at most once per effective heartbeat interval so bursty
   progress updates do not storm host authorization queries while revoked
   principals still lose stream access within a bounded window.
+- Opt-in root-tree streaming (``?include_children=true``): follows the whole
+  fan-out beneath the requested job over two channels on ONE pubsub connection
+  and one SSE slot - the root's per-job channel and the tree channel every
+  descendant publishes to - and closes only when the root is terminal AND
+  PostgreSQL reports no live descendant. Tree frames carry no ``id:`` and the
+  route rejects a resume cursor with HTTP 400, so a browser ``EventSource``
+  never reconnects into a cursor it cannot use. The per-job admission rules
+  (cross-root drop, ``(seq, status)`` dedup, the 4096-job fail-closed bound)
+  are shared with the Python client transport in ``taskq.progress._tree``.
 """
 
 import asyncio
-import contextlib
 import functools
 import inspect
 import math
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import lru_cache
 from typing import Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
@@ -76,14 +85,25 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
+from taskq._ids import canonical_job_id
 from taskq._json_response import orjson_response_class
 from taskq._shield import shield_with_retrieval
+from taskq.backend._protocol import JobId
+from taskq.backend._reads import (
+    _has_active_descendants,  # pyright: ignore[reportPrivateUsage]  # Why: the root-tree liveness statement and its READ ONLY + statement_timeout guard live once in the backend reads; a copy here would drift from the indexed predicate.
+)
+from taskq.backend._records import jsonb_to_dict
+from taskq.backend._sql_templates import SqlTemplates, render
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
+    ROOT_JOB_ID_METADATA_KEY,
     progress_channel,
+    progress_root_channel,
     require_schema,
 )
+from taskq.exceptions import ProgressTreeTooLargeError
 from taskq.obs import get_logger, get_meter, record_sse_connection_closed
+from taskq.progress._tree import MAX_TRACKED_TREE_JOBS, RootTreeTracker, TreeEnvelopeVerdict
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
@@ -108,7 +128,8 @@ _sse_malformed_counter = _meter.create_counter(
     name="taskq.sse.malformed_messages",
     description=(
         "Total Redis pub/sub messages discarded by the SSE progress bridge "
-        "because they did not parse to the ProgressEvent envelope. The "
+        "because they did not parse to the ProgressEvent envelope, or "
+        "because a root-tree stream received one naming another tree. The "
         "channel is not exclusively owned by this library so a drop is "
         "the correct outcome, but it must be visible: without the counter "
         "a publisher that stopped emitting the envelope is "
@@ -192,6 +213,41 @@ _OrjsonJSONResponse: "type[JSONResponse]" = orjson_response_class()
 # SQL for the progress snapshot read (both initial connect and reconnect).
 _PROGRESS_SQL = 'SELECT progress_state, progress_seq, status FROM "{schema}".jobs WHERE id = $1'
 
+# Tree mode also reads the row's ``metadata``: the library-stamped lineage
+# marker is what refuses a stream opened on a sub-job (see
+# ``_refuse_descendant_root``), and the single-job read has no use for it.
+_TREE_ROOT_SQL = (
+    'SELECT progress_state, progress_seq, status, metadata FROM "{schema}".jobs WHERE id = $1'
+)
+
+# Statement timeout for the authoritative descendant-liveness read, and the
+# app-level deadline the stream arms around its opening snapshot and every
+# reconciliation read. The statement timeout bounds the server; the app-level
+# deadline also covers a wedged socket the server-side bound cannot reach, plus
+# the same grace the broker read allows.
+_STREAM_PG_READ_TIMEOUT_SECS: Final[float] = 5.0
+
+# The fail-closed tree bound's wire body: past MAX_TRACKED_TREE_JOBS distinct
+# jobs the stream says so and closes, never silently truncating its dedup state.
+_TREE_TOO_LARGE_DATA: Final[str] = _json.dumps_str(
+    {"error": "tree_too_large", "limit": MAX_TRACKED_TREE_JOBS}
+)
+
+# What a bounded PostgreSQL read raises when the database cannot answer: asyncpg's
+# connection classes, the socket layer, a timeout, and TaskQ's own
+# ``statement_timeout`` firing. A general ``PostgresError`` is deliberately
+# absent - a SQL error is this code's bug and must propagate rather than
+# masquerade as an outage.
+_PG_OUTAGE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
+    asyncpg.exceptions.PostgresConnectionError,
+    asyncpg.exceptions.CannotConnectNowError,
+    asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.QueryCanceledError,
+    asyncpg.exceptions.InterfaceError,
+    OSError,
+    TimeoutError,
+)
+
 
 # ------------------------------------------------------------------
 # Internal helpers
@@ -207,12 +263,18 @@ def _postgres_unavailable() -> HTTPException:
     )
 
 
-def _make_sse_event(*, event: str, seq: int, data: str) -> ServerSentEvent:
-    """Return a ``ServerSentEvent`` for a progress/terminal payload."""
+def _make_sse_event(*, event: str, seq: int | None, data: str) -> ServerSentEvent:
+    """Return a ``ServerSentEvent`` for one progress payload.
+
+    ``seq`` is the stream's resume cursor. Tree-mode frames pass ``None``: a
+    tree stream is a latest-state view of many jobs, no single ``seq`` is a
+    resumable cursor for it, and an ``id:`` there would make a browser
+    ``EventSource`` reconnect with a ``Last-Event-ID`` the tree route refuses.
+    """
     return ServerSentEvent(
         data=data,
         event=event,
-        id=str(seq),
+        id=None if seq is None else str(seq),
         sep=_SSE_SEPARATOR,
     )
 
@@ -240,7 +302,7 @@ def _serialize_progress_state(progress_state: Any) -> str:
 
 def _resolve_last_event_id(
     request: Request,
-    query_param: int | None,
+    query_param: int | str | None,
 ) -> int | None:
     """Resolve ``last_event_id`` from ``Last-Event-ID`` header (priority) or query param.
 
@@ -278,11 +340,19 @@ def _resolve_last_event_id(
                 ),
             )
         return resolved
-    if query_param is not None and not (0 <= query_param <= _MAX_PROGRESS_SEQ):
-        # FastAPI parses the query parameter straight to ``int`` - negatives
-        # and arbitrary-precision values included - so the same contract the
-        # header path enforces is applied here at the boundary, naming the
-        # query parameter the way the header 400 names the header.
+    resolved_query: int | None
+    if isinstance(query_param, str):
+        try:
+            resolved_query = int(query_param)
+        except ValueError:
+            resolved_query = -1
+    else:
+        resolved_query = query_param
+    if resolved_query is not None and not (0 <= resolved_query <= _MAX_PROGRESS_SEQ):
+        # The route accepts the raw query text so tree mode can reject every
+        # supplied cursor after authorization, before FastAPI would otherwise
+        # turn a non-integer into a 422 ahead of the handler. Single-job mode
+        # applies the same domain check; valid numeric resume is unchanged.
         raise HTTPException(
             status_code=400,
             detail=(
@@ -290,7 +360,101 @@ def _resolve_last_event_id(
                 f"this stream, got {str(query_param)[:64]!r}"
             ),
         )
-    return query_param
+    return resolved_query
+
+
+def _reject_tree_cursor(request: Request, query_param: int | str | None) -> None:
+    """Refuse a resume cursor for a root-tree stream, before allocating anything.
+
+    Tree-mode frames carry no ``id:`` (see :func:`_make_sse_event`), so a cursor
+    cannot have come from this stream and there is no snapshot it could catch
+    up from: the tree stream always opens on the tree's current state. The
+    rejection names both sources and the way back to resumable streaming, and it
+    runs before the SSE slot and any pubsub subscription are taken, so a stale
+    or hand-built reconnect allocates nothing.
+    """
+    if request.headers.get("Last-Event-ID") is not None or query_param is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "include_children=true streams a root tree, which has no resumable cursor: "
+                "tree frames carry no id and a tree stream always opens on the tree's "
+                "current state. Remove the Last-Event-ID header / last_event_id query "
+                "parameter, or stream the single job without include_children to resume by seq."
+            ),
+        )
+
+
+@lru_cache(maxsize=8)
+def _sql_templates(schema: str) -> SqlTemplates:
+    """The rendered SQL for *schema*, cached per schema.
+
+    The tree stream needs the shared ``has_active_descendants`` statement from
+    :mod:`taskq.backend._sql_templates` rather than a copy of its indexed
+    predicate; rendering the template set costs a few milliseconds per schema
+    and the object is immutable, so a stream never re-renders it. The cache is
+    bounded because a host may mount several schemas in one process.
+    """
+    return render(schema)
+
+
+def _validate_progress_envelope(raw_str: str) -> dict[str, object]:
+    """Parse the cheap ``ProgressEvent`` envelope, raising ``ValueError`` otherwise.
+
+    The published payload is already exactly
+    ``ProgressEvent.model_dump_json(exclude_none=True)`` bytes
+    (``progress/_publish.py``), and the bridge forwards those bytes verbatim,
+    so a pydantic validate→dump round-trip per message per client
+    (O(clients x events)) would re-derive what the channel already carries.
+    The required keys are checked by membership; their values are not
+    type-checked beyond what the stream reads, because published wire always
+    satisfies the model and foreign junk that mimics the envelope shape is
+    forwarded as inert JSON. A malformed payload is the caller's to drop.
+    """
+    parsed: object = _json.loads(raw_str)
+    if not isinstance(parsed, dict):
+        raise ValueError("envelope must be a JSON object")
+    envelope = cast("dict[str, object]", parsed)
+    seq = envelope["seq"]
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        raise ValueError("seq must be an integer")
+    if not (0 <= seq <= _MAX_PROGRESS_SEQ):
+        # ``_MAX_PROGRESS_SEQ`` is a wire-hygiene ceiling, not the storage
+        # domain: the durable ``progress_seq`` column is a bigint (migration
+        # 01.00.20_03 widened it from int4), and 2^31-1 bounds what the wire
+        # may claim far above anything the healthy pipeline issues. A lie that
+        # passes the type check with a huge value would advance the single-job
+        # cursor past every future event and starve that stream into a
+        # blackhole; beyond the ceiling is malformed, discarded like any other
+        # malformed message.
+        raise ValueError("seq outside the int4 cursor domain")
+    terminal = envelope.get("terminal", False)
+    if not isinstance(terminal, bool):
+        raise ValueError("terminal must be a boolean")
+    if envelope.get("kind") not in ("progress", "state_change"):
+        raise ValueError("kind must be a progress/state_change literal")
+    # ProgressEvent declares these fields with no default, so a message missing
+    # any of them failed full model validation in the single-job stream before
+    # the zero-copy path existed; the membership check keeps that drop
+    # behaviour.
+    for _required in ("job_id", "actor", "ts", "status"):
+        if _required not in envelope:
+            raise ValueError(f"missing {_required!r}")
+    return envelope
+
+
+def _message_text(raw_data: Any) -> str:
+    """The published payload as text: decoded bytes from Redis, text otherwise."""
+    return raw_data.decode("utf-8") if isinstance(raw_data, (bytes, bytearray)) else str(raw_data)
+
+
+def _progress_frame(*, status: str, data: str) -> ServerSentEvent:
+    """A tree-mode frame for one job's progress payload, without a resume id."""
+    return _make_sse_event(
+        event="terminal" if status in TERMINAL_STATUSES else "progress",
+        data=data,
+        seq=None,
+    )
 
 
 def _is_async_callable(obj: object) -> bool:
@@ -498,6 +662,120 @@ def _job_authorization_gate(
 
 
 # ------------------------------------------------------------------
+# Shared streaming-loop pieces (single-job and root-tree modes)
+# ------------------------------------------------------------------
+
+
+def _pool_readiness_gate(
+    pool_readiness: Callable[[], bool] | None,
+    *,
+    log_fields: Mapping[str, object],
+) -> Callable[[], bool]:
+    """The host admin's cheap live-primary-pool check, bound once per stream.
+
+    It runs at the keepalive cadence so closing the host's client ends even a
+    stream whose ongoing transport is a caller-owned Redis client rather than
+    Postgres. A failed check is reported and ends the stream (fail closed).
+    """
+
+    def _pool_still_ready() -> bool:
+        if pool_readiness is None or pool_readiness():
+            return True
+        logger.warning("sse-pool-unavailable", **log_fields, stream_phase="streaming")
+        return False
+
+    return _pool_still_ready
+
+
+async def _read_broker_message(
+    pubsub: Any,
+    heartbeat_secs: float,
+    *,
+    log_fields: Mapping[str, object],
+) -> Any:
+    """One bounded broker read; a read outliving its deadline logs and raises.
+
+    The delegated ``timeout=`` bounds only the read itself, while a reconnect
+    inside redis-py's ``parse_response`` (broker dropped mid-read) is bounded by
+    nothing, so the app wraps every read in ``asyncio.wait_for``. A read that
+    outlives the deadline ends the stream (the browser ``EventSource``
+    reconnects) rather than silently retrying into another unbounded wait; the
+    generator's ``finally`` releases the subscription and the SSE slot.
+    """
+    try:
+        return await asyncio.wait_for(
+            pubsub.get_message(ignore_subscribe_messages=True, timeout=heartbeat_secs),
+            timeout=heartbeat_secs + _BROKER_READ_GRACE_SECS,
+        )
+    except TimeoutError:
+        logger.warning(
+            "sse-redis-read-timeout",
+            **log_fields,
+            read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
+        )
+        raise
+
+
+async def _admit_streaming_phase(
+    *,
+    session_valid: Callable[[], Awaitable[bool]],
+    job_authorized: Callable[[Literal["initial", "streaming"]], Awaitable[bool]],
+    log_fields: Mapping[str, object],
+) -> bool:
+    """The per-iteration gates that run after every broker read.
+
+    Order matters and is the contract: session first (the cheap cookie/token
+    re-check), then per-job authorization. Both are heartbeat-bounded, so a
+    revoked session or job principal loses the stream within one keepalive
+    interval and never receives another frame.
+    """
+    if not await session_valid():
+        logger.warning("sse-session-revoked", **log_fields, stream_phase="streaming")
+        return False
+    return await job_authorized("streaming")
+
+
+async def _close_broker(
+    pubsub: Any,
+    channels: Sequence[str],
+    *,
+    log_fields: Mapping[str, object],
+) -> None:
+    """Unsubscribe and close with a bound on each broker interaction."""
+    try:
+        # redis-py's unsubscribe awaits connect/send, so it needs its own
+        # deadline rather than relying on the bounded close that follows it.
+        await asyncio.wait_for(pubsub.unsubscribe(*channels), timeout=CLOSE_TIMEOUT_SECS)
+    except TimeoutError:
+        logger.warning(
+            "sse-redis-unsubscribe-timeout",
+            **log_fields,
+            timeout_secs=CLOSE_TIMEOUT_SECS,
+        )
+    except Exception as exc:
+        # A dead broker must not mask the stream's primary outcome.
+        logger.debug("sse-redis-unsubscribe-failed", **log_fields, error_type=type(exc).__name__)
+    await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+
+
+async def _release_broker(
+    pubsub: Any,
+    channels: Sequence[str],
+    sse_slot_semaphore: asyncio.Semaphore | SlotLease | None,
+    *,
+    log_fields: Mapping[str, object],
+) -> None:
+    """The streaming generator's exactly-once broker and slot hand-back."""
+    try:
+        await _close_broker(pubsub, channels, log_fields=log_fields)
+    finally:
+        if sse_slot_semaphore is not None:
+            # Production's lease owns the gauge decrement idempotently; tests
+            # driving a generator directly use a bare semaphore.
+            release_stream_slot(sse_slot_semaphore, "progress", "progress-stream")
+
+
+# ------------------------------------------------------------------
 # SSE event generator
 # ------------------------------------------------------------------
 
@@ -546,11 +824,12 @@ async def _event_generator(
     """
 
     clock_fn = _monotonic_clock if clock is None else clock
+    log_fields: dict[str, object] = {"job_id": str(job_id), "channel": channel}
     _session_still_valid = session_gate(
         session_verifier,
         logger,
         timeout_warning="sse-session-recheck-timeout",
-        timeout_fields={"job_id": str(job_id), "channel": channel},
+        timeout_fields=log_fields,
     )
     _job_still_authorized = _job_authorization_gate(
         job_authorizer,
@@ -560,24 +839,13 @@ async def _event_generator(
         last_authorized_at=last_authorized_at,
         clock=clock_fn,
     )
-
-    def _pool_still_ready() -> bool:
-        if pool_readiness is None or pool_readiness():
-            return True
-        logger.warning(
-            "sse-pool-unavailable",
-            job_id=str(job_id),
-            channel=channel,
-            stream_phase="streaming",
-        )
-        return False
+    _pool_still_ready = _pool_readiness_gate(pool_readiness, log_fields=log_fields)
 
     try:
         if not await _session_still_valid():
             logger.warning(
                 "sse-session-revoked",
-                job_id=str(job_id),
-                channel=channel,
+                **log_fields,
                 stream_phase="initial",
             )
             return
@@ -624,46 +892,16 @@ async def _event_generator(
         while True:
             if not _pool_still_ready():
                 return
-            try:
-                raw_msg = await asyncio.wait_for(
-                    pubsub.get_message(
-                        ignore_subscribe_messages=True,
-                        timeout=heartbeat_secs,
-                    ),
-                    timeout=heartbeat_secs + _BROKER_READ_GRACE_SECS,
-                )
-            except TimeoutError:
-                # Fail-visible, matching broker death mid-stream: the stream
-                # ends (the browser EventSource reconnects) and the finally
-                # below releases the subscription and the SSE slot. A read
-                # that outlives the deadline is reported, never silently
-                # retried into another unbounded wait.
-                logger.warning(
-                    "sse-redis-read-timeout",
-                    job_id=str(job_id),
-                    channel=channel,
-                    read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
-                )
-                raise
+            raw_msg = await _read_broker_message(pubsub, heartbeat_secs, log_fields=log_fields)
 
             if not _pool_still_ready():
                 return
 
-            # Session re-check : once per streaming-loop iteration --
-            # this point is both the keepalive tick and "before each yielded
-            # event" -- and the read above suspends at most one heartbeat, so
-            # a revoked session ends the stream within one keepalive
-            # interval, never delivering another frame.
-            if not await _session_still_valid():
-                logger.warning(
-                    "sse-session-revoked",
-                    job_id=str(job_id),
-                    channel=channel,
-                    stream_phase="streaming",
-                )
-                return
-
-            if not await _job_still_authorized("streaming"):
+            if not await _admit_streaming_phase(
+                session_valid=_session_still_valid,
+                job_authorized=_job_still_authorized,
+                log_fields=log_fields,
+            ):
                 return
 
             if raw_msg is None:
@@ -674,40 +912,9 @@ async def _event_generator(
             if raw_data is None:
                 continue
 
-            raw_str: str
             try:
-                raw_str = (
-                    raw_data.decode("utf-8")
-                    if isinstance(raw_data, (bytes, bytearray))
-                    else str(raw_data)
-                )
-                # Performance: the published payload is already exactly
-                # ``ProgressEvent.model_dump_json(exclude_none=True)`` bytes
-                # (progress/_publish.py), and this generator reads only
-                # ``seq`` and ``terminal``, so a pydantic validate→dump
-                # round-trip per message per client (O(clients x events))
-                # re-derives bytes the channel already carries. Parse the
-                # envelope once with orjson, validate the required keys
-                # cheaply, and emit the raw string verbatim.
-                parsed: object = _json.loads(raw_str)
-                if not isinstance(parsed, dict):
-                    raise ValueError("envelope must be a JSON object")
-                envelope = cast("dict[str, object]", parsed)
-                seq = envelope["seq"]
-                if not isinstance(seq, int) or isinstance(seq, bool):
-                    raise ValueError("seq must be an integer")
-                if not (0 <= seq <= _MAX_PROGRESS_SEQ):
-                    # ``_MAX_PROGRESS_SEQ`` is a wire-hygiene ceiling, not
-                    # the storage domain: the durable ``progress_seq``
-                    # column is a bigint (migration 01.00.20_03 widened it
-                    # from int4), and 2^31-1 bounds what the wire may claim
-                    # far above anything the healthy pipeline issues. A lie
-                    # that passes the type check with a huge value would
-                    # advance ``last_emitted_seq`` past every future event
-                    # and starve this stream into a blackhole; beyond the
-                    # ceiling is malformed, discarded like any other
-                    # malformed message.
-                    raise ValueError("seq outside the int4 cursor domain")
+                raw_str = _message_text(raw_data)
+                envelope = _validate_progress_envelope(raw_str)
                 if envelope["job_id"] != str(job_id):
                     # The crossed-wire check: the channel is per-job, but
                     # a lying proxy can deliver another job's envelope on
@@ -716,27 +923,11 @@ async def _event_generator(
                     # this job's future events). Off-wire deliverables
                     # are malformed here, discarded like any other.
                     raise ValueError("envelope is for a different job")
-                terminal = envelope.get("terminal", False)
-                if not isinstance(terminal, bool):
-                    raise ValueError("terminal must be a boolean")
-                if envelope.get("kind") not in ("progress", "state_change"):
-                    raise ValueError("kind must be a progress/state_change literal")
-                # ProgressEvent declares these fields with no default, so a
-                # message missing any of them failed full model validation
-                # before; the cheap membership check keeps that drop behaviour.
-                # Their VALUES are not type-checked here: published wire
-                # always satisfies the model, and foreign junk that mimics
-                # the envelope shape is forwarded as inert JSON.
-                for _required in ("job_id", "actor", "ts", "status"):
-                    if _required not in envelope:
-                        raise ValueError(f"missing {_required!r}")
+                seq = cast("int", envelope["seq"])
+                terminal = cast("bool", envelope.get("terminal", False))
             except Exception:  # Why: malformed/non-ProgressEvent messages on the shared channel must be discarded with their counter, never crash the stream; the channel is not exclusively owned by this library.
                 _sse_malformed_counter.add(1)
-                logger.debug(
-                    "sse-redis-malformed-message",
-                    job_id=str(job_id),
-                    channel=channel,
-                )
+                logger.debug("sse-redis-malformed-message", **log_fields)
                 continue
 
             # filter duplicates.
@@ -762,23 +953,379 @@ async def _event_generator(
             )
 
     finally:
+        # Admission returns only after broker cleanup, so a replacement cannot
+        # subscribe while this stream's pubsub is still open.
+        await _release_broker(pubsub, (channel,), sse_slot_semaphore, log_fields=log_fields)
+
+
+# ------------------------------------------------------------------
+# Root-tree SSE generator
+# ------------------------------------------------------------------
+
+
+type _TreeTickOutcome = Literal["live", "drained", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class _TreeTick:
+    """One reconciliation result: the frame it produced and what it proved."""
+
+    outcome: _TreeTickOutcome
+    """``live`` (tree still open), ``drained`` (at rest), ``unavailable``."""
+
+    frame: ServerSentEvent | None
+    """The tree root's newest event, when the reconciliation observed one."""
+
+
+async def _tree_drained(
+    pg_pool: BoundedPool,
+    sql: SqlTemplates,
+    root_job_id: UUID,
+    *,
+    log_fields: Mapping[str, object],
+) -> bool | None:
+    """Whether PostgreSQL proves the root tree at rest, or ``None`` if it cannot say.
+
+    The authoritative answer the stream closes on: Redis pub/sub is
+    fire-and-forget, so a dropped terminal message must not keep the stream - or
+    its SSE slot and subscription - alive forever. ``None`` is fail-closed, not a
+    pass: a tree whose liveness cannot be proven is a tree this stream cannot be
+    trusted to end, so the caller ends the stream and lets the client reconnect.
+    """
+    try:
+        # The app-level deadline covers a wedged socket that the statement's own
+        # server-side timeout cannot reach; the grace matches the broker read.
+        async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
+            active = await _has_active_descendants(
+                pg_pool,
+                sql,
+                # Why the cast: the route's path parameter is a plain UUID; the
+                # read's parameter is the same value under the domain newtype.
+                cast("JobId", root_job_id),
+                timeout=_STREAM_PG_READ_TIMEOUT_SECS,
+            )
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        # BoundedPool's checkout timeout is already the postgres outage shape.
+        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type=type(exc).__name__)
+        return None
+    except _PG_OUTAGE_EXCEPTIONS as exc:
+        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type=type(exc).__name__)
+        return None
+    return not active
+
+
+def _refuse_descendant_root(row: Mapping[str, Any], job_id: UUID) -> None:
+    """Refuse a root-tree stream opened on a sub-job, before any frame is sent.
+
+    A descendant publishes into its ROOT's tree channel, so a stream opened on a
+    sub-job would carry that job's events only and end the moment it terminated -
+    a subtree watch that quietly is not one. The library stamps the canonical
+    lineage marker on every descendant, so the row alone decides it and the
+    refusal can name the root to open instead.
+    """
+    metadata = jsonb_to_dict(row["metadata"], column="metadata")
+    declared_root = (
+        None if metadata is None else canonical_job_id(metadata.get(ROOT_JOB_ID_METADATA_KEY))
+    )
+    if declared_root is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"job {job_id} is a descendant of root {declared_root}, not a tree root: "
+                "include_children=true follows the ROOT's tree channel, so open the stream "
+                f"on {declared_root} (or omit include_children to follow this job alone)."
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _TreeEnvelope:
+    """One published envelope after the tree rules admitted it.
+
+    Carries the validated routing fields the stream needs (so the caller never
+    re-reads the raw dict) beside the tracker's verdict.
+    """
+
+    verdict: TreeEnvelopeVerdict
+    job_id: str
+    root_id: str | None
+    status: str
+    terminal: bool
+
+
+def _admit_tree_envelope(tracker: RootTreeTracker, raw_str: str) -> _TreeEnvelope:
+    """Validate one published envelope and record it in *tracker*.
+
+    Raises ``ValueError`` for anything that is not a usable ``ProgressEvent``
+    envelope and :class:`~taskq.exceptions.ProgressTreeTooLargeError` when the
+    envelope introduces a job past the tracker's bound; the caller turns those
+    into a drop (with its counter) and the fail-closed ``error`` frame
+    respectively.
+    """
+    envelope = _validate_progress_envelope(raw_str)
+    job_text = envelope["job_id"]
+    if not isinstance(job_text, str):
+        raise ValueError("job_id must be a UUID string")
+    status = envelope["status"]
+    if not isinstance(status, str):
+        raise ValueError("status must be a string")
+    raw_root = envelope.get("root_job_id")
+    envelope_root = raw_root if isinstance(raw_root, str) else None
+    verdict = tracker.admit(
+        job_id=job_text,
+        root_job_id=envelope_root,
+        seq=cast(
+            "int", envelope["seq"]
+        ),  # Why the cast: validated as an int in _validate_progress_envelope; a dict value is statically ``object``.
+        status=status,
+    )
+    return _TreeEnvelope(
+        verdict=verdict,
+        job_id=job_text,
+        root_id=envelope_root,
+        status=status,
+        terminal=cast(
+            "bool", envelope.get("terminal", False)
+        ),  # Why the cast: validated as a bool in _validate_progress_envelope; a dict value is statically ``object``.
+    )
+
+
+async def _tree_event_generator(
+    pubsub: Any,
+    channels: tuple[str, str],
+    root_job_id: UUID,
+    root_status: str,
+    progress_seq: int,
+    progress_data: str,
+    initial_drained: bool,
+    heartbeat_secs: float,
+    pg_pool: BoundedPool,
+    sql: SqlTemplates,
+    sql_text: str,
+    sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
+    session_verifier: Callable[[], Awaitable[bool]] | None = None,
+    pool_readiness: Callable[[], bool] | None = None,
+    job_authorizer: Callable[[], Awaitable[bool]] | None = None,
+    last_authorized_at: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> AsyncGenerator[ServerSentEvent, None]:
+    """Yield SSE frames for a root job's whole fan-out tree.
+
+    The opening frame is the root row the route already read (``progress_data``,
+    ``root_status``, ``progress_seq``), admitted through the same tracker as the
+    live tail so a queued message cannot re-deliver it. ``initial_drained`` is
+    the route's answer to "root terminal and no live descendant" at connect: when
+    true the snapshot is followed by ``event: done`` and the stream closes.
+
+    Every frame omits ``id:`` (see :func:`_make_sse_event`), every envelope is
+    admitted by the shared :class:`~taskq.progress._tree.RootTreeTracker`
+    (cross-root drop, per-job ``(seq, status)`` dedup, the 4096-job fail-closed
+    bound), and the raw published bytes are forwarded verbatim.
+
+    Termination is authoritative and checked in three places: at connect, after a
+    terminal event once the root is terminal, and on every keepalive tick - which
+    re-reads the root row (catching a dropped root terminal message) and asks
+    PostgreSQL whether any descendant is still live. A tick whose PostgreSQL read
+    cannot complete ends the stream without ``event: done``: the client
+    reconnects, and a tree this bridge cannot prove is at rest never keeps a slot
+    and a subscription alive.
+
+    The gates are the single-job stream's own (session re-check, heartbeat-bounded
+    per-job authorization, host pool readiness), failing closed on every frame.
+    """
+    clock_fn = _monotonic_clock if clock is None else clock
+    log_fields: dict[str, object] = {
+        "root_job_id": str(root_job_id),
+        "channels": list(channels),
+    }
+    root_text = str(root_job_id)
+    tracker = RootTreeTracker(root_job_id)
+    _session_still_valid = session_gate(
+        session_verifier,
+        logger,
+        timeout_warning="sse-session-recheck-timeout",
+        timeout_fields=log_fields,
+    )
+    _job_still_authorized = _job_authorization_gate(
+        job_authorizer,
+        job_id=root_job_id,
+        channel=channels[1],
+        recheck_interval_secs=heartbeat_secs,
+        last_authorized_at=last_authorized_at,
+        clock=clock_fn,
+    )
+    _pool_still_ready = _pool_readiness_gate(pool_readiness, log_fields=log_fields)
+
+    async def _reconcile() -> _TreeTick:
+        """The tick's safety net: re-read the root row, then prove the tree at rest.
+
+        The row is the authority for both the root's own terminal write (whose
+        pub/sub message may have been dropped) and its latest progress; routing
+        it through the tracker keeps it from duplicating an event the channel
+        already delivered. The descendant read runs only once the root is known
+        to be terminal, so a busy tree does not turn every tick into a query.
+        """
+        nonlocal root_status
         try:
-            # Always release the Redis subscription; errors here must not mask
-            # the primary exception.
-            with contextlib.suppress(Exception):
-                await pubsub.unsubscribe(channel)
-            # Bounded so a hung broker cannot wedge the stream finalizer.
-            # Module-global read at call time: tests shrink the close timeout.
-            await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
-        finally:
-            # Admission returns only after broker cleanup, so a replacement
-            # cannot subscribe while this stream's pubsub is still open. The
-            # nested finally preserves that hand-back if cleanup is cancelled.
-            if sse_slot_semaphore is not None:
-                # Production's lease owns the gauge decrement idempotently;
-                # direct-generation tests use a bare semaphore and step the
-                # gauge here. The managed response covers unstarted bodies.
-                release_stream_slot(sse_slot_semaphore, "progress", "progress-stream")
+            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
+                async with pg_pool.acquire() as conn:
+                    row = await conn.fetchrow(sql_text, root_job_id)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            logger.warning(
+                "sse-tree-reconcile-unavailable", **log_fields, error_type=type(exc).__name__
+            )
+            return _TreeTick(outcome="unavailable", frame=None)
+        except _PG_OUTAGE_EXCEPTIONS as exc:
+            logger.warning(
+                "sse-tree-reconcile-unavailable", **log_fields, error_type=type(exc).__name__
+            )
+            return _TreeTick(outcome="unavailable", frame=None)
+
+        if row is None:
+            # The stream cannot prove a tree it can no longer observe has come
+            # to rest; say so instead of serving keepalives forever.
+            logger.warning("sse-tree-root-missing", **log_fields)
+            return _TreeTick(outcome="unavailable", frame=None)
+
+        # Annotated rather than cast: asyncpg's Record indexes as ``Any``, and the
+        # columns' types are the row contract the snapshot read above already
+        # relies on.
+        status_text: str = row["status"]
+        row_seq: int = row["progress_seq"]
+        frame: ServerSentEvent | None = None
+        verdict = tracker.admit(
+            job_id=root_job_id,
+            root_job_id=None,
+            seq=row_seq,
+            status=status_text,
+        )
+        if verdict is TreeEnvelopeVerdict.DELIVER:
+            root_status = status_text
+            frame = _progress_frame(
+                status=status_text,
+                data=_serialize_progress_state(row["progress_state"]),
+            )
+        if root_status not in TERMINAL_STATUSES:
+            return _TreeTick(outcome="live", frame=frame)
+        drained = await _tree_drained(pg_pool, sql, root_job_id, log_fields=log_fields)
+        if drained is None:
+            return _TreeTick(outcome="unavailable", frame=frame)
+        return _TreeTick(outcome="drained" if drained else "live", frame=frame)
+
+    try:
+        if not await _session_still_valid():
+            logger.warning("sse-session-revoked", **log_fields, stream_phase="initial")
+            return
+        if not await _job_still_authorized("initial"):
+            return
+
+        # The route's opening row is the first frame and the tracker's first
+        # observation, so the live tail cannot re-deliver it.
+        tracker.admit(
+            job_id=root_job_id,
+            root_job_id=None,
+            seq=progress_seq,
+            status=root_status,
+        )
+        yield _progress_frame(status=root_status, data=progress_data)
+        if initial_drained:
+            yield _make_done_event()
+            return
+
+        while True:
+            if not _pool_still_ready():
+                return
+            raw_msg = await _read_broker_message(pubsub, heartbeat_secs, log_fields=log_fields)
+
+            if not _pool_still_ready():
+                return
+
+            if not await _admit_streaming_phase(
+                session_valid=_session_still_valid,
+                job_authorized=_job_still_authorized,
+                log_fields=log_fields,
+            ):
+                return
+
+            if raw_msg is None:
+                tick = await _reconcile()
+                if tick.frame is not None:
+                    yield tick.frame
+                if tick.outcome == "drained":
+                    yield _make_done_event()
+                    return
+                if tick.outcome == "unavailable":
+                    return
+                if tick.frame is None:
+                    yield _make_keepalive()
+                continue
+
+            raw_data: Any = raw_msg.get("data")
+            if raw_data is None:
+                continue
+
+            try:
+                raw_str = _message_text(raw_data)
+                admitted = _admit_tree_envelope(tracker, raw_str)
+            except ProgressTreeTooLargeError as exc:
+                # Fail closed, never evict: forgetting an earlier job id would
+                # re-deliver that job's later events as new. No ``id:`` here
+                # either - a tree stream has no resume cursor.
+                logger.warning(
+                    "sse-tree-too-large",
+                    **log_fields,
+                    limit=exc.limit,
+                    tracked=exc.tracked,
+                )
+                yield _make_sse_event(event="error", seq=None, data=_TREE_TOO_LARGE_DATA)
+                return
+            except Exception:  # Why: a malformed envelope on the shared tree channel must be dropped with its counter and never crash the stream; the channel is not exclusively owned by this library.
+                _sse_malformed_counter.add(1)
+                logger.debug("sse-redis-malformed-message", **log_fields)
+                continue
+
+            match admitted.verdict:
+                case TreeEnvelopeVerdict.NOT_IN_TREE:
+                    # A forged or stale lineage marker names another tree: never
+                    # forwarded, never tracked, but never silent either - the
+                    # counter is what makes a mis-stamping publisher visible.
+                    _sse_malformed_counter.add(1)
+                    logger.debug(
+                        "sse-tree-foreign-envelope",
+                        **log_fields,
+                        envelope_job_id=admitted.job_id,
+                        envelope_root_id=admitted.root_id,
+                    )
+                    continue
+                case TreeEnvelopeVerdict.DUPLICATE:
+                    continue
+                case TreeEnvelopeVerdict.DELIVER:
+                    pass
+                case _:
+                    assert_never(admitted.verdict)
+
+            if admitted.job_id == root_text:
+                root_status = admitted.status
+            yield _make_sse_event(
+                event="terminal" if admitted.terminal else "progress",
+                seq=None,
+                data=raw_str,
+            )
+            if admitted.terminal and root_status in TERMINAL_STATUSES:
+                # A root or descendant terminal transition while the root is
+                # terminal may be the last thing the tree does.
+                drained = await _tree_drained(pg_pool, sql, root_job_id, log_fields=log_fields)
+                if drained is None:
+                    return
+                if drained:
+                    yield _make_done_event()
+                    return
+    finally:
+        await _release_broker(pubsub, channels, sse_slot_semaphore, log_fields=log_fields)
 
 
 # ------------------------------------------------------------------
@@ -1100,7 +1647,8 @@ def create_router(
     async def progress_stream(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         job_id: UUID,
         request: Request,
-        last_event_id: int | None = None,
+        last_event_id: int | str | None = None,
+        include_children: bool = False,
         pg_pool: BoundedPool = Depends(_get_pool),
         redis_client: Any = Depends(_get_redis),
         schema: str = Depends(_get_schema),
@@ -1114,7 +1662,17 @@ def create_router(
         emits one catch-up event from PG if ``progress_seq > last_event_id``,
         then resumes streaming.
 
-        HTTP 400, invalid ``Last-Event-ID`` header or ``last_event_id`` query parameter.
+        With ``include_children=true`` the stream follows the whole fan-out tree
+        rooted at ``job_id`` over the root's per-job channel plus the tree
+        channel every descendant publishes to (one pubsub connection, one SSE
+        slot), and closes only when the root is terminal and PostgreSQL reports
+        no live descendant. Tree frames carry no ``id:``, so a resume cursor is
+        refused: a ``Last-Event-ID`` header or ``last_event_id`` query parameter
+        is HTTP 400 before any slot or subscription is taken.
+
+        HTTP 400, invalid ``Last-Event-ID`` header or ``last_event_id`` query
+        parameter; with ``include_children=true``, any resume cursor at all, or
+        a ``job_id`` that is itself a descendant rather than a tree root.
         HTTP 403, job not authorized.
         HTTP 404, job not found (or host authorizer chose 404).
         HTTP 429, concurrent SSE connection limit reached.
@@ -1133,6 +1691,11 @@ def create_router(
                 endpoint="progress_stream",
             )
             last_authorized_at = _monotonic_clock()
+
+        if include_children:
+            # Before the Redis guard, the SSE slot, and any subscription: a
+            # resume cursor is the request's own contract error.
+            _reject_tree_cursor(request, last_event_id)
 
         if redis_client is None:
             # One-time degraded-mode log (the operator-side companion of
@@ -1176,6 +1739,7 @@ def create_router(
                 job_id=job_id,
                 request=request,
                 last_event_id=last_event_id,
+                include_children=include_children,
                 slot_lease=slot_lease,
                 pg_pool=pg_pool,
                 redis_client=redis_client,
@@ -1192,7 +1756,8 @@ def create_router(
         *,
         job_id: UUID,
         request: Request,
-        last_event_id: int | None,
+        last_event_id: int | str | None,
+        include_children: bool,
         slot_lease: SlotLease,
         pg_pool: BoundedPool,
         redis_client: Any,
@@ -1201,9 +1766,22 @@ def create_router(
         authorize_job: JobAuthorizer | None,
         last_authorized_at: float | None,
     ) -> Response:
-        resolved_last_event_id = _resolve_last_event_id(request, last_event_id)
-        channel = progress_channel(schema, job_id)
-        progress_sql = _PROGRESS_SQL.format(schema=schema)
+        resolved_last_event_id = (
+            None if include_children else _resolve_last_event_id(request, last_event_id)
+        )
+        # One connection carries both tree channels (the root's per-job channel
+        # and the tree channel every descendant publishes to), so the second
+        # subscription cannot open a window between the two in which a
+        # published event is lost.
+        progress_topic = progress_channel(schema, job_id)
+        tree_channels = (progress_topic, progress_root_channel(schema, job_id))
+        channels: tuple[str, ...] = tree_channels if include_children else (progress_topic,)
+        progress_sql = (_TREE_ROOT_SQL if include_children else _PROGRESS_SQL).format(schema=schema)
+        log_fields: dict[str, object] = (
+            {"root_job_id": str(job_id), "channels": list(tree_channels)}
+            if include_children
+            else {"job_id": str(job_id), "channel": progress_topic}
+        )
 
         # ------------------------------------------------------------------
         # Phase 1: subscribe-before-query.
@@ -1229,20 +1807,20 @@ def create_router(
             """
 
             async def _cleanup() -> None:
-                with contextlib.suppress(Exception):
-                    await pubsub.unsubscribe(channel)
-                await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
+                await _close_broker(pubsub, channels, log_fields=log_fields)
 
             await shield_with_retrieval(_cleanup())
 
         try:
-            await pubsub.subscribe(channel)
+            # subscribe awaits connect/send just like unsubscribe: bound it here,
+            # before a dead broker can strand the slot ahead of every cleanup arm.
+            await asyncio.wait_for(pubsub.subscribe(*channels), timeout=CLOSE_TIMEOUT_SECS)
         except Exception as exc:
             logger.warning(
                 "sse-redis-subscribe-failed",
-                job_id=str(job_id),
-                channel=channel,
+                **log_fields,
                 error=str(exc),
+                error_type=type(exc).__name__,
             )
             await _release_pubsub()
             slot_lease.release()
@@ -1257,11 +1835,17 @@ def create_router(
             await _release_pubsub()
             raise
 
-        # short-lived PG connection, released before any SSE
-        # byte is written.
+        # Short-lived PG connection, released before any SSE byte is written.
+        # The app deadline covers a wedged socket as well as pool checkout;
+        # without it a dead primary strands the subscription and slot before
+        # the response or either generator's cleanup owner exists.
         try:
-            async with pg_pool.acquire() as conn:
-                row = await conn.fetchrow(progress_sql, job_id)
+            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
+                async with pg_pool.acquire() as conn:
+                    row = await conn.fetchrow(progress_sql, job_id)
+        except TimeoutError as exc:
+            await _release_pubsub()
+            raise _postgres_unavailable() from exc
         except BaseException:
             # Cleanup must not mask the original exception from the PG query.
             await _release_pubsub()
@@ -1288,7 +1872,6 @@ def create_router(
             raw_progress_state: Any = row["progress_state"]
             progress_seq: int = row["progress_seq"]
             status: str = row["status"]
-            is_terminal = status in TERMINAL_STATUSES
             progress_data = _serialize_progress_state(raw_progress_state)
 
             # ------------------------------------------------------------------
@@ -1310,24 +1893,65 @@ def create_router(
             _job_authorizer: Callable[[], Awaitable[bool]] | None = (
                 (lambda: authorize_job(request, job_id)) if authorize_job is not None else None
             )
+            _pool_readiness = _stream_pool_readiness(request)
 
-            return ManagedEventSourceResponse(
-                _event_generator(
+            if include_children:
+                _refuse_descendant_root(
+                    # Why the cast: asyncpg's Record is a mapping at runtime but its
+                    # stubs do not declare the Mapping protocol.
+                    cast("Mapping[str, Any]", row),
+                    job_id,
+                )
+                sql = _sql_templates(schema)
+                initial_drained = False
+                if status in TERMINAL_STATUSES:
+                    # The root can already be at rest when the stream opens; the
+                    # answer decides whether the opening snapshot is followed by
+                    # ``done`` or by the live tail. An unanswerable PostgreSQL
+                    # read is the same outage the request entry answers 503 for.
+                    drained = await _tree_drained(pg_pool, sql, job_id, log_fields=log_fields)
+                    if drained is None:
+                        raise _postgres_unavailable()
+                    initial_drained = drained
+                body = _tree_event_generator(
                     pubsub=pubsub,
-                    channel=channel,
+                    channels=tree_channels,
+                    root_job_id=job_id,
+                    root_status=status,
+                    progress_seq=progress_seq,
+                    progress_data=progress_data,
+                    initial_drained=initial_drained,
+                    sse_slot_semaphore=slot_lease,
+                    heartbeat_secs=_effective_heartbeat_secs,
+                    pg_pool=pg_pool,
+                    sql=sql,
+                    sql_text=progress_sql,
+                    session_verifier=_session_verifier,
+                    pool_readiness=_pool_readiness,
+                    job_authorizer=_job_authorizer,
+                    last_authorized_at=last_authorized_at,
+                    clock=_monotonic_clock,
+                )
+            else:
+                body = _event_generator(
+                    pubsub=pubsub,
+                    channel=progress_topic,
                     job_id=job_id,
-                    is_terminal=is_terminal,
+                    is_terminal=status in TERMINAL_STATUSES,
                     progress_seq=progress_seq,
                     progress_data=progress_data,
                     resolved_last_event_id=resolved_last_event_id,
                     sse_slot_semaphore=slot_lease,
                     heartbeat_secs=_effective_heartbeat_secs,
                     session_verifier=_session_verifier,
-                    pool_readiness=_stream_pool_readiness(request),
+                    pool_readiness=_pool_readiness,
                     job_authorizer=_job_authorizer,
                     last_authorized_at=last_authorized_at,
                     clock=_monotonic_clock,
-                ),
+                )
+
+            return ManagedEventSourceResponse(
+                body,
                 leases=(slot_lease,),
                 on_close=_release_pubsub,
                 headers=_SSE_HEADERS,

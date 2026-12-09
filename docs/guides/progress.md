@@ -274,15 +274,17 @@ GET /api/job/{job_id}/progress/stream
 
 | Parameter | Type | Description |
 |---|---|---|
-| `last_event_id` | `int \| None` | Resume from this sequence number. Also read from the `Last-Event-ID` request header (WHATWG EventSource spec). Both sources get the same validation (see the `400` row below). |
+| `last_event_id` | `int \| None` | Resume from this sequence number. Also read from the `Last-Event-ID` request header (WHATWG EventSource spec). Both sources get the same validation (see the `400` row below). Not accepted with `include_children=true`. |
+| `include_children` | `bool` | `false` (default) streams the single job. `true` streams the whole fan-out tree rooted at `job_id` — see [Streaming a root tree over SSE](#streaming-a-root-tree-over-sse). |
 
 **SSE event types:**
 
 | `event` | `id` present | Description |
 |---|---|---|
-| `progress` | yes (`seq`) | Incremental progress update. `data` is a JSON-serialised `ProgressEvent`. |
-| `terminal` | yes (`seq`) | Job reached a terminal state. `data` is a JSON-serialised `ProgressEvent`. Close the connection after receiving this. |
-| `done` | no | Stream is closing. Close the connection. |
+| `progress` | single job: yes (`seq`); tree: no | Incremental progress update. `data` is a JSON-serialised `ProgressEvent`. |
+| `terminal` | single job: yes (`seq`); tree: no | A job reached a terminal state. `data` is a JSON-serialised `ProgressEvent`. In single-job mode, close the connection after receiving this. In tree mode this frame marks one job finished; the tree closes on `done`. |
+| `error` | no | Tree mode only: the stream is failing closed. `data` is `{"error": "tree_too_large", "limit": 4096}` when the tree exceeded the tracked-job bound. Close the connection. |
+| `done` | no | Stream is closing (single job: terminal; tree: the tree is at rest). Close the connection. |
 | `: keepalive` | n/a | SSE comment emitted every 15 s (configurable). No `event` field. |
 
 **HTTP status codes:**
@@ -290,7 +292,7 @@ GET /api/job/{job_id}/progress/stream
 | Code | Meaning |
 |---|---|
 | `200` | Stream established. (If initial setup exceeds the effective heartbeat interval and the pre-frame authorization recheck fails after response headers are committed, the stream closes with an empty `200` body and no SSE frames; a reconnecting client is then refused at request entry.) |
-| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. |
+| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. With `include_children=true`, *any* resume cursor is rejected (tree frames carry no id and the stream always opens on current state), and a `job_id` that is itself a descendant rather than a tree root is rejected naming its root. |
 | `403` | Per-job authorization denied at request entry (`authorize_job` returned a non-`True` value). |
 | `404` | Job not found (or `authorize_job` raised `HTTPException(status_code=404)` to hide job existence). |
 | `429` | Concurrent SSE connection limit (`max_sse_connections`) reached. |
@@ -313,6 +315,57 @@ state-change events consume `seq`,
 a consumer that reconnects after the last progress event still finds the row's `progress_seq`
 one ahead (the terminal consumed it) and receives the terminal snapshot instead of hanging on a
 stream nothing further is published to.
+
+### Streaming a root tree over SSE
+
+`GET /api/job/{job_id}/progress/stream?include_children=true` streams a whole fan-out tree
+(root, children, grandchildren, any depth) over **one** SSE connection - the same Python-tree
+transport's root-tree mode, for browsers and HTTP clients:
+
+```js
+const events = new EventSource(
+  `/jobs/api/job/${rootJobId}/progress/stream?include_children=true`,
+);
+events.addEventListener("progress", (e) => render(JSON.parse(e.data)));
+events.addEventListener("terminal", (e) => markFinished(JSON.parse(e.data)));
+events.addEventListener("done", () => events.close());
+```
+
+What tree mode guarantees:
+
+- **One slot, one subscription.** The stream subscribes to the root's per-job channel and the
+tree channel every descendant publishes to on **one** Redis pubsub connection, before it reads
+its opening snapshot, and holds a single SSE slot. `authorize_job` gates the request at entry
+(and authorizing the root transitively authorizes its forgery-proof descendants), and the
+ordinary session re-check and heartbeat-bounded per-job re-check continue mid-stream; a
+revocation ends the stream.
+- **It closes when the tree comes to rest.** The first frame is the root row as it stands. The
+stream then emits root and descendant `progress` and `terminal` frames and closes with
+`event: done` only once the root is terminal **and** PostgreSQL reports no live descendant
+(the same `has_active_descendants` read the Python client uses). A root that finishes before
+its children keeps streaming. When the root is already terminal at connect the stream either
+closes immediately (nothing live) or waits for the descendants. Every keepalive tick re-reads
+the root row and, once the root is terminal, checks the liveness answer, so a terminal message
+Redis dropped still ends the stream within one keepalive interval.
+- **No resume cursor.** Tree frames carry no `id:`, and a request presenting `Last-Event-ID` or
+`?last_event_id=` is answered `400` before a slot or subscription is taken. A browser
+`EventSource` therefore reconnects on a clean latest-state snapshot rather than looping on a
+cursor this stream cannot honour. The SSE frame stream is a latest-state view, not a replayable
+log: a progress tick lost in flight is not re-sent.
+- **Cross-root and malformed envelopes are dropped**, the cross-root ones counted on the
+  bridge's `taskq.sse.malformed_messages` counter (the Python transport logs a
+  `progress-stream-foreign-event` warning instead). Duplicates are suppressed per job on
+  `(seq, status)`, so a terminal transition that did not advance `seq` is still delivered.
+- **The tree is bounded at 4096 distinct jobs.** Past the bound the stream emits
+`event: error` with `data: {"error": "tree_too_large", "limit": 4096}` (no `id:`) and closes,
+releasing the slot and both subscriptions; it never silently forgets a job id. Split the
+fan-out into narrower roots if a tree can exceed the bound.
+- **It must be opened on the tree's root.** A descendant's events are published to the ROOT's
+tree channel, so `?include_children=true` on a sub-job is answered `400` naming the root.
+
+If PostgreSQL cannot answer the reconciliation read, the stream closes without `event: done`
+(fail closed, never a stream that keeps a slot and a subscription alive on a tree it cannot
+prove is at rest); the browser reconnects and gets a fresh snapshot.
 
 ---
 
@@ -460,9 +513,10 @@ distinct phases:
    handler-body resource acquisition or job data access:
 
    - **SSE stream (`/progress/stream`):** runs before the `redis_client is None` 503 check, before
-     `Last-Event-ID` / `?last_event_id=` cursor parsing, before SSE connection slot acquisition (so
-     repeated denials cannot exhaust the SSE cap or trigger 429), before `redis_client.pubsub()` /
-     `subscribe()`, and before any PostgreSQL connection checkout or query.
+     `Last-Event-ID` / `?last_event_id=` cursor parsing (including the tree-mode `400` for any
+     cursor at all), before SSE connection slot acquisition (so repeated denials cannot exhaust
+     the SSE cap or trigger 429), before `redis_client.pubsub()` / `subscribe()`, and before any
+     PostgreSQL connection checkout or query.
    - **Poll-state (`/state`):** runs before any PostgreSQL connection checkout or query and before
      `If-None-Match` / `304 Not Modified` evaluation (so unauthorized callers cannot probe
      `progress_seq` ETags).
