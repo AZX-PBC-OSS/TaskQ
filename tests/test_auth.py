@@ -508,6 +508,7 @@ class TestCredentialProviderResolution:
     ) -> None:
         """An ``async def`` factory cannot be awaited during sync resolution and
         must be refused cleanly without emitting an unawaited-coroutine warning."""
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             with pytest.raises(CredentialProviderResolutionError, match=r"synchronous|async"):
@@ -544,6 +545,7 @@ class TestCredentialProviderResolution:
         """The post-call factory guard closes coroutines returned through a
         synchronous wrapper or an async callable instance, not just a directly
         named ``async def`` factory."""
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             with pytest.raises(CredentialProviderResolutionError, match="synchronous zero-arg"):
@@ -2578,6 +2580,14 @@ async def test_make_redis_client_factory_live_acl_auth_and_pubsub_resp2(
         pubsub = client.pubsub()
         try:
             await pubsub.subscribe(channel)
+            # Wait for Redis to confirm the subscription before publishing on a
+            # second connection so publish never races ahead of SUBSCRIBE.
+            subscribed = False
+            async with asyncio.timeout(5.0):
+                while not subscribed:
+                    ack = await pubsub.get_message(ignore_subscribe_messages=False, timeout=1.0)
+                    if ack is not None and ack.get("type") == "subscribe":
+                        subscribed = True
             receivers = await client.publish(channel, b"acl-resp2-payload")
             assert receivers >= 1
             received: dict[str, Any] | None = None
