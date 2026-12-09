@@ -21,6 +21,7 @@ from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     PUBLISH_DRAIN_TIMEOUT_SECS,
     RATE_LIMIT_CLEANUP_TIMEOUT_SECS,
+    isolated_pool_close_timeout,
     worst_case_teardown_tail,
 )
 from taskq.settings import WorkerSettings
@@ -31,21 +32,28 @@ def _settings(**overrides: object) -> WorkerSettings:
 
 
 def test_teardown_tail_counts_eight_sequential_closes_plus_publish_drain() -> None:
-    """8 sequential bounded closes + the publish drain.
+    """8 sequential bounded closes + the publish drain (base), plus concurrent isolated-pool close
+    when ``has_isolated_actors=True``.
 
     Eight: the three role pools plus the conditional per-slot transaction
     pool (the worst case a worker can present), plus notify_conn,
     redis_client, and the two credential providers a provider-backed
     deployment resolves (pg and redis - each closed once, after every
-    resource built through it). Not nine: the leader connection is closed
-    and nulled by orchestrate_shutdown concurrently with the unwind, so
-    the exit stack's own leader guard skips it. Counting it would
-    overstate the tail.
+    resource built through it). Not nine sequential closes: the leader
+    connection is closed and nulled by orchestrate_shutdown concurrently
+    with the unwind, so the exit stack's own leader guard skips it.
     """
     assert worst_case_teardown_tail() == 8 * CLOSE_TIMEOUT_SECS + PUBLISH_DRAIN_TIMEOUT_SECS
     assert worst_case_teardown_tail() == 42.0
     # Scales with the per-resource bound rather than hard-coding it.
     assert worst_case_teardown_tail(close_timeout=1.0) == 8 * 1.0 + PUBLISH_DRAIN_TIMEOUT_SECS
+
+    # Isolated sync actors add the single concurrent close envelope
+    # (max(0, kill_grace) + ISOLATE_CLOSE_HEADROOM_SECS), never truncated to CLOSE_TIMEOUT_SECS.
+    assert isolated_pool_close_timeout() == 4.0
+    assert isolated_pool_close_timeout(10.0) == 12.0
+    assert worst_case_teardown_tail(has_isolated_actors=True) == 46.0
+    assert worst_case_teardown_tail(has_isolated_actors=True, isolate_kill_grace=10.0) == 54.0
 
 
 def test_worst_case_shutdown_is_phases_plus_tail() -> None:
@@ -53,24 +61,26 @@ def test_worst_case_shutdown_is_phases_plus_tail() -> None:
     assert s.worst_case_shutdown_seconds == (
         30.0 + 10.0 + worst_case_teardown_tail() + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     )
+    assert s.worst_case_shutdown_seconds_for(has_isolated_actors=True) == (
+        30.0
+        + 10.0
+        + worst_case_teardown_tail(
+            has_isolated_actors=True, isolate_kill_grace=s.isolate_kill_grace
+        )
+        + RATE_LIMIT_CLEANUP_TIMEOUT_SECS
+    )
 
 
 def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
-    """The shipped default must cover the base modelled worst case.
+    """The shipped default must cover the base modelled worst case with headroom.
 
-    The default must cover the base modelled worst case: a default below it
-    makes every default deployment raise its own
-    ``shutdown-budget-exceeds-termination-grace`` boot
-    warning - pure noise operators learn to ignore. The tail counts the
-    conditional per-slot pool's close
-    and the two credential-provider closes (42s) plus the rate-limit
-    cancellation-cleanup tail (5s), putting the modelled
-    worst case at 87s; 90 keeps 3s of
-    headroom over it. The ~92s sibling-crash path (nine sequential
-    closes) still exceeds the default by 2s on per-slot workers - that
-    path is the documented caveat the model deliberately understates;
-    operators running the per-slot path with tight crash budgets should
-    raise ``termination_grace_period``.
+    The base tail counts the conditional per-slot pool's close, the two
+    credential-provider closes, and the 2s publish drain (42s) plus the
+    rate-limit cancellation-cleanup tail (5s), putting the base modelled
+    worst case at 87s; the 90s default covers it with 3s to spare. Workers
+    declaring ``@actor(isolate=True)`` add the isolated-pool close envelope
+    (4s at the default 2s kill grace -> 91s) and receive a startup warning
+    under the 90s default.
     """
     s = _settings()
     assert (s.termination_grace_period, s.cancellation_grace_period, s.cleanup_grace_period) == (
@@ -80,15 +90,22 @@ def test_taskq_defaults_cover_the_base_modelled_worst_case() -> None:
     )
     # Still passes the documented validator invariant...
     assert s.cancellation_grace_period + s.cleanup_grace_period < s.termination_grace_period - 5.0
-    # ...and now covers the real worst case instead of falling short of it.
+    # ...and covers the base worst case (30 + 10 + 42 + 5 = 87.0) with 3s margin.
     assert s.worst_case_shutdown_seconds == 87.0
     assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
+    # Declaration-aware isolated worker budget at default 2s kill grace: 87 + 4 = 91.0.
+    assert s.worst_case_shutdown_seconds_for(has_isolated_actors=True) == 91.0
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
+    raised = _settings(TASKQ_TERMINATION_GRACE_PERIOD="91")
+    assert raised.shutdown_budget_is_sufficient is True
+    assert raised.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is True
 
 
 def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -> None:
     """Workflow deps releases unwind sequentially before the role pools.
-    One hung binding adds a full close timeout to the base model, so the
-    default's three-second headroom is no longer enough."""
+    One hung binding adds a full close timeout to the base model, exceeding
+    the 90s default termination grace."""
     from taskq.worker._bootstrap import _emit_workflow_deps_shutdown_budget_warning
 
     with structlog.testing.capture_logs() as logs:
@@ -100,9 +117,22 @@ def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -
     )
     assert entry["workflow_deps_bindings"] == 1
     assert entry["workflow_deps_close_tail_seconds"] == CLOSE_TIMEOUT_SECS
+    assert entry["has_isolated_actors"] is False
+    assert entry["isolated_pool_close_seconds"] == 0.0
     assert entry["worst_case_seconds"] == 87.0 + CLOSE_TIMEOUT_SECS
     assert entry["termination_grace_period"] == 90.0
     assert "92" in entry["remedy"]
+
+    with structlog.testing.capture_logs() as iso_logs:
+        _emit_workflow_deps_shutdown_budget_warning(_settings(), 1, has_isolated_actors=True)
+    iso_entry = next(
+        log
+        for log in iso_logs
+        if log["event"] == "workflow-deps-shutdown-budget-exceeds-termination-grace"
+    )
+    assert iso_entry["has_isolated_actors"] is True
+    assert iso_entry["isolated_pool_close_seconds"] == 4.0
+    assert iso_entry["worst_case_seconds"] == 91.0 + CLOSE_TIMEOUT_SECS
 
     with structlog.testing.capture_logs() as no_bindings:
         _emit_workflow_deps_shutdown_budget_warning(_settings(), 0)
@@ -110,7 +140,7 @@ def test_workflow_deps_close_tail_warning_includes_each_declared_app_binding() -
 
     with structlog.testing.capture_logs() as sufficient:
         _emit_workflow_deps_shutdown_budget_warning(
-            _settings(TASKQ_TERMINATION_GRACE_PERIOD="95"), 1
+            _settings(TASKQ_TERMINATION_GRACE_PERIOD="92"), 1
         )
     assert sufficient == []
 
@@ -122,11 +152,13 @@ def test_sufficient_budget_is_recognised() -> None:
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
     # The unguarded default: valid, and short of the 87s modelled worst case.
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False
 
     lowered = _settings(TASKQ_CANCELLATION_GRACE_PERIOD="20", TASKQ_CLEANUP_GRACE_PERIOD="5")
     assert lowered.worst_case_shutdown_seconds == 72.0
-    assert lowered.shutdown_budget_is_sufficient is True
+    assert lowered.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
+    assert lowered.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is True
 
 
 # The claim "deps.py bounds the publish drain with this same constant, so the
@@ -147,7 +179,7 @@ def test_no_base_budget_warning_at_default_settings() -> None:
     from taskq.worker._bootstrap import _emit_startup_warnings
 
     s = _settings()
-    assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     assert [e for e in logs if e["event"] == "shutdown-budget-exceeds-termination-grace"] == []
@@ -166,14 +198,52 @@ def test_startup_warning_names_the_numbers_and_the_remedy() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
     assert entry["worst_case_seconds"] == 87.0
     assert entry["close_tail_seconds"] == 42.0
+    assert entry["has_isolated_actors"] is False
+    assert entry["isolated_pool_close_seconds"] == 0.0
     assert entry["rate_limit_cleanup_tail_seconds"] == RATE_LIMIT_CLEANUP_TIMEOUT_SECS
     assert entry["log_level"] == "warning"
+
+
+def test_startup_warning_fires_for_isolated_actors_at_default_grace() -> None:
+    """Registering ``@actor(isolate=True)`` adds the concurrent pool close envelope
+    (4s at default 2s kill grace -> 91s) and warns immediately under the 90s default,
+    staying quiet once the operator raises ``TASKQ_TERMINATION_GRACE_PERIOD``."""
+    from taskq.worker._bootstrap import _emit_startup_warnings
+
+    s = _settings()
+    with structlog.testing.capture_logs() as logs:
+        _emit_startup_warnings(s, has_isolated_actors=True)
+    entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
+    assert entry["has_isolated_actors"] is True
+    assert entry["isolated_pool_close_seconds"] == 4.0
+    assert entry["close_tail_seconds"] == 46.0
+    assert entry["worst_case_seconds"] == 91.0
+    assert "100" in entry["remedy"]
+
+    raised = _settings(TASKQ_TERMINATION_GRACE_PERIOD="100")
+    with structlog.testing.capture_logs() as quiet_logs:
+        _emit_startup_warnings(raised, has_isolated_actors=True)
+    assert [
+        e for e in quiet_logs if e["event"] == "shutdown-budget-exceeds-termination-grace"
+    ] == []
+
+    # Higher kill grace (10s) is honoured in full (12s close envelope -> 99s total),
+    # never truncated to 5s.
+    high_grace = _settings(TASKQ_ISOLATE_KILL_GRACE="10.0")
+    with structlog.testing.capture_logs() as high_logs:
+        _emit_startup_warnings(high_grace, has_isolated_actors=True)
+    high_entry = next(
+        log for log in high_logs if log["event"] == "shutdown-budget-exceeds-termination-grace"
+    )
+    assert high_entry["isolated_pool_close_seconds"] == 12.0
+    assert high_entry["close_tail_seconds"] == 54.0
+    assert high_entry["worst_case_seconds"] == 99.0
 
 
 def test_startup_warning_remedy_cross_references_the_upgrading_entry() -> None:
@@ -193,7 +263,7 @@ def test_startup_warning_remedy_cross_references_the_upgrading_entry() -> None:
         TASKQ_CANCELLATION_GRACE_PERIOD="30",
         TASKQ_CLEANUP_GRACE_PERIOD="10",
     )
-    assert s.shutdown_budget_is_sufficient is False
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is False
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
@@ -404,3 +474,5 @@ def test_worst_case_shutdown_models_cancellation_cleanup_tail() -> None:
     )
     assert s.worst_case_shutdown_seconds >= base_without_cancellation_cleanup + cleanup_budget
     assert s.shutdown_budget_is_sufficient is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=False) is True
+    assert s.shutdown_budget_is_sufficient_for(has_isolated_actors=True) is False

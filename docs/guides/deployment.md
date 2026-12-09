@@ -836,9 +836,12 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
     the conditional per-slot transaction pool; plus `notify_conn`, the
     Redis client, and the two credential-provider closes a managed-identity
     deployment resolves) can take `CLOSE_TIMEOUT_SECS` (5s), plus a 2s
-    progress-publish drain: **42s of close tail**, plus a **5s rate-limit
+    progress-publish drain: **42s of base close tail**, plus a **5s rate-limit
     cancellation-cleanup tail** (a consumer cancelled mid-admission during the
-    unwind pays its bounded rollback before the closes start).
+    unwind pays its bounded rollback before the closes start). Workers hosting
+    `@actor(isolate=True)` add one concurrent isolated-pool teardown envelope
+    (`TASKQ_ISOLATE_KILL_GRACE + 2s`, i.e. **+4s** at the default 2s kill
+    grace → **46s** close tail).
 
     Size the pod grace from the whole budget:
 
@@ -848,19 +851,20 @@ Add a `PodDisruptionBudget` (`minAvailable: 1`, selector matching `app: taskq-wo
          + TASKQ_CLEANUP_GRACE_PERIOD
          + 42      # 8 bounded closes x 5s + 2s publish drain
          + 5       # rate-limit cancellation-cleanup tail
+         [+ TASKQ_ISOLATE_KILL_GRACE + 2]  # when @actor(isolate=True) is registered (+4s at default)
     ```
 
-    At TaskQ's defaults (90 / 30 / 10) the modelled worst case is **87s**, so
-    `terminationGracePeriodSeconds: 95` is a safe value at defaults; a
-    `60`-ish figure under-counts the modelled closes. (The default grace covers the model with
-    3s to spare, but the ~92s sibling-crash path, nine sequential closes
-    where the orchestrated leader-conn close never ran, including the
-    conditional per-slot pool, now exceeds the default by 2s on per-slot
-    workers. Deployments running the per-slot path with tight crash budgets
-    should raise `TASKQ_TERMINATION_GRACE_PERIOD` accordingly.) The worker logs
+    At TaskQ's defaults (90 / 30 / 10), the base modelled worst case is **87s**,
+    so `terminationGracePeriodSeconds: 95` is safe for non-isolated workers
+    (covering the 87s base model with 3s to spare under the 90s worker default;
+    the ~92s sibling-crash path exceeds 90s by 2s on per-slot workers). When a
+    worker registers `@actor(isolate=True)`, the modelled worst case rises to
+    **91s** at the default 2s kill grace (~96s sibling crash), so set
+    `TASKQ_TERMINATION_GRACE_PERIOD=100` and `terminationGracePeriodSeconds: 120`
+    (or at least `110s`) to maintain comfortable headroom. The worker logs
     `shutdown-budget-exceeds-termination-grace` at startup, with the computed
-    number, whenever the configured budget does not cover it, i.e. for
-    custom grace combinations, not for the shipped defaults.
+    number, whenever the configured budget does not cover it — including
+    immediately when `@actor(isolate=True)` is registered under the 90s default.
 
     If the kubelet SIGKILLs mid-unwind, in-flight `write_cancel_escalation` /
     `mark_interrupted` release writes may not land; those jobs are left `running`
@@ -1046,13 +1050,16 @@ The admin UI service follows the same pattern with `command: ["taskq", "ui", "se
 !!! warning "stop_grace_period must exceed termination_grace_period"
     Docker's `stop_grace_period` (default 10s) controls how long Compose waits
     between SIGTERM and SIGKILL. Set it above `TASKQ_TERMINATION_GRACE_PERIOD`
-    **plus the ~42s bounded-close tail plus the 5s rate-limit
-    cancellation-cleanup tail** (see the terminationGracePeriodSeconds
-    warning above)
+    **plus the ~42s base bounded-close tail plus the 5s rate-limit
+    cancellation-cleanup tail** (plus `TASKQ_ISOLATE_KILL_GRACE + 2s` when
+    `@actor(isolate=True)` actors are registered — see the
+    terminationGracePeriodSeconds warning above)
     so the worker can complete its shutdown sequence. The sample above
-    carries that arithmetic: `60 + 20 + 42 + 5 = 127s`, so
-    `TASKQ_TERMINATION_GRACE_PERIOD: "130"` and
-    `stop_grace_period: 135s` boot warning-free.
+    carries that arithmetic: `60 + 20 + 42 + 5 = 127s` (`131s` with isolated
+    actors at default 2s kill grace), so `TASKQ_TERMINATION_GRACE_PERIOD: "130"`
+    and `stop_grace_period: 135s` boot warning-free for non-isolated workers
+    (raise both by at least `TASKQ_ISOLATE_KILL_GRACE + 2s` when hosting
+    isolated actors).
 
 ---
 

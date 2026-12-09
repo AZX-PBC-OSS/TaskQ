@@ -48,6 +48,7 @@ from taskq.worker.deps import WorkerDeps
 from taskq.worker.health import HealthTcpBindError
 from taskq.worker.run import _main
 from tests._di_scopes import bootstrap_scopes, make_scopes
+from tests._isolate_helpers import pid_is_gone as _pid_is_gone
 from tests.conftest import _FakePool
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -2244,3 +2245,327 @@ async def test_open_worker_deps_redis_url_without_extra_raises_install_hint(
     with pytest.raises(ImportError, match=r"taskq-py\[redis\]"):
         async with open_worker_deps(settings, connections=conns):
             pass
+
+
+# ── Isolated sync-actor pool bootstrap & cancellation-safe teardown ──
+
+
+@contextlib.asynccontextmanager
+async def _isolated_main_harness(
+    *,
+    producer_loop_fn: Callable[..., Any],
+    deregister_fn: Callable[..., Any] | None = None,
+    reap_fn: Callable[[], Any] | None = None,
+) -> AsyncGenerator[None, None]:
+    """Single consolidated ``_main`` boot harness for isolated-pool lifecycle tests."""
+
+    @contextlib.asynccontextmanager
+    async def _fake_open(_s: WorkerSettings, **_kw: object) -> AsyncGenerator[WorkerDeps, None]:
+        pool = _FakePool()
+        async with contextlib.AsyncExitStack() as inc_stack:
+            deps = WorkerDeps(
+                settings=_s,
+                dispatcher_pool=pool,  # type: ignore[arg-type]
+                heartbeat_pool=pool,  # type: ignore[arg-type]
+                worker_pool=pool,  # type: ignore[arg-type]
+                notify_conn=None,
+                leader_conn=None,
+                _exit_stack=inc_stack,
+            )
+            yield deps
+
+    class _NoopLeader:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def run(self, shutdown_event: asyncio.Event) -> None:
+            await shutdown_event.wait()
+
+    async def _wait_shutdown(*args: Any, **_kw: Any) -> None:
+        for arg in args:
+            if isinstance(arg, asyncio.Event):
+                await arg.wait()
+                return
+
+    async def _noop(*_a: Any, **_kw: Any) -> None:
+        return
+
+    async def _fake_register(*_a: Any, **_kw: Any) -> Any:
+        return new_uuid()
+
+    async def _default_deregister(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch("taskq.worker._bootstrap.open_worker_deps", _fake_open))
+        stack.enter_context(
+            patch("taskq.worker._bootstrap._refuse_boot_on_pending_migrations", _noop)
+        )
+        stack.enter_context(patch("taskq.worker._bootstrap.sync_actor_config", _noop))
+        stack.enter_context(patch("taskq.worker._bootstrap.refresh_subscribed_queue_caps", _noop))
+        stack.enter_context(
+            patch("taskq.worker._bootstrap.install_signal_handlers", lambda *_a, **_kw: None)
+        )
+        stack.enter_context(patch("taskq.worker._bootstrap.heartbeat_loop", _wait_shutdown))
+        stack.enter_context(patch("taskq.worker._bootstrap.progress_flush_loop", _wait_shutdown))
+        stack.enter_context(patch("taskq.worker._bootstrap.notify_listener_loop", _noop))
+        stack.enter_context(patch("taskq.worker._bootstrap.MaintenanceLeader", _NoopLeader))
+        stack.enter_context(
+            patch("taskq.worker._bootstrap.queue_config_refresh_loop", _wait_shutdown)
+        )
+        stack.enter_context(patch("taskq.worker._bootstrap.loop_watchdog_loop", _wait_shutdown))
+        if reap_fn is not None:
+            stack.enter_context(patch("taskq.worker._bootstrap.await_tracked_actor_reap", reap_fn))
+        stack.enter_context(patch("taskq.worker.run.register_worker", _fake_register))
+        stack.enter_context(
+            patch(
+                "taskq.worker.run.deregister_worker",
+                deregister_fn if deregister_fn is not None else _default_deregister,
+            )
+        )
+        stack.enter_context(patch("taskq.worker.run.producer_loop", producer_loop_fn))
+        stack.enter_context(patch("taskq.worker.run.di_consumer_loop", _wait_shutdown))
+        yield
+
+
+async def test_worker_bootstrap_zero_cost_gate_and_real_isolated_lifecycle() -> None:
+    """``_main`` spawns zero isolated child processes when no ``isolate=True``
+    actor is registered, and pre-warms + cleanly reaps the real process pool
+    when an ``isolate=True`` actor is present."""
+    import os
+
+    from taskq.worker._isolate import IsolatedProcessPool
+    from tests._isolate_actors import ComputeInput, ComputeOutput, compute_isolated
+
+    @actor
+    async def plain_actor(payload: ComputeInput) -> ComputeOutput:
+        return ComputeOutput(result=payload.value, pid=os.getpid(), label="plain")
+
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_HEALTH_ENABLED="false",
+        TASKQ_WATCHDOG_ENABLED="false",
+    )
+    observed_pools: list[IsolatedProcessPool | None] = []
+    observed_pids: list[int] = []
+
+    async def _shutdown_immediately(
+        deps: WorkerDeps,
+        _local_queue: Any,
+        shutdown_event: asyncio.Event,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> None:
+        observed_pools.append(deps.isolated_pool)
+        if deps.isolated_pool is not None:
+            for p in deps.isolated_pool.slot_pids().values():
+                if p is not None:
+                    observed_pids.append(p)
+            res = await deps.isolated_pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=25, label="boot").model_dump_json(),
+                result_max_bytes=deps.settings.result_max_bytes,
+                result_adapter=compute_isolated.result_adapter,
+            )
+            assert isinstance(res.typed_result, ComputeOutput)
+            assert res.typed_result.result == 50
+            assert res.typed_result.pid != os.getpid()
+        shutdown_event.set()
+
+    async with _isolated_main_harness(producer_loop_fn=_shutdown_immediately):
+        with structlog.testing.capture_logs() as plain_logs:
+            rc_plain = await _main(settings, actor_registry={plain_actor.name: plain_actor})
+        assert rc_plain == 0
+        assert observed_pools == [None]
+        assert not [
+            e for e in plain_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
+        ], "non-isolated worker at default 90s termination grace must not emit budget warning"
+
+        with structlog.testing.capture_logs() as iso_logs:
+            rc_iso = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
+        assert rc_iso == 0
+        assert len(observed_pools) == 2
+        assert observed_pools[1] is not None
+        assert observed_pools[1].closed is True
+        assert observed_pids, "expected pre-warmed child PID"
+        for pid in observed_pids:
+            assert _pid_is_gone(pid), f"child PID {pid} survived worker shutdown"
+        budget_warnings = [
+            e for e in iso_logs if e.get("event") == "shutdown-budget-exceeds-termination-grace"
+        ]
+        assert len(budget_warnings) == 1
+        assert budget_warnings[0]["has_isolated_actors"] is True
+        assert budget_warnings[0]["worst_case_seconds"] == 91.0
+        assert budget_warnings[0]["termination_grace_period"] == 90.0
+
+
+async def test_worker_bootstrap_watchdog_enabled_closes_isolated_pool_before_reap_and_watchdog_cancel() -> (
+    None
+):
+    """With ``TASKQ_WATCHDOG_ENABLED=true``, ``_main``'s teardown must close
+    ``deps.isolated_pool`` BEFORE ``await_tracked_actor_reap()`` and
+    ``shutdown_watchdog.cancel()``."""
+    from taskq.worker._isolate import IsolatedProcessPool
+    from taskq.worker._watchdog import ShutdownWatchdog
+    from tests._isolate_actors import compute_isolated
+
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_HEALTH_ENABLED="false",
+        TASKQ_WATCHDOG_ENABLED="true",
+        TASKQ_TERMINATION_GRACE_PERIOD="100.0",
+    )
+    events: list[str] = []
+    observed_pids: list[int] = []
+
+    orig_pool_close = IsolatedProcessPool.close
+    orig_watchdog_cancel = ShutdownWatchdog.cancel
+
+    async def _traced_pool_close(self: IsolatedProcessPool) -> None:
+        events.append("isolated_pool.close")
+        await orig_pool_close(self)
+
+    async def _traced_reap() -> bool:
+        events.append("await_tracked_actor_reap")
+        return True
+
+    async def _traced_watchdog_cancel(self: ShutdownWatchdog) -> None:
+        events.append("shutdown_watchdog.cancel")
+        await orig_watchdog_cancel(self)
+
+    async def _shutdown_with_stamp(
+        deps: WorkerDeps,
+        _local_queue: Any,
+        shutdown_event: asyncio.Event,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> None:
+        if deps.isolated_pool is not None:
+            for p in deps.isolated_pool.slot_pids().values():
+                if p is not None:
+                    observed_pids.append(p)
+        deps.shutdown_started_at = asyncio.get_running_loop().time()
+        shutdown_event.set()
+
+    async with _isolated_main_harness(
+        producer_loop_fn=_shutdown_with_stamp,
+        reap_fn=_traced_reap,
+    ):
+        with (
+            patch.object(IsolatedProcessPool, "close", _traced_pool_close),
+            patch.object(ShutdownWatchdog, "cancel", _traced_watchdog_cancel),
+        ):
+            rc = await _main(settings, actor_registry={compute_isolated.name: compute_isolated})
+
+    assert rc == 0
+    assert events[:3] == [
+        "isolated_pool.close",
+        "await_tracked_actor_reap",
+        "shutdown_watchdog.cancel",
+    ]
+    assert observed_pids
+    for pid in observed_pids:
+        assert _pid_is_gone(pid)
+
+
+async def test_worker_bootstrap_cancellation_during_isolated_pool_close_finishes_mandatory_tail() -> (
+    None
+):
+    """Cancelling ``_main`` while ``deps.isolated_pool.close()`` is awaiting
+    teardown must still finish closing the pool, reap tracked actors, disarm
+    watchdogs, and deregister the worker before re-raising ``CancelledError``."""
+    from taskq.worker._isolate import IsolatedProcessPool
+    from taskq.worker._watchdog import ShutdownWatchdog
+    from tests._isolate_actors import compute_isolated
+
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_HEALTH_ENABLED="false",
+        TASKQ_WATCHDOG_ENABLED="true",
+        TASKQ_TERMINATION_GRACE_PERIOD="100.0",
+    )
+    close_entered = asyncio.Event()
+    release_close = asyncio.Event()
+    events: list[str] = []
+    observed_pools: list[IsolatedProcessPool] = []
+    observed_pids: list[int] = []
+    deregister_calls = 0
+
+    orig_pool_close = IsolatedProcessPool.close
+    orig_watchdog_cancel = ShutdownWatchdog.cancel
+
+    async def _gated_pool_close(self: IsolatedProcessPool) -> None:
+        if not close_entered.is_set():
+            close_entered.set()
+            await release_close.wait()
+        events.append("isolated_pool.close")
+        await orig_pool_close(self)
+
+    async def _traced_reap() -> bool:
+        events.append("await_tracked_actor_reap")
+        return True
+
+    async def _traced_watchdog_cancel(self: ShutdownWatchdog) -> None:
+        events.append("shutdown_watchdog.cancel")
+        await orig_watchdog_cancel(self)
+
+    async def _traced_deregister(*_a: Any, **_kw: Any) -> bool:
+        nonlocal deregister_calls
+        deregister_calls += 1
+        events.append("deregister_worker")
+        return True
+
+    async def _shutdown_with_stamp(
+        deps: WorkerDeps,
+        _local_queue: Any,
+        shutdown_event: asyncio.Event,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> None:
+        if deps.isolated_pool is not None:
+            observed_pools.append(deps.isolated_pool)
+            for p in deps.isolated_pool.slot_pids().values():
+                if p is not None:
+                    observed_pids.append(p)
+        deps.shutdown_started_at = asyncio.get_running_loop().time()
+        shutdown_event.set()
+
+    async with _isolated_main_harness(
+        producer_loop_fn=_shutdown_with_stamp,
+        deregister_fn=_traced_deregister,
+        reap_fn=_traced_reap,
+    ):
+        with (
+            patch.object(IsolatedProcessPool, "close", _gated_pool_close),
+            patch.object(ShutdownWatchdog, "cancel", _traced_watchdog_cancel),
+        ):
+            main_task = asyncio.create_task(
+                _main(settings, actor_registry={compute_isolated.name: compute_isolated})
+            )
+            await asyncio.wait_for(close_entered.wait(), timeout=10.0)
+            main_task.cancel()
+            # Yield so cancellation hits _main while isolated_pool.close() is paused.
+            await asyncio.sleep(0)
+            release_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(main_task, timeout=10.0)
+
+    assert events[:4] == [
+        "isolated_pool.close",
+        "await_tracked_actor_reap",
+        "shutdown_watchdog.cancel",
+        "deregister_worker",
+    ]
+    assert deregister_calls == 1
+    assert observed_pools and observed_pools[0].closed is True
+    assert observed_pids
+    for pid in observed_pids:
+        assert _pid_is_gone(pid)
+    # Second close() after completed teardown is a safe idempotent no-op.
+    await observed_pools[0].close()
+    assert observed_pools[0].closed is True

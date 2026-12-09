@@ -87,6 +87,7 @@ from taskq.settings import WorkerSettings
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
 from taskq.worker._consumer import (
     _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
+    UnstartedReleaseOutcome,
     _acquire_for_actor_with_denial_retry,
     _interrupted_actor_hold,
     _release_unstarted_row,
@@ -1936,7 +1937,7 @@ async def _release_unstarted_claim_write(
     ) = None,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Hand a claimed-but-never-started row back, terminalising a cancel.
 
     The pre-dispatch release shared by every arm above that claims a row and
@@ -2005,7 +2006,7 @@ async def _release_unstarted_claim(
     workflow_cancel: bool = False,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Keep the complete release-and-cancel sequence owned through teardown.
 
     The row has no registry entry yet, so this release is its only writer,
@@ -2185,10 +2186,22 @@ async def _dispatch_flow_job(
                 snooze_for=timedelta(seconds=10),
                 metadata_update={"released_reason": "shutdown"},
                 workflow_cancel=True,
+                outcome="released",
             )
         finally:
             await shield_until_complete(_release_slot())
-        return "cancelled" if released == "cancelled" else "scheduled"
+        if released == "failed":
+            _consumer_log.warning(
+                "dispatch-flow-shutdown-release-deadline-exceeded",
+                job_id=str(job.id),
+                actor=job.actor,
+            )
+            return "failed"
+        if released == "cancelled":
+            return "cancelled"
+        if released == "scheduled":
+            return "scheduled"
+        return "noop"
 
     ctx: JobContext[BaseModel] = JobContext(
         job_id=job.id,
@@ -2897,15 +2910,12 @@ async def di_consumer_loop(
             # pick it up. The short delay keeps this worker from re-claiming
             # it in a hot loop.
             #
-            # Contract: an unregistered actor parks the job at the snooze
-            # cadence, budget-free, mark_snoozed's default 'snoozed'
-            # outcome refunds the claim's attempt increment, so a job whose
-            # actor is missing (through no fault of its own) never burns
-            # retry budget while it waits for a worker that can run it;
-            # the stranded-jobs detector surfaces it. This is not an
-            # actor-requested deferral semantically, but the snooze write
-            # is the closest bounded outcome, a delay, a release, and a
-            # released_reason marker in one transition.
+            # Contract: an unregistered actor parks the job budget-free using
+            # ``outcome="released"`` so ``mark_snoozed`` refunds the claim's
+            # attempt increment without incrementing ``snooze_count`` or
+            # ``rate_limit_blocked_count``, recording ``released_reason`` and
+            # the short backoff delay in one bounded transition; the
+            # stranded-jobs detector surfaces it.
             try:
                 release_outcome = await _release_unstarted_claim(
                     backend,
@@ -2915,6 +2925,7 @@ async def di_consumer_loop(
                     event_prefix="dispatch-actor-not-found",
                     snooze_for=timedelta(seconds=10),
                     metadata_update={"released_reason": "actor-not-found"},
+                    outcome="released",
                 )
             finally:
                 # This exit path bypasses the dispatch finally below: drop the

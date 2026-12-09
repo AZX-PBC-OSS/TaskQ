@@ -76,6 +76,8 @@ from taskq.worker.shutdown import ShutdownPhase
 if TYPE_CHECKING:
     import redis.asyncio as redis_async
 
+    from taskq.worker._isolate import IsolatedProcessPool
+
 __all__ = [
     "POOL_INFRA_EXCEPTIONS",
     "JobDmlWindow",
@@ -660,6 +662,11 @@ class WorkerDeps:
     repairs by applying the hook itself. Reload-safe: a credential reload
     rebuilds the pool through the same init-carrying factory, so the
     disposition survives the swap."""
+    isolated_pool: IsolatedProcessPool | None = None
+    """Pre-warmed per-slot process pool for ``@actor(isolate=True)`` sync actors.
+    Opened at worker boot only when the worker's actor registry contains at
+    least one ``isolate=True`` actor; ``None`` otherwise (zero child processes
+    spawned)."""
     redis_client_factory: RedisFactory | None = None
     """Resolved factory that rebuilds ``redis_client`` on
     :func:`reload_credentials`. ``None`` when the client is caller-owned or

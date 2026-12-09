@@ -189,7 +189,7 @@ __all__ = [
 #     loudly with TypeError on the call.
 #     mark_snoozed's `outcome` parameter is narrowed from AttemptOutcome
 #     to SnoozeOutcome ('snoozed' | 'reservation_denied' |
-#     'rate_limit_denied') and validated at the Python boundary: the
+#     'rate_limit_denied' | 'released') and validated at the Python boundary: the
 #     five execution outcomes key no arm in the statement, so a caller
 #     passing one left PG firing no arm (job stranded 'running', the
 #     call returning 'noop') while the in-memory twin silently
@@ -340,23 +340,23 @@ type AttemptOutcome = Literal[
     "rate_limit_denied",
 ]
 
-type SnoozeOutcome = Literal["snoozed", "reservation_denied", "rate_limit_denied"]
+type SnoozeOutcome = Literal["snoozed", "reservation_denied", "rate_limit_denied", "released"]
 """The outcomes :meth:`Backend.mark_snoozed`'s statement arms key on.
 
 Why narrower than :data:`AttemptOutcome`: the snooze statement's arms
-branch on exactly these three values (the snooze arm's refund/counter
-CASE, the denial-keyed counters, and the deadline arm's terminal exit ,
-a deferral's only way to fail, since a denial never spends budget and
-never terminalises on its own).  The five execution outcomes key no arm
-, a caller passing
-one on a running job left PG firing no arm at all (the row stranded
-``running`` until the lease sweep, the call returning ``"noop"``) while
-the in-memory twin silently rescheduled the job with no counter
-increment, so the two backends disagreed on the same input.  The
-parameter carries this alias at every layer (protocol, both terminals,
-the wrappers, ``FakeBackend``) and
-:func:`validate_snooze_outcome` rejects anything else at the Python
-boundary, PG cannot express a bind-value rejection inside the
+branch on exactly these four values: ``"snoozed"`` increments
+``snooze_count`` (actor-requested deferral), ``"reservation_denied"`` and
+``"rate_limit_denied"`` increment ``rate_limit_blocked_count`` (admission
+backpressure), and ``"released"`` refunds the claim's attempt increment and
+reschedules without touching either counter (unstarted infrastructure or
+process-pool capacity releases). The five execution outcomes key no arm:
+a caller passing one on a running job left PG firing no arm at all (the row
+stranded ``running`` until the lease sweep, the call returning ``"noop"``)
+while the in-memory twin silently rescheduled the job with no counter
+increment, so the two backends disagreed on the same input. The parameter
+carries this alias at every layer (protocol, both terminals, the wrappers,
+``FakeBackend``) and :func:`validate_snooze_outcome` rejects anything else at
+the Python boundary; PG cannot express a bind-value rejection inside the
 statement, so the boundary owns it.
 """
 
@@ -2747,9 +2747,12 @@ class Backend(Protocol):
         is a denial) plus OTEL.  ``max_attempts`` is never raised: the
         ceiling is a bound, not a counter.
 
-        *outcome* admits only the three deferral outcomes
-        (:data:`SnoozeOutcome`), the statement's arms key on exactly
-        those; an execution outcome has no arm (PG would leave the job
+        *outcome* admits only the four deferral/release outcomes
+        (:data:`SnoozeOutcome`): ``"snoozed"`` increments ``snooze_count``,
+        ``"reservation_denied"`` / ``"rate_limit_denied"`` increment
+        ``rate_limit_blocked_count``, and ``"released"`` leaves both counters
+        unchanged (for unstarted infrastructure or pool-capacity releases).
+        An execution outcome has no arm (PG would leave the job
         stranded ``running``) and raises ``ValueError`` at the boundary
         on both backends instead.  *delay* is floored at
         :data:`taskq.constants.MIN_DEFERRAL_INTERVAL`: a non-consuming

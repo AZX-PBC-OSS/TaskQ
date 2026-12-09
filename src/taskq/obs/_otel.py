@@ -77,6 +77,7 @@ __all__ = [
     "INSTRUMENTATION_NAME",
     "BudgetedDispatchStage",
     "ConsumedOutcome",
+    "IsolateRecycleReason",
     "QueueClaimTranche",
     "ScheduleBulkDrainOperation",
     "SseListenDegradationReason",
@@ -85,6 +86,7 @@ __all__ = [
     "StrandedReason",
     "TimeoutKind",
     "clear_disabled_schedules_count",
+    "clear_isolate_pool_source",
     "clear_run_reservations_cache",
     "disabled_schedules_count",
     "failure_disabled_schedules_count",
@@ -111,6 +113,9 @@ __all__ = [
     "record_error_reporter_failure",
     "record_expired_archive_jobs",
     "record_heartbeat_miss",
+    "record_isolate_process_crash",
+    "record_isolate_process_recycle",
+    "record_isolate_slot_wait",
     "record_job_abandoned",
     "record_leader_lease_expires_in_seconds",
     "record_lease_renewal_skipped",
@@ -143,6 +148,7 @@ __all__ = [
     "record_workflow_deps_resolved",
     "record_workflow_deps_torn_down",
     "safe_start_span",
+    "set_isolate_pool_source",
     "set_otel_enabled",
     "set_worker_queue_capacity_source",
     "update_cancel_pending_cache",
@@ -5086,3 +5092,147 @@ _wf_progress_gauge = get_meter().create_observable_gauge(
     unit="1",
     callbacks=[_observe_wf_progress],
 )
+
+
+# ── Process-isolated sync-actor pool ──────────────────────────────────
+
+type IsolateRecycleReason = Literal["max_tasks", "max_memory"]
+"""Closed reason vocabulary for ``taskq.isolate.process_recycles_total``."""
+
+_ISOLATE_CRASH_SIGNALS: frozenset[str] = frozenset(
+    {
+        "SIGKILL",
+        "SIGSEGV",
+        "SIGABRT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGTERM",
+        "SIGILL",
+        "exit_nonzero",
+        "protocol_error",
+        "other",
+    }
+)
+
+
+class _IsolatePoolSlotsSource(Protocol):
+    """Structural contract for reporting isolated pool slot counts by state."""
+
+    def slot_state_counts(self) -> Mapping[str, int]: ...
+
+
+_isolate_pool_source: _IsolatePoolSlotsSource | None = None
+
+
+def set_isolate_pool_source(source: _IsolatePoolSlotsSource | None) -> None:
+    """Point ``taskq.isolate.pool_slots`` at the active isolated process pool."""
+    global _isolate_pool_source
+    _isolate_pool_source = source
+
+
+def clear_isolate_pool_source(source: _IsolatePoolSlotsSource) -> None:
+    """Clear ``taskq.isolate.pool_slots`` if it still points at *source*."""
+    global _isolate_pool_source
+    if _isolate_pool_source is source:
+        _isolate_pool_source = None
+
+
+def _observe_isolate_pool_slots(options: CallbackOptions) -> Iterable[Observation]:
+    source = _isolate_pool_source
+    if source is None:
+        return
+    try:
+        counts = source.slot_state_counts()
+    except Exception:
+        return
+    for state, count in counts.items():
+        yield Observation(count, {"state": state})
+
+
+_isolate_pool_slots_gauge = get_meter().create_observable_gauge(
+    name="taskq.isolate.pool_slots",
+    description=(
+        "Current slot counts in the isolated sync-actor process pool, "
+        "labeled by low-cardinality state (idle, busy, starting, recycling, respawning)."
+    ),
+    unit="{slot}",
+    callbacks=[_observe_isolate_pool_slots],
+)
+
+_isolate_slot_wait_seconds = get_meter().create_histogram(
+    name="taskq.isolate.slot_wait_seconds",
+    description=(
+        "Seconds a consumer waited to acquire an idle process slot from the "
+        "isolated sync-actor pool."
+    ),
+    unit="s",
+    explicit_bucket_boundaries_advisory=(
+        0.0005,
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+    ),
+)
+
+_isolate_process_recycles_total = get_meter().create_counter(
+    name="taskq.isolate.process_recycles_total",
+    description=(
+        "Isolated sync-actor child processes recycled after task completion, "
+        "labeled by reason ('max_tasks' | 'max_memory')."
+    ),
+    unit="1",
+)
+
+_isolate_process_crashes_total = get_meter().create_counter(
+    name="taskq.isolate.process_crashes_total",
+    description=(
+        "Isolated sync-actor child process crashes or protocol violations, "
+        "labeled by normalized signal/failure class."
+    ),
+    unit="1",
+)
+
+
+def record_isolate_slot_wait(elapsed_seconds: float) -> None:
+    """Record how long a dispatch waited for an idle isolated worker slot."""
+    if not _otel_enabled:
+        return
+    try:
+        _isolate_slot_wait_seconds.record(max(0.0, elapsed_seconds))
+    except Exception:
+        _log.warning("otel-metric-record-failed", instrument_name="taskq.isolate.slot_wait_seconds")
+
+
+def record_isolate_process_recycle(*, reason: IsolateRecycleReason) -> None:
+    """Count one isolated child process recycle by bounded reason."""
+    if not _otel_enabled:
+        return
+    try:
+        _isolate_process_recycles_total.add(1, {"reason": reason})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.isolate.process_recycles_total"
+        )
+
+
+def record_isolate_process_crash(*, signal: str) -> None:
+    """Count one isolated child process crash by bounded signal/failure class."""
+    if not _otel_enabled:
+        return
+    label = signal if signal in _ISOLATE_CRASH_SIGNALS else "other"
+    try:
+        _isolate_process_crashes_total.add(1, {"signal": label})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.isolate.process_crashes_total"
+        )

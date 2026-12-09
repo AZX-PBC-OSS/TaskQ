@@ -9,7 +9,7 @@ and without a deps↔shutdown module cycle.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CLOSE_TIMEOUT_SECS",
+    "DEFAULT_ISOLATE_KILL_GRACE_SECS",
+    "ISOLATE_CLOSE_HEADROOM_SECS",
     "PUBLISH_DRAIN_TIMEOUT_SECS",
     "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
     "CloseEventFamily",
@@ -29,6 +31,8 @@ __all__ = [
     "close_pool_bounded",
     "close_provider_bounded",
     "close_redis_bounded",
+    "isolated_pool_close_timeout",
+    "registry_has_isolated_actors",
     "worst_case_teardown_tail",
 ]
 
@@ -96,39 +100,77 @@ RATE_LIMIT_CLEANUP_TIMEOUT_SECS: float = CLOSE_TIMEOUT_SECS
 # the worker down (worker/_bootstrap.py's _guarded sets shutdown_event
 # with no orchestrator), the early leader close never ran, so the exit
 # stack's leader guard closes a TaskQ-owned leader conn sequentially
-# too: 9 closes ≈ 47s on that path, not the 42s modelled here. The
-# startup warning's number understates the crash path by one close.
+# too: 9 closes + publish drain ≈ 47s on that path (51s with isolated
+# actors at the default 2s kill grace), not the 42s base modelled here.
+# The startup warning's number understates the crash path by one close.
 _SEQUENTIAL_BOUNDED_CLOSES: int = 8
 
 # Bound on the trailing progress-publish drain (asyncio.wait timeout in the
 # worker's teardown callback). Additive on top of the closes above.
 PUBLISH_DRAIN_TIMEOUT_SECS: float = 2.0
 
+# Default kill grace and headroom for closing the isolated sync-actor process
+# pool concurrently before disarming the shutdown watchdog. The pool close
+# establishes a single monotonic deadline of max(0.0, kill_grace) +
+# ISOLATE_CLOSE_HEADROOM_SECS covering background respawn cancellation, the
+# full configured SIGTERM-to-SIGKILL grace window, and bounded concurrent
+# fallback reap + pipe/drain-task cleanup.
+DEFAULT_ISOLATE_KILL_GRACE_SECS: float = 2.0
+ISOLATE_CLOSE_HEADROOM_SECS: float = 2.0
 
-def worst_case_teardown_tail(close_timeout: float = CLOSE_TIMEOUT_SECS) -> float:
+
+def registry_has_isolated_actors(registry: Mapping[str, object] | None) -> bool:
+    """Return ``True`` when any registered actor declares ``isolate=True``."""
+    if not registry:
+        return False
+    return any(getattr(ref, "isolate", False) is True for ref in registry.values())
+
+
+def isolated_pool_close_timeout(
+    kill_grace: float = DEFAULT_ISOLATE_KILL_GRACE_SECS,
+) -> float:
+    """Single wall-clock envelope for closing the isolated process pool concurrently."""
+    return max(0.0, kill_grace) + ISOLATE_CLOSE_HEADROOM_SECS
+
+
+def worst_case_teardown_tail(
+    close_timeout: float = CLOSE_TIMEOUT_SECS,
+    *,
+    has_isolated_actors: bool = False,
+    isolate_kill_grace: float = DEFAULT_ISOLATE_KILL_GRACE_SECS,
+) -> float:
     """Modelled worst-case teardown tail, in seconds, against a dead backend.
 
     This tail is strictly ADDITIVE on top of the shutdown phase graces
     (``cancellation_grace_period`` + ``cleanup_grace_period``): the phases
     run inside the worker's ``open_worker_deps`` context, and this tail is
-    the exit-stack unwind that happens after they finish. A deployment
-    whose pod grace is sized only from ``termination_grace_period`` is
-    therefore under-provisioned by this amount, and gets SIGKILLed
+    the exit-stack unwind (plus the isolated-pool concurrent teardown when
+    ``has_isolated_actors=True``) that happens after they finish. A
+    deployment whose pod grace is sized only from ``termination_grace_period``
+    is therefore under-provisioned by this amount, and gets SIGKILLed
     mid-unwind -- truncating in-flight terminal writes so those jobs are
     recovered later by crash reclaim instead of finalizing cleanly.
 
-    Only reachable against a genuinely dead or hung Postgres/Redis; every
-    close returns promptly in the normal case. Counts the conditional
-    per-slot pool: the worst case is a worker that has one.
+    Only reachable against a genuinely dead or hung Postgres/Redis (or
+    isolated child processes that ignore SIGTERM until SIGKILL); every close
+    returns promptly in the normal case. Counts the conditional per-slot
+    pool; ``has_isolated_actors`` is declaration-dependent (like workflow
+    deps bindings), so base workers stay at 42s (87s total) while workers
+    hosting ``@actor(isolate=True)`` add
+    :func:`isolated_pool_close_timeout` (+4s at the default 2s kill grace ->
+    46s tail, 91s total).
 
     Sibling-crash caveat: on the path where a sibling crash (not an
     orchestrated shutdown) tears the worker down, the orchestrator's
     early leader-conn close never ran and the exit stack's leader guard
     closes a TaskQ-owned leader conn sequentially as well, nine
-    bounded closes, ~47s at the default bound, understated by the 42s
-    modelled here.
+    bounded closes, ~47s base (~51s with isolated actors at default grace),
+    understated by one close in the modelled total.
     """
-    return _SEQUENTIAL_BOUNDED_CLOSES * close_timeout + PUBLISH_DRAIN_TIMEOUT_SECS
+    base = _SEQUENTIAL_BOUNDED_CLOSES * close_timeout + PUBLISH_DRAIN_TIMEOUT_SECS
+    if has_isolated_actors:
+        return base + isolated_pool_close_timeout(isolate_kill_grace)
+    return base
 
 
 #: How long the terminate path waits for asyncpg's cancelled maintenance task.

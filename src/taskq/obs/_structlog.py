@@ -414,6 +414,11 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         # is intentionally left unclassified (fail-open) so multi-hour builds
         # still leave a start record under ``warning`` and ``off``.
         "migration-concurrent-index-completed",
+        # Isolated sync-actor pool lifecycle.
+        "isolated-pool-opened",
+        "isolated-pool-closed",
+        "isolated-worker-recycling",
+        "workgroup-isolated-pool-sizing",
     }
 )
 
@@ -529,6 +534,27 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "migration-concurrently-downgraded",
         "migration-concurrent-index-failed",
         "migrate-status-invalid-index-check-failed",
+        # Isolated sync-actor pool anomalies.
+        "isolated-worker-crashed",
+        "isolate-slot-killed",
+        "isolated-worker-spawn-failed",
+        "isolated-worker-respawn-failed",
+        "isolated-worker-recycle-respawn-failed",
+        "isolated-slot-acquire-timeout",
+        "isolate-pool-unavailable-release",
+        "isolate-pool-unavailable-release-failed",
+        "isolate-pool-unavailable-release-noop",
+        "isolate-pool-unavailable-released",
+        "isolate-pool-saturated-release",
+        "isolate-pool-saturated-release-failed",
+        "isolate-pool-saturated-release-noop",
+        "isolate-pool-saturated-released",
+        "isolated-pool-close-failed",
+        "isolated-pool-slot-close-failed",
+        "isolated-pool-close-degraded",
+        "isolated-pool-close-timeout-force-killing",
+        "isolated-stream-drain-failed",
+        "dispatch-flow-shutdown-release-deadline-exceeded",
     }
 )
 

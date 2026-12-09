@@ -54,7 +54,7 @@ _LOCK_LEASE = timedelta(seconds=60)
 _ILLEGAL_OUTCOMES = ("succeeded", "failed", "cancelled", "crashed", "scheduled")
 
 #: The legal set, mirrored from the alias for the message assertion.
-_LEGAL_OUTCOMES = ("snoozed", "reservation_denied", "rate_limit_denied")
+_LEGAL_OUTCOMES = ("snoozed", "reservation_denied", "rate_limit_denied", "released")
 
 
 async def _running_job(backend: Backend) -> tuple[JobId, UUID]:
@@ -112,6 +112,57 @@ async def test_mark_snoozed_rejects_execution_outcome_loudly(
     assert row is not None
     assert row.status == "running", "the guard must fire before any state is touched"
     assert row.locked_by_worker == worker_id
+
+
+async def test_mark_snoozed_outcome_released_refunds_attempt_and_merges_metadata(
+    backend_pair: Backend,
+) -> None:
+    """``outcome="released"`` refunds the claim's attempt increment, merges
+    ``metadata_update`` without clobbering existing keys, leaves both
+    ``snooze_count`` and ``rate_limit_blocked_count`` unchanged, and returns
+    ``"scheduled"`` identically on ``PostgresBackend`` and ``InMemoryBackend``.
+    """
+    job_id = new_job_id()
+    await backend_pair.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="actor_a",
+            queue="default",
+            payload={},
+            max_attempts=10,
+            retry_kind="transient",
+            scheduled_at=_START,
+            metadata={"existing_key": "keep"},
+        )
+    )
+    worker_id = new_uuid()
+    dispatched = await backend_pair.dispatch_batch(worker_id, ["default"], 1, _LOCK_LEASE)
+    assert [row.id for row in dispatched] == [job_id]
+    claimed = dispatched[0]
+    assert claimed.attempt == 1
+    assert claimed.snooze_count == 0
+    assert claimed.rate_limit_blocked_count == 0
+
+    result = await backend_pair.mark_snoozed(
+        job_id,
+        worker_id,
+        timedelta(seconds=5),
+        metadata_update={"released_reason": "isolate-pool-saturated"},
+        outcome="released",
+        attempt=claimed.attempt,
+        claim_epoch=claimed.claim_epoch,
+    )
+    assert result == "scheduled"
+
+    after = await backend_pair.get(job_id)
+    assert after is not None
+    assert after.status == "scheduled"
+    assert after.attempt == 0
+    assert after.snooze_count == 0
+    assert after.rate_limit_blocked_count == 0
+    assert after.locked_by_worker is None
+    assert after.metadata.get("existing_key") == "keep"
+    assert after.metadata.get("released_reason") == "isolate-pool-saturated"
 
 
 # ── the delay floor: the PG side of the twin's pin ──────────────────────

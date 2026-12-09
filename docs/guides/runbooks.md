@@ -1107,7 +1107,7 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
 **How to remediate.**
 
 1. `blocking_call`: move the blocking call off the event loop (`asyncio.to_thread` / `run_in_executor`) or make the actor async.
-2. `gil_held`: the actor holds the GIL in a long synchronous computation: chunk it or move it off the loop.
+2. `gil_held`: the actor holds the GIL in a long synchronous computation: use `@actor(isolate=True)` for process-isolated execution, chunk it, or move it off the loop.
 3. Confirm recovery: the per-actor rate of `taskq_worker_loop_stall_attributions_total` flattens, and the worker's Stall hotspots column in `/admin/workers` stops growing.
 
 ---

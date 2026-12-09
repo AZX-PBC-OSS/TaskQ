@@ -324,19 +324,20 @@ class JobContext[P: BaseModel]:
         object.__setattr__(self, "_cancel_origin", origin)
 
     def _set_sync_actor_task(self, task: asyncio.Task[object]) -> None:
-        """Record the sync actor's executor-thread task. Called by the
-        dispatch layer when a sync actor's body starts, never by actor code.
+        """Record the sync actor's exit-tracking handle (executor-thread task or
+        isolated kill-and-reap task). Called by the dispatch layer when a sync
+        actor's body starts or enters isolated kill-and-reap, never by actor code.
 
-        A shutdown's ``task.cancel()`` cancels the *await* on the thread,
-        never the thread itself, so the consumer's shutdown arm needs this
-        handle to tell "the await was cancelled" (always true for a sync
-        actor; the thread is unreachable from the loop) from "the actor
-        body exited" (true only once the thread finished): it parks on the
-        handle, bounded by the remaining termination budget, before
-        releasing the row, and holds the release back when the body never
-        exits. ``object.__setattr__`` because the dataclass is
-        frozen; the handle is dispatch state that arrives after
-        construction, exactly as the origin stamp does.
+        For an in-process sync actor, a shutdown's ``task.cancel()`` cancels the
+        *await* on the thread, never the thread itself; for an ``@actor(isolate=True)``
+        sync actor, cancellation starts a bounded kill-and-reap task for the
+        offending child process group. The consumer's shutdown arm parks on this
+        handle, bounded by the remaining termination budget, before releasing the
+        row so the row is not re-claimed while the underlying thread or child
+        process is still running, and holds the release back when it has not
+        exited in time. ``object.__setattr__`` because the dataclass is frozen;
+        the handle is dispatch state that arrives after construction, exactly as
+        the origin stamp does.
         """
         object.__setattr__(self, "_sync_actor_task", task)
 

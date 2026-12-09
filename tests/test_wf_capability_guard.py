@@ -656,6 +656,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.52_04:pre",
             "01.00.52_05:pre",
             "01.00.52_05:post",
+            "01.00.53_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

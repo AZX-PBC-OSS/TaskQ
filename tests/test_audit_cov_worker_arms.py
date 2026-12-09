@@ -408,7 +408,7 @@ async def test_shutdown_release_infra_failure_disowns_and_noop_skips_publish(
         _consume_with_shutdown_seam(backend, deps, job),
         timeout=10,
     )
-    assert outcome == "scheduled"
+    assert outcome == "noop"
     release_logs = [e for e in structlog_capture if e["event"].startswith("shutdown-release")]
     if expect_disown:
         assert job.id in deps.disowned_jobs

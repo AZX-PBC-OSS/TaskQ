@@ -56,8 +56,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
 import asyncpg
@@ -1645,7 +1645,7 @@ async def test_shutdown_release_failure_carries_its_cause() -> None:
             disowned_jobs=disowned,
         )
 
-    assert outcome == "scheduled"
+    assert outcome == "noop"
     assert job.id in disowned
     record = next(r for r in logs if r.get("event") == "shutdown-release-failed")
     assert record.get("kind") == "shutdown_release_failed"
@@ -1834,3 +1834,379 @@ async def test_failed_snooze_release_publishes_terminal_failed_at_consumed_seq()
     assert published, f"the terminal snooze published nothing: {redis.published!r}"
     assert published[0]["terminal"] is True
     assert published[0]["seq"] == job.progress_seq + 1
+
+
+async def test_shutdown_unstarted_release_honours_deadline_arm_and_signals() -> None:
+    """When the take-to-register shutdown release crosses ``schedule_to_close``,
+    the consumer reports ``"failed"`` and fires terminal hooks."""
+    from taskq.backend._protocol import JobRow
+
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    now = SystemClock().now()
+    job = JobRow(
+        id=new_job_id(),
+        actor="unstarted_deadline_actor",
+        queue="default",
+        status="running",
+        payload={"sleep": 1.0},
+        payload_schema_ver=1,
+        priority=0,
+        attempt=1,
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=now,
+        created_at=now,
+        started_at=now,
+        schedule_to_close=now + timedelta(seconds=1),
+        locked_by_worker=worker_id,
+        claim_epoch=1,
+    )
+    backend._jobs[job.id] = job
+    deps = _stub_deps(_orchestrator_settings())
+    deps.shutdown_started_at = 100.0
+
+    exhausted: list[tuple[JobRow, BaseException]] = []
+
+    async def _never_runs(_job: JobRow, _ctx: Any) -> object:
+        raise AssertionError("body must not start during shutdown")
+
+    outcome = await consume_one_job(
+        backend,
+        job,
+        worker_id,
+        deps=deps,
+        run_actor=_never_runs,
+        actor_config=replace(
+            default_actor_config(),
+            on_retry_exhausted=lambda r, e: exhausted.append((r, e)),
+        ),
+        payload_type=_SlowPayload,
+        clock=SystemClock(),
+    )
+
+    row = await backend.get(job.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert outcome == "failed"
+    assert len(exhausted) == 1
+
+
+@pytest.mark.parametrize("mode", ["write_failed", "fenced_noop"])
+async def test_shutdown_unstarted_release_returns_noop_on_write_failure_and_fence_miss(
+    mode: Literal["write_failed", "fenced_noop"],
+) -> None:
+    """When the take-to-register shutdown release fails its DB write (``None``)
+    or is fenced out (``"noop"``), ``_release_shutdown_unstarted`` returns
+    ``"noop"`` rather than falsely reporting ``"scheduled"``."""
+    from taskq.backend._protocol import JobRow
+
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    job = replace(
+        _running_unstarted_job(actor="unstarted_release_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+    )
+    backend._jobs[job.id] = job
+    deps = _stub_deps(_orchestrator_settings())
+    deps.shutdown_started_at = 100.0
+
+    async def _never_runs(_job: JobRow, _ctx: Any) -> object:
+        raise AssertionError("body must not start during shutdown")
+
+    if mode == "write_failed":
+        with patch.object(backend, "mark_snoozed", side_effect=OSError("db unreachable")):
+            outcome = await consume_one_job(
+                backend,
+                job,
+                worker_id,
+                deps=deps,
+                run_actor=_never_runs,
+                actor_config=default_actor_config(),
+                payload_type=_SlowPayload,
+                clock=SystemClock(),
+            )
+        assert outcome == "noop"
+        assert job.id in deps.disowned_jobs
+    else:
+        with (
+            patch.object(backend, "mark_snoozed", return_value="noop"),
+            patch.object(backend, "mark_cancelled", return_value=False),
+        ):
+            outcome = await consume_one_job(
+                backend,
+                job,
+                worker_id,
+                deps=deps,
+                run_actor=_never_runs,
+                actor_config=default_actor_config(),
+                payload_type=_SlowPayload,
+                clock=SystemClock(),
+            )
+        assert outcome == "noop"
+        assert job.id not in deps.disowned_jobs
+
+
+async def test_shutdown_unstarted_and_actor_not_found_releases_refund_without_snooze_counts() -> (
+    None
+):
+    """Both take-to-register shutdown release and ``dispatch-actor-not-found``
+    release pass ``outcome="released"`` so the claim's attempt increment is
+    refunded while ``snooze_count`` and ``rate_limit_blocked_count`` stay 0."""
+    from taskq._di import ProviderRegistry, Scope
+    from taskq.backend._protocol import JobRow
+    from taskq.backend.clock import Clock
+    from taskq.client._enqueuer import SubJobEnqueuer
+    from taskq.worker.run import di_consumer_loop
+    from tests._di_scopes import BootstrappedScopes
+
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+
+    # 1. Take-to-register shutdown release via _release_shutdown_unstarted.
+    shutdown_job = replace(
+        _running_unstarted_job(actor="shutdown_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+    )
+    backend._jobs[shutdown_job.id] = shutdown_job
+    shutdown_outcome = await _release_shutdown_unstarted(
+        backend,
+        shutdown_job,
+        worker_id,
+        log=get_logger("taskq.test"),
+        redis_client=None,
+        settings=None,
+        progress_buffers=None,
+        disowned_jobs=set(),
+    )
+    assert shutdown_outcome == "scheduled"
+    shutdown_row = await backend.get(shutdown_job.id)
+    assert shutdown_row is not None
+    assert shutdown_row.status == "scheduled"
+    assert shutdown_row.attempt == 0
+    assert shutdown_row.snooze_count == 0
+    assert shutdown_row.rate_limit_blocked_count == 0
+    assert shutdown_row.metadata.get("released_reason") == "shutdown"
+
+    # 2. dispatch-actor-not-found release through the real di_consumer_loop.
+    missing_job = replace(
+        _running_unstarted_job(actor="unregistered_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+    )
+    backend._jobs[missing_job.id] = missing_job
+    settings = _orchestrator_settings()
+    deps = _stub_deps(settings)
+    registry = ProviderRegistry()
+    registry.register_value(WorkerSettings, Scope.PROCESS, settings)
+    registry.register_value(Clock, Scope.PROCESS, SystemClock())
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    await local_queue.put(missing_job)
+    shutdown_event = asyncio.Event()
+    slot_freed = asyncio.Event()
+
+    async with BootstrappedScopes(registry, settings=settings) as scopes:
+        loop_task = asyncio.create_task(
+            di_consumer_loop(
+                deps,  # type: ignore[arg-type]  # Why: test stub supplies every WorkerDeps attribute the actor-not-found release branch reads.
+                local_queue,
+                shutdown_event,
+                backend=backend,
+                worker_id=worker_id,
+                registry=registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_registry={},
+                enqueuer=SubJobEnqueuer(
+                    loop_scope_resolved=None,
+                    worker_pool=None,
+                    backend=backend,
+                ),
+                slot_freed_event=slot_freed,
+            )
+        )
+        try:
+            await asyncio.wait_for(slot_freed.wait(), timeout=2.0)
+        finally:
+            shutdown_event.set()
+            await asyncio.wait_for(loop_task, timeout=2.0)
+
+    missing_row = await backend.get(missing_job.id)
+    assert missing_row is not None
+    assert missing_row.status == "scheduled"
+    assert missing_row.attempt == 0
+    assert missing_row.snooze_count == 0
+    assert missing_row.rate_limit_blocked_count == 0
+    assert missing_row.metadata.get("released_reason") == "actor-not-found"
+
+
+@pytest.mark.parametrize(
+    ("release_result", "expected_outcome", "expect_deadline_log"),
+    [
+        ("scheduled", "scheduled", False),
+        ("cancelled", "cancelled", False),
+        ("failed", "failed", True),
+        ("noop", "noop", False),
+        (None, "noop", False),
+    ],
+    ids=["scheduled", "cancelled", "failed", "noop", "write_failed_none"],
+)
+async def test_dispatch_flow_job_shutdown_release_preserves_every_outcome_arm(
+    release_result: Literal["scheduled", "failed", "cancelled", "noop"] | None,
+    expected_outcome: str,
+    expect_deadline_log: bool,
+) -> None:
+    """``_dispatch_flow_job``'s take-to-register shutdown arm maps all four
+    release outcomes accurately: ``"failed"`` logs
+    ``dispatch-flow-shutdown-release-deadline-exceeded`` and returns
+    ``"failed"``, ``"scheduled"`` and ``"cancelled"`` pass through, and
+    ``"noop"`` / ``None`` return ``"noop"`` instead of collapsing to
+    ``"scheduled"``."""
+    from types import SimpleNamespace
+
+    from taskq.worker import run as worker_run
+
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    job = replace(
+        _running_unstarted_job(actor="wf_step_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+        metadata={"flow_id": str(new_uuid())},
+    )
+    deps = _stub_deps(_orchestrator_settings())
+    deps.shutdown_started_at = 100.0
+
+    async def _never_exec(**_kwargs: Any) -> Any:
+        raise AssertionError("workflow body must not start during shutdown")
+
+    with (
+        patch.object(worker_run, "_release_unstarted_claim", return_value=release_result),
+        structlog.testing.capture_logs() as logs,
+    ):
+        outcome = await worker_run._dispatch_flow_job(
+            deps=deps,  # type: ignore[arg-type]
+            backend=backend,
+            job=job,
+            worker_id=worker_id,
+            enqueuer=SimpleNamespace(),  # type: ignore[arg-type]
+            flow_seam=SimpleNamespace(execute_flow_job=_never_exec),  # type: ignore[arg-type]
+        )
+
+    assert outcome == expected_outcome
+    deadline_logs = [
+        e for e in logs if e.get("event") == "dispatch-flow-shutdown-release-deadline-exceeded"
+    ]
+    if expect_deadline_log:
+        assert len(deadline_logs) == 1
+        assert deadline_logs[0]["job_id"] == str(job.id)
+        assert deadline_logs[0]["actor"] == job.actor
+    else:
+        assert deadline_logs == []
+
+
+async def test_di_consumer_loop_counts_drain_failure_when_flow_shutdown_release_hits_deadline() -> (
+    None
+):
+    """When a workflow job claimed before shutdown hits ``schedule_to_close``
+    during ``_dispatch_flow_job``'s release, ``di_consumer_loop`` receives
+    ``"failed"`` and increments ``deps.drain_failures``."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from taskq._di import ProviderRegistry, Scope
+    from taskq.backend._protocol import JobRow
+    from taskq.backend.clock import Clock
+    from taskq.client._enqueuer import SubJobEnqueuer
+    from taskq.worker import run as worker_run
+    from taskq.worker.run import di_consumer_loop
+    from tests._di_scopes import BootstrappedScopes
+
+    now = datetime.now(tz=UTC)
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+    flow_job = replace(
+        _running_unstarted_job(actor="wf_deadline_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+        schedule_to_close=now + timedelta(seconds=1),
+        metadata={"flow_id": str(new_uuid())},
+    )
+    backend._jobs[flow_job.id] = flow_job
+
+    settings = _orchestrator_settings()
+    deps = _stub_deps(settings)
+    deps.shutdown_started_at = 100.0
+    registry = ProviderRegistry()
+    registry.register_value(WorkerSettings, Scope.PROCESS, settings)
+    registry.register_value(Clock, Scope.PROCESS, SystemClock())
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    await local_queue.put(flow_job)
+    shutdown_event = asyncio.Event()
+    slot_freed = asyncio.Event()
+
+    async def _admitted_gate(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(
+            conflict=None,
+            denied=None,
+            dependency_failure=None,
+            acquired=[],
+            registry=None,
+            header=None,
+        )
+
+    class _FakeFlowSeam:
+        class WorkflowRootMissingError(Exception):
+            pass
+
+        class WorkflowBodyUnresolvableError(Exception):
+            pass
+
+        @staticmethod
+        def is_workflow_job(_job: JobRow) -> bool:
+            return True
+
+        @staticmethod
+        async def execute_flow_job(**_kwargs: Any) -> Any:
+            raise AssertionError("workflow body must not run during shutdown")
+
+    async with BootstrappedScopes(registry, settings=settings) as scopes:
+        with (
+            patch.object(worker_run, "workflow_execution_seam", return_value=_FakeFlowSeam),
+            patch.object(worker_run, "_flow_rate_limit_gate", side_effect=_admitted_gate),
+            structlog.testing.capture_logs() as logs,
+        ):
+            loop_task = asyncio.create_task(
+                di_consumer_loop(
+                    deps,  # type: ignore[arg-type]
+                    local_queue,
+                    shutdown_event,
+                    backend=backend,
+                    worker_id=worker_id,
+                    registry=registry,
+                    process_scope=scopes.process_scope,
+                    thread_scope=scopes.thread_scope,
+                    loop_scope=scopes.loop_scope,
+                    actor_registry={},
+                    enqueuer=SubJobEnqueuer(
+                        loop_scope_resolved=None,
+                        worker_pool=None,
+                        backend=backend,
+                    ),
+                    slot_freed_event=slot_freed,
+                )
+            )
+            try:
+                await asyncio.wait_for(slot_freed.wait(), timeout=2.0)
+            finally:
+                shutdown_event.set()
+                await asyncio.wait_for(loop_task, timeout=2.0)
+
+    row = await backend.get(flow_job.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert deps.drain_failures == 1
+    assert any(e.get("event") == "dispatch-flow-shutdown-release-deadline-exceeded" for e in logs)

@@ -23,6 +23,7 @@ import random
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, NamedTuple, Protocol, Self, get_args
 from uuid import UUID
@@ -47,6 +48,10 @@ from taskq.constants import (
     check_max_attempts_domain,
 )
 from taskq.exceptions import (
+    IsolatedActorError,
+    IsolatedPayloadTooLargeError,
+    IsolatedProcessCrashedError,
+    IsolatedResultValidationError,
     PayloadValidationError,
     RateLimitCostError,
     ReservationUnavailable,
@@ -57,6 +62,7 @@ from taskq.exceptions import (
 from taskq.obs._redact_exc import safe_repr
 
 __all__ = [
+    "BUILTIN_NON_RETRYABLE_EXCEPTIONS",
     "MAX_ATTEMPTS_SMALLINT_CEILING",
     "MAX_ENQUEUABLE_MAX_ATTEMPTS",
     "ActorConfigLike",
@@ -85,6 +91,22 @@ __all__ = [
     "safe_mark_failed_or_retry",
     "time_budget_as_interval",
 ]
+
+
+#: Built-in exception classes that are always classified non-retryable and
+#: bypass custom ``retry_classifier`` hooks across both in-process and
+#: process-isolated execution. Single source of truth shared by
+#: :meth:`RetryClassifier.classify`, :func:`decide_after_failure`, and
+#: :mod:`taskq.worker._isolate_child`.
+BUILTIN_NON_RETRYABLE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
+    PayloadValidationError,
+    ValidationError,
+    ResultTooLarge,
+    UnencodableValue,
+    IsolatedPayloadTooLargeError,
+    IsolatedResultValidationError,
+    RateLimitCostError,
+)
 
 
 class RetryPolicy(BaseModel):
@@ -572,11 +594,12 @@ def _override_shape_error(override: object) -> str | None:
     construction can never fail here (the model's own validators enforce
     both fields), so the check only ever rejects the bypass cases:
 
-    * a ``delay`` that is not a ``timedelta``/``None`` would raise
-      (``AttributeError``/``TypeError``) inside
-      :meth:`RetryClassifier._retry_decision`'s ceiling arithmetic —
-      an escape from the hook-isolation boundary, whose contract is that
-      a broken hook is logged and skipped, never propagated;
+    * a ``delay`` that is not a ``timedelta``/``None`` — or is a negative
+      ``timedelta`` — would raise inside
+      :meth:`RetryClassifier._retry_decision`'s ceiling arithmetic or violate
+      the isolated IPC non-negative delay contract — an escape from the
+      hook-isolation boundary, whose contract is that a broken hook is logged
+      and skipped, never propagated;
     * a ``kind`` outside the :data:`RetryKind` vocabulary would fall
       through the decision ladder's kind comparisons into its final
       branch — silently governed as ``indefinite``, the haunt class —
@@ -589,8 +612,11 @@ def _override_shape_error(override: object) -> str | None:
     if not isinstance(override, RetryOverride):
         return f"not a RetryOverride, a {type(override).__name__}"
     delay = override.delay
-    if delay is not None and not isinstance(delay, timedelta):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declared type is timedelta | None, but this guard exists precisely for a model_construct'd RetryOverride whose fields bypassed pydantic validation — at runtime delay can be anything; the isinstance is the check.
-        return f"delay is a {type(delay).__name__}, not a timedelta | None"
+    if delay is not None:
+        if not isinstance(delay, timedelta):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declared type is timedelta | None, but this guard exists precisely for a model_construct'd RetryOverride whose fields bypassed pydantic validation — at runtime delay can be anything; the isinstance is the check.
+            return f"delay is a {type(delay).__name__}, not a timedelta | None"
+        if delay < timedelta(0):
+            return f"delay must be >= 0, got {delay!r}"
     kind = override.kind
     if kind is None:
         return None
@@ -632,6 +658,17 @@ falls back to the declared policy like any other broken hook — a
 malformed override must never raise inside the decision arithmetic or
 silently govern as ``indefinite``.
 """
+
+
+#: Per-call warning sink installed by the isolated child process while
+#: evaluating ``retry_classifier`` so warnings emitted inside
+#: :func:`compose_retry_classifiers` (including ``classifier_index``) travel
+#: back on the bounded error frame and are logged on the parent worker's
+#: logger instead of being discarded inside the child stderr ring.
+_CLASSIFIER_WARNING_SINK: ContextVar[list[dict[str, object]] | None] = ContextVar(
+    "_taskq_classifier_warning_sink",
+    default=None,
+)
 
 
 def compose_retry_classifiers(
@@ -692,13 +729,23 @@ def compose_retry_classifiers(
                 # propagated (the same boundary the adapter applies to a
                 # single hook). Logged with repr so the record names the
                 # classifier's own exception.
-                logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-                logger.warning(
-                    "retry-classifier-hook-failed",
-                    hook="retry_classifier",
-                    classifier_index=index,
-                    error=safe_repr(exc),
-                )
+                sink = _CLASSIFIER_WARNING_SINK.get()
+                if sink is not None:
+                    sink.append(
+                        {
+                            "event": "retry-classifier-hook-failed",
+                            "classifier_index": index,
+                            "error": sanitize_surrogates(safe_repr(exc)),
+                        }
+                    )
+                else:
+                    logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
+                    logger.warning(
+                        "retry-classifier-hook-failed",
+                        hook="retry_classifier",
+                        classifier_index=index,
+                        error=safe_repr(exc),
+                    )
                 continue
             if override is None:
                 continue
@@ -710,14 +757,27 @@ def compose_retry_classifiers(
             # composition continues with the next classifier.
             shape_error = _override_shape_error(override)
             if shape_error is not None:
-                logger_invalid: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-                logger_invalid.warning(
-                    "retry-classifier-hook-invalid-return",
-                    hook="retry_classifier",
-                    classifier_index=index,
-                    return_type=type(override).__name__,
-                    detail=shape_error,
-                )
+                sink_invalid = _CLASSIFIER_WARNING_SINK.get()
+                if sink_invalid is not None:
+                    sink_invalid.append(
+                        {
+                            "event": "retry-classifier-hook-invalid-return",
+                            "classifier_index": index,
+                            "return_type": sanitize_surrogates(type(override).__name__),
+                            "detail": sanitize_surrogates(shape_error),
+                        }
+                    )
+                else:
+                    logger_invalid: structlog.stdlib.BoundLogger = structlog.get_logger(
+                        "taskq.retry"
+                    )
+                    logger_invalid.warning(
+                        "retry-classifier-hook-invalid-return",
+                        hook="retry_classifier",
+                        classifier_index=index,
+                        return_type=type(override).__name__,
+                        detail=shape_error,
+                    )
                 continue
             return override
         return None
@@ -1465,42 +1525,29 @@ class RetryClassifier:
         max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
         override: RetryOverride | None = None,
     ) -> RetryDecision:
-        if isinstance(exception, non_retryable_exceptions):
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+        if isinstance(exception, IsolatedActorError):
+            # Child already evaluated non_retryable_exceptions and
+            # BUILTIN_NON_RETRYABLE_EXCEPTIONS against the live remote exception;
+            # never match the carrier type (a TaskQError subclass) against the
+            # actor's non_retryable_exceptions or report "IsolatedActorError".
+            if exception.is_non_retryable:
+                return Fail(error_class=exception.fail_error_class, retryable=False)
+            reportable_class = exception.fail_error_class
+        else:
+            if isinstance(exception, non_retryable_exceptions):
+                return Fail(error_class=_safe_type_name(exception), retryable=False)
 
-        if isinstance(exception, PayloadValidationError):
-            return Fail(error_class="PayloadValidationError", retryable=False)
+            # Built-in unconditional-Fail classes (deterministic payload, cost,
+            # encoding, or result-contract defects that retrying would reproduce).
+            if isinstance(exception, BUILTIN_NON_RETRYABLE_EXCEPTIONS):
+                error_class = (
+                    "PayloadValidationError"
+                    if isinstance(exception, (PayloadValidationError, ValidationError))
+                    else _safe_type_name(exception)
+                )
+                return Fail(error_class=error_class, retryable=False)
 
-        # Why: an unusable per-job cost (a cost_fn returning a non-number,
-        # nan/inf, or a negative value; or a cost past the bucket's capacity)
-        # is a property of this payload, so a re-run reproduces it exactly and
-        # waiting never makes it satisfiable. Left retryable, such a job would
-        # burn every attempt and, on a transient claim/deny path, wedge in an
-        # endless snooze loop. _safe_type_name keeps the exact subclass
-        # ("RateLimitCostError" / "RateLimitCostExceededError") as error_class
-        # for dashboards.
-        if isinstance(exception, RateLimitCostError):
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
-
-        # Why: the actor already ran to completion, the failure is the size
-        # of the value it returned, which a re-run reproduces exactly. Left
-        # retryable, a single oversized result burns every remaining attempt
-        # (re-running the actor's side effects each time) before landing in
-        # 'failed' anyway.
-        if isinstance(exception, ResultTooLarge):
-            return Fail(error_class="ResultTooLarge", retryable=False)
-
-        # Why the same contract for the encoding half: the actor already
-        # ran to completion, the value it returned is one no UTF-8 JSON
-        # encoding accepts (a lone surrogate, a non-str dict key), and a
-        # re-run reproduces it exactly. Left retryable, a single
-        # unencodable result burns every remaining attempt re-running the
-        # actor's side effects before landing in 'failed' anyway.
-        if isinstance(exception, UnencodableValue):
-            return Fail(error_class="UnencodableValue", retryable=False)
-
-        if isinstance(exception, ValidationError):
-            return Fail(error_class="PayloadValidationError", retryable=False)
+            reportable_class = _safe_type_name(exception)
 
         effective_kind = (
             override.kind if override is not None and override.kind is not None else policy.kind
@@ -1508,7 +1555,7 @@ class RetryClassifier:
         override_delay = override.delay if override is not None else None
 
         if effective_kind == "non_retryable":
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+            return Fail(error_class=reportable_class, retryable=False)
 
         if effective_kind == "transient":
             if attempt < policy.max_attempts:
@@ -1518,7 +1565,7 @@ class RetryClassifier:
                     max_retry_backoff=max_retry_backoff,
                     override_delay=override_delay,
                 )
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+            return Fail(error_class=reportable_class, retryable=False)
 
         # effective_kind == "indefinite"
         return RetryClassifier._retry_decision(
@@ -1695,16 +1742,21 @@ def decide_after_failure(
         )
 
     override: RetryOverride | None = None
-    if actor_config.retry_classifier is not None and not isinstance(
+    if isinstance(exception, IsolatedActorError):
+        # Child already evaluated non_retryable_exceptions and retry_classifier
+        # against the live exception instance; parent applies the validated
+        # override and static RetryPolicy/backoff bounds.
+        if not exception.is_non_retryable and exception.retry_override is not None:
+            shape_error = _override_shape_error(exception.retry_override)
+            if shape_error is None:
+                override = exception.retry_override
+    elif isinstance(exception, IsolatedProcessCrashedError):
+        # Process crash bypasses custom retry_classifier hooks and falls back
+        # directly to the actor's static RetryPolicy.
+        override = None
+    elif actor_config.retry_classifier is not None and not isinstance(
         exception,
-        (
-            *actor_config.non_retryable_exceptions,
-            PayloadValidationError,
-            ValidationError,
-            ResultTooLarge,
-            UnencodableValue,
-            RateLimitCostError,
-        ),
+        (*actor_config.non_retryable_exceptions, *BUILTIN_NON_RETRYABLE_EXCEPTIONS),
     ):
         try:
             override = actor_config.retry_classifier(exception, job_state.attempt)

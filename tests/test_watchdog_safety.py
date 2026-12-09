@@ -459,6 +459,81 @@ async def test_lag_watchdog_flushes_metrics_before_force_exit(
     )
 
 
+async def test_trip_kills_isolated_pgids_before_force_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``trip()`` invokes ``kill_all_isolated_pgids()`` before ``os._exit``."""
+    import signal
+
+    from taskq.worker import _watchdog as mod
+
+    events: list[tuple[object, ...]] = []
+    pgid = 424242
+
+    def _fake_killpg(target_pgid: int, sig: int) -> None:
+        events.append(("killpg", target_pgid, sig))
+
+    def _fake_exit(code: int) -> None:
+        events.append(("exit", code))
+        raise _ExitSentinelError(code)
+
+    monkeypatch.setattr(mod, "os", module_ns_proxy(os, killpg=_fake_killpg, _exit=_fake_exit))
+    monkeypatch.setattr(mod.otel_metrics, "get_meter_provider", lambda: object())
+
+    mod.register_isolated_pgid(pgid)
+    try:
+        with pytest.raises(_ExitSentinelError):
+            mod.trip("test-detector", "isolated pgid cleanup check")
+    finally:
+        mod.unregister_isolated_pgid(pgid)
+
+    assert events == [("killpg", pgid, signal.SIGKILL), ("exit", mod.EXIT_WATCHDOG)]
+
+
+async def test_lag_watchdog_kills_isolated_pgids_before_force_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``LoopLagWatchdog._poll()`` invokes ``kill_all_isolated_pgids()`` before ``os._exit``."""
+    import signal
+
+    from taskq.worker import _watchdog as mod
+
+    events: list[tuple[object, ...]] = []
+    pgid = 434343
+
+    def _fake_killpg(target_pgid: int, sig: int) -> None:
+        events.append(("killpg", target_pgid, sig))
+
+    def _fake_exit(code: int) -> None:
+        events.append(("exit", code))
+        raise _ExitSentinelError(code)
+
+    monkeypatch.setattr(mod, "os", module_ns_proxy(os, killpg=_fake_killpg, _exit=_fake_exit))
+    monkeypatch.setattr(mod.otel_metrics, "get_meter_provider", lambda: object())
+    monkeypatch.setattr(mod.faulthandler, "dump_traceback", lambda **_kwargs: None)
+
+    t, clock = _clock()
+    watchdog = mod.LoopLagWatchdog(
+        asyncio.get_running_loop(),
+        LoopLiveness(clock=clock),
+        budget=30.0,
+        warn_budget=100.0,
+        startup_grace=0.0,
+        poll_interval=0.01,
+        clock=clock,
+    )
+    t[0] = 100.0
+
+    mod.register_isolated_pgid(pgid)
+    try:
+        with pytest.raises(_ExitSentinelError):
+            watchdog._poll()
+    finally:
+        mod.unregister_isolated_pgid(pgid)
+
+    assert events == [("killpg", pgid, signal.SIGKILL), ("exit", mod.EXIT_WATCHDOG)]
+
+
 # ── _shutdown_duration histogram must actually be recorded ───────────────
 #
 # The histogram is created but .record() is never called anywhere in the

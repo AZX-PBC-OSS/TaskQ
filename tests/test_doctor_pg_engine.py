@@ -79,6 +79,69 @@ def _lines(snapshot: PgEngineSnapshot) -> list[str]:
     return pg_engine_findings(snapshot)
 
 
+class _PlainDoctorPayload(BaseModel):
+    value: int
+
+
+@actor
+async def _plain_doctor_actor(payload: _PlainDoctorPayload) -> None:
+    del payload
+
+
+async def test_doctor_run_threads_isolated_actor_shutdown_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq.doctor.run`` threads ``has_isolated_actors`` from the loaded
+    actor registry into ``settings.worst_case_shutdown_seconds_for`` so a 90s
+    platform grace passes for plain registries (87s) and warns for isolated
+    registries (91s)."""
+    import taskq.doctor as doctor_mod
+    from taskq.doctor.engine import DoctorContext, DoctorReport
+    from tests._isolate_actors import compute_isolated
+
+    settings = WorkerSettings.load_from_dict(
+        {"TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq"}
+    )
+
+    async def _fake_collect(*_args: object, **_kwargs: object) -> DoctorReads:
+        return _reads()
+
+    captured: list[tuple[DoctorContext, DoctorReport]] = []
+
+    def _capture_render(ctx: DoctorContext, report: DoctorReport) -> None:
+        captured.append((ctx, report))
+
+    monkeypatch.setattr(doctor_mod, "collect", _fake_collect)
+    monkeypatch.setattr(doctor_mod, "render_report", _capture_render)
+
+    await doctor_mod.run(
+        settings,
+        {_plain_doctor_actor.name: _plain_doctor_actor},
+        platform_grace_seconds=90.0,
+    )
+    plain_ctx, plain_report = captured[-1]
+    assert plain_ctx.worst_case_shutdown_seconds == 87.0
+    assert any(
+        "covers the worker's modelled worst-case shutdown (87s)" in c
+        for c in plain_report.confirmations
+    )
+    assert not any(
+        "below the worker's modelled worst-case shutdown" in f for f in plain_report.findings
+    )
+
+    await doctor_mod.run(
+        settings,
+        {compute_isolated.name: compute_isolated},
+        platform_grace_seconds=90.0,
+    )
+    iso_ctx, iso_report = captured[-1]
+    assert iso_ctx.worst_case_shutdown_seconds == 91.0
+    assert any(
+        "below the worker's modelled worst-case shutdown (91s)" in f for f in iso_report.findings
+    )
+    assert iso_report.confirmations == ()
+
+
 def _matches(lines: list[str], needle: str) -> list[str]:
     return [line for line in lines if needle in line]
 

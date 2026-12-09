@@ -30,7 +30,7 @@ redis_credential_provider = "myapp.auth:redis_credentials"  # managed-identity R
 
 # Optional: global supervisor behaviour.
 [supervisor]
-shutdown_grace = 100.0      # seconds to wait for children during shutdown (covers a child's 87s worst-case clean exit with margin)
+shutdown_grace = 100.0      # seconds to wait for children during shutdown (covers a child's 87s base / 91s isolated worst-case clean exit with margin)
 backoff_initial = 0.5       # first restart delay (seconds)
 backoff_max = 30.0          # ceiling on restart delay
 backoff_factor = 2.0        # multiplier per successive crash
@@ -75,7 +75,7 @@ Each `[[workers]].name` must be unique within the workgroup, non-empty, match th
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `shutdown_grace` | `float` | `100.0` | Seconds to wait for children to exit gracefully after SIGTERM. Children still alive after this window are SIGKILL'd. Sized from the children's modelled worst-case clean exit (`cancellation_grace_period` 30s + `cleanup_grace_period` 10s + the ~42s bounded-close teardown tail + the 5s rate-limit cancellation-cleanup tail = 87s) plus ~15% margin for loop jitter and the watchdog's non-instantaneous deadline trip. The previous 30.0 default sat below even the 40s release floor, so a default workgroup SIGKILLed children before a held release landed and interrupted jobs rode the lease-expiry crash path. A startup warning names the numbers when a configured grace falls below either floor. |
+| `shutdown_grace` | `float` | `100.0` | Seconds to wait for children to exit gracefully after SIGTERM. Children still alive after this window are SIGKILL'd. Sized from the children's modelled worst-case clean exit (`cancellation_grace_period` 30s + `cleanup_grace_period` 10s + the ~42s base bounded-close teardown tail + the 5s rate-limit cancellation-cleanup tail = 87s; 91s when hosting `@actor(isolate=True)` actors at the default 2s kill grace) plus margin for loop jitter and the watchdog's non-instantaneous deadline trip. The previous 30.0 default sat below even the 40s release floor, so a default workgroup SIGKILLed children before a held release landed and interrupted jobs rode the lease-expiry crash path. `load_workgroup_config` inspects the resolved `actors` registry for `isolate=True` actors and threads that into the supervisor's startup warning (`worst_case_shutdown_seconds(settings, has_isolated_actors=...)`), naming the exact numbers when a configured grace falls below either floor. |
 | `backoff_initial` | `float` | `0.5` | Delay before the first restart attempt (seconds). |
 | `backoff_max` | `float` | `30.0` | Ceiling on restart delay. The delay never exceeds this value. |
 | `backoff_factor` | `float` | `2.0` | Multiplier applied to the delay on each successive crash. Must be >= 1.0. |
@@ -129,6 +129,12 @@ pg_credential_provider = "myapp.auth:reports_credentials"
 | `stale_after` | `float` | `60.0` | If the worker's `last_seen_at` is older than this many seconds, the process is considered hung and killed. |
 | `startup_grace` | `float` | `15.0` | Grace period after spawn during which health checks are skipped. Prevents killing a worker that hasn't had time to register and heartbeat yet. |
 | `consecutive_failure_limit` | `int` | `3` | Number of consecutive failed health-check queries before the worker is declared dead. Prevents a transient DB outage from killing healthy workers. |
+
+### Process-isolated actors in a workgroup
+
+Every worker child in a workgroup imports the shared `actors` registry and pre-warms its own isolated process pool whenever that registry contains any `@actor(isolate=True)` handler — regardless of which queues that worker subscribes to (because stored queue assignments in `actor_config` can change after boot). That means `TASKQ_ISOLATE_POOL_SIZE` (or its CPU-count default `min(max_concurrency, max(1, available_cpu_count))`) multiplies by the number of workers in the workgroup.
+
+At startup, when `actors` contains isolated handlers, the supervisor emits `workgroup-isolated-pool-sizing` with `worker_count`, `per_worker_pool_sizes`, and `total_isolated_children`, and each worker logs `isolated-pool-opened` with its own `pool_size`, `actor_count`, and `queues`. In memory-constrained containers, set `TASKQ_ISOLATE_POOL_SIZE` explicitly or split isolated actors into a dedicated actor registry and workgroup so non-isolated workers do not pre-warm unused isolated child processes.
 
 ## Starting a workgroup
 

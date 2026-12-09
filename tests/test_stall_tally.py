@@ -112,7 +112,9 @@ def test_record_is_safe_from_two_threads() -> None:
 
 def test_remedy_for_kind_names_both_shapes() -> None:
     assert "asyncio.to_thread" in remedy_for_kind("blocking_call")
-    assert "chunk" in remedy_for_kind("gil_held")
+    gil_remedy = remedy_for_kind("gil_held")
+    assert "@actor(isolate=True)" in gil_remedy
+    assert "chunk" in gil_remedy
 
 
 # ── The windowed tally: an active staller vs a healed one ────────────

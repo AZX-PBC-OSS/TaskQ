@@ -378,7 +378,7 @@ class TestReturnAnnotations:
 
         hints = get_type_hints(Backend.mark_snoozed)
         outcome = hints.get("outcome")
-        expected = {"snoozed", "reservation_denied", "rate_limit_denied"}
+        expected = {"snoozed", "reservation_denied", "rate_limit_denied", "released"}
         assert outcome is not None and set(get_args(outcome.__value__)) == expected, (  # type: ignore[attr-defined] # Why: PEP 695 type alias introspection
             f"mark_snoozed's outcome parameter should be SnoozeOutcome - "
             f"the Literal{sorted(expected)} deferral outcomes its arms key "
@@ -506,7 +506,7 @@ class TestTypeAliases:
         truth instead of re-declaring a Literal that can drift wide."""
         from taskq.backend._protocol import SnoozeOutcome
 
-        expected = {"snoozed", "reservation_denied", "rate_limit_denied"}
+        expected = {"snoozed", "reservation_denied", "rate_limit_denied", "released"}
         args = set(SnoozeOutcome.__value__.__args__)  # type: ignore[attr-defined] # Why: PEP 695 type alias introspection
         assert args == expected
 

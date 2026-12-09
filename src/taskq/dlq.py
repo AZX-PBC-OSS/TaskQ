@@ -84,10 +84,11 @@ trigger in ``01.00.48_02_pre_dead_letter_trigger.sql`` and
 :func:`classify_dead_letter_reason` in the in-memory mirror), so a job
 carrying two applicable labels always reports the earlier one:
 
-1. ``poison`` — the payload/result could not be decoded or encoded
-   (``CorruptJobDataError``, ``PayloadValidationError``,
-   ``ResultTooLarge``, ``UnencodableValue``). Retrying cannot help until
-   the data is fixed.
+1. ``poison`` — the payload/result could not be decoded, encoded, or
+   validated across the execution boundary (``CorruptJobDataError``,
+   ``PayloadValidationError``, ``ResultTooLarge``, ``UnencodableValue``,
+   ``IsolatedPayloadTooLargeError``, ``IsolatedResultValidationError``).
+   Retrying cannot help until the data or schema contract is fixed.
 2. ``deadline_exceeded`` — the ``schedule_to_close`` budget elapsed.
 3. ``crashed`` — the worker owning the attempt disappeared.
 4. ``non_retryable`` — the actor declared the outcome non-retryable.
@@ -216,6 +217,8 @@ def parse_dead_letter_source_status(value: str) -> DeadLetterSourceStatus:
 _POISON_ERROR_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "CorruptJobDataError",
+        "IsolatedPayloadTooLargeError",
+        "IsolatedResultValidationError",
         "PayloadValidationError",
         "ResultTooLarge",
         "UnencodableValue",

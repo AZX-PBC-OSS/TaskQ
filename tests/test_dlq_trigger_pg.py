@@ -50,6 +50,7 @@ _SOURCE_HOT_JOBS_FILE = "01.00.52_03_pre_dead_letter_source_hot_jobs_column.sql"
 _PRUNE_INDEX_FILE = "01.00.52_04_pre_dead_letter_prune_readiness_indexes.sql"
 _PRUNE_TRIGGER_FILE = "01.00.52_05_pre_dead_letter_prune_readiness_triggers.sql"
 _PRUNE_INDEX_DROP_FILE = "01.00.52_05_post_drop_dead_letter_closed_prune_index.sql"
+_ISOLATED_POISON_FILE = "01.00.53_01_pre_dead_letter_isolated_poison_classes.sql"
 
 
 # ── Migration structure (lock-class contract) ───────────────────────────
@@ -156,8 +157,20 @@ def test_trigger_file_is_catalog_only_and_qualified() -> None:
 
 def test_both_files_are_transactional() -> None:
     for migration in discover():
-        if migration.filename in (_SCHEMA_FILE, _TRIGGER_FILE):
+        if migration.filename in (_SCHEMA_FILE, _TRIGGER_FILE, _ISOLATED_POISON_FILE):
             assert migration.use_transaction
+
+
+def test_isolated_poison_migration_is_catalog_only_and_qualified() -> None:
+    """53_01 replaces only ``capture_dead_letter_entry()`` with pg_catalog-qualified
+    operators (no table lock, backfill, or index DDL)."""
+    bodies = _statement_bodies(_rendered(_ISOLATED_POISON_FILE))
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert body.lstrip().upper().startswith("CREATE OR REPLACE FUNCTION")
+    assert "OPERATOR(pg_catalog." in body
+    for forbidden in ("ALTER TABLE", "CREATE TRIGGER", "DROP TRIGGER", "CREATE INDEX"):
+        assert forbidden not in body.upper(), forbidden
 
 
 async def test_redriven_episode_index_is_a_transactional_partial_index(
@@ -227,6 +240,8 @@ def test_exclusion_guard_file_is_catalog_only() -> None:
     [
         ("failed", "PayloadValidationError", "transient", 3, 1, "failed", "poison"),
         ("failed", "CorruptJobDataError", "transient", 3, 1, "failed", "poison"),
+        ("failed", "IsolatedPayloadTooLargeError", "transient", 3, 1, "failed", "poison"),
+        ("failed", "IsolatedResultValidationError", "transient", 3, 1, "failed", "poison"),
         ("failed", "DeadlineExceeded", "transient", 3, 1, "failed", "deadline_exceeded"),
         ("crashed", "WorkerCrashed", "transient", 3, 1, "crashed", "crashed"),
         ("failed", "ValueError", "non_retryable", 3, 1, "failed", "non_retryable"),
@@ -623,9 +638,14 @@ async def _decoy_search_path(
         await admin.close()
 
 
+@pytest.mark.parametrize(
+    "error_class",
+    ["PayloadValidationError", "IsolatedPayloadTooLargeError", "IsolatedResultValidationError"],
+)
 async def test_triggers_resolve_catalog_operators_under_a_decoy_search_path(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
+    error_class: str,
 ) -> None:
     """Capture and reopen are invoker-rights and must never resolve a
     caller's shadowed operators, in either the function or its WHEN clause."""
@@ -641,7 +661,7 @@ async def test_triggers_resolve_catalog_operators_under_a_decoy_search_path(
             writer,
             module_pg_schema.schema_name,
             job_id,
-            error_class="PayloadValidationError",
+            error_class=error_class,
         )
         captured = await entries_for(writer, module_pg_schema.schema_name, job_id)
         assert len(captured) == 1

@@ -15,6 +15,7 @@ from taskq._scope import Scope
 if TYPE_CHECKING:
     from taskq._validation import validate_actor_payload as validate_actor_payload
     from taskq.backend._protocol import EnqueueArgs, JobId, JobRow, JobStatus
+    from taskq.retry import RetryOverride
 
 __all__ = [
     "ActorConfigDriftError",
@@ -39,6 +40,10 @@ __all__ = [
     "IdempotencyKeyActorMismatchError",
     "IdempotencyKeyLockTimeoutError",
     "IllegalStateTransition",
+    "IsolatedActorError",
+    "IsolatedPayloadTooLargeError",
+    "IsolatedProcessCrashedError",
+    "IsolatedResultValidationError",
     "JobFailed",
     "MaxActiveRunsExceededError",
     "MaxActiveRunsLockTimeoutError",
@@ -1930,3 +1935,129 @@ class BudgetedDispatchError(TaskQError):
             f"budgeted dispatch failed on queue {failing_queue!r} after claiming "
             f"{len(claimed_rows)} row(s): {type(cause).__name__}: {cause}"
         )
+
+
+class IsolatedProcessCrashedError(TaskQError):
+    """An isolated sync worker process died or violated the IPC protocol mid-flight.
+
+    Raised when a child process serving an ``@actor(isolate=True)`` execution
+    terminates unexpectedly (e.g., ``SIGKILL``/OOM, ``SIGSEGV``, unexpected EOF)
+    or breaks the framed JSON wire contract (oversized frame, malformed JSON,
+    mismatched ``(slot_id, generation, request_id)`` fence).
+
+    Bypasses the actor's custom ``retry_classifier`` hook and is classified
+    directly by the actor's static :class:`~taskq.retry.RetryPolicy` (retried
+    under ``transient``/``indefinite`` policies, terminal under
+    ``non_retryable``).
+    """
+
+    def __init__(
+        self,
+        *,
+        slot_id: int,
+        pid: int | None = None,
+        returncode: int | None = None,
+        signal_name: str | None = None,
+        stderr_tail: str = "",
+        reason: str = "crashed",
+        detail: str | None = None,
+    ) -> None:
+        self.slot_id = slot_id
+        self.pid = pid
+        self.returncode = returncode
+        self.signal_name = signal_name
+        self.stderr_tail = stderr_tail
+        self.reason = reason
+        parts = [f"isolated worker slot {slot_id}"]
+        if pid is not None:
+            parts.append(f"pid={pid}")
+        if signal_name is not None:
+            parts.append(f"signal={signal_name}")
+        if returncode is not None:
+            parts.append(f"returncode={returncode}")
+        summary = " ".join(parts)
+        message = f"{summary}: {detail}" if detail else f"{summary} terminated ({reason})"
+        super().__init__(message)
+
+
+class IsolatedActorError(TaskQError):
+    """Structured failure raised by an ``@actor(isolate=True)`` handler in its child process.
+
+    Carries the exception's truthful class name, scrubbed message, scrubbed
+    traceback, and child-evaluated retry metadata across the JSON IPC boundary
+    without pickle. Consumer handlers persist and report
+    :attr:`remote_error_class` (never ``"IsolatedActorError"``) on job rows,
+    spans, logs, and metrics.
+    """
+
+    def __init__(
+        self,
+        *,
+        remote_error_class: str,
+        remote_error_message: str,
+        remote_error_traceback: str,
+        is_non_retryable: bool = False,
+        fail_error_class: str | None = None,
+        retry_override: "RetryOverride | None" = None,
+        is_system_exit: bool = False,
+        exit_code: int | str | None = None,
+    ) -> None:
+        self.remote_error_class = remote_error_class
+        self.remote_error_message = remote_error_message
+        self.remote_error_traceback = remote_error_traceback
+        self.is_non_retryable = is_non_retryable
+        self.fail_error_class = fail_error_class or remote_error_class
+        self.retry_override = retry_override
+        self.is_system_exit = is_system_exit
+        self.exit_code = exit_code
+        super().__init__(remote_error_message)
+
+
+class IsolatedPayloadTooLargeError(TaskQError):
+    """Encoded IPC request frame for an ``@actor(isolate=True)`` job exceeded the frame cap.
+
+    Raised by the parent worker before writing any bytes to the child pipe so
+    the healthy child slot stays untouched (no crash, kill, or respawn).
+    Non-retryable: the stored job payload cannot shrink across attempts, so
+    retrying would only burn budget or loop indefinitely.
+    """
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        actor: str | None = None,
+        actual_bytes: int,
+        limit_bytes: int,
+    ) -> None:
+        self.actor = actor
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
+        super().__init__(detail)
+
+
+class IsolatedResultValidationError(TaskQError):
+    """Parent-side reconstruction of an isolated actor's JSON result failed.
+
+    Raised when ``ActorRef.result_adapter.validate_json`` rejects the JSON
+    returned by a healthy ``@actor(isolate=True)`` child process (for example,
+    when ``on_success`` is registered and the actor returned a shape that does
+    not round-trip through its declared return annotation).
+
+    Non-retryable: the actor body already ran to completion in the child
+    process and its side effects may have landed, so retrying would repeat
+    completed work and reproduce the same mismatch. Distinct from
+    :class:`PayloadValidationError` (the input payload was valid) and
+    :class:`IsolatedProcessCrashedError` (the child process stayed healthy).
+    """
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        actor: str | None = None,
+        validation_errors: list[dict[str, object]] | None = None,
+    ) -> None:
+        self.actor = actor
+        self.validation_errors: list[dict[str, object]] = validation_errors or []
+        super().__init__(detail)

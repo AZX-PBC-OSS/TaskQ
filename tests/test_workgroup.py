@@ -3168,6 +3168,81 @@ def test_worst_case_shutdown_seconds_helper_delegates_to_the_settings_model() ->
 
     settings = _worker_settings_for_grace_window()
     assert worst_case_shutdown_seconds(settings) == settings.worst_case_shutdown_seconds
+    assert worst_case_shutdown_seconds(
+        settings, has_isolated_actors=True
+    ) == settings.worst_case_shutdown_seconds_for(has_isolated_actors=True)
+    assert worst_case_shutdown_seconds(settings, has_isolated_actors=True) == 91.0
+
+
+def test_shutdown_grace_warning_threads_has_isolated_actors_91s_floor() -> None:
+    """A 90s workgroup shutdown_grace clears the 87s base floor silently but
+    warns against the 91s isolated-actor clean-exit floor."""
+    from taskq.worker.workgroup import _warn_shutdown_grace_window
+
+    settings = _worker_settings_for_grace_window()
+    scfg = SupervisorConfig(shutdown_grace=90.0)
+
+    with structlog.testing.capture_logs() as plain_logs:
+        _warn_shutdown_grace_window(scfg, settings, has_isolated_actors=False)
+    assert [e for e in plain_logs if e["event"].startswith("workgroup.shutdown_grace_below")] == []
+
+    with structlog.testing.capture_logs() as iso_logs:
+        _warn_shutdown_grace_window(scfg, settings, has_isolated_actors=True)
+    entry = next(
+        e for e in iso_logs if e["event"] == "workgroup.shutdown_grace_below_clean_exit_floor"
+    )
+    assert entry["clean_exit_floor_seconds"] == 91.0
+    assert entry["has_isolated_actors"] is True
+
+
+def test_load_workgroup_config_detects_isolated_actors_from_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``load_workgroup_config`` inspects the resolved actor registry and sets
+    ``has_isolated_actors`` so supervisor startup checks match worker boot."""
+    import importlib
+
+    pkg = tmp_path / "wg_isolated_actors_fixture_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "actors.py").write_text(
+        "from tests._isolate_actors import compute_isolated\n"
+        "from pydantic import BaseModel\n"
+        "from taskq import actor\n"
+        "class _P(BaseModel):\n"
+        "    x: int\n"
+        "@actor\n"
+        "async def plain_wg_actor(payload: _P) -> None:\n"
+        "    del payload\n"
+        "plain_registry = {plain_wg_actor.name: plain_wg_actor}\n"
+        "isolated_registry = {compute_isolated.name: compute_isolated}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        plain_toml = tmp_path / "plain.toml"
+        plain_toml.write_text(
+            'actors = "wg_isolated_actors_fixture_pkg.actors:plain_registry"\n'
+            '[[workers]]\nname = "w1"\nqueues = ["default"]\n',
+            encoding="utf-8",
+        )
+        iso_toml = tmp_path / "iso.toml"
+        iso_toml.write_text(
+            'actors = "wg_isolated_actors_fixture_pkg.actors:isolated_registry"\n'
+            '[[workers]]\nname = "w1"\nqueues = ["default"]\n',
+            encoding="utf-8",
+        )
+        assert load_workgroup_config(plain_toml).has_isolated_actors is False
+        assert load_workgroup_config(iso_toml).has_isolated_actors is True
+    finally:
+        for mod_name in (
+            "wg_isolated_actors_fixture_pkg.actors",
+            "wg_isolated_actors_fixture_pkg",
+        ):
+            sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
 
 
 def test_shutdown_grace_at_or_above_the_release_floor_stays_quiet() -> None:
@@ -3264,3 +3339,131 @@ async def test_supervise_emits_shutdown_grace_warning_despite_ambient_worker_cap
     ]
     assert len(grace_warnings) == 1
     assert grace_warnings[0]["shutdown_grace"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_supervise_threads_has_isolated_actors_into_shutdown_grace_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_supervise`` passes ``config.has_isolated_actors`` into the
+    shutdown-grace warning so ``shutdown_grace=90.0`` warns at 91s for isolated
+    workgroups and stays quiet at 87s for plain workgroups."""
+    import os
+
+    from taskq._ids import new_uuid
+    from taskq.worker.workgroup import _supervise
+
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+
+    loop = asyncio.get_running_loop()
+
+    async def _run_supervise(*, has_isolated_actors: bool) -> list[structlog.types.EventDict]:
+        cfg = WorkgroupConfig(
+            actors="myapp.actors:registry",
+            supervisor=SupervisorConfig(shutdown_grace=90.0),
+            workers=[],
+            has_isolated_actors=has_isolated_actors,
+        )
+        installed_handlers: dict[int, Any] = {}
+        sigterm_installed = asyncio.Event()
+
+        def _capture_signal_handler(sig: Any, callback: Any, *args: Any) -> None:
+            installed_handlers[int(sig)] = lambda: callback(*args)
+            if int(sig) == int(signal.SIGTERM):
+                sigterm_installed.set()
+
+        monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+        monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
+
+        with structlog.testing.capture_logs() as logs:
+            task = asyncio.create_task(
+                _supervise(
+                    cfg,
+                    wg_instance=new_uuid(),
+                    health_pool=None,
+                    children={},
+                    shutting_down=asyncio.Event(),
+                )
+            )
+            await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
+            installed_handlers[int(signal.SIGTERM)]()
+            await asyncio.wait_for(task, timeout=5.0)
+        return logs
+
+    plain_logs = await _run_supervise(has_isolated_actors=False)
+    assert [e for e in plain_logs if e["event"].startswith("workgroup.shutdown_grace_below")] == []
+
+    iso_logs = await _run_supervise(has_isolated_actors=True)
+    warnings = [
+        e for e in iso_logs if e["event"] == "workgroup.shutdown_grace_below_clean_exit_floor"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["clean_exit_floor_seconds"] == 91.0
+    assert warnings[0]["has_isolated_actors"] is True
+
+
+async def test_supervise_logs_isolated_pool_sizing_fanout_for_isolated_workgroups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a workgroup's actor registry contains ``@actor(isolate=True)``
+    handlers, supervisor startup logs ``workgroup-isolated-pool-sizing`` with
+    the worker count, per-worker pool sizes, and aggregate isolated child count."""
+    import os
+
+    from taskq._ids import new_uuid
+    from taskq.worker.workgroup import _supervise
+
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_ISOLATE_POOL_SIZE", "2")
+
+    loop = asyncio.get_running_loop()
+    cfg = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(shutdown_grace=100.0),
+        workers=[
+            WorkerSpec(name="cpu", queues=["cpu"], poll_interval=1.0, max_concurrency=4),
+            WorkerSpec(name="email", queues=["email"], poll_interval=1.0, max_concurrency=4),
+        ],
+        has_isolated_actors=True,
+    )
+    installed_handlers: dict[int, Any] = {}
+    sigterm_installed = asyncio.Event()
+
+    def _capture_signal_handler(sig: Any, callback: Any, *args: Any) -> None:
+        installed_handlers[int(sig)] = lambda: callback(*args)
+        if int(sig) == int(signal.SIGTERM):
+            sigterm_installed.set()
+
+    monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
+
+    async def _fake_spawn(*_args: Any, **_kwargs: Any) -> FakeProcess:
+        return FakeProcess(returncode=None)
+
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_spawn),
+        structlog.testing.capture_logs() as logs,
+    ):
+        task = asyncio.create_task(
+            _supervise(
+                cfg,
+                wg_instance=new_uuid(),
+                health_pool=None,
+                children={w.name: _ChildState(spec=w) for w in cfg.workers},
+                shutting_down=asyncio.Event(),
+            )
+        )
+        await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
+        installed_handlers[int(signal.SIGTERM)]()
+        await asyncio.wait_for(task, timeout=5.0)
+
+    sizing_logs = [e for e in logs if e.get("event") == "workgroup-isolated-pool-sizing"]
+    assert len(sizing_logs) == 1
+    assert sizing_logs[0]["worker_count"] == 2
+    assert sizing_logs[0]["per_worker_pool_sizes"] == {"cpu": 2, "email": 2}
+    assert sizing_logs[0]["total_isolated_children"] == 4
+    assert sizing_logs[0]["isolate_pool_size_configured"] == 2

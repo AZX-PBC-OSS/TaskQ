@@ -15,8 +15,8 @@ direction.
 import asyncio
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
@@ -35,6 +35,7 @@ from taskq._di.scopes import (
     ThreadScope,
     build_actor_scope,
 )
+from taskq._json import dumps as _json_dumps
 from taskq._shield import (
     _log_detached_failure,  # pyright: ignore[reportPrivateUsage]  # Why: the shared detached-shield-outcome retriever; _run_sync_actor_tracked's thread task is a detached inner exactly like a terminal write (see that helper's docstring).
 )
@@ -82,6 +83,7 @@ from taskq.worker._handlers import (
     _handle_generic_exception,  # pyright: ignore[reportPrivateUsage]  # Why: _handle_generic_exception implements the same exception→retry/fail routing as consume_one_job's inner handlers; dispatch_one_job needs it for di-resolution failures that escape consume_one_job's own try/except.
     _log_terminal_write_failed,  # pyright: ignore[reportPrivateUsage]  # Why: same rationale as _TERMINAL_WRITE_INFRA_EXCEPTIONS above.
 )
+from taskq.worker._isolate import _AcquiredSlot
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry is the dispatch layer's designated writer surface (see register_tracked_actor_handle's contract); no cycle: _watchdog imports nothing from the worker consumer side.
     register_tracked_actor_handle,
 )
@@ -571,7 +573,15 @@ async def dispatch_one_job(
         transaction_conn: ConnLike | None = None
         batch_reissue_owed = False
         actor_loop_slot_values: Mapping[type, object] | None = None
-        if deps.slot_pool is not None:
+        if actor_ref.isolate:
+            # Isolated sync actors always run autonomously so CPU-heavy child
+            # jobs never hold direct slot connections or pin PG xmin.
+            if deps.isolated_pool is None:
+                raise RuntimeError(
+                    f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                    "deps.isolated_pool is None"
+                )
+        elif deps.slot_pool is not None:
             slot_pool = deps.slot_pool
             acquire_timeout = deps.settings.dispatcher_command_timeout
             try:
@@ -800,11 +810,69 @@ async def dispatch_one_job(
                         passthrough_kwargs=passthrough_kwargs,
                         loop_slot_values=actor_loop_slot_values,
                     ) as resolved:
+                        isolated_slot_lease: _AcquiredSlot | None = None
+                        prepare_execution: (
+                            Callable[[], AbstractAsyncContextManager[object]] | None
+                        ) = None
+                        if actor_ref.isolate:
+                            isolated_pool_for_acquire = deps.isolated_pool
+                            if isolated_pool_for_acquire is None:
+                                raise RuntimeError(
+                                    f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                                    "deps.isolated_pool is None"
+                                )
+
+                            @asynccontextmanager
+                            async def _prepare_isolated_slot() -> AsyncGenerator[None, None]:
+                                nonlocal isolated_slot_lease
+                                async with isolated_pool_for_acquire.acquire_slot_for_execution(
+                                    job_id=job.id,
+                                    actor_name=actor_ref.name,
+                                ) as lease:
+                                    isolated_slot_lease = lease
+                                    try:
+                                        yield
+                                    finally:
+                                        isolated_slot_lease = None
+
+                            prepare_execution = _prepare_isolated_slot
 
                         async def run_actor_with_di(
                             job_row: JobRow,
                             ctx_arg: JobContext[BaseModel],
                         ) -> object:
+                            if actor_ref.isolate:
+                                isolated_pool = deps.isolated_pool
+                                if isolated_pool is None:
+                                    raise RuntimeError(
+                                        f"isolated actor {actor_ref.name!r} cannot be dispatched: "
+                                        "deps.isolated_pool is None"
+                                    )
+                                # Forward the stored JSON row payload directly as raw UTF-8
+                                # JSON bytes rather than re-dumping ctx_arg.payload, avoiding
+                                # both a redundant model_dump round-trip and double-JSON
+                                # escaping across the IPC pipe while preserving aliases and
+                                # extra fields for child-side model_validate_json.
+                                payload_bytes = _json_dumps(job_row.payload)
+
+                                def _attach_reap(reap_task: asyncio.Task[object]) -> None:
+                                    ctx_arg._set_sync_actor_task(reap_task)  # pyright: ignore[reportPrivateUsage]  # Why: attach the bounded kill-and-reap task so exit-proof hold invariants cover mid-reap interruption.
+                                    register_tracked_actor_handle(reap_task)
+
+                                return await isolated_pool.execute(
+                                    actor_name=actor_ref.name,
+                                    job_id=job_row.id,
+                                    attempt=job_row.attempt,
+                                    payload_json=payload_bytes,
+                                    result_max_bytes=deps.settings.result_max_bytes,
+                                    result_adapter=(
+                                        actor_ref.result_adapter
+                                        if actor_ref.on_success is not None
+                                        else None
+                                    ),
+                                    on_reap_task=_attach_reap,
+                                    _lease=isolated_slot_lease,
+                                )
                             del job_row
                             actor_kwargs: dict[str, object] = {
                                 **resolved.di_kwargs,
@@ -869,6 +937,7 @@ async def dispatch_one_job(
                             error_reporter=error_reporter,
                             fallback_result_ttl=actor_ref.result_ttl,
                             job_log=job_log,
+                            prepare_execution=prepare_execution,
                         )
                         outcome = result
 

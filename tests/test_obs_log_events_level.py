@@ -63,6 +63,8 @@ _HAPPY_REPRESENTATIVES = (
     "cron-schedule-converged",
     "stale-batches-completed",
     "migration-concurrent-index-completed",
+    "isolated-pool-opened",
+    "workgroup-isolated-pool-sizing",
 )
 _ANOMALY_REPRESENTATIVES = (
     "job-failed",
@@ -77,6 +79,17 @@ _ANOMALY_REPRESENTATIVES = (
     "sweep-expired-locks-failed",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
+    "isolate-pool-unavailable-release",
+    "isolate-pool-unavailable-release-failed",
+    "isolate-pool-unavailable-release-noop",
+    "isolate-pool-unavailable-released",
+    "isolate-pool-saturated-release",
+    "isolate-pool-saturated-release-failed",
+    "isolate-pool-saturated-release-noop",
+    "isolate-pool-saturated-released",
+    "isolate-slot-killed",
+    "isolated-pool-close-failed",
+    "dispatch-flow-shutdown-release-deadline-exceeded",
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 

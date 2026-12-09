@@ -3885,12 +3885,19 @@ crash-reclaim sweep re-runs the work later: the shutdown degrades to the
 crash-reclaim path instead of finishing cleanly. Before upgrading:
 
 - raise the platform grace above the worker's worst case: at the shipped
-  defaults, 87 s is the safe floor and 90 s leaves margin; or
+  defaults, 87 s is the safe base floor and 90 s leaves 3 s of margin for
+  non-isolated workers; if the worker hosts `@actor(isolate=True)` sync actors,
+  isolated process pool teardown adds `TASKQ_ISOLATE_KILL_GRACE + 2 s` (`4 s`
+  at the default `2 s` kill grace → `46 s` close tail, `91 s` graceful worst
+  case, `~96 s` sibling crash), so set `TASKQ_TERMINATION_GRACE_PERIOD=100`
+  and a platform grace of at least `110 s` (recommended `120 s`); or
 - compute it from your settings:
   `TASKQ_CANCELLATION_GRACE_PERIOD + TASKQ_CLEANUP_GRACE_PERIOD + ~42 s
-  bounded-close tail + 5 s rate-limit cancellation-cleanup tail`.
-  The formula and its caveats (the conditional per-slot pool, the ~92 s
-  sibling-crash path) are in
+  base bounded-close tail + 5 s rate-limit cancellation-cleanup tail`
+  (plus `TASKQ_ISOLATE_KILL_GRACE + 2 s` when `@actor(isolate=True)` actors
+  are registered).
+  The formula and its caveats (the conditional per-slot pool, the ~92 s base /
+  ~96 s isolated sibling-crash path) are in
   [deployment.md](deployment.md#health-probes)'s fail-closed grace notes;
 - and keep the platform grace at or above `TASKQ_TERMINATION_GRACE_PERIOD`
   itself, so the worker's own watchdog, not the platform, owns the

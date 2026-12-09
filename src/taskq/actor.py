@@ -197,6 +197,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         "declared_max_pending",
         "dependencies",
         "is_sync",
+        "isolate",
         "max_concurrent",
         "max_pending",
         "metadata",
@@ -231,6 +232,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         queue: str,
         fn: Callable[..., object],
         is_sync: bool = False,
+        isolate: bool = False,
         wants_ctx: bool,
         dependencies: dict[str, type[object]],
         payload_type: type[P],
@@ -265,6 +267,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         _validate_queue_name(queue)
         self.queue = queue
         self.is_sync = is_sync
+        self.isolate = isolate
         self.wants_ctx = wants_ctx
         self.dependencies = dependencies
         self.payload_type = payload_type
@@ -421,6 +424,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    isolate: bool = False,
 ) -> Callable[
     [Callable[Concatenate[P, ...], Awaitable[R]] | Callable[Concatenate[P, ...], R]],
     ActorRef[P, R],
@@ -452,6 +456,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    isolate: bool = False,
 ) -> ActorRef[P, R] | Callable[[ActorHandler[P, R]], ActorRef[P, R]]:
     """Register an async handler as a typed :class:`ActorRef`.
 
@@ -565,6 +570,17 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             pass ``unique_states=("pending", "scheduled", "running")``;
             adding a failure state suppresses re-enqueue after a failure,
             which is rarely intended.
+
+        isolate: Execute this synchronous (``def``) actor inside the worker's
+            pre-warmed ``spawn`` child process pool instead of
+            ``asyncio.to_thread()`` (``False`` by default). Prevents GIL
+            starvation of the worker event loop and enables hard
+            ``start_to_close`` / cancellation termination via POSIX process
+            groups. Requires a top-level importable sync payload-only handler
+            (``def handler(payload: P) -> R | None``); rejects ``async def``,
+            ``JobContext``, DI dependencies, lambdas, local closures, and
+            ``__main__`` functions with ``ValueError`` (non-``bool`` raises
+            ``TypeError``).
     """
 
     def _wrap(handler: Callable[..., object]) -> ActorRef[P, R]:
@@ -593,6 +609,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             on_cancel=on_cancel,
             on_cancel_timeout=on_cancel_timeout,
             priority=priority,
+            isolate=isolate,
         )
 
     if fn is not None:
@@ -643,6 +660,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    isolate: bool = False,
 ) -> ActorRef[P, R]:  # pyright: ignore[reportInvalidTypeVarUse]  # Why: TypeVars P, R are intentional for variance-free generics; each appears once in the return type of _build_ref.
     """Introspect ``fn``'s annotations and construct an :class:`ActorRef`.
 
@@ -711,6 +729,40 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         raise TypeError(
             f"actor handler {fn.__qualname__!r} singleton must be a bool; got {singleton!r}."
         )
+
+    if not isinstance(isolate, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+        raise TypeError(
+            f"actor handler {fn.__qualname__!r} isolate must be a bool; got {isolate!r}."
+        )
+
+    if isolate:
+        if not is_sync:
+            raise ValueError(
+                f"actor handler {fn.__qualname__!r} sets isolate=True, but async def "
+                "handlers cannot run in the isolated sync process pool; remove "
+                "isolate=True or define a sync def handler."
+            )
+        fn_name = getattr(fn, "__name__", None)
+        fn_qualname = getattr(fn, "__qualname__", None)
+        fn_module = getattr(fn, "__module__", None)
+        if not isinstance(fn_name, str) or fn_name == "<lambda>":
+            raise ValueError(
+                f"actor handler {fn.__qualname__!r} sets isolate=True, but lambda "
+                "functions cannot be imported by isolated worker processes; define a "
+                "top-level function."
+            )
+        if not isinstance(fn_qualname, str) or not fn_qualname or "<locals>" in fn_qualname:
+            raise ValueError(
+                f"actor handler {fn_qualname!r} sets isolate=True, but local functions "
+                "and closures cannot be imported by isolated worker processes; define a "
+                "top-level function."
+            )
+        if not isinstance(fn_module, str) or not fn_module or fn_module == "__main__":
+            raise ValueError(
+                f"actor handler {fn_qualname!r} sets isolate=True, but its module "
+                f"{fn_module!r} cannot be imported by isolated worker processes; define "
+                "the actor in an importable module (not '__main__')."
+            )
 
     sig = inspect.signature(fn)
     hints = _resolve_hints(fn)
@@ -789,6 +841,21 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         # on the ctx branch before adding to ``dependencies``.
         del dependencies[ctx_param_name]
 
+    if isolate:
+        if wants_ctx:
+            raise ValueError(
+                f"actor handler {fn.__qualname__!r} sets isolate=True, which does not "
+                "support JobContext parameters; isolated sync actors must be payload-only "
+                "(def handler(payload: MyPayload) -> MyResult | None)."
+            )
+        if dependencies:
+            offending = ", ".join(sorted(dependencies))
+            raise ValueError(
+                f"actor handler {fn.__qualname__!r} sets isolate=True, which does not "
+                f"support dependency-injected parameter(s): {offending}. Isolated sync "
+                "actors must be payload-only."
+            )
+
     result_annotation = hints["return"]
     # Why: Pydantic 2.14+ types TypeAdapter.__init__(type: TypeForm[T]);
     # get_type_hints() yields a runtime annotation object at this reflection seam.
@@ -841,6 +908,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         queue=queue,
         fn=fn,
         is_sync=is_sync,
+        isolate=isolate,
         wants_ctx=wants_ctx,
         dependencies=dependencies,
         payload_type=payload_type,

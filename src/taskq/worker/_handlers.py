@@ -61,6 +61,7 @@ from taskq.constants import (
     TERMINAL_WRITE_BUDGET_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical seconds behind _TERMINAL_WRITE_BUDGET: the settings layer's release-park lease floor reserves exactly this much, so the number is shared rather than re-declared.
 )
 from taskq.exceptions import (
+    IsolatedActorError,
     ReservationUnavailable,
     RetryAfter,
     Snooze,
@@ -69,6 +70,7 @@ from taskq.exceptions import (
 from taskq.obs import (
     ErrorReporter,
     ExceptionText,
+    ScrubbedText,
     invoke_error_reporter,
     log_state_change,
     record_attempt_failure,
@@ -119,6 +121,7 @@ __all__ = [
     "_handle_snooze",
     "_handle_timeout",
     "_log_terminal_write_failed",
+    "_report_snooze_deadline_exceeded",
     "_terminal_write_with_retry",
 ]
 
@@ -377,13 +380,25 @@ def _log_terminal_write_failed(
         job_id=str(job.id),
         actor=job.actor,
         actor_succeeded=job_exc is None,
-        job_error_class=safe_type_name(job_exc) if job_exc is not None else None,
+        job_error_class=(
+            job_exc.remote_error_class
+            if isinstance(job_exc, IsolatedActorError)
+            else (safe_type_name(job_exc) if job_exc is not None else None)
+        ),
         # Why safe_str: job_exc is the actor's own exception, its __str__
         # can raise, and this log runs inside the terminal-write failure
         # handler - a raising str() here would escape the handler with a
         # fresh TypeError instead of logging the infra failure.
-        job_error_message=(safe_str(job_exc) if job_exc is not None else None),
-        job_error_traceback=_format_exc(job_exc) if job_exc is not None else None,
+        job_error_message=(
+            job_exc.remote_error_message
+            if isinstance(job_exc, IsolatedActorError)
+            else (safe_str(job_exc) if job_exc is not None else None)
+        ),
+        job_error_traceback=(
+            job_exc.remote_error_traceback
+            if isinstance(job_exc, IsolatedActorError)
+            else (_format_exc(job_exc) if job_exc is not None else None)
+        ),
         infra_error_class=safe_type_name(infra_exc),
         infra_error_message=str(infra_exc),
         infra_error_traceback=_format_exc(infra_exc),
@@ -766,6 +781,87 @@ async def _handle_timeout(
         return "failed"
 
 
+async def _report_snooze_deadline_exceeded(
+    *,
+    backend: Backend,
+    job: JobRow,
+    span: trace.Span,
+    log: structlog.stdlib.BoundLogger,
+    actor_config: ActorConfigLike,
+    error_reporter: ErrorReporter | None,
+    include_snooze_count: bool = False,
+    bucket_name: str | None = None,
+) -> None:
+    """Emit all terminal-failure signals when ``mark_snoozed`` lands ``"failed"``
+    (crossing ``schedule_to_close``)."""
+    record_job_timeout(job.actor, kind="schedule_to_close")
+    span.add_event(
+        "lifecycle.failed",
+        attributes={
+            "from_state": "running",
+            "to_state": "failed",
+            "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
+        },
+    )
+    hook_row = await _post_write_row(backend, job)
+    if bucket_name is not None:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+            bucket_name=bucket_name,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            bucket_name=bucket_name,
+        )
+    elif include_snooze_count:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+            snooze_count=hook_row.snooze_count,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+    else:
+        _log_job_failed(
+            log,
+            job,
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+        log_state_change(
+            log,
+            from_state="running",
+            to_state="failed",
+            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+        )
+    deadline_exc = TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED)
+    await invoke_on_retry_exhausted(
+        actor_config.on_retry_exhausted,
+        hook_row,
+        deadline_exc,
+        actor_config.on_retry_exhausted_timeout,
+        log=log,
+    )
+    await invoke_error_reporter(
+        error_reporter,
+        hook_row,
+        deadline_exc,
+        log=log,
+    )
+
+
 async def _handle_snooze(
     backend: Backend,
     job: JobRow,
@@ -814,44 +910,14 @@ async def _handle_snooze(
         )
         return "scheduled"
     elif tri == "failed":
-        record_job_timeout(job.actor, kind="schedule_to_close")
-        span.add_event(
-            "lifecycle.failed",
-            attributes={
-                "from_state": "running",
-                "to_state": "failed",
-                "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
-            },
-        )
-        hook_row = await _post_write_row(backend, job)
-        # The snooze_count log field reads the row counter the terminal
-        # write left behind: the rejected deferral never landed, so the
-        # column still counts only the snoozes that did.
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            snooze_count=hook_row.snooze_count,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-        )
-        await invoke_on_retry_exhausted(
-            actor_config.on_retry_exhausted,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            actor_config.on_retry_exhausted_timeout,
+        await _report_snooze_deadline_exceeded(
+            backend=backend,
+            job=job,
+            span=span,
             log=log,
-        )
-        await invoke_error_reporter(
-            error_reporter,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            log=log,
+            actor_config=actor_config,
+            error_reporter=error_reporter,
+            include_snooze_count=True,
         )
         return "failed"
     else:
@@ -1032,42 +1098,14 @@ async def _handle_reservation_class_denied(
         )
         return "scheduled"
     elif tri == "failed":
-        record_job_timeout(job.actor, kind="schedule_to_close")
-        span.add_event(
-            "lifecycle.failed",
-            attributes={
-                "from_state": "running",
-                "to_state": "failed",
-                "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
-            },
-        )
-        hook_row = await _post_write_row(backend, job)
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=e.bucket_name,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=e.bucket_name,
-        )
-        await invoke_on_retry_exhausted(
-            actor_config.on_retry_exhausted,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            actor_config.on_retry_exhausted_timeout,
+        await _report_snooze_deadline_exceeded(
+            backend=backend,
+            job=job,
+            span=span,
             log=log,
-        )
-        await invoke_error_reporter(
-            error_reporter,
-            hook_row,
-            TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED),
-            log=log,
+            actor_config=actor_config,
+            error_reporter=error_reporter,
+            bucket_name=e.bucket_name,
         )
         return "failed"
     else:
@@ -1100,28 +1138,38 @@ async def _handle_generic_exception(
     *text* is the rendering the ``attempt.N`` span already made of *e* when
     the exception escaped the span; rendered here when the caller has none.
     """
-    if text is None:
-        text = render_exception(e)
-    # The message and traceback are derived from an uncontrolled exception:
-    # rejecting them (the ErrorInfo guard's job for caller-supplied text)
-    # would strand the very job the text describes, the terminal write
-    # must land with the defect visible as an escape sequence. Why
-    # safe_str, not str(): the actor's exception class is attacker-adjacent
-    # code and its __str__ can raise; an unguarded str() here would convert
-    # inside this handler and defeat the per-attempt capture contract (the
-    # row would stay running until lease expiry instead of recording the
-    # actor's failure). Raw text, not safe_exception_message: the
-    # render-once invariant owns scrubbing (text above), the row keeps the
-    # raw message exactly as before the guard.
-    error_class = safe_type_name(e)
-    error_info = ErrorInfo(
-        error_class=error_class,
-        error_message=sanitize_nul_str(safe_str(e)),
-        error_traceback=sanitize_nul_str(text.raw_stacktrace),
-    )
-    # The log channel leaves the trust boundary and carries the scrubbed text.
-    log_message = text.message.log_escaped()
-    log_traceback = text.stacktrace.log_escaped()
+    if isinstance(e, IsolatedActorError):
+        error_class = e.remote_error_class
+        error_info = ErrorInfo(
+            error_class=error_class,
+            error_message=sanitize_nul_str(e.remote_error_message),
+            error_traceback=sanitize_nul_str(e.remote_error_traceback),
+        )
+        log_message = ScrubbedText(e.remote_error_message).log_escaped()
+        log_traceback = ScrubbedText(e.remote_error_traceback).log_escaped()
+    else:
+        if text is None:
+            text = render_exception(e)
+        # The message and traceback are derived from an uncontrolled exception:
+        # rejecting them (the ErrorInfo guard's job for caller-supplied text)
+        # would strand the very job the text describes, the terminal write
+        # must land with the defect visible as an escape sequence. Why
+        # safe_str, not str(): the actor's exception class is attacker-adjacent
+        # code and its __str__ can raise; an unguarded str() here would convert
+        # inside this handler and defeat the per-attempt capture contract (the
+        # row would stay running until lease expiry instead of recording the
+        # actor's failure). Raw text, not safe_exception_message: the
+        # render-once invariant owns scrubbing (text above), the row keeps the
+        # raw message exactly as before the guard.
+        error_class = safe_type_name(e)
+        error_info = ErrorInfo(
+            error_class=error_class,
+            error_message=sanitize_nul_str(safe_str(e)),
+            error_traceback=sanitize_nul_str(text.raw_stacktrace),
+        )
+        # The log channel leaves the trust boundary and carries the scrubbed text.
+        log_message = text.message.log_escaped()
+        log_traceback = text.stacktrace.log_escaped()
     log.warning(
         "job_exception",
         job_id=str(job.id),

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from taskq._close import registry_has_isolated_actors
 from taskq.actor import ActorRef
 from taskq.auth import PgCredentialProvider
 from taskq.doctor.engine import DoctorContext, doctor_report, unknown_taskq_env_vars
@@ -46,6 +47,7 @@ async def run(
     :func:`taskq.doctor.fetchers.collect`).
     """
     reads = await collect(settings, pg_provider=pg_provider)
+    has_isolated_actors = registry_has_isolated_actors(registry)
     context = DoctorContext(
         registry=registry,
         reads=reads,
@@ -54,7 +56,9 @@ async def run(
         # why the scan is part of the report (see unknown_taskq_env_vars).
         unknown_env_vars=unknown_taskq_env_vars(),
         timescaledb_flag=settings.timescaledb_hypertables,
-        worst_case_shutdown_seconds=settings.worst_case_shutdown_seconds,
+        worst_case_shutdown_seconds=settings.worst_case_shutdown_seconds_for(
+            has_isolated_actors=has_isolated_actors,
+        ),
         platform_grace_seconds=platform_grace_seconds,
     )
     render_report(context, doctor_report(context))

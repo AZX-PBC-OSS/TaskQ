@@ -73,6 +73,7 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | `on_cancel` | `OnCancel \| None` | `None` | Callback invoked when a running job ends `cancelled`, beside the terminal write. Receives `(job_row)`: a cancelled attempt produced no result. Best-effort and timeout-bounded like the hooks above; see [Job Cancellation: `on_cancel` hook](cancellation.md#11-the-on_cancel-hook). |
 | `on_cancel_timeout` | `float` | `3.0` | Seconds allowed for `on_cancel` to complete before it is abandoned. |
 | `priority` | `int` | `0` | Default dispatch priority for jobs enqueued without an explicit `priority=`. Must fit `smallint` range (-32768..32767). |
+| `isolate` | `bool` | `False` | Run this sync (`def`) actor in a pre-warmed child worker process pool instead of `asyncio.to_thread()`. Prevents GIL starvation of the worker event loop and enables hard `start_to_close`/cancellation termination. Payload-only (`def handler(payload: P) -> R \| None`); rejects `async def`, `JobContext`, DI dependencies, and non-importable callables at decoration time. See [Process-isolated sync actors](#process-isolated-sync-actors). |
 
 !!! warning "`on_cancel` cannot fire for a job cancelled before it ran"
     The hook runs on the worker that was executing the attempt. A job cancelled
@@ -450,6 +451,45 @@ Rate-limit acquisition/release runs in the event loop before/after `asyncio.to_t
 
 Sub-job enqueues from a sync actor use the autonomous commit path (acquires a fresh pool connection). The transactional LOOP-scope connection path is unavailable from threads.
 
+### Process-isolated sync actors
+
+CPU-bound pure-Python loops or C extensions that hold the GIL inside a plain `def` actor can still starve the parent worker's event loop when run under `asyncio.to_thread()`, and Python threads cannot be forcibly interrupted when `start_to_close` expires. Set `isolate=True` to execute a sync actor in a dedicated pre-warmed `spawn` child process pool:
+
+```python no-exec — not executed: fragment illustrating module-level isolated actor declaration
+from pydantic import BaseModel
+from taskq import actor
+
+
+class RenderInput(BaseModel):
+    document_id: str
+    dpi: int = 300
+
+
+class RenderOutput(BaseModel):
+    byte_count: int
+
+
+@actor(isolate=True, queue="cpu")
+def render_document(payload: RenderInput) -> RenderOutput:
+    # Runs in a dedicated child Python process; never holds the parent worker's GIL.
+    return RenderOutput(byte_count=payload.dpi * 1024)
+```
+
+Constraints enforced at decoration time and worker boot:
+
+- **Sync and payload-only:** `@actor(isolate=True)` rejects `async def` handlers, `JobContext` parameters, and DI dependency parameters with `ValueError`, and non-`bool` `isolate` values with `TypeError`.
+- **Importable top-level target:** Lambdas, local functions/closures (`<locals>`), and `__main__`-defined functions are rejected at decoration time. Worker boot imports and verifies every `isolate=True` actor's `ActorRef` and declaration fingerprint before opening the pool or claiming jobs.
+- **POSIX required:** Process isolation uses `asyncio.create_subprocess_exec` (`spawn`, never `fork`), POSIX process groups (`start_new_session=True`, `os.killpg`), and dedicated OS pipes with length-prefixed `orjson` JSON framing (zero `pickle`). Non-POSIX platforms refuse worker boot loudly instead of silently degrading to threads.
+- **Zero-cost gate:** Workers whose actor registry has no `isolate=True` actors spawn zero child processes.
+- **Hard timeouts and cancellation:** When `start_to_close` expires or shutdown forces cancellation, only the offending slot's process group receives `SIGTERM`, followed after `TASKQ_ISOLATE_KILL_GRACE` by `SIGKILL` and `waitpid()` reaping. Sibling slots continue serving uninterrupted. Process-group termination provides lifecycle containment for child processes remaining in that group, not a security sandbox.
+- **Crash recovery:** A mid-flight crash (`SIGKILL`/OOM, `SIGSEGV`, unexpected EOF, or protocol violation) reaps the dead slot, logs `isolated-worker-crashed` with a scrubbed per-task `stderr` tail, respawns a replacement asynchronously, and raises `IsolatedProcessCrashedError` (which bypasses custom `retry_classifier` hooks and follows the actor's static `RetryPolicy`). Pre-send child deaths also emit `isolated-worker-crashed` and increment `taskq.isolate.process_crashes_total` while recovering transparently on the first attempt.
+- **IPC request size limit:** Encoded parent-to-child IPC request frames are capped at **64 MiB** (`MAX_INBOUND_FRAME_BYTES`). The parent enforces this cap before writing to the child pipe: an oversized request fails terminally and non-retryably with `IsolatedPayloadTooLargeError` without crashing, killing, or respawning any child slot.
+- **Pool saturation vs unavailability:** When all healthy slots remain busy past `TASKQ_ISOLATE_STARTUP_TIMEOUT` (for example when `TASKQ_ISOLATE_POOL_SIZE < TASKQ_MAX_CONCURRENCY` under long-running CPU jobs), the unstarted job is released back to the queue with `released_reason="isolate-pool-saturated"` and `isolate-pool-saturated-release` warning logs — distinct from `"isolate-pool-unavailable"` / `isolate-pool-unavailable-release` when the pool is closed or cannot spawn healthy slots. Both unstarted releases refund the claim's attempt increment without incrementing `snooze_count` or `rate_limit_blocked_count`.
+- **Child stdout/stderr and logging:** Isolated child `stdout` and `stderr` are drained asynchronously so OS pipe buffers never deadlock a chatty child. Child `logging` / `structlog` output writes to the child process's `stderr` pipe (never streamed live to the parent worker's `stdout`/`stderr`) and is only surfaced when retained in the bounded per-task `stderr_tail` (8 KiB, credential-scrubbed, cleared before each task) of an `isolated-worker-crashed` or `isolate-slot-killed` diagnostic.
+- **`on_success` hooks:** When `on_success` is registered on an `@actor(isolate=True)` handler, the parent worker reconstructs the typed return value from the persisted JSON bytes via `ActorRef.result_adapter`. Fields transformed or omitted during JSON serialization — such as masked `SecretStr` values or `Field(exclude=True)` fields — therefore reflect the persisted JSON representation rather than the child's live Python object. If `result_adapter` rejects the child's JSON, the healthy child slot returns to the pool immediately and the job fails non-retryably with `IsolatedResultValidationError`.
+- **Memory and shutdown sizing:** Each pool slot pre-warms a separate Python interpreter process that imports all isolated actor modules, and the pool is pre-warmed **per worker process** whenever any `@actor(isolate=True)` actor is present in the worker's registry — regardless of which queues the worker subscribes to (because stored queue assignments in `actor_config` can change after boot without restarting). Running multiple worker replicas or a multi-worker [workgroup](workgroups.md#process-isolated-actors-in-a-workgroup) therefore multiplies total child processes across workers (`isolated-pool-opened` logs `pool_size`, `actor_count`, and `queues` per worker, and the workgroup supervisor logs `workgroup-isolated-pool-sizing` with `total_isolated_children`). Size `TASKQ_ISOLATE_POOL_SIZE` explicitly against your container memory limit (and optionally enable `TASKQ_ISOLATE_MAX_MEMORY_MB`) rather than relying on the CPU-count default when memory is tight. Workers hosting `@actor(isolate=True)` also add `TASKQ_ISOLATE_KILL_GRACE + 2s` (`4s` at the default `2s` kill grace → `46s` close tail, `91s` worst case, `~96s` sibling crash) to the modelled shutdown budget; set `TASKQ_TERMINATION_GRACE_PERIOD=100` (and platform grace `>= 110s` / `120s`) to keep margin above the budget.
+- **Testing:** `InMemoryBackend.run_until_drained()` does not spawn child processes or auto-invoke `isolate=True` handlers; register an explicit stub with `backend.register_stub(my_actor, ...)` to run the handler inline in-process for fast unit tests. Stubbed in-memory runs do not exercise child-process IPC, `IsolatedProcessCrashedError`, or child-side `retry_classifier` evaluation — verify those behaviours against `IsolatedProcessPool` or a real worker.
+
 ---
 
 ## `ActorRef[P, R]`
@@ -480,7 +520,8 @@ for tests and simulators.
 | `rate_limits` | `list[str \| KeyedRateLimitRef \| TokenBucket \| SlidingWindow] \| None` | Rate-limit bucket names, keyed refs, or bucket objects. |
 | `reservations` | `list[str \| KeyedReservationRef \| ConcurrencyReservation] \| None` | Concurrency reservation names, keyed refs, or reservation objects. |
 | `wants_ctx` | `bool` | Whether the handler declared a `JobContext` parameter. |
-| `is_sync` | `bool` | `True` when the handler is a plain `def` (not `async def`). Sync actors run via `asyncio.to_thread()`. |
+| `is_sync` | `bool` | `True` when the handler is a plain `def` (not `async def`). Sync actors run via `asyncio.to_thread()` (or in the isolated process pool when `isolate=True`). |
+| `isolate` | `bool` | `True` when the sync handler runs in the worker's pre-warmed isolated process pool (`@actor(isolate=True)`). |
 | `dependencies` | `dict[str, type[object]]` | DI parameter names mapped to their annotated types. |
 | `fn` | `Callable[..., object]` | The underlying handler (sync or async). Prefer `__call__` for invocation. |
 

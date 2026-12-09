@@ -44,7 +44,6 @@ from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
 
 from taskq._forkguard import assert_own_process
-from taskq._json import dumps as _json_dumps
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq._validation import validate_actor_payload
 from taskq.backend._protocol import (
@@ -71,6 +70,7 @@ from taskq.constants import (
 )
 from taskq.context import CancelOrigin, JobContext
 from taskq.exceptions import (
+    IsolatedActorError,
     ReservationUnavailable,
     ResultTooLarge,
     RetryAfter,
@@ -81,6 +81,7 @@ from taskq.exceptions import (
 from taskq.obs import (
     ErrorReporter,
     ExceptionText,
+    ScrubbedText,
     bind_job_context,
     get_logger,
     log_state_change,
@@ -120,10 +121,17 @@ from taskq.worker._handlers import (
     _dispatch_exception,
     _handle_reservation_class_denied,
     _log_terminal_write_failed,
+    _report_snooze_deadline_exceeded,
     _StartToCloseExceededError,
     _terminal_write_with_retry,
     _TerminalWriteFailed,
 )
+from taskq.worker._isolate import (
+    IsolatedPoolSaturatedError,
+    IsolatedPoolUnavailableError,
+    _PreEncodedResult,
+)
+from taskq.worker._result_encoding import encode_result as _encode_result
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry registration for a detached tx unwind: the designated-writer contract mirrors the ctx stash beside it; no cycle (_watchdog imports nothing from the consumer side).
     register_tracked_actor_handle,
 )
@@ -354,38 +362,6 @@ def bind_job_log(
         trace_id=trace_id,
         batch_id=batch_id,
     )
-
-
-def _encode_result(result: object, max_bytes: int = MAX_RESULT_BYTES) -> bytes | None:
-    """Serialize an actor return value to orjson bytes exactly once.
-
-    ``BaseModel`` results are dumped via ``model_dump(mode="json")``;
-    ``dict`` results are dumped as-is (the actor contract guarantees
-    ``dict[str, object]``); all other types return ``None`` (no result
-    stored).  Raises :class:`ResultTooLarge` (non-retryable, a re-run
-    returns the same oversized value) when the serialized size exceeds
-    *max_bytes*, which the callers take from
-    ``WorkerSettings.result_max_bytes`` and which defaults to
-    :data:`~taskq.constants.MAX_RESULT_BYTES`.
-
-    The returned bytes are the result's only serialization: they reach the
-    backend as the ``result_bytes`` terminal-write parameter, which binds
-    them decoded and stores ``len`` as ``result_size_bytes`` without
-    serializing again.  The NUL guard deliberately does not run here, it
-    stays at the terminal write (the single consumption point), so a
-    recording backend observes the exact bytes.
-    """
-    storable: object
-    if isinstance(result, BaseModel):
-        storable = result.model_dump(mode="json")
-    elif isinstance(result, dict):
-        storable = result  # pyright: ignore[reportUnknownVariableType]  # Why: run_actor returns Awaitable[object]; isinstance narrows to dict[Unknown, Unknown]. At runtime the actor contract guarantees dict[str, object]; the value flows through the object-typed storable and orjson's Any parameter unharmed.
-    else:
-        return None
-    data = _json_dumps(storable)
-    if len(data) > max_bytes:
-        raise ResultTooLarge(f"result size {len(data)} bytes exceeds {max_bytes} byte cap")
-    return data
 
 
 async def _pre_terminal_flush(
@@ -1041,6 +1017,9 @@ async def _with_acquire_cancel_fallback(
     return outcome
 
 
+type UnstartedReleaseOutcome = Literal["scheduled", "failed", "cancelled", "noop"]
+
+
 async def _release_unstarted_row(
     backend: Backend,
     job: JobRow,
@@ -1065,7 +1044,7 @@ async def _release_unstarted_row(
     ) = None,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Release a pre-registration row and finish any cancel fall-through.
 
     One implementation for the shutdown seam and the dispatch-side arms. A
@@ -1189,6 +1168,42 @@ async def _release_unstarted_row(
     return None if settled == "failed" else "noop"
 
 
+async def _finish_unstarted_release_outcome(
+    release_outcome: UnstartedReleaseOutcome | None,
+    *,
+    backend: Backend,
+    job: JobRow,
+    span: trace.Span,
+    log: structlog.stdlib.BoundLogger,
+    actor_config: ActorConfigLike | None,
+    error_reporter: ErrorReporter | None,
+) -> AttemptOutcome:
+    """Map an unstarted-row release result onto :data:`AttemptOutcome`.
+
+    Fires terminal deadline-exceeded reporting when ``mark_snoozed`` landed on
+    its deadline arm (``"failed"``), and never reports an unlanded release
+    (``"noop"`` or ``None``) as ``"scheduled"``.
+    """
+    if release_outcome == "failed":
+        if actor_config is not None:
+            await _report_snooze_deadline_exceeded(
+                backend=backend,
+                job=job,
+                span=span,
+                log=log,
+                actor_config=actor_config,
+                error_reporter=error_reporter,
+            )
+        return "failed"
+    if release_outcome == "cancelled":
+        return "cancelled"
+    if release_outcome == "scheduled":
+        return "scheduled"
+    # "noop" (fenced out) or None (write failed and row disowned): never
+    # report an unlanded release as "scheduled".
+    return "noop"
+
+
 async def _release_shutdown_unstarted(
     backend: Backend,
     job: JobRow,
@@ -1199,6 +1214,9 @@ async def _release_shutdown_unstarted(
     settings: WorkerSettings | None,
     progress_buffers: "dict[UUID, _ProgressBuffer] | None",
     disowned_jobs: set[UUID] | None,
+    span: trace.Span | None = None,
+    actor_config: ActorConfigLike | None = None,
+    error_reporter: ErrorReporter | None = None,
 ) -> AttemptOutcome:
     """Release a pre-registration row at the take-to-register shutdown seam.
 
@@ -1227,8 +1245,17 @@ async def _release_shutdown_unstarted(
         noop_kind="shutdown_release_noop",
         released_event="shutdown-released-before-body",
         released_kind="shutdown_released_before_body",
+        outcome="released",
     )
-    return "cancelled" if outcome == "cancelled" else "scheduled"
+    return await _finish_unstarted_release_outcome(
+        outcome,
+        backend=backend,
+        job=job,
+        span=span if span is not None else trace.get_current_span(),
+        log=log,
+        actor_config=actor_config,
+        error_reporter=error_reporter,
+    )
 
 
 async def consume_one_job(
@@ -1256,6 +1283,7 @@ async def consume_one_job(
     error_reporter: ErrorReporter | None = None,
     fallback_result_ttl: timedelta | None = None,
     job_log: structlog.stdlib.BoundLogger | None = None,
+    prepare_execution: Callable[[], contextlib.AbstractAsyncContextManager[object]] | None = None,
 ) -> AttemptOutcome:
     """Run one job's full  try/except sequence.
 
@@ -1435,10 +1463,11 @@ async def consume_one_job(
             # draining (the orchestrator's entry), so the two are one signal
             # with no await between them. This row never reached an actor, so
             # the claim bought nothing and spends nothing: mark_snoozed's
-            # default arm refunds the attempt increment and releases the row to
-            # the fleet on a short delay - the same bounded, fenced release the
-            # actor-not-found arm applies - and the outer finally below returns
-            # the acquired composition. The claim intent stays live until the
+            # ``outcome="released"`` arm refunds the attempt increment without
+            # incrementing snooze_count or rate_limit_blocked_count and releases
+            # the row to the fleet on a short delay - the same bounded, fenced
+            # release the actor-not-found arm applies - and the outer finally
+            # below returns the acquired composition. The claim intent stays live until the
             # consumer loop's own finally resolves it, so every hand-back pass
             # keeps excluding the row while this release is in flight. On an
             # infra failure the row stays running and is disowned: the
@@ -1454,6 +1483,9 @@ async def consume_one_job(
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
+                    span=consumer_span,
+                    actor_config=actor_config,
+                    error_reporter=error_reporter,
                 )
             )
 
@@ -1590,6 +1622,7 @@ async def consume_one_job(
         # re-raise to the terminal handler below so the traceback is rendered
         # and scrubbed once, not once per sink.
         attempt_text: ExceptionText | None = None
+        pool_release_exc: IsolatedPoolSaturatedError | IsolatedPoolUnavailableError
         try:
             with safe_start_span(
                 f"attempt.{job.attempt}",
@@ -1646,6 +1679,7 @@ async def consume_one_job(
                             settings=_effective_settings,
                             worker_pool=_effective_pool,
                             fallback_result_ttl=fallback_result_ttl,
+                            prepare_execution=prepare_execution,
                         )
                         if _auto_outcome == "succeeded":
                             consumer_span.add_event(
@@ -1654,6 +1688,20 @@ async def consume_one_job(
                             )
                             log_state_change(ctx.log, from_state="running", to_state="succeeded")
                         return _auto_outcome
+                except (IsolatedPoolSaturatedError, IsolatedPoolUnavailableError) as pool_exc:
+                    # Expected pre-start capacity release: the isolated actor
+                    # never started, so record truthful non-ERROR span
+                    # attributes and absorb the exception before exiting
+                    # safe_start_span (which marks escaped exceptions ERROR).
+                    if attempt_span.is_recording():
+                        release_reason = (
+                            "isolate-pool-saturated"
+                            if isinstance(pool_exc, IsolatedPoolSaturatedError)
+                            else "isolate-pool-unavailable"
+                        )
+                        attempt_span.set_attribute("taskq.attempt.outcome", "released")
+                        attempt_span.set_attribute("taskq.release_reason", release_reason)
+                    pool_release_exc = pool_exc
                 except Exception as exc:
                     # Recorded here rather than by safe_start_span's fallback
                     # (which renders afresh) so the handler can share the text.
@@ -1668,9 +1716,62 @@ async def consume_one_job(
                     # the generic handler renders its traceback itself when
                     # *text* arrives None.
                     if attempt_span.is_recording():
-                        attempt_text = render_exception(exc)
+                        if isinstance(exc, IsolatedActorError):
+                            attempt_text = ExceptionText(
+                                type_name=exc.remote_error_class,
+                                raw_stacktrace=exc.remote_error_traceback,
+                                message=ScrubbedText(exc.remote_error_message),
+                                stacktrace=ScrubbedText(exc.remote_error_traceback),
+                            )
+                        else:
+                            attempt_text = render_exception(exc)
                         record_exception_text(attempt_span, attempt_text)
                     raise
+
+            # Every normal or error path inside the attempt span returns or
+            # re-raises; reaching here means pool_release_exc was captured above
+            # as an expected pre-start capacity/unavailability release.
+            is_saturated = isinstance(pool_release_exc, IsolatedPoolSaturatedError)
+            event_prefix = "isolate-pool-saturated" if is_saturated else "isolate-pool-unavailable"
+            kind_prefix = event_prefix.replace("-", "_")
+            job_log.warning(
+                f"{event_prefix}-release",
+                kind=f"{kind_prefix}_release",
+                job_id=str(job.id),
+                actor=job.actor,
+                error=str(pool_release_exc),
+            )
+            release_outcome = await shield_until_complete(
+                _release_unstarted_row(
+                    backend,
+                    job,
+                    worker_id,
+                    event_prefix=event_prefix,
+                    snooze_for=timedelta(seconds=5),
+                    metadata_update={"released_reason": event_prefix},
+                    log=job_log,
+                    redis_client=_effective_redis,
+                    settings=_effective_settings,
+                    progress_buffers=_progress_buffers,
+                    disowned_jobs=_disowned_jobs,
+                    release_failed_event=f"{event_prefix}-release-failed",
+                    cancel_failed_event="cancel-fenced-release-failed",
+                    noop_event=f"{event_prefix}-release-noop",
+                    noop_kind=f"{kind_prefix}_release_noop",
+                    released_event=f"{event_prefix}-released",
+                    released_kind=f"{kind_prefix}_released",
+                    outcome="released",
+                )
+            )
+            return await _finish_unstarted_release_outcome(
+                release_outcome,
+                backend=backend,
+                job=job,
+                span=consumer_span,
+                log=job_log,
+                actor_config=actor_config,
+                error_reporter=error_reporter,
+            )
 
         except asyncio.CancelledError:
             if _completion is _OK:
@@ -2798,6 +2899,7 @@ async def _consume_autonomous(
     settings: WorkerSettings | None = None,
     worker_pool: asyncpg.Pool | None = None,
     fallback_result_ttl: timedelta | None = None,
+    prepare_execution: Callable[[], contextlib.AbstractAsyncContextManager[object]] | None = None,
 ) -> AttemptOutcome:
     """Autonomous success path, no LOOP-scope connection.
 
@@ -2820,7 +2922,11 @@ async def _consume_autonomous(
         worker_pool if worker_pool is not None else (deps.worker_pool if deps is not None else None)
     )
 
-    result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
+    if prepare_execution is not None:
+        async with prepare_execution():
+            result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
+    else:
+        result = await _enforce_start_to_close(run_actor, job, ctx, timeout)
 
     # Why no cancel-phase check between the actor's return and the success
     # write: the actor returned a value, so the attempt's outcome is
@@ -2835,10 +2941,19 @@ async def _consume_autonomous(
     _pbuf = await _pre_terminal_flush(job, worker_id, progress_buffers, _auto_pool, _auto_settings)
     _pseq, _pstate = _seq_and_state_after_flush_attempt(_pbuf)
 
-    result_bytes = _encode_result(
-        result,
-        _auto_settings.result_max_bytes if _auto_settings is not None else MAX_RESULT_BYTES,
+    max_result_bytes = (
+        _auto_settings.result_max_bytes if _auto_settings is not None else MAX_RESULT_BYTES
     )
+    if isinstance(result, _PreEncodedResult):
+        result_bytes = result.result_bytes
+        if result_bytes is not None and len(result_bytes) > max_result_bytes:
+            raise ResultTooLarge(
+                f"result size {len(result_bytes)} bytes exceeds {max_result_bytes} byte cap"
+            )
+        hook_result: object = result.typed_result
+    else:
+        result_bytes = _encode_result(result, max_result_bytes)
+        hook_result = result
     try:
         succeeded_landed = await _terminal_write_with_retry(
             lambda: backend.mark_succeeded(
@@ -2880,7 +2995,7 @@ async def _consume_autonomous(
     await invoke_on_success(
         actor_config.on_success,
         job,
-        result,
+        hook_result,
         actor_config.on_success_timeout,
         log=log,
     )
