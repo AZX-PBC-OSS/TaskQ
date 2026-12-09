@@ -1095,6 +1095,85 @@ self-isolates it. If you build worker env dicts for that tier, set
 `WorkerSettings.load_from_dict(...)` so an incoherent timing override fails at
 fixture setup rather than inside the container.
 
+### Embedded worker readiness
+
+A harness that launches a real worker inside the test's own event loop needs
+to know when bootstrap finished: pools opened, the `workers` row registered,
+actor and queue capacity synced, crons converged, health listener startup
+finished (when health is enabled), and the consumer loops spawned. Polling the
+database or calling `asyncio.sleep(...)` cannot tell you that, and a startup
+failure before the
+live loop leaves a naive waiter hanging forever.
+
+Pass `ready_event` to `worker_main_async` and wait for it with
+`asyncio.FIRST_COMPLETED` against the worker task, so the same wait also
+surfaces a failed boot:
+
+```python no-exec — not executed: starts a real worker that runs until its own shutdown, and continues a module the guide is building
+import asyncio
+import contextlib
+
+from taskq.worker.run import worker_main_async
+
+
+async def test_my_actor_round_trips(pg_dsn: str, actor_registry) -> None:
+    ready = asyncio.Event()
+    worker = asyncio.create_task(
+        worker_main_async(
+            make_integration_settings(pg_dsn),
+            actor_registry=actor_registry,
+            cron_registry=[],
+            ready_event=ready,
+        )
+    )
+    ready_waiter = asyncio.create_task(ready.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {ready_waiter, worker},
+            timeout=30.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError("the worker did not signal readiness within 30 seconds")
+        if not ready.is_set():
+            # Startup failed before the live loop: the worker task carries
+            # the real cause, and ready_event stays unset forever.
+            worker.result()
+            raise AssertionError("the worker exited before it signalled readiness")
+        if worker in done:
+            # A clean until_idle exit is not a failed boot, but this test
+            # still requires a live worker for its advertised round-trip.
+            worker.result()
+            raise AssertionError("the worker exited before the workload ran")
+
+        # Bootstrap completed: enqueue work and assert on results.
+
+    finally:
+        ready_waiter.cancel()
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ready_waiter
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+```
+
+What the event means, exactly: all required bootstrap work has finished
+(pool open, worker registration, actor and queue capacity sync, rate-limit
+and reservation sync, cron registration and convergence, isolated process-pool
+warm-up, and health/metrics listener startup when health is enabled) and every
+long-lived sibling task has been spawned. It is raised synchronously, with no
+intervening `await`, so a waiter never observes a half-started worker. It does
+**not** promise that the first heartbeat has landed, so `/ready` can still
+answer `503` for a beat afterwards; probe `/live` when you need to confirm
+that a health listener is serving.
+
+A boot that raises before the live loop never raises the event, which is why
+the wait above also watches the worker task: waiting on the event alone turns
+a startup failure into a wait until the timeout, while watching both surfaces
+the exception immediately through the completed task. The synchronous
+`worker_main` has no `ready_event` — it owns its loop and returns only once
+the worker is done.
+
 ### PG row helpers
 
 `taskq.testing.pg` provides helpers for creating test fixtures directly in PG:

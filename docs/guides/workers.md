@@ -115,6 +115,35 @@ The guard needs the main thread: the disposition is process-global and `signal.s
 
 `SIGINT` is untouched everywhere; its `KeyboardInterrupt` contract stays live throughout.
 
+### Embedded in your own loop (`worker_main_async`)
+
+`worker_main_async` is the same worker with the loop taken from the caller: it
+awaits the full bootstrap and run on the loop that is already running, so an
+application can build loop-bound dependencies (asyncpg pools) and its actors
+first. Same parameters (plus the `ready_event` signal below) and same exit
+codes as `worker_main`.
+
+When you launch it as a background task, pass `ready_event` to learn when
+startup finished: pools open, the `workers` row registered, actor and queue
+capacity synced, rate limits and reservations synced, crons converged, the
+isolated process pool warmed, health/metrics listener startup finished (when
+health is enabled), and every long-lived sibling task spawned. The event is
+raised synchronously at that boundary, before the worker parks on its shutdown
+event. It does not promise
+that a heartbeat has landed, so `/ready` may still answer `503` for a beat;
+`/live` answers as soon as the listener is serving.
+
+A startup that raises before the live loop never raises the event, so wait on
+the event and the worker task together with
+`asyncio.wait(..., return_when=asyncio.FIRST_COMPLETED)`: the failure then
+arrives as the task's own exception instead of a wait that outlives its
+timeout. The [testing guide](testing.md#embedded-worker-readiness) carries the
+full pattern and its teardown.
+
+`ready_event` is deliberately absent from `worker_main`: an `asyncio.Event` is
+bound to the loop that created it, and `worker_main` owns its loop and returns
+only once the worker has stopped.
+
 ### Host-managed logging (`configure_logging=False`)
 
 Both `worker_main` and `worker_main_async` default to `configure_logging=True`, calling `taskq.obs.setup_logging()` with `settings.log_level`, `settings.log_format`, and `settings.log_events_level`. Services that configure `structlog` and stdlib root handlers themselves should pass `configure_logging=False`: TaskQ leaves the host's `structlog` chain, `logging.root.handlers`, and `logging.root.level` untouched while still applying `TASKQ_LOG_LEVEL` to `logging.getLogger("taskq")` and `TASKQ_LOG_EVENTS_LEVEL` via `taskq.obs.set_events_level()`. Include `taskq.obs.events_level_filter` in your processor list (or call `taskq.obs.install_events_level_filter()` once at worker bootstrap) to wire event-stream filtering. See [Structured logging — embedding in a host that owns logging](observability.md#embedding-taskq-in-a-host-that-owns-logging) for full details and caveats.

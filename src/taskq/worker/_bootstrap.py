@@ -1930,6 +1930,7 @@ async def _main(
     idle_settle_window: float | None = None,
     idle_poll_interval: float | None = None,
     idle_max_runtime: float | None = None,
+    ready_event: asyncio.Event | None = None,
 ) -> int:
     """Worker bootstrap: open deps, wire TaskGroup of siblings, run to shutdown.
 
@@ -2006,6 +2007,19 @@ async def _main(
     With ``until_idle=True``, returns 0 (all jobs succeeded), 3 (some
     jobs failed), or 4 (max-runtime exceeded). Without ``until_idle``,
     returns 0 on clean shutdown.
+
+    ``ready_event`` is raised once, synchronously, at the boundary where
+    startup has completed and the live loop is about to begin: every boot
+    step (pool open, worker registration, actor and queue config sync,
+    rate-limit/reservation sync, cron convergence, the isolated process-pool
+    warm-up, and health/metrics listener startup when health is enabled) is
+    already done, and every long-lived ``TaskGroup`` sibling is spawned,
+    including ``drain_monitor_loop`` under ``until_idle``. No ``await``
+    intervenes between the last sibling being spawned and this raise, so a
+    waiter woken by the event never observes a half-started worker. It stays
+    unset when startup raises before the live loop: a wait that can never be
+    satisfied is exactly the hang this parameter exists to remove, so pair it
+    with :func:`worker_main_async`'s ``FIRST_COMPLETED`` wait pattern.
     """
     from taskq.worker.run import (
         _emit_resolved_capacity_startup_lines,
@@ -2984,6 +2998,16 @@ async def _main(
                             name="worker.drain_monitor",
                         )
 
+                    # Readiness for in-process callers that launch this
+                    # coroutine as a background task. Raised synchronously,
+                    # with no intervening await after the last sibling was
+                    # spawned, so a waiter never observes a half-started
+                    # worker; deliberately not in a finally, so a boot that
+                    # raised earlier leaves it unset and the caller's paired
+                    # worker task is the one that reports the failure.
+                    if ready_event is not None:
+                        ready_event.set()
+
                     try:
                         await shutdown_event.wait()
                     except asyncio.CancelledError:
@@ -3586,7 +3610,9 @@ def worker_main(
     Because this function owns the loop, an application that must build
     loop-bound dependencies (asyncpg pools) before constructing its actors
     cannot use it - await :func:`worker_main_async` from its own coroutine
-    instead. Both take exactly these parameters.
+    instead. Both take the same parameters, except that ``worker_main_async``
+    also takes ``ready_event``, which cannot exist here: an
+    :class:`asyncio.Event` is bound to the loop that created it.
 
     ``actor_registry`` is a mapping from short name to :class:`ActorRef`
     containing every ``@actor``-decorated handler this worker intends to
@@ -3783,13 +3809,14 @@ async def worker_main_async(
     idle_max_runtime: float | None = None,
     ignore_sigterm_on_exit: bool = False,
     configure_logging: bool = True,
+    ready_event: asyncio.Event | None = None,
 ) -> int:
     """Run a worker to completion on the **caller's** event loop.
 
-    Same parameters, same semantics and same exit codes as
-    :func:`worker_main` - which is now the thin synchronous wrapper that
-    drives this coroutine under its own ``asyncio.Runner``. See
-    :func:`worker_main` for what each parameter means.
+    Same parameters (plus ``ready_event``, documented below), same semantics
+    and same exit codes as :func:`worker_main` - which is now the thin
+    synchronous wrapper that drives this coroutine under its own
+    ``asyncio.Runner``. See :func:`worker_main` for what each parameter means.
 
     Why this exists as public API: ``worker_main`` owns the loop, and
     asyncpg pools are **loop-bound**. An application whose actors are
@@ -3836,6 +3863,63 @@ async def worker_main_async(
     ``logging.getLogger("taskq")`` to ``settings.log_level`` — including the
     filter-precondition warnings and the exception-redaction ownership
     :func:`worker_main` documents for the opt-out path.
+
+    ``ready_event`` is this entrypoint's alone (``worker_main`` has no
+    equivalent: an :class:`asyncio.Event` is bound to the loop that created
+    it, and ``worker_main`` owns its loop and only returns once the worker is
+    done). Pass one when you launch the worker as a background task on your
+    own loop and need a deterministic signal to act on — typically an
+    integration harness that enqueues work, or an app that starts its worker
+    alongside its own server::
+
+        async def main() -> int:
+            ready = asyncio.Event()
+            worker = asyncio.create_task(
+                worker_main_async(settings, actor_registry=registry, ready_event=ready)
+            )
+            ready_waiter = asyncio.create_task(ready.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {ready_waiter, worker},
+                    timeout=30.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    raise TimeoutError("worker readiness timed out after 30 seconds")
+                if not ready.is_set():
+                    # Startup failed before the live loop: the worker task
+                    # carries the real cause, the event stays unset forever.
+                    worker.result()
+                    raise AssertionError("the worker exited before readiness")
+                if worker in done:
+                    # A clean until_idle exit is not a failed boot, but this
+                    # caller cannot run its workload against a stopped worker.
+                    worker.result()
+                    raise AssertionError("the worker exited before the workload")
+                # Bootstrap finished: registration, listener startup and
+                # sibling spawning are complete, so enqueue real work.
+                await run_my_workload()
+            finally:
+                ready_waiter.cancel()
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await ready_waiter
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            return 0
+
+    The event is raised once, synchronously, after all required bootstrap
+    work (pools, worker registration, actor/queue capacity sync, rate-limit
+    and reservation sync, cron convergence, isolated process-pool warm-up,
+    and health/metrics listener startup when health is enabled) and after
+    every long-lived sibling task has been spawned. It does **not** mean the
+    first heartbeat has landed or that probes answer ``200``: ``/ready``
+    follows the worker's own readiness checks, so a fresh worker can report
+    not-ready for a beat after
+    this event. A startup that raises before the live loop never raises the
+    event, which is why the ``FIRST_COMPLETED`` wait above watches the
+    worker task as well as the event: a failed boot must surface its
+    exception immediately instead of parking until the timeout.
     """
     from taskq.scheduler import get_registered_crons
 
@@ -3864,6 +3948,7 @@ async def worker_main_async(
             idle_settle_window=idle_settle_window,
             idle_poll_interval=idle_poll_interval,
             idle_max_runtime=idle_max_runtime,
+            ready_event=ready_event,
         )
     finally:
         if ignore_sigterm_on_exit:
