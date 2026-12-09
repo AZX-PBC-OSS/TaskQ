@@ -1210,7 +1210,7 @@ def make_pg_pool_factory(
     granted TTL. Pass one schedule to every factory a consumer rebuilds
     together (:func:`build_worker_connections` does) so they share the
     shortest lease; omitted, the factory declares a schedule of its own,
-    readable with :func:`reload_schedule_of`. A username-bearing
+    readable with :func:`reload_schedule_of`. A dynamic lease-pair
     credential built against a schedule that can derive nothing (no
     configured interval, no reported lease) logs
     ``pg-lease-pair-pinned-without-reload`` naming

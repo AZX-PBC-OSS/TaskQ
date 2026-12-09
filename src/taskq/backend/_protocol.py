@@ -2473,7 +2473,8 @@ class Backend(Protocol):
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
-    and the bounded live-queue operational read.
+    and the three bounded operational reads (live-queue backlog, worker fleet,
+    dead-letter depth).
     Method order grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB

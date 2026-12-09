@@ -571,7 +571,11 @@ async def test_list_workers_plans_are_index_served_without_scanning_jobs(
     # repeats verbatim; an unindexed count would scan the hot table once per
     # returned worker.
     page_indexes = {name for _, _, name, _ in _plan_index_usage(_plan_document(page_plan))}
-    assert "jobs_locked_by_worker_running_idx" in page_indexes
+    assert {
+        "workers_last_seen_idx",
+        "maintenance_leader_pkey",
+        "jobs_locked_by_worker_running_idx",
+    } <= page_indexes
 
 
 async def test_list_workers_never_visits_job_attempts(

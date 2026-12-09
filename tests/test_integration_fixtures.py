@@ -731,8 +731,9 @@ class TestThrowawaySchemaTeardown:
             schema_name: str,
             *,
             settings_overrides: object = None,
+            migration_target: object = None,
         ) -> tuple[AsyncExitStack, object, object]:
-            del pg_dsn, settings_overrides
+            del pg_dsn, settings_overrides, migration_target
             opened_schema.append(schema_name)
             stack = AsyncExitStack()
             stack.callback(events.append, "stack_closed")
@@ -766,8 +767,9 @@ class TestThrowawaySchemaTeardown:
             schema_name: str,
             *,
             settings_overrides: object = None,
+            migration_target: object = None,
         ) -> tuple[AsyncExitStack, object, object]:
-            del pg_dsn, schema_name, settings_overrides
+            del pg_dsn, schema_name, settings_overrides, migration_target
             raise ExpectedSetupError("setup failed")
 
         async def fake_drop(pg_dsn: str, schema_name: str) -> None:
@@ -800,8 +802,9 @@ class TestThrowawaySchemaTeardown:
             schema_name: str,
             *,
             settings_overrides: object = None,
+            migration_target: object = None,
         ) -> tuple[AsyncExitStack, object, object]:
-            del pg_dsn, schema_name, settings_overrides
+            del pg_dsn, schema_name, settings_overrides, migration_target
             stack = AsyncExitStack()
             stack.push_async_callback(fail_close)
             return stack, object(), object()
@@ -830,8 +833,9 @@ class TestThrowawaySchemaTeardown:
             schema_name: str,
             *,
             settings_overrides: object = None,
+            migration_target: object = None,
         ) -> tuple[AsyncExitStack, object, object]:
-            del pg_dsn, schema_name, settings_overrides
+            del pg_dsn, schema_name, settings_overrides, migration_target
             stack = AsyncExitStack()
             stack.callback(events.append, "stack_closed")
             return stack, object(), object()
@@ -854,17 +858,23 @@ class TestThrowawaySchemaTeardown:
     ) -> None:
         """Only a vanished database is clean to ignore; a cancelled drop is loud."""
 
+        events: list[str] = []
+
         async def fake_open(
             pg_dsn: str,
             schema_name: str,
             *,
             settings_overrides: object = None,
+            migration_target: object = None,
         ) -> tuple[AsyncExitStack, object, object]:
-            del pg_dsn, schema_name, settings_overrides
-            return AsyncExitStack(), object(), object()
+            del pg_dsn, schema_name, settings_overrides, migration_target
+            stack = AsyncExitStack()
+            stack.callback(events.append, "stack_closed")
+            return stack, object(), object()
 
         async def fake_drop(pg_dsn: str, schema_name: str) -> None:
             del pg_dsn, schema_name
+            events.append("drop_called")
             raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
 
         monkeypatch.setattr(fixture_helpers, "_open_pg_backend", fake_open)
@@ -872,4 +882,8 @@ class TestThrowawaySchemaTeardown:
 
         with pytest.raises(asyncpg.QueryCanceledError, match="statement timeout"):
             async with pg_backend_on_throwaway_schema("postgresql://unused/gone", prefix="throw"):
-                pass
+                events.append("body_ran")
+
+        # The events pin the path, not just the exception: a setup failure
+        # whose error the teardown drop replaced would leave ``body_ran`` out.
+        assert events == ["body_ran", "stack_closed", "drop_called"]

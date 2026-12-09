@@ -480,12 +480,12 @@ every consumer that rebuilds pools: the worker, `taskq ui serve`,
   `reload-interval-derived-from-lease`). Shortest, not latest: Vault caps a
   lease at the issuing token's remaining TTL, so a lease can come back
   shorter than the last.
-* Unset, and the provider reports no lease: no timer. A username-bearing
-  pool built this way warns once at build (`pg-lease-pair-pinned-without-reload`,
+* Unset, and the provider reports no lease: no timer. A dynamic
+  username+password lease-pair pool built this way warns once at build (`pg-lease-pair-pinned-without-reload`,
   naming `TASKQ_RELOAD_INTERVAL`) because reconnects will fail
   authentication once the lease expires; SIGHUP / `deps.request_reload()`
-  / `tq.reload_credentials()` still rotate it. Token providers (username
-  unset) never warn and never need a timer.
+  / `tq.reload_credentials()` still rotate it. Token providers never warn
+  and never need a timer for ordinary per-connection refresh.
 
 All four triggers run the same `reload_credentials` path:
 

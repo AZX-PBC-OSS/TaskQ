@@ -767,10 +767,13 @@ def test_enrich_pg_dsn_derived_username_fills_a_blank_user_slot(dsn: str) -> Non
         pytest.param(PgCredential(password="tok"), id="no_credential_username"),
     ],
 )
-def test_enrich_pg_dsn_query_role_survives_blank_userinfo(credential: PgCredential) -> None:
+@pytest.mark.parametrize("userinfo", ["%20", ""], ids=["encoded_blank", "empty"])
+def test_enrich_pg_dsn_query_role_survives_blank_userinfo(
+    credential: PgCredential, userinfo: str
+) -> None:
     """Blank userinfo must not shadow the query role, with or without a fallback name."""
     result = enrich_pg_dsn(
-        "postgresql://%20@host:5432/db?user=app_role",
+        f"postgresql://{userinfo}@host:5432/db?user=app_role",
         credential,
     )
 

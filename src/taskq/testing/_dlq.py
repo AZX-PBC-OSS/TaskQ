@@ -222,10 +222,14 @@ async def _dead_letter_summary(
     from; an empty open set answers ``None``, never a fabricated ``0.0``.
     """
     validate_dead_letter_summary_bounds(sample_cap=sample_cap, timeout=timeout)
-    open_entered_at = [
-        entry.entered_at for entry in self._dead_letters.values() if entry.state == "open"
-    ]
-    depth = len(open_entered_at)
+    depth = 0
+    oldest_entered_at: datetime | None = None
+    for entry in self._dead_letters.values():  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; this is the backend's own episode store.
+        if entry.state != "open":
+            continue
+        depth += 1
+        if oldest_entered_at is None or entry.entered_at < oldest_entered_at:
+            oldest_entered_at = entry.entered_at
     truncated = depth > sample_cap
     return DeadLetterSummary(
         installed=True,
@@ -234,8 +238,8 @@ async def _dead_letter_summary(
         sample_cap=sample_cap,
         oldest_open_age_seconds=(
             None
-            if not open_entered_at
-            else (self._clock.now() - min(open_entered_at)).total_seconds()
+            if oldest_entered_at is None
+            else (self._clock.now() - oldest_entered_at).total_seconds()
         ),
     )
 
