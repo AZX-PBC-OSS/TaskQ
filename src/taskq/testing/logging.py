@@ -114,11 +114,11 @@ def _refresh_lazy_proxy_registry() -> None:
         for name, module in current_modules.items()
     ):
         for name in tuple(_known_lazy_proxies):
-            proxies = _module_lazy_proxies(current_modules.get(name))
-            if proxies:
-                _known_lazy_proxies[name] = proxies
-            else:
-                del _known_lazy_proxies[name]
+            # Keep the module registered even if its proxy list is temporarily
+            # empty (for example while a test monkeypatches ``module._log`` to
+            # a spy): deleting the entry would hide the restored proxy from
+            # every future sweep in this process.
+            _known_lazy_proxies[name] = _module_lazy_proxies(current_modules.get(name))
         return
     for name, module in current_modules.items():
         module_ref = _scanned_module_refs.get(name)
@@ -130,10 +130,8 @@ def _refresh_lazy_proxy_registry() -> None:
         ):
             continue
         proxies = _module_lazy_proxies(module)
-        if proxies:
+        if proxies or name in _known_lazy_proxies:
             _known_lazy_proxies[name] = proxies
-        else:
-            _known_lazy_proxies.pop(name, None)
     for name in _scanned_module_names.difference(current_names):
         _known_lazy_proxies.pop(name, None)
     _scanned_module_refs = {}

@@ -476,3 +476,34 @@ def test_exit_unpins_a_proxy_pinned_inside_the_block(
         assert "bind" in vars(pinned_log)
 
     assert "bind" not in vars(pinned_log)
+
+
+def test_unpin_rediscovers_proxy_after_temporary_monkeypatch_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sweep running while a module's logger attribute is temporarily
+    replaced by a non-proxy spy must not evict that module from future sweeps;
+    once restored, a later pin on the real proxy is still cleared."""
+    module = types.ModuleType("_taskq_monkeypatched_logger_module")
+    real_proxy = structlog.get_logger("taskq.test.monkeypatched-logger")
+    vars(module)["_log"] = real_proxy
+    monkeypatch.setitem(sys.modules, "_taskq_monkeypatched_logger_module", module)
+
+    _unpin_cached_loggers()
+
+    # Sweep while the attribute is replaced by a plain spy (no lazy proxies on module).
+    vars(module)["_log"] = object()
+    _unpin_cached_loggers()
+
+    # Restore the real proxy, pin it under setup_logging(), and verify the next sweep clears it.
+    vars(module)["_log"] = real_proxy
+    obs_mod.setup_logging(level="INFO")
+    real_proxy.bind()
+    assert "bind" in vars(real_proxy)
+
+    with isolated_logging_state():
+        assert "bind" not in vars(real_proxy)
+        with structlog.testing.capture_logs() as captured:
+            real_proxy.info("restored-proxy-event")
+
+    assert [entry["event"] for entry in captured] == ["restored-proxy-event"]
