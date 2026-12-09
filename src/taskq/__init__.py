@@ -89,6 +89,7 @@ from taskq.client import (
     JobsClient,
     QueueBackpressure,
     TaskQ,
+    parent_tags,
 )
 from taskq.client._actors import ActorsClient
 from taskq.client._enqueuer import SubJobEnqueuer
@@ -355,6 +356,7 @@ __all__ = [
     "make_rate_limit_aware_classifier",
     "make_redis_client_factory",
     "new_uuid",
+    "parent_tags",
     "project_actor_fire_policy",
     "rate_limit_aware_classifier",
     "register_cron",

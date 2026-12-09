@@ -2330,6 +2330,35 @@ explicit `tags` are passed, the sub-job carries the parent's tags. When explicit
 
 Pass `inherit_tags=False` to suppress inheritance for a specific sub-job.
 
+##### Setting the parent context: `parent_tags`
+
+Inside a built-in worker, the parent context (tags and job id) is installed at worker
+entry, so an actor body needs no arguments. Consumers writing their own dispatch loop
+or test harness install the same context with
+[`parent_tags`](../api-reference/client.md#parent_tags), a public re-export from
+`taskq.client` (and from `taskq`); an actor body can also nest it to re-scope tags
+for a subset of children:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.client import parent_tags
+
+
+@actor()
+async def dispatch_tagged_orders(payload, ctx) -> None:
+    with parent_tags(("tenant:acme", "priority:high"), job_id=ctx.job_id):
+        for order in payload.orders:
+            # child inherits ("tenant:acme", "priority:high"), parent_id stamped
+            await ctx.jobs.enqueue(enrich_item, order)
+```
+
+The block sets the parent's tags for tag inheritance and — when `job_id=` is passed —
+the parent's job id for the fan-out ledger (`parent_id` stamped on every child enqueue,
+see [the fan-out half](#the-fan-out-half-exact-parent_id-accounting)). Both are reset on
+exit, success, exception, or cancellation. Tag inheritance applies to sub-job enqueuing
+(`ctx.jobs` inside an actor body), not to a plain `JobsClient.enqueue()`. The `job_id=` half
+also applies to `JobsClient`: its single and batch enqueues stamp the ambient parent id for the
+fan-out ledger, while leaving their explicitly supplied tags unchanged.
+
 **Blast radius:** inherited tags make sub-jobs visible to `cancel_where` filters
 matching those tags. A shared/utility sub-job enqueued by a tenant-tagged parent
 will be swept up in that tenant's `cancel_where`.

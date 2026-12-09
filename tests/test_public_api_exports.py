@@ -17,6 +17,7 @@ import pytest
 
 import taskq
 import taskq.backend
+import taskq.client
 import taskq.dlq
 import taskq.events
 import taskq.testing.template
@@ -383,6 +384,47 @@ def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     assert taskq.events.EventRow is not taskq.JobEvent
     assert callable(taskq.TaskQ.watch_events)
     assert callable(taskq.TaskQ.stream)
+
+
+# -- parent_tags public re-export --
+
+
+def test_parent_tags_is_identity_reexport_from_the_defining_module() -> None:
+    """``parent_tags`` is ONE object across ``taskq``, ``taskq.client``, and
+    ``taskq.client._enqueuer``, listed in both public ``__all__``s.
+
+    Identity, not ``==``: the worker entry and a consumer's custom dispatch
+    loop must drive the same contextvars, so a wrapper that merely behaved
+    alike would split the parent context in two.
+    """
+    from taskq.client import _enqueuer
+
+    assert taskq.parent_tags is _enqueuer.parent_tags
+    assert taskq.client.parent_tags is _enqueuer.parent_tags
+    assert "parent_tags" in taskq.__all__
+    assert "parent_tags" in taskq.client.__all__
+
+
+def test_parent_tags_is_not_exposed_from_taskq_testing() -> None:
+    """``parent_tags`` is production contextvar machinery, not a test double:
+    ``taskq.testing`` neither exports it nor carries the attribute."""
+    assert "parent_tags" not in taskq.testing.__all__
+    assert not hasattr(taskq.testing, "parent_tags")
+
+
+def test_set_parent_tags_stays_private() -> None:
+    """The raw token setter stays private: ``parent_tags`` is the supported
+    surface for scoping parent propagation, so no ``__all__`` advertises
+    ``set_parent_tags``."""
+    assert "set_parent_tags" not in taskq.__all__
+    assert "set_parent_tags" not in taskq.client.__all__
+    assert "set_parent_tags" not in taskq.testing.__all__
+
+
+def test_parent_tags_documents_its_contract() -> None:
+    """``parent_tags`` carries a non-empty docstring: the API reference and
+    IDE hover render it, so an undocumented export would ship a blank page."""
+    assert taskq.parent_tags.__doc__
 
 
 # -- taskq.testing.template surface --

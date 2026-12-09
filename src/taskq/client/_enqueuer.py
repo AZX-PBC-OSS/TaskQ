@@ -20,12 +20,13 @@ Connection resolution, in priority order:
    for the single-slot / autonomous path.
 4. The worker pool, autonomous commit, no transactional semantics.
 
-Parent-tag propagation: the consumer sets the parent job's tags via
-``set_parent_tags()`` before actor invocation and resets them after
-(via ``parent_tags()`` context manager or manual token reset). The
-``contextvars.ContextVar`` ensures concurrent consumers in the same
-event loop each see their own parent tags, asyncio Tasks copy the
-context at creation time.
+Parent-tag propagation: the worker entry installs the parent job's tags
+and id around the actor invocation and unwinds them after (``parent_tags()``
+in ``worker/run.py``, a direct set/reset of the two contextvars in
+``worker/_consumer.py``); ``set_parent_tags()`` / ``set_parent_job_id()`` are
+the token-returning setters for callers that manage the reset themselves. The
+``contextvars.ContextVar`` ensures concurrent consumers in the same event loop
+each see their own parent tags, asyncio Tasks copy the context at creation time.
 """
 
 from __future__ import annotations
@@ -202,10 +203,10 @@ def _missing_schema_errors() -> tuple[type[BaseException], ...]:
 def set_parent_tags(tags: tuple[str, ...]) -> contextvars.Token[tuple[str, ...]]:
     """Set the parent job's tags for sub-job tag inheritance.
 
-    Called by the consumer before actor invocation. The returned token
-    must be used to reset the context after the actor completes, use
-    ``_parent_tags_var.reset(token)`` or the ``parent_tags()`` context
-    manager.
+    The token-returning counterpart of :func:`parent_tags`' *tags* argument,
+    for callers that manage the reset themselves. The returned token must be
+    used to reset the context after the actor completes, use
+    ``_parent_tags_var.reset(token)``.
     """
     return _parent_tags_var.set(tags)
 
@@ -213,8 +214,8 @@ def set_parent_tags(tags: tuple[str, ...]) -> contextvars.Token[tuple[str, ...]]
 def set_parent_job_id(job_id: JobId) -> contextvars.Token[JobId | None]:
     """Set the enqueuing parent's job id for child fan-out accounting.
 
-    Called by the worker entry points beside :func:`set_parent_tags` (or
-    through :func:`parent_tags`' ``job_id`` parameter). The returned
+    The token-returning counterpart of :func:`parent_tags`' *job_id*
+    parameter, for callers that manage the reset themselves. The returned
     token must be used to reset the context after the actor completes,
     use ``_parent_job_id_var.reset(token)``.
     """
