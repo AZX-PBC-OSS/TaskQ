@@ -75,6 +75,8 @@ class _FakeMigrateConn:
             return self._server_version_num
         if "information_schema.tables" in sql:
             return True  # schema_migrations table exists
+        if "current_setting('lock_timeout')" in sql:
+            return "0"
         raise AssertionError(f"unmatched fetchval: {sql}")
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:

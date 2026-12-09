@@ -1425,148 +1425,92 @@ async def test_legacy_drop_and_create_pair_succeeds_when_index_absent_or_invalid
         await close_conn_bounded(conn, "migrate-no-tx", 5.0)
 
 
-async def test_partitioned_table_downgraded_invalid_debris_recovery_and_committed_drop_diagnosis(
+async def test_partitioned_table_staged_parent_with_attached_child_fails_closed_without_dropping(
     pg_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """On a partitioned table downgraded via ``-- taskq:hypertable-fallback=blocking``:
-
-    1. Staged INVALID partitioned-index debris (``CREATE INDEX ... ON ONLY``) is
-       dropped by preflight and rebuilt cleanly into a valid index.
-    2. When the subsequent transactional build hits ``ddl_lock_timeout`` after
-       preflight committed dropping INVALID debris, ``MigrationLockTimeoutError``
-       reports ``rolled_back=True`` and ``prior_preflight_drop_committed=True``,
-       diagnosis renders the committed-preflight-drop state, and re-running
-       after unlocking builds cleanly.
-    """
-    schema = f"mig_nt_pinv_{new_base62()}".lower()
+    """A staged partitioned parent index (``CREATE INDEX ... ON ONLY``,
+    ``relkind='I'``, ``indisvalid=false``) with an attached valid child index
+    is intentionally invalid while children are built online and attached.
+    Preflight must fail closed without dropping the parent or cascading to
+    destroy attached children."""
+    schema = f"mig_nt_pstage_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
-    locker = await asyncpg.connect(pg_dsn)
     try:
         await _drop_schema(conn, schema)
         real = await _bootstrap(conn, schema)
         await conn.execute(
-            f'CREATE TABLE "{schema}".part_inv_events (id int NOT NULL, bucket int NOT NULL) '
+            f'CREATE TABLE "{schema}".part_stage_events (id int NOT NULL, bucket int NOT NULL) '
             "PARTITION BY RANGE (bucket)"
         )
         await conn.execute(
-            f'CREATE TABLE "{schema}".part_inv_events_p0 '
-            f'PARTITION OF "{schema}".part_inv_events FOR VALUES FROM (0) TO (100)'
+            f'CREATE TABLE "{schema}".part_stage_events_p0 '
+            f'PARTITION OF "{schema}".part_stage_events FOR VALUES FROM (0) TO (100)'
         )
-
-        # 1. Direct clean recovery of a staged INVALID partitioned index.
         await conn.execute(
-            f'CREATE INDEX part_inv_heal_idx ON ONLY "{schema}".part_inv_events (id)'
+            f'CREATE TABLE "{schema}".part_stage_events_p1 '
+            f'PARTITION OF "{schema}".part_stage_events FOR VALUES FROM (100) TO (200)'
         )
-        assert await _index_validity(conn, schema, "part_inv_heal_idx") is False
+        await conn.execute(f'CREATE INDEX part_stage_idx ON ONLY "{schema}".part_stage_events (id)')
+        await conn.execute(
+            f'CREATE INDEX part_stage_p0_idx ON "{schema}".part_stage_events_p0 (id)'
+        )
+        await conn.execute(
+            f'ALTER INDEX "{schema}".part_stage_idx ATTACH PARTITION "{schema}".part_stage_p0_idx'
+        )
+        assert await _index_validity(conn, schema, "part_stage_idx") is False
+        assert await _index_validity(conn, schema, "part_stage_p0_idx") is True
 
-        m_heal = _fake_migration(
+        m_stage = _fake_migration(
             "90.31.00_01",
             "pre",
             "-- taskq:no-transaction\n"
             "-- taskq:hypertable-fallback=blocking\n"
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS part_inv_heal_idx "
-            'ON "{schema}".part_inv_events (id);\n',
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS part_stage_idx "
+            'ON "{schema}".part_stage_events (id);\n',
             use_transaction=False,
             hypertable_fallback_blocking=True,
         )
-        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m_heal])
+        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m_stage])
 
-        with structlog.testing.capture_logs() as captured:
-            applied = await migrate_mod.apply_pending(conn, schema=schema)
+        with pytest.raises(RuntimeError, match="staged partitioned index") as exc_info:
+            await migrate_mod.apply_pending(conn, schema=schema)
 
-        assert [x.key for x in applied] == [m_heal.key]
-        assert any(
-            e.get("event") == "migration-dropping-invalid-index"
-            and e.get("index") == "part_inv_heal_idx"
-            for e in captured
-        )
-        assert any(
-            e.get("event") == "migration-concurrently-downgraded"
-            and e.get("reason") == "partitioned_table"
-            for e in captured
-        )
-        assert await _index_validity(conn, schema, "part_inv_heal_idx") is True
+        assert m_stage.key not in await migrate_mod.list_applied(conn, schema)
+        assert await _index_validity(conn, schema, "part_stage_idx") is False
+        assert await _index_validity(conn, schema, "part_stage_p0_idx") is True
 
-        # 2. Preflight commits dropping INVALID debris, then the subsequent
-        # transactional build times out on a real ACCESS EXCLUSIVE lock.
-        await conn.execute(
-            f'CREATE INDEX part_inv_timeout_idx ON ONLY "{schema}".part_inv_events (id)'
-        )
-        assert await _index_validity(conn, schema, "part_inv_timeout_idx") is False
-
-        m_timeout = _fake_migration(
-            "90.31.01_01",
-            "pre",
-            "-- taskq:no-transaction\n"
-            "-- taskq:hypertable-fallback=blocking\n"
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS part_inv_timeout_idx "
-            'ON "{schema}".part_inv_events (id);\n',
-            use_transaction=False,
-            hypertable_fallback_blocking=True,
-        )
-        monkeypatch.setattr(migrate_mod, "discover", lambda: [*real, m_heal, m_timeout])
-
-        locker_tx = locker.transaction()
-        lock_acquired = False
-
-        class _LockAfterPreflightDropProxy:
-            """Delegate every call to real PG; acquire ACCESS EXCLUSIVE on the
-            partitioned table just before the downgraded CREATE INDEX runs (after
-            preflight's DROP INDEX transaction has committed)."""
-
-            def __init__(self, inner: asyncpg.Connection) -> None:
-                self._inner = inner
-
-            def __getattr__(self, name: str) -> object:
-                return getattr(self._inner, name)
-
-            async def execute(self, sql: str, *args: object) -> str:
-                nonlocal lock_acquired
-                if not lock_acquired and "CREATE INDEX IF NOT EXISTS part_inv_timeout_idx" in sql:
-                    await locker_tx.start()
-                    await locker.execute(
-                        f'LOCK TABLE "{schema}".part_inv_events IN ACCESS EXCLUSIVE MODE'
-                    )
-                    lock_acquired = True
-                return await self._inner.execute(sql, *args)
-
-        try:
-            with pytest.raises(migrate_mod.MigrationLockTimeoutError) as lock_exc:
-                async with asyncio.timeout(15):
-                    await migrate_mod.apply_pending(
-                        _LockAfterPreflightDropProxy(conn),  # type: ignore[arg-type]
-                        schema=schema,
-                        ddl_lock_timeout=0.3,
-                    )
-        finally:
-            if lock_acquired:
-                await locker_tx.rollback()
-
-        err = lock_exc.value
-        assert lock_acquired is True
-        assert err.rolled_back is True
-        assert err.prior_preflight_drop_committed is True
-        assert (
-            "earlier preflight transaction already dropped the pre-existing INVALID index debris"
-            in str(err)
-        )
-        assert await _index_validity(conn, schema, "part_inv_timeout_idx") is None
-        assert m_timeout.key not in await migrate_mod.list_applied(conn, schema)
-
-        diag = await migrate_mod.diagnose_apply_failure(conn, schema, err)
-        assert diag.ran_in_transaction is True
-        assert diag.preflight_drop_committed is True
+        diag = await migrate_mod.diagnose_apply_failure(conn, schema, exc_info.value)
+        assert diag.guard_rejected is True
+        assert diag.preflight_drop_committed is False
         report = "\n".join(migrate_mod.render_apply_failure_lines(diag))
-        assert "earlier preflight transaction already dropped" in report
-        assert "WITHOUT a transaction" not in report
-
-        # Re-run after unlocking rebuilds validly and records the ledger.
-        reapplied = await migrate_mod.apply_pending(conn, schema=schema)
-        assert [x.key for x in reapplied] == [m_timeout.key]
-        assert await _index_validity(conn, schema, "part_inv_timeout_idx") is True
+        assert "attaching" in report
     finally:
-        await close_conn_bounded(locker, "migrate-locker", 5.0)
         await _drop_schema(conn, schema)
+        await close_conn_bounded(conn, "migrate-no-tx", 5.0)
+
+
+async def test_nested_lock_bounded_transaction_restores_caller_lock_timeout(
+    pg_dsn: str,
+) -> None:
+    """When ``lock_bounded_transaction`` runs inside a caller-owned transaction
+    (savepoint), it restores the caller's prior ``lock_timeout`` on release for
+    both positive bounds and ``ddl_lock_timeout=0``."""
+    from taskq._migrate_concurrent import lock_bounded_transaction
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '2000ms'")
+            async with lock_bounded_transaction(conn, 0.0):
+                assert await conn.fetchval("SHOW lock_timeout") == "0"
+            assert await conn.fetchval("SHOW lock_timeout") == "2s"
+
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = 0")
+            async with lock_bounded_transaction(conn, 0.5):
+                assert await conn.fetchval("SHOW lock_timeout") == "500ms"
+            assert await conn.fetchval("SHOW lock_timeout") == "0"
+    finally:
         await close_conn_bounded(conn, "migrate-no-tx", 5.0)
 
 

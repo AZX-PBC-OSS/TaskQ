@@ -14,7 +14,7 @@ import contextlib
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal
 
 import asyncpg
 import structlog
@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger("taskq.migrate")
 
-ConcurrentBlockReason: TypeAlias = Literal["partitioned_table", "timescaledb_hypertable"]  # noqa: UP040  # Why: consistent with Phase TypeAlias style across migration modules.
+type ConcurrentBlockReason = Literal["partitioned_table", "timescaledb_hypertable"]
 
-_SqlTokenKind: TypeAlias = Literal[  # noqa: UP040  # Why: consistent with TypeAlias style across migration modules.
+type _SqlTokenKind = Literal[
     "whitespace",
     "comment",
     "squote",
@@ -962,14 +962,26 @@ async def lock_bounded_transaction(
 ) -> AsyncGenerator[None]:
     """One transaction whose lock waits are bounded by ``ddl_lock_timeout``.
 
-    ``SET LOCAL`` scopes the bound to this transaction, so the session's
-    own ``lock_timeout`` is untouched. ``0`` is stated explicitly
+    ``SET LOCAL`` scopes the bound to a top-level transaction, so the session's
+    own ``lock_timeout`` is untouched. When composed inside a caller-owned
+    transaction (where asyncpg opens a savepoint and ``SET LOCAL`` persists
+    across ``RELEASE SAVEPOINT``), saves and restores the enclosing
+    transaction's ``lock_timeout`` before release so later caller statements
+    keep their original bound. ``0`` is stated explicitly
     (``SET LOCAL lock_timeout = 0``) so an ambient session ``lock_timeout``
     cannot silently override the documented unlimited-wait opt-out.
     """
+    is_in_tx_fn = getattr(conn, "is_in_transaction", None)
+    in_outer_tx = callable(is_in_tx_fn) and bool(is_in_tx_fn())
+    prior_lock_timeout: str | None = None
     async with conn.transaction():
+        if in_outer_tx:
+            raw_prior = await conn.fetchval("SELECT current_setting('lock_timeout')")
+            prior_lock_timeout = str(raw_prior) if raw_prior is not None else "0"
         await conn.execute(f"SET LOCAL lock_timeout = {int(ddl_lock_timeout * 1000)}")
         yield
+        if prior_lock_timeout is not None:
+            await conn.execute("SELECT set_config('lock_timeout', $1, true)", prior_lock_timeout)
 
 
 async def execute_concurrent_statement(
@@ -1160,6 +1172,14 @@ async def preflight_concurrent_index_create(
     if bool(row["indisvalid"]) and bool(row["indisready"]) and bool(row["indislive"]):
         if has_preceding_drop:
             regclass_literal = qualified_index.replace("'", "''")
+            drop_cmd = (
+                f"DROP INDEX {qualified_index}"
+                if downgrade_reason is not None
+                else f"DROP INDEX CONCURRENTLY {qualified_index}"
+            )
+            drop_qual = (
+                "under a lock_timeout bound with" if downgrade_reason is not None else "online with"
+            )
             raise _guard_error(
                 f"migration {migration.filename} combines DROP INDEX CONCURRENTLY IF EXISTS "
                 f"with CREATE INDEX CONCURRENTLY IF NOT EXISTS for {qualified_index}, "
@@ -1169,8 +1189,8 @@ async def preflight_concurrent_index_create(
                 action=(
                     "Action (operators): inspect the existing index with "
                     f"`SELECT pg_get_indexdef('{regclass_literal}'::regclass)`, verify it is "
-                    f"safe to recreate, drop it online with "
-                    f"`DROP INDEX CONCURRENTLY {qualified_index}`, and re-run "
+                    f"safe to recreate, drop it {drop_qual} "
+                    f"`{drop_cmd}`, and re-run "
                     "`taskq migrate up` so the runner rebuilds it and records the ledger row "
                     "(do not edit shipped migrations or hand-edit schema_migrations). "
                     "Action (migration authors): use a single-statement "
@@ -1190,6 +1210,19 @@ async def preflight_concurrent_index_create(
                 f"Action: wait for the active index build of {qualified_index} to "
                 "complete (monitor pg_stat_progress_create_index), then re-run "
                 "`taskq migrate up`."
+            ),
+        )
+    if relkind == "I":
+        raise _preflight_guard_error(
+            f"migration {migration.filename} cannot drop staged partitioned index "
+            f'{qualified_index} on "{schema}"."{create.table_name}" (relkind=\'I\', '
+            "indisvalid=false): a partitioned parent index created with ON ONLY is "
+            "intentionally invalid until all child partition indexes are attached, and "
+            "dropping it would cascade-drop attached child indexes",
+            action=(
+                f"Action: finish attaching and validating remaining child partition "
+                f"indexes for {qualified_index} (or explicitly drop the staged parent "
+                "once verified unused), then re-run `taskq migrate up`."
             ),
         )
 

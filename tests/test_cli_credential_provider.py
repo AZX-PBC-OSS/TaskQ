@@ -654,6 +654,7 @@ def test_migrate_up_uses_credential_provider(monkeypatch: pytest.MonkeyPatch) ->
         conn = MagicMock()
         conn.get_server_version = MagicMock(return_value=server_version_metadata())
         conn.is_closed = MagicMock(return_value=False)
+        conn.is_in_transaction = MagicMock(return_value=False)
         from tests._advisory_fake import AdvisoryLockState
 
         advisory = AdvisoryLockState()

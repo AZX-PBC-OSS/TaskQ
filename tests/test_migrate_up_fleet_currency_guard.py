@@ -146,6 +146,7 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         conn.get_server_version = Mock(return_value=server_version_metadata())
         conn.is_closed = Mock(return_value=False)
         conn.get_server_pid = Mock(return_value=4242)
+        conn.is_in_transaction = Mock(return_value=False)
 
         async def _fetchval(sql: str, *_args: object) -> object:
             verdict = advisory.handle_fetchval(sql)
