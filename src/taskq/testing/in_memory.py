@@ -118,6 +118,7 @@ from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
     CANCEL_ORIGIN_PENDING,
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -133,6 +134,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -164,6 +166,7 @@ from taskq.testing._dispatch import (
     _set_queue_paused,
 )
 from taskq.testing._dlq import (
+    _dead_letter_summary,
     _discard_dead_letters,
     _get_dead_letter,
     _list_dead_letters,
@@ -1270,6 +1273,14 @@ class InMemoryBackend:
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         return await _get_dead_letter(self, dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+    ) -> DeadLetterSummary:
+        return await _dead_letter_summary(self, sample_cap=sample_cap, timeout=timeout)
 
     async def redrive_dead_letter(
         self,

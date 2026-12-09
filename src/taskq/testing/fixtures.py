@@ -420,6 +420,7 @@ async def pg_backend_on_throwaway_schema(
     *,
     prefix: str,
     settings_overrides: Mapping[str, str] | None = None,
+    migration_target: str | None = None,
 ) -> AsyncGenerator[JobsApp]:
     """A ``JobsApp`` on a schema of its own, dropped when the block exits.
 
@@ -429,6 +430,10 @@ async def pg_backend_on_throwaway_schema(
     names and starts passing vacuously. The name is ``<prefix>_<base62>`` so the
     migration ledger, the NOTIFY channel derivation and the drop's ``CASCADE``
     stay short and unique; the drop runs even when the block raises.
+
+    ``migration_target`` stops the chain at one historical checkpoint (a
+    ``{version}_{seq}`` key), which is how a test builds the schema shape a
+    pre-``target`` deployment actually ran.
     """
     import asyncpg
 
@@ -437,7 +442,10 @@ async def pg_backend_on_throwaway_schema(
     schema_name = f"{prefix}_{new_base62()}".lower()
     try:
         stack, deps, backend = await _open_pg_backend(
-            pg_dsn, schema_name=schema_name, settings_overrides=settings_overrides
+            pg_dsn,
+            schema_name=schema_name,
+            settings_overrides=settings_overrides,
+            migration_target=migration_target,
         )
         try:
             yield JobsApp(deps=deps, backend=backend)
@@ -457,6 +465,7 @@ async def _open_pg_backend(
     schema_name: str,
     *,
     settings_overrides: Mapping[str, str] | None = None,
+    migration_target: str | None = None,
 ) -> tuple[AsyncExitStack, WorkerDeps, PostgresBackend]:
     """Open WorkerDeps + PostgresBackend against the PG container.
 
@@ -502,7 +511,7 @@ async def _open_pg_backend(
     conn = await asyncpg.connect(str(settings.pg_dsn))
     try:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{settings.schema_name}" CASCADE')
-        await apply_pending(conn, schema=settings.schema_name)
+        await apply_pending(conn, schema=settings.schema_name, target=migration_target)
         await seed_actors(conn, settings.schema_name)
     finally:
         await conn.close()

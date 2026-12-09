@@ -57,6 +57,7 @@ _ROW_TYPE_NAMES = (
     "_ArchivedJobRow",
     "DeadLetterEntry",
     "DeadLetterPage",
+    "DeadLetterSummary",
     "QueueSummary",
     "WorkerFleetSummary",
     "WorkerInfo",
@@ -171,6 +172,11 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
     "queue_summary": (
         "tests.test_in_memory_read_isolation",
         "test_queue_summary_result_is_immutable_and_isolated",
+        True,
+    ),
+    "dead_letter_summary": (
+        "tests.test_in_memory_read_isolation",
+        "test_dead_letter_summary_result_is_immutable_and_isolated",
         True,
     ),
     "mark_snoozed": (

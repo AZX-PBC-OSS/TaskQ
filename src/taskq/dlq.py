@@ -51,6 +51,7 @@ __all__ = [
     "DeadLetterReason",
     "DeadLetterSourceStatus",
     "DeadLetterState",
+    "DeadLetterSummary",
     "DiscardBatchResult",
     "RedriveBatchResult",
     "RedriveOutcome",
@@ -349,6 +350,31 @@ class DeadLetterPage:
 
     entries: list[DeadLetterEntry]
     next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DeadLetterSummary:
+    """Bounded operational snapshot of the open dead-letter queue.
+
+    ``open_count`` is exact when ``truncated`` is false. When the open
+    population exceeds the caller's ``sample_cap`` the true depth is only
+    known to be greater than the cap, so ``open_count`` reports the sampled
+    floor (``sample_cap``) with ``truncated`` true, exactly as the leader's
+    depth gauge saturates rather than claiming an unbounded count.
+
+    ``oldest_open_age_seconds`` is the age of the oldest *open* episode, so
+    it is exact even when the depth is truncated: ``None`` when no episode
+    is open (never a fabricated ``0.0``), a non-negative float otherwise.
+    ``installed`` is false only for a positively identified pre-``01.00.48``
+    installation whose schema has no ``dead_letter_entries`` table yet; every
+    other reason the table cannot be read raises instead.
+    """
+
+    installed: bool
+    open_count: int
+    truncated: bool
+    sample_cap: int
+    oldest_open_age_seconds: float | None
 
 
 @dataclass(frozen=True, slots=True)

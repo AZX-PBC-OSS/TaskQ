@@ -79,6 +79,7 @@ from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -87,6 +88,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -2000,6 +2002,33 @@ class JobsClient:
         """
         with self._translate_schema_errors():
             return await self._backend.get_dead_letter(dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> DeadLetterSummary:
+        """Read a bounded summary of the open dead-letter queue.
+
+        The cheap triage read beside :meth:`list_dead_letters`: the queue's
+        open depth and the age of its oldest open episode, without paging a
+        single row. ``open_count`` is exact up to *sample_cap*; past it the
+        true depth is only known to be greater, so ``open_count`` reports the
+        sampled floor with ``truncated`` true. Only open episodes count, and
+        ``oldest_open_age_seconds`` is ``None`` when nothing is open. Cost is
+        bounded by *sample_cap* through the open-episode partial index, never
+        by the closed-episode history; *timeout* seconds bounds the server-side
+        statement.
+
+        An invalid ``sample_cap`` or ``timeout`` raises :class:`ValueError`
+        before a connection is acquired. A schema that predates the
+        dead-letter table answers ``installed=False`` (an empty summary); an
+        unmigrated schema raises :class:`~taskq.exceptions.SchemaNotMigratedError`
+        with the driver's error preserved as the cause.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.dead_letter_summary(sample_cap=sample_cap, timeout=timeout)
 
     async def redrive_dead_letter(
         self,

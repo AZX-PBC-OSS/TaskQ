@@ -146,6 +146,16 @@ async def test_fake_backend_list_workers_returns_empty_fleet() -> None:
     assert summary.truncated is False
 
 
+async def test_fake_backend_dead_letter_summary_returns_empty_queue() -> None:
+    backend = FakeBackend()
+    summary = await backend.dead_letter_summary(sample_cap=25)
+    assert summary.installed is True
+    assert summary.open_count == 0
+    assert summary.truncated is False
+    assert summary.sample_cap == 25
+    assert summary.oldest_open_age_seconds is None
+
+
 async def test_fake_backend_mark_succeeded_records_call_and_returns_true() -> None:
     backend = FakeBackend()
     job_id = new_job_id()

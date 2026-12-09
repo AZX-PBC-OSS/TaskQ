@@ -29,7 +29,8 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
     WorkerFleetSummary,
 )
-from taskq.constants import DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
+from taskq.dlq import DeadLetterSummary
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 
 __all__ = [
@@ -443,6 +444,22 @@ class FakeBackend:
             has_live_leader=False,
             liveness_window_seconds=liveness_seconds,
             truncated=False,
+        )
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> DeadLetterSummary:
+        """The empty-queue snapshot: the fake models a migrated backend holding
+        no dead letters."""
+        return DeadLetterSummary(
+            installed=True,
+            open_count=0,
+            truncated=False,
+            sample_cap=sample_cap,
+            oldest_open_age_seconds=None,
         )
 
     async def enqueue_batch(

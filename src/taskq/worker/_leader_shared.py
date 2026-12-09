@@ -21,6 +21,9 @@ import structlog
 
 from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
+from taskq.backend._dlq_read import (
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # Why: re-exported so the sweep's statement bundle stays in one place; the definition lives in taskq.backend because the backend's dead_letter_summary read executes the same text and taskq.backend may not import taskq.worker.
+)
 from taskq.backend._protocol import Backend, ConnLike
 from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
@@ -365,41 +368,6 @@ _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE = (
     "SELECT EXTRACT(EPOCH FROM (MAX(scheduled_at) - statement_timestamp()))::float8 "
     'FROM "{schema}".jobs '
     "WHERE status = 'scheduled'"
-)
-
-#: The open dead-letter queue's depth and oldest-episode age, one statement
-#: so both gauges describe the same moment (``$1`` is
-#: ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1``).
-#:
-#: BOTH scalar subqueries are served by ``dead_letter_entries_open_entered_idx``
-#: (partial on ``state = 'open'``, keyed ``entered_at DESC, dead_letter_id DESC``)
-#: and read a bounded number of index tuples: the depth arm stops at the
-#: ``LIMIT`` and the age arm is a ``min()`` the planner answers with one
-#: backward index tuple. The explicit ``ORDER BY`` on the depth arm's index
-#: keys is load-bearing, not decoration: without it the planner answers the
-#: bare ``WHERE state = 'open'`` with a sequential scan once the open
-#: population looks cheap to walk, exactly the unbounded read the cap exists
-#: to prevent (``tests/test_dlq_leader_observability.py`` pins the plan).
-#:
-#: The age arm wraps ``min()`` in a scalar subquery rather than selecting the
-#: aggregate beside the depth count: the MIN/MAX index optimization only
-#: applies to a bare aggregate target, so a same-level
-#: ``EXTRACT(... - min(entered_at))`` would walk the whole open index to
-#: compute the minimum. ``statement_timestamp()`` (stable) is the same
-#: two-clock rule the sibling samplers follow, and the subtraction itself is
-#: one server-side expression, so the age is measured on the database clock.
-#: ``min()`` over an empty population is NULL, which the caller publishes as
-#: no data point (never a fabricated age).
-_QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE = (
-    "SELECT "
-    "(SELECT count(*) FROM ("
-    'SELECT 1 FROM "{schema}".dead_letter_entries '
-    "WHERE state = 'open' "
-    "ORDER BY entered_at DESC, dead_letter_id DESC "
-    "LIMIT $1) AS capped) AS depth, "
-    "EXTRACT(EPOCH FROM (statement_timestamp() - ("
-    'SELECT min(entered_at) FROM "{schema}".dead_letter_entries '
-    "WHERE state = 'open')))::float8 AS oldest_age_seconds"
 )
 
 #: The closed-episode prune backlog, one statement so the two states and the

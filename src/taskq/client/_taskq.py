@@ -118,6 +118,7 @@ from taskq.connections import (
     statement_cache_kwargs,
 )
 from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
@@ -137,6 +138,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -1640,6 +1642,23 @@ class TaskQ:
         episode has that id (unknown, or pruned after closure).
         """
         return await self._require_open().get_dead_letter(dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> DeadLetterSummary:
+        """Read a bounded summary of the open dead-letter queue.
+
+        Delegates to :meth:`JobsClient.dead_letter_summary`; see it for the
+        full contract (the sampled open depth and its ``truncated`` flag, the
+        oldest open episode's age or ``None``, the ``sample_cap`` cost bound,
+        and the pre-``01.00.48`` ``installed=False`` degradation).
+        """
+        return await self._require_open().dead_letter_summary(
+            sample_cap=sample_cap, timeout=timeout
+        )
 
     async def redrive_dead_letter(
         self,

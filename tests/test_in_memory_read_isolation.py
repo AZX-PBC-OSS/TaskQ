@@ -684,6 +684,29 @@ async def test_list_dead_letters_rows_do_not_alias_storage() -> None:
     assert len(reread.entries) == 1
 
 
+async def test_dead_letter_summary_result_is_immutable_and_isolated() -> None:
+    """``dead_letter_summary`` hands out a frozen, scalar-only snapshot that is
+    freshly built per read: no caller can reach or mutate stored episodes."""
+    backend = _make_backend()
+    await _failed_job_dead_letter(backend)
+
+    summary = await backend.dead_letter_summary()
+    assert (summary.open_count, summary.truncated) == (1, False)
+
+    with pytest.raises(FrozenInstanceError):
+        summary.open_count = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    again = await backend.dead_letter_summary()
+    assert again is not summary
+    assert again.open_count == 1
+
+    page = await backend.list_dead_letters(DeadLetterFilter())
+    await backend.discard_dead_letters(
+        [entry.dead_letter_id for entry in page.entries], reason="done"
+    )
+    assert (await backend.dead_letter_summary()).open_count == 0
+    assert summary.open_count == 1
+
+
 async def test_job_row_nested_json_fields_do_not_alias_storage() -> None:
     """PostgreSQL materialises a fresh JSON tree per read, so mutating a
     nested container inside ``payload``, ``metadata``, ``progress_state``, or

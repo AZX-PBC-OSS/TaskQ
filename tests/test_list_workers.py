@@ -8,21 +8,24 @@ real-engine oracles live in ``tests/test_list_workers_pg.py``.
 
 from __future__ import annotations
 
-import math
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, datetime
 
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import WorkerFleetSummary, WorkerInfo
-from taskq.backend.clock import SystemClock
-from taskq.backend.postgres import PostgresBackend
 from taskq.client import JobsClient, TaskQ
 from taskq.exceptions import ClientNotOpenError, SchemaNotMigratedError
 from taskq.testing import FakeBackend, FakeClock, InMemoryBackend
+
+from ._read_bounds import (
+    INVALID_TIMEOUT_BOUND_IDS,
+    INVALID_TIMEOUT_BOUNDS,
+    RefusingPool,
+    postgres_backend,
+)
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -51,11 +54,7 @@ _INVALID_BOUNDS = [
     {"limit": -1},
     {"limit": True},
     {"limit": 1.5},
-    {"timeout": 0},
-    {"timeout": -1},
-    {"timeout": math.inf},
-    {"timeout": math.nan},
-    {"timeout": True},
+    *INVALID_TIMEOUT_BOUNDS,
 ]
 _INVALID_BOUND_IDS = [
     "liveness_zero",
@@ -66,11 +65,7 @@ _INVALID_BOUND_IDS = [
     "limit_negative",
     "limit_bool",
     "limit_float",
-    "timeout_zero",
-    "timeout_negative",
-    "timeout_inf",
-    "timeout_nan",
-    "timeout_bool",
+    *INVALID_TIMEOUT_BOUND_IDS,
 ]
 
 
@@ -86,42 +81,13 @@ async def test_in_memory_list_workers_rejects_invalid_bounds(
         await backend.list_workers(**bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
 
 
-class _RefusingPool:
-    """Pool stand-in that fails loudly if the read touches it at all."""
-
-    def acquire(self, *_: object, **__: object) -> object:
-        raise AssertionError("list_workers acquired a connection before validating its bounds")
-
-    async def close(self) -> None:
-        raise AssertionError("list_workers closed the pool")
-
-
-class _BackendDeps:
-    """The minimal deps surface ``PostgresBackend`` reads at construction."""
-
-    def __init__(self, pool: object) -> None:
-        self.settings = SimpleNamespace(schema_name="taskq")
-        self.worker_pool = pool
-        self.heartbeat_pool = pool
-        self.dispatcher_pool = None
-
-
-def _postgres_backend(pool: object) -> PostgresBackend:
-    return PostgresBackend(
-        _BackendDeps(pool),  # pyright: ignore[reportArgumentType]  # Why: the protocol double declares exactly the fields this constructor reads.
-        clock=SystemClock(),
-        cancellation_grace_period=timedelta(seconds=5),
-        cleanup_grace_period=timedelta(seconds=5),
-    )
-
-
 @pytest.mark.parametrize("bounds", _INVALID_BOUNDS, ids=_INVALID_BOUND_IDS)
 async def test_postgres_list_workers_rejects_invalid_bounds_before_pool_checkout(
     bounds: dict[str, object],
 ) -> None:
     """Postgres validation runs before the pool is touched, so a rejected
     request cannot leak or park a connection."""
-    backend = _postgres_backend(_RefusingPool())
+    backend = postgres_backend(RefusingPool("list_workers"))
 
     with pytest.raises(ValueError):
         await backend.list_workers(**bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.

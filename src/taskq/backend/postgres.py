@@ -98,6 +98,7 @@ from taskq.backend._dlq import (
     _redrive_dead_letters,
 )
 from taskq.backend._dlq_read import (
+    _dead_letter_summary,
     _get_dead_letter,
     _list_dead_letters,
 )
@@ -144,6 +145,7 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
     WorkerFleetSummary,
     parse_cancel_phase,
+    validate_dead_letter_summary_bounds,
     validate_list_workers_bounds,
     validate_queue_summary_bounds,
 )
@@ -233,6 +235,7 @@ from taskq.connections import (
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
 )
 from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_EVENT_POLL_LIMIT,
@@ -250,6 +253,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -1932,6 +1936,27 @@ class PostgresBackend:
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
         return await _get_dead_letter(self._worker_pool, self._schema_name, dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> DeadLetterSummary:
+        """Read a bounded summary of the open dead-letter queue (see
+        ``Backend.dead_letter_summary``).
+
+        Bounds are validated before the pool is touched, so a bad
+        ``sample_cap`` or ``timeout`` raises :class:`ValueError` without
+        acquiring a connection.
+        """
+        validate_dead_letter_summary_bounds(sample_cap=sample_cap, timeout=timeout)
+        return await _dead_letter_summary(
+            self._worker_pool,
+            self._schema_name,
+            sample_cap=sample_cap,
+            timeout=timeout,
+        )
 
     async def redrive_dead_letter(
         self,

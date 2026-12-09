@@ -36,6 +36,7 @@ _NEW_EXPORTS = [
     "DeadLetterReason",
     "DeadLetterSourceStatus",
     "DeadLetterState",
+    "DeadLetterSummary",
     "DiscardBatchResult",
     "FakeClock",
     "JobPage",
@@ -201,6 +202,18 @@ def test_worker_fleet_dtos_are_identical_across_public_modules() -> None:
         assert exported is getattr(types_mod, name)
         assert dataclasses.is_dataclass(exported)
         assert hasattr(exported, "__slots__")
+
+
+def test_dead_letter_summary_is_one_class_across_public_modules() -> None:
+    """The dead-letter summary DTO is one frozen slotted class object everywhere."""
+    import taskq.types as types_mod
+
+    exported = taskq.DeadLetterSummary
+    assert exported is taskq.backend.DeadLetterSummary
+    assert exported is types_mod.DeadLetterSummary
+    assert exported is taskq.dlq.DeadLetterSummary
+    assert dataclasses.is_dataclass(exported)
+    assert hasattr(exported, "__slots__")
 
 
 def test_retention_policy_floor_and_clear_availability_cache_identity_reexports() -> None:

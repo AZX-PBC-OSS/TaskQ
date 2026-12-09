@@ -28,12 +28,14 @@ from taskq.backend._protocol import (
     WorkerFleetSummary,
     WorkerInfo,
 )
+from taskq.dlq import DeadLetterSummary
 
 __all__ = [
     "BackpressureSnapshot",
     "BackpressureState",
     "BulkCancelResult",
     "CancelResult",
+    "DeadLetterSummary",
     "QueueBackpressure",
     "QueueDepthSummary",
     "QueueSummary",
