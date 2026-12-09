@@ -335,9 +335,40 @@ async def test_unknown_target_report_blames_no_migration_and_never_suggests_rest
     ]
     assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
     assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
-    rendered = "\n".join(expected_lines)
-    assert "01.00.03_01_pre_fabricated.sql" not in rendered
-    assert "restart is safe" not in rendered
+
+
+async def test_checksum_drift_report_blames_no_migration_and_never_suggests_restart(
+    monkeypatch: Any,
+) -> None:
+    """Checksum drift refuses the run before any migration executes: diagnosis
+    must not blame the first pending file, and both CLI and startup reports
+    must give drift-specific restore/override guidance rather than claiming
+    rollback or recommending a restart."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    with pytest.raises(migrate_mod.ChecksumDriftError) as excinfo:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    d = await migrate_mod.diagnose_apply_failure(conn, "taskq", excinfo.value)  # type: ignore[arg-type]
+
+    assert d.failed_filename is None, "checksum drift must not blame an unapplied pending file"
+    assert d.pre_execution_refusal is True
+    assert d.guard_rejected is True
+    expected_lines = [
+        f"migration run refused: {d.headline}",
+        "Nothing was executed: the migration run was refused before any statement ran.",
+        "Action: restore the drifted migration file(s) to what actually ran, "
+        "or verify the database schema matches and re-run with "
+        "`--allow-checksum-drift`.",
+    ]
+    cli_lines = migrate_mod.render_apply_failure_lines(d, startup=False)
+    startup_lines = migrate_mod.render_apply_failure_lines(d, startup=True)
+    assert cli_lines == expected_lines
+    assert startup_lines == expected_lines
+    assert "01.00.03_01_pre_fabricated.sql" not in "\n".join(startup_lines)
+    assert "rolled back" not in "\n".join(startup_lines)
+    assert "restart is safe" not in "\n".join(startup_lines)
 
 
 async def test_unknown_target_refusal_precedes_checksum_drift_refusal(monkeypatch: Any) -> None:
@@ -368,6 +399,16 @@ async def test_valid_target_preserves_checksum_drift_refusal_and_override(
             schema="taskq",
             target="01.00.00_01",  # type: ignore[arg-type]
         )
+
+    # Provenance covers the entire ledger, including applied migrations beyond
+    # the requested target bound.
+    with pytest.raises(migrate_mod.ChecksumDriftError) as beyond_exc:
+        await migrate_mod.apply_pending(
+            _DriftedLedgerConn(applied={"01.00.03_01:pre"}),
+            schema="taskq",
+            target="01.00.00_01",  # type: ignore[arg-type]
+        )
+    assert [d.key for d in beyond_exc.value.drifts] == ["01.00.03_01:pre"]
 
     conn = _DriftedLedgerConn(applied=applied)
     result = await migrate_mod.apply_pending(
@@ -592,11 +633,6 @@ async def test_phase_guard_failure_report_names_offending_migration(
     ]
     assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
     assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
-    assert "01.00.00_01_pre_fabricated.sql" not in "\n".join(expected_lines), (
-        "the misattributed first-unapplied file must not appear anywhere in the report"
-    )
-    assert "rolled back" not in "\n".join(expected_lines)
-    assert "restart is safe" not in "\n".join(expected_lines)
 
 
 async def test_caller_transaction_refusal_diagnosis_reports_pre_execution_refusal(
@@ -648,10 +684,6 @@ async def test_caller_transaction_refusal_diagnosis_reports_pre_execution_refusa
     ]
     assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
     assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
-    rendered = "\n".join(expected_lines)
-    assert "rolled back" not in rendered
-    assert "WITHOUT a transaction" not in rendered
-    assert "restart is safe" not in rendered
 
 
 # ── transaction-control guard rejection: truthful report wording ─────────
@@ -1219,6 +1251,33 @@ async def test_apply_pending_locked_already_applied_target_is_a_noop(monkeypatch
     assert applied == []
     assert "SELECT 1;" not in conn.executed
     assert _LEDGER_UPGRADE_MARKER not in " ".join(conn.executed)
+
+
+async def test_apply_pending_locked_checksum_drift_aborts_without_blaming_pending_or_suggesting_restart(
+    monkeypatch: Any,
+) -> None:
+    """On the startup path, checksum drift aborts with a truthful refusal
+    naming the drift and its remedy, never blaming a pending migration or
+    claiming a restart is safe."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    with pytest.raises(SystemExit) as excinfo:
+        await migrate_mod.apply_pending_locked(schema="taskq", conn=conn)  # type: ignore[arg-type]
+
+    message = str(excinfo.value)
+    assert "migration failed, aborting startup: migration run refused:" in message
+    assert "checksum drift" in message
+    assert "01.00.00_01:pre" in message
+    assert (
+        "Nothing was executed: the migration run was refused before any statement ran." in message
+    )
+    assert "restore the drifted migration file(s)" in message
+    assert "--allow-checksum-drift" in message
+    assert "01.00.03_01_pre_fabricated.sql" not in message
+    assert "rolled back" not in message
+    assert "restart is safe" not in message
+    assert "SELECT 1;" not in conn.executed
 
 
 # ── apply_pending_locked: bounded finally teardown (dead PG) ────────────

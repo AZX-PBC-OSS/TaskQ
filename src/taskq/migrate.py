@@ -2,8 +2,9 @@
 
 Forward-only by design. The runner:
 
-1. Discovers ``*.sql`` files under :mod:`taskq.migrations` in lexicographic
-   order, the naming convention is ``{ver}_{nn}_{pre|post}_{description}.sql``.
+1. Discovers ``*.sql`` files under :mod:`taskq.migrations` ordered by version
+   with ``pre`` before ``post``; the naming convention is
+   ``{ver}_{nn}_{pre|post}_{description}.sql``.
 2. Substitutes the ``{schema}`` placeholder with the configured schema name.
 3. Applies migrations not already recorded in ``{schema}.schema_migrations``,
    recording a SHA-256 checksum of the rendered SQL after each successful apply.
@@ -1300,10 +1301,10 @@ async def apply_pending(
                 )
                 raise exc
 
-            other_phases = ", ".join(sorted({m.phase for m in other_phase_matches}))
+            other_phase = other_phase_matches[0].phase
             exc = ValueError(
                 f"migration target {target!r} has no {phase}-phase migration: the "
-                f"version exists only in the {other_phases} phase. Refusing instead "
+                f"version exists only in the {other_phase} phase. Refusing instead "
                 f"of silently applying every pending {phase}-phase migration. Run "
                 "`taskq migrate status` to see each version's phases."
             )
@@ -1313,7 +1314,7 @@ async def apply_pending(
                 is_guard_error=True,
                 pre_execution_refusal=True,
                 guard_action=(
-                    f"Action: re-run with `--phase {other_phases}`, or drop "
+                    f"Action: re-run with `--phase {other_phase}`, or drop "
                     f"`--phase` to apply every phase through {target}."
                 ),
             )
@@ -1338,7 +1339,18 @@ async def apply_pending(
     # apply loop, so a refused run applies nothing. Allowed through, the
     # warnings above still land: the drift stays visible in the logs.
     if drifts and not allow_checksum_drift:
-        raise ChecksumDriftError(drifts)
+        exc = ChecksumDriftError(drifts)
+        attach_failure_context(
+            exc,
+            is_guard_error=True,
+            pre_execution_refusal=True,
+            guard_action=(
+                "Action: restore the drifted migration file(s) to what actually ran, "
+                "or verify the database schema matches and re-run with "
+                "`--allow-checksum-drift`."
+            ),
+        )
+        raise exc
 
     pending = [m for m in scoped if m.key not in applied_keys]
 
@@ -1736,8 +1748,8 @@ class ApplyFailureDiagnosis:
     pre_execution_refusal: bool = False
     """True when the migration run itself was refused before executing any
     statements (e.g. caller-owned open transaction, missing pre-phase
-    counterpart, or an unknown or phase-mismatched target), distinct from a
-    malformed migration file rejection."""
+    counterpart, checksum drift, or an unknown or phase-mismatched target),
+    distinct from a malformed migration file rejection."""
 
     ran_in_transaction: bool | None = None
     """Whether the failing execution branch actually ran inside a transaction
@@ -1846,13 +1858,13 @@ def render_apply_failure_lines(d: ApplyFailureDiagnosis, *, startup: bool = Fals
     variant (:data:`_STARTUP_ACTION_LINE`), except for guard rejections and
     pre-execution run refusals, where neither action line is truthful (nothing
     executed, and re-run or restart fails identically until the file, caller
-    transaction, phase ordering, target, or schema conflict is fixed), so those
-    render the same corrective guidance either way.
+    transaction, phase ordering, target, checksum drift, or schema conflict is
+    fixed), so those render the same corrective guidance either way.
     """
     if d.failed_filename is None and d.pre_execution_refusal:
-        # A refusal that names no migration (such as an unknown target): there
-        # is no rollback and no file to fix, so stay on corrective guidance
-        # instead of the generic/restart action line.
+        # A refusal that names no migration (such as an unknown target or
+        # checksum drift): there is no rollback and no pending file to blame,
+        # so stay on corrective guidance instead of the generic/restart line.
         return [
             f"migration run refused: {d.headline}",
             "Nothing was executed: the migration run was refused before any statement ran.",

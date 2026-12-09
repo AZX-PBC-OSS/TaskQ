@@ -9,9 +9,10 @@ what to do if you need to undo a change.
 ## Forward-only migration policy
 
 The migration runner (`taskq.migrate`) discovers `*.sql` files bundled under
-`taskq.migrations` in lexicographic order (`{ver}_{nn}_{pre|post}_{description}.sql`),
-applies any not already recorded in `{schema}.schema_migrations`, and records
-a SHA-256 checksum of the rendered SQL after each successful apply.
+`taskq.migrations` ordered by version with `pre` before `post`
+(`{ver}_{nn}_{pre|post}_{description}.sql`), applies any not already recorded
+in `{schema}.schema_migrations`, and records a SHA-256 checksum of the rendered
+SQL after each successful apply.
 
 There is no `down` operation. **To revert a migration, restore the database
 from a backup taken before it was applied.**
@@ -56,9 +57,13 @@ This is a deliberate tradeoff, not a missing feature:
    taskq migrate up --phase post     # once, by hand, after the roll completes
    ```
 
-   A bare `taskq migrate up` applies BOTH phases at once: the post phase
-   lands immediately, and an old worker still running at that moment
-   cannot write the workflow rows the new schema requires. Workers never
+   A bare `taskq migrate up` — or an unphased `taskq migrate up --target <version>`
+   — applies BOTH `pre` and `post` phases up through the bound: if the run
+   reaches a paired version (including `--target <version>` itself), its `post`
+   phase lands immediately, closing the rolling-deploy overlap window while an
+   old worker still running at that moment cannot write the workflow rows the
+   new schema requires. To bound a run to a specific version while keeping the
+   overlap window open, pass `--phase pre --target <version>`. Workers never
    self-migrate. `TASKQ_MIGRATE_ON_START=true` is honoured only
    by `taskq ui serve`; a worker warns and ignores it, and refuses to boot
    while a pre-phase migration is pending, so relying on it there produces a

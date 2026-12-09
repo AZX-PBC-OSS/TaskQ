@@ -1,12 +1,12 @@
 """Coverage tests for taskq.migrate: list_applied edge cases and the
 apply_pending / apply_pending_locked early-stop and drift-logging paths.
 
-The bundled migration set is small, so the phase/target/max_steps
-early-stop branches are exercised against a schema whose `discover()` is
-monkeypatched to return synthetic migrations layered on top of the real
-bundled migrations. Every test uses its own schema name
-(``new_base62()``-suffixed) to avoid colliding with other test
-modules/agents sharing the same PG instance.
+The phase/max_steps early-stop branches are exercised against a schema whose
+`discover()` is monkeypatched to return synthetic migrations layered on top of
+the real bundled migrations; the paired-version, already-applied, and
+phase-mismatched target tests exercise the real bundled migrations directly.
+Every test uses its own schema name (``new_base62()``-suffixed) to avoid
+colliding with other test modules/agents sharing the same PG instance.
 """
 
 from __future__ import annotations
