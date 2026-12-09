@@ -309,8 +309,11 @@ resources its providers need are not configured), and `NO_DI_REGISTRY` can be
 the ref itself in `TASKQ_DI_REGISTRY` and a workgroup TOML. The distinction
 matters where values are inherited: an unset ref falls through to the next
 tier, while `NO_DI_REGISTRY` is a deliberate "none" that defeats every tier it
-outranks (`--di-registry` over the process environment over the `.env`
-cascade; a workgroup worker's own key over its `[defaults]`). A bad ref —
+outranks (`--di-registry` outranks both value sources; between the process
+environment and the `.env` cascade the usual precedence applies — process env
+over `.env`, flipped by `DOTENV_OVERRIDE=true` — so an opt-out named in the
+losing source silently loses to a registry named in the winning one; a
+workgroup worker's own key over its `[defaults]`). A bad ref —
 unimportable module, wrong target shape, already-sealed registry — exits `1`
 before any credential provider or OTel exporter is touched. A registry that
 resolves but fails the worker's graph validation
@@ -329,7 +332,7 @@ actor mapping, so a `NO_DI_REGISTRY` opt-out is valid only when no actor in
 that mapping needs application providers — it cannot make one child plain
 while its siblings serve DI actors from the same mapping.
 `taskq workgroup validate CONFIG` additionally resolves every effective ref
-and runs the child's DI graph check without mutating anything.
+and runs the child's DI graph check without sealing or mutating the resolved registry.
 `taskq dev --di-registry` is syntax-checked
 in the watcher and forwarded to every spawned (and restarted) child worker.
 See [workgroups.md](workgroups.md#di-registry-for-the-workers) and the [CLI

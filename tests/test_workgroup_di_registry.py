@@ -52,7 +52,7 @@ from taskq._di import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend.clock import Clock
+from taskq.backend.clock import Clock, SystemClock
 from taskq.cli import app
 from taskq.constants import NO_DI_REGISTRY_REF
 from taskq.obs import ErrorReporter
@@ -223,6 +223,18 @@ def make_process_rate_limit_registry() -> ProviderRegistry:
     return registry
 
 
+def make_loop_clock_registry() -> ProviderRegistry:
+    registry = ProviderRegistry()
+    registry.register_value(Clock, Scope.LOOP, SystemClock())
+    return registry
+
+
+def make_process_connection_registry() -> ProviderRegistry:
+    registry = ProviderRegistry()
+    registry.register_value(asyncpg.Connection, Scope.PROCESS, cast(Any, object()))
+    return registry
+
+
 def make_empty_registry() -> ProviderRegistry:
     return ProviderRegistry()
 
@@ -231,6 +243,12 @@ def make_redis_registry() -> ProviderRegistry:
     """A registry that provides ``redis.asyncio.Redis`` itself."""
     registry = ProviderRegistry()
     registry.register_value(redis_async.Redis, Scope.LOOP, cast(Any, object()))
+    return registry
+
+
+def make_process_redis_registry() -> ProviderRegistry:
+    registry = ProviderRegistry()
+    registry.register_value(redis_async.Redis, Scope.PROCESS, cast(Any, object()))
     return registry
 
 
@@ -862,6 +880,68 @@ di_registry = "{_ref("make_process_rate_limit_registry")}"
     assert "Scope.LOOP" in stderr
 
 
+def test_workgroup_validate_rejects_a_non_process_clock(tmp_path: Path) -> None:
+    """The child reads its Clock from ProcessScope even when actors need none."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_loop_clock_registry")}"
+""",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "Clock" in stderr
+    assert "PROCESS" in stderr
+
+
+def test_workgroup_validate_rejects_a_shared_connection_for_a_multi_slot_worker(
+    tmp_path: Path,
+) -> None:
+    """Concurrent children cannot share a connection outside the LOOP cache."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_process_connection_registry")}"
+""",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "asyncpg.Connection" in stderr
+    assert "LOOP" in stderr
+
+
+def test_workgroup_validate_allows_a_shared_connection_for_a_single_slot_worker(
+    tmp_path: Path,
+) -> None:
+    """The scope guard uses the worker's own concurrency, not a global default."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+max_concurrency = 1
+di_registry = "{_ref("make_process_connection_registry")}"
+""",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+
+
 def test_workgroup_validate_rejects_an_unregistered_actor_rate_limit(
     tmp_path: Path,
 ) -> None:
@@ -1130,6 +1210,49 @@ di_registry = "{_ref("make_redis_registry")}"
     result = _invoke_validate(path)
 
     assert result.exit_code == 0, f"stderr: {result.stderr}"
+
+
+def test_workgroup_validate_accepts_process_redis_for_actor_injection(
+    tmp_path: Path,
+) -> None:
+    """Actor injection can resolve a PROCESS provider through the scope walk."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_process_redis_registry")}"
+""",
+        actors="REDIS_ACTORS",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+
+
+def test_workgroup_validate_rejects_non_loop_redis_for_a_redis_rate_limit(
+    tmp_path: Path,
+) -> None:
+    """Rate-limit dispatch reads its Redis client only from LoopScope."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_process_redis_registry")}"
+""",
+        actors="REDIS_RATE_LIMIT_ACTORS",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "redis.asyncio.Redis" in stderr
+    assert "Scope.LOOP" in stderr
 
 
 def test_workgroup_validate_does_not_fail_when_the_redis_extra_is_absent(

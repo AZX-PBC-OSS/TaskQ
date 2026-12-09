@@ -20,7 +20,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import asyncpg
@@ -586,6 +586,64 @@ async def test_pre_registered_clock_survives_bootstrap() -> None:
     assert clock_entry.impl is fake_clock
     assert isinstance(clock_entry.impl, FakeClock)
     assert not isinstance(clock_entry.impl, SystemClock)
+
+
+async def test_bootstrap_refuses_a_non_process_clock_before_any_loop_starts() -> None:
+    """The backend and consumers read Clock from ProcessScope, so another
+    registration scope is a startup configuration error, not a valid override."""
+    registry = ProviderRegistry()
+    registry.register_value(Clock, Scope.LOOP, SystemClock())
+    loops_started: list[str] = []
+
+    with pytest.raises(MissingProvider, match="Clock must be PROCESS scoped"):
+        await _run_main_with_mocked_deps(
+            _settings(), _registry=registry, loops_started=loops_started
+        )
+
+    assert loops_started == []
+
+
+@pytest.mark.parametrize("scope", [Scope.PROCESS, Scope.THREAD, Scope.TRANSIENT])
+async def test_bootstrap_refuses_a_shared_connection_value_outside_loop_scope(
+    scope: Scope,
+) -> None:
+    """A shared value cannot substitute for the LOOP transaction connection."""
+    registry = ProviderRegistry()
+    registry.register_value(asyncpg.Connection, scope, cast(Any, object()))
+    loops_started: list[str] = []
+
+    with pytest.raises(MissingProvider, match=r"asyncpg\.Connection must be LOOP scoped"):
+        await _run_main_with_mocked_deps(
+            _settings(), _registry=registry, loops_started=loops_started
+        )
+
+    assert loops_started == []
+
+
+async def test_bootstrap_allows_a_transient_connection_factory_for_actor_injection() -> None:
+    """A per-invocation factory is safe on the autonomous commit path."""
+    registry = ProviderRegistry()
+
+    async def open_connection() -> asyncpg.Connection:
+        return cast(Any, object())
+
+    registry.register_factory(asyncpg.Connection, Scope.TRANSIENT, open_connection)
+
+    result = await _run_main_with_mocked_deps(_settings(), _registry=registry)
+
+    assert result == 0
+
+
+async def test_bootstrap_allows_a_shared_connection_for_a_single_slot_worker() -> None:
+    """One consumer slot cannot interleave transactions on a shared connection."""
+    registry = ProviderRegistry()
+    registry.register_value(asyncpg.Connection, Scope.PROCESS, cast(Any, object()))
+
+    result = await _run_main_with_mocked_deps(
+        _settings(TASKQ_MAX_CONCURRENCY="1"), _registry=registry
+    )
+
+    assert result == 0
 
 
 # ── fresh registry auto-registers SystemClock ────────
@@ -1842,6 +1900,68 @@ async def test_bootstrap_allows_redis_rate_limit_with_worker_connections_redis_c
     assert registry.get(redis_async.Redis).impl is shared_redis
     assert captured_loop_scopes
     assert captured_loop_scopes[0].get(redis_async.Redis) is shared_redis
+
+
+async def test_bootstrap_refuses_non_loop_redis_for_a_redis_rate_limit() -> None:
+    """A PROCESS Redis provider serves actor injection, but rate-limit dispatch
+    reads only LoopScope and would otherwise fail after claiming a job."""
+    import fakeredis.aioredis
+    import redis.asyncio as redis_async
+
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.ratelimit.token_bucket import TokenBucket
+
+    registry = ProviderRegistry()
+    registry.register_value(RateLimitRegistry, Scope.LOOP, RateLimitRegistry())
+    registry.register_value(redis_async.Redis, Scope.PROCESS, fakeredis.aioredis.FakeRedis())
+
+    @actor(
+        rate_limits=[
+            TokenBucket(
+                name="redis_bucket_process_scoped_client",
+                capacity=1.0,
+                refill_per_second=1.0,
+                backend="redis",
+            )
+        ]
+    )
+    async def rate_limited_actor(payload: EmptyPayload) -> None:
+        pass
+
+    loops_started: list[str] = []
+    with pytest.raises(DIError, match=r"redis\.asyncio\.Redis.*Scope\.LOOP"):
+        await _run_main_with_mocked_deps(
+            _settings(),
+            _registry=registry,
+            actor_registry={rate_limited_actor.name: rate_limited_actor},
+            loops_started=loops_started,
+        )
+
+    assert loops_started == []
+
+
+async def test_bootstrap_allows_process_redis_for_actor_injection() -> None:
+    """The scope walk supports PROCESS Redis when no rate limit reads LoopScope."""
+    import fakeredis.aioredis
+    import redis.asyncio as redis_async
+
+    registry = ProviderRegistry()
+    registry.register_value(redis_async.Redis, Scope.PROCESS, fakeredis.aioredis.FakeRedis())
+
+    @actor(name="process_redis_di_consumer_actor")
+    async def redis_consumer(
+        payload: EmptyPayload,
+        redis_client: redis_async.Redis,  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic.
+    ) -> None:
+        pass
+
+    result = await _run_main_with_mocked_deps(
+        _settings(),
+        _registry=registry,
+        actor_registry={redis_consumer.name: redis_consumer},
+    )
+
+    assert result == 0
 
 
 async def test_bootstrap_user_redis_provider_takes_precedence_over_deps_redis_client() -> None:

@@ -142,7 +142,7 @@ one child plain while siblings serve DI actors from the same mapping. Split
 plain and DI-backed actors into separate workgroups for that deployment shape.
 A ref that is not a `module:attr` reference is refused at load time;
 `taskq workgroup validate` additionally resolves each effective ref and runs
-the child's DI graph check without mutating anything (see the
+the child's DI graph check without sealing or mutating the resolved registry (see the
 [CLI reference](cli.md#taskq-workgroup-validate)).
 
 The supervisor itself only syntax-checks the key — it never imports the ref

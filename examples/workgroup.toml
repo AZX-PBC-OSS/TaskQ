@@ -4,7 +4,7 @@
 # multiple worker processes with independent queue assignments and
 # concurrency budgets. Use it with:
 #
-#   uv run taskq workgroup start examples/workgroup.toml
+#   TASKQ_REDIS_URL=redis://localhost:6379/0 uv run taskq workgroup start examples/workgroup.toml
 #
 # The supervisor spawns one child process per [[workers]] entry, monitors
 # them for crashes, and restarts with exponential backoff.

@@ -176,6 +176,71 @@ def _redis_extra_installed() -> bool:
     return True
 
 
+def _validate_clock_scope(registry: ProviderRegistry) -> None:
+    """Require an application Clock override to live where bootstrap reads it.
+
+    An absent Clock is auto-registered at PROCESS scope. A user registration
+    wins, but the backend and consumer loops read the resolved instance from
+    ProcessScope, so any other scope would fail after provider bootstrap.
+    """
+    if not registry.has_provider(Clock):
+        return
+    entry = registry.get(Clock)
+    if entry.scope is Scope.PROCESS:
+        return
+    raise MissingProvider(
+        type_name="Clock",
+        required_by=(
+            f"worker._main bootstrap (Clock must be PROCESS scoped; got {entry.scope.name})"
+        ),
+    )
+
+
+def _validate_transaction_connection_scope(
+    registry: ProviderRegistry, *, max_concurrency: int
+) -> None:
+    """Reject a shared connection that concurrent actors cannot use safely.
+
+    Dispatch reads only the LOOP-scope cache when selecting the connection
+    that wraps actor writes and the terminal write in one transaction. With
+    multiple slots, a PROCESS/THREAD registration (or a TRANSIENT value)
+    silently selects autonomous commits while sharing one connection across
+    actors. A TRANSIENT factory is per-invocation, and a single-slot worker
+    cannot overlap actor calls, so those autonomous-injection shapes are safe.
+    """
+    if max_concurrency <= 1 or not registry.has_provider(asyncpg.Connection):
+        return
+    entry = registry.get(asyncpg.Connection)
+    if entry.scope is Scope.LOOP or (entry.scope is Scope.TRANSIENT and entry.kind != "value"):
+        return
+    raise MissingProvider(
+        type_name="asyncpg.Connection",
+        required_by=(
+            "worker.dispatch_one_job (asyncpg.Connection must be LOOP scoped, or a "
+            "TRANSIENT factory/class for per-invocation actor injection; "
+            f"got {entry.scope.name} {entry.kind} provider)"
+        ),
+    )
+
+
+def _validate_redis_rate_limit_scope(registry: ProviderRegistry) -> None:
+    """Require the Redis client used by rate-limit dispatch to live in LoopScope."""
+    if not _redis_extra_installed():
+        return
+    import redis.asyncio as redis_async
+
+    if not registry.has_provider(redis_async.Redis):
+        return
+    entry = registry.get(redis_async.Redis)
+    if entry.scope is Scope.LOOP:
+        return
+    raise DIError(
+        "redis.asyncio.Redis must be registered at Scope.LOOP when served actors "
+        "declare Redis-backed rate limits; dispatch resolves the client from the "
+        f"LOOP-scope cache; got {entry.scope!r}"
+    )
+
+
 def _validate_error_reporter_scope(registry: ProviderRegistry) -> None:
     """Refuse an ErrorReporter registered at a scope the hook cannot outlive.
 
@@ -2014,6 +2079,8 @@ def _bootstrap_guards_and_registries(
 
     if not registry.has_provider(Clock):
         registry.register_value(Clock, Scope.PROCESS, SystemClock())
+    _validate_clock_scope(registry)
+    _validate_transaction_connection_scope(registry, max_concurrency=settings.max_concurrency)
 
     resolved_rl_registry = _resolve_rl_registry(rate_limit_registry, registry)
 
@@ -2279,20 +2346,23 @@ async def _main(
             list(actor_registry.values()) if actor_registry else None
         )
         register_rate_limit_registry(registry, resolved_rl_registry)
-        if not _redis_configured(settings, registry, redis_client=deps.redis_client):
+        redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
+        if redis_backed:
+            _validate_redis_rate_limit_scope(registry)
+        if redis_backed and not _redis_configured(
+            settings, registry, redis_client=deps.redis_client
+        ):
             # Why: a Redis-backed rate limit with no Redis configured only
             # fails per-dispatch (get_redis_pool raises after the job has
             # burned retries), fail fast at bootstrap, naming the
             # offending limiter(s).
-            redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
-            if redis_backed:
-                msg = (
-                    "Redis-backed rate limit(s) declared by served actors but no Redis "
-                    f"is configured: {', '.join(redis_backed)}. Set TASKQ_REDIS_URL, "
-                    "pass WorkerConnections(redis_client=...) / redis_client_factory=..., "
-                    "or register a redis.asyncio.Redis DI provider."
-                )
-                raise RuntimeError(msg)
+            msg = (
+                "Redis-backed rate limit(s) declared by served actors but no Redis "
+                f"is configured: {', '.join(redis_backed)}. Set TASKQ_REDIS_URL, "
+                "pass WorkerConnections(redis_client=...) / redis_client_factory=..., "
+                "or register a redis.asyncio.Redis DI provider."
+            )
+            raise RuntimeError(msg)
         # Why: after the rate-limit gate so a boot about to crash on
         # Redis-backed limits does not also warn about progress fanout.
         # Without this, the worker-side publish skip in context.py is the

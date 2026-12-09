@@ -1045,7 +1045,10 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
         _redis_extra_installed,
         _resolve_rl_registry,
         _served_redis_rate_limits,
+        _validate_clock_scope,
         _validate_error_reporter_scope,
+        _validate_redis_rate_limit_scope,
+        _validate_transaction_connection_scope,
     )
 
     cascade = WorkerSettings.resolve_cascade_values(("TASKQ_DI_REGISTRY", "TASKQ_REDIS_URL"))
@@ -1090,16 +1093,19 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
                 import redis.asyncio as redis_async
 
                 application_redis = registry.has_provider(redis_async.Redis)
-            if not redis_configured and not application_redis:
-                redis_backed = _served_redis_rate_limits(
-                    {actor.name: actor for actor in actors}, rate_limit_registry
+            redis_backed = _served_redis_rate_limits(
+                {actor.name: actor for actor in actors}, rate_limit_registry
+            )
+            if redis_backed:
+                _validate_redis_rate_limit_scope(registry)
+            if not redis_configured and not application_redis and redis_backed:
+                raise DIError(
+                    "Redis-backed rate limit(s) declared by served actors but no "
+                    f"Redis is configured: {', '.join(redis_backed)}. Set "
+                    "TASKQ_REDIS_URL or register a redis.asyncio.Redis DI provider."
                 )
-                if redis_backed:
-                    raise DIError(
-                        "Redis-backed rate limit(s) declared by served actors but no "
-                        f"Redis is configured: {', '.join(redis_backed)}. Set "
-                        "TASKQ_REDIS_URL or register a redis.asyncio.Redis DI provider."
-                    )
+            _validate_clock_scope(registry)
+            _validate_transaction_connection_scope(registry, max_concurrency=worker.max_concurrency)
             registry.check_valid(
                 actors=actors,
                 extra_provided=extra_provided,
