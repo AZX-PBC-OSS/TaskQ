@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 import asyncpg
@@ -113,38 +113,23 @@ def attach_failure_context(
     guard_action: str | None = None,
 ) -> None:
     """Attach or merge typed failure metadata onto *exc* without wrapping its class."""
-    existing = get_failure_context(exc)
-    merged = MigrationFailureContext(
-        failed_migration=(
-            failed_migration
-            if failed_migration is not None
-            else (existing.failed_migration if existing is not None else None)
-        ),
+    base = get_failure_context(exc) or MigrationFailureContext()
+    merged = replace(
+        base,
+        failed_migration=(base.failed_migration if failed_migration is None else failed_migration),
         ran_in_transaction=(
-            ran_in_transaction
-            if ran_in_transaction is not None
-            else (existing.ran_in_transaction if existing is not None else None)
+            base.ran_in_transaction if ran_in_transaction is None else ran_in_transaction
         ),
         preflight_drop_committed=(
-            preflight_drop_committed
-            if preflight_drop_committed is not None
-            else (existing.preflight_drop_committed if existing is not None else False)
+            base.preflight_drop_committed
+            if preflight_drop_committed is None
+            else preflight_drop_committed
         ),
-        is_guard_error=(
-            is_guard_error
-            if is_guard_error is not None
-            else (existing.is_guard_error if existing is not None else False)
-        ),
+        is_guard_error=base.is_guard_error if is_guard_error is None else is_guard_error,
         pre_execution_refusal=(
-            pre_execution_refusal
-            if pre_execution_refusal is not None
-            else (existing.pre_execution_refusal if existing is not None else False)
+            base.pre_execution_refusal if pre_execution_refusal is None else pre_execution_refusal
         ),
-        guard_action=(
-            guard_action
-            if guard_action is not None
-            else (existing.guard_action if existing is not None else None)
-        ),
+        guard_action=base.guard_action if guard_action is None else guard_action,
     )
     setattr(exc, _FAILURE_CONTEXT_ATTR, merged)
 
@@ -339,7 +324,12 @@ def _scan_line_comment(sql: str, i: int) -> int:
 
 
 def _scan_block_comment(sql: str, i: int) -> int:
-    """Advance past a nested ``/* ... */`` block comment starting at *i*."""
+    """Advance past a nested ``/* ... */`` block comment starting at *i*.
+
+    Raises a guard-tagged :class:`ValueError` if end-of-input is reached while
+    any ``/*`` remains unclosed, preventing :func:`split_statements` from
+    silently discarding statements swallowed inside an unterminated comment.
+    """
     n = len(sql)
     depth = 1
     j = i + 2
@@ -352,6 +342,10 @@ def _scan_block_comment(sql: str, i: int) -> int:
             j += 2
         else:
             j += 1
+    if depth > 0:
+        raise _guard_error(
+            f"unterminated /* ... */ block comment in SQL (unclosed depth {depth} at offset {i})"
+        )
     return j
 
 
@@ -468,8 +462,11 @@ def split_statements(sql: str) -> list[str]:
     ``--`` line comments, nested ``/* ... */`` block comments, and
     dollar-quoted bodies (``$$...$$`` / ``$tag$...$tag$``). Leading comments
     stay attached to the statement that follows them; comment-only chunks
-    are dropped. Unterminated constructs yield one trailing chunk, leaving
-    the syntax error to Postgres, same as executing the file whole.
+    are dropped. Unterminated block comments (``/* ...``) raise
+    :class:`ValueError` so comment-only skipping cannot silently discard
+    swallowed statements; unterminated quoted strings and identifiers yield one
+    trailing chunk, leaving the syntax error to Postgres, same as executing the
+    file whole.
     """
     statements: list[str] = []
     chunk_start = 0

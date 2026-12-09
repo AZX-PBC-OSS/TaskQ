@@ -1536,3 +1536,166 @@ def test_migrate_cli_preserves_host_structlog_processor_chain(
     # Host processor still intercepts subsequent events cleanly.
     cli_mod.logger.info("host-chain-check")
     assert any(e.get("event") == "host-chain-check" for e in recorded_events)
+
+
+_CLEAN_MIGRATE_UP_LOGGING_SCRIPT = """
+import logging
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+import taskq
+import taskq.cli as cli_mod
+from taskq.cli import app
+from taskq.migrate import Migration
+from tests._migrate_cli_fakes import ConcurrentProgressConn
+
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
+assert logging.root.handlers == [], logging.root.handlers
+
+cli_mod.asyncpg.connect = AsyncMock(return_value=ConcurrentProgressConn())
+migration = Migration(
+    version="90.50.00_01",
+    phase="pre",
+    description="concurrent_progress",
+    filename="90.50.00_01_pre_concurrent_progress.sql",
+    sql_template=(
+        "-- taskq:no-transaction\\n"
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_prog_idx ON "{schema}".jobs (queue);\\n'
+    ),
+    use_transaction=False,
+)
+cli_mod.migrate_mod.discover = lambda: [migration]
+app(["migrate", "up"], standalone_mode=False)
+"""
+
+
+@pytest.mark.parametrize(
+    (
+        "env_overrides",
+        "expect_json",
+        "expected_events",
+        "suppressed_events",
+    ),
+    [
+        pytest.param(
+            {
+                "TASKQ_LOG_LEVEL": "WARNING",
+                "TASKQ_LOG_FORMAT": "json",
+                "TASKQ_LOG_EVENTS_LEVEL": "info",
+            },
+            True,
+            ("migration-no-transaction",),
+            (
+                "migration-advisory-lock-waiting",
+                "migration-concurrent-index-started",
+                "migration-concurrent-index-completed",
+            ),
+            id="log-level-warning-suppresses-info-keeps-warning",
+        ),
+        pytest.param(
+            {
+                "TASKQ_LOG_LEVEL": "INFO",
+                "TASKQ_LOG_FORMAT": "console",
+                "TASKQ_LOG_EVENTS_LEVEL": "info",
+            },
+            False,
+            (
+                "migration-advisory-lock-waiting",
+                "migration-no-transaction",
+                "migration-concurrent-index-started",
+                "migration-concurrent-index-completed",
+            ),
+            (),
+            id="log-format-console-renders-non-json-lines",
+        ),
+        pytest.param(
+            {
+                "TASKQ_LOG_LEVEL": "INFO",
+                "TASKQ_LOG_FORMAT": "json",
+                "TASKQ_LOG_EVENTS_LEVEL": "info",
+            },
+            True,
+            (
+                "migration-advisory-lock-waiting",
+                "migration-no-transaction",
+                "migration-concurrent-index-started",
+                "migration-concurrent-index-completed",
+            ),
+            (),
+            id="log-format-json-emits-json-lines",
+        ),
+        pytest.param(
+            {
+                "TASKQ_LOG_LEVEL": "INFO",
+                "TASKQ_LOG_FORMAT": "json",
+                "TASKQ_LOG_EVENTS_LEVEL": "warning",
+            },
+            True,
+            (
+                "migration-advisory-lock-waiting",
+                "migration-no-transaction",
+                "migration-concurrent-index-started",
+            ),
+            ("migration-concurrent-index-completed",),
+            id="log-events-level-warning-suppresses-happy-path-keeps-anomaly-and-unclassified",
+        ),
+        pytest.param(
+            {
+                "TASKQ_LOG_LEVEL": "INFO",
+                "TASKQ_LOG_FORMAT": "json",
+                "TASKQ_LOG_EVENTS_LEVEL": "off",
+            },
+            True,
+            (
+                "migration-no-transaction",
+                "migration-concurrent-index-started",
+            ),
+            (
+                "migration-advisory-lock-waiting",
+                "migration-concurrent-index-completed",
+            ),
+            id="log-events-level-off-suppresses-classified-info-keeps-unclassified-and-warnings",
+        ),
+    ],
+)
+def test_migrate_cli_logging_honours_operator_level_format_and_events_level(
+    env_overrides: dict[str, str],
+    expect_json: bool,
+    expected_events: tuple[str, ...],
+    suppressed_events: tuple[str, ...],
+) -> None:
+    """In a clean unconfigured CLI process, ``_configure_migrate_logging()``
+    forwards ``TASKQ_LOG_LEVEL``, ``TASKQ_LOG_FORMAT``, and
+    ``TASKQ_LOG_EVENTS_LEVEL`` to ``configure_cli_logging_if_unconfigured``."""
+    import json
+    import subprocess
+    import sys
+
+    src_dir = str(_REPO_ROOT / "src")
+    env = {**clean_cli_subprocess_env(_REPO_ROOT), **env_overrides}
+    proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", _CLEAN_MIGRATE_UP_LOGGING_SCRIPT, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert "applied 1 migration(s):" in plain_cli_output(proc.stdout)
+
+    stderr_lines = [line for line in proc.stderr.splitlines() if line.strip()]
+    if expect_json:
+        records = [json.loads(line) for line in stderr_lines]
+        emitted = {r.get("event") for r in records}
+        for event in expected_events:
+            assert event in emitted, records
+        for event in suppressed_events:
+            assert event not in emitted, records
+    else:
+        assert not any(line.lstrip().startswith("{") for line in stderr_lines), stderr_lines
+        plain_stderr = plain_cli_output(proc.stderr)
+        for event in expected_events:
+            assert event in plain_stderr, plain_stderr
+        for event in suppressed_events:
+            assert event not in plain_stderr, plain_stderr

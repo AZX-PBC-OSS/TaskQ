@@ -1084,7 +1084,20 @@ def _plan_migration_execution(
     plain_concurrent_indexes: bool,
 ) -> _MigrationExecutionPlan:
     """Resolve the execution mode and validated statements for *migration*."""
-    rendered_sql = migration.render(schema)
+    try:
+        rendered_sql = migration.render(schema)
+    except Exception as exc:
+        attach_failure_context(
+            exc,
+            failed_migration=migration,
+            is_guard_error=True,
+            pre_execution_refusal=True,
+            guard_action=(
+                "Action: fix the template placeholder or escape literal braces "
+                "({{ / }}) in the migration file and re-run `taskq migrate up`."
+            ),
+        )
+        raise
     if migration.use_transaction:
         return _MigrationExecutionPlan(
             migration=migration,
@@ -1092,8 +1105,9 @@ def _plan_migration_execution(
             rendered_sql=rendered_sql,
         )
 
-    statements = tuple(split_statements(rendered_sql))
+    statements: tuple[str, ...] = ()
     try:
+        statements = tuple(split_statements(rendered_sql))
         reject_transaction_control(migration, statements)
         index_plan = validate_no_transaction_index_statements(migration, statements, schema=schema)
     except ValueError as exc:
@@ -1203,6 +1217,21 @@ async def apply_pending(
         TaskQ's PostgreSQL floor. Raised before anything is applied, so an
         unsupported major fails here, naming the detected version and the
         upgrade remedy, instead of on the first PG 18-only statement.
+    :raises HypertableConcurrentIndexError: when a non-transactional
+        ``CONCURRENTLY`` index migration targets a TimescaleDB hypertable or
+        native PostgreSQL partitioned table without opting into
+        ``-- taskq:hypertable-fallback=blocking``.
+    :raises InvalidIndexAfterMigrationError: when post-flight catalog
+        verification finds a concurrent index build missing or not
+        ``indisvalid AND indisready AND indislive`` (the ledger transaction
+        rolls back so the migration is not recorded).
+    :raises ValueError: when inputs are invalid (schema, timeout bounds,
+        unknown target), when a ``post`` migration precedes its ``pre``
+        counterpart, when a non-transactional migration fails pre-execution
+        validation (transaction-control statements, malformed concurrent index
+        DDL, or unterminated block comments), or when ``conn`` already has a
+        caller-owned transaction open and a pending migration requires
+        non-transactional execution.
     """
     _validate_timeout_bound(ddl_lock_timeout, "ddl_lock_timeout")
     if not _IDENT_RE.match(schema):

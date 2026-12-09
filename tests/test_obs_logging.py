@@ -3,7 +3,6 @@
 import io
 import json
 import logging
-import os
 import subprocess
 import sys
 import types
@@ -17,6 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 import taskq.obs as obs_mod
 import taskq.obs._structlog as structlog_mod
 from taskq.testing.otel import _unpin_cached_loggers
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -302,6 +302,8 @@ assert taskq.obs.is_logging_configured() is False
 """
     result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
         [sys.executable, "-c", script],
+        cwd=_REPO_ROOT,
+        env=clean_cli_subprocess_env(_REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=30,
@@ -441,8 +443,7 @@ def test_configure_cli_logging_if_unconfigured_installs_stderr_handler_in_clean_
     """In a clean unconfigured Python process, ``configure_cli_logging_if_unconfigured``
     installs ``_StderrStreamHandler`` and emits structured INFO logs to stderr."""
     src_dir = str(_REPO_ROOT / "src")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(part for part in (src_dir, env.get("PYTHONPATH")) if part)
+    env = clean_cli_subprocess_env(_REPO_ROOT)
     script = """
 import logging
 import sys

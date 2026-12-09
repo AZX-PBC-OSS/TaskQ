@@ -55,6 +55,7 @@ from taskq.testing.template import (
     migration_fingerprint,
     template_db_name,
 )
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 from tests._ns_patch import patch_ns
 from tests._template_db_fixtures import (
     _bundled_keys,
@@ -1304,6 +1305,7 @@ def _run_convergence_child(
             scratch_name,
         ],
         cwd=_REPO_ROOT,
+        env=clean_cli_subprocess_env(_REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=240,

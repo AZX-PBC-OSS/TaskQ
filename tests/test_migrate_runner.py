@@ -84,7 +84,9 @@ class _FakeMigrateConn:
         # would look drifted under the fail-closed contract.
         match = re.search(r'FROM "([^"]+)"\.schema_migrations', sql)
         schema = match.group(1) if match else "taskq"
-        checksums = {m.key: m.checksum(schema) for m in migrate_mod.discover()}
+        checksums = {
+            m.key: m.checksum(schema) for m in migrate_mod.discover() if m.key in self._applied
+        }
         return [
             {"version": key, "checksum": checksums.get(key, "")} for key in sorted(self._applied)
         ]
@@ -425,6 +427,74 @@ async def test_guard_rejection_report_is_truthful_about_zero_execution(
     assert "idempotent" not in report, (
         "false: re-running fails identically until the statement is removed"
     )
+
+
+@pytest.mark.parametrize(
+    ("bad_sql", "expected_exc_type"),
+    [
+        pytest.param(
+            "SELECT 'ab' ~ '^[a-z]{2,3}$';\n",
+            KeyError,
+            id="unescaped-regex-quantifier-keyerror",
+        ),
+        pytest.param(
+            "SELECT '{unclosed';\n",
+            ValueError,
+            id="unmatched-open-brace-valueerror",
+        ),
+        pytest.param(
+            "SELECT '{}';\n",
+            IndexError,
+            id="empty-positional-brace-indexerror",
+        ),
+    ],
+)
+async def test_template_render_failure_attributes_offending_migration_and_executes_nothing(
+    monkeypatch: Any,
+    bad_sql: str,
+    expected_exc_type: type[Exception],
+) -> None:
+    """When a later pending migration fails template rendering during planning,
+    ``apply_pending`` preserves the original exception type, attributes
+    ``failed_migration`` to the offending file (not an earlier valid file), and
+    executes or ledgers neither migration."""
+    first = Migration(
+        version="01.00.00_01",
+        phase="pre",
+        description="valid_first",
+        filename="01.00.00_01_pre_valid_first.sql",
+        sql_template='SELECT 1 FROM "{schema}".jobs;\n',
+    )
+    second = Migration(
+        version="01.00.00_02",
+        phase="pre",
+        description="bad_template",
+        filename="01.00.00_02_pre_bad_template.sql",
+        sql_template=bad_sql,
+    )
+    _patch_discover(monkeypatch, [first, second])
+    conn = _FakeMigrateConn(applied=set())
+
+    with pytest.raises(expected_exc_type) as exc_info:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert type(exc_info.value) is expected_exc_type
+    ctx = get_failure_context(exc_info.value)
+    assert ctx is not None
+    assert ctx.failed_migration is second
+    assert ctx.pre_execution_refusal is True
+    assert ctx.is_guard_error is True
+    assert conn.executed == [], "neither migration may execute or ledger when planning fails"
+
+    diag = await migrate_mod.diagnose_apply_failure(conn, "taskq", exc_info.value)  # type: ignore[arg-type]
+    assert diag.failed_filename == second.filename
+    assert diag.pre_execution_refusal is True
+    assert diag.guard_rejected is True
+    assert diag.invalid_indexes == ()
+    report = "\n".join(migrate_mod.render_apply_failure_lines(diag))
+    assert second.filename in report
+    assert first.filename not in report
+    assert "Nothing was executed" in report
 
 
 # ── migration_advisory_lock: reset-failure visibility ────────────────────
@@ -1454,6 +1524,89 @@ def test_split_statements_and_concurrent_index_parser_lexical_agreement(
     stripped = strip_concurrently(statements[0])
     assert "CONCURRENTLY" not in stripped.split("ON")[0].upper()
     assert expected_dollar_body in stripped
+
+
+@pytest.mark.parametrize(
+    "sql_body",
+    [
+        pytest.param(
+            "-- taskq:no-transaction\n/* unterminated\nSELECT 1;\n",
+            id="whole-body-unterminated",
+        ),
+        pytest.param(
+            "-- taskq:no-transaction\nSELECT 1;\n/* unterminated\nSELECT 2;\n",
+            id="mid-file-unterminated",
+        ),
+        pytest.param(
+            "-- taskq:no-transaction\n/* outer /* inner */\nSELECT 1;\n",
+            id="nested-unterminated",
+        ),
+    ],
+)
+async def test_unterminated_block_comment_rejected_without_execution_or_ledger(
+    monkeypatch: Any,
+    sql_body: str,
+) -> None:
+    """An unterminated ``/* ...`` block comment in a non-transactional migration
+    must raise a guard-tagged ``ValueError`` before executing any SQL or
+    writing a ledger row, instead of silently discarding swallowed statements."""
+    with pytest.raises(ValueError, match=r"unterminated.*block comment"):
+        migrate_mod.split_statements(sql_body)
+
+    migration = Migration(
+        version="90.67.00_01",
+        phase="pre",
+        description="unterminated_comment",
+        filename="90.67.00_01_pre_unterminated_comment.sql",
+        sql_template=sql_body,
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [migration])
+    conn = _FakeMigrateConn(applied=set())
+
+    with pytest.raises(ValueError, match=r"unterminated.*block comment") as exc_info:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    ctx = get_failure_context(exc_info.value)
+    assert ctx is not None
+    assert ctx.failed_migration is migration
+    assert ctx.is_guard_error is True
+    assert not any("SELECT 1" in sql or "SELECT 2" in sql for sql in conn.executed), conn.executed
+    assert not any("INSERT INTO" in sql and "schema_migrations" in sql for sql in conn.executed), (
+        conn.executed
+    )
+
+    diag = await migrate_mod.diagnose_apply_failure(conn, "taskq", exc_info.value)  # type: ignore[arg-type]
+    assert diag.failed_filename == migration.filename
+    assert diag.guard_rejected is True
+    assert diag.invalid_indexes == ()
+    report = "\n".join(migrate_mod.render_apply_failure_lines(diag))
+    assert "Nothing was executed" in report
+
+
+async def test_comment_only_no_transaction_migration_with_closed_comments_succeeds(
+    monkeypatch: Any,
+) -> None:
+    """A genuinely comment-only non-transactional migration with properly closed
+    block and line comments still splits to empty and records completion."""
+    sql_body = "-- taskq:no-transaction\n/* closed /* nested */ note */\n-- trailing note\n"
+    assert migrate_mod.split_statements(sql_body) == []
+
+    migration = Migration(
+        version="90.67.00_02",
+        phase="pre",
+        description="comment_only",
+        filename="90.67.00_02_pre_comment_only.sql",
+        sql_template=sql_body,
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [migration])
+    conn = _FakeMigrateConn(applied=set())
+
+    applied = await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    assert [m.key for m in applied] == [migration.key]
+    assert any("INSERT INTO" in sql and "schema_migrations" in sql for sql in conn.executed)
 
 
 # ── unified migration execution plan & caller-transaction boundary ───────

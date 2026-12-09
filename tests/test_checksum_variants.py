@@ -22,7 +22,6 @@ through the guard's own internals.
 """
 
 import hashlib
-import inspect
 import os
 import subprocess
 from importlib import resources
@@ -245,20 +244,20 @@ class TestTheGuardKeepsItsTeeth:
             await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
 
 
-def test_the_historical_file_not_found_error_is_dead() -> None:
-    """The docstring promise above, pinned: an earlier shape of this
-    mechanism raised FileNotFoundError (for a missing variant directory or
-    file); the shipped shape degrades a missing variant dir to "no
-    variants" and fails closed at the drift COMPARISON instead, never as
-    an OSError. No function of the migration runner may raise
-    FileNotFoundError as its own failure mode, and a stem with no variant
-    directory answers empty."""
-    members = [getattr(migrate_mod, name) for name in dir(migrate_mod)]
-    assert not any(
-        inspect.isfunction(fn)
-        and getattr(fn, "__module__", None) == migrate_mod.__name__
-        and "FileNotFoundError" in inspect.getsource(fn)
-        for fn in members
-    ), "a migration-runner function still raises FileNotFoundError as its failure mode"
-    # The degrade path itself: no variant directory, empty answer, no raise.
-    assert migrate_mod._variant_templates("01.00.00_01_pre_initial.sql") == []  # pyright: ignore[reportPrivateUsage]  # Why: the death pin exercises the private lookup directly.
+def test_missing_variant_directory_degrades_to_empty_and_fails_closed_on_drift() -> None:
+    """A migration without a bundled ``_variants/<stem>/`` directory degrades to
+    an empty variant list rather than raising ``FileNotFoundError``, and drift
+    detection fails closed against the migration file's own checksum."""
+    assert migrate_mod._variant_templates("01.00.00_01_pre_initial.sql") == []  # pyright: ignore[reportPrivateUsage]  # Why: verifies the missing-variant-directory degrade path directly.
+    assert migrate_mod._variant_templates("99.99.99_99_pre_nonexistent.sql") == []  # pyright: ignore[reportPrivateUsage]  # Why: verifies an unknown stem degrades cleanly without OSError.
+
+    initial = next(m for m in migrate_mod.discover() if m.key == "01.00.00_01:pre")
+    drifts = migrate_mod._detect_checksum_drifts(  # pyright: ignore[reportPrivateUsage]  # Why: exercises drift comparison for a file with no variant directory without requiring a DB.
+        [initial],
+        {initial.key: UNKNOWN_CHECKSUM},
+        "taskq",
+    )
+    assert len(drifts) == 1
+    assert drifts[0].key == initial.key
+    assert drifts[0].stored == UNKNOWN_CHECKSUM
+    assert drifts[0].current == initial.checksum("taskq")

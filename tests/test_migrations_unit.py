@@ -1108,7 +1108,7 @@ def test_discover_warns_on_unknown_hypertable_fallback_value(
         ),
     ],
 )
-def testvalidate_no_transaction_index_statements_parses_valid_creates(
+def test_validate_no_transaction_index_statements_parses_valid_creates(
     sql: str, expected_index: str, expected_table: str
 ) -> None:
     plan = validate_no_transaction_index_statements(_nt_migration(), [sql], schema="taskq")
@@ -1119,7 +1119,7 @@ def testvalidate_no_transaction_index_statements_parses_valid_creates(
     assert plan.create.table_name == expected_table
 
 
-def testvalidate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
+def test_validate_no_transaction_index_statements_accepts_multiple_drops_and_legacy_pair() -> None:
     multi_drop = validate_no_transaction_index_statements(
         _nt_migration(),
         [
@@ -1235,7 +1235,7 @@ def testvalidate_no_transaction_index_statements_accepts_multiple_drops_and_lega
         ),
     ],
 )
-def testvalidate_no_transaction_index_statements_rejects_unsafe_forms(
+def test_validate_no_transaction_index_statements_rejects_unsafe_forms(
     statements: list[str], match: str
 ) -> None:
     with pytest.raises(ValueError, match=match) as exc_info:

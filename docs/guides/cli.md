@@ -140,8 +140,10 @@ A `✔` marker indicates the migration has been applied. An empty marker indicat
 
 | Code | Meaning |
 |---|---|
-| `0` | Healthy schema (all migrations applied, or clean pending migrations with no checksum drift and no `INVALID` indexes) |
-| `1` | Blocking schema condition reported (`CHECKSUM DRIFT` on applied migrations or `INVALID` index(es) in the schema — exits non-zero after printing the full diagnostic summary), or connection/configuration error |
+| `0` | No checksum drift and no detected `INVALID` indexes (all migrations applied, or clean pending migrations; also exits `0` when the `INVALID`-index catalog read itself fails and no checksum drift is present — see note below) |
+| `1` | Blocking schema condition reported (`CHECKSUM DRIFT` on applied migrations or `INVALID` index(es) detected in the schema — exits non-zero after printing the full diagnostic summary), or connection/configuration error |
+
+> **Note:** If the `INVALID`-index catalog read fails (for example, due to restricted catalog permissions), `migrate status` degrades fail-open: it emits a `migrate-status-invalid-index-check-failed` warning log event, prints `Note: could not inspect INVALID indexes (<error>); applied, pending, and checksum status above are unaffected.` to stderr, and still exits `0` when no checksum drift is present.
 
 Without the flag the command uses `TASKQ_PG_DSN` and `TASKQ_SCHEMA_NAME` from the environment.
 
