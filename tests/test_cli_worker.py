@@ -229,7 +229,11 @@ def test_dev_watch_happy_path_default_cwd(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
     async def fake_dev_watch_loop(
-        module_attr: str, *, watch_paths: Sequence[str], grace_period: float
+        module_attr: str,
+        *,
+        watch_paths: Sequence[str],
+        grace_period: float,
+        di_registry: str | None = None,
     ) -> None:
         captured["module_attr"] = module_attr
         captured["watch_paths"] = list(watch_paths)
@@ -249,7 +253,11 @@ def test_dev_watch_happy_path_explicit_watch_paths(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
     async def fake_dev_watch_loop(
-        module_attr: str, *, watch_paths: Sequence[str], grace_period: float
+        module_attr: str,
+        *,
+        watch_paths: Sequence[str],
+        grace_period: float,
+        di_registry: str | None = None,
     ) -> None:
         captured["watch_paths"] = list(watch_paths)
         captured["grace_period"] = grace_period

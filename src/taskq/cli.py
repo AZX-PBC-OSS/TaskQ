@@ -77,7 +77,7 @@ from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
-from taskq._refs import RefResolutionError, resolve_ref
+from taskq._refs import RefResolutionError, resolve_ref, validate_ref_syntax
 from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG, append_shell_option, bounded_line
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
@@ -472,6 +472,7 @@ def _redacted_dsn(settings: WorkerSettings) -> str:
 
 
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
+_DI_REGISTRY_EXAMPLE: Final[str] = "myapp.di:build_registry"
 
 
 def _close_resolved_providers(*providers: object | None) -> None:
@@ -714,7 +715,7 @@ def worker(
         None,
         "--di-registry",
         help="Module:attr reference to this worker's ProviderRegistry (e.g. "
-        "myapp.di:build_registry): an instance, or a synchronous zero-arg factory "
+        f"{_DI_REGISTRY_EXAMPLE}): an instance, or a synchronous zero-arg factory "
         "returning one, that the application has not validated yet. The worker "
         "registers its own providers and validates the result, so the "
         "application's Clock, asyncpg pools, ErrorReporter, and RateLimitRegistry "
@@ -895,6 +896,17 @@ def dev_watch(
         int,
         typer.Option("--grace-period", min=0, help="Seconds before SIGKILL. Default: 5."),
     ] = 5,
+    di_registry: Annotated[
+        str | None,
+        typer.Option(
+            "--di-registry",
+            help="Module:attr reference to the worker's ProviderRegistry (e.g. "
+            f"{_DI_REGISTRY_EXAMPLE}) forwarded to every spawned child worker. "
+            "Syntax-checked here without importing it; the child resolves it. "
+            f"Use {NO_DI_REGISTRY_REF} to declare that no application providers "
+            "exist. Overrides the child's TASKQ_DI_REGISTRY.",
+        ),
+    ] = None,
 ) -> None:
     """Run a worker in dev mode with auto-reload on file changes."""
     module_name, sep, attr_name = actors.partition(":")
@@ -904,6 +916,16 @@ def dev_watch(
             err=True,
         )
         raise typer.Exit(code=1)
+
+    # Syntax-only guard: refuse a malformed ref before any child spawns. The
+    # referenced registry is resolved by each child worker in its fresh
+    # interpreter; importing it here would defeat dev-mode reload semantics.
+    if di_registry is not None:
+        try:
+            validate_ref_syntax(di_registry, example=_DI_REGISTRY_EXAMPLE)
+        except RefResolutionError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
 
     try:
         module = importlib.import_module(module_name)
@@ -930,7 +952,12 @@ def dev_watch(
 
     with asyncio.Runner() as runner:
         runner.run(
-            dev_watch_loop(actors, watch_paths=watch_paths, grace_period=float(grace_period))
+            dev_watch_loop(
+                actors,
+                watch_paths=watch_paths,
+                grace_period=float(grace_period),
+                di_registry=di_registry,
+            )
         )
 
 

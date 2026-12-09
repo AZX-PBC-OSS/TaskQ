@@ -52,13 +52,15 @@ taskq dev MODULE:ATTR [OPTIONS]
 |---|---|---|---|
 | `--watch` | `str` (repeatable) | current working directory | Path to watch for changes. Pass the flag multiple times to watch several directories. |
 | `--grace-period` | `int` | `5` | Seconds between SIGTERM and SIGKILL when stopping the worker before a restart. `0` means send SIGTERM then kill immediately if still alive. |
+| `--di-registry` | `str` | none | `module:attr` reference to the worker's ProviderRegistry (e.g. `myapp.di:build_registry`), forwarded to every spawned child worker. Syntax-checked by `taskq dev` without importing it — the child resolves it in its own interpreter. Use `taskq.di:NO_DI_REGISTRY` to declare that no application providers exist. Overrides the child's `TASKQ_DI_REGISTRY`; omit the flag to let ambient `TASKQ_DI_REGISTRY` inherit. |
 
 **How it works:**
 
 1. Imports `MODULE:ATTR` at startup and exits with a clear error if the module is not found or
    the attribute does not exist.
-2. Spawns `taskq worker --actors MODULE:ATTR` as a child subprocess. The child inherits the
-   parent's full environment, so `TASKQ_*` variables set in the shell are picked up normally.
+2. Spawns `taskq worker --actors MODULE:ATTR` as a child subprocess, forwarding
+   `--di-registry` when given. The child inherits the parent's full environment, so
+   `TASKQ_*` variables set in the shell are picked up normally.
 3. Watches the specified paths with `watchfiles.awatch()` using `DefaultFilter` (ignores
    `.git`, `__pycache__`, editor temp files, etc.) and a 400 ms debounce window.
 4. On any file change: sends SIGTERM to the running worker, waits up to `--grace-period`
@@ -98,12 +100,18 @@ taskq dev myapp.actors:registry --watch src/myapp --watch config
 taskq dev myapp.actors:registry --grace-period 0
 ```
 
+**Example: develop against DI-backed actors**
+
+```shell
+taskq dev myapp.actors:registry --di-registry myapp.di:build_registry
+```
+
 **Exit codes:**
 
 | Code | Condition |
 |---|---|
 | `0` | Clean exit via Ctrl-C |
-| `1` | Bad `MODULE:ATTR` syntax, import failure, or `watchfiles` not installed |
+| `1` | Bad `MODULE:ATTR` syntax, bad `--di-registry` syntax, import failure, or `watchfiles` not installed |
 
 > **Note:** `taskq dev` is intended for local development only. Do not run it in production;
 > use `taskq worker` directly under a process supervisor (systemd, Docker, Kubernetes).
