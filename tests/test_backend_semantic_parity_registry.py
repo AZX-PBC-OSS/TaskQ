@@ -186,6 +186,12 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "NOTIFY seam's subscription: a hinted event whose table read remains "
         "the authority, with the worker's fallback poll as the loss bound)"
     ),
+    "list_workers": (
+        "InMemoryBackend.list_workers raises NotImplementedError instead of "
+        "answering: this backend keeps no worker registry, so there is no "
+        "selection or ordering decision it could make differently. The "
+        "fail-clear is pinned in tests/test_list_workers.py"
+    ),
 }
 
 

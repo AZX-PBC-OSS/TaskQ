@@ -25,6 +25,9 @@ What to do when the completeness check fails on a method you added:
 * If no stored state can escape (scalar/derived return, no caller-held
   mutable argument), register it in ``_NO_STORED_STATE_ESCAPES`` with the
   reason. The annotation tripwire will check the return half of that claim.
+* If it deliberately cannot answer at all (a seam whose store this backend
+  does not keep, so it raises instead of answering), register it in
+  ``_FAIL_CLEAR_NO_STORED_STATE`` with the message it raises.
 * If it is test wiring whose sharing is the point, register it in
   ``_WIRING_SHARED_BY_DESIGN``. That sentence is the review.
 """
@@ -55,6 +58,8 @@ _ROW_TYPE_NAMES = (
     "DeadLetterEntry",
     "DeadLetterPage",
     "QueueSummary",
+    "WorkerFleetSummary",
+    "WorkerInfo",
 )
 
 #: Seams pinned by a named behavioural test. Each entry: method name ->
@@ -275,6 +280,17 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "write_cancel_request": "returns bool; builds its own event detail",
 }
 
+#: Seams that deliberately cannot answer: the store the seam reads does not
+#: exist on this backend, so the method raises rather than fabricating a
+#: plausible empty result. Nothing can escape because nothing is returned.
+_FAIL_CLEAR_NO_STORED_STATE: dict[str, str] = {
+    "list_workers": (
+        "raises NotImplementedError('list_workers requires a Postgres-backed "
+        "worker registry'): this backend keeps no worker registry, so it has "
+        "no fleet to hand out"
+    ),
+}
+
 #: Caller-held data stored by reference, but unreachable from any read seam.
 #: If a read seam is ever added for this state, it must copy - and the method
 #: moves to a pinned bucket at that moment.
@@ -316,6 +332,7 @@ def _classified() -> dict[str, object]:
     for bucket in (
         _PINNED_BY_TEST,
         _NO_STORED_STATE_ESCAPES,
+        _FAIL_CLEAR_NO_STORED_STATE,
         _STORED_CALLER_DATA_NO_READ_SEAM,
         _WIRING_SHARED_BY_DESIGN,
     ):

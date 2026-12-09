@@ -109,8 +109,10 @@ from taskq.backend._protocol import (
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    WorkerFleetSummary,
     initial_schedule_disabled_by,
     normalize_schedule_text_collection,
+    validate_list_workers_bounds,
 )
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
@@ -1395,6 +1397,25 @@ class InMemoryBackend:
         timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
     ) -> QueueSummary:
         return await _queue_summary(self, limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+    ) -> WorkerFleetSummary:
+        """Fail clear: this backend keeps no worker registry to read.
+
+        Bounds are validated first so a bad request is refused identically to
+        the Postgres read, then the deliberate gap raises. Returning an empty
+        fleet instead would describe a healthy fleet as "no workers
+        registered", the failure-that-looks-like-success this seam refuses.
+        """
+        validate_list_workers_bounds(
+            liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+        )
+        raise NotImplementedError("list_workers requires a Postgres-backed worker registry")
 
     # ── NOTIFY hook ────────────────────────────────────────────────────
 

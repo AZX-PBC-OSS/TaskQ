@@ -135,6 +135,17 @@ async def test_fake_backend_queue_summary_returns_empty_fleet() -> None:
     assert summary.truncated is False
 
 
+async def test_fake_backend_list_workers_returns_empty_fleet() -> None:
+    backend = FakeBackend()
+    summary = await backend.list_workers(liveness_seconds=15)
+    assert summary.workers == ()
+    assert summary.active_count == 0
+    assert summary.stale_count == 0
+    assert summary.has_live_leader is False
+    assert summary.liveness_window_seconds == 15
+    assert summary.truncated is False
+
+
 async def test_fake_backend_mark_succeeded_records_call_and_returns_true() -> None:
     backend = FakeBackend()
     job_id = new_job_id()

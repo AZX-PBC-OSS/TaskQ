@@ -698,21 +698,36 @@ class RowVisitCounter:
     """Pool stand-in recording how many rows each statement visited.
 
     Wraps a real pool and hands out real pooled connections, so the code
-    under test runs untouched against the real engine; this only samples
-    the counting sequence either side of each statement it issues.
+    under test runs untouched against the real engine; this only samples the
+    counting sequence either side of each statement it issues.
 
     ``per_statement`` ends up with one entry per driving statement, in
     order -- so a bounded drain shows a flat list and an unbounded one
     shows a list that climbs.
 
+    ``force_read_write`` exists for reads that open their own ``READ ONLY``
+    transaction: the counting policy bumps a sequence, which PostgreSQL
+    refuses there. Read-only only rejects writes, so it cannot change which
+    rows a SELECT visits; the read's own read-only contract stays pinned by a
+    separate visibility check (an RLS policy keyed on
+    ``transaction_read_only``), never by this flag.
+
     Requires :func:`install_row_visit_counter` to have been called for
     *schema* first.
     """
 
-    def __init__(self, pool: Any, schema: str, *, method: str = "fetchrow") -> None:
+    def __init__(
+        self,
+        pool: Any,
+        schema: str,
+        *,
+        method: str = "fetchrow",
+        force_read_write: bool = False,
+    ) -> None:
         self._pool = pool
         self._schema = schema
         self._method = method
+        self._force_read_write = force_read_write
         self.per_statement: list[int] = []
         # Row visits grouped by the statement text that caused them, so a
         # caller that issues more than one distinct driving statement (the
@@ -748,6 +763,21 @@ class _CountingConnection:
     def __init__(self, inner: Any, counter: RowVisitCounter) -> None:
         self._inner = inner
         self._counter = counter
+
+    def transaction(
+        self,
+        *,
+        isolation: str | None = None,
+        readonly: bool = False,
+        deferrable: bool = False,
+    ) -> Any:
+        """Forward the transaction context, dropping the read-only flag when
+        the counter needs the measured statement inside a writable one."""
+        if self._counter._force_read_write:
+            readonly = False
+        return self._inner.transaction(
+            isolation=isolation, readonly=readonly, deferrable=deferrable
+        )
 
     def __getattr__(self, name: str) -> Any:
         inner_attr = getattr(self._inner, name)

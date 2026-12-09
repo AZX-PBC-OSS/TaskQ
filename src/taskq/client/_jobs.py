@@ -98,7 +98,13 @@ from taskq.exceptions import (
     PayloadValidationError,
     SchemaNotMigratedError,
 )
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult, QueueSummary
+from taskq.types import (
+    BackpressureSnapshot,
+    BulkCancelResult,
+    CancelResult,
+    QueueSummary,
+    WorkerFleetSummary,
+)
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1768,6 +1774,42 @@ class JobsClient:
         """
         with self._translate_schema_errors():
             return await self._backend.queue_summary(limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet.
+
+        A read-only typed read (the reader-method precedent of
+        :meth:`get_row` / :meth:`queue_summary`): each returned worker's
+        registration facts, its liveness and last-seen age against the
+        snapshot instant, whether it holds the ``maintenance_leader`` row, and
+        how many jobs it is running now; plus the fleet-wide live/stale counts
+        and whether a live leader holds the lease. ``workers`` is ordered
+        freshest first and carries at most *limit* rows, with ``truncated``
+        reporting whether more workers are registered than were returned. The
+        fleet counts and leader verdict describe the whole fleet, not just the
+        returned page.
+
+        Cost is bounded by the registered fleet and the live running work,
+        never by terminal job history or attempt history: the Postgres read
+        answers from one ``REPEATABLE READ READ ONLY`` transaction and reads no
+        terminal ``jobs`` row and no ``job_attempts`` row. ``liveness_seconds``
+        is the window separating a live worker from a stale registration;
+        ``timeout`` seconds bounds each server-side statement. An invalid
+        ``liveness_seconds``, ``limit`` or ``timeout`` raises
+        :class:`ValueError` before a connection is acquired. A backend with no
+        worker registry (the in-memory test backend) raises
+        :class:`NotImplementedError` rather than fabricating an empty fleet.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.list_workers(
+                liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+            )
 
     async def list(self, filter: JobFilter) -> JobPage:
         """List jobs matching *filter*, returning a :class:`JobPage`.

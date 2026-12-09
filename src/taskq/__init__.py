@@ -45,6 +45,8 @@ from taskq.backend import (
     JobStatus,
     QueueDepthSummary,
     QueueSummary,
+    WorkerFleetSummary,
+    WorkerInfo,
     retention_policy_floor,
 )
 from taskq.backend._protocol import (
@@ -329,6 +331,8 @@ __all__ = [
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
     "WorkerConnections",
+    "WorkerFleetSummary",
+    "WorkerInfo",
     "WorkerOwnershipMismatch",
     "WorkerSettings",
     "WorkflowCancellationRequiredError",

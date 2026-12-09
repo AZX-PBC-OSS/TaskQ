@@ -27,6 +27,7 @@ from taskq.backend._protocol import (
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    WorkerFleetSummary,
 )
 from taskq.constants import DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
@@ -423,6 +424,24 @@ class FakeBackend:
             oldest_due_age_seconds=None,
             expired_lease_jobs=0,
             queues=(),
+            truncated=False,
+        )
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> WorkerFleetSummary:
+        """The empty-fleet snapshot: the fake registers no workers."""
+        return WorkerFleetSummary(
+            captured_at=datetime.now(UTC),
+            workers=(),
+            active_count=0,
+            stale_count=0,
+            has_live_leader=False,
+            liveness_window_seconds=liveness_seconds,
             truncated=False,
         )
 

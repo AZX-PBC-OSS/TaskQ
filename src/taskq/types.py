@@ -25,6 +25,8 @@ from taskq.backend._protocol import (
     JobStatus,
     QueueDepthSummary,
     QueueSummary,
+    WorkerFleetSummary,
+    WorkerInfo,
 )
 
 __all__ = [
@@ -36,6 +38,8 @@ __all__ = [
     "QueueDepthSummary",
     "QueueSummary",
     "StateChangeEvent",
+    "WorkerFleetSummary",
+    "WorkerInfo",
 ]
 
 BackpressureState = Literal["ok", "over", "unknown"]

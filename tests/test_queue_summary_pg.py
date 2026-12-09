@@ -18,6 +18,7 @@ terminal population grows by an order of magnitude.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -220,6 +221,21 @@ async def test_queue_summary_matches_in_memory_across_counts_ordering_and_limit(
     assert memory_age is not None and pg_age is not None
     assert memory_age == pytest.approx(30.0)
     assert abs(pg_age - memory_age) < 5
+
+
+async def test_queue_summary_accepts_sys_maxsize_as_the_page_limit(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A caller using ``sys.maxsize`` for no practical page cap gets the
+    queues, not an overflow from the internal truncation look-ahead."""
+    backend = clean_jobs_app.backend
+    await backend.enqueue(_enqueue_args("default", datetime.now(UTC) - timedelta(minutes=1)))
+
+    summary = await backend.queue_summary(limit=sys.maxsize)
+
+    assert summary.pending_jobs == 1
+    assert [row.queue for row in summary.queues] == ["default"]
+    assert summary.truncated is False
 
 
 async def test_queue_summary_matches_in_memory_for_expired_running_leases(
@@ -582,47 +598,6 @@ async def test_queue_summary_plans_are_index_served_without_scanning_jobs(
     assert any("lock_expires_at" in entry[3] for entry in expired), expired
 
 
-class _ReadWriteVisitsCounter(RowVisitCounter):
-    """Row-visit counter that forces the measured transaction read-write.
-
-    The RLS visit counter bumps a sequence, which PostgreSQL refuses inside
-    the read-only transaction ``queue_summary`` opens. Read-only only rejects
-    writes; it cannot change which rows the SELECTs visit, so the measurement
-    keeps the production statements and drops that one flag.
-    """
-
-    def acquire(self, **kwargs: object) -> Any:
-        inner_acquire = super().acquire(**kwargs)
-
-        class _Acquire:
-            async def __aenter__(self) -> Any:
-                return _ReadWriteConnection(await inner_acquire.__aenter__())
-
-            async def __aexit__(self, *exc: object) -> Any:
-                return await inner_acquire.__aexit__(*exc)
-
-        return _Acquire()
-
-
-class _ReadWriteConnection:
-    """Forwards to the counting connection with a read-write transaction."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-
-    def transaction(
-        self,
-        *,
-        isolation: str | None = None,
-        readonly: bool = False,
-        deferrable: bool = False,
-    ) -> Any:
-        return self._inner.transaction(isolation=isolation, readonly=False, deferrable=deferrable)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
 async def _count_queue_summary_row_visits(
     pool: asyncpg.Pool, schema: str, bundle: Any
 ) -> tuple[int, int]:
@@ -630,7 +605,11 @@ async def _count_queue_summary_row_visits(
     page runs under ``fetch`` and the totals under ``fetchrow``."""
     page_visits = totals_visits = 0
     for method in ("fetch", "fetchrow"):
-        counter = _ReadWriteVisitsCounter(pool, schema, method=method)
+        # force_read_write: the counting policy's nextval() is refused inside
+        # the READ ONLY transaction the summary opens; read-only cannot change
+        # which rows a SELECT visits, and the read-only contract is pinned by
+        # its own visibility test.
+        counter = RowVisitCounter(pool, schema, method=method, force_read_write=True)
         await _queue_summary(counter, bundle, limit=50, timeout=5.0)  # type: ignore[arg-type]  # Why: duck-typed pool; the production read only acquires from it.
         if method == "fetch":
             page_visits = sum(counter.per_statement)

@@ -142,7 +142,13 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult, QueueSummary
+from taskq.types import (
+    BackpressureSnapshot,
+    BulkCancelResult,
+    CancelResult,
+    QueueSummary,
+    WorkerFleetSummary,
+)
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
 
@@ -1531,6 +1537,26 @@ class TaskQ:
         :class:`~taskq.types.QueueSummary`.
         """
         return await self._require_open().queue_summary(limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet.
+
+        Delegates to :meth:`JobsClient.list_workers`; see it for the full
+        contract (per-worker liveness against the snapshot instant, leader
+        membership, running-job counts, the freshest-first page and its
+        ``truncated`` flag, the fleet-wide live/stale totals and live-leader
+        verdict, and the fleet-and-live-work cost bound). Returns a
+        :class:`~taskq.types.WorkerFleetSummary`.
+        """
+        return await self._require_open().list_workers(
+            liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+        )
 
     async def cancel(
         self,

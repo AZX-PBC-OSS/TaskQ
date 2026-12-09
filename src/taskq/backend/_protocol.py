@@ -120,6 +120,8 @@ __all__ = [
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "WorkerFleetSummary",
+    "WorkerInfo",
     "initial_schedule_disabled_by",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
@@ -134,6 +136,7 @@ __all__ = [
     "validate_dst_strategy",
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
+    "validate_list_workers_bounds",
     "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
     "validate_snooze_outcome",
@@ -256,6 +259,11 @@ __all__ = [
 #     read. A pre-v3 implementation lacks the method, so a caller raises
 #     AttributeError (loud, not silent) instead of receiving a fabricated
 #     empty snapshot, so it folds into the unreleased v3.
+#     list_workers added (required), the bounded worker-fleet operational
+#     read. A pre-v3 implementation lacks the method, so a caller raises
+#     AttributeError (loud, not silent) instead of receiving a fabricated
+#     empty fleet (which would read as "no workers registered" for a
+#     healthy fleet), so it folds into the unreleased v3.
 #     dispatch_budgeted added (required), the per-queue reserved-slot and
 #     elastic-weight dispatch seam. It carries two obligations alongside the
 #     shared scheduler contract: every claimed row must project
@@ -1444,16 +1452,15 @@ def validate_event_poll_bounds(
     return validate_event_visibility_delay(visibility_delay)
 
 
-def validate_queue_summary_bounds(*, limit: int, timeout: float) -> None:
-    """Validate one ``queue_summary`` request before either backend reads.
+def _validate_page_bounds(*, limit: int, timeout: float) -> None:
+    """Reject a page size or statement deadline; shared by every bounded read.
 
-    Shared by both backends so a bad request is refused identically before
-    Postgres checks out a connection. ``limit`` bounds the response's queue
-    list; ``timeout`` bounds each statement server-side, so a non-finite,
-    zero, or negative value would disable the bound. ``bool`` is rejected
-    explicitly on both: ``True`` is an ``int`` in Python, and a caller who
-    passed a flag by mistake must not silently receive ``limit=1`` or a
-    1-second timeout.
+    ``limit`` bounds a response's row list; ``timeout`` bounds each statement
+    server-side, so a non-finite, zero, or negative value would disable the
+    bound. ``bool`` is rejected explicitly on both: ``True`` is an ``int`` in
+    Python, and a caller who passed a flag by mistake must not silently
+    receive ``limit=1`` or a 1-second timeout. One copy here so the reads
+    cannot drift into accepting different bounds for the same parameters.
     """
     if isinstance(limit, bool) or not isinstance(limit, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a bool or non-int; the annotation cannot enforce the Python boundary this guard exists for.
         raise ValueError(f"limit must be an int, got {limit!r}")
@@ -1463,6 +1470,30 @@ def validate_queue_summary_bounds(*, limit: int, timeout: float) -> None:
         raise ValueError(f"timeout must be a number of seconds, got {timeout!r}")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"timeout must be a finite positive number of seconds, got {timeout!r}")
+
+
+def validate_queue_summary_bounds(*, limit: int, timeout: float) -> None:
+    """Validate one ``queue_summary`` request before either backend reads.
+
+    Shared by both backends so a bad request is refused identically before
+    Postgres checks out a connection.
+    """
+    _validate_page_bounds(limit=limit, timeout=timeout)
+
+
+def validate_list_workers_bounds(*, liveness_seconds: int, limit: int, timeout: float) -> None:
+    """Validate one ``list_workers`` request before either backend reads.
+
+    Shared by both backends so a bad request is refused identically before
+    Postgres checks out a connection. ``liveness_seconds`` is the window that
+    classifies a worker as alive, so a zero or negative window would report a
+    whole healthy fleet as stale; it is rejected with the page bounds.
+    """
+    if isinstance(liveness_seconds, bool) or not isinstance(liveness_seconds, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a bool or non-int; the annotation cannot enforce the Python boundary this guard exists for.
+        raise ValueError(f"liveness_seconds must be an int, got {liveness_seconds!r}")
+    if liveness_seconds < 1:
+        raise ValueError(f"liveness_seconds must be >= 1, got {liveness_seconds}")
+    _validate_page_bounds(limit=limit, timeout=timeout)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2150,6 +2181,54 @@ class QueueSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerInfo:
+    """One registered worker in a :class:`WorkerFleetSummary`.
+
+    ``last_seen_age_seconds`` and ``is_alive`` are measured against the fleet
+    snapshot's ``captured_at`` on the database's clock, the same instant the
+    fleet counts were taken. ``running_jobs`` counts the jobs this worker
+    holds in the ``running`` status now, never its attempt history.
+    ``is_leader`` reports that this worker holds the ``maintenance_leader``
+    row; whether that leadership is live is
+    :attr:`WorkerFleetSummary.has_live_leader`, so a stale row is visible as
+    such instead of being hidden. ``worker_label`` is the operator-assigned
+    label, ``None`` for a worker started without one.
+    """
+
+    worker_id: UUID
+    hostname: str
+    pid: int
+    queues: tuple[str, ...]
+    started_at: datetime
+    last_seen_at: datetime
+    last_seen_age_seconds: float
+    is_alive: bool
+    is_leader: bool
+    running_jobs: int
+    worker_label: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerFleetSummary:
+    """Bounded operational snapshot of the registered worker fleet.
+
+    ``workers`` carries at most the requested ``limit`` rows, freshest first,
+    with ``truncated`` true when more workers are registered than were
+    returned. ``active_count``/``stale_count`` and ``has_live_leader``
+    describe the whole fleet at ``captured_at``, not just the returned page,
+    and ``liveness_window_seconds`` is the window that classified them.
+    """
+
+    captured_at: datetime
+    workers: tuple[WorkerInfo, ...]
+    active_count: int
+    stale_count: int
+    has_live_leader: bool
+    liveness_window_seconds: int
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class BatchRow:
     """Read-model of a ``taskq.batches`` row.
 
@@ -2359,10 +2438,10 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    61 async methods plus five sync methods (``subscribe_wake``,
+    62 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (68 public members) covering enqueue,
+    two class-level capability flags (69 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
@@ -3452,6 +3531,37 @@ class Backend(Protocol):
         seconds bounds each server-side statement. :class:`ValueError` is
         raised eagerly for a non-positive or non-finite *timeout* and a
         non-positive *limit* before a connection is acquired.
+        """
+        ...
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet.
+
+        One consistent read answers the workers' registration facts, their
+        liveness classification and age against the snapshot instant, whether
+        each holds the ``maintenance_leader`` row, and how many jobs each is
+        running now; plus the fleet-wide live/stale counts and whether a live
+        leader holds the lease. Up to *limit* workers are returned freshest
+        first, with *truncated* set when more are registered.
+
+        The fleet counts and leader verdict describe the whole fleet, not
+        only the returned page. Cost is bounded by the registered fleet and
+        the live running work, never by terminal job history or attempt
+        history: no terminal ``jobs`` row and no ``job_attempts`` row is
+        read. *liveness_seconds* is the window that separates a live worker
+        from a stale registration; *timeout* seconds bounds each server-side
+        statement. :class:`ValueError` is raised eagerly for a non-positive
+        ``liveness_seconds`` or *limit*, and a non-positive or non-finite
+        *timeout*, before a connection is acquired.
+
+        A backend with no worker registry (the in-memory test backend) raises
+        :class:`NotImplementedError` rather than fabricating an empty fleet.
         """
         ...
 

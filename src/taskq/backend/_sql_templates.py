@@ -296,6 +296,13 @@ class SqlTemplates:
     # expired-lease scalars. No statement can reach a terminal jobs row.
     queue_summary_queues: str
     queue_summary_totals: str
+    # The bounded worker-fleet operational read (Backend.list_workers). Two
+    # statements inside one REPEATABLE READ READ ONLY transaction: the fleet
+    # scalars at one statement_timestamp(), and the freshest-first worker page
+    # classified against that same instant ($1). No statement can reach a
+    # terminal jobs row or a job_attempts row.
+    list_workers_fleet: str
+    list_workers_page: str
 
     # ── Admin operations ───────────────────────────────────────────
     retry_job: str
@@ -2488,6 +2495,94 @@ SELECT (SELECT ts FROM clock) AS captured_at,
 FROM totals t
 CROSS JOIN due d
 CROSS JOIN expired e""",
+            # The fleet half of the worker-fleet read, and the one place the
+            # snapshot's clock is read: statement_timestamp() is STABLE, so the
+            # liveness comparison is constant-folded once per statement and the
+            # page can be classified against this same instant instead of
+            # drifting by its own statement start. count(*) FILTER reads the
+            # whole workers table by design: the registered fleet is a small,
+            # bounded population (one row per live process plus the stale
+            # registrations a wedge leaves behind), never a backlog. The leader
+            # verdict applies the admin worker pages' own rule, through the
+            # singleton primary key: the holder's expiry when it wrote one (the
+            # instant its peers act on), otherwise its ping inside the window
+            # (the only signal a pre-lease pod leaves). Liveness compares the
+            # timestamp age as numeric seconds rather than subtracting a
+            # caller-sized interval, so large valid windows cannot overflow
+            # PostgreSQL's interval representation.
+            list_workers_fleet=f"""\
+WITH clock AS (
+    SELECT statement_timestamp() AS ts
+),
+leader AS (
+    SELECT CASE
+               WHEN ml.expires_at IS NOT NULL THEN ml.expires_at >= (SELECT ts FROM clock)
+               ELSE extract(epoch FROM ((SELECT ts FROM clock) - ml.last_seen_at)) < $1
+           END AS has_live_leader
+    FROM "{s}".maintenance_leader ml
+    WHERE ml.singleton = true
+)
+SELECT (SELECT ts FROM clock) AS captured_at,
+       count(*) FILTER (
+           WHERE extract(epoch FROM ((SELECT ts FROM clock) - w.last_seen_at)) < $1
+       )::int AS active_count,
+       count(*) FILTER (
+           WHERE extract(epoch FROM ((SELECT ts FROM clock) - w.last_seen_at)) >= $1
+       )::int AS stale_count,
+       coalesce((SELECT has_live_leader FROM leader), false) AS has_live_leader
+FROM "{s}".workers w""",
+            # The page half: $1 is the instant the fleet statement captured,
+            # so a worker sitting exactly on the window boundary classifies the
+            # same way in the page and in the counts; $2 is the window; $3 is
+            # limit + 1 so truncation is exact without materialising an
+            # unbounded worker list. Freshest first is the cap's meaning: the
+            # page keeps the live fleet and truncates the stale corpses a wedge
+            # leaves behind. id breaks last_seen_at ties so truncation is
+            # deterministic. The per-worker running count is one seek per
+            # returned worker over jobs_locked_by_worker_running_idx (the
+            # status predicate repeated so the partial index matches verbatim),
+            # never a walk of terminal jobs. The leader join is a one-row
+            # primary-key lookup: maintenance_leader has no index on worker_id,
+            # so joining the table directly per worker would be a scan.
+            list_workers_page=f"""\
+WITH leader AS (
+    SELECT worker_id FROM "{s}".maintenance_leader WHERE singleton = true
+),
+paged AS (
+    SELECT w.id AS worker_id,
+           w.hostname,
+           w.pid,
+           w.queues,
+           w.started_at,
+           w.last_seen_at,
+           w.worker_label,
+           extract(epoch FROM ($1::timestamptz - w.last_seen_at)) < $2 AS is_alive,
+           (leader.worker_id IS NOT NULL) AS is_leader,
+           extract(epoch FROM ($1::timestamptz - w.last_seen_at))::float8
+               AS last_seen_age_seconds
+    FROM "{s}".workers w
+    LEFT JOIN leader ON leader.worker_id = w.id
+    ORDER BY w.last_seen_at DESC, w.id DESC
+    LIMIT $3
+)
+SELECT p.worker_id,
+       p.hostname,
+       p.pid,
+       p.queues,
+       p.started_at,
+       p.last_seen_at,
+       p.worker_label,
+       p.is_alive,
+       p.is_leader,
+       p.last_seen_age_seconds,
+       coalesce(r.running_jobs, 0) AS running_jobs
+FROM paged p
+LEFT JOIN LATERAL (
+    SELECT count(*)::int AS running_jobs
+    FROM "{s}".jobs j
+    WHERE j.locked_by_worker = p.worker_id AND j.status = 'running'
+) r ON true
+ORDER BY p.last_seen_at DESC, p.worker_id DESC""",
             # ── Admin operations ───────────────────────────────────────
             # Monotonic attempt: admin-retry must leave the attempt counter at
             # its spent value and raise the ceiling instead. Resetting to 0

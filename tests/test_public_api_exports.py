@@ -52,6 +52,8 @@ _NEW_EXPORTS = [
     "SystemClock",
     "TERMINAL_STATUSES",
     "TaskQSettings",
+    "WorkerFleetSummary",
+    "WorkerInfo",
     "WorkerSettings",
     "project_actor_fire_policy",
     "retention_policy_floor",
@@ -182,6 +184,18 @@ def test_queue_summary_dtos_are_identical_across_public_modules() -> None:
     import taskq.types as types_mod
 
     for name in ("QueueSummary", "QueueDepthSummary"):
+        exported = getattr(taskq, name)
+        assert exported is getattr(taskq.backend, name)
+        assert exported is getattr(types_mod, name)
+        assert dataclasses.is_dataclass(exported)
+        assert hasattr(exported, "__slots__")
+
+
+def test_worker_fleet_dtos_are_identical_across_public_modules() -> None:
+    """The worker-fleet DTOs are one frozen slotted class object everywhere."""
+    import taskq.types as types_mod
+
+    for name in ("WorkerFleetSummary", "WorkerInfo"):
         exported = getattr(taskq, name)
         assert exported is getattr(taskq.backend, name)
         assert exported is getattr(types_mod, name)

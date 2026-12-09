@@ -142,7 +142,9 @@ from taskq.backend._protocol import (
     ScheduleRecord,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    WorkerFleetSummary,
     parse_cancel_phase,
+    validate_list_workers_bounds,
     validate_queue_summary_bounds,
 )
 from taskq.backend._reads import (
@@ -158,6 +160,7 @@ from taskq.backend._reads import (
     _get_events,
     _latest_event_id,
     _list_jobs,
+    _list_workers,
     _poll_job_events,
     _poll_reclaim_events,
     _queue_summary,
@@ -2039,6 +2042,31 @@ class PostgresBackend:
         """
         validate_queue_summary_bounds(limit=limit, timeout=timeout)
         return await _queue_summary(self._worker_pool, self._sql, limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet (see
+        ``Backend.list_workers``).
+
+        Bounds are validated before the pool is touched, so a bad
+        ``liveness_seconds``, ``limit`` or ``timeout`` raises
+        :class:`ValueError` without acquiring a connection.
+        """
+        validate_list_workers_bounds(
+            liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+        )
+        return await _list_workers(
+            self._worker_pool,
+            self._sql,
+            liveness_seconds=liveness_seconds,
+            limit=limit,
+            timeout=timeout,
+        )
 
     # ── NOTIFY hook ─────────────────────────────────────────────────────
 
