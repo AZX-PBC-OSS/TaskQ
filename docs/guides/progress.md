@@ -17,6 +17,9 @@ server-to-client via:
 
     - `ctx.progress()` still works: updates are coalesced and flushed to Postgres.
     - `JobHandle.progress_stream()` falls back to 500 ms Postgres polling (higher latency, same data).
+    - `include_children=True` (root-tree streaming) is **not** available: a descendant set has no
+      bounded poll fallback, so it raises `NotImplementedError`. See
+      [Streaming a fan-out tree](#streaming-a-fan-out-tree).
     - The HTTP SSE endpoint returns HTTP 503 with `{"error": "redis_not_configured"}`.
     - `TaskQ.stream()` falls back to 500 ms Postgres polling of the job row (a transition is seen within half a second, no Redis required).
 
@@ -195,7 +198,60 @@ cannot wait forever on a database that is not coming back; the last failure is c
 
 **Transport.** When Redis is configured, events are delivered via Redis pub/sub with no
 polling delay. Without Redis the method falls back to polling Postgres at 500 ms intervals.
-`NotImplementedError` is raised against `InMemoryBackend`.
+`NotImplementedError` is raised against `InMemoryBackend`, and for `include_children=True`
+without Redis.
+
+`TaskQ.progress_stream(job_id, *, include_children=False)` reaches the same transport from the
+client facade: same events, same opening snapshot, same failure budget, no `JobHandle` needed.
+
+### Streaming a fan-out tree
+
+A root job that fans out into sub-jobs - at any depth - can be watched as one stream:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async for event in handle.progress_stream(include_children=True):
+    print(event.job_id, event.root_job_id, event.status, event.percent)
+    if event.terminal:
+        print(f"{event.job_id} finished: {event.status}")
+```
+
+`TaskQ.progress_stream(job_id, include_children=True)` is the same stream from the client
+facade. `job_id` is the tree's **root**; the stream carries the root's own events (from its
+per-job channel) and every descendant's (from the tree channel) over **one** Redis
+subscription. On either entry point, both channels are subscribed before the stream reads
+the root row it opens with, so an event published while the stream opens is queued rather
+than lost. A missing root still raises `KeyError`, after that subscription has been released.
+
+What a tree stream guarantees:
+
+- **It ends when the tree comes to rest, not when the root finishes.** Closing requires the
+  root to be terminal *and* Postgres to report no live descendant
+  (`Backend.has_active_descendants`, an index-served existence read), so a root that finishes
+  before its children keeps streaming. Once the root is terminal that check runs again on every
+  poll timeout, so a terminal message Redis dropped still ends the stream within the timeout
+  (30 s).
+- **Cross-root envelopes are dropped**, with a `progress-stream-foreign-event` warning: an
+  envelope whose job id is neither the root's nor marked with the root as its ancestor belongs
+  to another tree and is never delivered or tracked.
+- **Duplicates are suppressed per job** on `(seq, status)`: a lower `seq` is stale and an equal
+  `seq` with the same status is a repeat, while an equal `seq` with a *changed* status (a
+  terminal write that did not advance the counter) is still delivered.
+- **The tree is bounded at 4096 distinct jobs.** Past
+  the bound the stream fails closed with `ProgressTreeTooLargeError` rather than forgetting an
+  earlier job id and re-delivering that job's later events as new. Split the fan-out into
+  narrower roots if a tree can exceed it.
+- **It must be opened on the tree's root.** A sub-job's own descendants publish to the ROOT's
+  tree channel, so `include_children=True` on a sub-job raises `ValueError` naming its root
+  rather than streaming that job alone and ending when it finished.
+- **The stream needs Redis.** There is no Postgres poll fallback for a descendant set, so
+  `include_children=True` raises `NotImplementedError` without a Redis client (and against
+  `InMemoryBackend`). A root row that exists in neither `jobs` nor `jobs_archive` raises
+  `KeyError`, as `TaskQ.stream()` does for a vanished job: the stream cannot prove a tree it
+  cannot observe has come to rest.
+
+Redis pub/sub is fire-and-forget, so a tree stream is a *latest-state* view, not a log: a
+progress tick lost in flight is not replayed. The safety net re-reads the root row and the
+liveness answer, which is what termination needs.
 
 ---
 
@@ -552,6 +608,11 @@ between polls.
   described above; only the Redis publish step is skipped. `JobHandle.progress_stream()`
   transparently falls back to 500 ms Postgres polling, and the HTTP SSE endpoint returns
   `503 {"error": "redis_not_configured"}` (the poll-state endpoint still works).
+  `include_children=True` is the exception: a fan-out tree has no bounded poll fallback and
+  raises `NotImplementedError` without Redis.
+- **A tree stream is bounded at 4096 distinct jobs.** See
+  [Streaming a fan-out tree](#streaming-a-fan-out-tree): past the bound the stream raises
+  `ProgressTreeTooLargeError` instead of silently forgetting an earlier job.
 - **`InMemoryBackend` does not support streaming.** `progress_stream()` raises
   `NotImplementedError` when the client is constructed against `InMemoryBackend` (used in unit
   tests). Use the Postgres-backed test fixtures if a test needs to exercise progress streaming

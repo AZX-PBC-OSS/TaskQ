@@ -11,6 +11,7 @@ import dataclasses
 import importlib
 import inspect
 from typing import Protocol, get_args
+from uuid import UUID
 
 import pytest
 
@@ -43,6 +44,7 @@ _NEW_EXPORTS = [
     "JobRow",
     "JobStatus",
     "OIDCSettings",
+    "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueSummary",
     "RedriveBatchResult",
@@ -73,6 +75,22 @@ def test_new_export_is_importable_from_taskq(name: str) -> None:
 def test_new_export_is_in_all(name: str) -> None:
     """Each newly added export appears in ``taskq.__all__``."""
     assert name in taskq.__all__, f"{name!r} not in taskq.__all__"
+
+
+def test_progress_tree_too_large_error_carries_its_bound() -> None:
+    """``ProgressTreeTooLargeError`` is public, a ``TaskQError``, and names the
+    bound it enforced: a caller that catches it can tell an oversized root tree
+    from any other stream failure without parsing the message."""
+    import taskq.exceptions as exc_mod
+
+    assert "ProgressTreeTooLargeError" in exc_mod.__all__
+    assert taskq.ProgressTreeTooLargeError is exc_mod.ProgressTreeTooLargeError
+    assert issubclass(taskq.ProgressTreeTooLargeError, taskq.TaskQError)
+
+    root_job_id = UUID("0195f0a0-0000-7000-8000-000000000001")
+    error = taskq.ProgressTreeTooLargeError(root_job_id, limit=4096, tracked=4096)
+    assert (error.root_job_id, error.limit, error.tracked) == (root_job_id, 4096, 4096)
+    assert "4096" in str(error)
 
 
 # -- Structural verification --

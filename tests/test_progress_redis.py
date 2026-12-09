@@ -37,7 +37,7 @@ from uuid import UUID
 
 import asyncpg
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_job_id, new_uuid
@@ -45,6 +45,7 @@ from taskq.actor import actor
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.client._handle import JobHandle
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
 from taskq.context import JobContext
 from taskq.retry import RetryPolicy
@@ -685,4 +686,75 @@ async def test_descendant_events_reach_the_root_tree_channel(
             assert event["parent_id"] == str(parent_id), event
             assert event["root_job_id"] == str(root_id), event
     finally:
+        await stack.aclose()
+
+
+async def test_root_tree_stream_receives_live_descendant_and_closes_at_rest(
+    pg_dsn: str, private_redis_url: str, module_pg_schema: ModulePgSchema
+) -> None:
+    """The public handle stream joins real Redis fan-out to real PG liveness.
+
+    The root has already succeeded while its child is still running. The
+    opening root snapshot therefore must not close the stream; the child's
+    real worker events must arrive on the root's tree channel, and the last
+    terminal write must make the authoritative descendant check close it.
+    """
+    import redis.asyncio as redis_async
+
+    stack, deps, backend = await _setup_worker(
+        pg_dsn, private_redis_url, schema=module_pg_schema.schema_name
+    )
+    redis_client = redis_async.from_url(
+        private_redis_url, decode_responses=False, socket_timeout=None
+    )
+    try:
+        wid = new_uuid()
+        root_row = await _enqueue_and_dispatch(deps, backend, "_progress_redis_single", wid)
+        root_id: UUID = root_row.id
+        await _consume(deps, backend, root_row, _progress_single_actor.fn, wid)
+
+        child_row = await _enqueue_and_dispatch(
+            deps,
+            backend,
+            "_progress_redis_single",
+            wid,
+            metadata={ROOT_JOB_ID_METADATA_KEY: str(root_id)},
+            parent_id=root_id,
+        )
+        child_id: UUID = child_row.id
+        current_root = await backend.get(root_id)
+        assert current_root is not None and current_root.status == "succeeded"
+        assert await backend.has_active_descendants(root_id) is True
+
+        handle = JobHandle(
+            backend=backend,
+            row=current_root,
+            result_adapter=TypeAdapter(type(None)),
+            was_existing=False,
+            _redis_client=redis_client,
+            _settings=deps.settings,
+        )
+        async with asyncio.timeout(30):
+            async with contextlib.aclosing(handle.progress_stream(include_children=True)) as feed:
+                opening = await anext(feed)
+                assert opening.job_id == root_id
+                assert opening.terminal is True
+
+                # The opening event proves both subscriptions and the opening
+                # root read have completed, so no child event can race ahead of
+                # the subscriber.
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(
+                        _consume(deps, backend, child_row, _progress_single_actor.fn, wid)
+                    )
+                    events = [event async for event in feed]
+
+        child_events = [event for event in events if event.job_id == child_id]
+        assert any(event.kind == "progress" for event in child_events)
+        assert child_events[-1].status == "succeeded"
+        assert child_events[-1].terminal is True
+        assert all(event.root_job_id == root_id for event in child_events)
+        assert await backend.has_active_descendants(root_id) is False
+    finally:
+        await redis_client.aclose()
         await stack.aclose()

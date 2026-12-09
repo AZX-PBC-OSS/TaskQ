@@ -14,20 +14,14 @@ one.
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from taskq.backend._protocol import AttemptRow, Backend, JobId, JobRow, JobStatus
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.client._transport import (
-    parse_progress_event,
-    pg_poll_event_stream,
-    redis_event_stream,
-)
-from taskq.constants import progress_channel
+from taskq.client._transport import progress_event_stream
 from taskq.exceptions import JobFailed, ResultUnavailable
 from taskq.progress._events import ProgressEvent
 from taskq.types import CancelResult
@@ -41,6 +35,12 @@ if TYPE_CHECKING:
 __all__ = ["JobHandle"]
 
 _WAIT_POLL_INTERVAL: float = 0.5
+"""Cadence :meth:`JobHandle.wait` re-reads a non-terminal row at.
+
+Distinct from the progress transport's own Postgres cadence
+(``_transport.PROGRESS_STREAM_PG_POLL_INTERVAL_SECS``): waiting for a result
+and streaming progress are different observations, and each bounds its own
+poll."""
 
 
 class JobHandle[R: BaseModel | None]:
@@ -155,9 +155,9 @@ class JobHandle[R: BaseModel | None]:
         and advanced by every successful row fetch through the handle ,
         :meth:`refresh`, :meth:`status`, and :meth:`wait`'s polling loop
         each record the row they just read. :meth:`progress_stream`
-        does not advance it, its Redis path fetches no rows, and
-        advancing only on the PG fallback would make the semantics
-        backend-dependent. Reading the property costs no backend round
+        does not advance it, its transport reads are not recorded on the
+        handle, and advancing only on the PG fallback would make the
+        semantics backend-dependent. Reading the property costs no backend round
         trip: ``handle = await tq.get(id)`` followed by ``handle.row``
         is the single-read pattern for full row state, and a
         long-lived handle's ``row`` stays current as its owner
@@ -179,10 +179,9 @@ class JobHandle[R: BaseModel | None]:
          method's own perspective, so an un-named one reads as removable.
          Every successful row fetch through the handle goes through here
         , that single rule is what ``row``'s last-observed semantics are
-         built on. :meth:`progress_stream`'s internal polls are
-         deliberately outside it: its Redis path fetches no rows, and
-         advancing only on the PG fallback would make ``row``'s
-         semantics backend-dependent.
+         built on. :meth:`progress_stream`'s internal reads are
+         deliberately outside it, and advancing only on the PG fallback
+         would make ``row``'s semantics backend-dependent.
         """
         self._row = row
 
@@ -378,8 +377,10 @@ class JobHandle[R: BaseModel | None]:
 
     # ── progress_stream ────────────────────────────────────────────────
 
-    async def progress_stream(self) -> AsyncIterator[ProgressEvent]:
-        """Stream live progress events for this job.
+    async def progress_stream(
+        self, *, include_children: bool = False
+    ) -> AsyncIterator[ProgressEvent]:
+        """Stream live progress events for this job, or for its root tree.
 
         When Redis is configured, subscribes to the per-job Redis pub/sub
         channel and yields :class:`~taskq.progress.ProgressEvent` objects in
@@ -387,6 +388,18 @@ class JobHandle[R: BaseModel | None]:
         at 500 ms intervals (jittered ±20%) and synthesising events from row
         diffs; a pool or connection error on a poll is retried on the next
         one.
+
+        ``include_children=True`` streams the whole fan-out tree rooted at
+        this job instead: this job's own channel plus the tree channel every
+        descendant publishes to, on one pubsub connection, at any depth. The
+        stream then ends only when Postgres reports both that the root is
+        terminal and that no descendant is still live, so a root that finishes
+        before its children keeps the stream open until the tree comes to
+        rest. That mode requires Redis - a descendant set has no bounded
+        Postgres poll fallback - and raises :class:`NotImplementedError`
+        without it. It raises :class:`ValueError` when this job is itself a
+        descendant: a sub-job's children publish to the tree ROOT's channel,
+        so the stream must be opened on the root.
 
         Raises :class:`NotImplementedError` when the backend does not
         support progress streaming (the in-memory backend sets its
@@ -414,195 +427,37 @@ class JobHandle[R: BaseModel | None]:
         safety net (a terminal write whose pub/sub message was dropped —
         Redis pub/sub is fire-and-forget — still ends the stream), and a
         ``terminal=True`` event ends it as on the PG path. The one case
-        that never terminates on the Redis path is a job id that reads
-        back as missing: the stream cannot know the job's state, so it
+        that never terminates on the single-job Redis path is a job id that
+        reads back as missing: the stream cannot know the job's state, so it
         falls through to the subscription (the PG fallback warns and ends
-        instead).
+        instead). A *tree* stream cannot be proven at rest without its root
+        row, so ``include_children=True`` raises :class:`KeyError` for a root
+        that exists in neither ``jobs`` nor ``jobs_archive``.
 
-        Does not advance :attr:`row`, the Redis path fetches no rows
-        through the subscription (the snapshot read and the on-timeout
-        safety net below read through ``_backend`` directly without
-        recording), and advancing only there would make the semantics
-        backend-dependent.
+        In tree mode, envelopes naming another tree are dropped (with a
+        warning) and never delivered or tracked, ``(seq, status)`` repeats per
+        job are suppressed while a status change at an unchanged ``seq`` still
+        delivers, and a tree wider than the 4096 distinct jobs one stream
+        bounds itself to ends the stream with
+        :class:`~taskq.exceptions.ProgressTreeTooLargeError` rather than
+        silently forgetting an earlier job.
+
+        Does not advance :attr:`row`: the opening reads and on-timeout
+        safety-net reads go through ``_backend`` directly without being
+        recorded, and advancing only on the PG fallback would make the
+        semantics backend-dependent.
         """
-        # getattr with the protocol default (True), not a bare attribute
-        # read: ``Backend`` is a Protocol, so a structural (duck-typed)
-        # backend that predates this capability does not inherit the
-        # ClassVar default, and a bare read would turn the pre-capability
-        # behavior (the stream runs and fails however its transport fails)
-        # into an AttributeError on the flag read itself. The tolerant read
-        # keeps missing-flag == True == exactly the pre-capability
-        # behavior; the subscribe_* wake capabilities in worker/ use the
-        # same pattern for structural backends.
-        if not getattr(self._backend, "supports_progress_stream", True):
-            raise NotImplementedError(
-                "progress_stream requires Redis; in-memory backend does not support SSE."
-            )
-
-        if self._redis_client is not None and self._handle_settings is not None:
-            # The snapshot TaskQ.stream's Redis arm takes before
-            # subscribing: a job already terminal when this call was made
-            # has nothing left to publish, so without this read the
-            # generator waited on a silent channel forever (red-proven:
-            # tests/test_public_api_ergonomics.py). A missing row falls
-            # through to the subscription unchanged.
-            current = await self._backend.get(self.job_id)
-            if current is not None and current.status in TERMINAL_STATUSES:
-                yield self._row_to_progress_event(current, status_changed=True)
-                return
-            # Native replay for a fresh consumer: a non-terminal row that
-            # carries content — progress has moved (progress_seq > 0), or
-            # the status moved past the row the handle was constructed
-            # with — is yielded as the first event, the same "the row as
-            # it stands when the stream is opened" contract TaskQ.stream
-            # documents. Without it a re-attach after a transport cut
-            # starved until the actor's next publish, minutes on a slow
-            # actor. A seq-0 row unchanged from the handle's row yields
-            # nothing: the consumer already holds that state, and a
-            # phantom first event would double-deliver it. Overlap with
-            # the live tail is deduped downstream (decode drops
-            # seq <= last_seq below, the on-timeout re-fetch drops
-            # unchanged rows).
-            if current is not None and (
-                current.progress_seq > 0 or current.status != self._row.status
-            ):
-                # The same discriminator the admission condition above
-                # uses: a replay whose status moved past the row the
-                # handle holds is a state_change, matching the PG
-                # fallback's first event (its last_status seeds None, so
-                # its first event is always kind="state_change");
-                # progress-only movement stays kind="progress".
-                yield self._row_to_progress_event(
-                    current, status_changed=current.status != self._row.status
-                )
-            # aclosing: closed FROM upstream on every exit that is not the
-            # transport's own exhaustion - a consumer's ``break`` on the
-            # terminal event closes it via GeneratorExit inside the
-            # consumer's aclosing, never by draining to StopAsyncIteration.
-            # A bare ``async for`` would abandon it suspended at its yield
-            # for the GC's asyncgen finalizer to close later, one
-            # ``async_generator_athrow`` task per abandoned generator - the
-            # residue the loop-leak guard names.
-            async with contextlib.aclosing(
-                self._progress_stream_redis(
-                    last_seq=current.progress_seq if current is not None else -1,
-                    last_status=current.status if current is not None else None,
-                )
-            ) as feed:
-                async for event in feed:
-                    yield event
-        else:
-            # aclosing: same upstream-close contract as the Redis path above.
-            async with contextlib.aclosing(self._progress_stream_pg()) as feed:
-                async for event in feed:
-                    yield event
-
-    def _row_to_progress_event(self, row: JobRow, status_changed: bool) -> ProgressEvent:
-        """Synthesize a :class:`ProgressEvent` from a :class:`JobRow` snapshot.
-
-        Shared by the PG polling fallback (which maps every poll) and the
-        Redis path's snapshot / on-timeout re-fetch (which map a row read
-        outside the subscription), so both transports emit identically
-        shaped events for the same row.
-        """
-        kind = "state_change" if status_changed else "progress"
-        terminal = row.status in TERMINAL_STATUSES
-        return ProgressEvent(
-            kind=kind,  # type: ignore[arg-type]  # Why: kind is narrowed to "progress"|"state_change" by the ternary but pyright cannot track str→Literal narrowing.
-            job_id=self.job_id,
-            actor=row.actor,
-            ts=datetime.now(UTC),
-            seq=row.progress_seq,
-            status=row.status,
-            step=row.progress_state.get("step"),  # type: ignore[arg-type]  # Why: progress_state is dict[str, object]; field types are runtime-correct but pyright cannot verify narrowing through a generic dict.
-            percent=row.progress_state.get("percent"),  # type: ignore[arg-type]  # Why: same erasure boundary as above.
-            detail=row.progress_state.get("detail"),  # type: ignore[arg-type]  # Why: same erasure boundary as above.
-            data=row.progress_state.get("data"),  # type: ignore[arg-type]  # Why: same erasure boundary as above.
-            terminal=terminal,
-        )
-
-    async def _progress_stream_redis(
-        self,
-        *,
-        last_seq: int = -1,
-        last_status: JobStatus | None = None,
-    ) -> AsyncGenerator[ProgressEvent, None]:
-        """Redis pub/sub path for progress_stream."""
-        assert self._redis_client is not None
-        assert self._handle_settings is not None
-        channel = progress_channel(self._handle_settings.schema_name, self.job_id)
-
-        async def _refetch() -> ProgressEvent | None:
-            """The safety-net row read behind the subscription, the same
-            shape ``TaskQ.stream``'s Redis arm uses: Redis pub/sub is
-            fire-and-forget, so a terminal write whose message was
-            dropped (or that landed between the snapshot read and the
-            subscribe) would otherwise hang the stream forever. A changed
-            row yields its event, and a terminal row ends the stream via
-            redis_event_stream's terminal check."""
-            nonlocal last_seq, last_status
-            row = await self._backend.get(self.job_id)
-            if row is None:
-                return None
-            if row.progress_seq == last_seq and row.status == last_status:
-                return None
-            event = self._row_to_progress_event(row, status_changed=row.status != last_status)
-            last_seq = row.progress_seq
-            last_status = row.status
-            return event
-
-        async def decode(raw_str: str) -> ProgressEvent | None:
-            nonlocal last_seq, last_status
-            event = parse_progress_event(raw_str, job_id=self.job_id)
-            if event is None:
-                return None
-            if event.kind == "progress" and event.seq <= last_seq:
-                return None
-            last_seq = event.seq
-            # Why the cast: ProgressEvent.status is a plain str on the wire
-            # (Redis pub/sub payload), the state variable carries JobStatus
-            # for the row-diff comparison; every value here originated as a
-            # JobRow.status literal.
-            last_status = cast("JobStatus", event.status)
-            return event
-
-        # aclosing: closed FROM upstream on every exit that is not the
-        # transport's own exhaustion (progress_stream's GeneratorExit); a
-        # bare ``async for`` would abandon redis_event_stream suspended
-        # mid-iteration, deferring the pubsub unsubscribe/close to the GC's
-        # asyncgen finalizer - an ``async_generator_athrow`` task the
-        # loop-leak guard names, and an unbounded delay on the cleanup.
         async with contextlib.aclosing(
-            redis_event_stream(
-                self._redis_client,
-                channel,
-                poll_timeout=30.0,
-                decode_message=decode,
-                on_timeout=_refetch,
-                job_id=self.job_id,
+            progress_event_stream(
+                self._backend,
+                self.job_id,
+                snapshot=self._row,
+                redis_client=self._redis_client,
+                schema_name=(
+                    self._handle_settings.schema_name if self._handle_settings is not None else None
+                ),
+                include_children=include_children,
             )
-        ) as stream:
-            async for event in stream:
-                yield event
-
-    async def _progress_stream_pg(self) -> AsyncGenerator[ProgressEvent, None]:
-        """PG polling fallback path for progress_stream."""
-
-        def row_to_event(row: JobRow, status_changed: bool) -> ProgressEvent:
-            return self._row_to_progress_event(row, status_changed)
-
-        # aclosing: closed FROM upstream on every exit that is not the
-        # transport's own exhaustion (progress_stream's GeneratorExit); a
-        # bare ``async for`` would abandon pg_poll_event_stream suspended
-        # mid-iteration for the GC's asyncgen finalizer to close later -
-        # an ``async_generator_athrow`` task the loop-leak guard names.
-        async with contextlib.aclosing(
-            pg_poll_event_stream(
-                lambda: self._backend.get(self.job_id),
-                row_to_event,
-                job_id=self.job_id,
-                poll_interval=_WAIT_POLL_INTERVAL,
-            )
-        ) as stream:
-            async for event in stream:
+        ) as feed:
+            async for event in feed:
                 yield event

@@ -1,4 +1,4 @@
-"""Unit tests for JobHandle.progress_stream().
+"""Unit tests for JobHandle.progress_stream() and TaskQ.progress_stream().
 
 Covers:
 - InMemoryBackend raises NotImplementedError
@@ -11,10 +11,17 @@ Covers:
 - the same failure budget on the decode_message leg (one shared run:
   either leg's infra failures spend it, either leg's success resets it)
 - JobsClient lifecycle: _open_redis, close, redis_client passthrough to JobHandle
+- root-tree streaming (``include_children=True``): dual-channel subscribe before
+  the first row read, descendant events at depth, authoritative Postgres
+  termination, cross-root drop, per-job ``(seq, status)`` dedup, the fail-closed
+  4096-job bound, and deterministic pubsub release on every exit
+- the ``TaskQ.progress_stream`` entry point delegating to the same transport
 """
 
 import asyncio
+import contextlib
 import dataclasses
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -27,8 +34,10 @@ from pydantic import TypeAdapter
 
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.client._handle import JobHandle
-from taskq.exceptions import StreamUnavailable
+from taskq.constants import progress_channel, progress_root_channel
+from taskq.exceptions import ProgressTreeTooLargeError, StreamUnavailable
 from taskq.progress._events import ProgressEvent
+from taskq.progress._tree import MAX_TRACKED_TREE_JOBS, RootTreeTracker, TreeEnvelopeVerdict
 from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -203,7 +212,7 @@ async def test_pg_fallback_returns_when_job_disappears() -> None:
 # ── Redis pub/sub path ──────────────────────────────────────────────────
 
 
-def _make_pubsub_mock(messages: list[dict[str, object]]) -> AsyncMock:
+def _make_pubsub_mock(messages: Sequence[dict[str, object] | None]) -> AsyncMock:
     pubsub = AsyncMock()
     _remaining = list(messages)
 
@@ -234,10 +243,13 @@ def _progress_event_bytes(
     step: int | None = None,
     percent: float | None = None,
     detail: str | None = None,
+    job_id: UUID = _JOB_ID,
+    root_job_id: UUID | None = None,
 ) -> bytes:
     event = ProgressEvent(
         kind=kind,  # type: ignore[arg-type] # Why: test-only construction with known-valid values
-        job_id=_JOB_ID,
+        job_id=job_id,
+        root_job_id=root_job_id,
         actor=_ACTOR,
         ts=datetime.now(UTC),
         seq=seq,
@@ -646,7 +658,7 @@ async def test_jobs_client_enqueue_passes_redis_and_settings_to_handle() -> None
     await client.close()
 
 
-# ── Bounded pubsub close in redis_event_stream (review N5) ────────────
+# ── Bounded pubsub close in redis_event_stream ───────────────────────
 
 
 class _HungPubSub:
@@ -685,7 +697,7 @@ async def test_transport_bounds_hung_pubsub_close(monkeypatch: pytest.MonkeyPatc
     """redis_event_stream's finally: a hung pubsub aclose() (dead broker) is
     bounded - the stream logs ``redis-teardown-close-timeout``
     (label=client-transport) and completes instead of wedging the stream
-    finalizer (review N5). Docker-free fake pubsub driven through the REAL
+    finalizer. Docker-free fake pubsub driven through the REAL
     redis_event_stream."""
     import taskq.client._transport as transport_mod
     from taskq.client._transport import redis_event_stream
@@ -788,11 +800,9 @@ async def test_progress_stream_survives_a_transient_blip_on_the_timeout_refetch(
     stream: the on-timeout re-read fails once (warned), the next one
     succeeds and the terminal event still ends the stream.
 
-    Confusion prevented: an unguarded ``await on_timeout()`` propagated a
-    single pool/connection error straight into the consumer's ``async
-    for`` — the stream died mid-run on a blip that clears in seconds.
-    Red-proven: on the unguarded transport this test ends with the raw
-    InterfaceError instead of the terminal event.
+    An unguarded ``await on_timeout()`` would propagate a single
+    pool/connection error straight into the consumer's ``async for`` —
+    the stream would die mid-run on a blip that clears in seconds.
     """
     settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
     row = _row(status="running", progress_seq=0, job_id=_JOB_ID)
@@ -907,6 +917,8 @@ async def test_redis_on_timeout_infra_errors_past_the_budget_raise_stream_unavai
     assert abandoned["job_id"] == str(_JOB_ID)
     assert abandoned["consecutive_failures"] == 4
     assert abandoned["elapsed_secs"] == 31.0
+    assert abandoned["channel"] == "chan"
+    assert "channels" not in abandoned
     # The message text (server errors can quote data) never reaches the log.
     assert "error" not in abandoned
 
@@ -1091,6 +1103,8 @@ async def test_redis_decode_infra_errors_past_the_budget_raise_stream_unavailabl
     assert abandoned["job_id"] == str(_JOB_ID)
     assert abandoned["consecutive_failures"] == 4
     assert abandoned["elapsed_secs"] == 31.0
+    assert abandoned["channel"] == "chan"
+    assert "channels" not in abandoned
     # The message text (server errors can quote data) never reaches the log.
     assert "error" not in abandoned
 
@@ -1205,3 +1219,887 @@ async def test_redis_message_and_timeout_legs_share_one_failure_budget() -> None
     assert exc.consecutive_failures == 4
     assert exc.elapsed == 31.0
     assert [e["event"] for e in captured] == ["stream-poll-error"] * 3 + ["stream-poll-abandoned"]
+
+
+# ── Root-tree streaming (include_children=True) ────────────────────────────
+#
+# A tree stream reads two channels on ONE pubsub connection - the root's own
+# per-job channel and the tree channel every descendant publishes to - and ends
+# on Postgres' authoritative descendant check rather than on the first terminal
+# event, so a root that finishes before its children keeps streaming.
+
+_ROOT_ID = UUID("0195f0a0-0000-7000-8000-000000000001")
+_CHILD_ID = UUID("0195f0a0-0000-7000-8000-000000000002")
+_GRANDCHILD_ID = UUID("0195f0a0-0000-7000-8000-000000000003")
+_FOREIGN_ID = UUID("0195f0a0-0000-7000-8000-000000000009")
+
+
+def _row_for(
+    row_id: UUID = _ROOT_ID,
+    *,
+    status: JobStatus = "running",
+    progress_seq: int = 0,
+) -> JobRow:
+    """The module's row factory, seeded with a tree test's job id."""
+    return _row(job_id=row_id, status=status, progress_seq=progress_seq)
+
+
+def _tree_backend(
+    *,
+    root_rows: Sequence[JobRow],
+    active_descendants: Sequence[bool] = (),
+) -> Backend:
+    """A Backend whose ``get`` replays *root_rows* (the last one repeating)
+    and whose descendant check consumes *active_descendants* (``False`` once
+    the answers run out, i.e. the tree has come to rest)."""
+    backend = AsyncMock(spec=Backend)
+    remaining = list(root_rows)
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        if not remaining:
+            return None
+        if len(remaining) > 1:
+            return remaining.pop(0)
+        return remaining[0]
+
+    backend.get = _get
+    answers = list(active_descendants)
+
+    async def _has_active_descendants(root_job_id: JobId) -> bool:
+        return answers.pop(0) if answers else False
+
+    backend.has_active_descendants = AsyncMock(side_effect=_has_active_descendants)
+    return backend
+
+
+def _tree_redis_client(pubsub: AsyncMock) -> MagicMock:
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+    return redis_client
+
+
+def _tree_settings() -> TaskQSettings:
+    return TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+
+
+def _tree_handle(
+    backend: Backend,
+    *,
+    pubsub: AsyncMock,
+    root_row: JobRow | None = None,
+) -> JobHandle[None]:
+    return _handle_from_backend(
+        backend,
+        row=root_row or _row_for(),
+        redis_client=_tree_redis_client(pubsub),
+        settings=_tree_settings(),
+    )
+
+
+def _subscribed_channels(pubsub: AsyncMock) -> tuple[str, ...]:
+    return cast("tuple[str, ...]", pubsub.subscribe.await_args.args)  # type: ignore[union-attr] # Why: subscribe is awaited exactly once on every path these tests drive.
+
+
+def _unsubscribed_channels(pubsub: AsyncMock) -> tuple[str, ...]:
+    return cast("tuple[str, ...]", pubsub.unsubscribe.await_args.args)  # type: ignore[union-attr] # Why: the finally awaits unsubscribe exactly once.
+
+
+async def test_tree_stream_subscribes_both_channels_before_reading_the_root() -> None:
+    """Both channels are subscribed on one connection before the first row
+    read, so an event published in between is queued rather than lost."""
+    order: list[tuple[str, object]] = []
+    backend = _tree_backend(root_rows=[_row_for()])
+    original_get = backend.get
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        order.append(("get", job_id))
+        return await original_get(job_id)
+
+    backend.get = _get
+
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(seq=1, job_id=_CHILD_ID, root_job_id=_ROOT_ID),
+            }
+        ]
+    )
+
+    async def _subscribe(*channels: str) -> None:
+        order.append(("subscribe", channels))
+
+    pubsub.subscribe = _subscribe
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    events: list[ProgressEvent] = []
+    async with asyncio.timeout(10):
+        async with contextlib.aclosing(handle.progress_stream(include_children=True)) as feed:
+            async for event in feed:
+                events.append(event)
+                break
+
+    assert order[0] == (
+        "subscribe",
+        (progress_channel(_SCHEMA_LABEL, _ROOT_ID), progress_root_channel(_SCHEMA_LABEL, _ROOT_ID)),
+    )
+    assert order[1] == ("get", _ROOT_ID)
+    assert [event.job_id for event in events] == [_CHILD_ID]
+
+
+async def test_tree_stream_delivers_root_and_descendants_at_any_depth() -> None:
+    """Root, child and grandchild events all arrive on one stream, and it ends
+    only once the root and every descendant are terminal."""
+    backend = _tree_backend(
+        root_rows=[_row_for()],
+        # Consulted after the root's terminal event (children still live), after
+        # the grandchild's terminal event (the child is still live), and after
+        # the child's terminal event - which empties the tree.
+        active_descendants=[True, True, False],
+    )
+    pubsub = _make_pubsub_mock(
+        [
+            {"type": "message", "data": _progress_event_bytes(seq=1, job_id=_ROOT_ID)},
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="progress", job_id=_GRANDCHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_GRANDCHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=4,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq, event.terminal) for event in events] == [
+        (_ROOT_ID, 1, False),
+        (_CHILD_ID, 1, False),
+        (_GRANDCHILD_ID, 1, False),
+        (_ROOT_ID, 2, True),
+        (_GRANDCHILD_ID, 3, True),
+        (_CHILD_ID, 4, True),
+    ]
+    # Three ancestry checks, never one per event: the running-descendant events
+    # above cost no database read at all.
+    assert backend.has_active_descendants.await_count == 3  # type: ignore[union-attr] # Why: the check is an AsyncMock on the stub backend.
+    assert _subscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+
+
+async def test_tree_stream_keeps_streaming_when_the_root_is_already_terminal() -> None:
+    """A root that is terminal at connect yields its terminal snapshot first and
+    then waits for its live descendants instead of closing."""
+    backend = _tree_backend(
+        root_rows=[_row_for(status="succeeded", progress_seq=4)],
+        active_descendants=[True, False],
+    )
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=5, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=6,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub, root_row=_row_for(status="running"))
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.status, event.terminal) for event in events] == [
+        (_ROOT_ID, "succeeded", True),
+        (_CHILD_ID, "running", False),
+        (_CHILD_ID, "succeeded", True),
+    ]
+    assert events[0].kind == "state_change"
+
+
+async def test_tree_stream_closes_at_connect_when_a_terminal_root_has_no_live_descendants() -> None:
+    """An already-finished tree yields the root's terminal snapshot and returns
+    without consuming a single channel message."""
+    backend = _tree_backend(
+        root_rows=[_row_for(status="failed", progress_seq=2)], active_descendants=[False]
+    )
+    pubsub = _make_pubsub_mock([])
+    terminal_row = _row_for(status="failed", progress_seq=2)
+    handle = _tree_handle(backend, pubsub=pubsub, root_row=terminal_row)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.kind, event.status, event.terminal) for event in events] == [
+        (_ROOT_ID, "state_change", "failed", True)
+    ]
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_reconciliation_closes_a_tree_whose_terminal_message_was_dropped() -> (
+    None
+):
+    """A descendant terminal message that Redis dropped still ends the stream:
+    the poll-timeout reconciliation re-reads the root and asks Postgres whether
+    any descendant is live, and closes without re-delivering the root event."""
+    backend = _tree_backend(
+        # Opening read: still running with nothing to replay. Every later
+        # reconciliation sees the terminal root (whose event the channel already
+        # delivered).
+        root_rows=[_row_for(progress_seq=0), _row_for(status="succeeded", progress_seq=2)],
+        active_descendants=[True, False],
+    )
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            }
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    # The root's terminal event is delivered exactly once, by the channel; the
+    # reconciliation that proves the tree at rest adds nothing to the wire.
+    assert [(event.job_id, event.terminal) for event in events] == [(_ROOT_ID, True)]
+    assert backend.has_active_descendants.await_count == 2  # type: ignore[union-attr] # Why: the check is an AsyncMock on the stub backend.
+
+
+async def test_tree_stream_retries_a_transient_descendant_liveness_failure() -> None:
+    """A database blip while checking a terminal tree does not kill the stream.
+
+    The terminal event is delivered once, the failed liveness read is warned
+    about, and the next reconciliation gets the authoritative answer.
+    """
+    backend = _tree_backend(root_rows=[_row_for(), _row_for(status="succeeded", progress_seq=2)])
+    liveness_calls = 0
+
+    async def _has_active_descendants(root_job_id: JobId) -> bool:
+        nonlocal liveness_calls
+        liveness_calls += 1
+        if liveness_calls == 1:
+            raise asyncpg.InterfaceError("connection closed")
+        return False
+
+    backend.has_active_descendants = AsyncMock(side_effect=_has_active_descendants)
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            }
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.terminal) for event in events] == [(_ROOT_ID, True)]
+    assert liveness_calls == 2
+    failures = [entry for entry in logs if entry["event"] == "stream-poll-error"]
+    assert len(failures) == 1
+    assert failures[0]["error_type"] == "InterfaceError"
+    assert _unsubscribed_channels(pubsub) == _subscribed_channels(pubsub)
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_drops_a_cross_root_envelope_and_never_delivers_it() -> None:
+    """An envelope naming another tree is dropped - visibly - and the stream
+    carries on with its own events."""
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+    pubsub = _make_pubsub_mock(
+        [
+            {"type": "message", "data": _progress_event_bytes(seq=1, job_id=_FOREIGN_ID)},
+            {
+                "type": "message",
+                "data": _progress_event_bytes(seq=9, job_id=_FOREIGN_ID, root_job_id=_FOREIGN_ID),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq) for event in events] == [(_ROOT_ID, 2)]
+    foreign = [entry for entry in logs if entry["event"] == "progress-stream-foreign-event"]
+    assert len(foreign) == 2
+    assert foreign[0]["root_job_id"] == str(_ROOT_ID)
+    assert foreign[0]["job_id"] == str(_FOREIGN_ID)
+    assert foreign[0]["log_level"] == "warning"
+
+
+async def test_tree_stream_delivers_a_status_change_at_an_unchanged_seq() -> None:
+    """A transition that does not advance ``seq`` (a snooze, a retry) is still
+    delivered; only a repeat of the same ``(seq, status)`` pair is suppressed."""
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="progress",
+                    status="running",
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="progress",
+                    status="running",
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="state_change",
+                    status="scheduled",
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="progress",
+                    status="running",
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=4,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq, event.status) for event in events] == [
+        (_CHILD_ID, 3, "running"),
+        (_CHILD_ID, 3, "scheduled"),
+        (_ROOT_ID, 4, "succeeded"),
+    ]
+
+
+async def test_tree_stream_fails_closed_past_the_tracked_job_bound_and_releases_the_pubsub() -> (
+    None
+):
+    """A tree wider than the bound raises instead of evicting an earlier job,
+    and the Redis subscription is released on the way out."""
+    backend = _tree_backend(root_rows=[_row_for()])
+    messages = [
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=1,
+                kind="progress",
+                job_id=UUID(int=index + 1),
+                root_job_id=_ROOT_ID,
+            ),
+        }
+        # The root is itself a tracked job, so the bound is one descendant short
+        # of this count.
+        for index in range(MAX_TRACKED_TREE_JOBS)
+    ]
+    pubsub = _make_pubsub_mock(messages)
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    delivered = 0
+    with pytest.raises(ProgressTreeTooLargeError) as info:
+        async with asyncio.timeout(30):
+            async for _ in handle.progress_stream(include_children=True):
+                delivered += 1
+
+    assert delivered == MAX_TRACKED_TREE_JOBS - 1
+    assert info.value.root_job_id == _ROOT_ID
+    assert info.value.limit == MAX_TRACKED_TREE_JOBS
+    assert info.value.tracked == MAX_TRACKED_TREE_JOBS
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_releases_the_pubsub_on_a_caller_break() -> None:
+    """A consumer that breaks early releases both channels and the connection,
+    every time: repeated open/close leaves nothing subscribed."""
+    backend = _tree_backend(root_rows=[_row_for()])
+    for _ in range(3):
+        pubsub = _make_pubsub_mock(
+            [
+                {
+                    "type": "message",
+                    "data": _progress_event_bytes(
+                        seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                    ),
+                }
+            ]
+        )
+        handle = _tree_handle(backend, pubsub=pubsub)
+        async with asyncio.timeout(10):
+            async with contextlib.aclosing(handle.progress_stream(include_children=True)) as feed:
+                async for _ in feed:
+                    break
+        assert _unsubscribed_channels(pubsub) == (
+            progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+            progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+        )
+        assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_refuses_a_descendant_that_is_not_the_tree_root() -> None:
+    """A descendant's events go to its ROOT's tree channel, so a stream opened on
+    a sub-job would carry that job alone and end when it finished - a subtree
+    watch that quietly is not one. It fails at the door instead."""
+    child_row = dataclasses.replace(_row_for(_CHILD_ID), metadata={"root_job_id": str(_ROOT_ID)})
+    backend = _tree_backend(root_rows=[child_row])
+    pubsub = _make_pubsub_mock([])
+    handle = _handle_from_backend(
+        backend,
+        row=_row_for(_CHILD_ID),
+        redis_client=_tree_redis_client(pubsub),
+        settings=_tree_settings(),
+    )
+
+    with pytest.raises(ValueError, match=f"descendant of root {_ROOT_ID}"):
+        async with asyncio.timeout(10):
+            async for _ in handle.progress_stream(include_children=True):
+                pytest.fail("a sub-job cannot stream a tree")
+
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _CHILD_ID),
+        progress_root_channel(_SCHEMA_LABEL, _CHILD_ID),
+    )
+
+
+async def test_tree_stream_raises_key_error_and_releases_the_pubsub_when_the_root_is_gone() -> None:
+    """A root row in neither tier cannot be proven at rest, so the stream says
+    so instead of waiting on a tree it cannot observe."""
+    backend = _tree_backend(root_rows=[])
+    pubsub = _make_pubsub_mock([])
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with pytest.raises(KeyError):
+        async with asyncio.timeout(10):
+            async for _ in handle.progress_stream(include_children=True):
+                pytest.fail("a missing root row cannot produce an event")
+
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+
+
+class _ParkedPubSub:
+    """A pubsub whose channels never speak, with the subscription's open moment
+    observable: ``ready`` fires once both channels are subscribed, so a test can
+    act on a live stream without sleeping."""
+
+    def __init__(self) -> None:
+        self.subscribed: tuple[str, ...] = ()
+        self.unsubscribed: list[tuple[str, ...]] = []
+        self.aclose_calls = 0
+        self.ready = asyncio.Event()
+        self._released = asyncio.Event()  # never set: the broker stays silent
+
+    async def subscribe(self, *channels: str) -> None:
+        self.subscribed = channels
+        self.ready.set()
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
+    ) -> None:
+        await self._released.wait()
+        return None
+
+    async def unsubscribe(self, *channels: str) -> None:
+        self.unsubscribed.append(channels)
+
+    async def aclose(self) -> None:
+        self.aclose_calls += 1
+
+
+async def test_tree_stream_releases_the_pubsub_when_the_consumer_is_cancelled() -> None:
+    """Cancellation is one of the stream's four exits: the subscription is
+    released while the stream is parked on a silent channel."""
+    backend = _tree_backend(root_rows=[_row_for()])
+    pubsub = _ParkedPubSub()
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+    handle = _handle_from_backend(
+        backend, row=_row_for(), redis_client=redis_client, settings=_tree_settings()
+    )
+
+    async def _consume() -> None:
+        async for _ in handle.progress_stream(include_children=True):
+            pass
+
+    task = asyncio.create_task(_consume())
+    async with asyncio.timeout(10):
+        await pubsub.ready.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pubsub.subscribed == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    assert pubsub.unsubscribed == [pubsub.subscribed]
+    assert pubsub.aclose_calls == 1
+
+
+async def test_tree_stream_without_redis_raises_and_queries_nothing() -> None:
+    """Tree mode has no Postgres poll fallback, so it refuses up front rather
+    than issuing a descendant query per poll."""
+    backend = AsyncMock(spec=Backend)
+    handle = _handle_from_backend(backend, row=_row_for(), settings=_tree_settings())
+
+    with pytest.raises(NotImplementedError, match="requires the Redis transport"):
+        async for _ in handle.progress_stream(include_children=True):
+            pytest.fail("a stream without Redis cannot yield a tree event")
+
+    assert backend.get.await_count == 0
+    assert backend.has_active_descendants.await_count == 0
+
+
+async def test_tree_stream_against_the_in_memory_backend_raises() -> None:
+    """The capability gate fires before the Redis gate: a backend with no
+    pub/sub is refused even when a Redis client was handed in."""
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    pubsub = _make_pubsub_mock([])
+    handle = _handle_from_backend(
+        backend, row=_row_for(), redis_client=_tree_redis_client(pubsub), settings=_tree_settings()
+    )
+
+    with pytest.raises(NotImplementedError, match="in-memory backend"):
+        async for _ in handle.progress_stream(include_children=True):
+            pytest.fail("the in-memory backend has no pub/sub to stream")
+
+    assert pubsub.subscribe.await_count == 0  # type: ignore[union-attr] # Why: refused before any subscription.
+
+
+async def test_tree_admission_drops_a_cross_root_envelope_without_counting_it() -> None:
+    """A stranger's envelope costs the tree's tracked-jobs budget nothing, so a
+    noisy neighbour can never trip the fail-closed bound."""
+    tracker = RootTreeTracker(_ROOT_ID)
+    for index in range(1, MAX_TRACKED_TREE_JOBS + 1):
+        assert (
+            tracker.admit(job_id=UUID(int=index), root_job_id=_ROOT_ID, seq=1, status="running")
+            is TreeEnvelopeVerdict.DELIVER
+        )
+    for _ in range(50):
+        assert (
+            tracker.admit(job_id=_FOREIGN_ID, root_job_id=_FOREIGN_ID, seq=1, status="running")
+            is TreeEnvelopeVerdict.NOT_IN_TREE
+        )
+    # The tree is exactly full: one more descendant fails closed, which proves
+    # the fifty strangers cost the budget nothing.
+    with pytest.raises(ProgressTreeTooLargeError):
+        tracker.admit(job_id=UUID(int=999_999), root_job_id=_ROOT_ID, seq=1, status="running")
+
+
+async def test_tree_admission_never_evicts_an_earlier_job_at_the_bound() -> None:
+    """At the bound the tracker fails closed and keeps what it already knows:
+    evicting the first job would re-deliver its events."""
+    tracker = RootTreeTracker(_ROOT_ID)
+    first = UUID(int=1)
+    assert (
+        tracker.admit(job_id=first, root_job_id=_ROOT_ID, seq=4, status="running")
+        is TreeEnvelopeVerdict.DELIVER
+    )
+    for index in range(2, MAX_TRACKED_TREE_JOBS + 1):
+        assert (
+            tracker.admit(job_id=UUID(int=index), root_job_id=_ROOT_ID, seq=1, status="running")
+            is TreeEnvelopeVerdict.DELIVER
+        )
+
+    with pytest.raises(ProgressTreeTooLargeError) as info:
+        tracker.admit(
+            job_id=UUID(int=MAX_TRACKED_TREE_JOBS + 1),
+            root_job_id=_ROOT_ID,
+            seq=1,
+            status="running",
+        )
+
+    assert info.value.limit == MAX_TRACKED_TREE_JOBS
+    assert info.value.tracked == MAX_TRACKED_TREE_JOBS
+    assert (
+        tracker.admit(job_id=first, root_job_id=_ROOT_ID, seq=4, status="running")
+        is TreeEnvelopeVerdict.DUPLICATE
+    )
+
+
+async def test_tree_admission_accepts_a_legacy_childs_absent_root_only_for_the_root() -> None:
+    """A legacy child (parent_id, no root marker) is not in any tree: its
+    envelope is dropped rather than guessed into the root's."""
+    tracker = RootTreeTracker(_ROOT_ID)
+    child = UUID(int=7)
+    assert (
+        tracker.admit(job_id=child, root_job_id=None, seq=1, status="running")
+        is TreeEnvelopeVerdict.NOT_IN_TREE
+    )
+    assert (
+        tracker.admit(job_id=child, root_job_id=str(_ROOT_ID), seq=1, status="running")
+        is TreeEnvelopeVerdict.DELIVER
+    )
+
+
+# ── TaskQ.progress_stream: the same transport behind the facade ─────────────
+
+
+def _taskq_for(backend: Backend, *, redis_client: object | None) -> object:
+    from taskq.client._jobs import JobsClient
+    from taskq.client._taskq import TaskQ
+
+    client = JobsClient(backend, settings=_tree_settings())
+    if redis_client is not None:
+        client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the fake Redis client.
+    taskq = TaskQ.__new__(TaskQ)
+    taskq._client = client
+    taskq._schema = _SCHEMA_LABEL
+    taskq._poll_timeout = 30.0
+    return taskq
+
+
+async def test_taskq_progress_stream_unknown_job_raises_key_error() -> None:
+    """Tree mode subscribes before its root read, then releases that
+    subscription when the read reports that neither tier has the root."""
+    from taskq.client._taskq import TaskQ
+
+    order: list[str] = []
+    backend = _tree_backend(root_rows=[])
+    original_get = backend.get
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        order.append("get")
+        return await original_get(job_id)
+
+    backend.get = _get
+    pubsub = _make_pubsub_mock([])
+
+    async def _subscribe(*channels: str) -> None:
+        order.append("subscribe")
+
+    pubsub.subscribe = _subscribe
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    with pytest.raises(KeyError):
+        async for _ in taskq.progress_stream(cast(JobId, _ROOT_ID), include_children=True):
+            pytest.fail("an unknown job has no progress to stream")
+
+    assert order == ["subscribe", "get"]
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_taskq_progress_stream_requires_an_open_client() -> None:
+    from taskq.client._taskq import TaskQ
+
+    taskq = TaskQ(dsn="postgresql://user:pw@host/db")
+    with pytest.raises(RuntimeError, match=r"tq\.open"):
+        async for _ in taskq.progress_stream(cast(JobId, _ROOT_ID)):
+            pytest.fail("a closed client cannot stream")
+
+
+async def test_taskq_progress_stream_streams_the_root_tree() -> None:
+    """The facade reaches the same dual-channel tree transport the handle uses."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    async with asyncio.timeout(10):
+        events = [
+            event
+            async for event in taskq.progress_stream(cast(JobId, _ROOT_ID), include_children=True)
+        ]
+
+    assert [(event.job_id, event.seq) for event in events] == [
+        (_ROOT_ID, 0),
+        (_CHILD_ID, 1),
+        (_ROOT_ID, 2),
+    ]
+    assert events[0].kind == "state_change"
+    assert _subscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+
+
+async def test_taskq_progress_stream_opens_with_the_row_even_when_it_carries_nothing() -> None:
+    """A caller holding only a job id gets the row as the first event, the same
+    contract ``TaskQ.stream`` keeps - it has no prior state to dedup against."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _tree_backend(root_rows=[_row_for(status="pending", progress_seq=0)])
+    pubsub = _make_pubsub_mock([])
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    events: list[ProgressEvent] = []
+    async with asyncio.timeout(10):
+        async with contextlib.aclosing(taskq.progress_stream(cast(JobId, _ROOT_ID))) as feed:
+            async for event in feed:
+                events.append(event)
+                break
+
+    assert [(event.job_id, event.status, event.seq, event.kind) for event in events] == [
+        (_ROOT_ID, "pending", 0, "state_change")
+    ]
+
+
+async def test_taskq_progress_stream_replays_the_live_row_before_the_tail() -> None:
+    """A single-job stream opens with the row as it stands - the same snapshot
+    contract ``TaskQ.stream`` documents."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _tree_backend(root_rows=[_row_for(progress_seq=3)])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(seq=4, kind="progress", job_id=_ROOT_ID),
+            }
+        ]
+    )
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    events: list[ProgressEvent] = []
+    async with asyncio.timeout(10):
+        async with contextlib.aclosing(taskq.progress_stream(cast(JobId, _ROOT_ID))) as feed:
+            async for event in feed:
+                events.append(event)
+                if len(events) == 2:
+                    break
+
+    assert [event.seq for event in events] == [3, 4]
+    assert _subscribed_channels(pubsub) == (progress_channel(_SCHEMA_LABEL, _ROOT_ID),)
