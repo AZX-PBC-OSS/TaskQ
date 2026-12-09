@@ -19,9 +19,12 @@ import structlog
 
 from taskq import (
     DeadLetterSummary,
+    JobHandle,
     JobRow,
     JobsClient,
     PgCredential,
+    ProgressEvent,
+    ProgressTreeTooLargeError,
     QueueDepthSummary,
     QueueSummary,
     TaskQ,
@@ -312,3 +315,45 @@ def redis_protocol_assigns_into_typed_redis_doors(
 def redis_protocol_field_rejects_unvalidated_integers(settings: TaskQSettings) -> None:
     """The settings field exposes only the validated RESP versions statically."""
     settings.redis_protocol = 4  # MUST_ERROR(reportAttributeAccessIssue, invalid-assignment): an arbitrary integer is outside Literal[2, 3] | None
+
+
+# -- Root-tree progress streaming (``include_children``) --
+
+
+async def stream_root_tree_progress(taskq: TaskQ, handle: JobHandle[None]) -> list[ProgressEvent]:
+    """Both entry points accept ``include_children`` and yield ``ProgressEvent``."""
+    events: list[ProgressEvent] = []
+    async for event in taskq.progress_stream(handle.job_id, include_children=True):
+        events.append(event)
+    async for event in taskq.progress_stream(handle.job_id):
+        events.append(event)
+    async for event in handle.progress_stream(include_children=True):
+        events.append(event)
+    return events
+
+
+async def stream_handle_tree_progress(handle: JobHandle[None]) -> tuple[int, int | None]:
+    """The handle's tree mode, and the public error it can raise for an
+    oversized tree, both type-check through the documented import path."""
+    try:
+        async for _event in handle.progress_stream(include_children=True):
+            pass
+    except ProgressTreeTooLargeError as exc:
+        return exc.limit, exc.tracked
+    return 0, None
+
+
+async def pass_include_children_positionally(handle: JobHandle[None]) -> None:
+    """``include_children`` is keyword-only: a positional bool must red."""
+    async for _event in handle.progress_stream(
+        True
+    ):  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): include_children is keyword-only
+        pass
+
+
+async def pass_taskq_include_children_positionally(taskq: TaskQ, handle: JobHandle[None]) -> None:
+    """The facade enforces the same keyword-only tree-mode switch."""
+    async for _event in taskq.progress_stream(
+        handle.job_id, True
+    ):  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): include_children is keyword-only
+        pass

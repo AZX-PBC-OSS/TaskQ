@@ -14,6 +14,11 @@ is overkill.  Three precision modes are available:
   second, order is arbitrary but IDs are still unique.
 - ``"millisecond"``, timestamp with millisecond precision + random suffix.
   Finer-grained sortability at the cost of more timestamp characters.
+
+:func:`canonical_job_id` is the inverse direction: it accepts a stored or
+supplied value only in the canonical UUID text form TaskQ writes, so callers
+that must agree about a job id (the root-lineage parser and the descendant
+read) share one parse instead of each inventing an acceptance rule.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ import uuid_utils
 
 from taskq.backend._protocol import JobId
 
-__all__ = ["new_base62", "new_job_id", "new_uuid"]
+__all__ = ["canonical_job_id", "new_base62", "new_job_id", "new_uuid"]
 
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _BASE62_LEN = len(_BASE62)
@@ -140,3 +145,28 @@ def new_uuid() -> UUID:
 def new_job_id() -> JobId:
     """Return a new UUIDv7 wrapped as a :data:`JobId`."""
     return JobId(new_uuid())
+
+
+def canonical_job_id(value: object) -> JobId | None:
+    """Return *value* as a :data:`JobId` only when it is canonical UUID text.
+
+    Canonical is the lowercase, hyphenated 36-character RFC 4122 rendering
+    ``str(uuid)`` produces: the only form TaskQ writes, because every stamp is
+    ``str(job_id)``. A UUID-parseable rendering such as uppercase, hyphenless,
+    or braced is *not* canonical and yields ``None``.
+
+    The distinction is a contract, not a formality. The root-lineage liveness
+    read compares the stored marker as text - ``(metadata->>'root_job_id') =
+    $1`` against ``str(root_id)`` - so a non-canonical legacy marker can never
+    match it. Accepting such a marker as lineage would make the running job's
+    parser and the descendant read disagree about the same row, and the stream
+    could close while a descendant is still publishing into its tree; both
+    sides therefore apply this one rule.
+    """
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return None
+    return JobId(parsed) if str(parsed) == value else None

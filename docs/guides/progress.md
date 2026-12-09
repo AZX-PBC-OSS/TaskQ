@@ -17,6 +17,9 @@ server-to-client via:
 
     - `ctx.progress()` still works: updates are coalesced and flushed to Postgres.
     - `JobHandle.progress_stream()` falls back to 500 ms Postgres polling (higher latency, same data).
+    - `include_children=True` (root-tree streaming) is **not** available: a descendant set has no
+      bounded poll fallback, so it raises `NotImplementedError`. See
+      [Streaming a fan-out tree](#streaming-a-fan-out-tree).
     - The HTTP SSE endpoint returns HTTP 503 with `{"error": "redis_not_configured"}`.
     - `TaskQ.stream()` falls back to 500 ms Postgres polling of the job row (a transition is seen within half a second, no Redis required).
 
@@ -49,8 +52,12 @@ server-to-client via:
 2. The per-job in-memory buffer is updated synchronously (last-writer-wins per field) and `seq` is
    incremented.
 3. A `kind="progress"` event is scheduled as a background task to publish to the Redis channel
-   `{schema}:progress:{job_id}`. `ctx.progress()` returns as soon as the buffer is updated;
-   does not wait for the publish to complete or even start.
+   `taskq:{schema_tag}:progress:{job_id}` (`schema_tag = schema_channel_tag(schema)`).
+   `ctx.progress()` returns as soon as the buffer is updated; does not wait for the publish to
+   complete or even start. A job that belongs to a fan-out tree also publishes to its tree's
+   channel, `taskq:{schema_tag}:tree:{root_job_id}`, in the same round trip, and the event carries
+   the job's `parent_id` and `root_job_id`; a standalone job adds no tree publish, and its event
+   carries neither field, so its wire format is unchanged.
 4. A flush loop writes the latest coalesced state to the `jobs.progress_state` JSONB
    column and `jobs.progress_seq` counter. It parks while no buffer holds unflushed
    progress and is woken by the first `ctx.progress()` write, so an idle worker neither
@@ -177,6 +184,8 @@ cannot wait forever on a database that is not coming back; the last failure is c
 |---|---|---|
 | `kind` | `"progress" \| "state_change"` | Event class: `"progress"` is an incremental progress update, `"state_change"` a status transition or terminal exit. |
 | `job_id` | `UUID` | Job this event belongs to. |
+| `parent_id` | `UUID \| None` | The job's immediate parent when it was enqueued as a sub-job; `None` for a standalone job and for a job enqueued before parent linkage existed. |
+| `root_job_id` | `UUID \| None` | Root ancestor of the fan-out tree this job belongs to; `None` for a standalone job, for a root job (it has no ancestor), and for a child whose root predates the lineage stamp. |
 | `actor` | `str` | Actor name. |
 | `ts` | `datetime` | Server-side timestamp. |
 | `seq` | `int` | Strictly-monotone sequence number: the total order over the job's whole event stream, state-change events included. |
@@ -189,7 +198,69 @@ cannot wait forever on a database that is not coming back; the last failure is c
 
 **Transport.** When Redis is configured, events are delivered via Redis pub/sub with no
 polling delay. Without Redis the method falls back to polling Postgres at 500 ms intervals.
-`NotImplementedError` is raised against `InMemoryBackend`.
+`NotImplementedError` is raised against `InMemoryBackend`, and for `include_children=True`
+without Redis.
+
+`TaskQ.progress_stream(job_id, *, include_children=False)` reaches the same transport from the
+client facade: same events, same opening snapshot, same failure budget, no `JobHandle` needed.
+
+### Streaming a fan-out tree
+
+A root job that fans out into sub-jobs via `ctx.jobs` - at any depth - can be watched as one stream
+(workflow nodes have their own progress surface in [Workflow node progress](#workflow-node-progress)
+and are outside sub-job tree streaming):
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async for event in handle.progress_stream(include_children=True):
+    print(event.job_id, event.root_job_id, event.status, event.percent)
+    if event.terminal:
+        print(f"{event.job_id} finished: {event.status}")
+```
+
+`TaskQ.progress_stream(job_id, include_children=True)` is the same stream from the client
+facade. `job_id` is the tree's **root**; the stream carries the root's own events (from its
+per-job channel) and every stamped descendant's (from the tree channel) over **one** Redis
+subscription. On either entry point, both channels are subscribed before the stream reads
+the root row it opens with, so an event published while the stream opens is queued rather
+than lost. A missing root still raises `KeyError`, after that subscription has been released.
+
+What a tree stream guarantees:
+
+- **It ends when the stamped tree comes to rest, not when the root finishes.** Closing requires
+  the root to be terminal *and* Postgres to report no live stamped descendant
+  (`Backend.has_active_descendants`, an index-served existence read), so a root that finishes
+  before its children keeps streaming. Once the root is terminal that check runs again on every
+  poll timeout, so a terminal message Redis dropped still ends the stream within the timeout
+  (30 s). Pre-stamp descendants (parent-linked rows without a canonical `root_job_id` marker,
+  such as children enqueued by pre-upgrade workers during a rolling deploy) and workflow nodes
+  are outside tree streaming; a stream opened on a legacy root with unstamped descendants can
+  therefore complete before that work finishes.
+- **Cross-root envelopes are dropped**, with a `progress-stream-foreign-event` warning: an
+  envelope whose job id is neither the root's nor marked with the root as its ancestor belongs
+  to another tree and is never delivered or tracked.
+- **Duplicates are suppressed per job** on `(seq, status)`: a lower `seq` is stale and an equal
+  `seq` with the same status is a repeat, while an equal `seq` with a *changed* status (a
+  terminal write that did not advance the counter) is still delivered.
+- **The tree is bounded at 4096 distinct jobs across the stream's lifetime.** The cap counts
+  every distinct job ever seen while the stream is open (not just concurrent width), so both
+  wide fan-outs and long sequential chains exceeding 4096 jobs fail closed with
+  `ProgressTreeTooLargeError` rather than forgetting an earlier job id and re-delivering its
+  later events as new. Split the workload into smaller independent roots if a tree can exceed it.
+- **It must be opened on a tree root.** A sub-job's own descendants publish to the ROOT's tree
+  channel, so `include_children=True` on a stamped sub-job raises `ValueError` naming its root
+  rather than streaming that job alone and ending when it finished. A parent-linked row with no
+  canonical `root_job_id` marker (a pre-stamp descendant) is likewise refused with `ValueError`
+  because its tree root cannot be determined without guessing; parentless legacy roots remain
+  accepted.
+- **The stream needs Redis.** There is no Postgres poll fallback for a descendant set, so
+  `include_children=True` raises `NotImplementedError` without a Redis client (and against
+  `InMemoryBackend`). A root row that exists in neither `jobs` nor `jobs_archive` raises
+  `KeyError`, as `TaskQ.stream()` does for a vanished job: the stream cannot prove a tree it
+  cannot observe has come to rest.
+
+Redis pub/sub is fire-and-forget, so a tree stream is a *latest-state* view, not a log: a
+progress tick lost in flight is not replayed. The safety net re-reads the root row and the
+liveness answer, which is what termination needs.
 
 ---
 
@@ -212,15 +283,17 @@ GET /api/job/{job_id}/progress/stream
 
 | Parameter | Type | Description |
 |---|---|---|
-| `last_event_id` | `int \| None` | Resume from this sequence number. Also read from the `Last-Event-ID` request header (WHATWG EventSource spec). Both sources get the same validation (see the `400` row below). |
+| `last_event_id` | `int \| None` | Resume from this sequence number. Also read from the `Last-Event-ID` request header (WHATWG EventSource spec). Both sources get the same validation (see the `400` row below). Not accepted with `include_children=true`. |
+| `include_children` | `bool` | `false` (default) streams the single job. `true` streams the whole fan-out tree rooted at `job_id` — see [Streaming a root tree over SSE](#streaming-a-root-tree-over-sse). |
 
 **SSE event types:**
 
 | `event` | `id` present | Description |
 |---|---|---|
-| `progress` | yes (`seq`) | Incremental progress update. `data` is a JSON-serialised `ProgressEvent`. |
-| `terminal` | yes (`seq`) | Job reached a terminal state. `data` is a JSON-serialised `ProgressEvent`. Close the connection after receiving this. |
-| `done` | no | Stream is closing. Close the connection. |
+| `progress` | single job: yes (`seq`); tree: no | Incremental progress update. `data` is the job row's `progress_state` when the frame comes from Postgres (the opening frame, the single-job catch-up frame, or a tree reconciliation tick) and a JSON-serialised `ProgressEvent` on every live Redis frame (see [Frame payloads](#sse-stream)). |
+| `terminal` | single job: yes (`seq`); tree: no | A job reached a terminal state. `data` follows the same row-snapshot-versus-live rule as `progress`. In single-job mode, close the connection after receiving this. In tree mode this frame marks one job finished; the tree closes on `done`. |
+| `error` | no | Tree mode only: the stream is failing closed. `data` is `{"error": "tree_too_large", "limit": 4096}` when the tree exceeded the tracked-job bound. Close the connection. |
+| `done` | no | Stream is closing (single job: terminal; tree: the tree is at rest). Close the connection. |
 | `: keepalive` | n/a | SSE comment emitted every 15 s (configurable). No `event` field. |
 
 **HTTP status codes:**
@@ -228,12 +301,27 @@ GET /api/job/{job_id}/progress/stream
 | Code | Meaning |
 |---|---|
 | `200` | Stream established. (If initial setup exceeds the effective heartbeat interval and the pre-frame authorization recheck fails after response headers are committed, the stream closes with an empty `200` body and no SSE frames; a reconnecting client is then refused at request entry.) |
-| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. |
+| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. With `include_children=true`, *any* resume cursor is rejected (tree frames carry no id and the stream always opens on current state), a stamped descendant `job_id` is rejected naming its root, and a parent-linked row with no canonical `root_job_id` marker is rejected because its root cannot be determined. |
 | `403` | Per-job authorization denied at request entry (`authorize_job` returned a non-`True` value). |
 | `404` | Job not found (or `authorize_job` raised `HTTPException(status_code=404)` to hide job existence). |
 | `429` | Concurrent SSE connection limit (`max_sse_connections`) reached. |
 | `500` | Per-job authorization failed with an unexpected exception (including a host-raised `TimeoutError`). |
 | `503` | PostgreSQL pool is unavailable (`{"detail": "postgres_unavailable"}` — for example, a deferred `resolve_pg_pool` returned `None` before handler entry, or pool acquisition timed out), per-job authorization timed out (after 5 s), or Redis is not configured/unavailable. `Retry-After: 2` header is set. |
+
+**Frame payloads: row snapshots are `progress_state`, live frames are `ProgressEvent`.**
+Every frame built directly from the job row carries the `jobs.progress_state` object itself
+(`step`, `percent`, `detail`, `data`), with the row's `status` deciding `progress` versus
+`terminal`. That covers the opening frame, the single-job `Last-Event-ID` catch-up frame, and
+the tree stream's keepalive reconciliation frame (which may surface the root's terminal state
+after a dropped pub/sub message). A row snapshot is not a `ProgressEvent`: it has no `kind`,
+`job_id`, or `seq`, and its shape is the same as the `progress_state` field of
+`GET /api/job/{job_id}/state`. Every live Redis frame is a JSON-serialised `ProgressEvent`
+(`kind`, `job_id`, `seq`, `status`, `terminal`, ...); `done` and `error` are server-generated
+control frames, not event payloads. In tree mode the opening frame is the root's snapshot, and
+a `progress` / `terminal` frame without a `job_id` is always the root's row snapshot rather
+than a descendant event. The Python `progress_stream()` transports synthesise a
+`ProgressEvent` from that same row snapshot instead, so their first event and their live
+events share one model.
 
 **Reconnect semantics.** The browser's native `EventSource` sends `Last-Event-ID` on
 reconnect automatically. The endpoint subscribes to Redis **before** querying Postgres so there
@@ -251,6 +339,66 @@ state-change events consume `seq`,
 a consumer that reconnects after the last progress event still finds the row's `progress_seq`
 one ahead (the terminal consumed it) and receives the terminal snapshot instead of hanging on a
 stream nothing further is published to.
+
+### Streaming a root tree over SSE
+
+`GET /api/job/{job_id}/progress/stream?include_children=true` streams a stamped sub-job fan-out
+tree (root, children, grandchildren, any depth) over **one** SSE connection - the same
+Python-tree transport's root-tree mode, for browsers and HTTP clients (workflow nodes use
+[Workflow node progress](#workflow-node-progress) and are outside sub-job tree streaming):
+
+```js
+const events = new EventSource(
+  `/jobs/api/job/${rootJobId}/progress/stream?include_children=true`,
+);
+events.addEventListener("progress", (e) => render(JSON.parse(e.data)));
+events.addEventListener("terminal", (e) => markFinished(JSON.parse(e.data)));
+events.addEventListener("done", () => events.close());
+```
+
+What tree mode guarantees:
+
+- **One slot, one subscription.** The stream subscribes to the root's per-job channel and the
+tree channel every descendant publishes to on **one** Redis pubsub connection, before it reads
+its opening snapshot, and holds a single SSE slot. `authorize_job` gates the request at entry
+(and authorizing the root transitively authorizes its forgery-proof descendants), and the
+ordinary session re-check and heartbeat-bounded per-job re-check continue mid-stream; a
+revocation ends the stream.
+- **It closes when the stamped tree comes to rest.** The first frame is the root row as it
+stands. The stream then emits root and stamped descendant `progress` and `terminal` frames and
+closes with `event: done` only once the root is terminal **and** PostgreSQL reports no live
+stamped descendant (the same `has_active_descendants` read the Python client uses). A root that
+finishes before its children keeps streaming. When the root is already terminal at connect the
+stream either closes immediately (nothing live) or waits for the descendants. Every keepalive
+tick re-reads the root row and, once the root is terminal, checks the liveness answer, so a
+terminal message Redis dropped still ends the stream within one keepalive interval. A tick that
+finds state the channel did not deliver emits the root's row snapshot (the `progress_state`
+payload with no `job_id`; see [Frame payloads](#sse-stream)). Pre-stamp descendants
+(parent-linked rows without a canonical `root_job_id` marker) and workflow nodes are outside
+tree streaming, so a legacy root with unstamped descendants can emit `done` before that work
+finishes.
+- **No resume cursor.** Tree frames carry no `id:`, and a request presenting `Last-Event-ID` or
+`?last_event_id=` is answered `400` before a slot or subscription is taken. A browser
+`EventSource` therefore reconnects on a clean latest-state snapshot rather than looping on a
+cursor this stream cannot honour. The SSE frame stream is a latest-state view, not a replayable
+log: a progress tick lost in flight is not re-sent.
+- **Cross-root and malformed envelopes are dropped**, the cross-root ones counted on the
+  bridge's `taskq.sse.malformed_messages` counter (the Python transport logs a
+  `progress-stream-foreign-event` warning instead). Duplicates are suppressed per job on
+  `(seq, status)`, so a terminal transition that did not advance `seq` is still delivered.
+- **The tree is bounded at 4096 distinct jobs across the stream's lifetime.** The cap counts
+every distinct job ever seen while the stream is open (not just concurrent width): past the
+bound the stream emits `event: error` with `data: {"error": "tree_too_large", "limit": 4096}`
+(no `id:`) and closes, releasing the slot and both subscriptions; it never silently forgets a
+job id. Split the workload into smaller independent roots if a tree can exceed the bound.
+- **It must be opened on a tree root.** A descendant's events are published to the ROOT's tree
+channel, so `?include_children=true` on a stamped sub-job is answered `400` naming the root,
+and on a parent-linked legacy row without a canonical `root_job_id` marker is answered `400`
+because its root cannot be determined; parentless legacy roots remain accepted.
+
+If PostgreSQL cannot answer the reconciliation read, the stream closes without `event: done`
+(fail closed, never a stream that keeps a slot and a subscription alive on a tree it cannot
+prove is at rest); the browser reconnects and gets a fresh snapshot.
 
 ---
 
@@ -398,9 +546,10 @@ distinct phases:
    handler-body resource acquisition or job data access:
 
    - **SSE stream (`/progress/stream`):** runs before the `redis_client is None` 503 check, before
-     `Last-Event-ID` / `?last_event_id=` cursor parsing, before SSE connection slot acquisition (so
-     repeated denials cannot exhaust the SSE cap or trigger 429), before `redis_client.pubsub()` /
-     `subscribe()`, and before any PostgreSQL connection checkout or query.
+     `Last-Event-ID` / `?last_event_id=` cursor parsing (including the tree-mode `400` for any
+     cursor at all), before SSE connection slot acquisition (so repeated denials cannot exhaust
+     the SSE cap or trigger 429), before `redis_client.pubsub()` / `subscribe()`, and before any
+     PostgreSQL connection checkout or query.
    - **Poll-state (`/state`):** runs before any PostgreSQL connection checkout or query and before
      `If-None-Match` / `304 Not Modified` evaluation (so unauthorized callers cannot probe
      `progress_seq` ETags).
@@ -546,6 +695,11 @@ between polls.
   described above; only the Redis publish step is skipped. `JobHandle.progress_stream()`
   transparently falls back to 500 ms Postgres polling, and the HTTP SSE endpoint returns
   `503 {"error": "redis_not_configured"}` (the poll-state endpoint still works).
+  `include_children=True` is the exception: a fan-out tree has no bounded poll fallback and
+  raises `NotImplementedError` without Redis.
+- **A tree stream is bounded at 4096 distinct jobs.** See
+  [Streaming a fan-out tree](#streaming-a-fan-out-tree): past the bound the stream raises
+  `ProgressTreeTooLargeError` instead of silently forgetting an earlier job.
 - **`InMemoryBackend` does not support streaming.** `progress_stream()` raises
   `NotImplementedError` when the client is constructed against `InMemoryBackend` (used in unit
   tests). Use the Postgres-backed test fixtures if a test needs to exercise progress streaming

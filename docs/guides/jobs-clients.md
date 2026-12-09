@@ -94,7 +94,7 @@ crash-vs-shutdown accounting.
 
 `TaskQ` is the top-level client: it owns the connection plumbing (pool,
 Redis, LISTEN transport) and exposes the job operations (`tq.enqueue(...)`,
-`tq.get(...)`, `tq.stream(...)`) plus `tq.actors`. It supports both the async
+`tq.get(...)`, `tq.stream(...)`, `tq.progress_stream(...)`) plus `tq.actors`. It supports both the async
 context-manager pattern and explicit `open()` / `close()` for frameworks
 that manage their own lifecycle. The full parameter reference also renders
 from the class docstring on the [Client API reference](../api-reference/client.md);
@@ -126,10 +126,10 @@ exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
 method except one — `invalidate_actor_capacity_cache()`, a knob for
 long-lived raw clients, is reachable only on `JobsClient` — and adds what
 the raw client does not carry: the lifecycle (`open()` / `close()`),
-`stream()` and `retry_job()`, `watch_reclaims()`, `watch_events()`,
-`reload_credentials()`, and the `tq.actors` surface. When this guide
-shows `tq.some_method(...)`, the call works on both faces unless it is
-one of those.
+`stream()`, `progress_stream()` and `retry_job()`, `watch_reclaims()`,
+`watch_events()`, `reload_credentials()`, and the `tq.actors` surface. When
+this guide shows `tq.some_method(...)`, the call works on both faces unless it
+is one of those.
 
 `tq.retry_job(job_id)` re-pends a terminal vanilla job. It returns `False`,
 leaving the row terminal, when the job already has a **redriven** dead-letter
@@ -378,7 +378,7 @@ Serialises the payload through `ref.payload_type`, enqueues the job, and returns
 | `idempotency_scope` | `str \| None` | `None` | Namespacing scope for `idempotency_key`. `None` or `""` means the global/default scope (preserves prior global-dedupe behavior). An explicit scope (e.g. a run/batch/epoch id) allows the same business key in different scopes to both succeed. ≤ `idempotency_key_max_bytes` (default 1024 UTF-8 bytes). |
 | `trace_id` | `str \| None` | extracted from OTel span | Trace ID for distributed tracing. Automatically extracted from the active OTel span when one is valid; pass explicitly to override. |
 | `span_id` | `str \| None` | extracted from OTel span | Span ID for distributed tracing. See `trace_id`. |
-| `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata stored in the `jobs.metadata` JSONB column. Merged with the library-injected `singleton` key when applicable. The caller's dict is never mutated. **Reserved keys are stripped, not rejected**: a `batch_id` or `cron_schedule_id` in a caller-supplied metadata dict is silently removed on the way to the row (a single-job enqueue cannot self-assert batch membership or cron provenance) — every other key lands as written. |
+| `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata stored in the `jobs.metadata` JSONB column. Merged with the library-injected `singleton` key when applicable. The caller's dict is never mutated. **Reserved keys are stripped, not rejected**: `batch_id`, `cron_schedule_id`, and `root_job_id` are silently removed from caller-supplied metadata (a caller cannot self-assert batch membership, cron provenance, or fan-out ancestry) — every other key lands as written. |
 | `tags` | `list[str] \| None` | `[]` | Per-job tags stored in `jobs.tags text[]`. Must match `\A\w(?:[\w\-:]*\w)?\Z` (1-255 chars; interior colons allowed for namespaced tags like `tenant:acme`). Used for filtering and categorization in queries and the admin UI. See [Tags](#tags). |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned PostgreSQL connection (raw or pool-acquired) to run the job INSERT on instead of checking out from the pool. Inside `async with conn.transaction():`, the job commits or rolls back atomically with surrounding domain writes; a second concurrent write on the same in-flight connection is refused with `ConcurrentConnectionError`. See [Transactional enqueue (`connection=`)](#transactional-enqueue-connection). |
 
@@ -1418,7 +1418,9 @@ client call does.
 #### `progress_stream()`
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-async def progress_stream(self) -> AsyncIterator[ProgressEvent]: ...
+async def progress_stream(
+    self, *, include_children: bool = False
+) -> AsyncIterator[ProgressEvent]: ...
 ```
 
 Streams live progress events for this job. When Redis is configured, subscribes to the per-job
@@ -1430,14 +1432,28 @@ first event is the row as it stands when the stream opens — the same contract 
 documents — so a consumer attaching to an already-running job does not starve until the
 actor's next publish.
 
-`progress_stream()` does not advance the handle's `row` property; its Redis path fetches no
-rows, and advancing only on the PG fallback would make the semantics backend-dependent.
+`include_children=True` streams the whole fan-out tree rooted at this job instead: its own
+channel plus the tree channel every descendant publishes to, on one subscription, at any
+depth. The stream then ends only when Postgres reports both that the root is terminal and that
+no descendant is still live, so a root that finishes before its children keeps streaming. That
+mode requires Redis (a descendant set has no bounded poll fallback) and fails closed with
+`ProgressTreeTooLargeError` past 4096 distinct jobs.
+`TaskQ.progress_stream(job_id, *, include_children=False)` is the same transport from the
+client facade. See
+[Progress & Streaming: Streaming a fan-out tree](progress.md#streaming-a-fan-out-tree).
+
+`progress_stream()` does not advance the handle's `row` property; its transport reads are not
+recorded on the handle, and advancing only on the PG fallback would make the semantics
+backend-dependent.
 
 **`ProgressEvent` fields:**
 
 | Field | Type | Description |
 |---|---|---|
+| `kind` | `"progress" \| "state_change"` | Event class: an incremental progress update or a status transition (terminal exits included). |
 | `job_id` | `UUID` | The job this event belongs to. |
+| `parent_id` | `UUID \| None` | The job's immediate parent when it was enqueued as a sub-job, `None` otherwise. |
+| `root_job_id` | `UUID \| None` | Root ancestor of the fan-out tree the job belongs to, `None` when the job is standalone, is itself the tree's root, or predates the root-lineage stamp. |
 | `actor` | `str` | Actor name. |
 | `ts` | `datetime` | Server-side timestamp. |
 | `seq` | `int` | Strictly-monotone sequence number: the total order over the job's whole event stream (state-change events consume it too). Use for dedup and `Last-Event-ID` resumption. |
@@ -1460,6 +1476,10 @@ async for event in handle.progress_stream():
 **Limitations:**
 - Raises `NotImplementedError` when using `InMemoryBackend`: the in-memory backend does not
   support pub/sub.
+- `include_children=True` requires Redis (there is no descendant poll fallback), raises
+  `KeyError` for a root row that exists in neither tier, rejects a sub-job with `ValueError`
+  naming its root (a sub-job's children publish to the root's tree channel), and ends with
+  `ProgressTreeTooLargeError` past 4096 tracked jobs.
 - Requires the `redis` extra (`uv add "taskq-py[redis]"`) for real-time delivery. Without Redis the
   fallback polls Postgres at 500 ms intervals. On either transport, a database failure
   lasting at least the transport's failure budget ends the stream with `StreamUnavailable` —

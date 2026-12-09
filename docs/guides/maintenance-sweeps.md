@@ -365,6 +365,7 @@ Every Redis key and pub/sub channel carries the schema:
 | Sliding window log | `taskq:{schema}:sw:{name}` |
 | Sliding window (GCRA) | `taskq:{schema}:sw_gcra:{name}` |
 | Per-job progress | `taskq:{schema}:progress:{job_id}` |
+| Root-tree progress fanout | `taskq:{schema}:tree:{root_job_id}` |
 | Schema-wide progress fanout | `taskq:{schema}:progress` |
 
 So two schemas can share one Redis database safely: buckets, windows and

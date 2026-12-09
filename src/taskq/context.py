@@ -28,6 +28,7 @@ from taskq._json import (
     check_no_nul_str,
     dumps,
 )
+from taskq.backend._protocol import JobId
 from taskq.exceptions import ProgressTooLarge, ReservationUnavailable, RetryAfter, Snooze
 from taskq.progress._buffer import _EncodedProgressData, _PendingPublish
 from taskq.progress._publish import _publish_progress_event, _publish_progress_event_coalesced
@@ -228,6 +229,14 @@ class JobContext[P: BaseModel]:
     the claim's attempt increment, so ``attempt`` alone cannot count
     snooze cycles, an actor that wants to snooze N times and then
     succeed keys off ``snooze_count``, not off ``attempt``.
+
+    ``parent_id`` and ``root_job_id`` are the job's fan-out lineage: its
+    immediate parent's row id, and the root ancestor of the tree it belongs
+    to. Both are ``None`` for a standalone job, ``root_job_id`` is also
+    ``None`` for a root job (it has no ancestor) and for a legacy child whose
+    root predates the stamp. The values come from the row itself — the
+    worker's :func:`~taskq.client._enqueuer.resolve_job_lineage` refuses to
+    infer a root from ``parent_id`` alone.
     """
 
     job_id: UUID
@@ -248,6 +257,10 @@ class JobContext[P: BaseModel]:
     snooze_count: int = 0
     span: Span | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    # After the established public constructor fields and before private worker
+    # wiring: positional span/cancel_event callers keep their meaning.
+    parent_id: JobId | None = None
+    root_job_id: JobId | None = None
     _abort_requested: threading.Event = field(default_factory=threading.Event)
     _cancel_origin: CancelOrigin = CancelOrigin.NONE
     _cancel_reason: str | None = None
@@ -783,6 +796,8 @@ class JobContext[P: BaseModel]:
                         self.actor,
                         self.job_id,
                         buffer,
+                        parent_id=self.parent_id,
+                        root_job_id=self.root_job_id,
                         step=step,
                         percent=percent,
                         detail=detail,
@@ -806,6 +821,8 @@ class JobContext[P: BaseModel]:
                     self._worker_settings,
                     self.actor,
                     self.job_id,
+                    parent_id=self.parent_id,
+                    root_job_id=self.root_job_id,
                     step=step,
                     percent=percent,
                     detail=detail,

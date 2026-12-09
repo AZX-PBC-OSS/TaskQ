@@ -252,6 +252,10 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "extend_reservation_leases": "returns a count",
     "get_actor_max_pending": "returns a freshly built dict of scalars",
     "get_actor_queues": "returns a freshly built dict of scalars",
+    "has_active_descendants": (
+        "returns bool - the existence of a live descendant row, never the row "
+        "itself; scalar UUID argument"
+    ),
     "latest_event_id": (
         "returns a scalar int watermark - the visibility-delay-anchored "
         "newest event id or the prune horizon, no caller-held mutable argument"

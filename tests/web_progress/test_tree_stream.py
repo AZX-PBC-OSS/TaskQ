@@ -1,0 +1,1255 @@
+"""Behavioural tests for the opt-in root-tree SSE progress stream.
+
+No containers: the production route and generator run unmodified against a
+stub PostgreSQL pool (the root row plus the authoritative descendant-liveness
+statement) and a scripted Redis pub/sub. Assertions are on what a client
+observes - the SSE frames received, the published bytes forwarded verbatim, the
+shared admission rules, and the broker/slot hand-back on every exit.
+"""
+
+import asyncio
+import contextlib
+import functools
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("sse_starlette")
+
+import structlog.testing
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.routing import APIRoute
+from sse_starlette.event import ServerSentEvent
+from starlette.requests import Request
+
+import taskq.web.progress as progress_mod
+from taskq.constants import progress_channel, progress_root_channel
+from taskq.progress._events import ProgressEvent
+from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, MAX_TRACKED_TREE_JOBS
+from taskq.web._sse_limit import ManagedEventSourceResponse
+from taskq.web.progress import create_router
+from tests._sse_asgi import settled_sse_shutdown_watcher
+from tests.web_progress.conftest import asgi_client
+
+pytestmark = [pytest.mark.fastapi]
+
+_STREAM_SCHEMA = "taskq"
+_HEARTBEAT = timedelta(milliseconds=10)
+_ROOT = UUID("11111111-1111-1111-1111-111111111111")
+_CHILD = UUID("22222222-2222-2222-2222-222222222222")
+_GRANDCHILD = UUID("33333333-3333-3333-3333-333333333333")
+_OTHER_ROOT = UUID("99999999-9999-9999-9999-999999999999")
+_FOREIGN_JOB = UUID("88888888-8888-8888-8888-888888888888")
+
+
+# ── Stub PostgreSQL ───────────────────────────────────────────────────────
+
+
+class _NullTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class _TreeCheckout:
+    def __init__(self, pool: "_TreePool") -> None:
+        self._pool = pool
+
+    async def __aenter__(self) -> "_TreeConn":
+        return _TreeConn(self._pool)
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class _TreeConn:
+    def __init__(self, pool: "_TreePool") -> None:
+        self._pool = pool
+
+    async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+        self._pool.log.append(("fetchrow", args[0] if args else None))
+        if self._pool.snapshot_gate is not None:
+            await self._pool.snapshot_gate.wait()
+        job_id = args[0]
+        return self._pool.rows.get(job_id) if isinstance(job_id, UUID) else None
+
+    def transaction(self, *, readonly: bool = False) -> _NullTransaction:
+        assert readonly is True, "the descendant-liveness read must run READ ONLY"
+        return _NullTransaction()
+
+    async def execute(self, query: str, *args: object) -> str:
+        return "SELECT 1"
+
+    async def fetchval(self, query: str, *args: object) -> int | None:
+        self._pool.log.append(("fetchval", args[0] if args else None))
+        self._pool.liveness_reads += 1
+        if self._pool.liveness_error is not None:
+            raise self._pool.liveness_error
+        answers = self._pool.active_descendants
+        active = answers.pop(0) if answers else False
+        return 1 if active else None
+
+
+class _TreePool:
+    """A stub asyncpg pool for the root row and the liveness statement.
+
+    ``active_descendants`` is the queue of answers successive
+    ``has_active_descendants`` reads receive (default: no live descendant).
+    ``acquire_error`` makes the next checkout fail - the shape an unreachable
+    primary takes during a reconciliation tick.
+    """
+
+    def __init__(
+        self,
+        rows: dict[UUID, dict[str, Any]],
+        *,
+        log: list[tuple[str, object]] | None = None,
+    ) -> None:
+        self.rows = rows
+        self.active_descendants: list[bool] = []
+        self.acquire_error: Exception | None = None
+        self.liveness_error: Exception | None = None
+        self.log: list[tuple[str, object]] = [] if log is None else log
+        self.liveness_reads = 0
+        self.snapshot_gate: asyncio.Event | None = None
+
+    def acquire(self, *, timeout: float | None = None) -> _TreeCheckout:
+        if self.acquire_error is not None:
+            raise self.acquire_error
+        return _TreeCheckout(self)
+
+
+# ── Stub Redis ────────────────────────────────────────────────────────────
+
+
+class _ScriptedPubSub:
+    """Scripted pub/sub: each read returns the next item, or ``None`` (a tick).
+
+    An item may be a callable, which runs first - the seam tests use to mutate
+    the database between reads without sleeping.
+    """
+
+    def __init__(
+        self,
+        messages: list[Any],
+        *,
+        log: list[tuple[str, object]] | None = None,
+    ) -> None:
+        self._messages = list(messages)
+        self._pos = 0
+        self._log = log
+        self.subscribed: list[str] = []
+        self.unsubscribed: list[str] = []
+        self.closed = False
+        self.blocking_reads = 0
+        self.drain_reads = 0
+
+    async def subscribe(self, *channels: str) -> None:
+        if self._log is not None:
+            self._log.append(("subscribe", channels))
+        self.subscribed.extend(channels)
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
+    ) -> Any:
+        if timeout > 0:
+            self.blocking_reads += 1
+        else:
+            self.drain_reads += 1
+        if self._pos >= len(self._messages):
+            return None
+        item = self._messages[self._pos]
+        self._pos += 1
+        return item() if callable(item) else item
+
+    async def unsubscribe(self, *channels: str) -> None:
+        self.unsubscribed.extend(channels)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _StubRedis:
+    def __init__(self, pubsub: _ScriptedPubSub) -> None:
+        self._pubsub = pubsub
+        self.pubsubs: list[_ScriptedPubSub] = []
+
+    def pubsub(self) -> _ScriptedPubSub:
+        self.pubsubs.append(self._pubsub)
+        return self._pubsub
+
+
+class _FreshPubSubRedis:
+    """A Redis stub minting a fresh pub/sub per stream, for repeated-open tests."""
+
+    def __init__(self) -> None:
+        self.created: list[_ScriptedPubSub] = []
+
+    def pubsub(self) -> _ScriptedPubSub:
+        pubsub = _ScriptedPubSub([])
+        self.created.append(pubsub)
+        return pubsub
+
+
+# ── Wire and row fixtures ─────────────────────────────────────────────────
+
+
+def _row(
+    *,
+    status: str = "running",
+    seq: int = 0,
+    progress_state: dict[str, Any] | None = None,
+    parent_id: UUID | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "progress_seq": seq,
+        "progress_state": {"step": 1} if progress_state is None else progress_state,
+        "parent_id": parent_id,
+        "metadata": {} if metadata is None else metadata,
+    }
+
+
+def _published(
+    *,
+    job_id: UUID,
+    seq: int,
+    status: str = "running",
+    terminal: bool = False,
+    root_job_id: UUID | None = None,
+) -> dict[str, Any]:
+    """One message exactly as the publisher puts it on the wire."""
+    event = ProgressEvent(
+        v=1,
+        kind="state_change" if terminal else "progress",
+        job_id=job_id,
+        root_job_id=root_job_id,
+        actor="test_actor",
+        ts=datetime(2026, 1, 1, tzinfo=UTC),
+        seq=seq,
+        status=status,
+        terminal=terminal,
+    )
+    return {"type": "message", "data": event.model_dump_json(exclude_none=True).encode()}
+
+
+def _root_topic() -> str:
+    return progress_channel(_STREAM_SCHEMA, _ROOT)
+
+
+def _tree_topic() -> str:
+    return progress_root_channel(_STREAM_SCHEMA, _ROOT)
+
+
+def _request(*, headers: dict[str, str] | None = None) -> Request:
+    raw = [
+        (name.lower().encode("latin-1"), value.encode("latin-1"))
+        for name, value in (headers or {}).items()
+    ]
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": raw})
+
+
+# ── Driving the production route ──────────────────────────────────────────
+
+
+def _router(
+    pool: _TreePool,
+    redis_client: Any,
+    *,
+    max_sse_connections: int = 5,
+    authorize_job: Any | None = None,
+    session_verifier: Any | None = None,
+    heartbeat: timedelta = _HEARTBEAT,
+) -> APIRouter:
+    return create_router(
+        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the asyncpg.Pool surface the route reads.
+        redis_client,
+        schema=_STREAM_SCHEMA,
+        authorize_job=authorize_job,
+        session_verifier=session_verifier,
+        sse_heartbeat_interval=heartbeat,
+        max_sse_connections=max_sse_connections,
+    )
+
+
+def _endpoint(
+    pool: _TreePool,
+    pubsub: _ScriptedPubSub,
+    *,
+    authorize_job: Any | None = None,
+    session_verifier: Any | None = None,
+) -> Callable[..., Any]:
+    """The raw ``progress_stream`` endpoint, with its dependencies bound."""
+    redis = _StubRedis(pubsub)
+    router = _router(pool, redis, authorize_job=authorize_job, session_verifier=session_verifier)
+    for route in router.routes:
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
+            return functools.partial(
+                route.endpoint, pg_pool=pool, redis_client=redis, schema=_STREAM_SCHEMA
+            )
+    raise AssertionError("progress stream route not found")
+
+
+def _app(
+    pool: _TreePool,
+    redis_client: Any,
+    *,
+    max_sse_connections: int = 1,
+    authorize_job: Any | None = None,
+) -> FastAPI:
+    app = FastAPI()
+    app.include_router(
+        _router(
+            pool,
+            redis_client,
+            max_sse_connections=max_sse_connections,
+            authorize_job=authorize_job,
+        ),
+        prefix="/jobs",
+    )
+    return app
+
+
+async def _open_tree(endpoint: Callable[..., Any], *, job_id: UUID = _ROOT) -> Any:
+    return await endpoint(
+        job_id=job_id,
+        request=_request(),
+        last_event_id=None,
+        include_children=True,
+    )
+
+
+async def _frames(
+    response: ManagedEventSourceResponse, *, limit: int = 20
+) -> list[ServerSentEvent]:
+    """Read up to *limit* frames, then close the body deterministically."""
+    frames: list[ServerSentEvent] = []
+    async with contextlib.aclosing(response.body_iterator) as body:
+        async for frame in body:
+            frames.append(frame)
+            if len(frames) >= limit:
+                break
+    return frames
+
+
+def _assert_no_resume_ids(frames: list[ServerSentEvent]) -> None:
+    """Tree frames must never carry an ``id:`` (no cursor, no reconnect loop)."""
+    assert [frame for frame in frames if frame.id is not None] == []
+    encoded = "".join(frame.encode().decode("utf-8") for frame in frames)
+    assert "id:" not in encoded
+
+
+# ── Subscription and snapshot behaviour ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_subscribes_both_channels_before_reading_the_root_row() -> None:
+    """One pubsub connection, both channels, subscribed before the snapshot read."""
+    log: list[tuple[str, object]] = []
+    pool = _TreePool({_ROOT: _row(status="running", seq=2)}, log=log)
+    pubsub = _ScriptedPubSub([], log=log)
+
+    response = await _open_tree(_endpoint(pool, pubsub))
+    frames = await _frames(response, limit=1)
+
+    assert pubsub.subscribed == [_root_topic(), _tree_topic()]
+    assert [entry[0] for entry in log[:2]] == ["subscribe", "fetchrow"]
+    assert log[0][1] == (_root_topic(), _tree_topic())
+
+    assert [(frame.event, json.loads(frame.data)) for frame in frames] == [
+        ("progress", {"step": 1})
+    ]
+    assert frames[0].id is None
+
+    # Closing the body hands back both channels and the single pubsub.
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_root_and_descendant_frames_without_ids() -> None:
+    """Root, child and grandchild frames stream on one connection, none carrying ``id:``."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=2)})
+    child = _published(job_id=_CHILD, seq=1, root_job_id=_ROOT)
+    grandchild = _published(
+        job_id=_GRANDCHILD, seq=1, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([child, grandchild, None])
+
+    response = await _open_tree(_endpoint(pool, pubsub))
+    frames = await _frames(response, limit=4)
+
+    assert [(frame.event, json.loads(frame.data) if frame.data else None) for frame in frames] == [
+        ("progress", {"step": 1}),
+        ("progress", json.loads(child["data"])),
+        ("terminal", json.loads(grandchild["data"])),
+        (None, None),  # keepalive tick
+    ]
+    _assert_no_resume_ids(frames)
+    # A terminal *descendant* does not end the tree while the root is live, and
+    # a live root costs no liveness query.
+    assert pool.liveness_reads == 0
+
+
+# ── Admission rules shared with the client transport ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_same_seq_terminal_transition() -> None:
+    """A terminal write that did not advance ``seq`` is a transition, not a duplicate."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    running = _published(job_id=_CHILD, seq=5, root_job_id=_ROOT)
+    finished = _published(
+        job_id=_CHILD, seq=5, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([running, finished])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=3)
+
+    assert [(frame.event, frame.data) for frame in frames[1:]] == [
+        ("progress", running["data"].decode()),
+        ("terminal", finished["data"].decode()),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_suppresses_repeats_and_stale_events_per_job() -> None:
+    """Equal ``(seq, status)`` and lower-``seq`` envelopes for one job are dropped."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    first = _published(job_id=_CHILD, seq=5, root_job_id=_ROOT)
+    repeat = _published(job_id=_CHILD, seq=5, root_job_id=_ROOT)
+    stale = _published(job_id=_CHILD, seq=4, root_job_id=_ROOT)
+    newer = _published(job_id=_CHILD, seq=6, root_job_id=_ROOT)
+    pubsub = _ScriptedPubSub([first, repeat, stale, newer])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=3)
+
+    assert [frame.data for frame in frames[1:]] == [
+        first["data"].decode(),
+        newer["data"].decode(),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_drops_foreign_and_malformed_envelopes_and_counts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-root and malformed envelopes are dropped with the malformed counter."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from taskq.testing.otel import counter_value, setup_tracer
+
+    setup_tracer(monkeypatch)
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    counter = provider.get_meter("taskq").create_counter("taskq.sse.malformed_messages", unit="1")
+    monkeypatch.setattr(progress_mod, "_sse_malformed_counter", counter)
+
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    foreign = _published(job_id=_FOREIGN_JOB, seq=1, root_job_id=_OTHER_ROOT)
+    good = _published(job_id=_CHILD, seq=1, root_job_id=_ROOT)
+    pubsub = _ScriptedPubSub(
+        [foreign, {"type": "message", "data": b"not a progress envelope"}, good]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=2)
+
+    assert [frame.data for frame in frames[1:]] == [good["data"].decode()]
+    assert counter_value(reader, "taskq.sse.malformed_messages") == 2
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_drops_non_canonical_wire_id_envelopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-canonical UUID renderings (uppercase, hyphenless) are refused on SSE
+    just as on the Python client transport, counted on malformed_messages."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from taskq.testing.otel import counter_value, setup_tracer
+
+    setup_tracer(monkeypatch)
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    counter = provider.get_meter("taskq").create_counter("taskq.sse.malformed_messages", unit="1")
+    monkeypatch.setattr(progress_mod, "_sse_malformed_counter", counter)
+
+    def _raw_envelope(*, job_id: str, seq: int, root_job_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, object] = {
+            "v": 1,
+            "kind": "progress",
+            "job_id": job_id,
+            "actor": "test_actor",
+            "ts": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+            "seq": seq,
+            "status": "running",
+            "terminal": False,
+        }
+        if root_job_id is not None:
+            payload["root_job_id"] = root_job_id
+        return {"type": "message", "data": json.dumps(payload).encode()}
+
+    hex_root = UUID("11111111-aaaa-1111-bbbb-111111111111")
+    hex_child = UUID("22222222-aaaa-2222-bbbb-222222222222")
+    pool = _TreePool({hex_root: _row(status="running", seq=1)})
+    good = _published(job_id=hex_child, seq=1, root_job_id=hex_root)
+    pubsub = _ScriptedPubSub(
+        [
+            _raw_envelope(job_id=str(hex_child), seq=1, root_job_id=str(hex_root).upper()),
+            _raw_envelope(job_id=str(hex_child), seq=2, root_job_id=hex_root.hex),
+            _raw_envelope(job_id=str(hex_child).upper(), seq=3, root_job_id=str(hex_root)),
+            _raw_envelope(job_id=str(hex_root).upper(), seq=2),
+            good,
+        ]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub), job_id=hex_root), limit=2)
+
+    assert [frame.data for frame in frames[1:]] == [good["data"].decode()]
+    assert counter_value(reader, "taskq.sse.malformed_messages") == 4
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_fails_closed_past_the_tracked_job_bound() -> None:
+    """A tree wider than the bound emits ``tree_too_large`` and closes - never truncating."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=0)})
+    flood = [
+        _published(job_id=UUID(int=index + 1), seq=1, root_job_id=_ROOT)
+        for index in range(MAX_TRACKED_TREE_JOBS + 1)
+    ]
+    pubsub = _ScriptedPubSub(flood)
+
+    response = await _open_tree(_endpoint(pool, pubsub))
+    frames = await _frames(response, limit=MAX_TRACKED_TREE_JOBS + 2)
+
+    assert len(frames) == MAX_TRACKED_TREE_JOBS + 1
+    error = frames[-1]
+    assert error.event == "error"
+    assert error.id is None
+    assert json.loads(error.data) == {
+        "error": "tree_too_large",
+        "limit": MAX_TRACKED_TREE_JOBS,
+    }
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+# ── Authoritative termination ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_root_terminal_transition_checks_for_rest_immediately() -> None:
+    """A root terminal event closes an already-drained tree without another blocking wait."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    finished = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+    pubsub = _ScriptedPubSub([finished])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert frames[1].data == finished["data"].decode()
+    assert pool.liveness_reads == 1
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_terminal_before_done() -> None:
+    """A terminal root must not close ahead of a descendant's queued terminal.
+
+    The descendant has already committed, so the authoritative liveness read
+    answers False even though its published frame is still behind the root's.
+    """
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    finished_root = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+    finished_child = _published(
+        job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([finished_root, finished_child])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "terminal", "done"]
+    assert json.loads(frames[2].data)["job_id"] == str(_CHILD)
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_drained_at_connect() -> None:
+    """An already-drained tree drains frames queued between subscribe and the snapshot.
+
+    Subscribe confirmations ahead of the queued publish are stepped past, a
+    repeat of the root's snapshot is deduplicated, and the descendant's terminal
+    frame arrives before ``done`` with zero blocking broker reads.
+    """
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    duplicate_root = _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+    finished_child = _published(
+        job_id=_CHILD, seq=3, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub(
+        [
+            {"type": "subscribe", "channel": _root_topic(), "data": 1},
+            {"type": "subscribe", "channel": _tree_topic(), "data": 2},
+            duplicate_root,
+            finished_child,
+        ]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "terminal", "done"]
+    assert json.loads(frames[1].data)["job_id"] == str(_CHILD)
+    _assert_no_resume_ids(frames)
+    assert pubsub.blocking_reads == 0
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_reconciliation_drains() -> None:
+    """Reconciliation proving rest still drains already-queued descendant frames."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=3)})
+    pool.active_descendants = [True, False]
+    finished_child = _published(
+        job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([None, finished_child])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "terminal", "done"]
+    assert json.loads(frames[1].data)["job_id"] == str(_CHILD)
+    assert pool.liveness_reads == 2
+    assert pubsub.blocking_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_bounds_close_drain_against_a_continuously_speaking_channel() -> None:
+    """A channel that never goes quiet cannot prevent ``done`` on a drained tree."""
+
+    class _AlwaysSpeakingPubSub(_ScriptedPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._seq = 0
+
+        async def get_message(
+            self,
+            *,
+            ignore_subscribe_messages: bool = True,
+            timeout: float = 0,  # noqa: ASYNC109
+        ) -> Any:
+            if timeout > 0:
+                self.blocking_reads += 1
+            else:
+                self.drain_reads += 1
+            self._seq += 1
+            return _published(job_id=_CHILD, seq=self._seq, root_job_id=_ROOT)
+
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    pubsub = _AlwaysSpeakingPubSub()
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            frames = await _frames(
+                await _open_tree(_endpoint(pool, pubsub)),
+                limit=MAX_DRAINED_TREE_FRAMES + 5,
+            )
+
+    assert len(frames) == 1 + MAX_DRAINED_TREE_FRAMES + 1
+    assert frames[0].event == "terminal"
+    assert frames[-1].event == "done"
+    assert pubsub.blocking_reads == 0
+    assert pubsub.drain_reads == MAX_DRAINED_TREE_FRAMES
+    warnings = [
+        entry for entry in logs if entry.get("event") == "sse-tree-close-drain-limit-reached"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["drain_limit"] == MAX_DRAINED_TREE_FRAMES
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_ends_without_done_when_authorizer_revokes_during_close_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Authorization revocation during close drain fails closed without frame or ``done``."""
+    clock = _ManualClock(1000.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    authorizations: list[UUID] = []
+
+    async def _authorize(request: Any, job_id: UUID) -> bool:
+        authorizations.append(job_id)
+        return len(authorizations) == 1
+
+    finished_root = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+
+    def _revoke_before_queued_child() -> dict[str, Any]:
+        clock.advance(10.0)
+        return _published(
+            job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+        )
+
+    pubsub = _ScriptedPubSub([finished_root, _revoke_before_queued_child])
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub, authorize_job=_authorize)), limit=10
+    )
+
+    assert [frame.event for frame in frames] == ["progress", "terminal"]
+    assert len(authorizations) == 2
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_fails_closed_when_close_drain_exceeds_tracked_job_bound() -> None:
+    """Close-time drain enforces the 4096-job fail-closed cap and omits ``done``."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    flood = [
+        _published(job_id=UUID(int=index + 1), seq=1, root_job_id=_ROOT)
+        for index in range(MAX_TRACKED_TREE_JOBS)
+    ]
+    pubsub = _ScriptedPubSub(flood)
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub)),
+        limit=MAX_TRACKED_TREE_JOBS + 5,
+    )
+
+    assert len(frames) == MAX_TRACKED_TREE_JOBS + 1
+    assert frames[-1].event == "error"
+    assert frames[-1].id is None
+    assert json.loads(frames[-1].data) == {
+        "error": "tree_too_large",
+        "limit": MAX_TRACKED_TREE_JOBS,
+    }
+    assert all(frame.event != "done" for frame in frames)
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_terminal_root_waits_for_live_descendants() -> None:
+    """A root already terminal at connect stays open while descendants are live."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=3)})
+    pool.active_descendants = [True, False]  # at connect, then after the last child
+    child = _published(job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT)
+    pubsub = _ScriptedPubSub([child])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "terminal", "done"]
+    _assert_no_resume_ids(frames)
+    assert pool.liveness_reads == 2
+    # The close follows the descendant terminal transition itself, not a later
+    # reconciliation tick: no second blocking wait happened before ``done``.
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_already_at_rest_closes_with_done_after_the_snapshot() -> None:
+    """A root terminal with no live descendant at connect closes without a blocking wait."""
+    pool = _TreePool({_ROOT: _row(status="failed", seq=4)})
+    pool.active_descendants = [False]
+    pubsub = _ScriptedPubSub([])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+    assert pool.liveness_reads == 1
+    assert pubsub.blocking_reads == 0
+    assert pubsub.drain_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_closes_on_a_tick_when_the_last_descendant_message_is_dropped() -> None:
+    """Root terminal at connect, descendants live: a later tick still proves rest."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=3)})
+    pool.active_descendants = [True, False]  # live at connect, at rest on the tick
+    pubsub = _ScriptedPubSub([None])  # the descendant's terminal message never arrives
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+    assert pool.liveness_reads == 2
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_reconciliation_catches_a_dropped_root_terminal_message() -> None:
+    """A root terminal whose pub/sub message was dropped still ends the stream."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+
+    def _root_finishes() -> None:
+        pool.rows[_ROOT] = _row(status="succeeded", seq=2)
+        return None
+
+    pubsub = _ScriptedPubSub([None, _root_finishes])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", None, "terminal", "done"]
+    assert json.loads(frames[2].data) == {"step": 1}
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_reconciliation_projects_without_metadata_or_parent_id() -> None:
+    """Quiet-path reconciliation reads only status/progress_seq/progress_state,
+    never requesting or reading metadata or parent_id."""
+    projected_rows: list[dict[str, Any]] = []
+
+    class _ProjectingConn(_TreeConn):
+        async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+            full_row = await super().fetchrow(query, *args)
+            if full_row is None:
+                return None
+            # Simulate PostgreSQL returning only the SELECT list columns.
+            head = query.split("FROM", 1)[0]
+            select_list = head.removeprefix("SELECT").strip()
+            cols = [col.strip() for col in select_list.split(",")]
+            projected = {col: full_row[col] for col in cols}
+            projected_rows.append(projected)
+            return projected
+
+    class _ProjectingCheckout(_TreeCheckout):
+        async def __aenter__(self) -> _TreeConn:
+            return _ProjectingConn(self._pool)
+
+    class _ProjectingPool(_TreePool):
+        def acquire(self, *, timeout: float | None = None) -> _TreeCheckout:
+            if self.acquire_error is not None:
+                raise self.acquire_error
+            return _ProjectingCheckout(self)
+
+    pool = _ProjectingPool({_ROOT: _row(status="running", seq=1, metadata={"big": "x" * 1024})})
+    pool.active_descendants = [False]
+
+    def _root_finishes() -> None:
+        # Reconciliation row deliberately lacks metadata and parent_id keys.
+        pool.rows[_ROOT] = {
+            "status": "succeeded",
+            "progress_seq": 2,
+            "progress_state": {"step": 2},
+        }
+        return None
+
+    pubsub = _ScriptedPubSub([_root_finishes])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert json.loads(frames[1].data) == {"step": 2}
+    assert len(projected_rows) == 2
+    assert {"parent_id", "metadata"} <= projected_rows[0].keys()
+    assert set(projected_rows[1].keys()) == {"progress_state", "progress_seq", "status"}
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_ends_when_reconciliation_cannot_reach_postgres() -> None:
+    """A tick whose PostgreSQL read fails ends the stream without ``event: done``."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+
+    def _primary_goes_away() -> None:
+        pool.acquire_error = OSError("primary unreachable")
+        return None
+
+    pubsub = _ScriptedPubSub([_primary_goes_away])
+
+    with structlog.testing.capture_logs() as logs:
+        frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+    failures = [entry for entry in logs if entry.get("event") == "sse-tree-reconcile-unavailable"]
+    assert len(failures) == 1
+    assert failures[0]["error_type"] == "OSError"
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_bounds_unsubscribe_before_closing_the_pubsub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead broker cannot park cleanup in unsubscribe before the bounded close."""
+
+    class _BlockedUnsubscribePubSub(_ScriptedPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.unsubscribe_attempts: list[tuple[str, ...]] = []
+
+        async def unsubscribe(self, *channels: str) -> None:
+            self.unsubscribe_attempts.append(channels)
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pubsub = _BlockedUnsubscribePubSub()
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(0.5):
+            frames = await _frames(await _open_tree(_endpoint(pool, pubsub)))
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+    assert pubsub.unsubscribe_attempts == [(_root_topic(), _tree_topic())]
+    assert pubsub.closed is True
+    timeouts = [entry for entry in logs if entry.get("event") == "sse-redis-unsubscribe-timeout"]
+    assert len(timeouts) == 1
+
+
+# ── Gates and request-entry refusal ───────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_bounds_subscribe_before_reading_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged broker cannot pin admission before the snapshot or cleanup owns it."""
+
+    class _BlockedSubscribePubSub(_ScriptedPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.allow_subscribe = asyncio.Event()
+
+        async def subscribe(self, *channels: str) -> None:
+            self.subscribed.extend(channels)
+            await self.allow_subscribe.wait()
+
+    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pubsub = _BlockedSubscribePubSub()
+
+    try:
+        async with asyncio.timeout(0.5):
+            response = await _open_tree(_endpoint(pool, pubsub))
+    finally:
+        # Always release the double, including when admission lacks its own bound.
+        pubsub.allow_subscribe.set()
+
+    assert response.status_code == 503
+    assert response.body == b'{"error":"redis_not_configured"}'
+    assert response.headers["retry-after"] == "2"
+    assert pool.log == [], "a timed-out subscribe must not reach the snapshot read"
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_bounds_the_initial_snapshot_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged snapshot read returns 503 and hands back the subscription."""
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.snapshot_gate = asyncio.Event()
+    pubsub = _ScriptedPubSub([])
+
+    try:
+        async with asyncio.timeout(1.0):
+            with pytest.raises(HTTPException) as exc_info:
+                await _open_tree(_endpoint(pool, pubsub))
+    finally:
+        pool.snapshot_gate.set()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "postgres_unavailable"
+    assert exc_info.value.headers == {"Retry-After": "2"}
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_authorizes_before_the_no_redis_refusal() -> None:
+    """Tree mode never falls back to PG, and denial still precedes the Redis 503."""
+    pool = _TreePool({_ROOT: _row()})
+    allowed = False
+    authorized: list[UUID] = []
+
+    async def _authorize(request: Any, job_id: UUID) -> bool:
+        authorized.append(job_id)
+        return allowed
+
+    app = _app(pool, None, authorize_job=_authorize)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+    async with asgi_client(app) as client:
+        denied = await client.get(path)
+        assert denied.status_code == 403
+
+        allowed = True
+        unavailable = await client.get(path)
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"error": "redis_not_configured"}
+        assert unavailable.headers["retry-after"] == "2"
+
+    assert authorized == [_ROOT, _ROOT]
+    assert pool.log == []
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_rejects_a_resume_cursor_without_allocating_anything() -> None:
+    """``Last-Event-ID`` / ``last_event_id`` are HTTP 400 in tree mode; nothing is taken."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=4)})
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        for url, headers in (
+            (f"{path}?include_children=true", {"Last-Event-ID": "3"}),
+            (f"{path}?include_children=true&last_event_id=3", None),
+            (f"{path}?include_children=true&last_event_id=not-a-number", None),
+        ):
+            response = await client.get(url, headers=headers)
+            assert response.status_code == 400, response.text
+            assert "include_children" in response.json()["detail"]
+
+        assert redis.created == [], "a rejected cursor must not allocate a pubsub"
+        # The SSE slot was not consumed either: a normal stream still fits the cap.
+        single = await client.get(path)
+        assert single.status_code == 200, single.text
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_initial_liveness_outage_returns_503_and_releases_resources() -> None:
+    """An unanswerable connect-time liveness read is a clean 503, not an open stream."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.liveness_error = OSError("primary unreachable")
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        response = await client.get(path)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "postgres_unavailable"}
+        assert response.headers["retry-after"] == "2"
+
+        assert redis.created[0].unsubscribed == [_root_topic(), _tree_topic()]
+        assert redis.created[0].closed is True
+
+        pool.liveness_error = None
+        follow_up = await client.get(path)
+        assert follow_up.status_code == 200, follow_up.text
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_refuses_a_descendant_job_and_gives_back_its_subscription() -> None:
+    """Tree mode on a sub-job is HTTP 400 naming its root; the subscription is released."""
+    pool = _TreePool({_CHILD: _row(status="succeeded", metadata={"root_job_id": str(_ROOT)})})
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        response = await client.get(f"/jobs/api/job/{_CHILD}/progress/stream?include_children=true")
+        assert response.status_code == 400, response.text
+        assert str(_ROOT) in response.json()["detail"]
+
+    assert len(redis.created) == 1
+    assert redis.created[0].unsubscribed == [
+        progress_channel(_STREAM_SCHEMA, _CHILD),
+        progress_root_channel(_STREAM_SCHEMA, _CHILD),
+    ]
+    assert redis.created[0].closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"root_job_id": str(UUID("11111111-aaaa-1111-bbbb-111111111111")).upper()}],
+    ids=["no-marker", "non-canonical-marker"],
+)
+async def test_tree_stream_refuses_a_parent_linked_row_without_a_canonical_root_marker(
+    metadata: dict[str, Any],
+) -> None:
+    """A parent-linked legacy child has an unknowable root: HTTP 400 and clean release."""
+    pool = _TreePool({_CHILD: _row(status="running", parent_id=_ROOT, metadata=metadata)})
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        response = await client.get(f"/jobs/api/job/{_CHILD}/progress/stream?include_children=true")
+        assert response.status_code == 400, response.text
+        assert "root cannot be determined" in response.json()["detail"]
+
+        # Slot was released cleanly: another request still fits the cap of 1.
+        pool.rows[_ROOT] = _row(status="succeeded", seq=2, parent_id=None, metadata={})
+        follow_up = await client.get(f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true")
+        assert follow_up.status_code == 200, follow_up.text
+
+    assert redis.created[0].unsubscribed == [
+        progress_channel(_STREAM_SCHEMA, _CHILD),
+        progress_root_channel(_STREAM_SCHEMA, _CHILD),
+    ]
+    assert redis.created[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_allows_a_parentless_legacy_root_without_a_root_marker() -> None:
+    """A parentless legacy row (parent_id=None, no root marker) remains accepted as root."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2, parent_id=None, metadata={})})
+    pool.active_descendants = [False]
+    pubsub = _ScriptedPubSub([])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_ends_when_the_heartbeat_bounded_authorizer_revokes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-stream authorization revocation ends the tree stream without a frame."""
+    clock = _ManualClock(1000.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+    pool = _TreePool({_ROOT: _row(status="running", seq=0)})
+    authorizations: list[UUID] = []
+
+    async def _authorize(request: Any, job_id: UUID) -> bool:
+        authorizations.append(job_id)
+        return len(authorizations) == 1
+
+    def _revoke_then_publish() -> dict[str, Any]:
+        clock.advance(10.0)
+        return _published(job_id=_CHILD, seq=1, root_job_id=_ROOT)
+
+    pubsub = _ScriptedPubSub([_revoke_then_publish])
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub, authorize_job=_authorize)), limit=5
+    )
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert len(authorizations) == 2
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_ends_when_the_session_is_revoked_mid_stream() -> None:
+    """A session revoked after the stream opened ends it before the next frame."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=0)})
+    checks: list[str] = []
+
+    async def _verify(request: Any) -> bool:
+        checks.append("checked")
+        return len(checks) == 1
+
+    pubsub = _ScriptedPubSub([_published(job_id=_CHILD, seq=1, root_job_id=_ROOT)])
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub, session_verifier=_verify)), limit=5
+    )
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert len(checks) == 2
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_head_and_follow_up_release_both_channels_and_the_slot() -> None:
+    """HEAD short-circuits the body; the subscription and slot are still given back."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False, False]
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        head = await client.head(path)
+        assert head.status_code == 200
+        assert len(redis.created) == 1
+        assert redis.created[0].unsubscribed == [_root_topic(), _tree_topic()]
+        assert redis.created[0].closed is True
+
+        # A follow-up GET is admitted (the slot was returned, not leaked).
+        follow_up = await client.get(path)
+        assert follow_up.status_code == 200, follow_up.text
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_pre_first_chunk_abort_releases_both_channels_and_the_slot() -> None:
+    """A disconnect before the first chunk still hands back pubsub and the slot."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False, False]
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    request_delivered = False
+
+    async def _receive() -> dict[str, Any]:
+        # One request message, then a disconnect: the response's own disconnect
+        # watcher must not wait on a body that never arrives.
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def _send(message: dict[str, Any]) -> None:
+        raise OSError("client disconnected")
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/jobs/api/job/{_ROOT}/progress/stream",
+        "raw_path": f"/jobs/api/job/{_ROOT}/progress/stream".encode("ascii"),
+        "query_string": b"include_children=true",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+
+    async with settled_sse_shutdown_watcher():
+        with pytest.raises(OSError):
+            await app(scope, _receive, _send)
+
+    assert len(redis.created) == 1
+    assert redis.created[0].unsubscribed == [_root_topic(), _tree_topic()]
+    assert redis.created[0].closed is True
+
+    # The slot came back: a real stream is still admitted under the cap.
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        follow_up = await client.get(path)
+        assert follow_up.status_code == 200, follow_up.text
+
+
+class _ManualClock:
+    def __init__(self, now: float) -> None:
+        self._now = now
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds

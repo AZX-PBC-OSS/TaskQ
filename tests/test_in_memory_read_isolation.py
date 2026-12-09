@@ -31,6 +31,7 @@ from taskq.backend._protocol import (
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
 )
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.dlq import DeadLetterEntry, DeadLetterFilter
 from taskq.testing._runner import archive_terminal_jobs
 from taskq.testing.clock import FakeClock
@@ -140,6 +141,19 @@ async def test_queue_summary_result_is_immutable_and_isolated() -> None:
     again = await backend.queue_summary()
     assert again is not summary
     assert again.queues[0].pending == 1
+
+
+async def test_has_active_descendants_reads_stored_lineage_not_read_copies() -> None:
+    """The descendant read answers from storage: mutating the metadata of a
+    row a caller already read cannot make the tree look at rest."""
+    backend = _make_backend()
+    root_job_id = new_job_id()
+    row = await backend.enqueue(_args(metadata={ROOT_JOB_ID_METADATA_KEY: str(root_job_id)}))
+    assert await backend.has_active_descendants(root_job_id) is True
+
+    row.metadata.pop(ROOT_JOB_ID_METADATA_KEY)
+
+    assert await backend.has_active_descendants(root_job_id) is True
 
 
 async def test_list_jobs_rows_do_not_alias_storage() -> None:

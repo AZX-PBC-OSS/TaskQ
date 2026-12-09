@@ -63,6 +63,7 @@ __all__ = [
     "PG_MAX_IDENTIFIER_BYTES",
     "PROGRESS_CHANNEL_FMT",
     "PROGRESS_GLOBAL_CHANNEL_FMT",
+    "PROGRESS_ROOT_CHANNEL_FMT",
     "QUEUE_CONCURRENCY_PREFIX",
     "QUEUE_CONTROL_CHANNEL_FMT",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_ATTEMPTS",
@@ -71,6 +72,7 @@ __all__ = [
     "RECLAIM_OUTBOX_RETENTION_MULTIPLIER",
     "RELEASE_EXIT_TAIL_SLACK_SECS",
     "RESERVATION_RETRY_HINT_MARGIN",
+    "ROOT_JOB_ID_METADATA_KEY",
     "SMALLINT_MAX",
     "SMALLINT_MIN",
     "TERMINAL_WRITE_BUDGET_SECS",
@@ -92,6 +94,7 @@ __all__ = [
     "events_channel",
     "progress_channel",
     "progress_global_channel",
+    "progress_root_channel",
     "queue_control_channel",
     "quote_ident",
     "require_schema",
@@ -1150,6 +1153,16 @@ PROGRESS_CHANNEL_FMT: Final[str] = "taskq:{schema_tag}:progress:{job_id}"
 PROGRESS_GLOBAL_CHANNEL_FMT: Final[str] = "taskq:{schema_tag}:progress"
 """Format template for the schema-wide progress fanout channel."""
 
+PROGRESS_ROOT_CHANNEL_FMT: Final[str] = "taskq:{schema_tag}:tree:{root_job_id}"
+"""Format template for the per-root-tree progress channel.
+
+A fan-out tree's descendants publish here beside their own per-job channel
+(``taskq:{schema_tag}:progress:{job_id}``), so one subscriber watching the
+root receives the whole tree's events without subscribing to an unbounded
+set of child channels. At 58 bytes with the widest (36-character) UUID it
+is inside :data:`PG_MAX_IDENTIFIER_BYTES`, and :func:`check_channels_fit`
+holds that for every schema."""
+
 CRON_COMMIT_GATE_CHANNEL_FMT: Final[str] = "taskq_cron_commit_{schema_tag}"
 """Format template for the cron tick's self-addressed commit-gate channel
 (see ``taskq.worker.cron_loop``). Schema-tagged like every other channel:
@@ -1324,6 +1337,18 @@ WF_CANCEL_PRINCIPAL_KEY: Final[str] = "principal"
 and redacted through ``taskq.audit.principal_subject`` before it is
 stored)."""
 
+ROOT_JOB_ID_METADATA_KEY: Final[str] = "root_job_id"
+"""The ``jobs.metadata`` key carrying the root ancestor of a fan-out tree.
+
+The enqueue boundary strips any caller-supplied value
+(:func:`taskq.client._args.build_enqueue_args`) and stamps its own from the
+enqueuing job's ambient root context, so the value is the library's word
+and not the caller's. A row carrying ``parent_id`` without a canonically
+rendered UUID marker predates the stamp;
+:func:`taskq.client._enqueuer.resolve_job_lineage` refuses to guess its root
+from ``parent_id`` rather than fabricate one.
+"""
+
 QUEUE_CONCURRENCY_PREFIX: Final[str] = "taskq:global:queue:"
 """Reserved namespace for fleet-wide per-queue concurrency cap reservations.
 
@@ -1486,6 +1511,25 @@ def progress_channel(schema: str, job_id: UUID | str) -> str:
     )
 
 
+def progress_root_channel(schema: str, root_job_id: UUID | str) -> str:
+    """Return the per-root-tree progress channel for *schema* and *root_job_id*.
+
+    Every descendant of the root publishes its progress and state-change
+    events here beside its own per-job channel, so a subscriber watching the
+    root's tree needs one subscription and each event costs O(1) publishes.
+    The root id is opaque text in the channel exactly as
+    :func:`progress_channel` treats a job id.
+
+    Raises :class:`ValueError` on invalid schema identifier.
+    """
+    return _bounded_channel(
+        PROGRESS_ROOT_CHANNEL_FMT.format(
+            schema_tag=schema_channel_tag(schema), root_job_id=root_job_id
+        ),
+        schema=schema,
+    )
+
+
 def progress_global_channel(schema: str) -> str:
     """Return the schema-wide progress fanout channel name for *schema*.
 
@@ -1550,6 +1594,7 @@ def check_channels_fit(schema: str) -> None:
     events_channel(schema)
     worker_channel(schema, _WIDEST_UUID_TEXT)
     progress_channel(schema, _WIDEST_UUID_TEXT)
+    progress_root_channel(schema, _WIDEST_UUID_TEXT)
     progress_global_channel(schema)
     cron_commit_gate_channel(schema)
     leader_wake_channel(schema)

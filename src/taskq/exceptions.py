@@ -54,6 +54,7 @@ __all__ = [
     "PayloadValidationError",
     "PgCapabilityProbeError",
     "ProgressTooLarge",
+    "ProgressTreeTooLargeError",
     "RateLimitCostError",
     "RateLimitCostExceededError",
     "RateLimitDependencyUnavailable",
@@ -811,6 +812,35 @@ class ProgressTooLarge(TaskQError):
         self.limit = limit
         self.actual = actual
         super().__init__(f"Progress data payload {actual}B exceeds limit {limit}B")
+
+
+class ProgressTreeTooLargeError(TaskQError):
+    """A root-tree progress stream tracked more distinct jobs than its bound.
+
+    A tree stream keeps one ``(last_seq, last_status)`` entry per distinct job
+    it delivers, because that entry is what suppresses a job's duplicate
+    events; the 4096-job bound is what keeps that state finite. Past the bound
+    the stream fails closed and raises this error rather than evicting an
+    earlier job id: evicting forgets that job's last event, so its next event
+    would be delivered as new and the dedup bound would be defeated. Split the
+    work across narrower trees instead.
+
+    ``root_job_id`` names the tree, ``limit`` the bound that was reached, and
+    ``tracked`` how many distinct jobs the stream was already tracking. The
+    stream's Redis subscription and PostgreSQL reads are released on the way
+    out, so the caller can open another stream immediately.
+    """
+
+    def __init__(self, root_job_id: UUID, *, limit: int, tracked: int) -> None:
+        self.root_job_id = root_job_id
+        self.limit = limit
+        self.tracked = tracked
+        super().__init__(
+            f"progress stream for root job {root_job_id} is tracking {tracked} distinct "
+            f"jobs, at the {limit}-job tree bound. The stream fails closed rather than "
+            f"silently dropping earlier job ids; stream narrower roots, or read "
+            f"descendant rows directly."
+        )
 
 
 class ScopeViolation(TaskQError):

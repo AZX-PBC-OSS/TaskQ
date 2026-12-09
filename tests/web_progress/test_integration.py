@@ -29,6 +29,7 @@ Pattern notes
 
 import asyncio
 import gc
+import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -46,12 +47,13 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException
 
 from taskq._ids import new_base62, new_job_id, new_uuid
-from taskq.constants import progress_channel
+from taskq.constants import progress_channel, progress_root_channel
 from taskq.migrate import apply_pending
 from taskq.progress._events import ProgressEvent
+from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.web.progress import create_router
-from tests._sse_asgi import settle_sse_library_watcher
+from tests._sse_asgi import parse_sse_frames, settle_sse_library_watcher
 
 pytestmark = [pytest.mark.fastapi]
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
@@ -143,27 +145,30 @@ async def _seed_running_job(
     progress_seq: int = 0,
     progress_state: dict[str, Any] | None = None,
     status: str = "running",
+    metadata: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     job_id = new_job_id()
     expires_at = datetime.now(UTC) + timedelta(seconds=300)
     ps = progress_state if progress_state is not None else {}
+    md = metadata if metadata is not None else {}
     async with pool.acquire() as conn:
         await conn.execute(
             f"""INSERT INTO {SCHEMA_LABEL}.jobs (
-                id, actor, queue, payload, max_attempts, retry_kind,
+                id, actor, queue, payload, metadata, max_attempts, retry_kind,
                 status, priority, attempt, scheduled_at, schedule_to_close,
                 locked_by_worker, lock_expires_at, started_at, last_heartbeat_at,
                 progress_state, progress_seq
             ) VALUES (
-                $1, $2, $3, $4::jsonb, $5, $6,
-                $7, 0, 1, now(), now() + interval '300 seconds',
-                $8, $9, now(), now(),
-                $10::jsonb, $11
+                $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7,
+                $8, 0, 1, now(), now() + interval '300 seconds',
+                $9, $10, now(), now(),
+                $11::jsonb, $12
             )""",
             job_id,
             "test_actor",
             "default",
             "{}",
+            _json_dumps(md),
             3,
             "transient",
             status,
@@ -188,11 +193,13 @@ def _progress_event(
     terminal: bool = False,
     status: str = "running",
     step: int | None = None,
+    root_job_id: uuid.UUID | None = None,
 ) -> ProgressEvent:
     return ProgressEvent(
         v=1,
         kind="state_change" if terminal else "progress",
         job_id=job_id,
+        root_job_id=root_job_id,
         actor="test_actor",
         ts=datetime.now(UTC),
         seq=seq,
@@ -363,26 +370,6 @@ async def _collect_sse_lines(
     return lines
 
 
-def _parse_sse_frames(lines: list[str]) -> list[dict[str, str]]:
-    frames: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in lines:
-        if line == "":
-            if current:
-                frames.append(current)
-                current = {}
-        elif line.startswith(": "):
-            current["comment"] = line[2:]
-        elif ":" in line:
-            key, _, value = line.partition(":")
-            current[key.strip()] = value.strip()
-        else:
-            pass
-    if current:
-        frames.append(current)
-    return frames
-
-
 async def _get_json(app: FastAPI, path: str) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -431,7 +418,7 @@ async def test_full_round_trip(pool: asyncpg.Pool, redis_client: aioredis.Redis)
             overall_timeout=15.0,
         )
 
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "5" and f.get("event") == "progress"]
     assert len(catch_up) == 1, (
@@ -483,7 +470,7 @@ async def test_reconnect_replay_via_header(
         headers={"Last-Event-ID": "5"},
         overall_timeout=10.0,
     )
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "6"]
     assert len(catch_up) == 1, (
@@ -560,7 +547,7 @@ async def test_terminal_stream_closes(pool: asyncpg.Pool, redis_client: aioredis
             overall_timeout=15.0,
         )
 
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     event_types = [f.get("event") for f in frames]
     assert "terminal" in event_types, f"Expected terminal event, got: {event_types}"
@@ -569,6 +556,144 @@ async def test_terminal_stream_closes(pool: asyncpg.Pool, redis_client: aioredis
     done_idx = event_types.index("done")
     remaining = event_types[done_idx + 1 :]
     assert remaining == [], f"No events after done, got: {remaining}"
+
+
+# ── Root-tree streaming against real PostgreSQL and Redis ──────────
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_stays_open_until_real_descendants_finish(
+    pool: asyncpg.Pool, redis_client: aioredis.Redis
+) -> None:
+    """A real root row plus a live descendant keeps the tree stream open.
+
+    The root finishes first; the stream must wait for the descendant's own
+    terminal transition, which the authoritative ``has_active_descendants``
+    read sees go to rest before ``event: done``.
+    """
+    root_id = await _seed_running_job(pool, progress_seq=1, progress_state={"step": 1})
+    child_id = await _seed_running_job(
+        pool,
+        progress_seq=1,
+        progress_state={"step": 1},
+        metadata={"root_job_id": str(root_id)},
+    )
+    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=1))
+    root_channel = progress_channel(SCHEMA_LABEL, root_id)
+    tree_channel = progress_root_channel(SCHEMA_LABEL, root_id)
+    response_started = asyncio.Event()
+    root_terminal_seen = asyncio.Event()
+    disconnect = asyncio.Event()
+    request_delivered = False
+    messages: list[dict[str, Any]] = []
+    baseline = frozenset(asyncio.all_tasks())
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: dict[str, Any]) -> None:
+        messages.append(message)
+        if message["type"] == "http.response.start":
+            response_started.set()
+        elif message["type"] == "http.response.body":
+            body = message.get("body", b"")
+            if b"event: terminal" in body and str(root_id).encode() in body:
+                root_terminal_seen.set()
+
+    async def _publish() -> None:
+        # Response headers follow subscription and the opening snapshot, so
+        # every publish below has a live subscriber without a sleep.
+        await wait_for(response_started, description="tree response started")
+        await redis_client.publish(
+            tree_channel,
+            _progress_event(job_id=child_id, seq=2, step=2, root_job_id=root_id).model_dump_json(
+                exclude_none=True
+            ),
+        )
+        await _update_progress(pool, root_id, progress_seq=2, status="succeeded")
+        await redis_client.publish(
+            root_channel,
+            _progress_event(job_id=root_id, seq=2, terminal=True).model_dump_json(
+                exclude_none=True
+            ),
+        )
+        # The client has observed the root terminal frame while this child is
+        # still running; only now may the descendant finish.
+        await wait_for(
+            root_terminal_seen,
+            description="root terminal frame observed with a live descendant",
+        )
+        await _update_progress(pool, child_id, progress_seq=3, status="succeeded")
+        await redis_client.publish(
+            tree_channel,
+            _progress_event(
+                job_id=child_id, seq=3, terminal=True, root_job_id=root_id
+            ).model_dump_json(exclude_none=True),
+        )
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/jobs/api/job/{root_id}/progress/stream",
+        "raw_path": f"/jobs/api/job/{root_id}/progress/stream".encode(),
+        "query_string": b"include_children=true",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+    try:
+        async with asyncio.timeout(15.0), asyncio.TaskGroup() as tg:
+            tg.create_task(_publish())
+            await app(scope, _receive, _send)
+    finally:
+        disconnect.set()
+        await _reap_stream_teardown_tasks(baseline)
+
+    status = next(
+        message["status"] for message in messages if message["type"] == "http.response.start"
+    )
+    assert status == 200
+    body = b"".join(
+        message.get("body", b"") for message in messages if message["type"] == "http.response.body"
+    )
+    frames = parse_sse_frames(body.decode().splitlines())
+    data_frames = [frame for frame in frames if "event" in frame]
+    assert [frame.get("id") for frame in data_frames] == [None] * len(data_frames)
+    event_types = [frame["event"] for frame in data_frames]
+    assert event_types[-1] == "done", f"stream must close with done, got: {event_types}"
+    child_terminals = [
+        frame
+        for frame in data_frames
+        if frame["event"] == "terminal" and json.loads(frame["data"]).get("job_id") == str(child_id)
+    ]
+    assert len(child_terminals) == 1, f"descendant terminal not delivered: {data_frames}"
+    assert event_types.index("done") > event_types.index("terminal")
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_refuses_a_real_descendant_row(
+    pool: asyncpg.Pool, redis_client: aioredis.Redis
+) -> None:
+    """A real row stamped with ``metadata.root_job_id`` is refused, naming its root."""
+    root_id = await _seed_running_job(pool)
+    child_id = await _seed_running_job(pool, metadata={"root_job_id": str(root_id)})
+    app = _make_app(pool, redis_client)
+
+    response = await _get_json(
+        app, f"/jobs/api/job/{child_id}/progress/stream?include_children=true"
+    )
+
+    assert response.status_code == 400, response.text
+    assert str(root_id) in response.json()["detail"]
 
 
 # ── 404 on unknown job_id ───────────────────────────────────────────
@@ -691,7 +816,7 @@ async def test_in_domain_last_event_id_query_param_catches_up(
         f"/jobs/api/job/{job_id}/progress/stream?last_event_id=1",
         overall_timeout=10.0,
     )
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "3"]
     assert len(catch_up) == 1, (

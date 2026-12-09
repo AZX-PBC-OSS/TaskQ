@@ -2,19 +2,30 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
+import structlog
+import structlog.testing
+from pydantic import BaseModel
 
-from taskq.constants import progress_channel, progress_global_channel
-from taskq.progress._buffer import _ProgressBuffer
+from taskq._ids import new_uuid
+from taskq.backend._protocol import ConnLike, JobRow
+from taskq.constants import progress_channel, progress_global_channel, progress_root_channel
+from taskq.context import JobContext
+from taskq.progress._buffer import _PendingPublish, _ProgressBuffer
 from taskq.progress._publish import (
-    _publish_event,
+    _publish_event_channels,
     _publish_progress_event,
+    _publish_progress_event_coalesced,
     _publish_state_change_event,
 )
+from taskq.retry import ActorConfigLike
+from taskq.testing.in_memory import PassthroughPayload
 from taskq.testing.otel import counter_data_points, counter_value, setup_meter
 from tests._progress_context import make_progress_context
 
@@ -63,9 +74,9 @@ class _RecordingPipeline:
 class _RecordingRedisClient:
     """Client double separating pipelined publishes from direct ones.
 
-    ``pipelines`` / ``pipeline_kwargs`` record what the dual-channel path
+    ``pipelines`` / ``pipeline_kwargs`` record what the multi-channel path
     built; ``direct_publishes`` records single ``client.publish`` round
-    trips - the sequential shape the dual-channel path must not use.
+    trips - the sequential shape the multi-channel path must not use.
     ``execute_error`` wires a failing round trip for failure-path tests.
     """
 
@@ -363,14 +374,13 @@ async def test_publish_failure_increments_otel_counter_with_labels(
 
     redis_client = _make_redis_mock(raise_on_publish=ConnectionError("redis down"))
 
-    await _publish_event(
+    await _publish_event_channels(
         redis_client,
-        progress_channel(_SCHEMA_LABEL, _JOB_ID),
+        [("per_job", progress_channel(_SCHEMA_LABEL, _JOB_ID))],
         '{"v": 1}',
         job_id=_JOB_ID,
         actor="my_actor",
         seq=1,
-        channel_label="per_job",
     )
 
     assert counter_value(reader, "taskq.progress.publish_failures") == 1
@@ -432,6 +442,8 @@ async def test_publish_progress_event_global_channel_when_enabled() -> None:
         s,
         actor="my_actor",
         job_id=_JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=None,
         percent=None,
         detail=None,
@@ -446,7 +458,7 @@ async def test_publish_progress_event_global_channel_when_enabled() -> None:
         "both channel publishes must go out in one execute round trip"
     )
     assert client.direct_publishes == [], (
-        "the dual-channel path must not issue sequential direct publishes"
+        "the multi-channel path must not issue sequential direct publishes"
     )
     channels = {channel for channel, _payload in client.pipelines[0].queued}
     expected = {progress_channel(_SCHEMA_LABEL, _JOB_ID), progress_global_channel(_SCHEMA_LABEL)}
@@ -485,6 +497,8 @@ async def test_publish_dual_channel_delivers_to_both_subscribers() -> None:
         s,
         actor="my_actor",
         job_id=_JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=None,
         percent=None,
         detail=None,
@@ -544,6 +558,8 @@ async def test_publish_dual_channel_pipeline_failure_counts_both_channels(
         s,
         actor="my_actor",
         job_id=_JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=None,
         percent=None,
         detail=None,
@@ -572,6 +588,8 @@ async def test_state_change_event_dual_channel_single_pipeline_round_trip() -> N
         _JOB_ID,
         "my_actor",
         buffers,
+        parent_id=None,
+        root_job_id=None,
         status="running",
         terminal=False,
     )
@@ -608,6 +626,8 @@ async def test_publish_progress_event_no_global_when_disabled() -> None:
         s,
         actor="my_actor",
         job_id=_JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=None,
         percent=None,
         detail=None,
@@ -638,6 +658,8 @@ async def test_terminal_transition_publishes_terminal_state_change() -> None:
         _JOB_ID,
         "my_actor",
         buffers,
+        parent_id=None,
+        root_job_id=None,
         status="succeeded",
         terminal=True,
     )
@@ -664,6 +686,8 @@ async def test_state_change_event_running_is_not_terminal() -> None:
         _JOB_ID,
         "my_actor",
         buffers,
+        parent_id=None,
+        root_job_id=None,
         status="running",
         terminal=False,
     )
@@ -701,6 +725,8 @@ async def test_state_change_event_for_all_mark_methods(status: str, terminal: bo
         _JOB_ID,
         "my_actor",
         buffers,
+        parent_id=None,
+        root_job_id=None,
         status=status,
         terminal=terminal,
     )
@@ -838,6 +864,8 @@ async def test_cancel_discards_buffer_no_flush_terminal_state_change() -> None:
         job_id,
         "test_actor",
         None,
+        parent_id=None,
+        root_job_id=None,
         status="cancelled",
         terminal=True,
         _override_seq=override_seq,
@@ -876,6 +904,8 @@ async def test_state_change_publish_failure_does_not_fail_job(
         _JOB_ID,
         "my_actor",
         buffers,
+        parent_id=None,
+        root_job_id=None,
         status="running",
         terminal=False,
     )
@@ -915,6 +945,8 @@ async def test_publish_progress_event_construction_error_is_fire_and_forget(
         settings,
         "test_actor",
         _JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=1,
         percent=50.0,
         detail=None,
@@ -929,7 +961,7 @@ async def test_publish_progress_event_construction_error_is_fire_and_forget(
 
 
 async def test_cancel_clean_buffer_consumes_one_past_base_seq() -> None:
-    """Regression for findings-3 Critical: when the buffer is clean (post-flush,
+    """When the buffer is clean (post-flush,
     base_seq=5, pending_seq_delta=0), the cancel path must read the head from
     base_seq (5), not 0, and the state-change write CONSUMES the next seq
     (6): the cancel event must strictly follow the progress event at 5, so a
@@ -1008,6 +1040,8 @@ async def test_cancel_clean_buffer_consumes_one_past_base_seq() -> None:
         job_id,
         "test_actor",
         None,
+        parent_id=None,
+        root_job_id=None,
         status="cancelled",
         terminal=True,
         _override_seq=cancel_seq,
@@ -1051,6 +1085,8 @@ async def test_progress_publish_failure_warning_carries_job_fields() -> None:
             s,
             actor="my_actor",
             job_id=_JOB_ID,
+            parent_id=None,
+            root_job_id=None,
             step=1,
             percent=None,
             detail=None,
@@ -1088,6 +1124,8 @@ async def test_state_change_publish_failure_warning_carries_job_fields() -> None
             _JOB_ID,
             "my_actor",
             {_JOB_ID: buf},
+            parent_id=None,
+            root_job_id=None,
             status="succeeded",
             terminal=True,
         )
@@ -1132,6 +1170,8 @@ async def test_successful_publish_binds_no_logger(monkeypatch: pytest.MonkeyPatc
         s,
         actor="my_actor",
         job_id=_JOB_ID,
+        parent_id=None,
+        root_job_id=None,
         step=1,
         percent=None,
         detail=None,
@@ -1144,8 +1184,613 @@ async def test_successful_publish_binds_no_logger(monkeypatch: pytest.MonkeyPatc
         _JOB_ID,
         "my_actor",
         {_JOB_ID: _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)},
+        parent_id=None,
+        root_job_id=None,
         status="succeeded",
         terminal=True,
     )
 
     assert binds == []
+
+
+# ── root-tree fan-out: a descendant also reaches its root's channel ─────
+
+_PARENT_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000002")
+_ROOT_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000003")
+
+
+def _queued_channels(client: _RecordingRedisClient) -> list[list[str]]:
+    """The channels of each pipelined round trip, in execute order."""
+    return [[channel for channel, _payload in pipe.queued] for pipe in client.pipelines]
+
+
+async def test_descendant_progress_event_reaches_the_root_tree_channel() -> None:
+    """A descendant job's progress event fans out to its own channel and its
+    root's tree channel in ONE pipelined round trip, carrying both lineage
+    ids: a subscriber watching the root needs one subscription, and the
+    publisher pays one shared round trip rather than one per channel."""
+    client = _RecordingRedisClient()
+    _rc, settings, _buffers = _make_publish_args(publish_global=False)
+
+    await _publish_progress_event(
+        client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the pipeline surface is exercised.
+        settings,
+        actor="child_actor",
+        job_id=_JOB_ID,
+        parent_id=_PARENT_ID,
+        root_job_id=_ROOT_ID,
+        step=1,
+        percent=None,
+        detail=None,
+        data=None,
+        seq=1,
+    )
+
+    assert _queued_channels(client) == [
+        [progress_channel(_SCHEMA_LABEL, _JOB_ID), progress_root_channel(_SCHEMA_LABEL, _ROOT_ID)]
+    ]
+    assert client.pipelines[0].execute_count == 1
+    assert client.direct_publishes == [], (
+        "a two-channel publish must share one pipelined round trip, never "
+        "one awaited publish per channel"
+    )
+    payloads = {payload for _channel, payload in client.pipelines[0].queued}
+    assert len(payloads) == 1, "both channels must carry the identical event payload"
+    parsed = json.loads(next(iter(payloads)))
+    assert parsed["parent_id"] == str(_PARENT_ID)
+    assert parsed["root_job_id"] == str(_ROOT_ID)
+
+
+async def test_descendant_event_with_global_enabled_uses_one_round_trip() -> None:
+    """Tree channel plus the optional schema-wide channel still leave in one
+    execute: the fan-out is bounded by the channel vocabulary, not by how
+    many channels happen to apply."""
+    client = _RecordingRedisClient()
+    _rc, settings, _buffers = _make_publish_args(publish_global=True)
+
+    await _publish_progress_event(
+        client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the pipeline surface is exercised.
+        settings,
+        actor="child_actor",
+        job_id=_JOB_ID,
+        parent_id=_PARENT_ID,
+        root_job_id=_ROOT_ID,
+        step=None,
+        percent=10.0,
+        detail=None,
+        data=None,
+        seq=2,
+    )
+
+    assert len(client.pipelines) == 1
+    assert client.pipelines[0].execute_count == 1
+    assert client.pipeline_kwargs == [{"transaction": False}]
+    assert set(_queued_channels(client)[0]) == {
+        progress_channel(_SCHEMA_LABEL, _JOB_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_global_channel(_SCHEMA_LABEL),
+    }
+
+
+async def test_coalesced_descendant_publish_keeps_lineage_on_the_latched_event() -> None:
+    """The event drained from the coalescing latch carries the same lineage
+    and tree destination as the publish that was already in flight."""
+    client = _RecordingRedisClient()
+    _rc, settings, _buffers = _make_publish_args(publish_global=False)
+    buffer = _ProgressBuffer(job_id=_JOB_ID, base_seq=0, attempt=1)
+    buffer.pending_publish = _PendingPublish(
+        step=2,
+        percent=100.0,
+        detail=None,
+        data=None,
+        seq=2,
+    )
+
+    await _publish_progress_event_coalesced(
+        client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the pipeline surface is exercised.
+        settings,
+        "child_actor",
+        _JOB_ID,
+        buffer,
+        parent_id=_PARENT_ID,
+        root_job_id=_ROOT_ID,
+        step=1,
+        percent=50.0,
+        detail=None,
+        data=None,
+        seq=1,
+    )
+
+    assert len(client.pipelines) == 2
+    assert buffer.pending_publish is None
+    assert buffer.publish_in_flight is False
+    for pipe in client.pipelines:
+        assert [channel for channel, _payload in pipe.queued] == [
+            progress_channel(_SCHEMA_LABEL, _JOB_ID),
+            progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+        ]
+        for _channel, payload in pipe.queued:
+            event = json.loads(payload)
+            assert event["parent_id"] == str(_PARENT_ID)
+            assert event["root_job_id"] == str(_ROOT_ID)
+    final_event = json.loads(client.pipelines[-1].queued[0][1])
+    assert final_event["seq"] == 2
+    assert final_event["step"] == 2
+
+
+async def test_a_root_job_never_publishes_to_its_own_tree_channel() -> None:
+    """The root is not a descendant of itself: its own events stay on the
+    per-job channel, so the tree channel carries exactly the descendants a
+    tree subscriber is waiting for."""
+    client = _RecordingRedisClient()
+    _rc, settings, _buffers = _make_publish_args(publish_global=False)
+
+    await _publish_state_change_event(
+        client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the pipeline surface is exercised.
+        settings,
+        _JOB_ID,
+        "root_actor",
+        {},
+        parent_id=None,
+        root_job_id=_JOB_ID,
+        status="running",
+        terminal=False,
+    )
+
+    assert client.pipelines == []
+    assert [channel for channel, _payload in client.direct_publishes] == [
+        progress_channel(_SCHEMA_LABEL, _JOB_ID)
+    ]
+
+
+async def test_legacy_child_publishes_parent_id_without_a_tree_channel() -> None:
+    """A child whose root cannot be proven carries its immediate parent on
+    the wire and publishes only to its own channel: guessing a root from
+    ``parent_id`` would publish into a tree it may not belong to."""
+    client = _RecordingRedisClient()
+    _rc, settings, _buffers = _make_publish_args(publish_global=False)
+
+    await _publish_state_change_event(
+        client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the pipeline surface is exercised.
+        settings,
+        _JOB_ID,
+        "legacy_actor",
+        {},
+        parent_id=_PARENT_ID,
+        root_job_id=None,
+        status="succeeded",
+        terminal=True,
+    )
+
+    assert [channel for channel, _payload in client.direct_publishes] == [
+        progress_channel(_SCHEMA_LABEL, _JOB_ID)
+    ]
+    payload = json.loads(client.direct_publishes[0][1])
+    assert payload["parent_id"] == str(_PARENT_ID)
+    assert "root_job_id" not in payload
+
+
+@pytest.mark.usefixtures("_fresh_publish_failure_window")
+async def test_pipelined_failure_counts_every_covered_channel_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One failed three-channel execute increments the counter once per
+    covered channel under the bounded label vocabulary (never a root id) and
+    emits a single window-gated WARNING naming all three channels."""
+    import taskq.obs._otel as otel_mod
+
+    reader = setup_meter(monkeypatch)
+    new_counter = otel_mod.get_meter().create_counter("taskq.progress.publish_failures")
+    monkeypatch.setattr(otel_mod, "_progress_publish_failures", new_counter)
+    otel_mod.set_otel_enabled(True)
+
+    client = _RecordingRedisClient()
+    client.execute_error = ConnectionError("redis down")
+    _rc, settings, _buffers = _make_publish_args(publish_global=True)
+
+    with structlog.testing.capture_logs() as captured:
+        await _publish_progress_event(
+            client,  # type: ignore[arg-type]  # Why: pipeline-shape double standing in for redis.asyncio.Redis; only the failure path is exercised.
+            settings,
+            actor="child_actor",
+            job_id=_JOB_ID,
+            parent_id=_PARENT_ID,
+            root_job_id=_ROOT_ID,
+            step=None,
+            percent=None,
+            detail=None,
+            data=None,
+            seq=1,
+        )
+
+    assert counter_value(reader, "taskq.progress.publish_failures") == 3
+    points = counter_data_points(reader, "taskq.progress.publish_failures")
+    labels = {str(point.attributes.get("channel")) for point in points if point.attributes}
+    assert labels == {"per_job", "root", "global"}
+
+    warnings = [entry for entry in captured if entry["event"] == "progress-publish-failure"]
+    assert len(warnings) == 1
+    assert warnings[0]["log_level"] == "warning"
+    assert warnings[0]["channels"] == [
+        progress_channel(_SCHEMA_LABEL, _JOB_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_global_channel(_SCHEMA_LABEL),
+    ]
+
+
+async def test_descendant_event_reaches_a_real_tree_subscriber() -> None:
+    """Behavioural delivery pin on a real Redis protocol implementation: a
+    subscriber watching the root's tree channel receives the descendant's
+    event with its lineage intact."""
+    fakeredis_mod = pytest.importorskip("fakeredis")
+    fakeredis_aio = pytest.importorskip("fakeredis.aioredis")
+    server = fakeredis_mod.FakeServer()
+    publisher = fakeredis_aio.FakeRedis(server=server)
+    subscriber = fakeredis_aio.FakeRedis(server=server)
+    tree_channel = progress_root_channel(_SCHEMA_LABEL, _ROOT_ID)
+
+    pubsub = subscriber.pubsub()
+    await pubsub.subscribe(tree_channel)
+
+    try:
+        _rc, settings, _buffers = _make_publish_args(publish_global=False)
+        await _publish_progress_event(
+            publisher,  # type: ignore[arg-type]  # Why: fakeredis satisfies the redis.asyncio.Redis runtime surface; the publish/pipeline seam is what is under test.
+            settings,
+            actor="child_actor",
+            job_id=_JOB_ID,
+            parent_id=_PARENT_ID,
+            root_job_id=_ROOT_ID,
+            step=3,
+            percent=None,
+            detail=None,
+            data=None,
+            seq=4,
+        )
+
+        received: list[bytes] = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while not received and loop.time() < deadline:
+            message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.05)
+            if message is not None and message.get("type") == "message":
+                received.append(message["data"])
+    finally:
+        await pubsub.aclose()
+        await publisher.aclose()
+        await subscriber.aclose()
+
+    assert received, f"no event arrived on the root-tree channel {tree_channel!r}"
+    parsed = json.loads(received[0])
+    assert parsed["job_id"] == str(_JOB_ID)
+    assert parsed["root_job_id"] == str(_ROOT_ID)
+    assert parsed["step"] == 3
+
+
+# ── worker wiring: the real consumer threads the row's lineage ──────────
+
+
+class _ConsumerHarness:
+    """One claimed job driven through ``consume_one_job`` with Redis wired."""
+
+    def __init__(
+        self,
+        *,
+        parent_id: UUID | None,
+        root_job_id: UUID | None,
+    ) -> None:
+        from taskq.constants import ROOT_JOB_ID_METADATA_KEY
+        from taskq.testing.jobs import make_job_row
+        from tests._dispatch_admission import FakeWorkerDeps
+
+        metadata = {ROOT_JOB_ID_METADATA_KEY: str(root_job_id)} if root_job_id is not None else {}
+        self.job = replace(make_job_row(payload={}), parent_id=parent_id, metadata=metadata)
+        self.redis_client = _RecordingRedisClient()
+        self.deps = FakeWorkerDeps(
+            settings_overrides={
+                "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
+                "TASKQ_PROGRESS_PUBLISH_GLOBAL": "false",
+            }
+        )
+        self.deps.redis_client = self.redis_client
+
+    async def run(
+        self,
+        actor: Callable[[JobRow, JobContext[BaseModel]], Awaitable[object]],
+        *,
+        actor_config: ActorConfigLike | None = None,
+        transaction_conn: ConnLike | None = None,
+    ) -> str:
+        from taskq.testing.actor import FakeBackend, as_backend, default_actor_config
+        from taskq.testing.clock import FakeClock
+        from taskq.worker._consumer import consume_one_job
+
+        outcome = await consume_one_job(
+            as_backend(FakeBackend()),
+            self.job,
+            self.job.locked_by_worker or new_uuid(),
+            deps=self.deps,  # type: ignore[arg-type]  # Why: FakeWorkerDeps carries the WorkerDeps fields the consumer reads.
+            run_actor=actor,
+            actor_config=actor_config if actor_config is not None else default_actor_config(),
+            payload_type=PassthroughPayload,
+            clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+            transaction_conn=transaction_conn,
+            active_jobs=self.deps.active_jobs,
+        )
+        if self.deps.pending_publish_tasks:
+            await asyncio.gather(*self.deps.pending_publish_tasks)
+        return outcome
+
+    def published(self) -> list[tuple[str, dict[str, object]]]:
+        pairs = list(self.redis_client.direct_publishes)
+        for pipe in self.redis_client.pipelines:
+            pairs.extend(pipe.queued)
+        return [(channel, json.loads(payload)) for channel, payload in pairs]
+
+
+async def test_consumer_threads_descendant_lineage_through_running_progress_and_success() -> None:
+    """The real consumer path is wired at both ends: a descendant's running
+    transition, its actor's ``ctx.progress()`` calls, and its terminal
+    transition all carry ``parent_id`` / ``root_job_id`` and reach the root
+    tree channel."""
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1, percent=50.0)
+        return {"ok": True}
+
+    outcome = await harness.run(actor)
+
+    assert outcome == "succeeded"
+    published = harness.published()
+    kinds = {(event["kind"], event["status"]) for _channel, event in published}
+    assert ("state_change", "running") in kinds
+    assert ("progress", "running") in kinds
+    assert ("state_change", "succeeded") in kinds
+    for channel, event in published:
+        assert event["parent_id"] == str(_PARENT_ID), channel
+        assert event["root_job_id"] == str(_ROOT_ID), channel
+    assert {channel for channel, _event in published} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }, "every event must reach both the job's own channel and its root's tree channel"
+
+
+async def test_consumer_threads_lineage_through_a_retry_release() -> None:
+    """The retry/requeue publish site carries the lineage too: a snoozed
+    descendant's state-change event reaches the tree channel."""
+    from taskq.exceptions import Snooze
+
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        raise Snooze(timedelta(seconds=5))
+
+    await harness.run(actor)
+
+    released = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] != "running"
+    ]
+    assert released, "the retry release published no state change"
+    assert {event["status"] for _channel, event in released} == {"scheduled"}, (
+        "the requeue event must carry the status the release wrote"
+    )
+    assert {channel for channel, _event in released} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    for _channel, event in released:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+
+
+async def test_consumer_threads_lineage_through_a_terminal_failure() -> None:
+    """The exception-handler publish arm carries the descendant's lineage."""
+    from taskq.retry import RetryPolicy
+    from taskq.testing.actor import default_actor_config
+
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+    harness.job = replace(harness.job, max_attempts=1)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> None:
+        raise RuntimeError("terminal failure")
+
+    outcome = await harness.run(
+        actor,
+        actor_config=replace(
+            default_actor_config(),
+            retry=RetryPolicy(kind="transient", max_attempts=1, jitter=0.0),
+        ),
+    )
+
+    assert outcome == "failed"
+    failed = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] == "failed"
+    ]
+    assert {channel for channel, _event in failed} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    assert len(failed) == 2
+    for _channel, event in failed:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+        assert event["terminal"] is True
+
+
+async def test_failure_publish_uses_lineage_captured_before_actor_mutation() -> None:
+    """Actor writes to the claimed row's mutable metadata must not redirect
+    the failure event away from the tree named by the running transition."""
+    from taskq.constants import ROOT_JOB_ID_METADATA_KEY
+    from taskq.retry import RetryPolicy
+    from taskq.testing.actor import default_actor_config
+
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+    harness.job = replace(harness.job, max_attempts=1)
+    other_root = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000004")
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> None:
+        running.metadata[ROOT_JOB_ID_METADATA_KEY] = str(other_root)
+        raise RuntimeError("terminal failure")
+
+    outcome = await harness.run(
+        actor,
+        actor_config=replace(
+            default_actor_config(),
+            retry=RetryPolicy(kind="transient", max_attempts=1, jitter=0.0),
+        ),
+    )
+
+    assert outcome == "failed"
+    failed = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] == "failed"
+    ]
+    assert len(failed) == 2
+    assert {channel for channel, _event in failed} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    for _channel, event in failed:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+
+
+async def test_consumer_threads_lineage_through_a_pre_dispatch_release() -> None:
+    """A shutdown release before actor registration still reaches the
+    descendant's tree, even though no running event or actor body exists."""
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+    harness.deps.shutdown_started_at = asyncio.get_running_loop().time()
+    actor_called = False
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> None:
+        nonlocal actor_called
+        actor_called = True
+
+    outcome = await harness.run(actor)
+
+    assert outcome == "scheduled"
+    assert actor_called is False
+    released = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] == "scheduled"
+    ]
+    assert {channel for channel, _event in released} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    assert len(released) == 2
+    for _channel, event in released:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+        assert event["terminal"] is False
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cancelled", "interrupted"])
+async def test_consumer_threads_lineage_through_cancellation_and_interruption(
+    shutdown: bool,
+) -> None:
+    """Both cancellation arms publish with the attempt's lineage: an
+    operator's terminal cancel and a shutdown's non-terminal interruption."""
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> None:
+        if shutdown:
+            from taskq.context import CancelOrigin
+
+            entry = harness.deps.active_jobs.get(running.id)
+            assert entry is not None
+            entry.cancel_origin = CancelOrigin.SHUTDOWN
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await harness.run(actor)
+
+    expected_status = "pending" if shutdown else "cancelled"
+    transitioned = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] == expected_status
+    ]
+    assert {channel for channel, _event in transitioned} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    assert len(transitioned) == 2
+    for _channel, event in transitioned:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+        assert event["terminal"] is not shutdown
+
+
+@pytest.mark.parametrize("transactional", [False, True], ids=["autonomous", "transactional"])
+async def test_success_publish_uses_lineage_captured_before_the_success_hook(
+    transactional: bool,
+) -> None:
+    """A success hook receives the mutable row's metadata, but its writes
+    must not move the terminal event to another tree after the attempt's
+    running and progress events already used the claimed row's lineage."""
+    from taskq.constants import ROOT_JOB_ID_METADATA_KEY
+    from taskq.testing.actor import default_actor_config
+    from tests.test_consumer_coverage import _FakeConnection
+
+    harness = _ConsumerHarness(parent_id=_PARENT_ID, root_job_id=_ROOT_ID)
+    other_root = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000004")
+
+    def change_row_metadata(completed_job: JobRow, result: object) -> None:
+        completed_job.metadata[ROOT_JOB_ID_METADATA_KEY] = str(other_root)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        return {"ok": True}
+
+    outcome = await harness.run(
+        actor,
+        actor_config=replace(default_actor_config(), on_success=change_row_metadata),
+        transaction_conn=_FakeConnection() if transactional else None,
+    )
+
+    assert outcome == "succeeded"
+    terminal = [
+        (channel, event)
+        for channel, event in harness.published()
+        if event["kind"] == "state_change" and event["status"] == "succeeded"
+    ]
+    assert {channel for channel, _event in terminal} == {
+        progress_channel(_SCHEMA_LABEL, harness.job.id),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    }
+    assert len(terminal) == 2
+    for _channel, event in terminal:
+        assert event["parent_id"] == str(_PARENT_ID)
+        assert event["root_job_id"] == str(_ROOT_ID)
+
+
+async def test_consumer_publishes_nothing_extra_for_a_standalone_job() -> None:
+    """A standalone job's events stay on its own channel and omit the
+    lineage keys: the tree feature adds no publish and no byte to the
+    standalone wire format."""
+    harness = _ConsumerHarness(parent_id=None, root_job_id=None)
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        return {"ok": True}
+
+    outcome = await harness.run(actor)
+
+    assert outcome == "succeeded"
+    published = harness.published()
+    assert published
+    for channel, event in published:
+        assert channel == progress_channel(_SCHEMA_LABEL, harness.job.id)
+        assert "parent_id" not in event
+        assert "root_job_id" not in event
+    assert harness.redis_client.pipelines == [], (
+        "a standalone job has one channel, so its event leaves as a single "
+        "direct publish - no pipeline, no extra command"
+    )

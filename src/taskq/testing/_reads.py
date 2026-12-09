@@ -1,8 +1,8 @@
 """Read operations for InMemoryBackend.
 
-``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, and
-``get_events`` live here as module-level functions taking
-``self: InMemoryBackend`` as the first parameter.
+``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``,
+``get_events``, and the ``has_active_descendants`` existence read live here as
+module-level functions taking ``self: InMemoryBackend`` as the first parameter.
 
 Every read seam returns :func:`_read_copy` products: the stored row with
 its mutable JSON fields deep-copied, so mutation of a freshly-read row -
@@ -23,6 +23,7 @@ from functools import cmp_to_key
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from taskq._ids import canonical_job_id
 from taskq.backend._cursor import ordering_for
 from taskq.backend._protocol import (
     EVENT_KIND_STATE_CHANGE,
@@ -40,6 +41,7 @@ from taskq.backend._protocol import (
     normalize_event_string_filter,
     validate_event_poll_bounds,
     validate_event_visibility_delay,
+    validate_has_active_descendants_bounds,
     validate_queue_summary_bounds,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
@@ -47,6 +49,7 @@ from taskq.constants import (
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_RECLAIM_POLL_LIMIT,
     QUEUE_CONCURRENCY_PREFIX,
+    ROOT_JOB_ID_METADATA_KEY,
 )
 
 if TYPE_CHECKING:
@@ -62,6 +65,7 @@ __all__ = [
     "_get_actor_queues",
     "_get_attempts",
     "_get_events",
+    "_has_active_descendants",
     "_latest_event_id",
     "_list_jobs",
     "_poll_job_events",
@@ -264,6 +268,36 @@ async def _count_pending_jobs(self: "InMemoryBackend", actors: list[str]) -> dic
         if row.actor in actor_set and row.status in ("pending", "scheduled"):
             counts[row.actor] = counts.get(row.actor, 0) + 1
     return counts
+
+
+async def _has_active_descendants(
+    self: "InMemoryBackend",
+    root_job_id: JobId,
+    *,
+    timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+) -> bool:
+    """The twin of ``Backend.has_active_descendants``: one scan of the hot job
+    store for a live row carrying this root's marker.
+
+    The marker is parsed with the same canonical-UUID-text rule
+    ``resolve_job_lineage`` applies (:func:`taskq._ids.canonical_job_id`), so
+    the running job's lineage and this read cannot disagree about a row; the
+    SQL's equality on the jsonb text is that same rule, because every writer
+    stores the canonical rendering. The state machine's non-terminal status
+    set is the other data conjunct. The SQL's byte-length guard on the indexed
+    text only keeps an oversized legacy value out of the partial index; it is
+    redundant for the result, because string equality with a 36-byte job id
+    already implies that length. Archived rows live in ``_archive`` and are
+    therefore never candidates, exactly as the SQL never reads
+    ``jobs_archive``. ``timeout`` is validated and ignored: no network round
+    trip exists to bound.
+    """
+    validate_has_active_descendants_bounds(timeout=timeout)
+    return any(
+        row.status in ACTIVE_STATUSES
+        and canonical_job_id(row.metadata.get(ROOT_JOB_ID_METADATA_KEY)) == root_job_id
+        for row in self._jobs.values()  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; _jobs is this backend's own store.
+    )
 
 
 async def _get_actor_max_pending(self: "InMemoryBackend") -> dict[str, int | None]:

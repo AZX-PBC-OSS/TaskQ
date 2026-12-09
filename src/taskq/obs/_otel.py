@@ -2206,7 +2206,7 @@ _progress_publish_failures = get_meter().create_counter(
     "taskq.progress.publish_failures",
     description=(
         "Redis publish failures for progress fanout. "
-        "Attributes: channel ('per_job' | 'global'), error_type (exception class name)."
+        "Attributes: channel ('per_job' | 'root' | 'global'), error_type (exception class name)."
     ),
     unit="1",
 )
@@ -2215,7 +2215,8 @@ _progress_publish_failures = get_meter().create_counter(
 def record_progress_publish_failure(channel: str, error_type: str) -> None:
     """Bump the progress.publish_failures counter.
 
-    ``channel`` must be ``'per_job'`` or ``'global'``, bounded cardinality.
+    ``channel`` must be ``'per_job'``, ``'root'`` or ``'global'``, bounded cardinality
+    (never a job or root id, so a fleet's tree count cannot explode the series set).
     ``error_type`` is the exception class name (e.g. ``'ResponseError'``).
     Respects ``_otel_enabled``, no-op when False.
     """

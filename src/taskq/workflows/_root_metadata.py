@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Final
 
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.workflows._capability import WF_RUN_RESERVATION_LINEAGE_KEY
 from taskq.workflows._effects import (
     TERMINAL_EFFECT_METADATA,
@@ -76,6 +77,11 @@ _RESERVED_KEY_REASONS: Final[dict[str, str]] = {
         "own run_reservations= declaration and from the spawning parent's stamp. A "
         "caller-written value either fences an unguarded run onto a schema-3 fleet "
         "or drops a guarded descendant's inherited floor"
+    ),
+    ROOT_JOB_ID_METADATA_KEY: (
+        "the job-tree root stamp owned by the enqueue boundary; a caller-written "
+        "value plants the run in another job's tree, whose descendant progress "
+        "readers would then trust the forged lineage"
     ),
 }
 

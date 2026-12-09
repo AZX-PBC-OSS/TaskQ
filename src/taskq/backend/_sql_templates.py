@@ -44,6 +44,7 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_NODE_ROW_SQL,
     WORKFLOW_RETRY_EXCLUDED_ROW_SQL,
 )
+from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
     BUDGET_EXHAUSTED_MESSAGE,
     CANCEL_ORIGIN_ABANDONED,
@@ -53,6 +54,7 @@ from taskq.constants import (
     CANCEL_ORIGIN_UNREQUESTED,
     ERROR_CLASS_DEADLINE_EXCEEDED,
     ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED,
+    ROOT_JOB_ID_METADATA_KEY,
     require_schema,
 )
 
@@ -181,6 +183,18 @@ _COPY_ENQUEUE_OMITTED: Final[frozenset[str]] = frozenset(
         "required_worker_schema",
     }
 )
+_ACTIVE_STATUS_SQL_LIST: Final[str] = ", ".join(f"'{status}'" for status in sorted(ACTIVE_STATUSES))
+"""The state machine's non-terminal statuses as a SQL ``IN`` list.
+
+Derived from :data:`taskq.backend.statemachine.ACTIVE_STATUSES` rather than
+spelled out so a status added to the state machine cannot leave these
+predicates behind: the in-memory twin of ``has_active_descendants`` reads the
+same Python set, and a divergence would report a still-live tree as at rest.
+The partial index ``jobs_active_root_descendants_idx`` necessarily spells the
+set as a literal (a shipped migration is immutable); a new status would make
+the planner stop proving that predicate, so it needs a follow-up migration.
+"""
+
 COPY_ENQUEUE_COLUMNS: Final[tuple[str, ...]] = tuple(
     c for c in COPY_FROM_COLUMNS if c not in _COPY_ENQUEUE_OMITTED
 )
@@ -288,6 +302,11 @@ class SqlTemplates:
     count_active_jobs: str
     count_pending_jobs_by_queue: str
     count_pending_children_by_queue: str
+    # The root-tree liveness read (Backend.has_active_descendants): one
+    # existence row, so LIMIT 1 stops at the first live descendant the
+    # root-lineage partial index yields. Terminal rows never satisfy the
+    # status filter and jobs_archive is never read.
+    has_active_descendants: str
     list_actor_max_pending: str
     list_actor_queues: str
     # The bounded live-queue operational read (Backend.queue_summary).
@@ -2396,6 +2415,25 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
                 f"WHERE parent_id = $1 "
                 f"AND status IN ('pending', 'scheduled') "
                 f"GROUP BY queue"
+            ),
+            # The root-tree liveness read: the expression equality, the marker
+            # existence check, and the byte-length guard are exactly the
+            # partial predicate jobs_active_root_descendants_idx declares
+            # (01.00.54_01), so the planner serves this from that index and the
+            # LIMIT 1 stops at the first live descendant. The byte length is
+            # redundant for the result - a value equal to a 36-byte job id is
+            # itself 36 bytes - and repeated so the planner can prove the
+            # partial index applies; the read never matches a non-lineage
+            # legacy string. The marker key is the library's reserved lineage
+            # key and the status list is the state machine's own non-terminal
+            # set, so the in-memory twin applies the same two data conjuncts.
+            has_active_descendants=(
+                f'SELECT 1 FROM "{s}".jobs '
+                f"WHERE (metadata->>'{ROOT_JOB_ID_METADATA_KEY}') = $1 "
+                f"AND metadata ? '{ROOT_JOB_ID_METADATA_KEY}' "
+                f"AND octet_length(metadata->>'{ROOT_JOB_ID_METADATA_KEY}') = 36 "
+                f"AND status IN ({_ACTIVE_STATUS_SQL_LIST}) "
+                f"LIMIT 1"
             ),
             # One row per actor, the client-side capacity cache reads the
             # whole table at most once per TTL window per process.

@@ -1360,6 +1360,7 @@ async def _dispatch_exception(
             redis_client=redis_client,
             disowned_jobs=disowned_jobs,
             job_log=log,
+            ctx=ctx,
             handler=_handle_timeout,
             handler_args=(
                 backend,
@@ -1394,6 +1395,7 @@ async def _dispatch_exception(
             redis_client=redis_client,
             disowned_jobs=disowned_jobs,
             job_log=log,
+            ctx=ctx,
             handler=_handle_snooze,
             handler_args=(backend, job, worker_id, exc, consumer_span, log, actor_config),
             handler_kwargs={"error_reporter": error_reporter},
@@ -1413,6 +1415,7 @@ async def _dispatch_exception(
             redis_client=redis_client,
             disowned_jobs=disowned_jobs,
             job_log=log,
+            ctx=ctx,
             handler=_handle_retry_after,
             handler_args=(backend, job, worker_id, exc, consumer_span, log, actor_config),
             handler_kwargs={"error_reporter": error_reporter},
@@ -1432,6 +1435,7 @@ async def _dispatch_exception(
             redis_client=redis_client,
             disowned_jobs=disowned_jobs,
             job_log=log,
+            ctx=ctx,
             handler=_handle_reservation_class_denied,
             handler_args=(backend, job, worker_id, exc, consumer_span, log, actor_config),
             handler_kwargs={
@@ -1455,6 +1459,7 @@ async def _dispatch_exception(
         redis_client=redis_client,
         disowned_jobs=disowned_jobs,
         job_log=log,
+        ctx=ctx,
         handler=_handle_generic_exception,
         handler_args=(
             backend,

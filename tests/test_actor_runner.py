@@ -12,10 +12,13 @@ actor via ctx.deps["http_client"].
 
 import asyncio
 
+import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.actor import actor
+from taskq.backend._protocol import JobId
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.context import (
     JobContext as CtxJobContext,  # Why: the @actor decorator detects the ctx parameter by the production JobContext annotation.
 )
@@ -164,6 +167,143 @@ async def test_actor_runner_snooze_count_parameter_reaches_the_context(
 
 
 # ── ctx omission: handlers that declare no ctx parameter ───────────────
+
+
+async def test_actor_runner_reports_the_simulated_lineage(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """``parent_id`` / ``root_job_id`` reach the context the actor reads.
+
+    Without them a descendant actor could only be exercised through the
+    harness as a standalone job, so an actor keyed off ``ctx.root_job_id``
+    (a progress publisher, a tree-scoped filter) would look correct under
+    the fixture and misbehave under a worker.
+    """
+    parent_id, root_id = new_uuid(), new_uuid()
+    observed: dict[str, object] = {}
+
+    def descendant(payload: object, ctx: JobContext[BaseModel]) -> None:
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+
+    await actor_runner(
+        descendant,
+        {},
+        backend=memory_jobs,
+        parent_id=parent_id,
+        root_job_id=root_id,
+    )
+
+    assert observed["parent_id"] == parent_id
+    assert observed["root_job_id"] == root_id
+
+
+async def test_actor_runner_defaults_to_a_standalone_job(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """No lineage arguments means no lineage, matching a fresh enqueue."""
+    observed: dict[str, object] = {}
+
+    def standalone(payload: object, ctx: JobContext[BaseModel]) -> None:
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+
+    await actor_runner(standalone, {}, backend=memory_jobs)
+
+    assert observed["parent_id"] is None
+    assert observed["root_job_id"] is None
+
+
+@pytest.mark.parametrize("lineage", ["root", "descendant", "legacy-child"])
+async def test_actor_runner_stamps_the_simulated_lineage_on_child_jobs(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+    lineage: str,
+) -> None:
+    """``ctx.jobs`` observes the same attempt lineage as the context fields."""
+
+    class _Payload(BaseModel):
+        value: int = 0
+
+    @actor(name="actor_runner_lineage_child")
+    async def child(payload: _Payload) -> None:
+        return None
+
+    job_id = new_uuid()
+    parent_id = new_uuid() if lineage != "root" else None
+    root_id = new_uuid() if lineage == "descendant" else None
+    expected_root_id = job_id if lineage == "root" else root_id
+    child_ids: list[JobId] = []
+
+    async def fan_out(payload: object, ctx: JobContext[BaseModel]) -> None:
+        child_ids.append((await ctx.jobs.enqueue(child, _Payload())).job_id)
+
+    await actor_runner(
+        fan_out,
+        {},
+        backend=memory_jobs,
+        job_id=job_id,
+        parent_id=parent_id,
+        root_job_id=root_id,
+    )
+
+    assert len(child_ids) == 1
+    row = await memory_jobs.get(child_ids[0])
+    assert row is not None
+    assert (row.parent_id, row.metadata.get(ROOT_JOB_ID_METADATA_KEY)) == (
+        job_id,
+        str(expected_root_id) if expected_root_id is not None else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("has_parent", "expect_child_root_is_self"),
+    [(False, True), (True, False)],
+    ids=["root-with-non-canonical-marker", "legacy-child-with-non-canonical-marker"],
+)
+async def test_actor_runner_follows_resolve_job_lineage_for_non_canonical_root_markers(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+    has_parent: bool,
+    expect_child_root_is_self: bool,
+) -> None:
+    """``actor_runner`` delegates to ``resolve_job_lineage`` rather than trusting
+    raw caller values: a non-canonical ``root_job_id`` string is rejected just as
+    the worker's row parser rejects it."""
+
+    class _Payload(BaseModel):
+        value: int = 0
+
+    @actor(name="actor_runner_non_canonical_child")
+    async def child(payload: _Payload) -> None:
+        return None
+
+    job_id = new_uuid()
+    parent_id = new_uuid() if has_parent else None
+    non_canonical_root = "0195F0A0-0000-7000-8000-0000000000AA"
+    observed_root: list[object] = []
+    child_ids: list[JobId] = []
+
+    async def fan_out(payload: object, ctx: JobContext[BaseModel]) -> None:
+        observed_root.append(ctx.root_job_id)
+        child_ids.append((await ctx.jobs.enqueue(child, _Payload())).job_id)
+
+    await actor_runner(
+        fan_out,
+        {},
+        backend=memory_jobs,
+        job_id=job_id,
+        parent_id=parent_id,
+        root_job_id=non_canonical_root,  # type: ignore[arg-type]  # Why: runtime non-canonical string exercises resolve_job_lineage parity.
+    )
+
+    assert observed_root == [None]
+    row = await memory_jobs.get(child_ids[0])
+    assert row is not None
+    expected_marker = str(job_id) if expect_child_root_is_self else None
+    assert row.metadata.get(ROOT_JOB_ID_METADATA_KEY) == expected_marker
 
 
 async def test_actor_runner_omits_ctx_for_payload_only_actor(

@@ -87,7 +87,8 @@ class _StubContext:
 
     The full ``JobContext`` arrives later; here, stubs receive a duck-typed
     object with the fields they read: ``job_id``, ``attempt``,
-    ``snooze_count``, ``payload``, ``cancel_event``, ``span``, and
+    ``snooze_count``, ``payload``, ``parent_id``, ``root_job_id``,
+    ``cancel_event``, ``span``, and
     ``cancellation_requested``.  Aligned with the production
     ``taskq.context.JobContext`` shape at the duck-typed
     ``cancel_event`` / ``cancellation_requested`` level, at the
@@ -121,8 +122,10 @@ class _StubContext:
         "job_id",
         "jobs",
         "log",
+        "parent_id",
         "payload",
         "progress_reports",
+        "root_job_id",
         "snooze_count",
         "span",
     )
@@ -135,6 +138,8 @@ class _StubContext:
         cancel_event: asyncio.Event | None,
         snooze_count: int = 0,
         *,
+        parent_id: JobId | None = None,
+        root_job_id: JobId | None = None,
         jobs: "SubJobEnqueuer | None" = None,
         log: structlog.stdlib.BoundLogger | None = None,
     ) -> None:
@@ -143,6 +148,8 @@ class _StubContext:
         self.payload = payload
         self.cancel_event = cancel_event
         self.snooze_count = snooze_count
+        self.parent_id = parent_id
+        self.root_job_id = root_job_id
         self.span: Span | None = None
         self.jobs = jobs
         self.log = log
@@ -315,12 +322,16 @@ def _build_run_actor(
     consumer builds), so an actor calling ``ctx.jobs.enqueue(...)`` or
     ``ctx.log.info(...)`` under ``run_until_drained`` exercises the real
     surfaces instead of failing with a bare ``AttributeError``.
+
+    The stub context's lineage is the row's own, derived exactly as the
+    production consumer derives it, so a stub observes the same
+    ``parent_id`` / ``root_job_id`` a worker actor would.
     """
     # Why a function-level import: taskq.client pulls the wider client
     # package; keeping it out of this module's import graph preserves the
     # driver-free taskq.testing import boundary (pinned by
     # test_testing_no_transitive_asyncpg).
-    from taskq.client._enqueuer import SubJobEnqueuer
+    from taskq.client._enqueuer import SubJobEnqueuer, resolve_job_lineage
 
     # Why a marker, not None: SubJobEnqueuer only None-checks
     # worker_pool, it is the gate on the enqueuer's autonomous fallback
@@ -343,6 +354,8 @@ def _build_run_actor(
             payload=job_row.payload,
             cancel_event=cancel_events.get(job_row.id),
             snooze_count=job_row.snooze_count,
+            parent_id=job_row.parent_id,
+            root_job_id=resolve_job_lineage(job_row).root_job_id,
             jobs=sub_job_enqueuer,
             log=bind_job_context(
                 structlog.get_logger("taskq.testing.stub_context"),

@@ -627,6 +627,8 @@ the second positional parameter when they declare `ctx: JobContext[YourPayload]`
 | `attempt` | `int` | Current attempt number (1-indexed). |
 | `worker_id` | `UUID` | The worker running this attempt. |
 | `payload` | `P` | Fully-validated payload instance. Typed as `P`; no cast required. |
+| `parent_id` | `UUID \| None` | The immediate parent recorded for this job, or `None` when no parent was recorded. |
+| `root_job_id` | `UUID \| None` | The root ancestor recorded by library fan-out stamping: `None` for root and standalone jobs, and for legacy children without a valid stamp. |
 | `jobs` | `SubJobEnqueuer` | Enqueue sub-jobs from within the actor body; see [Sub-job enqueuing](#sub-job-enqueuing). |
 | `log` | `structlog.BoundLogger` | Structured logger pre-bound with `job_id`, `actor`, and `attempt`. |
 | `span` | `opentelemetry.trace.Span \| None` | Active OTel span for this attempt. `None` when tracing is disabled. |

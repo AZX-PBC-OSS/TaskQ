@@ -81,6 +81,9 @@ class JobContext[P: BaseModel]:
     # stay exercisable through the harness (the harness never stamps it ,
     # construct with an explicit value to test the shutdown branch).
     cancel_origin: CancelOrigin = CancelOrigin.NONE
+    # Appended so the mirror preserves its established positional constructor.
+    parent_id: JobId | None = None
+    root_job_id: JobId | None = None
 
     @property
     def cancellation_requested(self) -> bool:

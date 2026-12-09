@@ -610,7 +610,8 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # (a metadata-only ADD COLUMN on the episode table), 52_04 builds the
         # prune's two candidate indexes, 52_05 installs the prune-readiness
         # triggers (catalog-only), and 52_05's post file retires the
-        # superseded closed-episode prune index CONCURRENTLY.
+        # superseded closed-episode prune index CONCURRENTLY; 54_01 builds the
+        # root-tree liveness read's partial index CONCURRENTLY.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -657,6 +658,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.52_05:pre",
             "01.00.52_05:post",
             "01.00.53_01:pre",
+            "01.00.54_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

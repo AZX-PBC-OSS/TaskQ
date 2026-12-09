@@ -2,16 +2,17 @@
 
 ``get``, ``list_jobs``, ``count_pending_jobs``, ``get_attempts``, the
 ``job_events`` cursor reads (``get_events``, ``poll_reclaim_events``,
-``poll_job_events``, ``latest_event_id``), and the bounded
-``queue_summary`` / ``list_workers`` operational reads live here as
-module-level functions taking ``(pool, sql: SqlTemplates, ...)`` parameters.
+``poll_job_events``, ``latest_event_id``), the bounded ``queue_summary`` /
+``list_workers`` operational reads, and the bounded ``has_active_descendants``
+existence read live here as module-level functions taking
+``(pool, sql: SqlTemplates, ...)`` parameters.
 """
 
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
 from taskq.backend._cursor import ordering_for
@@ -32,6 +33,7 @@ from taskq.backend._protocol import (
     normalize_event_string_filter,
     validate_event_poll_bounds,
     validate_event_visibility_delay,
+    validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
     validate_queue_summary_bounds,
 )
@@ -65,6 +67,7 @@ __all__ = [
     "_get_actor_queues",
     "_get_attempts",
     "_get_events",
+    "_has_active_descendants",
     "_latest_event_id",
     "_list_jobs",
     "_list_workers",
@@ -207,6 +210,56 @@ async def _count_pending_children_by_queue(
     async with _bounded_checkout(pool, "count_pending_children_by_queue") as conn:
         records = await conn.fetch(sql.count_pending_children_by_queue, parent_id)
     return {str(rec["queue"]): int(rec["cnt"]) for rec in records}
+
+
+async def _has_active_descendants(
+    pool: CheckoutPool,
+    sql: SqlTemplates,
+    root_job_id: JobId,
+    *,
+    timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the statement's server-side bound, which an enclosing asyncio.timeout() cannot provide.
+    acquire_timeout: float | None = None,
+) -> bool:
+    """Bounded existence check over a root job's live descendants
+    (see ``Backend.has_active_descendants``).
+
+    One ``READ ONLY`` transaction, so the statement cannot write, with the
+    caller's deadline armed as a transaction-local ``statement_timeout``.
+    ``PostgresBackend`` applies the same budget to raw-pool acquisition;
+    checkout-only adapters own their acquisition budget. A
+    custom plan is forced for the same reason the operational reads force it:
+    a generic plan formed while the table was small must not outlive that
+    shape, and this check's value is that it is served by the root-lineage
+    partial index instead of a table walk. Accepts any
+    :class:`~taskq.connections.CheckoutPool`, so the FastAPI progress bridge
+    runs this exact statement from its bounded pool as well; bounds are
+    validated here too, so a direct caller of this helper is refused
+    identically to the backend method.
+    """
+    validate_has_active_descendants_bounds(timeout=timeout)
+    statement_timeout_ms = _statement_timeout_ms(timeout)
+    checkout = (
+        _bounded_checkout(pool, "has_active_descendants")
+        if acquire_timeout is None
+        else _bounded_checkout(
+            cast(
+                "asyncpg.Pool", pool
+            ),  # Why: only PostgresBackend supplies an acquire budget, and its worker pool is a raw asyncpg pool.
+            "has_active_descendants",
+            acquire_timeout=acquire_timeout,
+        )
+    )
+    async with checkout as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        async with conn.transaction(readonly=True):
+            # set_config binds; SET LOCAL cannot. Both settings are
+            # transaction-local, so neither outlives this read.
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true), "
+                "set_config('plan_cache_mode', 'force_custom_plan', true)",
+                f"{statement_timeout_ms}ms",
+            )
+            found = await conn.fetchval(sql.has_active_descendants, str(root_job_id))
+    return found is not None
 
 
 async def _get_actor_max_pending(

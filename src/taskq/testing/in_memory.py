@@ -191,6 +191,7 @@ from taskq.testing._reads import (
     _get_actor_queues,
     _get_attempts,
     _get_events,
+    _has_active_descendants,
     _latest_event_id,
     _list_jobs,
     _poll_job_events,
@@ -1400,6 +1401,14 @@ class InMemoryBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self)
+
+    async def has_active_descendants(
+        self,
+        root_job_id: JobId,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; no network round trip exists to bound here.
+    ) -> bool:
+        return await _has_active_descendants(self, root_job_id, timeout=timeout)
 
     async def queue_summary(
         self,

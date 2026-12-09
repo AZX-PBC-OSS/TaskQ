@@ -35,11 +35,12 @@ from taskq._di.scope import Scope
 from taskq._di.scopes import (
     build_actor_scope,
 )
-from taskq._ids import new_uuid
+from taskq._ids import new_job_id, new_uuid
 from taskq.actor import ActorRef
-from taskq.backend._protocol import JobRow
+from taskq.backend._protocol import JobId, JobRow
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.connections import with_connection_init
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.context import JobContext
 from taskq.exceptions import Snooze
 from taskq.retry import RetryPolicy
@@ -2438,3 +2439,63 @@ async def test_slot_connection_carries_registered_connection_setup() -> None:
         "connection's setup (codecs, init hook, connection_class, "
         "server_settings, role)"
     )
+
+
+# ── The interim context carries the row's fan-out lineage ──────────────
+
+
+async def test_interim_ctx_carries_the_rows_lineage() -> None:
+    """The context the DI scope opens with reports the row's real lineage.
+
+    ``build_actor_scope`` consumes the interim context as its ``ctx``
+    passthrough, so the value crossing that seam must carry the row's
+    parent and root rather than a standalone job's ``None``.
+    """
+    parent_id, root_id = new_job_id(), new_job_id()
+    interim_ctx_ref: JobContext[BaseModel] | None = None
+
+    async def my_actor(payload: _Payload, ctx: JobContext[_Payload]) -> dict[str, object]:
+        return {"value": payload.value}
+
+    async with _ScopeStack() as scopes:
+        fake_backend = FakeBackend()
+        fake_deps = _FakeWorkerDeps()
+        job = replace(
+            make_job_row(payload={"value": 42}),
+            parent_id=JobId(parent_id),
+            metadata={ROOT_JOB_ID_METADATA_KEY: str(root_id)},
+        )
+
+        _real_build_actor_scope = build_actor_scope
+
+        def _spy_build_actor_scope(**kwargs: Any) -> Any:
+            passthrough: dict[str, object] | None = kwargs.get("passthrough_kwargs")
+            if passthrough is not None and "ctx" in passthrough:
+                nonlocal interim_ctx_ref
+                interim_ctx_ref = passthrough["ctx"]  # type: ignore[assignment]  # Why: passthrough_kwargs is dict[str, object]; the value is a JobContext at runtime but pyright cannot narrow from object
+            return _real_build_actor_scope(**kwargs)
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr("taskq.worker.dispatch.build_actor_scope", _spy_build_actor_scope)
+
+            await dispatch_one_job(
+                backend=as_backend(fake_backend),
+                deps=_as_deps(fake_deps),
+                job=job,
+                worker_id=_WORKER_ID,
+                registry=scopes.registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_ref=_make_actor_ref(my_actor),  # type: ignore[arg-type]  # Why: ActorRef[Any, Any] is not ActorRef[BaseModel, BaseModel | None]; pyright cannot widen the generic parameters, but the runtime contract is sound
+                actor_config=StubActorConfig(retry=RetryPolicy()),
+                clock=FakeClock(_NOW),
+                active_jobs=fake_deps.active_jobs,
+                enqueuer=SubJobEnqueuer(
+                    backend=as_backend(fake_backend), loop_scope_resolved=None, worker_pool=None
+                ),
+            )
+
+    assert interim_ctx_ref is not None
+    assert interim_ctx_ref.parent_id == parent_id
+    assert interim_ctx_ref.root_job_id == root_id

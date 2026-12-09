@@ -89,7 +89,7 @@ import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
@@ -102,7 +102,8 @@ from pydantic import BaseModel
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobId
-from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.client._enqueuer import SubJobEnqueuer, parent_tags, resolve_job_lineage
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.obs import bind_job_context
 from taskq.testing._shared_containers import (
     DRAGONFLY_IMAGE,
@@ -117,6 +118,7 @@ from taskq.testing._shared_containers import (
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
 from taskq.testing.job_context import JobContext
+from taskq.testing.jobs import make_job_row
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
     _create_worker,  # pyright: ignore[reportPrivateUsage]  # Why: _create_worker is a shared test helper published by the testing module; private prefix scopes it within the testing package.
@@ -223,6 +225,8 @@ class ActorRunnerCallable(Protocol):
         claim_epoch: int = ...,
         snooze_count: int = ...,
         cancel_event: asyncio.Event | None = ...,
+        parent_id: JobId | UUID | None = ...,
+        root_job_id: JobId | UUID | None = ...,
         actor: str = ...,
         queue: str = ...,
         **deps: object,
@@ -294,6 +298,11 @@ def _handler_call_shape(fn: Callable[..., object]) -> tuple[bool, frozenset[str]
     return wants_ctx, frozenset(dep_names)
 
 
+def _lineage_marker_value(value: object) -> object:
+    """Format a UUID for row metadata while preserving non-UUID runtime values verbatim."""
+    return str(value) if isinstance(value, UUID) else value
+
+
 @pytest.fixture
 def actor_runner() -> ActorRunnerCallable:
     """Yield a callable that constructs a synthetic ``JobContext`` and
@@ -310,6 +319,14 @@ def actor_runner() -> ActorRunnerCallable:
     the handler declared are injected as keyword arguments (the same
     selectivity as the production DI pass); the full ``deps`` mapping is
     also available to the actor as ``ctx.deps``.
+
+    ``parent_id`` / ``root_job_id`` state the fan-out lineage the context
+    reports: a real worker derives both from the claimed row, the fixture
+    has no row to derive them from, so a test simulating a descendant
+    passes them explicitly (both default to ``None``, a standalone job).
+    The same simulated row scopes ``ctx.jobs``: a root's children use its
+    ``job_id`` as their root, a descendant's inherit ``root_job_id``, and a
+    legacy child's carry no root.
     """
 
     async def run_actor(
@@ -328,6 +345,8 @@ def actor_runner() -> ActorRunnerCallable:
         claim_epoch: int = 1,
         snooze_count: int = 0,
         cancel_event: asyncio.Event | None = None,
+        parent_id: JobId | UUID | None = None,
+        root_job_id: JobId | UUID | None = None,
         actor: str = "test_actor",
         queue: str = "default",
         **deps: object,
@@ -348,6 +367,23 @@ def actor_runner() -> ActorRunnerCallable:
         else:
             ctx_payload = PassthroughPayload.model_validate({"value": payload})
 
+        # Derive attempt and child lineage through the production row parser
+        # so the fixture shares the exact canonical-marker and legacy-child
+        # semantics with the worker.
+        simulated_parent_id = JobId(parent_id) if parent_id is not None else None
+        simulated_metadata: dict[str, object] = (
+            {ROOT_JOB_ID_METADATA_KEY: _lineage_marker_value(root_job_id)}
+            if root_job_id is not None
+            else {}
+        )
+        simulated_row = replace(
+            make_job_row(attempt=attempt, actor=actor, queue=queue),
+            id=jid,
+            parent_id=simulated_parent_id,
+            metadata=simulated_metadata,
+        )
+        lineage = resolve_job_lineage(simulated_row)
+
         ctx: JobContext[BaseModel] = JobContext(
             job_id=jid,
             actor=actor,
@@ -358,6 +394,8 @@ def actor_runner() -> ActorRunnerCallable:
             payload=ctx_payload,
             cancel_event=evt,
             worker_id=backend._worker_id,  # type: ignore[reportPrivateUsage]  # Why: fixture is an owned helper; _worker_id is private to InMemoryBackend but readable here for JobContext construction
+            parent_id=simulated_row.parent_id,
+            root_job_id=lineage.root_job_id,
             # Why a marker for worker_pool: SubJobEnqueuer only None-checks
             # the pool (the gate on its autonomous fallback arm, which
             # writes through the backend and never dereferences it); the
@@ -396,16 +434,17 @@ def actor_runner() -> ActorRunnerCallable:
         # parameter's residual union partially unknown (dict[Unknown]);
         # the fixture only needs the top type here.
         payload_arg: object = cast("object", ctx_payload if ref_like else payload)
-        if wants_ctx:
-            # Why the ignore: an ActorRef's __call__ declares
-            # JobContext[Any] for the ctx parameter and that generic is
-            # invariant, so the fixture's JobContext[BaseModel] cannot be
-            # proven assignable even though the runtime contract is exact.
-            result: object = actor_fn(payload_arg, ctx, **call_deps)  # type: ignore[arg-type]  # Why: see comment above.
-        else:
-            result = actor_fn(payload_arg, **call_deps)
-        if isinstance(result, Awaitable):
-            result = await cast(Awaitable[object], result)
+        with parent_tags((), job_id=jid, root_job_id=lineage.children_root_job_id):
+            if wants_ctx:
+                # Why the ignore: an ActorRef's __call__ declares
+                # JobContext[Any] for the ctx parameter and that generic is
+                # invariant, so the fixture's JobContext[BaseModel] cannot be
+                # proven assignable even though the runtime contract is exact.
+                result: object = actor_fn(payload_arg, ctx, **call_deps)  # type: ignore[arg-type]  # Why: see comment above.
+            else:
+                result = actor_fn(payload_arg, **call_deps)
+            if isinstance(result, Awaitable):
+                result = await cast(Awaitable[object], result)
         return result
 
     return run_actor

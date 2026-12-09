@@ -1670,6 +1670,41 @@ async def test_job_not_found_bounds_hung_pubsub_close(
     _assert_web_progress_timeout_event(captured)
 
 
+@pytest.mark.asyncio
+async def test_pre_response_cleanup_bounds_hung_pubsub_unsubscribe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed snapshot still re-raises its own error after bounded broker cleanup."""
+
+    class _BlockedUnsubscribePubSub(_StubPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.allow_unsubscribe = asyncio.Event()
+            self.close_finished = asyncio.Event()
+
+        async def unsubscribe(self, channel: str | bytes) -> None:
+            await self.allow_unsubscribe.wait()
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            self.close_finished.set()
+
+    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pubsub = _BlockedUnsubscribePubSub()
+    endpoint = _make_stream_endpoint(_RaisingPool(ConnectionError("pg down")), pubsub)
+
+    try:
+        async with asyncio.timeout(0.5):
+            with pytest.raises(ConnectionError, match="pg down"):
+                await endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
+    finally:
+        # Always settle cleanup, including when the assertion above timed out.
+        pubsub.allow_unsubscribe.set()
+        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=1.0)
+
+    assert pubsub.closed is True
+
+
 # ── A cancellation between subscribe and the response ──────────────
 
 

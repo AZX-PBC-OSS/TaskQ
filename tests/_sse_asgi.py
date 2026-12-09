@@ -1,5 +1,7 @@
 """Driving an SSE response through ASGI in a test, and ending sse-starlette's
-per-thread shutdown watcher afterwards.
+per-thread shutdown watcher afterwards. Also owns the shared parser for the
+SSE wire text those drives (and a buffered ``httpx.ASGITransport`` response)
+produce.
 
 ``EventSourceResponse.__call__`` — the non-HEAD path every
 ``ManagedEventSourceResponse`` stream takes — starts the library's
@@ -38,12 +40,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Set
+from collections.abc import AsyncGenerator, Iterable, Set
 from typing import Any
 
 import pytest
 from sse_starlette.sse import AppStatus
 from starlette.requests import ClientDisconnect
+
+
+def parse_sse_frames(lines: Iterable[str]) -> list[dict[str, str]]:
+    """Parse an SSE body's lines into one dict per frame.
+
+    A blank line closes a frame; ``field: value`` lines become ``{field: value}``
+    and a ``: comment`` line (a keepalive) becomes ``{"comment": ...}``. The
+    split is on the first colon only, so a JSON ``data`` payload keeps its own
+    colons intact.
+    """
+    frames: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in lines:
+        if line == "":
+            if current:
+                frames.append(current)
+                current = {}
+        elif line.startswith(": "):
+            current["comment"] = line[2:]
+        elif ":" in line:
+            key, _, value = line.partition(":")
+            current[key.strip()] = value.strip()
+    if current:
+        frames.append(current)
+    return frames
+
 
 #: The watcher polls every 0.5 s; four poll cycles of headroom for a
 #: loaded runner before the minted tasks are left to the leak guard.

@@ -1,8 +1,8 @@
 """Unit pins for ``_publish_state_change_event``'s two guard paths.
 
-The consumer calls this on every state transition (six call sites in
+The consumer calls this on every state transition (every publish site in
 ``worker/_consumer.py``), on the hot path of a running worker. Two
-behaviors keep that call site safe that no other test reaches:
+behaviors keep those call sites safe that no other test reaches:
 
 * without a Redis client (the default deployment — progress streaming is
   an optional extra), the publish is a no-op, never an AttributeError;
@@ -42,6 +42,8 @@ async def test_state_change_publish_without_redis_is_a_noop() -> None:
             _JOB_ID,
             "email_actor",
             None,
+            parent_id=None,
+            root_job_id=None,
             status="running",
             terminal=False,
         )
@@ -66,6 +68,8 @@ async def test_a_malformed_buffer_degrades_the_feed_not_the_transition() -> None
             _JOB_ID,
             "email_actor",
             None,
+            parent_id=None,
+            root_job_id=None,
             status="running",
             terminal=False,
             _override_pending_state={"step": "not-a-number"},

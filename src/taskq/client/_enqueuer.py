@@ -41,7 +41,7 @@ from uuid import UUID
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
-from taskq._ids import new_job_id
+from taskq._ids import canonical_job_id, new_job_id
 from taskq.backend._protocol import (
     Backend,
     BatchRow,
@@ -76,7 +76,7 @@ from taskq.connections import (
     _guard_caller_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
     unwrap_physical_conn,
 )
-from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
+from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES, ROOT_JOB_ID_METADATA_KEY
 from taskq.exceptions import (
     BatchIdExistsError,
     BatchMaxPendingExceededError,
@@ -93,10 +93,13 @@ if TYPE_CHECKING:
     from taskq.actor import ActorRef
 
 __all__ = [
+    "JobLineage",
     "SubJobEnqueuer",
     "current_parent_id",
+    "current_root_job_id",
     "parent_tags",
     "replay_pending_operations",
+    "resolve_job_lineage",
     "set_parent_job_id",
     "set_parent_tags",
 ]
@@ -120,6 +123,65 @@ _parent_job_id_var: contextvars.ContextVar[JobId | None] = contextvars.ContextVa
     "taskq_parent_job_id",
     default=None,
 )
+
+# The root-lineage sibling of the two vars above: the root id the enqueuing
+# job's children must carry, set at worker entry with the other two and read
+# by every child-creating enqueue arm. For a root job it is the job's own id
+# (its children are descendants of it); for a descendant it is the row's
+# stamped root; for a legacy child whose root cannot be proven it is None, so
+# the enqueue stamps no root rather than guessing one.
+_root_job_id_var: contextvars.ContextVar[JobId | None] = contextvars.ContextVar(
+    "taskq_root_job_id",
+    default=None,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class JobLineage:
+    """One running job's place in a fan-out tree.
+
+    ``root_job_id`` is the job's root ancestor as recorded on its own row,
+    ``None`` for a root job (it has no ancestor) and for a row that carries
+    no canonical marker. ``children_root_job_id`` is what the job's own children
+    must carry so descendants stay reachable at any depth; it is ``None``
+    exactly when the job's root is unknown.
+    """
+
+    root_job_id: JobId | None
+    children_root_job_id: JobId | None
+
+
+def resolve_job_lineage(job: JobRow) -> JobLineage:
+    """Derive a running job's root lineage from its own row, never guessing.
+
+    The row's ``metadata[ROOT_JOB_ID_METADATA_KEY]`` is the only trusted
+    root marker: the enqueue boundary strips caller-supplied values and
+    stamps only its own rendering, so a present canonical UUID is library
+    truth.
+
+    Only the canonical lowercase text form counts
+    (:func:`taskq._ids.canonical_job_id`). A pre-lineage row can hold any
+    other JSON value under the reserved key, including a UUID-parseable one
+    such as an uppercase or hyphenless rendering; those do not match the
+    text equality of the root-lineage liveness read
+    (``Backend.has_active_descendants``), so counting them as lineage here
+    would let a tree report a live descendant on one side and close as at
+    rest on the other.
+
+    A row with a ``parent_id`` but no canonical marker predates the stamp, and
+    its root is unknowable: ``parent_id`` is only the immediate parent, and
+    every legacy ancestor up the chain carries the same ambiguity, so the
+    lineage is reported unknown. Reporting it as unknown is what keeps a
+    legacy child's sub-jobs from being stamped with a root they do not have
+    (and, in turn, what keeps a descendant progress stream from publishing
+    into a stranger's tree).
+    """
+    root_job_id = canonical_job_id(job.metadata.get(ROOT_JOB_ID_METADATA_KEY))
+    if root_job_id is not None:
+        return JobLineage(root_job_id=root_job_id, children_root_job_id=root_job_id)
+    if job.parent_id is None:
+        return JobLineage(root_job_id=None, children_root_job_id=job.id)
+    return JobLineage(root_job_id=None, children_root_job_id=None)
 
 
 def _missing_schema_errors() -> tuple[type[BaseException], ...]:
@@ -170,30 +232,61 @@ def current_parent_id() -> JobId | None:
     return _parent_job_id_var.get()
 
 
+def current_root_job_id() -> JobId | None:
+    """The root id the ambient parent's children carry, ``None`` when unknown.
+
+    What every child-creating enqueue arm passes as
+    ``build_enqueue_args(stamp_root_job_id=...)``: the root job's own id inside a root
+    attempt, the inherited root inside a descendant attempt, and ``None``
+    inside a legacy attempt whose root cannot be proven. Scoped and reset
+    with the parent context (see :func:`parent_tags`).
+    """
+    return _root_job_id_var.get()
+
+
 @contextlib.contextmanager
-def parent_tags(tags: tuple[str, ...], job_id: JobId | None = None) -> Generator[None, None, None]:
+def parent_tags(
+    tags: tuple[str, ...],
+    job_id: JobId | None = None,
+    *,
+    root_job_id: JobId | None = None,
+) -> Generator[None, None, None]:
     """Context manager that sets the parent context for the duration of the block.
 
     The one context the worker entry installs: the parent's tags for
-    sub-job tag inheritance, and — when *job_id* is passed — the
-    parent's job id for the fan-out ledger (``parent_id`` stamped on
-    every child enqueue, the exact pending-children accounting the
-    backpressure read serves).
+    sub-job tag inheritance, the parent's job id for the fan-out ledger
+    (``parent_id`` stamped on every child enqueue, the exact
+    pending-children accounting the backpressure read serves), and the
+    root id those children carry (:func:`resolve_job_lineage` derives it).
 
-    Ensures both ContextVars are reset on all exit paths (success,
+    When *job_id* is provided, the root var is always SET even when
+    *root_job_id* is ``None`` so a legacy child's block clears any enclosing
+    root context rather than inheriting a stranger's tree. When both
+    *job_id* and *root_job_id* are omitted (a tags-only scope), neither
+    lineage ContextVar is touched.
+
+    Ensures all installed ContextVars are reset on all exit paths (success,
     exception, cancellation). Use this at worker entry points instead of
     manual set/reset::
 
-        with parent_tags(tuple(job.tags), job_id=job.id):
+        lineage = resolve_job_lineage(job)
+        with parent_tags(tuple(job.tags), job_id=job.id, root_job_id=lineage.children_root_job_id):
             # actor invocation, sub-job enqueues, etc.
             ...
     """
     token = _parent_tags_var.set(tags)
     id_token = _parent_job_id_var.set(job_id) if job_id is not None else None
+    root_token = (
+        _root_job_id_var.set(root_job_id)
+        if (job_id is not None or root_job_id is not None)
+        else None
+    )
     try:
         yield
     finally:
         _parent_tags_var.reset(token)
+        if root_token is not None:
+            _root_job_id_var.reset(root_token)
         if id_token is not None:
             _parent_job_id_var.reset(id_token)
 
@@ -502,11 +595,12 @@ class SubJobEnqueuer:
                 unique_states=unique_states,
                 max_pending=effective_max_pending,
                 idempotency_max_bytes=self._idempotency_max_bytes,
-                # the fan-out ledger stamp — the ambient parent's
-                # job id when this runs under a parent context, None
+                # the fan-out ledger stamp and its root-lineage sibling —
+                # the ambient context when this runs under a parent, None
                 # otherwise (the builder stays pure, the arm reads the
-                # contextvar once).
+                # contextvars once).
                 parent_id=current_parent_id(),
+                stamp_root_job_id=current_root_job_id(),
             )
             if span.is_recording():
                 # Why the guard: on a non-recording span (no SDK, sampling)
@@ -791,6 +885,7 @@ class SubJobEnqueuer:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         parent_id = current_parent_id()
+        root_job_id = current_root_job_id()
         # Build every pure args value first: item and finalizer validation run
         # inside the builders, so a malformed payload refuses before any
         # capacity read or write — and each payload validates once.
@@ -798,6 +893,7 @@ class SubJobEnqueuer:
             items,
             resolved_batch_id,
             parent_id=parent_id,
+            stamp_root_job_id=root_job_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )
@@ -805,6 +901,7 @@ class SubJobEnqueuer:
             build_finalizer_args(
                 finalizer,
                 parent_id=parent_id,
+                stamp_root_job_id=root_job_id,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 item_index=len(items),
             )
@@ -916,6 +1013,7 @@ class SubJobEnqueuer:
                 items,
                 resolved_batch_id,
                 parent_id=current_parent_id(),
+                stamp_root_job_id=current_root_job_id(),
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 item_index_base=0,
             )
@@ -988,6 +1086,7 @@ class SubJobEnqueuer:
             items,
             resolved_batch_id,
             parent_id=current_parent_id(),
+            stamp_root_job_id=current_root_job_id(),
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )

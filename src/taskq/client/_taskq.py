@@ -104,6 +104,7 @@ from taskq.client._event_cursor import (
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
 from taskq.client._redis_health import ping_redis_bounded
+from taskq.client._transport import progress_event_stream
 from taskq.connections import (
     DEFAULT_PG_CONNECT_TIMEOUT,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
@@ -145,6 +146,7 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
+from taskq.progress._events import ProgressEvent
 from taskq.types import (
     BackpressureSnapshot,
     BulkCancelResult,
@@ -2046,6 +2048,74 @@ class TaskQ:
                 yield evt
                 if evt.terminal:
                     return
+
+    async def progress_stream(
+        self, job_id: JobId, *, include_children: bool = False
+    ) -> AsyncIterator[ProgressEvent]:
+        """Stream live :class:`ProgressEvent` objects for a job, or its tree.
+
+        The :class:`ProgressEvent` counterpart of :meth:`stream`: the same
+        transports, opening snapshot and failure budget, but the events carry
+        the worker's progress fields (``step``, ``percent``, ``detail``,
+        ``data``) instead of the raw row. Use it from an HTTP handler that
+        forwards progress to a browser; use :meth:`stream` when you want the
+        row's status and ``progress_state``.
+
+        The first event is the job's row as it stands when the stream opens -
+        the same contract :meth:`stream` keeps - so a caller attaching to an
+        already-running or already-finished job does not starve waiting for an
+        event that has already happened.
+
+        ``include_children=True`` streams the stamped sub-job fan-out tree
+        rooted at *job_id* - the root's own events plus every stamped
+        descendant's, at any depth, over one Redis subscription - and ends
+        only when Postgres reports that the root is terminal *and* no stamped
+        descendant is still live. Pre-stamp descendants (parent-linked rows
+        without a canonical ``root_job_id`` marker) and workflow nodes are
+        outside tree streaming, so a legacy root with unstamped descendants
+        may finish its stream before those descendants complete. Tree mode
+        requires Redis and raises :class:`NotImplementedError` without it: a
+        descendant set has no bounded Postgres poll fallback. Passing a job
+        that is itself a descendant raises :class:`ValueError` (naming its
+        root when stamped, or stating that its root cannot be determined for a
+        parent-linked row without a canonical ``root_job_id`` marker).
+
+        Raises:
+            RuntimeError: called before ``open()`` or after ``close()``.
+            KeyError: the job exists in neither ``jobs`` nor
+                ``jobs_archive``. Tree mode reads after subscribing and
+                releases the subscription before this escapes.
+            ValueError: *job_id* is not a valid UUID, or
+                ``include_children=True`` was given a sub-job rather than a
+                tree root (including a parent-linked row whose root cannot be
+                determined).
+            NotImplementedError: the backend has no pub/sub, or
+                ``include_children=True`` was asked for without Redis.
+            ProgressTreeTooLargeError: a tree stream observed more than 4096
+                distinct jobs across the stream's lifetime.
+            StreamUnavailable: the job row could not be re-read for the
+                transport's failure budget.
+        """
+        client = self._require_open()
+        # Single-job mode reads once inside progress_event_stream (raising
+        # KeyError promptly when missing_is_error=True); tree mode subscribes
+        # to both channels before its root read and releases them on KeyError.
+        # aclosing: the transport chain is closed FROM here on every exit that
+        # is not its own exhaustion (a consumer ``break``), so no generator is
+        # left for the GC's asyncgen finalizer and the pubsub is released
+        # inside the call.
+        async with contextlib.aclosing(
+            progress_event_stream(
+                client.backend,
+                job_id,
+                redis_client=client.redis_client,
+                schema_name=self._schema,
+                include_children=include_children,
+                missing_is_error=True,
+            )
+        ) as feed:
+            async for event in feed:
+                yield event
 
     async def watch_reclaims(
         self,
