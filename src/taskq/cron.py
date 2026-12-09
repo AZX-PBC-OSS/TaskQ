@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast, get_args
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -24,24 +24,36 @@ from taskq._json import loads
 from taskq.backend._protocol import (
     DST_STRATEGIES,
     Backend,
+    CronScheduleOwner,
     DstStrategy,
     IdentityKey,
+    ScheduleConvergenceResult,
     ScheduleRecord,
     ScheduleUpdateArgs,
+    validate_cron_expr,
+    validate_cron_owner,
+    validate_timezone,
 )
 from taskq.exceptions import SystemExitCarrierError
 from taskq.obs import get_logger
 
 __all__ = [
     "DST_STRATEGIES",
+    "CronDefinitionOwner",
+    "CronScheduleOwner",
     "CronScheduleSpec",
     "DstStrategy",
+    "ScheduleConvergenceResult",
     "ScheduleHandle",
     "ScheduleRecord",
     "compute_next_fire_after",
     "cron",
     "resolve_payload",
 ]
+
+type CronDefinitionOwner = Literal["operator", "code"]
+
+_CRON_DEFINITION_OWNERS: Final[frozenset[str]] = frozenset(get_args(CronDefinitionOwner.__value__))
 
 _log = get_logger(__name__)
 
@@ -447,7 +459,7 @@ def _compute_next_fire_after_walking(
     # only needed on the cron-tick path, not for ``import taskq``.
     from croniter import croniter
 
-    tz = ZoneInfo(timezone_name)
+    tz = validate_timezone(timezone_name)
     after_local = after.astimezone(tz)
 
     # A repeated range plays twice: its wall matches fire once as fold-0
@@ -676,9 +688,11 @@ class CronScheduleSpec:
     """Immutable specification for a cron schedule row.
 
     Created by the :func:`cron` decorator or constructed directly for
-    ``register_cron()``.  ``payload_factory`` and ``static_payload`` are
-    mutually exclusive, setting both raises :class:`ValueError` at
-    construction time (via :func:`cron`).
+    ``register_cron()``. ``owner`` and ``definition_owner`` are validated at
+    construction time (``__post_init__``), while ``cron_expr``, ``timezone``,
+    ``dst_strategy``, and ``payload_factory``/``static_payload`` mutual
+    exclusion are validated at registration (:func:`cron` /
+    :func:`~taskq.scheduler.register_cron`).
 
     ``dst_strategy`` controls how DST gaps and overlaps are handled.
     See :data:`DstStrategy` for the semantics of each strategy.
@@ -694,6 +708,18 @@ class CronScheduleSpec:
     * ``"operator"``: an operator owns the lifecycle (a schedule created
       through ``JobsClient.create_schedule``). The registration pass never
       re-enables it, whatever disabled it.
+
+    ``definition_owner`` is orthogonal to ``owner`` and controls whether worker
+    startup converges an existing row's definition columns (``cron_expr``,
+    ``timezone``, ``dst_strategy``, ``payload_factory``, ``identity_key``, and
+    ``metadata["static_payload"]``):
+
+    * ``"operator"`` (default): create-only, skip-on-conflict with drift
+      warnings when the stored row differs from the code declaration.
+    * ``"code"``: atomically converge the stored definition on conflict while
+      preserving ``enabled``, ``disabled_by``, failure counters, and unrelated
+      metadata keys, recomputing ``next_fire_at`` only when ``cron_expr``,
+      ``timezone``, or ``dst_strategy`` actually changed.
     """
 
     actor: str
@@ -705,7 +731,16 @@ class CronScheduleSpec:
     name: str = ""
     identity_key: IdentityKey | None = None
     enabled: bool = True
-    owner: Literal["code", "operator"] = "code"
+    owner: CronScheduleOwner = "code"
+    definition_owner: CronDefinitionOwner = "operator"
+
+    def __post_init__(self) -> None:
+        validate_cron_owner(self.owner)
+        if self.definition_owner not in _CRON_DEFINITION_OWNERS:
+            raise ValueError(
+                f"Invalid definition_owner: {self.definition_owner!r}; "
+                f"valid definition owners are {sorted(_CRON_DEFINITION_OWNERS)}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,6 +803,7 @@ def cron(
     timezone: str = "UTC",
     dst_strategy: DstStrategy = "skip",
     enabled: bool = True,
+    definition_owner: CronDefinitionOwner = "operator",
 ) -> CronScheduleSpec:
     """Declare a cron schedule and auto-register it.
 
@@ -776,18 +812,20 @@ def cron(
     matches no calendar date (day 30 in February, day 31 in a 30-day
     month) also raises :class:`ValueError`.  Raises
     :class:`ValueError` if both *payload_factory* and *static_payload*
-    are provided.
+    are provided, or if *timezone*, *dst_strategy*, or *definition_owner*
+    is invalid.
 
     The returned :class:`CronScheduleSpec` is registered via
     :func:`~taskq.scheduler.register_cron` at decoration time so
     decorated schedules are auto-discovered at worker startup without
     any explicit ``register_cron()`` call.
 
-    Startup auto-discovery is **create-only, skip-on-conflict**.  Existing
-    ``cron_schedules`` rows are never modified by the decorator
-    registration pass.  If a ``@cron`` decorator's parameters change
-    after the schedule was first registered, the operator must manually
-    update or delete and recreate the schedule.
+    By default (``definition_owner="operator"``), startup auto-discovery is
+    **create-only, skip-on-conflict** and logs drift warnings when the stored
+    row differs from the code declaration. Passing ``definition_owner="code"``
+    opts into converging the stored definition columns on worker boot while
+    preserving ``enabled``, ``disabled_by``, failure counters, and unrelated
+    metadata keys.
 
     Args:
         dst_strategy: How to handle DST gaps and overlaps.
@@ -796,13 +834,11 @@ def cron(
             earlier wall-clock time in overlaps. ``allof`` fires at
             both occurrences in overlaps (the caller receives two
             datetimes from ``compute_next_fire_after``).
+        definition_owner: Controls whether worker startup leaves existing
+            definitions untouched (``"operator"``, default) or converges
+            them to match the declaration (``"code"``).
     """
-    # Lazy import (see compute_next_fire_after): validated on first
-    # decoration, not at module import.
-    from croniter import croniter
-
-    if not croniter.is_valid(expression):
-        raise ValueError(f"Invalid cron expression: {expression!r}")
+    validate_cron_expr(expression)
     if payload_factory is not None and static_payload is not None:
         raise ValueError(
             "payload_factory and static_payload are mutually exclusive; "
@@ -818,6 +854,7 @@ def cron(
         name=name,
         identity_key=identity_key,
         enabled=enabled,
+        definition_owner=definition_owner,
     )
     from taskq.scheduler import register_cron
 

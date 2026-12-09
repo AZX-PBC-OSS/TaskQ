@@ -219,17 +219,23 @@ spec:
               mode will degrade to polling. Investigate Redis connectivity.
 
         - alert: TaskQCronScheduleDisabled
-          expr: taskq_cron_disabled_schedules > 0
+          expr: taskq_cron_failure_disabled_schedules > 0
           for: 0m
           labels:
             severity: warning
           annotations:
-            summary: "{{ $value }} TaskQ cron schedule(s) auto-disabled"
+            summary: "{{ $value }} TaskQ cron schedule(s) auto-disabled by fire failures"
             description: >-
-              One or more cron schedules have been auto-disabled after 3
-              consecutive payload_factory failures (§6.6 three-strike rule).
-              Inspect cron_schedules.last_fire_error to identify the
-              affected schedule(s) and fix the payload_factory.
+              One or more cron schedules have been auto-disabled after
+              consecutive payload_factory / fire failures (disabled_by = 'auto'
+              with last_fire_error set). Intentional operator pauses
+              (disabled_by = 'operator') and bulk lane teardowns via
+              disable_schedules_for_actors (disabled_by = 'auto' with
+              last_fire_error NULL) do not trigger this alert; monitor
+              taskq_cron_disabled_schedules for total disabled fleet inventory.
+              Inspect cron_schedules.last_fire_error and consecutive_failures to
+              identify and fix the failing schedule(s). Runbook:
+              docs/guides/runbooks.md#taskqcronscheduledisabled
 
         - alert: TaskQScheduledBacklogGrowing
           expr: taskq_jobs_oldest_due_age_seconds > 300 and (taskq_jobs_scheduled_count > (taskq_jobs_scheduled_count offset 5m) or changes(taskq_jobs_scheduled_count[5m]) == 0)
@@ -307,7 +313,7 @@ spec:
               (queue_depth, backlog_detection, actor_backlog,
               reservation_slots, wf_progress, chain_barriers, terminal_hooks,
               cancel_pending, retry_ladder, ratelimit_buckets, queue_paused,
-              dead_letter) are reads that
+              dead_letter, cron_disabled) are reads that
               did not happen for ANY reason, counted every failure because a
               dead sampler's gauges
               go stale or absent while nothing else names the loss — the

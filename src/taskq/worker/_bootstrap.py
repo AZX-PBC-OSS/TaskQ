@@ -52,7 +52,7 @@ from taskq.auth import (
     make_pg_pool_factory,
     reload_schedule_of,
 )
-from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs
+from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
 from taskq.backend.clock import Clock, SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._enqueuer import SubJobEnqueuer
@@ -1294,16 +1294,22 @@ async def _register_cron_schedules(
 ) -> None:
     """Register every code-declared cron spec against the database.
 
-    Create-first: a fresh spec inserts its row, seeded with the PG server
-    clock (the cron tick's due-check and catch-up cutoff are server-side, so
-    a Python-clock seed would shift the first fire by the app↔DB skew). On
-    conflict the pass is otherwise write-free -- an operator's runtime change
-    (disable, retime) must not be reverted by a redeploy -- except the one
-    ownership-driven recovery in :func:`_revert_stale_auto_disable`: a stale
-    auto-disable of a code-owned schedule (an ``'auto'`` marker, or the
-    mixed-version deploy's unmarked fingerprint of one). Structural drift
-    (cron_expr, timezone, dst_strategy the row kept despite a changed
-    declaration) is warned, never written, by :func:`_warn_on_cron_drift`.
+    Every spec is seeded with the PG server clock (the cron tick's due-check
+    and catch-up cutoff are server-side, so a Python-clock seed would shift
+    the first fire by the app↔DB skew).
+
+    When ``spec.definition_owner == "operator"`` (default), registration is
+    create-first, skip-on-conflict: an operator's runtime edits survive
+    redeploys, stale auto-disables are recovered via
+    :func:`_revert_stale_auto_disable`, and structural drift is warned by
+    :func:`_warn_on_cron_drift`.
+
+    When ``spec.definition_owner == "code"``, registration converges the
+    definition columns atomically via :meth:`Backend.converge_schedule`
+    (preserving ``enabled``, ``disabled_by``, failure counters, and unrelated
+    metadata keys), emits ``cron-schedule-registered`` or
+    ``cron-schedule-converged``, runs :func:`_revert_stale_auto_disable` on
+    existing rows, and skips drift warnings.
     """
     async with deps.dispatcher_pool.acquire(
         timeout=settings.dispatcher_command_timeout
@@ -1320,39 +1326,54 @@ async def _register_cron_schedules(
         metadata: dict[str, object] = {}
         if spec.static_payload is not None:
             metadata["static_payload"] = spec.static_payload
-        try:
-            await backend.create_schedule(
-                ScheduleCreateArgs(
+        create_args = ScheduleCreateArgs(
+            actor=spec.actor,
+            cron_expr=spec.cron_expr,
+            timezone=spec.timezone,
+            next_fire_at=next_fire,
+            dst_strategy=spec.dst_strategy,
+            payload_factory=spec.payload_factory,
+            enabled=spec.enabled,
+            owner=spec.owner,
+            name=spec.name,
+            identity_key=spec.identity_key,
+            metadata=metadata,
+        )
+        if spec.definition_owner == "code":
+            result = await backend.converge_schedule(create_args)
+            if result.created:
+                _startup_log.info(
+                    "cron-schedule-registered",
                     actor=spec.actor,
-                    cron_expr=spec.cron_expr,
-                    timezone=spec.timezone,
-                    next_fire_at=next_fire,
-                    dst_strategy=spec.dst_strategy,
-                    payload_factory=spec.payload_factory,
-                    enabled=spec.enabled,
-                    owner=spec.owner,
                     name=spec.name,
-                    identity_key=spec.identity_key,
-                    metadata=metadata,
+                    expr=spec.cron_expr,
+                    next_fire_at=result.schedule.next_fire_at.isoformat(),
                 )
-            )
+            else:
+                _startup_log.info(
+                    "cron-schedule-converged",
+                    actor=spec.actor,
+                    name=spec.name,
+                    expr=spec.cron_expr,
+                    next_fire_at=result.schedule.next_fire_at.isoformat(),
+                )
+                reverted = await _revert_stale_auto_disable(deps, settings, spec)
+                if reverted:
+                    _startup_log.info(
+                        "cron-schedule-auto-disable-reverted",
+                        actor=spec.actor,
+                        name=spec.name,
+                    )
+                else:
+                    _warn_if_disabled_unowned(spec, result.schedule)
+                    _warn_if_converged_remains_enabled(spec, result.schedule)
+            continue
+        try:
+            await backend.create_schedule(create_args)
         except asyncpg.UniqueViolationError:
             # Why: the (actor, name) UNIQUE constraint means a schedule
-            # for this (actor, name) already exists; this registration
-            # pass never modifies existing rows except the narrow
-            # auto-disable recovery below.
-            #
-            # Create-only is deliberate -- an operator's runtime change
-            # (disable, retime) must not be reverted by a redeploy. But
-            # it also means that changing a @cron decorator's cron_expr,
-            # timezone or dst_strategy in code deploys "successfully"
-            # and silently keeps the old cadence. Structural
-            # actor_config drift raises ActorConfigDriftList and refuses
-            # to start; cron drift produced one debug line that named
-            # the code's values and never compared them to the stored
-            # row, so the mismatch itself was undetectable at any log
-            # level. Compare and warn, without changing the write
-            # semantics.
+            # for this (actor, name) already exists; operator-owned definitions
+            # are never modified except the narrow auto-disable recovery below.
             reverted = await _revert_stale_auto_disable(deps, settings, spec)
             if reverted:
                 _startup_log.info(
@@ -1360,24 +1381,92 @@ async def _register_cron_schedules(
                     actor=spec.actor,
                     name=spec.name,
                 )
-            await _warn_on_cron_drift(backend, spec)
+            existing_row = await _warn_on_cron_drift(backend, spec)
+            if not reverted and existing_row is not None:
+                _warn_if_disabled_unowned(spec, existing_row)
         else:
             _startup_log.info(
                 "cron-schedule-registered",
                 actor=spec.actor,
+                name=spec.name,
                 expr=spec.cron_expr,
                 next_fire_at=next_fire.isoformat(),
             )
 
 
-async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
-    """Compare a code-declared cron spec against its stored row and warn on drift.
+def _warn_if_disabled_unowned(spec: CronScheduleSpec, row: ScheduleRecord) -> None:
+    """Warn when an enabled code declaration meets an unowned NULL-disabled row.
 
-    Only the fields a redeploy cannot change are compared. ``enabled`` is
-    deliberately excluded: it is operator-controlled at runtime (the admin UI
-    and CLI toggle it), so a disabled schedule is an intentional state, not
-    drift, and warning about it every startup would train operators to ignore
-    the event.
+    Rows created disabled with ``owner='code'`` (such as a staged
+    ``CronScheduleSpec(enabled=False)``) store ``disabled_by=NULL``; during
+    mixed-version rolling deploys an unmarked older-pod disable can also carry
+    ``disabled_by=NULL``. Flipping the declaration to ``enabled=True`` does not
+    auto-enable un-fingerprinted NULL-disabled rows because convergence
+    preserves ``enabled`` and recovery targets only ``disabled_by='auto'`` (or
+    legacy failure-fingerprinted rows). Surface the mismatch loudly so operators
+    enable the row explicitly rather than assuming the redeploy turned it on.
+    """
+    if not spec.enabled or row.enabled or row.disabled_by is not None:
+        return
+    schedule_id = str(row.id)
+    _startup_log.warning(
+        "cron-schedule-disabled-unowned",
+        kind="cron_schedule_disabled_unowned",
+        actor=spec.actor,
+        name=spec.name,
+        schedule_id=schedule_id,
+        remedy=(
+            "stored schedule is disabled with disabled_by=NULL (e.g. created "
+            "disabled with owner='code' or CronScheduleSpec(enabled=False), or "
+            "an unmarked write from an older pod during a mixed-version roll) "
+            "while the code declaration has enabled=True. Worker startup does "
+            "not auto-enable unowned disabled rows; call "
+            f"client.update_schedule(UUID({schedule_id!r}), enabled=True) "
+            "(or handle.enable()) to enable it explicitly."
+        ),
+    )
+
+
+def _warn_if_converged_remains_enabled(spec: CronScheduleSpec, row: ScheduleRecord) -> None:
+    """Warn when a ``definition_owner="code", enabled=False`` spec converges an enabled row.
+
+    Definition convergence deliberately preserves ``enabled`` so operator
+    lifecycle state survives redeploys. When code declares ``enabled=False``
+    for an existing enabled schedule, surface the mismatch loudly so operators
+    do not assume the redeploy stopped the schedule from firing.
+    """
+    if spec.enabled or not row.enabled:
+        return
+    schedule_id = str(row.id)
+    _startup_log.warning(
+        "cron-schedule-converged-remains-enabled",
+        kind="cron_schedule_converged_remains_enabled",
+        actor=spec.actor,
+        name=spec.name,
+        schedule_id=schedule_id,
+        remedy=(
+            "code declaration has definition_owner='code' and enabled=False, "
+            "but convergence preserves lifecycle state so the stored schedule "
+            "remains enabled and will keep firing. Call "
+            f"client.update_schedule(UUID({schedule_id!r}), enabled=False) "
+            "(or handle.disable()) if you intended to stop firing."
+        ),
+    )
+
+
+async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> ScheduleRecord | None:
+    """Compare a create-only (``definition_owner="operator"``) cron spec against
+    its stored row and warn on structural drift.
+
+    Specs with ``definition_owner="code"`` converge automatically via
+    :meth:`Backend.converge_schedule` and skip this check. On the default
+    create-only branch, only definition fields a redeploy leaves untouched are
+    compared. ``enabled`` is deliberately excluded: it is operator-controlled at
+    runtime (the admin UI and CLI toggle it), so a disabled schedule is an
+    intentional state, not drift, and warning about it every startup would train
+    operators to ignore the event.
+
+    Returns the matched stored :class:`ScheduleRecord` when found, else ``None``.
 
     Never raises. Drift detection must not be able to prevent a worker from
     starting -- unlike the actor_config equivalent, whose fail-fast is
@@ -1395,11 +1484,11 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
             name=spec.name,
             error=repr(exc),
         )
-        return
+        return None
 
     if not stored:
         # Raced with a delete, or the conflict came from another constraint.
-        return
+        return None
     row = stored[0]
 
     drifted: dict[str, dict[str, str]] = {}
@@ -1419,7 +1508,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
             name=spec.name,
             expr=spec.cron_expr,
         )
-        return
+        return row
 
     _startup_log.warning(
         "cron-schedule-drift",
@@ -1429,12 +1518,15 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> None:
         schedule_id=str(row.id),
         drift=drifted,
         remedy=(
-            "cron registration is create-only, so the stored row keeps the OLD "
-            "values and this worker fires on the stored cadence, not the one in "
-            "code. Apply the new values with TaskQ.update_schedule(...) (or "
-            "delete_schedule and restart to let registration recreate it)."
+            "cron registration is create-only when definition_owner='operator' "
+            "(default), so the stored row keeps the OLD values and this worker "
+            "fires on the stored cadence, not the one in code. Apply the new "
+            "values with TaskQ.update_schedule(...) (or delete_schedule and "
+            "restart to let registration recreate it), or opt into "
+            "definition_owner='code' to converge definitions at worker startup."
         ),
     )
+    return row
 
 
 def _emit_workflow_deps_shutdown_budget_warning(
@@ -1983,14 +2075,17 @@ async def _main(
     ``_cron_registry`` is the resolved list of :class:`CronScheduleSpec`
     objects to auto-register at startup.  Populated by ``worker_main``
     from either the explicit ``cron_registry`` argument or
-    ``get_registered_crons()``.  For each spec, ``backend.create_schedule``
-    is called with a :class:`ScheduleCreateArgs` inside ``try/except
-    asyncpg.UniqueViolationError``, the ``(actor, name)`` UNIQUE constraint
-    makes this registration pass create-only and skip-on-conflict. The conflict
-    branch calls
-    :func:`_warn_on_cron_drift`, which compares the code-declared spec against
-    the stored row and warns when they differ. Write semantics are unchanged ,
-    detection only.
+    ``get_registered_crons()``.  Specs with ``definition_owner="operator"``
+    (the default) are **create-only, skip-on-conflict**:
+    ``backend.create_schedule`` is called inside ``try/except
+    asyncpg.UniqueViolationError``, and conflicts run stale auto-disable
+    recovery (:func:`_revert_stale_auto_disable`) followed by
+    :func:`_warn_on_cron_drift`.  Specs opting into
+    ``definition_owner="code"`` call :meth:`Backend.converge_schedule` to
+    atomically insert or converge definition columns on conflict (preserving
+    ``enabled``, ``disabled_by``, failure counters, and unrelated metadata
+    keys), skip drift warnings, and run stale auto-disable recovery on
+    existing rows.
 
     ``rate_limit_registry`` is the :class:`RateLimitRegistry` this worker
     owns and dispatches against.  Resolution order: explicit argument →
@@ -3610,17 +3705,29 @@ def worker_main(
     ``cron_registry`` is an optional list of :class:`CronScheduleSpec`
     objects to auto-register at startup.  When ``None`` (the default),
     ``get_registered_crons()`` is used instead, schedules declared via
-    the ``@cron`` decorator are auto-discovered.  When an explicit list
+    the ``cron()`` helper are auto-discovered.  When an explicit list
     is passed (even empty ``[]``), only those schedules are registered;
-    decorator-registered schedules are skipped.  For each spec, a direct
-    ``INSERT into … cron_schedules`` is executed inside
-    ``try/except asyncpg.UniqueViolationError: pass``, the DB ``(actor, name)``
-    UNIQUE constraint prevents duplicates, so concurrent worker replicas
-    can safely race.  Startup auto-discovery is **create-only,
-    skip-on-conflict**: existing ``cron_schedules`` rows are never
-    modified by the registration pass.  If a ``@cron`` decorator's
-    parameters change after the schedule was first registered, the
-    operator must manually update or delete and recreate the schedule.
+    decorator-registered schedules are skipped.  The database
+    ``(actor, name)`` UNIQUE constraint prevents duplicates on both
+    registration branches, so concurrent worker replicas can safely race:
+
+    * **Default (``definition_owner="operator"``):** startup registration
+      is **create-only, skip-on-conflict** via ``backend.create_schedule``
+      inside ``try/except asyncpg.UniqueViolationError``. Existing
+      definitions are left untouched, structural drift emits
+      ``cron-schedule-drift``, and stale auto-disables are reverted for
+      ``owner="code", enabled=True`` specs. Apply definition updates via
+      ``TaskQ.update_schedule(...)`` (or delete and recreate), or opt into
+      ``definition_owner="code"``.
+    * **Opt-in (``definition_owner="code"``):** startup registration calls
+      :meth:`Backend.converge_schedule` to atomically insert or converge
+      definition columns (``cron_expr``, ``timezone``, ``dst_strategy``,
+      ``payload_factory``, ``identity_key``, and ``metadata["static_payload"]``),
+      recomputing ``next_fire_at`` only when timing changed while preserving
+      ``enabled``, ``disabled_by``, failure counters, and unrelated metadata
+      keys. Existing rows emit ``cron-schedule-converged``, skip drift
+      warnings, and run stale auto-disable recovery when
+      ``owner="code", enabled=True``.
 
     ``until_idle`` enables drain mode (see :func:`_main` for details).
     ``idle_settle_window``, ``idle_poll_interval``, and

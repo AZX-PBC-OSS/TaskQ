@@ -404,6 +404,11 @@ class TestCronCounters:
         assert series[0].value == 1.0, (
             "the failing factory schedule was not auto-disabled by the run's own three-strike rule"
         )
+        failure_series = live.series("taskq_cron_failure_disabled_schedules")
+        assert failure_series, "failure-disabled-schedules gauge absent"
+        assert failure_series[0].value == 1.0, (
+            "failure-count auto-disable must populate taskq_cron_failure_disabled_schedules"
+        )
 
     def test_budget_deferrals_from_the_monopolizer_shape(self, live: Exposition) -> None:
         """Three slow factories drain their backlogs burning the tick's
@@ -981,7 +986,19 @@ def _build_promtool_cases(live: Exposition) -> list[dict[str, Any]]:
         _firing_case(
             "TaskQCronScheduleDisabled",
             [
+                ("taskq_cron_failure_disabled_schedules", {}, "2+0x30"),
+            ],
+            "1m",
+        )
+    )
+    # Intentional operator pauses and bulk lane teardowns raise total disabled
+    # inventory without raising failure-disabled schedules; alert stays silent.
+    cases.append(
+        _silent_case(
+            "TaskQCronScheduleDisabled",
+            [
                 ("taskq_cron_disabled_schedules", {}, "2+0x30"),
+                ("taskq_cron_failure_disabled_schedules", {}, "0+0x30"),
             ],
             "1m",
         )

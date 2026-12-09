@@ -68,6 +68,7 @@ from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
+    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     IDEMPOTENCY_KEY_BYTES_CEILING,
     MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
@@ -692,6 +693,18 @@ class TaskQSettings(DotEnvConfig):
         "long instead of hanging it - and every other request behind it - until "
         "the client gives up. The query itself is bounded by the pool's "
         "command_timeout.",
+        validator=_finite_float,
+    )
+    schedule_drain_statement_timeout_ms: float = Field(
+        default=DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
+        ge=50.0,
+        le=86_400_000.0,
+        description="TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS (milliseconds). "
+        "Server-side statement_timeout applied via SET LOCAL to each batch of "
+        "foreground schedule bulk drains (disable_schedules_for_actors and "
+        "recover_auto_disabled_schedules). Decoupled from "
+        "event_writer_statement_timeout_ms because schedule drains never write "
+        "job_events and are not bounded by reclaim_event_visibility_delay.",
         validator=_finite_float,
     )
     admin_actions_enabled: bool = Field(

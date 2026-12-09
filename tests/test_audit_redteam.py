@@ -73,6 +73,7 @@ class _TestBackendSettings:
     result_max_bytes: int = MAX_RESULT_BYTES
     event_writer_batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE
     event_writer_statement_timeout_ms: float = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS
+    schedule_drain_statement_timeout_ms: float = 4000.0
     event_writer_reduced_batch_divisor: int = 4
     sweep_breaker_failure_threshold: int = 3
     sweep_breaker_window_secs: float = 600.0

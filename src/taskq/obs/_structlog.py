@@ -113,6 +113,7 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``stale-batches-completed``,
 ``sweep-evicted-*``,
 ``cron-schedule-registered``,
+``cron-schedule-converged``,
 ``cron-schedule-already-registered``,
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
@@ -177,8 +178,12 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``cron-fire-budget-deferred``,
 ``cron-schedule-drift``,
 ``cron-schedule-drift-check-failed``,
+``cron-schedule-disabled-unowned``,
+``cron-schedule-converged-remains-enabled``,
 ``cron-schedule-auto-disable-*``,
-``cron-*-recovery-failed``
+``cron-*-recovery-failed``,
+``schedule-bulk-drain-aborted``,
+``schedule-bulk-drain-deadlock-retry``,
 ``sweep-*-failed``,                    ANOMALY     Sweep/infra failures.
 ``cleanup-stale-workers-failed``,
 ``stale-batches-sweep-failed``,
@@ -385,6 +390,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "sweep-evicted-idle-keyed-rate-limits",
         # Cron ops completions.
         "cron-schedule-registered",
+        "cron-schedule-converged",
         "cron-schedule-already-registered",
     }
 )
@@ -431,10 +437,14 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "cron-fire-budget-deferred",
         "cron-schedule-drift",
         "cron-schedule-drift-check-failed",
+        "cron-schedule-disabled-unowned",
+        "cron-schedule-converged-remains-enabled",
         "cron-schedule-auto-disable-reverted",
         "cron-schedule-auto-disable-reverted-at-takeover",
         "cron-schedule-takeover-recovery-failed",
         "cron-takeover-recovery-failed",
+        "schedule-bulk-drain-aborted",
+        "schedule-bulk-drain-deadlock-retry",
         "sweep-expired-locks-failed",
         "sweep-deadline-exceeded-failed",
         "sweep-leaked-slots-failed",

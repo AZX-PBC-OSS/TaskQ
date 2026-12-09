@@ -838,6 +838,10 @@ class MaintenanceLeader:
         # lease this process no longer holds, and a frozen one masks the
         # failover the gauge exists to make visible.
         _otel.clear_leader_lease_expires_in_seconds()
+        # Clear both leader-sampled disabled-schedule gauges to absent (None)
+        # so a demoted pod stops exporting stale cron counts rather than
+        # claiming 0 over a table it no longer samples.
+        _otel.clear_disabled_schedules_count()
 
     async def _close_leader_owned_conns(self, *, mid_run: bool = True) -> None:
         """Demote, then close the leader-owned dedicated conns, bounded.
@@ -2429,6 +2433,11 @@ class MaintenanceLeader:
                     # only a ROLLBACK outliving it falls to the outer scope's
                     # unwind share - so a parked unwind is cut rather than
                     # parking the loop with no timer left.
+                    tick_elected_at = (
+                        self._deps.leader_term.elected_at
+                        if self._deps.leader_term is not None
+                        else None
+                    )
                     async with asyncio.timeout_at(iteration_end - unwind_bound):
                         async with conn.transaction():
                             tx_entered = True
@@ -2440,6 +2449,15 @@ class MaintenanceLeader:
                                 self._worker_id,
                                 limit=self._deps.settings.cron_tick_limit,
                                 actor_policies=self._actor_policies,
+                                is_leader=lambda elected_at=tick_elected_at: (
+                                    self._deps.leading()
+                                    and (
+                                        self._deps.leader_term.elected_at
+                                        if self._deps.leader_term is not None
+                                        else None
+                                    )
+                                    == elected_at
+                                ),
                             )
                 guard.ok()
             except TRANSIENT_PG_ERRORS as exc:

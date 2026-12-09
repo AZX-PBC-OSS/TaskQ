@@ -4,6 +4,8 @@
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import asyncio
+import contextlib
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -23,6 +25,7 @@ from taskq._ids import new_base62, new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.ops import _fetch_redis_rl_state
+from tests._pg_locks import wait_for_lock_waiter
 
 from . import StubBackend, StubPipelinedRedis, _stub_job_row, _StubPool
 
@@ -68,6 +71,7 @@ async def _seed_schedule(
     schema: str,
     *,
     actor: str,
+    cron_expr: str = "* * * * *",
     enabled: bool = True,
     payload_factory: str | None = None,
     next_fire_at: datetime | None = None,
@@ -79,9 +83,10 @@ async def _seed_schedule(
         f"""INSERT INTO "{schema}".cron_schedules (
                 id, actor, cron_expr, timezone, dst_strategy, payload_factory,
                 enabled, next_fire_at, metadata)
-            VALUES ($1, $2, '* * * * *', 'UTC', 'skip', $3, $4, $5, $6::jsonb)""",
+            VALUES ($1, $2, $3, 'UTC', 'skip', $4, $5, $6, $7::jsonb)""",
         sid,
         actor,
+        cron_expr,
         payload_factory,
         enabled,
         next_fire_at if next_fire_at is not None else datetime.now(UTC),
@@ -1032,6 +1037,73 @@ async def test_schedule_skip_redirects_on_success(
     )
     assert isinstance(written_next, datetime)
     assert written_next > db_before
+
+
+async def test_schedule_skip_serializes_with_concurrent_timing_update(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """POST /schedules/{id}/skip locks the schedule row with FOR UPDATE so it
+    serializes behind a concurrent timing change and computes the skipped fire
+    from the newly committed expression rather than overwriting it."""
+    schema = module_pg_schema.schema_name
+    sid = await _seed_schedule(
+        clean_pg_conn,
+        schema,
+        actor="skip_race",
+        cron_expr="0 * * * *",
+        next_fire_at=datetime.now(UTC) + timedelta(minutes=30),
+    )
+    token = await _ops_csrf_token(module_pg_pool, schema)
+    app = _ops_app(module_pg_pool, schema)
+
+    holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+    skip_task: asyncio.Task[httpx.Response] | None = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            async with holder.transaction():
+                await holder.execute(
+                    f'UPDATE "{schema}".cron_schedules SET cron_expr = $2 WHERE id = $1',
+                    sid,
+                    "37 9 * * *",
+                )
+                skip_task = asyncio.create_task(
+                    client.post(
+                        f"/schedules/{sid}/skip",
+                        data={"csrf_token": token},
+                        follow_redirects=False,
+                    )
+                )
+                try:
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment=("FOR UPDATE", "cron_schedules"),
+                        schema=schema,
+                    )
+                except BaseException:
+                    skip_task.cancel()
+                    raise
+            resp = await skip_task
+    finally:
+        if skip_task is not None:
+            if not skip_task.done():
+                skip_task.cancel()
+            with contextlib.suppress(BaseException):
+                await skip_task
+        await holder.close()
+
+    assert resp.status_code == 303
+    row = await clean_pg_conn.fetchrow(
+        f'SELECT cron_expr, next_fire_at FROM "{schema}".cron_schedules WHERE id = $1',
+        sid,
+    )
+    assert row is not None
+    assert row["cron_expr"] == "37 9 * * *"
+    assert row["next_fire_at"].astimezone(UTC).strftime("%H:%M") == "09:37"
 
 
 async def test_schedule_skip_returns_404_when_not_found(

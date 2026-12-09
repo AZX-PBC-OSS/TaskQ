@@ -28,6 +28,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
+import structlog.testing
 from asyncpg.exceptions import InterfaceError, UniqueViolationError
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
@@ -130,17 +131,8 @@ class _FakeCronConn(FakeConn):
         raise AssertionError(f"unexpected fetchval: {sql}")
 
     async def execute(self, sql: str, *args: object) -> str:
-        """The tick's two batched UPDATE shapes, named (the house
-        fail-closed rule): the success branch's
-        last_fired_at stamp and the failure branch's strike UPDATE. Any
-        other statement is an unnamed write this double does not model."""
+        """Any unexpected non-RETURNING statement fails loudly."""
         self.execute_calls.append((sql, args))
-        if "last_fired_at = clock_timestamp()" in sql or (
-            "consecutive_failures = f.consecutive" in sql
-        ):
-            return "UPDATE 1"
-        if "SET next_fire_at = f.next_fire" in sql:
-            return "UPDATE 1"  # the defer arm: the schedule's next fire moved out
         raise AssertionError(
             f"unexpected execute: {sql!r} (args {args!r}) - add the statement "
             "shape explicitly to this double"
@@ -163,6 +155,45 @@ class _FakeCronConn(FakeConn):
         if "pg_try_advisory_xact_lock" in sql:
             # The tick's first statement: the lock probe, nothing else.
             return [_FakeCronRecord({"got": True})]
+        if "AS failure_disabled_count" in sql:
+            return [
+                _FakeCronRecord(
+                    {
+                        "disabled_count": self._disabled_count,
+                        "failure_disabled_count": self._disabled_count,
+                    }
+                )
+            ]
+        if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = CASE" in sql:
+            ids = args[0]
+            next_fires = args[1]
+            assert isinstance(ids, list) and isinstance(next_fires, list)
+            return [
+                _FakeCronRecord({"id": sid, "next_fire_at": nfa, "next_fire_advanced": True})
+                for sid, nfa in zip(ids, next_fires, strict=True)
+            ]
+        if "consecutive_failures = s.consecutive_failures + 1" in sql:
+            ids = args[0]
+            threshold = args[2]
+            assert isinstance(ids, list) and isinstance(threshold, int)
+            prior_by_id = {
+                row["id"]: int(row["consecutive_failures"] or 0) for row in self.schedule_rows
+            }
+            returned: list[_FakeCronRecord] = []
+            for sid in ids:
+                next_cf = prior_by_id.get(sid, 0) + 1
+                auto_disabled = next_cf >= threshold
+                returned.append(
+                    _FakeCronRecord(
+                        {
+                            "id": sid,
+                            "consecutive_failures": next_cf,
+                            "enabled": not auto_disabled,
+                            "auto_disabled": auto_disabled,
+                        }
+                    )
+                )
+            return returned
         if "cron_schedules" in sql:
             # The tick's second statement: the due read. The planning clock
             # rides every row; an empty due set is no rows at all.
@@ -287,8 +318,8 @@ def _failure_updates(
     """The recorded failure-branch UPDATEs, identified by their SET spelling."""
     return [
         (sql, args)
-        for sql, args in conn.execute_calls
-        if "consecutive_failures = f.consecutive" in sql
+        for sql, args in conn.fetch_calls
+        if "consecutive_failures = s.consecutive_failures + 1" in sql
     ]
 
 
@@ -297,9 +328,7 @@ def _success_updates(
 ) -> list[tuple[str, tuple[object, ...]]]:
     """The recorded success-branch UPDATEs, identified by their SET spelling."""
     return [
-        (sql, args)
-        for sql, args in conn.execute_calls
-        if "last_fired_at = clock_timestamp()" in sql
+        (sql, args) for sql, args in conn.fetch_calls if "last_fired_at = clock_timestamp()" in sql
     ]
 
 
@@ -911,8 +940,8 @@ async def test_cron_enqueue_failure_counts_and_autodisables(
     assert fired == 0, "a tick whose enqueue failed fires nothing"
     failure_updates = _failure_updates(conn)
     assert len(failure_updates) == 3
-    disable_flags = [args[3] for _sql, args in failure_updates]
-    assert disable_flags == [[False], [False], [True]]
+    thresholds = [args[2] for _sql, args in failure_updates]
+    assert thresholds == [3, 3, 3]
     _, third_args = failure_updates[2]
     third_error_texts: object = third_args[1]
     assert isinstance(third_error_texts, list)
@@ -1039,8 +1068,7 @@ async def test_singleton_race_between_preflight_and_insert_strikes_only_the_race
     assert "jobs_singleton_uniq" in str(error_texts[0]), (
         "the strike must carry the real constraint name as the reason"
     )
-    assert args[2] == [1], "a first race loss is one strike, not three"
-    assert args[3] == [False], "a first race loss must not auto-disable"
+    assert args[2] == settings.cron_auto_disable_threshold
     success_updates = _success_updates(conn)
     assert len(success_updates) == 1
     _sql, success_args = success_updates[0]
@@ -1240,10 +1268,10 @@ async def test_transient_after_strikes_emits_no_failure_telemetry(
         """The successes UPDATE - the statement after the strikes were
         computed - dies with a transient error (server timeout)."""
 
-        async def execute(self, sql: str, *args: object) -> str:
+        async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
             if "last_fired_at = clock_timestamp()" in sql:
                 raise TimeoutError("successes UPDATE timed out")
-            return await super().execute(sql, *args)
+            return await super().fetch(sql, *args)
 
     class _RacedBackend(InMemoryBackend):
         """First batched INSERT hits the raced blocker; the survivors'
@@ -1645,9 +1673,10 @@ async def test_second_violation_on_retry_strikes_both_and_exits() -> None:
     )
     backend = _TwoRacedSingletonBackend()
 
+    settings = _cron_settings()
     fired = await _tick(
         conn,
-        _cron_settings(),
+        settings,
         backend,
         actor_policies={
             "raced_a": ActorFirePolicy(singleton=True),
@@ -1665,8 +1694,7 @@ async def test_second_violation_on_retry_strikes_both_and_exits() -> None:
     assert len(failure_updates) == 1, "one batched failures UPDATE carries both strikes"
     _sql, args = failure_updates[0]
     assert args[0] == [a_id, b_id], f"both raced schedules struck, in strike order; got {args[0]}"
-    assert args[2] == [1, 1], "each raced schedule takes exactly one strike"
-    assert args[3] == [False, False], "a first race loss must not auto-disable"
+    assert args[2] == settings.cron_auto_disable_threshold
     success_updates = _success_updates(conn)
     assert len(success_updates) == 1
     _sql, success_args = success_updates[0]
@@ -1891,11 +1919,8 @@ def _suppression_updates(
     conn: _FakeCronConn,
 ) -> list[tuple[str, tuple[object, ...]]]:
     """The recorded suppression-branch UPDATEs, identified by their SET
-    spelling (the success UPDATE shares the ``next_fire_at = f.next_fire``
-    tail but begins its SET with ``last_fired_at``)."""
-    return [
-        (sql, args) for sql, args in conn.execute_calls if "SET next_fire_at = f.next_fire" in sql
-    ]
+    spelling (the success UPDATE begins its SET with ``last_fired_at``)."""
+    return [(sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = CASE" in sql]
 
 
 class _SteppableMonotonic:
@@ -2072,8 +2097,7 @@ async def test_one_hung_factory_strikes_itself_and_defers_its_healthy_factory_pe
     assert len(failure_updates) == 1
     _, failure_args = failure_updates[0]
     assert failure_args[0] == [hung_id], "only the schedule whose factory RAN is struck"
-    assert failure_args[2] == [1]
-    assert failure_args[3] == [False]
+    assert failure_args[2] == settings.cron_auto_disable_threshold
     error_texts: object = failure_args[1]
     assert isinstance(error_texts, list)
     error_text = str(error_texts[0])
@@ -2308,8 +2332,7 @@ async def test_the_march_arc_defers_the_peer_quietly_until_the_operator_knob_fre
         "the knob's intended consequence: a factory slower than the "
         "declared budget takes the strike it has earned"
     )
-    assert failure_args[2] == [1], "the monopolizer's drain starts at strike one"
-    assert failure_args[3] == [False]
+    assert failure_args[2] == knob_settings.cron_auto_disable_threshold
     success_ids = _success_updates(conn)[0][1][0]
     assert success_ids == [peer_id], "the starved peer fires the very tick the knob tightens"
     assert granted[-1] == pytest.approx(0.4), (
@@ -2392,7 +2415,8 @@ async def test_healthy_factory_peer_survives_the_hung_neighbours_drain_and_fires
             schedule_rows=_rows_for_tick(tick_no, include_hung=True),
             actor_config_rows=actor_rows,
         )
-        await _tick(conn, settings, backend)
+        with structlog.testing.capture_logs() as tick_logs:
+            await _tick(conn, settings, backend)
 
         failure_updates = _failure_updates(conn)
         assert len(failure_updates) == 1, (
@@ -2400,11 +2424,13 @@ async def test_healthy_factory_peer_survives_the_hung_neighbours_drain_and_fires
         )
         _, failure_args = failure_updates[0]
         assert failure_args[0] == [hung_id]
-        assert failure_args[2] == [tick_no + 1], "the monopolizer's own strikes accumulate"
-        assert failure_args[3] == [tick_no + 1 == 3], (
-            "auto-disable must fire for the genuinely-hung-every-time "
-            "factory on ITS third strike - never on the neighbour's"
+        assert failure_args[2] == settings.cron_auto_disable_threshold
+        expected_event = "cron schedule auto-disabled" if tick_no + 1 == 3 else "cron fire failed"
+        strike_logs = [e for e in tick_logs if e.get("event") == expected_event]
+        assert len(strike_logs) == 1, (
+            f"tick {tick_no + 1}: expected {expected_event!r}; saw {tick_logs}"
         )
+        assert strike_logs[0]["consecutive_failures"] == tick_no + 1
 
         suppression_updates = _suppression_updates(conn)
         assert len(suppression_updates) == 1

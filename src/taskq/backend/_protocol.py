@@ -31,6 +31,7 @@ from typing import (
     runtime_checkable,
 )
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
     import asyncpg
@@ -51,6 +52,7 @@ from taskq.constants import (
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
     DEFAULT_RECLAIM_POLL_LIMIT,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     check_max_attempts_domain,
     check_priority_domain,
 )
@@ -67,6 +69,7 @@ from taskq.queue_capacity import BudgetedDispatchState, QueueCapacityBudgets
 
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
+    "CRON_SCHEDULE_OWNERS",
     "DEFAULT_UNIQUE_STATES",
     "DST_STRATEGIES",
     "EVENT_KIND_CANCEL_REQUEST",
@@ -107,22 +110,30 @@ __all__ = [
     "QueueName",
     "RateLimitBackend",
     "RetryKind",
+    "ScheduleConvergenceResult",
     "ScheduleCreateArgs",
     "ScheduleDisabledBy",
     "ScheduleRecord",
     "ScheduleUpdateArgs",
     "SnoozeOutcome",
     "SqlOutcomeBranch",
+    "initial_schedule_disabled_by",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
+    "normalize_schedule_text_collection",
     "parse_batch_status",
     "parse_cancel_phase",
     "parse_outcome_branch",
     "parse_retry_kind",
+    "validate_cron_expr",
+    "validate_cron_owner",
     "validate_denial_reason",
+    "validate_dst_strategy",
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
+    "validate_schedule_definition_fields",
     "validate_snooze_outcome",
+    "validate_timezone",
 ]
 
 # ── Protocol version ───────────────────────────────────────────────────
@@ -250,6 +261,21 @@ __all__ = [
 #     raises AttributeError when budgets are enabled, while an implementation
 #     that omits either obligation silently misaccounts occupancy or strands
 #     committed claims, so it folds into the unreleased v3 contract.
+#     converge_schedule, disable_schedules_for_actors, and
+#     recover_auto_disabled_schedules added (required), the atomic schedule
+#     definition convergence and bounded bulk lane-lifecycle seams: a pre-v3
+#     implementation lacks them and raises AttributeError when called (loud,
+#     not silent). update_schedule gained the atomic timing-recompute and
+#     same-value-phase contract: when ScheduleUpdateArgs.next_fire_at is None
+#     and at least one of cron_expr, timezone, or dst_strategy is provided,
+#     the backend must lock the target row, compare the effective
+#     (cron_expr, timezone, dst_strategy) tuple against the stored row, and
+#     recompute next_fire_at from its authoritative clock only when that
+#     effective tuple actually changed (preserving next_fire_at on same-value
+#     updates). An older implementation that ignores timezone/dst_strategy or
+#     unconditionally re-phases on same-value updates silently misbehaves, so
+#     this existing-member contract change folds into the unreleased v3
+#     contract as well.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1664,25 +1690,139 @@ class JobFilter:
 #: auto-disable when the code re-declares the schedule at startup. ``operator``
 #: schedules are managed by an operator (client ``create_schedule``): the
 #: registration pass never touches their enable state.
-CronScheduleOwner = Literal["code", "operator"]
+type CronScheduleOwner = Literal["code", "operator"]
+
+#: Runtime membership set of every :data:`CronScheduleOwner` literal value,
+#: derived from the canonical Literal declaration so validation cannot drift.
+CRON_SCHEDULE_OWNERS: Final[frozenset[CronScheduleOwner]] = frozenset(
+    get_args(CronScheduleOwner.__value__)
+)
 
 #: Who disabled a cron schedule: ``auto`` is the cron loop's failure-count
-#: auto-disable (recoverable at registration), ``operator`` is a deliberate
-#: disable that no boot reverts. NULL on an enabled row.
-ScheduleDisabledBy = Literal["auto", "operator"]
+#: auto-disable or bulk lane teardown (recoverable at registration or via
+#: ``recover_auto_disabled_schedules``), ``operator`` is a deliberate
+#: disable that no boot reverts. NULL on an enabled row, a code-owned
+#: disabled-at-birth row, or a pre-ownership legacy row.
+type ScheduleDisabledBy = Literal["auto", "operator"]
+
+
+def validate_cron_expr(cron_expr: str) -> None:
+    """Validate a cron expression string (valid croniter syntax and NUL-free)."""
+    from croniter import croniter
+
+    if not croniter.is_valid(cron_expr):
+        raise ValueError(f"Invalid cron expression: {cron_expr!r}")
+    check_no_nul_str(cron_expr, what="cron_expr")
+
+
+def validate_dst_strategy(dst_strategy: str) -> None:
+    """Validate that *dst_strategy* is a member of :data:`DST_STRATEGIES`."""
+    if dst_strategy not in DST_STRATEGIES:
+        raise ValueError(
+            f"Invalid dst_strategy: {dst_strategy!r}; valid strategies are {sorted(DST_STRATEGIES)}"
+        )
+
+
+def validate_cron_owner(owner: str) -> None:
+    """Validate that *owner* is a member of :data:`CRON_SCHEDULE_OWNERS`."""
+    if owner not in CRON_SCHEDULE_OWNERS:
+        raise ValueError(
+            f"Invalid owner: {owner!r}; valid owners are {sorted(CRON_SCHEDULE_OWNERS)}"
+        )
+
+
+def validate_timezone(timezone: str) -> ZoneInfo:
+    """Validate an IANA timezone name and return its :class:`ZoneInfo`.
+
+    Checks for embedded NUL bytes first, rejects an empty string, and wraps
+    :class:`~zoneinfo.ZoneInfoNotFoundError` (which subclasses ``KeyError``)
+    into :class:`ValueError` so unknown timezone names never collide with a
+    missing-schedule ``KeyError`` on schedule updates.
+    """
+    check_no_nul_str(timezone, what="timezone")
+    if not timezone:
+        raise ValueError(f"Invalid timezone: {timezone!r}")
+    try:
+        return ZoneInfo(timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Invalid timezone: {timezone!r}") from exc
+
+
+def validate_schedule_definition_fields(
+    *,
+    cron_expr: str,
+    timezone: str,
+    dst_strategy: str,
+    owner: str,
+) -> None:
+    """Validate the four shared cron schedule definition fields at the boundary."""
+    validate_cron_expr(cron_expr)
+    validate_timezone(timezone)
+    validate_dst_strategy(dst_strategy)
+    validate_cron_owner(owner)
+
+
+def initial_schedule_disabled_by(args: "ScheduleCreateArgs") -> ScheduleDisabledBy | None:
+    """Create-time ``disabled_by`` provenance shared across create and converge.
+
+    An operator-owned schedule created disabled (``enabled=False,
+    owner="operator"``) carries ``disabled_by='operator'`` from birth so no
+    worker boot reverts it; a code-owned schedule created disabled starts with
+    ``disabled_by=None``.
+    """
+    if not args.enabled and args.owner == "operator":
+        return "operator"
+    return None
+
+
+def _require_schedule_text(value: object, *, what: str) -> str:
+    """Validate one schedule identifier element as a NUL-free ``str``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} elements must be str, got {type(value).__name__}")
+    check_no_nul_str(value, what=what)
+    return value
+
+
+def normalize_schedule_text_collection(
+    values: Collection[str],
+    *,
+    what: str,
+) -> list[str]:
+    """Validate and deduplicate a collection of schedule text identifiers.
+
+    Rejects bare ``str``, ``bytes``, or ``bytearray`` (which are runtime
+    ``Collection`` instances that would iterate over single characters or
+    bytes) with :class:`TypeError`, non-``str`` elements with
+    :class:`TypeError`, and embedded NUL bytes with :class:`ValueError`.
+    Preserves first-seen order.
+    """
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(
+            f"{what} must be a collection of strings, not a bare {type(values).__name__}"
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        text = _require_schedule_text(item, what=what)
+        if text not in seen:
+            seen.add(text)
+            deduped.append(text)
+    return deduped
 
 
 @dataclass(frozen=True, slots=True)
 class ScheduleCreateArgs:
-    """Input struct for :meth:`Backend.create_schedule`.
+    """Input struct for :meth:`Backend.create_schedule` and :meth:`Backend.converge_schedule`.
 
-    Carries every column the caller specifies at schedule creation time.
-    ``next_fire_at`` is computed client-side via
-    :func:`~taskq.cron.compute_next_fire_after`, seeded from the clock
-    that arbitrates the schedule's due-check: a PG-backed client anchors
-    on the PG server clock (one-row ``SELECT clock_timestamp()`` via
+    Carries every column the caller specifies at schedule creation or
+    convergence time. ``next_fire_at`` is computed client-side via
+    :func:`~taskq.cron.compute_next_fire_after`, seeded from the backend's
+    authoritative clock: a PG-backed client anchors on the PG server clock
+    (one-row ``SELECT clock_timestamp()`` via
     ``JobsClient._schedule_seed_now``, the same clock domain as the
-    server-side due-check), an in-memory client on its injected ``Clock``.
+    server-side due-check), and a pool-less client anchors on the backend's
+    injected ``Clock`` (falling back to the client's ``Clock`` only if the
+    backend exposes none).
     The seed is exact, not approximate: the cron loop's normal path
     recomputes every subsequent fire from the STORED fire time (only a
     miss beyond ``cron_catch_up_window`` re-anchors on the server clock),
@@ -1702,20 +1842,12 @@ class ScheduleCreateArgs:
     metadata: dict[str, object] = field(default_factory=dict[str, object])
 
     def __post_init__(self) -> None:
-        from croniter import croniter
-
-        if not croniter.is_valid(self.cron_expr):
-            raise ValueError(f"Invalid cron expression: {self.cron_expr!r}")
-        if self.dst_strategy not in DST_STRATEGIES:
-            raise ValueError(
-                f"Invalid dst_strategy: {self.dst_strategy!r}; "
-                f"valid strategies are {sorted(DST_STRATEGIES)}"
-            )
-        if self.owner not in get_args(CronScheduleOwner):
-            raise ValueError(
-                f"Invalid owner: {self.owner!r}; "
-                f"valid owners are {sorted(get_args(CronScheduleOwner))}"
-            )
+        validate_schedule_definition_fields(
+            cron_expr=self.cron_expr,
+            timezone=self.timezone,
+            dst_strategy=self.dst_strategy,
+            owner=self.owner,
+        )
         self._check_no_nul_text()
 
     def _check_no_nul_text(self) -> None:
@@ -1743,18 +1875,27 @@ class ScheduleUpdateArgs:
     """Input struct for :meth:`Backend.update_schedule`.
 
     Only non-None fields are applied in the UPDATE SET clause.
-    When ``enabled`` is True, the UPDATE also resets
-    ``consecutive_failures = 0`` and ``last_fire_error = NULL``.
-    When ``cron_expr`` is provided, ``next_fire_at`` must also be
-    provided (recomputed by the caller via
-    :func:`~taskq.cron.compute_next_fire_after`).
+    When ``enabled`` is True, the UPDATE also clears ``disabled_by = NULL``
+    and resets ``consecutive_failures = 0`` and ``last_fire_error = NULL``
+    unless the caller explicitly supplies ``consecutive_failures`` or
+    ``last_fire_error`` (explicitly supplied fields take precedence).
+    When ``enabled`` is False, the UPDATE stamps ``disabled_by = 'operator'``.
+
+    When ``next_fire_at`` is ``None`` and at least one of ``cron_expr``,
+    ``timezone``, or ``dst_strategy`` is provided, the backend locks the
+    row, computes the effective ``(cron_expr, timezone, dst_strategy)``
+    tuple, and recomputes ``next_fire_at`` from the backend's clock only
+    when that effective tuple actually changed. Supplying ``next_fire_at``
+    explicitly writes that timestamp directly without recomputing.
 
     To explicitly clear ``payload_factory`` (set the column to NULL),
-    set ``clear_payload_factory=True``, ``None`` for payload_factory
+    set ``clear_payload_factory=True``; ``None`` for ``payload_factory``
     means "don't change this field."
     """
 
     cron_expr: str | None = None
+    timezone: str | None = None
+    dst_strategy: DstStrategy | None = None
     next_fire_at: datetime | None = None
     enabled: bool | None = None
     payload_factory: str | None = None
@@ -1764,18 +1905,19 @@ class ScheduleUpdateArgs:
     last_fire_error: str | None = None
 
     def __post_init__(self) -> None:
-        if self.cron_expr is not None and self.next_fire_at is None:
-            raise ValueError(
-                "next_fire_at must be provided when cron_expr is changed; "
-                "recompute via compute_next_fire_after"
-            )
+        self._check_no_nul_text()
+        if self.cron_expr is not None:
+            validate_cron_expr(self.cron_expr)
+        if self.timezone is not None:
+            validate_timezone(self.timezone)
+        if self.dst_strategy is not None:
+            validate_dst_strategy(self.dst_strategy)
         if self.clear_payload_factory and self.payload_factory is not None:
             raise ValueError(
                 "clear_payload_factory and payload_factory are mutually exclusive; "
                 "use clear_payload_factory=True to set the column to NULL, "
                 "or payload_factory to assign a new value"
             )
-        self._check_no_nul_text()
 
     def _check_no_nul_text(self) -> None:
         """Reject a NUL (U+0000) in caller-supplied text bound as text.
@@ -1785,15 +1927,15 @@ class ScheduleUpdateArgs:
         ``backend/_schedules.update_schedule``, so an unguarded NUL
         surfaces as asyncpg ``CharacterNotInRepertoireError`` (SQLSTATE
         22021) from inside the UPDATE instead of a clean ``ValueError``
-        at the boundary. ``cron_expr`` is guarded here even though the
-        create twin skips it: that exemption rests on
-        ``croniter.is_valid`` running in the create ``__post_init__``,
-        and this struct performs no expression validation of its own.
-        ``metadata`` transits jsonb via ``jsonb_param``, which guards it
-        at bind time.
+        at the boundary. Runs before ``croniter.is_valid`` and
+        ``validate_timezone`` so embedded NUL bytes always report the NUL
+        violation cleanly. ``metadata`` transits jsonb via
+        ``jsonb_param``, which guards it at bind time.
         """
         if self.cron_expr is not None:
             check_no_nul_str(self.cron_expr, what="cron_expr")
+        if self.timezone is not None:
+            check_no_nul_str(self.timezone, what="timezone")
         if self.payload_factory is not None:
             check_no_nul_str(self.payload_factory, what="payload_factory")
         if self.last_fire_error is not None:
@@ -1824,6 +1966,20 @@ class ScheduleRecord(BaseModel):
     consecutive_failures: int
     next_fire_at: datetime
     metadata: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleConvergenceResult:
+    """Result of :meth:`Backend.converge_schedule`.
+
+    ``schedule`` is the authoritative persisted schedule row after the
+    atomic insert-or-update; ``created`` is ``True`` when the call inserted
+    a new row and ``False`` when it converged an existing ``(actor, name)``
+    row.
+    """
+
+    schedule: ScheduleRecord
+    created: bool
 
 
 class BulkCancelResult(BaseModel):
@@ -2042,6 +2198,10 @@ class BackendSettings(Protocol):
     # Server-side statement_timeout (ms) for one event-writer batch
     # transaction; default DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS.
     event_writer_statement_timeout_ms: float
+    # Server-side statement_timeout (ms) for one foreground schedule bulk-drain
+    # batch (disable_schedules_for_actors, recover_auto_disabled_schedules);
+    # default DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS.
+    schedule_drain_statement_timeout_ms: float
     # Degradation-tier divisor for the sweep batch breaker; default 4.
     event_writer_reduced_batch_divisor: int
     # Consecutive sweep-batch cancellations before the breaker latches; default 3.
@@ -2127,10 +2287,10 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    57 async methods plus five sync methods (``subscribe_wake``,
+    60 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (64 public members) covering enqueue,
+    two class-level capability flags (67 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, and the dead-letter queue.
@@ -3244,6 +3404,28 @@ class Backend(Protocol):
     # ── Schedule crud ────────────────────────────────────────────────────
     async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord: ...
 
+    async def converge_schedule(
+        self,
+        args: ScheduleCreateArgs,
+    ) -> ScheduleConvergenceResult:
+        """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
+
+        When no row exists for ``(args.actor, args.name)``, inserts a fresh row
+        with ``disabled_by = initial_schedule_disabled_by(args)`` and returns
+        ``ScheduleConvergenceResult(schedule=..., created=True)``.
+
+        On conflict with an existing ``(actor, name)`` row, updates only the
+        definition columns (``cron_expr``, ``timezone``, ``dst_strategy``,
+        ``payload_factory``, ``identity_key``, and ``metadata['static_payload']``),
+        preserves lifecycle and failure state (``enabled``, ``disabled_by``,
+        ``last_fired_at``, ``last_fire_error``, ``consecutive_failures``) and
+        unrelated ``metadata`` keys, updates ``next_fire_at`` to
+        ``args.next_fire_at`` only when the effective ``(cron_expr, timezone,
+        dst_strategy)`` tuple changed, and returns
+        ``ScheduleConvergenceResult(schedule=..., created=False)``.
+        """
+        ...
+
     async def list_schedules(
         self,
         *,
@@ -3255,9 +3437,88 @@ class Backend(Protocol):
         self,
         schedule_id: UUID,
         args: ScheduleUpdateArgs,
-    ) -> ScheduleRecord: ...
+    ) -> ScheduleRecord:
+        """Update a cron schedule row; supplying ``args.metadata`` replaces the
+        metadata map, whereas :meth:`converge_schedule` merges only
+        ``metadata['static_payload']``."""
+        ...
 
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Disable currently-enabled schedules for *actors* with ``disabled_by='auto'``.
+
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves rows that are already disabled
+        (including ``disabled_by='operator'``). Writing ``'auto'`` is intentional for
+        feature-flagged or disabled integration lanes: when the lane is later
+        re-enabled and deployed with a code-owned declaration
+        (``owner="code", enabled=True``), worker startup
+        (``_register_cron_schedules``) and leader takeover
+        (``revert_stale_auto_disables``) automatically recover it, while
+        dynamic/undeclared schedules recover via
+        :meth:`recover_auto_disabled_schedules`.
+
+        Important: because worker boot and leader takeover recover
+        ``disabled_by='auto'`` rows matching a live
+        ``owner="code", enabled=True`` declaration, this method is NOT a
+        durable incident pause for a still-declared live lane. For a durable
+        operator pause that survives worker restarts and leader takeovers, call
+        :meth:`update_schedule` with ``enabled=False`` (stamping
+        ``disabled_by='operator'``).
+
+        Commits in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows inserted or re-enabled
+        concurrently behind the cursor are handled by a rerun). Returns the
+        exact count of rows changed from enabled to disabled (not merely
+        matched). On mid-drain failure, timeout, or cancellation, earlier
+        batches remain committed and re-running converges idempotently. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor name contains a NUL byte, and
+        :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
+        non-string entries.
+        """
+        ...
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Re-enable schedules for *actors* (optionally scoped by *names*) with ``disabled_by='auto'``.
+
+        Symmetric recovery counterpart to :meth:`disable_schedules_for_actors`
+        for dynamic/undeclared schedules and failure-count auto-disables;
+        code-declared lanes with ``owner="code", enabled=True`` also recover
+        automatically at worker startup (``_register_cron_schedules``) and
+        leader takeover (``revert_stale_auto_disables``). Resets
+        ``disabled_by=NULL``, ``consecutive_failures=0``, and
+        ``last_fire_error=NULL`` while preserving ``next_fire_at``,
+        ``disabled_by='operator'``, and ``disabled_by IS NULL`` rows. Because
+        ``next_fire_at`` is preserved, recovered rows whose stored
+        ``next_fire_at`` still falls inside ``cron_catch_up_window`` will fire
+        on the next cron tick, while older misses skip forward past the window.
+
+        Commits in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows concurrently newly eligible
+        behind the cursor are handled by a rerun). Returns the
+        exact count of rows changed from auto-disabled to enabled (not merely
+        matched). On mid-drain failure, timeout, or cancellation, earlier
+        batches remain committed and re-running converges idempotently. Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor/name contains a NUL byte, and
+        :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``
+        or contains non-string entries.
+        """
+        ...
 
     # ── Batch operations ────────────────────────────────────────────
     async def enqueue_batch_atomic(

@@ -32,8 +32,7 @@ from taskq._fire_policy import (
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import loads, sanitize_nul_str
 from taskq._sql_render import render as shared_render
-from taskq.backend._protocol import Backend, DstStrategy, EnqueueArgs, IdentityKey
-from taskq.backend._records import parse_rowcount
+from taskq.backend._protocol import Backend, ConnLike, DstStrategy, EnqueueArgs, IdentityKey
 from taskq.connections import unwrap_physical_conn
 from taskq.constants import (
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
@@ -65,6 +64,7 @@ from taskq.obs import (
     safe_start_span,
     update_cron_slots_behind,
     update_disabled_schedules_count,
+    update_failure_disabled_schedules_count,
 )
 from taskq.obs._redact_exc import safe_exception_message
 from taskq.settings import WorkerSettings
@@ -336,6 +336,21 @@ Incremental Sort costing only the tie prefix actually read under the
 LIMIT.  The index-audit test pins that shape.
 """
 
+CRON_DISABLED_COUNTS_SQL_TEMPLATE: Final = (
+    "SELECT "
+    "COUNT(*) FILTER (WHERE NOT enabled)::int AS disabled_count, "
+    "COUNT(*) FILTER ("
+    "WHERE NOT enabled AND disabled_by = 'auto' AND last_fire_error IS NOT NULL"
+    ")::int AS failure_disabled_count "
+    'FROM "{schema}".cron_schedules'
+)
+"""Single shared query for total disabled and failure-disabled cron schedule counts.
+
+Used by both the leader's periodic metrics sampler (``_queue_depth_loop``)
+and immediate post-auto-disable refreshes inside :func:`tick_cron` so the
+total-disabled and failure-disabled predicates can never drift apart.
+"""
+
 
 def cron_lock_sql(schema: str) -> str:
     """The tick's lock statement for *schema*, the shared render's token
@@ -350,6 +365,36 @@ def cron_due_sql(schema: str) -> str:
     (``tests/test_index_audit.py``) explains this statement, so the
     index-servable due bound cannot drift there unnoticed."""
     return shared_render(CRON_DUE_SQL_TEMPLATE, schema)
+
+
+def cron_disabled_counts_sql(schema: str) -> str:
+    """The shared disabled-schedule counts statement for *schema*."""
+    return shared_render(CRON_DISABLED_COUNTS_SQL_TEMPLATE, schema)
+
+
+@dataclass(frozen=True, slots=True)
+class CronDisabledCounts:
+    """Aggregate disabled-schedule counts sampled from ``cron_schedules``."""
+
+    disabled: int
+    failure_disabled: int
+
+
+async def fetch_cron_disabled_counts(conn: ConnLike, schema: str) -> CronDisabledCounts:
+    """Return disabled-schedule counts from ``cron_schedules``.
+
+    Uses ``conn.fetch`` and validates the single-row aggregate contract loudly
+    so missing contracted columns or an unexpected empty result fail clearly
+    instead of fabricating ``0``.
+    """
+    rows: list[asyncpg.Record] = await conn.fetch(cron_disabled_counts_sql(schema))
+    if len(rows) != 1:
+        raise RuntimeError(f"cron disabled counts query returned {len(rows)} rows, expected 1")
+    row = rows[0]
+    return CronDisabledCounts(
+        disabled=int(row["disabled_count"]),
+        failure_disabled=int(row["failure_disabled_count"]),
+    )
 
 
 # The commit-gate channel, ``cron_commit_gate_channel(schema)`` in
@@ -677,8 +722,6 @@ class _FireFailure:
     schedule_id: UUID
     row: asyncpg.Record
     error_text: str
-    consecutive: int
-    auto_disable: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -705,6 +748,26 @@ class _BufferedFailureTelemetry:
     worker_id: UUID
 
 
+_SCHEDULE_PHASE_IDENTITY_PREDICATE: Final[str] = (
+    "s.cron_expr = f.cron_expr "
+    "AND s.timezone = f.timezone "
+    "AND s.dst_strategy = f.dst_strategy "
+    "AND s.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at"
+)
+_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE: Final[str] = (
+    "OLD.cron_expr = f.cron_expr "
+    "AND OLD.timezone = f.timezone "
+    "AND OLD.dst_strategy = f.dst_strategy "
+    "AND OLD.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at"
+)
+"""Guard shared by the post-fire success and suppression UPDATEs in :func:`tick_cron`.
+
+Advances ``next_fire_at`` only when the row's timing definition and phase match
+what the tick read, preserving any concurrent ``update_schedule``,
+``converge_schedule``, explicit re-phase, or Admin UI skip.
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class _SuppressedFire:
     """One planned fire dropped before the enqueue, by a policy preflight
@@ -726,6 +789,7 @@ class _SuppressedFire:
     """
 
     schedule_id: UUID
+    row: asyncpg.Record
     actor: str
     next_fire_at: datetime
     reason: Literal["singleton_collision", "max_pending", "tick_budget"]
@@ -761,14 +825,15 @@ def _compute_fire_failure(
     # carrier before this call, so the record is built from the factory's
     # own exception, whatever its class.
     exc: BaseException,
-    settings: WorkerSettings,
 ) -> _FireFailure:
-    """The pure half of the per-failure except-branch: bump the failure
-    count, decide auto-disable, sanitize the error text.
+    """The pure half of the per-failure except-branch: sanitize the error text.
 
-    No span, no export, the telemetry half (:func:`_mark_failure_span`)
-    runs from the end-of-tick emission only, after every statement of the
-    tick has executed; see :class:`_BufferedFailureTelemetry`.
+    Strike count and auto-disable decisions are computed atomically by the
+    batched failure UPDATE against the row's committed ``consecutive_failures``
+    and returned via ``RETURNING``. No span, no export, the telemetry half
+    (:func:`_mark_failure_span`) runs from the end-of-tick emission only, after
+    every statement of the tick has executed; see
+    :class:`_BufferedFailureTelemetry`.
 
     ``error_text`` is NUL-sanitized (see :class:`_FireFailure`) because it
     is bound as ``text`` by the batched failures UPDATE, and carries the
@@ -780,14 +845,10 @@ def _compute_fire_failure(
     span status.
     """
     class_name = type(exc).__name__
-    consecutive: int = (row["consecutive_failures"] or 0) + 1
-    auto_disable = consecutive >= settings.cron_auto_disable_threshold
     return _FireFailure(
         schedule_id=row["id"],
         row=row,
         error_text=sanitize_nul_str(str(exc) or class_name),
-        consecutive=consecutive,
-        auto_disable=auto_disable,
     )
 
 
@@ -797,9 +858,13 @@ def _mark_failure_span(
     # BaseException: the buffered telemetry's exc is the factory's own
     # exception (see _BufferedFailureTelemetry), not always an Exception.
     exc: BaseException,
+    *,
+    consecutive: int | None,
+    auto_disable: bool,
 ) -> None:
     """The telemetry half of the per-failure handling: mark the
-    (already-open) failure span ERROR and attach ``cron.auto_disabled``.
+    (already-open) failure span ERROR and attach ``cron.auto_disabled``
+    when the committed failure UPDATE auto-disabled the row.
 
     The span status description and the event carry
     :func:`safe_exception_message`, span text is exported to third-party
@@ -810,13 +875,13 @@ def _mark_failure_span(
     class_name = type(exc).__name__
     span_text = safe_exception_message(exc) or class_name
     span.set_status(StatusCode.ERROR, span_text)
-    if failure.auto_disable:
+    if auto_disable and consecutive is not None:
         span.add_event(
             "cron.auto_disabled",
             {
                 "schedule_name": failure.row["actor"],
                 "last_error": span_text,
-                "failure_count": failure.consecutive,
+                "failure_count": consecutive,
             },
         )
 
@@ -977,6 +1042,7 @@ async def _suppress_policy_collisions(
 def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _SuppressedFire:
     return _SuppressedFire(
         schedule_id=plan.schedule_id,
+        row=plan.row,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
         reason="singleton_collision",
@@ -990,6 +1056,7 @@ def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _Suppres
 def _max_pending_suppressed(plan: _FireSuccess, current_count: int, cap: int) -> _SuppressedFire:
     return _SuppressedFire(
         schedule_id=plan.schedule_id,
+        row=plan.row,
         actor=plan.actor,
         next_fire_at=plan.next_fire_at,
         reason="max_pending",
@@ -1119,7 +1186,6 @@ def _strike_plans(
     failures: list[_FireFailure],
     telemetry: list[_BufferedFailureTelemetry],
     worker_id: UUID,
-    settings: WorkerSettings,
 ) -> None:
     """Convert write-failed plans into per-schedule failures, appended to
     *failures*, and buffer their telemetry in *telemetry* for the
@@ -1136,7 +1202,7 @@ def _strike_plans(
         current_span = trace.get_current_span()
         current_ctx = current_span.get_span_context()
         links = [trace.Link(current_ctx)] if current_ctx.is_valid else None
-        failure = _compute_fire_failure(plan.row, exc, settings)
+        failure = _compute_fire_failure(plan.row, exc)
         failures.append(failure)
         telemetry.append(
             _BufferedFailureTelemetry(
@@ -1155,7 +1221,6 @@ async def _enqueue_planned_fires(
     failures: list[_FireFailure],
     telemetry: list[_BufferedFailureTelemetry],
     worker_id: UUID,
-    settings: WorkerSettings,
 ) -> list[_FireSuccess]:
     """Enqueue the planned fires and return the plans whose jobs landed.
 
@@ -1235,7 +1300,7 @@ async def _enqueue_planned_fires(
                 # jobs_singleton_uniq itself, exactly as an unconverted
                 # jobs_pkey collision does.
                 violation, offenders, survivors = attributed
-                _strike_plans(offenders, violation, failures, telemetry, worker_id, settings)
+                _strike_plans(offenders, violation, failures, telemetry, worker_id)
                 pending = survivors
             else:
                 for plan in pending:
@@ -1250,7 +1315,7 @@ async def _enqueue_planned_fires(
                     except TRANSIENT_PG_ERRORS:
                         raise
                     except Exception as plan_exc:
-                        _strike_plans([plan], plan_exc, failures, telemetry, worker_id, settings)
+                        _strike_plans([plan], plan_exc, failures, telemetry, worker_id)
                 pending = []
     return landed
 
@@ -1264,6 +1329,7 @@ async def tick_cron(
     *,
     limit: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    is_leader: Callable[[], bool] | None = None,
 ) -> int:
     """Fire due cron schedules and return how many fired.  Holds
     ``pg_try_advisory_xact_lock`` on the schema-qualified cron lock name to
@@ -1357,7 +1423,6 @@ async def tick_cron(
         return 0
 
     server_now: datetime = tick_rows[0]["server_now"]
-    # A due row always has an id; the clock reading rides every row.
     rows = tick_rows
 
     # One round trip for every distinct actor in the batch.  A missing actor
@@ -1469,6 +1534,7 @@ async def tick_cron(
                 suppressed.append(
                     _SuppressedFire(
                         schedule_id=row["id"],
+                        row=row,
                         actor=row["actor"],
                         next_fire_at=server_now + _TICK_BUDGET_RETRY_DELAY,
                         reason="tick_budget",
@@ -1496,7 +1562,7 @@ async def tick_cron(
                 # factory's own exception, never the carrier's name (a
                 # false audit trail).
                 exc = unwrap_system_exit(exc)
-                failure = _compute_fire_failure(row, exc, settings)
+                failure = _compute_fire_failure(row, exc)
                 failures.append(failure)
                 failure_telemetry.append(
                     _BufferedFailureTelemetry(
@@ -1526,101 +1592,134 @@ async def tick_cron(
 
     if successes:
         successes = await _enqueue_planned_fires(
-            conn, backend, successes, failures, failure_telemetry, worker_id, settings
+            conn, backend, successes, failures, failure_telemetry, worker_id
         )
 
+    committed_success_fire: dict[UUID, tuple[datetime, bool]] = {}
     if successes:
         # One statement advances every fired schedule: server-clock
-        # last_fired_at, error cleared, failure count reset, next_fire_at
-        # from the plan.
-        await conn.execute(
+        # last_fired_at, error cleared, failure count reset, and next_fire_at
+        # from the plan only while the timing identity and original phase still
+        # match (_SCHEDULE_PHASE_IDENTITY_PREDICATE). RETURNING gives post-commit
+        # logs the committed next_fire_at instead of an overwritten plan.
+        success_rows: list[asyncpg.Record] = await conn.fetch(
             f'UPDATE "{schema}".cron_schedules s '
             f"SET last_fired_at = clock_timestamp(), last_fire_error = NULL, "
-            f"consecutive_failures = 0, next_fire_at = f.next_fire "
-            f"FROM unnest($1::uuid[], $2::timestamptz[]) AS f(id, next_fire) "
-            f"WHERE s.id = f.id",
+            f"consecutive_failures = 0, "
+            f"next_fire_at = CASE "
+            f"WHEN {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
+            f"THEN f.next_fire ELSE s.next_fire_at END "
+            f"FROM unnest("
+            f"$1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]"
+            f") "
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
+            f"WHERE s.id = f.id "
+            f"RETURNING s.id, s.next_fire_at, "
+            f"(s.next_fire_at IS NOT DISTINCT FROM f.next_fire) AS next_fire_advanced",
             [plan.schedule_id for plan in successes],
             [plan.next_fire_at for plan in successes],
+            [str(plan.row["cron_expr"]) for plan in successes],
+            [str(plan.row["timezone"]) for plan in successes],
+            [str(plan.row["dst_strategy"]) for plan in successes],
+            [plan.row["next_fire_at"] for plan in successes],
         )
+        for rec in success_rows:
+            committed_success_fire[rec["id"]] = (
+                rec["next_fire_at"],
+                bool(rec["next_fire_advanced"]),
+            )
 
+    committed_suppressed_fire: dict[UUID, tuple[datetime | None, bool]] = {}
     if suppressed:
         # next_fire_at only: suppression says nothing about the actor's
         # health, so no last_fired_at stamp (nothing fired), no
         # last_fire_error write, no consecutive_failures increment and no
         # reset either, a suppressed slot must neither punish nor amnesty.
-        # Advancing next_fire_at alone keeps sequential catch-up moving and
-        # prevents a hot re-fire loop against the active blocker; a
-        # budget-deferred entry rides the same statement with its
-        # one-cadence retry (see _SuppressedFire for why the two flavours
-        # advance differently).
-        await conn.execute(
+        # Uses the same CASE ... RETURNING shape as the success UPDATE above so
+        # PostgreSQL EvalPlanQual re-reads the committed row when blocked behind
+        # an uncommitted concurrent writer, guaranteeing RETURNING always
+        # observes the true committed next_fire_at rather than a stale
+        # statement-start snapshot.
+        suppressed_rows: list[asyncpg.Record] = await conn.fetch(
             f'UPDATE "{schema}".cron_schedules s '
-            f"SET next_fire_at = f.next_fire "
-            f"FROM unnest($1::uuid[], $2::timestamptz[]) AS f(id, next_fire) "
-            f"WHERE s.id = f.id",
+            f"SET next_fire_at = CASE "
+            f"WHEN {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
+            f"THEN f.next_fire ELSE s.next_fire_at END "
+            f"FROM unnest("
+            f"$1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]"
+            f") "
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
+            f"WHERE s.id = f.id "
+            f"RETURNING s.id, s.next_fire_at, "
+            f"({_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE}) AS next_fire_advanced",
             [entry.schedule_id for entry in suppressed],
             [entry.next_fire_at for entry in suppressed],
+            [str(entry.row["cron_expr"]) for entry in suppressed],
+            [str(entry.row["timezone"]) for entry in suppressed],
+            [str(entry.row["dst_strategy"]) for entry in suppressed],
+            [entry.row["next_fire_at"] for entry in suppressed],
         )
+        for rec in suppressed_rows:
+            committed_suppressed_fire[rec["id"]] = (
+                rec["next_fire_at"],
+                bool(rec["next_fire_advanced"]),
+            )
 
-    disabled_count_after: int | None = None
+    committed_failures: dict[UUID, tuple[int, bool]] = {}
     if failures:
-        # One statement for both failure flavours.  The case, not
-        # ``enabled = not f.disable``, is essential: a plain not would
-        # re-enable a schedule someone re-enabled between read and write.
-        # ``and s.enabled = true`` keeps the pre-batching guard, so a
-        # schedule disabled by anyone else mid-tick is left alone and shows
-        # up as the rowcount shortfall below.
-        #
-        # ``disabled_by = 'auto'`` rides the disabling arm only: it is the
-        # provenance the worker's registration pass reads at the next boot
-        # to tell a stale auto-disable (code re-declares the schedule, the
-        # boot reverts it) from operator intent (never reverted). Strikes
-        # short of the threshold leave it alone.
-        tag: str = await conn.execute(
+        # Increment relative to the committed row's consecutive_failures so a
+        # concurrent reset (update_schedule(enabled=True) or recovery) is never
+        # overwritten with a stale pre-reset strike count, and derive the
+        # auto-disable decision from that committed count against the threshold.
+        # ``AND s.enabled = true`` skips rows already disabled or deleted
+        # concurrently; RETURNING feeds truthful committed counts and decisions
+        # into post-commit logs, spans, and any_auto_disable.
+        failure_rows: list[asyncpg.Record] = await conn.fetch(
             f'UPDATE "{schema}".cron_schedules s '
-            f"SET last_fire_error = f.err, consecutive_failures = f.consecutive, "
-            f"enabled = CASE WHEN f.disable THEN false ELSE s.enabled END, "
-            f"disabled_by = CASE WHEN f.disable THEN 'auto' ELSE s.disabled_by END "
-            f"FROM unnest($1::uuid[], $2::text[], $3::int[], $4::bool[]) "
-            f"AS f(id, err, consecutive, disable) "
-            f"WHERE s.id = f.id AND s.enabled = true",
+            f"SET last_fire_error = f.err, "
+            f"consecutive_failures = s.consecutive_failures + 1, "
+            f"enabled = CASE WHEN s.consecutive_failures + 1 >= $3::int "
+            f"THEN false ELSE s.enabled END, "
+            f"disabled_by = CASE WHEN s.consecutive_failures + 1 >= $3::int "
+            f"THEN 'auto' ELSE s.disabled_by END "
+            f"FROM unnest($1::uuid[], $2::text[]) "
+            f"AS f(id, err) "
+            f"WHERE s.id = f.id AND s.enabled = true "
+            f"RETURNING s.id, s.consecutive_failures, s.enabled, "
+            f"(NOT s.enabled AND s.disabled_by = 'auto') AS auto_disabled",
             [failure.schedule_id for failure in failures],
             [failure.error_text for failure in failures],
-            [failure.consecutive for failure in failures],
-            [failure.auto_disable for failure in failures],
+            settings.cron_auto_disable_threshold,
         )
-        updated = parse_rowcount(tag)
+        for rec in failure_rows:
+            committed_failures[rec["id"]] = (
+                int(rec["consecutive_failures"]),
+                bool(rec["auto_disabled"]),
+            )
+        updated = len(failure_rows)
         if updated < len(failures):
-            # The per-row ``UPDATE 0`` race of the pre-batching code,
-            # preserved at batch grain: a schedule that was re-enabled and
-            # disabled again, or disabled by an operator mid-tick, is not
-            # touched by the statement above.
+            # A schedule disabled or deleted mid-tick is skipped by the
+            # ``s.enabled = true`` predicate above.
             log.warning(
                 "cron error UPDATE skipped; schedule no longer enabled",
                 kind="cron_fire",
                 worker_id=str(worker_id),
                 skipped=len(failures) - updated,
             )
+    any_auto_disable = any(auto_disabled for _, auto_disabled in committed_failures.values())
 
-        if any(failure.auto_disable for failure in failures):
-            # SQL phase, deliberately: the count must be read inside this
-            # transaction (it includes the tick's own uncommitted disables).
-            # Only the gauge export is deferred to the emission section
-            # below, with the rest of the strike telemetry.
-            disabled_count_after = await conn.fetchval(
-                f'SELECT COUNT(*) FROM "{schema}".cron_schedules WHERE enabled = false'
-            )
+    # Immediate disabled-schedule gauge refresh ONLY when this tick committed
+    # an auto-disable AND OTel is enabled; steady-state reconciliation of
+    # out-of-process disables/recoveries runs on the leader's periodic metrics
+    # cadence (_queue_depth_loop) instead of scanning cron_schedules at 1 Hz.
+    disabled_counts_after: CronDisabledCounts | None = (
+        await fetch_cron_disabled_counts(conn, schema)
+        if any_auto_disable and otel_enabled()
+        else None
+    )
 
-    # The failure level every actor with a failing schedule now carries,
-    # read inside this transaction so it includes the tick's own
-    # uncommitted strikes and resets, and read over the whole table rather
-    # than scoped to this batch's actors: a batch covers only due
-    # schedules, so an actor whose failing schedule was disabled or
-    # deleted between ticks never re-enters a batch, and a batch-scoped
-    # read would strand its reported level at its last value forever.
-    # One aggregate over the operator-sized cron_schedules table, and
-    # skipped when telemetry is off, the reconcile it feeds being its
-    # only consumer.
+    # Whole-table per-actor failure totals so out-of-process disables/deletes
+    # self-correct on the next due tick; skipped when OTel is off.
     failure_totals: dict[str, int] = (
         await _actor_failure_totals(conn, schema) if otel_enabled() else {}
     )
@@ -1653,13 +1752,20 @@ async def tick_cron(
                 # The delta is this schedule's own prior count, so the actor's
                 # balance lands on the sum of its other schedules' counts.
                 record_cron_failure(plan.actor, -plan.prev_consecutive)
+            committed = committed_success_fire.get(plan.schedule_id)
+            logged_next_fire_at = committed[0] if committed is not None else plan.next_fire_at
+            preserved_fields: dict[str, object] = (
+                {"next_fire_at_preserved": True}
+                if committed is not None and not committed[1]
+                else {}
+            )
             log.info(
                 "cron fired",
                 kind="cron_fire",
                 actor=plan.actor,
                 worker_id=str(worker_id),
                 schedule_id=str(plan.schedule_id),
-                next_fire_at=plan.next_fire_at.isoformat(),
+                next_fire_at=logged_next_fire_at.isoformat(),
                 # Fire units the catch-up branch dropped for this fire:
                 # 0 for a fire that owed nothing, so the field's presence
                 # never has to be guessed at on a log dashboard.
@@ -1668,6 +1774,7 @@ async def tick_cron(
                 # walk's tick-budget slice expired mid-backlog and the
                 # count is a floor (see _SKIP_WALK_BUDGET_FRACTION).
                 skipped_slots_partial=plan.skipped_slots_partial,
+                **preserved_fields,
             )
             if plan.skipped_slots:
                 record_cron_skipped_slots(plan.actor, plan.skipped_slots)
@@ -1683,7 +1790,8 @@ async def tick_cron(
                     worker_id=str(worker_id),
                     schedule_id=str(plan.schedule_id),
                     queue=plan.queue,
-                    next_fire_at=plan.next_fire_at.isoformat(),
+                    next_fire_at=logged_next_fire_at.isoformat(),
+                    **preserved_fields,
                 )
                 record_cron_fired_to_paused_queue(plan.actor)
             # A clean fire re-observes its actor at 0: the depth decays on
@@ -1692,6 +1800,47 @@ async def tick_cron(
             record_published_message(plan.actor, plan.queue)
 
         for entry in failure_telemetry:
+            failure = entry.failure
+            committed_fail = committed_failures.get(failure.schedule_id)
+            span_attributes: dict[str, str | bool] = {
+                "cron_schedule_name": failure.row["actor"],
+                "taskq.worker_id": str(entry.worker_id),
+                # Why: same per-schedule attribution as the planning-loop
+                # span above -- the metric lost this label on purpose.
+                "taskq.cron_schedule_id": str(failure.schedule_id),
+            }
+            if committed_fail is None:
+                # Schedule was concurrently disabled or deleted before the
+                # failure UPDATE ran: preserve per-schedule failure
+                # observability without claiming a committed strike or
+                # auto-disable.
+                span_attributes["taskq.cron.strike_committed"] = False
+                with safe_start_span(
+                    "cron fire",
+                    kind=SpanKind.PRODUCER,
+                    attributes=span_attributes,
+                    links=entry.links,
+                    new_root=True,
+                ) as span:
+                    _mark_failure_span(
+                        span,
+                        failure,
+                        entry.exc,
+                        consecutive=None,
+                        auto_disable=False,
+                    )
+                log.error(
+                    "cron fire failed",
+                    kind="cron_fire",
+                    actor=failure.row["actor"],
+                    worker_id=str(entry.worker_id),
+                    schedule_id=str(failure.schedule_id),
+                    strike_committed=False,
+                    error=failure.error_text,
+                )
+                continue
+
+            consecutive, auto_disable = committed_fail
             # Span shape matches the strike-time export (producer kind, the
             # link captured at failure time, the cron_schedule_name /
             # worker_id / cron_schedule_id attributes), only the emission
@@ -1699,25 +1848,24 @@ async def tick_cron(
             with safe_start_span(
                 "cron fire",
                 kind=SpanKind.PRODUCER,
-                attributes={
-                    "cron_schedule_name": entry.failure.row["actor"],
-                    "taskq.worker_id": str(entry.worker_id),
-                    # Why: same per-schedule attribution as the planning-loop
-                    # span above -- the metric lost this label on purpose.
-                    "taskq.cron_schedule_id": str(entry.failure.schedule_id),
-                },
+                attributes=span_attributes,
                 links=entry.links,
                 new_root=True,
             ) as span:
-                _mark_failure_span(span, entry.failure, entry.exc)
-            failure = entry.failure
+                _mark_failure_span(
+                    span,
+                    failure,
+                    entry.exc,
+                    consecutive=consecutive,
+                    auto_disable=auto_disable,
+                )
             log.error(
-                "cron schedule auto-disabled" if failure.auto_disable else "cron fire failed",
+                "cron schedule auto-disabled" if auto_disable else "cron fire failed",
                 kind="cron_fire",
                 actor=failure.row["actor"],
                 worker_id=str(entry.worker_id),
                 schedule_id=str(failure.schedule_id),
-                consecutive_failures=failure.consecutive,
+                consecutive_failures=consecutive,
                 error=failure.error_text,
             )
             # Why actor: the schedule id stays on this log line and the
@@ -1731,8 +1879,9 @@ async def tick_cron(
         # process has left behind.
         reconcile_cron_failures(failure_totals)
 
-        if disabled_count_after is not None:
-            update_disabled_schedules_count(disabled_count_after)
+        if disabled_counts_after is not None and (is_leader is None or is_leader()):
+            update_disabled_schedules_count(disabled_counts_after.disabled)
+            update_failure_disabled_schedules_count(disabled_counts_after.failure_disabled)
 
         for entry in suppressed:
             if entry.skipped_slots:
@@ -1769,13 +1918,28 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
+                committed_sup = committed_suppressed_fire.get(entry.schedule_id)
+                if committed_sup is not None:
+                    sup_next_dt, sup_advanced = committed_sup
+                    sup_next_iso: str | None = (
+                        sup_next_dt.isoformat() if sup_next_dt is not None else None
+                    )
+                    sup_preserved_fields: dict[str, object] = (
+                        {"next_fire_at_preserved": True}
+                        if sup_next_dt is not None and not sup_advanced
+                        else {}
+                    )
+                else:
+                    sup_next_iso = None
+                    sup_preserved_fields = {}
                 log.info(
                     "cron-fire-budget-deferred",
                     kind="cron_fire",
                     actor=entry.actor,
                     schedule_id=str(entry.schedule_id),
                     worker_id=str(worker_id),
-                    next_fire_at=entry.next_fire_at.isoformat(),
+                    next_fire_at=sup_next_iso,
+                    **sup_preserved_fields,
                 )
                 record_cron_budget_deferral(entry.actor)
             else:
@@ -1810,16 +1974,10 @@ async def _actor_failure_totals(conn: asyncpg.Connection, schema: str) -> dict[s
     DUE schedules, so an actor whose failing schedule was disabled or
     deleted with nothing left due never appears in a batch again, and a
     batch-scoped read would leave its reported level stranded at its last
-    value.  ``cron_schedules`` is an operator-sized configuration table ,
-    bounded by the schedules an operator creates, never by backlog depth ,
-    so one aggregate over it is a constant-cost read on a path that runs
-    once a second.  The reconcile this feeds reads an actor's ABSENCE
-    here as a true zero (no failing schedule anywhere), which is what
-    lets a delete or a re-enable performed by any process self-correct.
+    value. The reconcile this feeds reads an actor's ABSENCE here as a true
+    zero (no failing schedule anywhere), which is what lets a delete or a
+    re-enable performed by any process self-correct.
     """
-    # One row, one JSON column: the aggregate is per-actor but the result
-    # is a single value, so the tick spends one round trip and no
-    # row-decoding pass on a path that runs every second.
     row: asyncpg.Record | None = await conn.fetchrow(
         f"SELECT COALESCE(jsonb_object_agg(actor, total), '{{}}'::jsonb) AS totals FROM ("
         f"SELECT actor, SUM(consecutive_failures) AS total "

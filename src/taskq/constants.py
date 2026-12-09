@@ -43,6 +43,8 @@ __all__ = [
     "DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS",
     "DEFAULT_RECLAIM_POLL_LIMIT",
     "DEFAULT_RESERVATION_BACKOFF",
+    "DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE",
+    "DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS",
     "ERROR_CLASS_ACTOR_DEREGISTERED",
     "ERROR_CLASS_BATCH_ABORTED",
     "ERROR_CLASS_DEADLINE_EXCEEDED",
@@ -543,6 +545,25 @@ treat as transient. Applied with ``SET LOCAL`` inside the batch transaction
 only: a session-level ``SET`` would outlive the pooled connection's checkout
 and silently cap unrelated borrowers (dispatch, archive) at a timeout they
 never asked for.
+"""
+
+DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
+"""Default per-transaction row cap for bounded foreground schedule bulk drains
+(``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules``)."""
+
+DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS: Final[int] = 4000
+"""Server-side ``statement_timeout`` (ms) for one foreground schedule bulk-drain batch.
+
+Independent of :data:`DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS` (1750 ms):
+``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules`` write
+only ``cron_schedules`` rows and never insert ``job_events``, so they are not
+constrained by the 2 s :data:`RECLAIM_EVENT_VISIBILITY_DELAY` watermark. Sized
+at 80% of :data:`DEFAULT_DISPATCHER_COMMAND_TIMEOUT` (5.0 s), matching
+:data:`DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS`, so an overloaded database or
+contended row lock aborts cleanly server-side (SQLSTATE 57014) before the
+client-side command timeout fires. Configurable via
+``TaskQSettings.schedule_drain_statement_timeout_ms``
+(``TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS``).
 """
 
 DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS: Final[int] = 4000
@@ -1209,9 +1230,11 @@ def validate_positive(name: str, value: int) -> None:
     server-side data error (SQLSTATE 2201W) that the transient-error
     classification deliberately excludes, so it burns the unexpected-error
     budget instead of being caught where it belongs; and a zero timeout
-    disables the bound outright. All three are caller configuration bugs and
-    get a loud ValueError before any SQL runs.
+    disables the bound outright. ``bool`` is rejected via :func:`_check_is_int`
+    so ``True``/``False`` cannot pass as ``1``/``0``. All are caller
+    configuration bugs and get a loud ValueError before any SQL runs.
     """
+    _check_is_int(value, name)
     if value < 1:
         raise ValueError(f"{name} must be >= 1, got {value}")
 

@@ -83,6 +83,7 @@ async def test_changed_cron_expr_warns_with_both_values() -> None:
     assert entry["log_level"] == "warning"
     assert entry["drift"]["cron_expr"] == {"stored": "0 3 * * *", "code": "*/15 * * * *"}
     assert "create-only" in entry["remedy"]
+    assert "definition_owner='code'" in entry["remedy"]
 
 
 async def test_changed_timezone_and_dst_strategy_warn() -> None:

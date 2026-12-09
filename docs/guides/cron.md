@@ -12,8 +12,11 @@ startup.
 1. You declare a schedule with `cron(expression, actor_name, ...)` at module import time.
 2. The `cron()` function validates the expression and auto-registers the spec via
    `register_cron()`.
-3. At worker startup, the bootstrap iterates registered specs and calls `create_schedule()`
-   for each one (create-only, skip-on-conflict).
+3. At worker startup, the bootstrap iterates registered specs: by default
+   (`definition_owner="operator"`) it calls `create_schedule()` (create-only,
+   skip-on-conflict, warning on drift), while specs opting into
+   `definition_owner="code"` call `converge_schedule()` to atomically update
+   their definition columns on conflict.
 4. The elected maintenance leader runs a `_cron_loop` that checks `cron_schedules.next_fire_at`
    and enqueues a job for each due schedule.
 5. After firing, the leader computes the next fire time and updates `next_fire_at`.
@@ -63,9 +66,11 @@ cron("* * * * * */30", "ticker")
 | `timezone` | `str` | `"UTC"` | IANA timezone name (e.g. `"America/New_York"`). Controls when the cron expression fires. |
 | `dst_strategy` | `"skip" \| "firstof" \| "allof"` | `"skip"` | How DST gaps and overlaps are handled; see [DST strategies](#dst-strategies). |
 | `enabled` | `bool` | `True` | Whether the schedule is active at registration time. |
+| `definition_owner` | `CronDefinitionOwner` (`"operator" \| "code"`) | `"operator"` | Controls whether worker startup leaves existing schedule definitions untouched (`"operator"`, create-only) or converges them to match code (`"code"`). Orthogonal to lifecycle `owner` (`CronScheduleOwner`, `"code" \| "operator"`). |
 
-`cron()` raises `ValueError` on invalid cron expressions or when both `payload_factory` and
-`static_payload` are provided.
+`cron()` raises `ValueError` on invalid cron expressions, invalid timezones, invalid DST
+strategies, invalid `definition_owner`, or when both `payload_factory` and `static_payload`
+are provided.
 
 ---
 
@@ -463,15 +468,141 @@ deduplication is the caller's responsibility. The database `(actor, name)` uniqu
 prevents duplicate schedules from persisting at startup. When `name` is `""` (the default),
 at most one schedule per actor is allowed, the legacy single-schedule behaviour.
 
-### Auto-discovery at startup
+### Auto-discovery at startup and definition convergence
 
-At worker startup, the bootstrap iterates `get_registered_crons()` and calls
-`create_schedule()` for each spec. This is **create-first, skip-on-conflict**:
-existing `cron_schedules` rows are never modified by the registration pass,
-with exactly one exception (see [Schedule ownership](#schedule-ownership) below:
-a stale `auto` disable of a code-owned schedule is reverted). If a `cron()`
-call's parameters change after the schedule was first registered, the operator
-must manually update or delete and recreate the schedule.
+At worker startup, the bootstrap iterates `get_registered_crons()` and handles
+each spec according to its `definition_owner` (orthogonal to lifecycle `owner`
+in [Schedule ownership](#schedule-ownership)):
+
+| `definition_owner` | `owner` | Boot registration behaviour |
+|---|---|---|
+| `"operator"` (default) | `"code"` (default) | Create-only (`create_schedule`), skip-on-conflict with `cron-schedule-drift` warning; reverts `'auto'` disables when `spec.enabled=True` |
+| `"code"` | `"code"` | Converges stored definition (`converge_schedule`); preserves `enabled`, `disabled_by`, failure counters, and unrelated metadata; then reverts `'auto'` disables when `spec.enabled=True` |
+| `"code"` | `"operator"` | Converges stored definition (`converge_schedule`); never reverts `enabled` or `disabled_by` |
+| `"operator"` | `"operator"` | Create-only (`create_schedule`) with drift warning; never reverts `enabled` or `disabled_by` |
+
+Note: `owner="operator"` rows in the matrix above are registered via `CronScheduleSpec(..., owner="operator")` + `register_cron()`, since `@cron` always declares `owner="code"`.
+
+When `definition_owner="code"`:
+
+- Fresh inserts emit `cron-schedule-registered`; updates to an existing
+  `(actor, name)` row emit `cron-schedule-converged` and skip drift warnings.
+- Only definition columns are updated (`cron_expr`, `timezone`, `dst_strategy`,
+  `payload_factory`, `identity_key`, and the `'static_payload'` key inside
+  `metadata`). Unrelated `metadata` keys are preserved; switching from
+  `static_payload` to `payload_factory` strips only `'static_payload'`.
+- `next_fire_at` is recomputed **only** when `cron_expr`, `timezone`, or
+  `dst_strategy` actually changed. Unchanged restarts and payload- or
+  identity-only edits preserve the exact stored `next_fire_at`.
+- `enabled`, `disabled_by`, `last_fired_at`, `last_fire_error`, and
+  `consecutive_failures` are never modified by convergence itself. When a
+  `definition_owner="code"` declaration specifies `enabled=False` and converges
+  an already-enabled row, the row stays enabled and worker startup emits a
+  `cron-schedule-converged-remains-enabled` warning directing operators to call
+  `update_schedule(schedule_id, enabled=False)` (or `handle.disable()`) if they
+  intended to stop firing.
+- **Mixed-version rolling deploys:** convergence runs at worker boot only
+  (leader takeover runs auto-disable recovery only). During a rolling deploy
+  where old and new pods carry different `definition_owner="code"`
+  declarations for the same `(actor, name)`, **the last booting declaration
+  wins** until the roll finishes.
+
+### Client schedule CRUD, convergence, and bulk lifecycle operations
+
+Application code managing dynamic or operator schedules through `TaskQ` or
+`JobsClient` has the full schedule surface:
+
+- **`create_schedule(..., owner="operator")`**: both `TaskQ.create_schedule`
+  and `JobsClient.create_schedule` accept `owner` (`"operator"` by default, or
+  `"code"`).
+- **`update_schedule(schedule_id, *, cron_expr=..., timezone=..., dst_strategy=..., ...)`**:
+  updates any subset of `cron_expr`, `timezone`, `dst_strategy`, `enabled`,
+  `payload_factory`, `static_payload`, or `clear_payload_factory`. When any
+  timing column is passed, the backend locks the row (`FOR UPDATE`), reads its
+  authoritative clock (`clock_timestamp()` on PostgreSQL), and recomputes
+  `next_fire_at` only when the effective `(cron_expr, timezone, dst_strategy)`
+  tuple actually changed — idempotent same-value updates preserve the stored
+  `next_fire_at`.
+- **`converge_schedule(...) -> ScheduleConvergenceResult`**: public
+  definition-only atomic insert-or-update by `(actor, name)`, returning
+  `ScheduleConvergenceResult(schedule, created)`. It never implicitly flips
+  `enabled` or `disabled_by` on an existing row.
+- **`disable_schedules_for_actors(actors, *, batch_size=200)`** and
+  **`recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`**: symmetric,
+  bounded keyset-draining bulk operations for feature-flagged or disabled
+  integration lanes. `batch_size` (must be a positive integer `>= 1`, rejecting
+  `bool`) caps rows per committed transaction; bare `str`/`bytes` or non-string
+  collection items raise `TypeError` and NUL bytes raise `ValueError`.
+  `disable_schedules_for_actors` flips currently-enabled
+  schedules for the given actors to `enabled=False, disabled_by='auto',
+  consecutive_failures=0, last_fire_error=NULL` (keeping bulk teardowns cleanly
+  distinguishable from failure-count auto-disables) without
+  overwriting existing `disabled_by='operator'` rows. Writing `'auto'` is
+  **intentional for feature-flagged / disabled integration lanes**: when the
+  lane is later re-enabled and deployed with a code-owned declaration
+  (`owner="code", enabled=True`), worker startup (`_register_cron_schedules`)
+  and leader takeover (`revert_stale_auto_disables`) automatically recover it,
+  while dynamic/undeclared schedules recover via
+  `recover_auto_disabled_schedules(...)`. `recover_auto_disabled_schedules`
+  flips only `enabled=False AND disabled_by='auto'` schedules (optionally
+  scoped by `names`) back to `enabled=True, disabled_by=NULL,
+  consecutive_failures=0, last_fire_error=NULL`, preserving `next_fire_at`,
+  `disabled_by='operator'`, and `disabled_by IS NULL`. Because `next_fire_at`
+  is preserved, recovered schedules whose stored `next_fire_at` still falls
+  inside `TASKQ_CRON_CATCH_UP_WINDOW` will fire on the next cron tick, while
+  older misses skip forward past the window. Each batch commits
+  independently in one forward-only keyset pass over `cron_schedules.id`
+  (concurrently newly eligible rows behind the cursor are handled by a rerun);
+  if a later batch fails or times out, earlier batches remain
+  committed, a structured `schedule-bulk-drain-aborted` warning records the
+  committed count, batch timing, and exception detail (and timeout aborts
+  increment `taskq.schedule.bulk_drain_timeouts` labeled by `operation`; see
+  [Schedule Bulk-Drain Timeouts](runbooks.md#schedule-bulk-drain-timeouts)), and
+  re-running the call converges idempotently.
+
+  **Important:** Because worker boot (`_register_cron_schedules`) and leader
+  takeover (`revert_stale_auto_disables`) automatically recover
+  `disabled_by='auto'` rows matching a live `owner="code", enabled=True`
+  declaration, `disable_schedules_for_actors` is **NOT** a durable incident
+  pause for a still-declared live lane. For a durable operator pause that
+  survives worker restarts and leader takeovers, call
+  `update_schedule(schedule_id, enabled=False)` (which stamps
+  `disabled_by='operator'`).
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+# Converge dynamic per-tenant bindings and manage lane toggles explicitly
+result = await client.converge_schedule(
+    "sync_tenant",
+    "*/15 * * * *",
+    name="tenant:acme",
+    timezone="America/New_York",
+    dst_strategy="firstof",
+    static_payload={"tenant_id": "acme"},
+)
+await client.update_schedule(result.schedule.id, timezone="Europe/London")
+
+# Tear down an undeclared / feature-flagged integration lane without touching operator disables,
+# then recover dynamic rows explicitly (code-owned owner="code", enabled=True lanes also recover
+# automatically at worker boot / leader takeover once re-declared)
+disabled = await client.disable_schedules_for_actors(["sync_tenant"])
+recovered = await client.recover_auto_disabled_schedules(["sync_tenant"])
+single = await client.recover_auto_disabled_schedules(["sync_tenant"], names=["tenant:acme"])
+```
+
+The three recovery paths remain deliberately distinct:
+
+1. **Deliberate operator enable** (`handle.enable()` / `update_schedule(..., enabled=True)`):
+   re-enables any schedule regardless of `disabled_by`.
+2. **Public bulk recovery** (`recover_auto_disabled_schedules`): re-enables only
+   explicit `disabled_by='auto'` rows (such as dynamic/undeclared lanes torn
+   down with `disable_schedules_for_actors` or failure-count auto-disables);
+   never touches `disabled_by='operator'` or `disabled_by IS NULL`.
+3. **Worker boot / takeover recovery** (`_register_cron_schedules` /
+   `revert_stale_auto_disables`, for code-declared `owner="code", enabled=True`
+   schedules): automatically re-enables `disabled_by='auto'` rows (including
+   those marked by `disable_schedules_for_actors` when a feature-flagged lane
+   is re-enabled and deployed) plus the mixed-version unmarked failure
+   fingerprint described in [Schedule ownership](#schedule-ownership).
 
 ---
 
@@ -499,8 +630,16 @@ a client, the CLI, the admin UI, therefore self-correct on the next tick with du
 and the value returns to zero once no schedule is failing. Per-schedule attribution lives
 on the `cron fired`, `cron fire failed`, `cron schedule auto-disabled` and
 `cron-fire-budget-deferred` log lines and
-the `taskq.cron_schedule_id` attribute of the `cron fire` span. The
-`taskq.cron.disabled_schedules` observable gauge tracks the count of disabled schedules.
+the `taskq.cron_schedule_id` attribute of the `cron fire` span. Two leader-only
+observable gauges track disabled schedules (sampled on the leader's periodic
+metrics cadence and immediately on auto-disabling cron ticks, and cleared to
+absent on leader demotion): `taskq.cron.disabled_schedules` counts all disabled
+rows (`enabled = false`, including failure-count auto-disables, bulk lane
+teardowns, operator pauses, and disabled-at-birth rows) for fleet inventory,
+while `taskq.cron.failure_disabled_schedules` counts failure-count auto-disables
+specifically (`enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL`)
+and drives the shipped `TaskQCronScheduleDisabled` alert without paging on
+intentional operator pauses or bulk teardowns.
 
 Failure telemetry is emitted only once the tick's transaction commits, so a strike the
 database rolled back leaves no log line, span or metric delta behind, and a connection's
@@ -515,14 +654,33 @@ the metric reconciles to match on the next tick with due work, not immediately.
 ## Schedule ownership
 
 `cron_schedules.disabled_by` records **who disabled a schedule** (migration
-`01.00.19_02_pre_cron_disabled_by`), because the two ways a schedule ends up
+`01.00.19_02_pre_cron_disabled_by`; the historical `COMMENT ON COLUMN` from that
+migration predates `disable_schedules_for_actors`, while `'auto'` now covers both
+failure-count auto-disables and bulk lane teardown without requiring a schema
+migration), because the two ways a schedule ends up
 disabled need opposite treatment at worker restart:
 
 | `disabled_by` | Meaning | At the next worker restart |
 |---|---|---|
-| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)) | **Reverted** for code-owned, code-enabled specs: the boot is proof the `@cron` declaration is live again, so the disable is stale |
-| `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration | **Never reverted**, whatever owns the spec |
-| NULL | Enabled, or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint it reads as an old pod's operator disable and is untouched |
+| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)), or bulk lane teardown via `disable_schedules_for_actors` | **Reverted** for code-owned, code-enabled specs (`owner="code", enabled=True`): the boot or leader takeover is proof the `@cron` declaration is live again, so the disable is recovered automatically (dynamic/undeclared schedules stay disabled until `recover_auto_disabled_schedules`) |
+| `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration, or a disabled-at-birth operator schedule (`owner="operator", enabled=False`) | **Never reverted**, whatever owns the spec |
+| NULL | Enabled, a code-owned disabled-at-birth row (`owner="code", enabled=False` or `CronScheduleSpec(enabled=False)`), or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint (either a code-owned disabled-at-birth row or an old pod's operator disable), the row stays disabled; if a booting worker declares `enabled=True` for it, startup emits a `cron-schedule-disabled-unowned` warning naming the schedule and the explicit `update_schedule(schedule_id, enabled=True)` remedy |
+
+Disabled-at-birth provenance follows the same `owner` split on fresh inserts
+(`create_schedule` and `converge_schedule`):
+
+- **`enabled=False, owner="operator"`** (the default on `JobsClient` / `TaskQ`
+  calls) inserts `disabled_by='operator'` — a durable operator pause that worker
+  boot and `recover_auto_disabled_schedules` never revert.
+- **`enabled=False, owner="code"`** (including `CronScheduleSpec(enabled=False)`
+  and `cron(..., enabled=False)`) inserts `enabled=false, disabled_by=NULL` — an
+  unowned disabled row. Flipping a staged declaration from `enabled=False` to
+  `enabled=True` in code does **not** auto-enable the stored row (convergence
+  preserves `enabled`, and recovery targets only `disabled_by='auto'` or legacy
+  failure-fingerprinted rows); worker boot leaves the row disabled and emits a
+  `cron-schedule-disabled-unowned` warning directing operators to enable it
+  explicitly with `update_schedule(schedule_id, enabled=True)` (or
+  `handle.enable()`).
 
 The revert runs at **every** re-declaration of ownership over the cron table:
 the boot's registration pass, and each new-release leader's assumption of

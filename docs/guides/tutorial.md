@@ -490,8 +490,9 @@ TASKQ_QUEUES=digests,email python -m myapp.worker
 ```
 
 The `cron()` call auto-registers at import time. At worker startup the
-bootstrap creates it in `cron_schedules` (create-only, skip-on-conflict). The
-maintenance leader fires the job daily at 03:00 UTC.
+bootstrap creates it in `cron_schedules` (create-only, skip-on-conflict by
+default; pass `definition_owner="code"` to converge definition changes on
+worker boot). The maintenance leader fires the job daily at 03:00 UTC.
 
 | Parameter | Description |
 |---|---|

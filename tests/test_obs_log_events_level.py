@@ -60,6 +60,7 @@ _HAPPY_REPRESENTATIVES = (
     "health-server-started",
     "producer-loop-exit",
     "cron-schedule-registered",
+    "cron-schedule-converged",
     "stale-batches-completed",
 )
 _ANOMALY_REPRESENTATIVES = (
@@ -361,6 +362,7 @@ def test_classification_table_pins() -> None:
         "state-change",
         "cancel_phase_change",
         "dispatch",
+        "cron-schedule-converged",
         "workgroup-health-http-server-started",
         "workgroup-health-ready-recovered",
         "workgroup-health-live-recovered",
@@ -370,6 +372,10 @@ def test_classification_table_pins() -> None:
         "job-failed",
         "isolate-self-complete",
         "worker-watchdog-trip",
+        "cron-schedule-disabled-unowned",
+        "cron-schedule-converged-remains-enabled",
+        "schedule-bulk-drain-aborted",
+        "schedule-bulk-drain-deadlock-retry",
         "health-request-error",
         "health-request-rejected",
         "workgroup-health-http-bind-failed",
@@ -406,6 +412,15 @@ def test_workgroup_health_lifecycle_info_events_follow_events_level(
 
     off_captured = _capture_with_filter("off", lifecycle_events)
     assert _captured_names(off_captured) == set()
+
+
+def test_cron_schedule_converged_respects_events_level(events_level: object) -> None:
+    """``cron-schedule-converged`` is emitted at ``info`` and suppressed at
+    ``warning`` and ``off``, matching ``cron-schedule-registered``."""
+    info_captured = _capture_with_filter("info", ("cron-schedule-converged",))
+    assert _captured_names(info_captured) == {"cron-schedule-converged"}
+    assert _capture_with_filter("warning", ("cron-schedule-converged",)) == []
+    assert _capture_with_filter("off", ("cron-schedule-converged",)) == []
 
 
 def test_valid_levels_match_the_settings_validator() -> None:

@@ -78,12 +78,16 @@ __all__ = [
     "BudgetedDispatchStage",
     "ConsumedOutcome",
     "QueueClaimTranche",
+    "ScheduleBulkDrainOperation",
     "SseListenDegradationReason",
     "SseRejectionReason",
     "SseSurface",
     "StrandedReason",
     "TimeoutKind",
+    "clear_disabled_schedules_count",
     "clear_run_reservations_cache",
+    "disabled_schedules_count",
+    "failure_disabled_schedules_count",
     "get_meter",
     "get_tracer",
     "otel_enabled",
@@ -125,6 +129,7 @@ __all__ = [
     "record_reservation_reclaim_drain_failure",
     "record_reservation_reclaim_drain_rows",
     "record_reservation_reclaim_heal_failure",
+    "record_schedule_bulk_drain_timeout",
     "record_sse_connection_closed",
     "record_sse_connection_opened",
     "record_sse_listen_closed",
@@ -146,6 +151,7 @@ __all__ = [
     "update_dead_letter_cache",
     "update_dead_letter_prune_backlog_cache",
     "update_disabled_schedules_count",
+    "update_failure_disabled_schedules_count",
     "update_heartbeat_consecutive_failures",
     "update_jobs_retry_headroom_cache",
     "update_jobs_retrying_cache",
@@ -3038,6 +3044,40 @@ def record_cron_fired_to_paused_queue(actor: str) -> None:
     ).add(1, {"actor": label})
 
 
+type ScheduleBulkDrainOperation = Literal[
+    "disable_schedules_for_actors",
+    "recover_auto_disabled_schedules",
+]
+"""Closed ``operation`` label set for ``taskq.schedule.bulk_drain_timeouts``."""
+
+
+def record_schedule_bulk_drain_timeout(operation: ScheduleBulkDrainOperation) -> None:
+    """Count a foreground schedule bulk-drain batch aborted by a timeout.
+
+    Called from ``taskq.backend._schedules._drain_schedule_batch`` when a batch
+    hits a client, statement, or transaction deadline (``TimeoutError``,
+    PostgreSQL ``QueryCanceledError`` / ``57014``, or transaction timeout).
+    Caller task cancellation (``asyncio.CancelledError``) is deliberately
+    excluded from this counter. Kept distinct from
+    ``taskq.maintenance_leader.sweep_timeouts`` so retryable foreground client
+    drains never fire the maintenance-leader ``TaskQSweepTimeouts`` alert with
+    undocumented ``sweep_name`` labels.
+    Respects ``_otel_enabled``: no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.schedule.bulk_drain_timeouts",
+        description=(
+            "Foreground schedule bulk-drain batches aborted by a deadline or "
+            "server-side statement/transaction timeout. Attributes: operation "
+            "('disable_schedules_for_actors' | 'recover_auto_disabled_schedules'). "
+            "Kept separate from taskq.maintenance_leader.sweep_timeouts so "
+            "retryable foreground client calls do not trigger leader-sweep alerts."
+        ),
+    ).add(1, {"operation": operation})
+
+
 def record_cron_failure(actor: str, delta: int) -> None:
     """Record a cron failure delta on the UpDownCounter.
 
@@ -3105,7 +3145,7 @@ def reconcile_cron_failures(totals: Mapping[str, int]) -> None:
     due work.
 
     *totals* must be the complete per-actor truth, every actor with a
-    failing schedule anywhere in the table (see ``_actor_failure_totals``),
+    failing schedule anywhere in the table (see ``_cron_table_telemetry``),
     not the slice one tick's batch happened to touch.  A batch covers only
     DUE schedules, so an actor whose failing schedule was deleted or
     disabled with nothing left due never appears in a batch again; under a
@@ -3140,28 +3180,95 @@ def reconcile_cron_failures(totals: Mapping[str, int]) -> None:
                 _cron_consecutive_failures.add(-stranded, {"actor": label})
 
 
-_disabled_schedules_count: int = 0
+_disabled_schedules_count: int | None = None
+_failure_disabled_schedules_count: int | None = None
 
 
-def update_disabled_schedules_count(count: int) -> None:
-    """Update the module-level disabled-schedules count.
+def disabled_schedules_count() -> int | None:
+    """Return the current cached total disabled-schedules gauge level (``None`` when absent)."""
+    return _disabled_schedules_count
 
-    Called by the leader's schedule management code when schedules are
-    disabled or re-enabled.
+
+def failure_disabled_schedules_count() -> int | None:
+    """Return the current cached failure-disabled schedules gauge level (``None`` when absent)."""
+    return _failure_disabled_schedules_count
+
+
+def update_disabled_schedules_count(count: int | None) -> None:
+    """Update the module-level total disabled-schedules count (``None`` clears to absent).
+
+    Refreshed on the leader's periodic metrics cadence (``_queue_depth_loop``)
+    and immediately on auto-disabling cron ticks from the database's
+    ``enabled = false`` count, so the gauge settles on what every process has
+    left behind (failure-count auto-disables, bulk
+    ``disable_schedules_for_actors`` teardowns, operator pauses,
+    disabled-at-birth rows, and recoveries) and clears to absent (``None``) on
+    leader demotion.
     """
     global _disabled_schedules_count
     _disabled_schedules_count = count
 
 
+def update_failure_disabled_schedules_count(count: int | None) -> None:
+    """Update the module-level failure-disabled schedules count (``None`` clears to absent).
+
+    Counts rows disabled specifically by cron failure strikes
+    (``enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL``),
+    excluding intentional operator pauses (``disabled_by = 'operator'``) and
+    bulk lane teardowns via ``disable_schedules_for_actors`` (which clear
+    ``last_fire_error = NULL``). Backs the ``TaskQCronScheduleDisabled`` alert
+    and clears to absent (``None``) on leader demotion.
+    """
+    global _failure_disabled_schedules_count
+    _failure_disabled_schedules_count = count
+
+
+def clear_disabled_schedules_count() -> None:
+    """Clear both leader-only cron disabled-schedule gauges to absent (``None``).
+
+    Called on leader demotion and sampler read failure so a demoted pod stops
+    exporting stale cron table counts instead of asserting ``0`` over a table
+    it no longer samples.
+    """
+    global _disabled_schedules_count, _failure_disabled_schedules_count
+    _disabled_schedules_count = None
+    _failure_disabled_schedules_count = None
+
+
 def _observe_disabled_schedules(options: CallbackOptions) -> Iterable[Observation]:
-    yield Observation(_disabled_schedules_count)
+    if _disabled_schedules_count is not None:
+        yield Observation(_disabled_schedules_count)
+
+
+def _observe_failure_disabled_schedules(options: CallbackOptions) -> Iterable[Observation]:
+    if _failure_disabled_schedules_count is not None:
+        yield Observation(_failure_disabled_schedules_count)
 
 
 _disabled_schedules_gauge = get_meter().create_observable_gauge(
     name="taskq.cron.disabled_schedules",
-    description="Currently disabled schedules.",
+    description=(
+        "Currently disabled cron schedules (enabled = false), including "
+        "failure-count auto-disables, bulk disable_schedules_for_actors "
+        "teardowns, operator pauses, and disabled-at-birth rows. Sampled by "
+        "the leader periodically and on auto-disabling cron ticks; absent "
+        "when not leading."
+    ),
     unit="1",
     callbacks=[_observe_disabled_schedules],
+)
+
+_failure_disabled_schedules_gauge = get_meter().create_observable_gauge(
+    name="taskq.cron.failure_disabled_schedules",
+    description=(
+        "Cron schedules auto-disabled by consecutive fire failures "
+        "(enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL). "
+        "Excludes deliberate operator pauses and bulk disable_schedules_for_actors "
+        "teardowns. Sampled by the leader periodically and on auto-disabling "
+        "cron ticks; absent when not leading."
+    ),
+    unit="1",
+    callbacks=[_observe_failure_disabled_schedules],
 )
 
 
@@ -3275,7 +3382,7 @@ _sweep_timeouts = get_meter().create_counter(
         "sampler sweep_names are queue_depth / backlog_detection / "
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
         "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
-        "queue_paused / dead_letter), "
+        "queue_paused / dead_letter / cron_disabled), "
         "labeled by sweep_name. A non-zero rate means work is being aborted "
         "or going unobserved, not completing slowly."
     ),

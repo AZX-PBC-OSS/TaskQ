@@ -240,7 +240,6 @@ async def test_fire_failure_error_text_is_sanitized_at_construction(
     )
 
     schema = module_pg_schema.schema_name
-    settings = cron_settings(schema)
     await seed_actor_config(clean_pg_conn, schema, _NUL_ACTOR)
     schedule_id = await seed_schedule(
         clean_pg_conn,
@@ -259,12 +258,11 @@ async def test_fire_failure_error_text_is_sanitized_at_construction(
     failure = _compute_fire_failure(
         record,
         ValueError("bad\x00data"),
-        settings,
     )
     assert failure.error_text == "bad\\x00data"
     assert "\x00" not in failure.error_text
 
     # The empty-message fallback survives sanitization: a bare
     # TimeoutError() renders to '' and the class name must still land.
-    bare = _compute_fire_failure(record, TimeoutError(), settings)
+    bare = _compute_fire_failure(record, TimeoutError())
     assert bare.error_text == "TimeoutError"

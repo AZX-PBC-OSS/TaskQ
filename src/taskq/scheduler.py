@@ -1,9 +1,12 @@
 """Cron schedule registry, ``register_cron`` and ``get_registered_crons``.
 
 The registry is a module-level list of :class:`~taskq.cron.CronScheduleSpec`
-objects populated at import time by the ``@cron`` decorator (or manually
-via :func:`register_cron`).  At worker startup, the bootstrap iterates
-the registry and calls ``create_schedule()`` for each spec (cron_loop).
+objects populated at import time by ``cron()`` (or manually via
+:func:`register_cron`).  At worker startup, the bootstrap iterates the
+registry and calls ``create_schedule()`` for default
+``definition_owner="operator"`` specs (create-only, skip-on-conflict) or
+``converge_schedule()`` for opt-in ``definition_owner="code"`` specs
+(atomic definition convergence).
 
 The registry is a plain ``list``, deduplication is the caller's
 responsibility.  The DB-layer ``(actor, name)`` UNIQUE constraint
@@ -13,6 +16,7 @@ prevents duplicate schedules from persisting.
 from datetime import UTC, datetime
 from typing import Final
 
+from taskq.backend._protocol import validate_schedule_definition_fields
 from taskq.cron import CronScheduleSpec, compute_next_fire_after
 
 __all__ = [
@@ -46,8 +50,9 @@ def register_cron(schedule: CronScheduleSpec) -> None:
 def get_registered_crons() -> list[CronScheduleSpec]:
     """Return a snapshot copy of the registry.
 
-    Used at worker startup to call ``create_schedule()`` for each
-    registered spec.
+    Used at worker startup to register each spec via ``create_schedule()``
+    (default ``definition_owner="operator"``) or ``converge_schedule()``
+    (opt-in ``definition_owner="code"``).
     """
     return list(_CRON_REGISTRY)
 
@@ -55,13 +60,16 @@ def get_registered_crons() -> list[CronScheduleSpec]:
 def _validate_spec(schedule: CronScheduleSpec) -> None:
     """Validate a CronScheduleSpec before registration.
 
-    Raises :class:`ValueError` on invalid cron expression, expressions no
-    calendar date can ever satisfy, or mutually exclusive payload fields.
+    Raises :class:`ValueError` on invalid cron expression, invalid timezone,
+    DST strategy, or owner, expressions no calendar date can ever satisfy, or
+    mutually exclusive payload fields.
     """
-    from croniter import croniter
-
-    if not croniter.is_valid(schedule.cron_expr):
-        raise ValueError(f"Invalid cron expression: {schedule.cron_expr!r}")
+    validate_schedule_definition_fields(
+        cron_expr=schedule.cron_expr,
+        timezone=schedule.timezone,
+        dst_strategy=schedule.dst_strategy,
+        owner=schedule.owner,
+    )
     _require_landable(schedule.cron_expr)
     if schedule.payload_factory is not None and schedule.static_payload is not None:
         raise ValueError(

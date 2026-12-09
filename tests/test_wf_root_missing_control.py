@@ -448,6 +448,7 @@ class _BackendSettings:
     result_max_bytes: int = 1_000_000
     event_writer_batch_size: int = 500
     event_writer_statement_timeout_ms: float = 5_000.0
+    schedule_drain_statement_timeout_ms: float = 4000.0
     event_writer_reduced_batch_divisor: int = 4
     sweep_breaker_failure_threshold: int = 3
     sweep_breaker_window_secs: float = 600.0

@@ -62,11 +62,13 @@ from taskq.worker import cron_loop
 from .test_cron_loop import (
     _NOW,
     _cron_settings,
+    _failure_updates,
     _FakeCronConn,
     _make_actor_config_row,
     _make_schedule_row,
     _SteppableMonotonic,
     _success_updates,
+    _suppression_updates,
     _tick,
 )
 
@@ -443,8 +445,8 @@ async def test_runaway_fan_out_shape_fires_survive_and_are_counted(
     # The budget-deferral / auto-disable machinery did not engage: nothing
     # failed, nothing was suppressed — the runaway here is pure lag, and
     # its only trace is the skip telemetry above.
-    assert not any("consecutive_failures = f.consecutive" in sql for sql, _ in conn.execute_calls)
-    assert not any("SET next_fire_at = f.next_fire" in sql for sql, _ in conn.execute_calls)
+    assert not _failure_updates(conn)
+    assert not _suppression_updates(conn)
 
 
 async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(

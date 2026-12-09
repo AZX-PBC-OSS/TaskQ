@@ -1174,13 +1174,22 @@ every trigger, not just one.
   and the `cron fired` line. A sustained skip rate is the runaway fan-out (jobs clearing slower
   than the cron period): the `TaskQCronSkippedSlots` alert pages on it, and the fires-vs-clearance
   SQL in `taskq.insights` (`src/taskq/insights.py`) names the schedule.
-- **Decorator registration is create-only.** `@cron(...)` creates the schedule row on first sight
-  and never updates it; a changed expression, timezone, or a *removed* decorator has no effect
-  on an existing row. Manage live schedules with `client.update_schedule` / `delete_schedule`
-  (an empty expression does not disable a previously-registered schedule).
-- **Auto-disable is permanent until re-enabled**: check `taskq.cron.disabled_schedules` and the
-  `cron schedule auto-disabled` log line (`kind="cron_fire"`; `cron.auto_disabled` is only an
-  OTel span event, not a log event); a silently-disabled schedule is an outage with one log line.
+- **Decorator registration is create-only by default (`definition_owner="operator"`).**
+  `cron(...)` creates the schedule row on first sight and never updates an existing row unless
+  the declaration opts into `definition_owner="code"` (which converges definition columns on
+  worker boot while preserving `enabled`, `disabled_by`, and failure counters). A *removed*
+  decorator never deletes an existing row. Manage live schedules with `client.update_schedule`
+  (including `timezone` and `dst_strategy`), `client.converge_schedule`,
+  `client.disable_schedules_for_actors`, `client.recover_auto_disabled_schedules`, or
+  `client.delete_schedule`.
+- **Disabled schedules stay off until re-enabled**: alert on `taskq.cron.failure_disabled_schedules`
+  (failure-count auto-disables, driving `TaskQCronScheduleDisabled`), monitor
+  `taskq.cron.disabled_schedules` for total disabled fleet inventory (failure auto-disables,
+  bulk lane teardowns, operator pauses, and disabled-at-birth rows — both sampled on the
+  leader's periodic metrics cadence and immediately on auto-disabling ticks, absent when not
+  leading), and watch the `cron schedule auto-disabled` log line (`kind="cron_fire"`;
+  `cron.auto_disabled` is only an OTel span event, not a log event); a silently-disabled
+  schedule is an outage with one log line.
 - Give cron actors a `start_to_close`: an unbounded cron actor that hangs holds its queue.
   Cron fires carry the declared per-actor value (and an `indefinite` budget's
   `schedule_to_close_interval`) onto every fired row, twins included; the fleet-wide
@@ -1559,7 +1568,7 @@ Every job emits an `enqueue` PRODUCER span, a `process` CONSUMER span (linked, w
 | `taskq.lock.expires_in_seconds` | heartbeat trouble before it becomes `crashed` jobs |
 | `taskq.jobs.timeouts` (by actor and `kind`) | `start_to_close` hits per attempt; `schedule_to_close` hits however the deadline was enforced (sweep or handler arm); `taskq.deadline_exceeded_sweep.jobs_failed` is the sweep's own count |
 | `taskq.backpressure.errors` (filter `kind` to the capacity kinds) | `max_pending` rejections: producer pressure |
-| `taskq.cron.disabled_schedules` | a cron outage with one log line |
+| `taskq.cron.disabled_schedules` / `taskq.cron.failure_disabled_schedules` | all disabled cron schedules (fleet inventory) and failure-count auto-disables (backing `TaskQCronScheduleDisabled`); sampled periodically by the leader and immediately on auto-disabling ticks, absent on demotion |
 | `taskq.cron.skipped_slots` (by actor) + `taskq.cron.slots_behind` (depth, fire units) | the runaway fan-out: a cron-triggered sync whose jobs clear slower than the cron period — the leader is dropping fire slots past the catch-up window, counted, never replayed; run the fires-vs-clearance SQL in `taskq.insights` (`src/taskq/insights.py`) to name the schedule |
 | `taskq.maintenance_leader.is_leader` summed != 1 | leader split-brain / no leader |
 

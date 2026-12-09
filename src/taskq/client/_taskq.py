@@ -36,7 +36,15 @@ Passing an existing pool (e.g. shared with the rest of the application)::
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Sequence,
+)
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -71,6 +79,7 @@ from taskq.backend._protocol import (
     Backend,
     BatchFilter,
     BatchRow,
+    CronScheduleOwner,
     DstStrategy,
     EventRow,
     IdempotencyKey,
@@ -81,6 +90,7 @@ from taskq.backend._protocol import (
     JobRow,
     JobStatus,
     QueueName,
+    ScheduleConvergenceResult,
     ScheduleRecord,
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
@@ -110,10 +120,13 @@ from taskq.connections import (
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
+    DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     MAX_RESULT_BYTES,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     progress_channel,
@@ -215,14 +228,15 @@ pool reads cannot be honoured by the worker and silently ignored here."""
 _CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
     "idempotency_key_max_bytes",
     "queues_strict",
+    "schedule_drain_statement_timeout_ms",
 )
-"""The ``TaskQSettings`` field names the client's own enqueue behaviour reads.
+"""The ``TaskQSettings`` field names the client's own behaviour reads.
 
-``JobsClient`` takes both off the settings object it is handed, so a client
-built from ``TaskQ(dsn=...)`` honours only the values this overlay folds in:
-its key-length cap and the strict-queue gate are the same operator knobs the
-worker fleet reads, and a client that ignored them would accept a key length
-or an unserved-queue submit the fleet would refuse."""
+``JobsClient`` and ``PostgresBackend`` take these off the settings object they
+are handed, so a client built from ``TaskQ(...)`` honours only the values this
+overlay folds in: its key-length cap, the strict-queue gate, and the foreground
+schedule bulk-drain statement timeout are the same operator knobs the worker
+fleet reads."""
 
 _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
 """The ``TaskQSettings`` Redis client fields folded into the client overlay."""
@@ -306,20 +320,20 @@ def _resolve_default_schema_name() -> str:
     return TaskQSettings.load_from_dict({env_name: raw}).schema_name
 
 
-def _lock_budget_pairs(settings: "TaskQSettings") -> list[tuple[float, float]]:
-    """``(configured, shipped default)`` per enqueue lock-budget knob, the
-    input :func:`taskq.connections.lock_budget_command_timeout_secs` derives
-    the pool bound from. Delegates to
-    :func:`taskq.connections.lock_budget_pairs` (the one derivation both
-    pool families share); the enqueue field names are the only
-    family-specific part."""
-    return lock_budget_pairs(settings, _ENQUEUE_LOCK_BUDGET_FIELDS)
-
-
 def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
-    """Derive the client pool's query bound from its validated settings."""
+    """Derive the client pool's query bound from its validated settings.
+
+    Includes both the enqueue lock budgets and
+    ``schedule_drain_statement_timeout_ms`` so widening any server-side budget
+    above its default scales the client pool's ``command_timeout`` above it
+    (80 % share) and the server-side refusal fires before asyncpg's client
+    timer.
+    """
     return lock_budget_command_timeout_secs(
-        _lock_budget_pairs(settings),
+        lock_budget_pairs(
+            settings,
+            (*_ENQUEUE_LOCK_BUDGET_FIELDS, "schedule_drain_statement_timeout_ms"),
+        ),
         floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS,
     )
 
@@ -377,16 +391,21 @@ def _row_to_event(row: JobRow) -> JobEvent:
 @dataclass(slots=True)
 class _ClientSettings:
     schema_name: str
-    # Both satisfy the BackendSettings protocol. dispatch_oversample is
-    # unused in client paths (the client never dispatches); the acquire
-    # bound is used if a client is ever handed a dispatcher_pool, and
-    # mirrors WorkerSettings.dispatcher_command_timeout's default.
+    # Satisfies the BackendSettings protocol. ``dispatch_oversample`` is unused
+    # in client paths (the client never dispatches). ``dispatcher_command_timeout``
+    # stays fixed at ``DEFAULT_DISPATCHER_COMMAND_TIMEOUT`` (5.0 s) on client
+    # instances because ``TASKQ_DISPATCHER_COMMAND_TIMEOUT`` is a worker-only
+    # watchdog-coupled setting; client-side schedule writes (create_schedule,
+    # converge_schedule, update_schedule, and schedule bulk drains) use this
+    # 5.0 s bound for worker_pool checkout, and update_schedule derives its
+    # 5 000 ms lock_timeout / 7 500 ms statement_timeout from it (strictly
+    # below _CLIENT_POOL_COMMAND_TIMEOUT_SECS = 10.0 s).
     dispatch_oversample: int = 2
     # The claim cursor's knob, declared on BackendSettings and mirrored
     # at the opt-in default (0 = disabled): a client-built backend never
     # dispatches, and an unconfigured one keeps the disabled posture.
     claim_cursor_reset_seconds: float = 0.0
-    dispatcher_command_timeout: float = 5.0
+    dispatcher_command_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT
     # Mirrors WorkerSettings.result_max_bytes' default: the client never
     # writes a terminal result, but the backend's storage-boundary guard
     # reads this off whatever settings object it was handed.
@@ -401,6 +420,7 @@ class _ClientSettings:
     # declared, the values the backend's old defensive fallbacks supplied.
     event_writer_batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE
     event_writer_statement_timeout_ms: float = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS
+    schedule_drain_statement_timeout_ms: float = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS
     event_writer_reduced_batch_divisor: int = 4
     sweep_breaker_failure_threshold: int = 3
     sweep_breaker_window_secs: float = 600.0
@@ -851,11 +871,7 @@ class TaskQ:
         # timeouts are its choice, and guessing one would clamp a budget
         # against a bound that is not there.
         pool_command_timeout = (
-            lock_budget_command_timeout_secs(
-                _lock_budget_pairs(settings), floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS
-            )
-            if self._pool_bound_is_ours
-            else None
+            _client_pool_command_timeout_secs(settings) if self._pool_bound_is_ours else None
         )
 
         if self._pool is None:
@@ -956,6 +972,7 @@ class TaskQ:
                 idempotency_lock_timeout_ms=bounded_lock_budget_ms(
                     settings.idempotency_lock_timeout_ms, pool_command_timeout
                 ),
+                schedule_drain_statement_timeout_ms=settings.schedule_drain_statement_timeout_ms,
                 pg_is_pooled=settings.pg_is_pooled,
             ),
             worker_pool=pool,
@@ -1670,10 +1687,12 @@ class TaskQ:
         name: str = "",
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
     ) -> ScheduleHandle:
         """Create a cron schedule.  Delegates to :meth:`JobsClient.create_schedule`.
 
-        ``dst_strategy`` controls how DST gaps/overlaps are handled; see
+        ``dst_strategy`` controls how DST gaps/overlaps are handled and
+        ``owner`` declares lifecycle ownership; see
         :meth:`JobsClient.create_schedule` for the full semantics.
         """
         return await self._require_open().create_schedule(
@@ -1686,6 +1705,43 @@ class TaskQ:
             name=name,
             identity_key=identity_key,
             enabled=enabled,
+            owner=owner,
+        )
+
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | None = None,
+        static_payload: dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Atomically insert or converge a cron schedule definition by ``(actor, name)``.
+
+        Preserves ``enabled``, ``disabled_by``, failure counters, and unrelated
+        metadata on conflict. On a fresh insert with ``enabled=False``,
+        ``owner="operator"`` (default) records ``disabled_by='operator'`` while
+        ``owner="code"`` inserts an unowned disabled row (``disabled_by=None``)
+        that requires an explicit ``update_schedule(..., enabled=True)`` to
+        enable. Delegates to :meth:`JobsClient.converge_schedule`.
+        """
+        return await self._require_open().converge_schedule(
+            actor,
+            cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            static_payload=static_payload,
+            name=name,
+            identity_key=identity_key,
+            enabled=enabled,
+            owner=owner,
         )
 
     async def list_schedules(
@@ -1702,6 +1758,8 @@ class TaskQ:
         schedule_id: UUID,
         *,
         cron_expr: str | None = None,
+        timezone: str | None = None,
+        dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
@@ -1711,6 +1769,8 @@ class TaskQ:
         return await self._require_open().update_schedule(
             schedule_id,
             cron_expr=cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
             enabled=enabled,
             payload_factory=payload_factory,
             static_payload=static_payload,
@@ -1720,6 +1780,79 @@ class TaskQ:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule.  Delegates to :meth:`JobsClient.delete_schedule`."""
         await self._require_open().delete_schedule(schedule_id)
+
+    async def disable_schedules_for_actors(
+        self,
+        actors: Collection[str],
+        *,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Disable enabled cron schedules for *actors* with ``disabled_by='auto'``.
+
+        Clears ``consecutive_failures=0`` and ``last_fire_error=None`` on every
+        flipped row so bulk lane teardowns stay cleanly distinguishable from
+        failure-count auto-disables. Preserves schedules already disabled (including
+        ``disabled_by='operator'``). The ``'auto'`` marker is intentional for
+        feature-flagged or disabled integration lanes: when the lane is later
+        re-enabled and deployed with a code-owned declaration
+        (``owner="code", enabled=True``), worker startup
+        (``_register_cron_schedules``) and leader takeover
+        (``revert_stale_auto_disables``) automatically recover it;
+        dynamic/undeclared schedules recover via
+        :meth:`recover_auto_disabled_schedules`.
+
+        Important: because worker boot and leader takeover recover
+        ``disabled_by='auto'`` rows matching a live
+        ``owner="code", enabled=True`` declaration, this method is NOT a
+        durable incident pause for a still-declared live lane. For a durable
+        operator pause that survives worker restarts and leader takeovers, call
+        ``update_schedule(schedule_id, enabled=False)`` (which stamps
+        ``disabled_by='operator'``).
+
+        Drains in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows inserted or re-enabled
+        concurrently behind the cursor are handled by a rerun). Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor name contains a NUL byte, and
+        :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
+        non-string entries. Delegates to
+        :meth:`JobsClient.disable_schedules_for_actors`.
+        """
+        return await self._require_open().disable_schedules_for_actors(
+            actors, batch_size=batch_size
+        )
+
+    async def recover_auto_disabled_schedules(
+        self,
+        actors: Collection[str],
+        *,
+        names: Collection[str] | None = None,
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Re-enable auto-disabled cron schedules for *actors* (optionally scoped by *names*).
+
+        Symmetric recovery counterpart to :meth:`disable_schedules_for_actors`
+        for dynamic/undeclared schedules (and cron failure-count auto-disables);
+        code-declared lanes with ``owner="code", enabled=True`` also recover
+        automatically at worker startup (``_register_cron_schedules``) and
+        leader takeover (``revert_stale_auto_disables``). Preserves
+        ``next_fire_at``, ``disabled_by='operator'``, and ``disabled_by IS NULL``
+        rows; schedules whose preserved ``next_fire_at`` still falls inside
+        ``cron_catch_up_window`` fire on the next cron tick, while older misses
+        skip forward past the window.
+
+        Drains in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows concurrently newly eligible
+        behind the cursor are handled by a rerun). Raises
+        :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``) or if any actor/name contains a NUL byte, and
+        :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``
+        or contains non-string entries. Delegates to
+        :meth:`JobsClient.recover_auto_disabled_schedules`.
+        """
+        return await self._require_open().recover_auto_disabled_schedules(
+            actors, names=names, batch_size=batch_size
+        )
 
     # ── Streaming ──────────────────────────────────────────────────────────
 

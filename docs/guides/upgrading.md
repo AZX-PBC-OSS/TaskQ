@@ -2443,6 +2443,23 @@ connection. Nothing is left behind now.
 These change what your code *does* without changing what it *accepts*. Nothing
 raises, so nothing points you at the call site; audit for them explicitly.
 
+* **Same-value `update_schedule` calls preserve `next_fire_at` instead of
+  re-phasing.** Calling `update_schedule(...)` with `cron_expr`, `timezone`, or
+  `dst_strategy` values identical to the stored row (and `next_fire_at=None`)
+  used to recompute `next_fire_at` from the current clock on every call. The
+  backend now locks the row (`FOR UPDATE`), compares the effective
+  `(cron_expr, timezone, dst_strategy)` tuple against the stored values, and
+  recomputes `next_fire_at` from the server clock only when that tuple actually
+  changed — idempotent updates keep the stored schedule phase intact. Direct
+  `Backend` callers that explicitly want to re-phase a schedule without changing
+  its definition can pass `ScheduleUpdateArgs(next_fire_at=...)` directly
+  (`TaskQ.update_schedule` and `JobsClient.update_schedule` do not expose
+  `next_fire_at`). Custom third-party
+  `Backend.update_schedule` implementations should match this contract: when
+  `args.next_fire_at` is `None`, recompute from the backend's authoritative
+  clock only when the effective `(cron_expr, timezone, dst_strategy)` tuple
+  changes.
+
 * **State-change events now consume the progress `seq` (it is the event
   stream's total order).** A state-change event (the dispatch `running`
   transition, retries, snoozes, and every terminal or interrupted exit) used
@@ -4131,6 +4148,54 @@ nothing was lost, the move is documented here).
 
 ### Cron, queries, and admin
 
+- **Code-owned cron definition convergence, atomic schedule timing updates, and
+  bounded bulk lane teardown/recovery**:
+  - `definition_owner` (`CronDefinitionOwner = "operator" | "code"`, default
+    `"operator"`) on `cron()` and `CronScheduleSpec`: orthogonal to lifecycle
+    `owner`, opts into converging stored definition columns (`cron_expr`,
+    `timezone`, `dst_strategy`, `payload_factory`, `identity_key`, and
+    `metadata["static_payload"]`) on worker startup via `converge_schedule()`
+    while preserving `enabled`, `disabled_by`, failure counters, and unrelated
+    metadata keys.
+  - `converge_schedule(...) -> ScheduleConvergenceResult` on `TaskQ`,
+    `JobsClient`, and `Backend`: atomic definition-only insert-or-update by
+    `(actor, name)`, recomputing `next_fire_at` only when `cron_expr`,
+    `timezone`, or `dst_strategy` actually changed.
+  - `owner=` (`CronScheduleOwner = "code" | "operator"`) on `TaskQ.create_schedule` / `JobsClient.create_schedule` (and
+    `converge_schedule`), defaulting to `"operator"` on client calls.
+  - `update_schedule(schedule_id, *, timezone=..., dst_strategy=...)`: only
+    `cron_expr` existed on `update_schedule` previously (without a row lock);
+    `timezone` and `dst_strategy` are new parameters, and timing updates now
+    run inside a row-locked (`FOR UPDATE`) transaction that recomputes
+    `next_fire_at` from the backend's authoritative clock only when the
+    effective `(cron_expr, timezone, dst_strategy)` tuple changes. Every
+    schedule write bounds worker-pool checkout (`5.0` s on `TaskQ` clients;
+    `TASKQ_DISPATCHER_COMMAND_TIMEOUT` on workers), and mutating
+    `update_schedule` calls arm `SET LOCAL lock_timeout` (`round(timeout ×
+    1000)` ms, `5000` ms at default) and `SET LOCAL statement_timeout`
+    (`max(lock_ms + 500, (lock_ms × 3) // 2)` ms, `7500` ms at default,
+    leaving a 2.5 s margin below `TaskQ`'s `10.0 s` client pool
+    `command_timeout`) so row-lock
+    contention surfaces deterministically as PostgreSQL SQLSTATE `55P03`
+    (`asyncpg.LockNotAvailableError`). Remediation for `55P03`: inspect or
+    clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) and
+    retry the `update_schedule` call (safe and idempotent for timing updates).
+  - `disable_schedules_for_actors(actors, *, batch_size=200)` and
+    `recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`: bounded
+    keyset-draining bulk lifecycle operations governed by
+    `TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS` (`schedule_drain_statement_timeout_ms`,
+    default `4000.0` ms, range `50.0`–`86400000.0` ms). Each call performs one
+    forward-only keyset pass over `id`; concurrently newly eligible rows behind
+    the cursor are handled by a rerun. `disable_schedules_for_actors`
+    stamps `disabled_by='auto'` for feature-flagged / off-lane teardown (so
+    re-deployed live `owner="code", enabled=True` declarations recover
+    automatically at worker boot and leader takeover) rather than acting as a
+    durable incident pause — for a durable operator pause that survives
+    restarts and leader takeovers, use `update_schedule(schedule_id,
+    enabled=False)` (which stamps `disabled_by='operator'`). Custom
+    `BackendSettings` embedders constructing `PostgresBackend` directly must
+    now provide `schedule_drain_statement_timeout_ms: float` (default `4000.0`). See
+    [cron.md](cron.md#auto-discovery-at-startup-and-definition-convergence).
 - **Cron schedule ownership model (`disabled_by`, migration `01.00.19_02`)**:
   `cron_schedules` gains a nullable `disabled_by text` column recording WHO
   disabled a schedule: `'auto'` (the cron loop's failure-count auto-disable),
@@ -4142,8 +4207,8 @@ nothing was lost, the move is documented here).
   on a transient failure blip **only** when the re-declaring spec is
   code-owned (`CronScheduleSpec.owner="code"`, the default) and declares
   `enabled=True`; operator-disabled rows stay disabled across restarts, the
-  guarantee the create-only registration design always intended but could not
-  express. Upgrades are safe by construction: the follow-up backfill
+  guarantee the default create-only registration design always intended but
+  could not express. Upgrades are safe by construction: the follow-up backfill
   (migration `01.00.19_05`) stamps every disabled row that predates it
   `'operator'`, so every schedule a human or auto-disable left disabled
   before the upgrade stays disabled until the operator acts -- the old
@@ -4364,7 +4429,12 @@ delete actions taken in any process self-correct on the next tick with
 due work rather than stranding residue, and the value returns to zero
 once no schedule is failing. `cron_schedules.consecutive_failures` and
 the logs remain the authoritative per-schedule record; alert on
-`taskq.cron.disabled_schedules > 0` for the auto-disabled condition.
+`taskq.cron.failure_disabled_schedules > 0` for failure-count auto-disables
+(`TaskQCronScheduleDisabled`), and monitor `taskq.cron.disabled_schedules` for
+total disabled fleet inventory (all `enabled = false` rows — failure
+auto-disables, bulk lane teardowns, operator pauses, and disabled-at-birth
+rows — sampled on the leader's periodic metrics cadence and immediately on
+auto-disabling ticks, absent on leader demotion).
 ### The dead-connection retry no longer re-runs committed writes
 
 > **Unreleased.** Silent unless your database kills connections mid-flight;

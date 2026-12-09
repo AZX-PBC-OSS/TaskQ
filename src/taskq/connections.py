@@ -961,9 +961,10 @@ class _RetryGuard:
 
     * :meth:`checkout`: the bounded acquire/release the op runs its
       statements inside. Replaces a bare ``async with pool.acquire()``:
-      the acquire is unchanged (unbounded; pool-exhaustion waits are the
-      pool's own backpressure, not this guard's to cut short), but the
-      RELEASE carries :data:`_POOL_RELEASE_RESET_TIMEOUT_SECS` and never
+      when *acquire_timeout* is supplied it is forwarded to
+      :func:`_bounded_checkout` so pool-exhaustion waits are bounded, while
+      omitting it leaves the acquire unbounded (pool backpressure). The
+      RELEASE always carries :data:`_POOL_RELEASE_RESET_TIMEOUT_SECS` and never
       raises: a reset that fails or times out is pool hygiene, not part
       of the op's semantics. asyncpg's release path already terminates
       the connection on any reset failure, so swallowing costs nothing
@@ -983,11 +984,18 @@ class _RetryGuard:
     a fresh guard per attempt, so a retry's flag starts clear.
     """
 
-    __slots__ = ("_operation", "_pool", "wrote")
+    __slots__ = ("_acquire_timeout", "_operation", "_pool", "wrote")
 
-    def __init__(self, pool: CheckoutPool, operation: str) -> None:
+    def __init__(
+        self,
+        pool: CheckoutPool,
+        operation: str,
+        *,
+        acquire_timeout: float | None = None,
+    ) -> None:
         self._pool = pool
         self._operation = operation
+        self._acquire_timeout = acquire_timeout
         self.wrote = False
 
     def mark_wrote(self) -> None:
@@ -1006,7 +1014,13 @@ class _RetryGuard:
         whatever the body raised or returned is what escapes the context
         manager.
         """
-        return _bounded_checkout(self._pool, self._operation)
+        if self._acquire_timeout is None:
+            return _bounded_checkout(self._pool, self._operation)
+        return _bounded_checkout(
+            cast("asyncpg.Pool", self._pool),
+            self._operation,
+            acquire_timeout=self._acquire_timeout,
+        )
 
 
 class CheckoutPool(Protocol):
@@ -1060,7 +1074,7 @@ def _bounded_checkout(
 
 @overload
 def _bounded_checkout(
-    pool: asyncpg.Pool, operation: str, *, acquire_timeout: float
+    pool: asyncpg.Pool, operation: str, *, acquire_timeout: float | None = None
 ) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
 
 
@@ -1129,6 +1143,7 @@ async def _with_fresh_connection_retry[T](  # pyright: ignore[reportUnusedFuncti
     op: Callable[[_RetryGuard], Awaitable[T]],
     *,
     operation: str,
+    acquire_timeout: float | None = None,
 ) -> T:
     """Run *op* once, retrying once when the pool hands out a just-killed
     connection, and only when no write has become durable yet.
@@ -1212,7 +1227,7 @@ async def _with_fresh_connection_retry[T](  # pyright: ignore[reportUnusedFuncti
     # follows for its close helper.
     from asyncpg.exceptions import InternalClientError, InvalidCachedStatementError
 
-    guard = _RetryGuard(pool, operation)
+    guard = _RetryGuard(pool, operation, acquire_timeout=acquire_timeout)
     try:
         return await op(guard)
     except (InternalClientError, InvalidCachedStatementError) as exc:
@@ -1241,7 +1256,7 @@ async def _with_fresh_connection_retry[T](  # pyright: ignore[reportUnusedFuncti
         # The single bounded re-drive: asyncpg's own cache invalidation /
         # re-prepare owns the next statement. A genuine schema fault
         # re-raises on this drive and propagates — no retry loop hides it.
-        return await op(_RetryGuard(pool, operation))
+        return await op(_RetryGuard(pool, operation, acquire_timeout=acquire_timeout))
 
 
 def unwrap_physical_conn(conn: object) -> object:

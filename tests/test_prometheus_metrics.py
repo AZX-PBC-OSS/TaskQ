@@ -120,6 +120,11 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ("taskq.leader.election_failures", "taskq_leader_election_failures_total", "counter"),
     ("taskq.cron.consecutive_failures", "taskq_cron_consecutive_failures", "up_down"),
     ("taskq.cron.disabled_schedules", "taskq_cron_disabled_schedules", "gauge"),
+    (
+        "taskq.cron.failure_disabled_schedules",
+        "taskq_cron_failure_disabled_schedules",
+        "gauge",
+    ),
     ("taskq.pruned.jobs", "taskq_pruned_jobs_total", "counter"),
     (
         "taskq.maintenance_leader.sweep_timeouts",
@@ -162,6 +167,11 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ),
     ("taskq.cron.skipped_slots", "taskq_cron_skipped_slots_total", "counter"),
     ("taskq.cron.slots_behind", "taskq_cron_slots_behind", "gauge"),
+    (
+        "taskq.schedule.bulk_drain_timeouts",
+        "taskq_schedule_bulk_drain_timeouts_total",
+        "counter",
+    ),
     ("taskq.jobs.by_status", "taskq_jobs_by_status", "gauge"),
     ("taskq.jobs.scheduled_count", "taskq_jobs_scheduled_count", "gauge"),
     (
@@ -418,6 +428,11 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_observable_gauge(
         "taskq.cron.disabled_schedules", unit="1", callbacks=[lambda _: [Observation(0, {})]]
     )
+    meter.create_observable_gauge(
+        "taskq.cron.failure_disabled_schedules",
+        unit="1",
+        callbacks=[lambda _: [Observation(0, {})]],
+    )
     meter.create_counter("taskq.pruned.jobs", unit="1").add(
         1, {"actor": "a", "status": "succeeded"}
     )
@@ -453,6 +468,9 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_counter("taskq.cron.skipped_slots", unit="1").add(1, {"actor": "a"})
     meter.create_observable_gauge(
         "taskq.cron.slots_behind", unit="1", callbacks=[lambda _: [Observation(3, {"actor": "a"})]]
+    )
+    meter.create_counter("taskq.schedule.bulk_drain_timeouts", unit="1").add(
+        1, {"operation": "disable_schedules_for_actors"}
     )
     meter.create_observable_gauge(
         "taskq.queue.depth_by_status",

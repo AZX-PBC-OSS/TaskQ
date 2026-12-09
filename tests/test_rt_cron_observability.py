@@ -1282,12 +1282,13 @@ class TestReconciliationLeavesUntouchedActorsAlone:
 
 class TestReconciliationRequiresADueSchedule:
     """``tick_cron`` returns early, before ``_actor_failure_totals`` is ever
-    read, when no schedule anywhere is due (see the ``if not rows: return 0``
+    read, when no schedule anywhere is due (see the ``if not tick_rows: return 0``
     guard ahead of the reconcile call). A failing schedule that is deleted
     while every remaining schedule (for every actor, fleet-wide) sits in the
-    future never triggers a reconciling tick, so the deleted schedule's
-    contribution to its actor's series has no opportunity to self-correct
-    until some schedule, anywhere, becomes due again.
+    future never triggers a failure-totals reconciling tick, so the deleted
+    schedule's contribution to its actor's ``consecutive_failures`` series has
+    no opportunity to self-correct until some schedule, anywhere, becomes due
+    again.
     """
 
     async def _cron_failure_points(

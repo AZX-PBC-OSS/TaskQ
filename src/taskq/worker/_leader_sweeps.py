@@ -41,7 +41,9 @@ from taskq.constants import (
 from taskq.insights import StrandedActorJobs, fetch_stranded_jobs
 from taskq.obs import (
     StrandedReason,
+    clear_disabled_schedules_count,
     get_logger,
+    otel_enabled,
     record_lock_contention,
     record_sweep_success,
     record_sweep_timeout,
@@ -52,6 +54,8 @@ from taskq.obs import (
     update_chain_barriers_armed_cache,
     update_dead_letter_cache,
     update_dead_letter_prune_backlog_cache,
+    update_disabled_schedules_count,
+    update_failure_disabled_schedules_count,
     update_jobs_by_status_cache,
     update_jobs_retry_headroom_cache,
     update_jobs_retrying_cache,
@@ -110,6 +114,7 @@ from taskq.worker._leader_shared import (
     prune_terminal_jobs,
 )
 from taskq.worker._transient import TRANSIENT_PG_ERRORS, UnexpectedLoopErrorGuard
+from taskq.worker.cron_loop import fetch_cron_disabled_counts
 from taskq.worker.queue_caps import reconcile_drifted_queue_caps
 
 __all__ = [
@@ -2763,6 +2768,30 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 "dead-letter-prune-backlog-sampling-failed",
                                 exc,
                             )
+                    # Cron disabled-schedule counts (total disabled and
+                    # failure-count auto-disables): sampled on the leader's
+                    # periodic metrics cadence rather than the 1 Hz cron tick so
+                    # out-of-process disables (disable_schedules_for_actors,
+                    # operator pauses), recoveries, and deletes settle even when
+                    # zero schedules are due, without scanning cron_schedules
+                    # every second. Auto-disabling cron ticks also refresh both
+                    # gauges immediately on commit.
+                    if otel_enabled():
+                        try:
+                            disabled_counts = await fetch_cron_disabled_counts(conn, schema)
+                            if ctx.deps.leading():
+                                update_disabled_schedules_count(disabled_counts.disabled)
+                                update_failure_disabled_schedules_count(
+                                    disabled_counts.failure_disabled
+                                )
+                        except Exception as exc:
+                            clear_disabled_schedules_count()
+                            _sampler_read_failed(
+                                ctx,
+                                "cron_disabled",
+                                "cron-disabled-sampling-failed",
+                                exc,
+                            )
                     # The workflow node view: the maintenance leader is the
                     # PG-rollup reader, the admin's health/metrics surface the
                     # reading plane (never a worker scrape, never the worker
@@ -2826,6 +2855,7 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 # sampled.
                 update_dead_letter_cache(None, None)
                 update_dead_letter_prune_backlog_cache(None, None)
+                clear_disabled_schedules_count()
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 
