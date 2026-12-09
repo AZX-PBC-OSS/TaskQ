@@ -5,9 +5,9 @@ system interpreter, non-root ``taskq`` user (uid/gid 1000), required runtime
 imports, excluded dev dependencies, removed ``pip`` installer, and excluded
 local paths.
 
-Hermetic unit tests for ``.dockerignore`` staging, digest invariance, and
-cache retention live in ``tests/test_example_image_spec.py`` so they run in
-ordinary unit suites without Docker.
+Hermetic tests for the spec's content hash, tag stability, and
+``.dockerignore`` filtering live in ``tests/test_example_image_spec.py`` so
+they run in ordinary unit suites without Docker.
 
 Requests none of the shared e2e Postgres/Dragonfly/worker fixtures, so the
 autouse ``clean_e2e_state`` guard in ``tests/e2e/conftest.py`` early-yields
@@ -45,7 +45,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-for mod in ("taskq", "fastapi", "redis"):
+for mod in (
+    "taskq",
+    "fastapi",
+    "redis",
+    "examples.worker",
+    "examples.app",
+    "examples.admin_app",
+    "examples.fastapi_app.main",
+):
     importlib.import_module(mod)
 
 sys_python = os.path.realpath(sys.executable)

@@ -774,6 +774,9 @@ jobs:
       # `--group e2e` belongs on the sync above, not here: repeating it on the
       # run would ask uv to sync a second time, and the point of --no-sync is
       # that the environment the sync built is the environment the tests get.
+      - name: Run hermetic example-image spec tests
+        run: uv run --no-sync pytest tests/test_example_image_spec.py --fail-on-skip -q
+
       - name: Run e2e tests
         run: uv run --no-sync pytest --e2e -m e2e tests/e2e --fail-on-skip --timeout=900 -q
 

@@ -1,31 +1,39 @@
 #!/usr/bin/env python3
-"""Remove every e2e stray this repo's test tier can leave on a machine.
+"""Remove e2e Docker strays and legacy repo-root ``dist-e2e-*`` wheel dirs.
 
 Usage (from the repo root, via the Makefile):
 
     make clean-e2e
 
+The command exits non-zero when the manual cleanup pass records a failure.
+
 What it removes:
 
 * stale test containers and pid-suffixed e2e networks (the standard sweep
   from ``taskq.testing._shared_containers`` — the same one every e2e run
-  starts with)
+  starts with, covering crashed runs' leftovers)
 * images the e2e tier built: pid-owned ``taskq-e2e-worker-r<pid>`` and
-  ``taskq-example-e2e-r<pid>`` repositories whose owner pid is dead, plus
-  legacy ``taskq-e2e-worker:sha-*`` images from before pid ownership (no owner
-  is recorded in those names, so the automatic session sweep leaves them;
-  removal here is non-force — any image a container still references is
-  refused and reported, never ripped out)
-* cached wheel files under ``dist-e2e-wheels/`` (rebuilt on demand by the
-  next run)
-* dead-owner wheel scratch dirs (``dist-e2e-<pid>/``)
+  ``taskq-example-e2e-r<pid>`` repositories whose owner pid is dead (crashed
+  runs' leftovers), plus legacy ``taskq-e2e-worker:sha-*`` images from before
+  pid ownership (no owner is recorded in those names, so the automatic session
+  sweep leaves them; removal here is non-force — any image a container still
+  references is refused and reported, never ripped out)
+* legacy pre-upgrade repo-root ``dist-e2e-*`` wheel directories: the wholesale
+  ``dist-e2e-wheels/`` cache (nothing writes it any more) and dead-owner
+  ``dist-e2e-<pid>/`` scratch dirs
+
+Current wheel builds use short-lived OS tempdirs that are cleaned up as soon as
+the build returns and left to the OS temp reaper if a process is hard-killed
+(``SIGKILL``); this command does not sweep OS temp directories.
 
 Resources whose owner pid is alive — a concurrently running e2e session —
-are skipped and reported, never removed.
+are skipped and reported, never removed; an artifact is removed only when its
+owner pid is dead or it is older than the shared 24 h age backstop (no e2e
+session outlives it).
 
 The keep/remove rules live in ``tests/e2e/_image_hygiene.py`` (pyright- and
 ruff-checked there with unit tests in ``tests/e2e/test_image_hygiene.py``);
-``scripts/`` is outside every quality gate, so this stays a thin wrapper.
+``scripts/`` is outside pyright's program, so this stays a thin wrapper.
 """
 
 from __future__ import annotations
@@ -43,8 +51,7 @@ from tests.e2e._image_hygiene import clean_e2e_strays  # noqa: E402
 
 
 def main() -> int:
-    clean_e2e_strays()
-    return 0
+    return 0 if clean_e2e_strays() else 1
 
 
 if __name__ == "__main__":
