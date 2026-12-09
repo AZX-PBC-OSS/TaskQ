@@ -59,21 +59,39 @@ async def _create_worker(
     conn: _Conn,
     schema: str,
     worker_id: UUID,
+    *,
+    queues: Sequence[str] | None = None,
+    last_seen_at: datetime | None = None,
 ) -> None:
     """Insert a worker row used by integration tests that exercise leader
     election or per-attempt history (both still FK to workers(id)).
     ``jobs.locked_by_worker`` is not an FK, so
     tests that only dispatch/lock jobs do not strictly need this, it is
     kept for tests that also write ``job_attempts`` or ``maintenance_leader``.
+
+    ``queues`` defaults to ``["default"]``; an explicitly empty sequence is
+    preserved so tests can seed an empty-queue worker. ``last_seen_at`` must
+    be timezone-aware when given (a naive value raises ``ValueError`` before
+    any SQL runs); when omitted the database stamps ``now()``.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
+    if last_seen_at is not None and (
+        last_seen_at.tzinfo is None or last_seen_at.utcoffset() is None
+    ):
+        raise ValueError(
+            f"last_seen_at must be timezone-aware, got naive datetime {last_seen_at!r}"
+        )
     await conn.execute(
-        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) VALUES ($1, $2, $3, $4)',  # noqa: S608
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '  # noqa: S608
+        "VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()))",
         worker_id,
         "test-host",
         12345,
-        ["default"],
+        # Fresh list: any Sequence[str] binds cleanly and caller-held
+        # lists are never aliased into the row.
+        list(queues) if queues is not None else ["default"],
+        last_seen_at,
     )
 
 
