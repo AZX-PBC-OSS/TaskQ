@@ -23,6 +23,7 @@ import random
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, NamedTuple, Protocol, Self, get_args
 from uuid import UUID
@@ -659,6 +660,17 @@ silently govern as ``indefinite``.
 """
 
 
+#: Per-call warning sink installed by the isolated child process while
+#: evaluating ``retry_classifier`` so warnings emitted inside
+#: :func:`compose_retry_classifiers` (including ``classifier_index``) travel
+#: back on the bounded error frame and are logged on the parent worker's
+#: logger instead of being discarded inside the child stderr ring.
+_CLASSIFIER_WARNING_SINK: ContextVar[list[dict[str, object]] | None] = ContextVar(
+    "_taskq_classifier_warning_sink",
+    default=None,
+)
+
+
 def compose_retry_classifiers(
     *classifiers: RetryClassifierHook,
 ) -> RetryClassifierHook:
@@ -717,13 +729,23 @@ def compose_retry_classifiers(
                 # propagated (the same boundary the adapter applies to a
                 # single hook). Logged with repr so the record names the
                 # classifier's own exception.
-                logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-                logger.warning(
-                    "retry-classifier-hook-failed",
-                    hook="retry_classifier",
-                    classifier_index=index,
-                    error=safe_repr(exc),
-                )
+                sink = _CLASSIFIER_WARNING_SINK.get()
+                if sink is not None:
+                    sink.append(
+                        {
+                            "event": "retry-classifier-hook-failed",
+                            "classifier_index": index,
+                            "error": sanitize_surrogates(safe_repr(exc)),
+                        }
+                    )
+                else:
+                    logger: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
+                    logger.warning(
+                        "retry-classifier-hook-failed",
+                        hook="retry_classifier",
+                        classifier_index=index,
+                        error=safe_repr(exc),
+                    )
                 continue
             if override is None:
                 continue
@@ -735,14 +757,27 @@ def compose_retry_classifiers(
             # composition continues with the next classifier.
             shape_error = _override_shape_error(override)
             if shape_error is not None:
-                logger_invalid: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.retry")
-                logger_invalid.warning(
-                    "retry-classifier-hook-invalid-return",
-                    hook="retry_classifier",
-                    classifier_index=index,
-                    return_type=type(override).__name__,
-                    detail=shape_error,
-                )
+                sink_invalid = _CLASSIFIER_WARNING_SINK.get()
+                if sink_invalid is not None:
+                    sink_invalid.append(
+                        {
+                            "event": "retry-classifier-hook-invalid-return",
+                            "classifier_index": index,
+                            "return_type": sanitize_surrogates(type(override).__name__),
+                            "detail": sanitize_surrogates(shape_error),
+                        }
+                    )
+                else:
+                    logger_invalid: structlog.stdlib.BoundLogger = structlog.get_logger(
+                        "taskq.retry"
+                    )
+                    logger_invalid.warning(
+                        "retry-classifier-hook-invalid-return",
+                        hook="retry_classifier",
+                        classifier_index=index,
+                        return_type=type(override).__name__,
+                        detail=shape_error,
+                    )
                 continue
             return override
         return None
@@ -1490,27 +1525,29 @@ class RetryClassifier:
         max_retry_backoff: timedelta = DEFAULT_MAX_RETRY_BACKOFF,
         override: RetryOverride | None = None,
     ) -> RetryDecision:
-        if isinstance(exception, IsolatedActorError) and exception.is_non_retryable:
-            return Fail(error_class=exception.fail_error_class, retryable=False)
+        if isinstance(exception, IsolatedActorError):
+            # Child already evaluated non_retryable_exceptions and
+            # BUILTIN_NON_RETRYABLE_EXCEPTIONS against the live remote exception;
+            # never match the carrier type (a TaskQError subclass) against the
+            # actor's non_retryable_exceptions or report "IsolatedActorError".
+            if exception.is_non_retryable:
+                return Fail(error_class=exception.fail_error_class, retryable=False)
+            reportable_class = exception.fail_error_class
+        else:
+            if isinstance(exception, non_retryable_exceptions):
+                return Fail(error_class=_safe_type_name(exception), retryable=False)
 
-        if isinstance(exception, non_retryable_exceptions):
-            return Fail(error_class=_safe_type_name(exception), retryable=False)
+            # Built-in unconditional-Fail classes (deterministic payload, cost,
+            # encoding, or result-contract defects that retrying would reproduce).
+            if isinstance(exception, BUILTIN_NON_RETRYABLE_EXCEPTIONS):
+                error_class = (
+                    "PayloadValidationError"
+                    if isinstance(exception, (PayloadValidationError, ValidationError))
+                    else _safe_type_name(exception)
+                )
+                return Fail(error_class=error_class, retryable=False)
 
-        # Built-in unconditional-Fail classes (deterministic payload, cost,
-        # encoding, or result-contract defects that retrying would reproduce).
-        if isinstance(exception, BUILTIN_NON_RETRYABLE_EXCEPTIONS):
-            error_class = (
-                "PayloadValidationError"
-                if isinstance(exception, (PayloadValidationError, ValidationError))
-                else _safe_type_name(exception)
-            )
-            return Fail(error_class=error_class, retryable=False)
-
-        reportable_class = (
-            exception.fail_error_class
-            if isinstance(exception, IsolatedActorError)
-            else _safe_type_name(exception)
-        )
+            reportable_class = _safe_type_name(exception)
 
         effective_kind = (
             override.kind if override is not None and override.kind is not None else policy.kind

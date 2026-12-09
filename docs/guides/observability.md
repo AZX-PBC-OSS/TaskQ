@@ -709,6 +709,8 @@ Emitted by workers hosting at least one `@actor(isolate=True)` handler. All labe
 | `taskq.isolate.process_recycles_total` | counter | `1` | `reason` (`max_tasks`, `max_memory`) | Isolated child worker processes recycled asynchronously after task completion. |
 | `taskq.isolate.process_crashes_total` | counter | `1` | `signal` (`SIGKILL`, `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGTERM`, `SIGILL`, `exit_nonzero`, `protocol_error`, `other`) | Isolated child process crashes (mid-flight or pre-send) or IPC protocol violations. |
 
+Read `taskq.isolate.pool_slots` alongside `taskq.isolate.process_crashes_total`: slots pinned in `busy` with rising `taskq.isolate.slot_wait_seconds` indicate capacity saturation (scale `TASKQ_ISOLATE_POOL_SIZE` or workers), whereas slots stuck in `respawning` beside rising `process_crashes_total` indicate a crash/respawn loop. When an isolated job is released pre-start due to pool saturation or unavailability, its `attempt.N` span stays non-ERROR and carries `taskq.attempt.outcome="released"` with `taskq.release_reason` (`"isolate-pool-saturated"` or `"isolate-pool-unavailable"`). Isolated child `stdout`/`stderr` handling and bounded `stderr_tail` crash diagnostics are documented in [Process-isolated sync actors](actors.md#process-isolated-sync-actors).
+
 ### Stall attribution: which actor is blocking the loop
 
 The lag watchdog's daemon thread joins two signals while a stall persists, sampling the event-loop thread's stack every poll into a small ring (the last 16 samples):

@@ -63,7 +63,7 @@ from taskq.obs import (
     record_isolate_slot_wait,
     set_isolate_pool_source,
 )
-from taskq.obs._redact_exc import mask_credentials
+from taskq.obs._redact_exc import ScrubbedText, mask_credentials
 from taskq.retry import RetryKind, RetryOverride, apply_jitter
 from taskq.worker._isolate_child import (
     FRAME_HEADER_STRUCT,
@@ -163,30 +163,62 @@ class _ProtocolViolationError(Exception):
         super().__init__(detail)
 
 
-class _BoundedByteRing:
-    """Fixed-capacity byte ring buffer keeping the most recent *capacity* bytes."""
+class _ChildInitError(RuntimeError):
+    """Structured child ``init_error`` handshake failure carrying bounded traceback."""
 
-    __slots__ = ("_buf", "_capacity")
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_class: str,
+        error_message: str,
+        error_traceback: str = "",
+    ) -> None:
+        self.error_class = error_class
+        self.error_message = error_message
+        self.error_traceback = error_traceback
+        super().__init__(message)
+
+
+class _BoundedByteRing:
+    """Fixed-capacity byte ring buffer producing a credential-scrubbed tail.
+
+    Retains ``2 * capacity`` raw bytes internally so credentials (such as URI
+    userinfo ``scheme://user:pass@host``) straddling the final *capacity*-byte
+    boundary are scrubbed in full context before the tail slice is applied.
+    """
+
+    __slots__ = ("_buf", "_capacity", "_retention_capacity")
 
     def __init__(self, capacity: int = _RING_BUFFER_CAPACITY) -> None:
         self._capacity = capacity
+        self._retention_capacity = capacity * 2
         self._buf = bytearray()
 
     def append(self, chunk: bytes) -> None:
         if not chunk:
             return
-        if len(chunk) >= self._capacity:
-            self._buf[:] = chunk[-self._capacity :]
+        if len(chunk) >= self._retention_capacity:
+            self._buf[:] = chunk[-self._retention_capacity :]
             return
         self._buf.extend(chunk)
-        excess = len(self._buf) - self._capacity
+        excess = len(self._buf) - self._retention_capacity
         if excess > 0:
             del self._buf[:excess]
 
     def tail_text(self) -> str:
         if not self._buf:
             return ""
-        return bytes(self._buf).decode("utf-8", errors="replace")
+        raw = bytes(self._buf).decode("utf-8", errors="replace")
+        scrubbed = mask_credentials(raw)
+        encoded = scrubbed.encode("utf-8")
+        if len(encoded) <= self._capacity:
+            return ScrubbedText(scrubbed)
+        sliced = encoded[-self._capacity :]
+        start = 0
+        while start < len(sliced) and (sliced[start] & 0xC0) == 0x80:
+            start += 1
+        return ScrubbedText(sliced[start:].decode("utf-8", errors="replace"))
 
     def clear(self) -> None:
         self._buf.clear()
@@ -327,6 +359,16 @@ def _slot_is_clean(slot: _WorkerSlot) -> bool:
     )
 
 
+def _slot_is_sendable(slot: _WorkerSlot) -> bool:
+    """Whether *slot* has a live child process and an open request pipe."""
+    return (
+        slot.proc is not None
+        and slot.proc.returncode is None
+        and slot.writer is not None
+        and not slot.writer.is_closing()
+    )
+
+
 async def _await_or_child_exit[T](
     slot: _WorkerSlot,
     coro: Coroutine[Any, Any, T],
@@ -392,12 +434,14 @@ async def _drain_stream(
     *,
     slot_id: int,
     stream_name: Literal["stdout", "stderr"],
+    accept_chunk: Callable[[], bool] | None = None,
 ) -> None:
     """Continuously drain a child stdout/stderr stream.
 
     ``stdout`` is drained with ``ring=None`` purely to prevent OS pipe-buffer
     backpressure from deadlocking a chatty child; ``stderr`` is retained in a
-    bounded per-task ring buffer for crash diagnostics.
+    bounded per-task ring buffer for crash diagnostics when *accept_chunk*
+    permits retention (e.g. not while the slot is idle between tasks).
     """
     if stream is None:
         return
@@ -406,7 +450,7 @@ async def _drain_stream(
             chunk = await stream.read(4096)
             if not chunk:
                 return
-            if ring is not None:
+            if ring is not None and (accept_chunk is None or accept_chunk()):
                 ring.append(chunk)
     except asyncio.CancelledError:
         raise
@@ -530,6 +574,8 @@ class IsolatedProcessPool:
         self._closed = False
         self._opened = False
         self._close_lock = asyncio.Lock()
+        self._close_deadline: float | None = None
+        self._close_degraded_logged = False
 
     @property
     def closed(self) -> bool:
@@ -588,9 +634,40 @@ class IsolatedProcessPool:
 
     async def _spawn_and_enqueue_slot(self, slot: _WorkerSlot) -> None:
         async with slot.lock:
-            await self._spawn_slot_locked(slot)
+            try:
+                await self._spawn_slot_locked(slot)
+            except Exception as exc:
+                self._log_spawn_failure(
+                    "isolated-worker-spawn-failed",
+                    slot,
+                    exc,
+                    log_fn=logger.warning,
+                    generation=slot.generation,
+                )
+                raise
             slot.state = "idle"
             self._idle_slots.put_nowait(slot)
+
+    @staticmethod
+    def _log_spawn_failure(
+        event: str,
+        slot: _WorkerSlot,
+        exc: Exception,
+        *,
+        log_fn: Callable[..., Any],
+        **extra: object,
+    ) -> None:
+        log_fn(
+            event,
+            slot_id=slot.slot_id,
+            error_class=(
+                exc.error_class if isinstance(exc, _ChildInitError) else type(exc).__name__
+            ),
+            error_message=mask_credentials(str(exc)),
+            error_traceback=exc.error_traceback if isinstance(exc, _ChildInitError) else "",
+            stderr_tail=slot.stderr_ring.tail_text(),
+            **extra,
+        )
 
     async def _spawn_slot_locked(self, slot: _WorkerSlot) -> None:
         """Spawn a new child generation for *slot* and complete ``init``/``ready`` handshake."""
@@ -681,7 +758,11 @@ class IsolatedProcessPool:
             )
             slot.stderr_task = asyncio.create_task(
                 _drain_stream(
-                    proc.stderr, slot.stderr_ring, slot_id=slot.slot_id, stream_name="stderr"
+                    proc.stderr,
+                    slot.stderr_ring,
+                    slot_id=slot.slot_id,
+                    stream_name="stderr",
+                    accept_chunk=lambda s=slot: s.state != "idle",
                 ),
                 name=f"isolate-stderr-{slot.slot_id}-{generation}",
             )
@@ -721,7 +802,7 @@ class IsolatedProcessPool:
             _close_fd_quiet(resp_rfd)
             _close_fd_quiet(resp_wfd)
             if slot.proc is not None:
-                await self._terminate_slot_locked(slot, grace=0.0)
+                await self._terminate_slot_locked(slot, grace=0.0, settle_stderr=True)
             elif proc is not None:
                 _send_pgid_signal(proc.pid, signal.SIGKILL)
                 with contextlib.suppress(Exception):
@@ -739,10 +820,19 @@ class IsolatedProcessPool:
         msg, _ = await self._read_frame(slot)
         op = msg.get("op")
         if op == "init_error":
-            err_cls = msg.get("error_class", "RuntimeError")
-            err_msg = msg.get("error_message", "child initialization failed")
-            raise RuntimeError(
-                f"isolated worker slot {slot.slot_id} init failed ({err_cls}): {err_msg}"
+            err_cls_raw = msg.get("error_class", "RuntimeError")
+            err_msg_raw = msg.get("error_message", "child initialization failed")
+            err_tb_raw = msg.get("error_traceback", "")
+            err_cls = (
+                err_cls_raw if isinstance(err_cls_raw, str) and err_cls_raw else "RuntimeError"
+            )
+            err_msg = err_msg_raw if isinstance(err_msg_raw, str) else str(err_msg_raw)
+            err_tb = err_tb_raw if isinstance(err_tb_raw, str) else ""
+            raise _ChildInitError(
+                f"isolated worker slot {slot.slot_id} init failed ({err_cls}): {err_msg}",
+                error_class=err_cls,
+                error_message=err_msg,
+                error_traceback=err_tb,
             )
         if op != "ready":
             raise RuntimeError(f"isolated worker slot {slot.slot_id} expected 'ready', got {op!r}")
@@ -766,16 +856,19 @@ class IsolatedProcessPool:
         slot: _WorkerSlot,
         payload: dict[str, object],
         *,
+        attachment: bytes | None = None,
         send_state: _SendState | None = None,
     ) -> None:
         body = _json_dumps(payload)
-        if len(body) > self._max_inbound_frame_bytes:
+        attachment_len = len(attachment) if attachment is not None else 0
+        total_bytes = len(body) + attachment_len
+        if total_bytes > self._max_inbound_frame_bytes:
             actor_raw = payload.get("actor")
             raise IsolatedPayloadTooLargeError(
-                f"isolated IPC request frame ({len(body)} bytes) exceeds "
+                f"isolated IPC request frame ({total_bytes} bytes) exceeds "
                 f"{self._max_inbound_frame_bytes} byte cap",
                 actor=actor_raw if isinstance(actor_raw, str) else None,
-                actual_bytes=len(body),
+                actual_bytes=total_bytes,
                 limit_bytes=self._max_inbound_frame_bytes,
             )
         writer = slot.writer
@@ -786,6 +879,8 @@ class IsolatedProcessPool:
         if send_state is not None:
             send_state.in_flight = True
         writer.write(FRAME_HEADER_STRUCT.pack(len(body)) + body)
+        if attachment:
+            writer.write(attachment)
         await _await_or_child_exit(
             slot,
             writer.drain(),
@@ -981,12 +1076,12 @@ class IsolatedProcessPool:
                     if slot.consecutive_failures >= _RESPAWN_ERROR_ESCALATION_THRESHOLD
                     else logger.warning
                 )
-                log_fn(
+                self._log_spawn_failure(
                     "isolated-worker-respawn-failed",
-                    slot_id=slot.slot_id,
+                    slot,
+                    exc,
+                    log_fn=log_fn,
                     consecutive_failures=slot.consecutive_failures,
-                    error_class=type(exc).__name__,
-                    error_message=mask_credentials(str(exc)),
                 )
 
     def _schedule_recycle(self, slot: _WorkerSlot, *, reason: IsolateRecycleReason) -> None:
@@ -1015,12 +1110,12 @@ class IsolatedProcessPool:
             raise
         except Exception as exc:
             slot.consecutive_failures += 1
-            logger.warning(
+            self._log_spawn_failure(
                 "isolated-worker-recycle-respawn-failed",
-                slot_id=slot.slot_id,
+                slot,
+                exc,
+                log_fn=logger.warning,
                 reason=reason,
-                error_class=type(exc).__name__,
-                error_message=mask_credentials(str(exc)),
             )
             self._schedule_respawn(slot, with_backoff=True)
 
@@ -1107,9 +1202,8 @@ class IsolatedProcessPool:
                 eof_first=False,
                 settle_stderr=True,
             )
-            raw_tail = slot.stderr_ring.tail_text()
+            stderr_tail = slot.stderr_ring.tail_text()
             signal_escalated = slot.last_signal_escalated
-        stderr_tail = mask_credentials(raw_tail) if raw_tail else ""
         logger.warning(
             "isolate-slot-killed",
             slot_id=slot.slot_id,
@@ -1142,13 +1236,7 @@ class IsolatedProcessPool:
         slot = await self._acquire_slot()
         lease = _AcquiredSlot(slot=slot)
         try:
-            dead_before_send = (
-                slot.proc is None
-                or slot.proc.returncode is not None
-                or slot.writer is None
-                or slot.writer.is_closing()
-            )
-            if dead_before_send:
+            if not _slot_is_sendable(slot):
                 try:
                     await self._recover_presend_slot_once(
                         slot,
@@ -1168,13 +1256,8 @@ class IsolatedProcessPool:
 
     def _release_unstarted_slot(self, slot: _WorkerSlot) -> None:
         """Return an untouched live slot to idle, or schedule respawn if unhealthy."""
-        if (
-            not self._is_stopping()
-            and slot.proc is not None
-            and slot.proc.returncode is None
-            and slot.writer is not None
-            and not slot.writer.is_closing()
-        ):
+        if not self._is_stopping() and _slot_is_sendable(slot):
+            slot.stderr_ring.clear()
             slot.state = "idle"
             self._idle_slots.put_nowait(slot)
         else:
@@ -1191,8 +1274,7 @@ class IsolatedProcessPool:
         """Reap a child that died before/during send and emit truthful crash signals."""
         pid_before = slot.proc.pid if slot.proc is not None else None
         returncode = await self._terminate_slot_locked(slot, grace=0.0, settle_stderr=True)
-        raw_tail = slot.stderr_ring.tail_text()
-        stderr_tail = mask_credentials(raw_tail) if raw_tail else ""
+        stderr_tail = slot.stderr_ring.tail_text()
         signal_label = _signal_label_for_returncode(returncode)
         logger.error(
             "isolated-worker-crashed",
@@ -1260,6 +1342,13 @@ class IsolatedProcessPool:
                 await self._spawn_slot_locked(slot)
                 slot.state = "busy"
         except Exception as exc:
+            self._log_spawn_failure(
+                "isolated-worker-spawn-failed",
+                slot,
+                exc,
+                log_fn=logger.warning,
+                generation=slot.generation,
+            )
             await self._fail_presend_slot(
                 slot,
                 job_id=job_id,
@@ -1277,19 +1366,13 @@ class IsolatedProcessPool:
         actor_name: str,
         job_id: UUID,
         attempt: int,
-        payload_json: str,
+        payload_bytes: bytes,
         result_max_bytes: int,
         send_state: _SendState,
     ) -> str:
         """Ensure *slot* is alive and send the ``exec`` frame (pre-send recovery once)."""
         for attempt_send in range(2):
-            dead_before_send = (
-                slot.proc is None
-                or slot.proc.returncode is not None
-                or slot.writer is None
-                or slot.writer.is_closing()
-            )
-            if dead_before_send:
+            if not _slot_is_sendable(slot):
                 if attempt_send > 0:
                     await self._fail_presend_slot(
                         slot,
@@ -1315,13 +1398,18 @@ class IsolatedProcessPool:
                 "actor": actor_name,
                 "job_id": str(job_id),
                 "attempt": attempt,
-                "payload_json": payload_json,
+                "payload_len": len(payload_bytes),
                 "result_max_bytes": result_max_bytes,
             }
             # Clear prior task stderr so any crash diagnostic reflects only this task.
             slot.stderr_ring.clear()
             try:
-                await self._write_frame(slot, exec_msg, send_state=send_state)
+                await self._write_frame(
+                    slot,
+                    exec_msg,
+                    attachment=payload_bytes,
+                    send_state=send_state,
+                )
                 return request_id
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 if attempt_send == 0:
@@ -1376,6 +1464,7 @@ class IsolatedProcessPool:
             self._schedule_recycle(slot, reason=recycle_reason)
             return
 
+        slot.stderr_ring.clear()
         slot.state = "idle"
         self._idle_slots.put_nowait(slot)
 
@@ -1385,7 +1474,7 @@ class IsolatedProcessPool:
         actor_name: str,
         job_id: UUID,
         attempt: int,
-        payload_json: str,
+        payload_json: bytes | str,
         result_max_bytes: int,
         result_adapter: TypeAdapter[Any] | None = None,
         on_reap_task: Callable[[asyncio.Task[object]], None] | None = None,
@@ -1415,6 +1504,9 @@ class IsolatedProcessPool:
             slot = _lease.slot
         else:
             slot = await self._acquire_slot()
+        payload_bytes = (
+            payload_json.encode("utf-8") if isinstance(payload_json, str) else payload_json
+        )
         send_state = _SendState()
         slot_settled = False
         try:
@@ -1423,7 +1515,7 @@ class IsolatedProcessPool:
                 actor_name=actor_name,
                 job_id=job_id,
                 attempt=attempt,
-                payload_json=payload_json,
+                payload_bytes=payload_bytes,
                 result_max_bytes=result_max_bytes,
                 send_state=send_state,
             )
@@ -1494,8 +1586,7 @@ class IsolatedProcessPool:
                     eof_first=not is_proto,
                     settle_stderr=True,
                 )
-                raw_tail = slot.stderr_ring.tail_text()
-            stderr_tail = mask_credentials(raw_tail) if raw_tail else ""
+                stderr_tail = slot.stderr_ring.tail_text()
             signal_label = _signal_label_for_returncode(returncode, protocol_error=is_proto)
             reason = exc.reason if isinstance(exc, _ProtocolViolationError) else "crashed"
             detail = exc.detail if isinstance(exc, _ProtocolViolationError) else str(exc)
@@ -1552,13 +1643,19 @@ class IsolatedProcessPool:
         return parsed_outcome
 
     def _emit_classifier_warning(self, warning_obj: object) -> None:
-        """Validate and emit child retry-classifier warning metadata on the parent logger."""
-        if warning_obj is None:
-            return
+        """Validate and emit one child retry-classifier warning on the parent logger."""
         if not isinstance(warning_obj, dict):
-            raise _ProtocolViolationError("protocol_error", "classifier_warning must be dict|None")
+            raise _ProtocolViolationError("protocol_error", "classifier_warning entry must be dict")
         warning = cast("dict[str, object]", warning_obj)
         event = warning.get("event")
+        extra_fields: dict[str, object] = {}
+        if "classifier_index" in warning and warning["classifier_index"] is not None:
+            raw_idx = warning["classifier_index"]
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                raise _ProtocolViolationError(
+                    "protocol_error", "classifier_warning classifier_index must be non-negative int"
+                )
+            extra_fields["classifier_index"] = raw_idx
         retry_log: structlog.stdlib.BoundLogger = get_logger("taskq.retry")
         if event == "retry-classifier-hook-failed":
             err_text = warning.get("error")
@@ -1570,6 +1667,7 @@ class IsolatedProcessPool:
                 "retry-classifier-hook-failed",
                 hook="retry_classifier",
                 error=err_text,
+                **extra_fields,
             )
             return
         if event == "retry-classifier-hook-invalid-return":
@@ -1584,11 +1682,21 @@ class IsolatedProcessPool:
                 hook="retry_classifier",
                 return_type=return_type,
                 detail=detail,
+                **extra_fields,
             )
             return
         raise _ProtocolViolationError(
             "protocol_error", f"unknown classifier_warning event: {event!r}"
         )
+
+    def _emit_classifier_warnings(self, warnings_obj: object) -> None:
+        """Validate and emit child retry-classifier warnings on the parent logger."""
+        if warnings_obj is None:
+            return
+        if not isinstance(warnings_obj, list):
+            raise _ProtocolViolationError("protocol_error", "classifier_warnings must be list|None")
+        for entry in cast("list[object]", warnings_obj):
+            self._emit_classifier_warning(entry)
 
     def _parse_response_frame(
         self,
@@ -1717,7 +1825,7 @@ class IsolatedProcessPool:
                     parsed_delay = timedelta(seconds=delay_s)
                 retry_override = RetryOverride(kind=parsed_kind, delay=parsed_delay)
 
-            self._emit_classifier_warning(msg.get("classifier_warning"))
+            self._emit_classifier_warnings(msg.get("classifier_warnings"))
 
             return IsolatedActorError(
                 remote_error_class=error_class,
@@ -1736,27 +1844,59 @@ class IsolatedProcessPool:
         """Close all worker slots concurrently within one monotonic teardown envelope.
 
         Idempotent and resumable: transitions immediately to closing so no new
-        acquisitions or respawns begin, and marks ``closed`` only after all
-        slots, pipes, drain tasks, and background tasks are cleaned up. If an
-        earlier ``close()`` call is cancelled mid-teardown, a subsequent call
-        resumes and cleans up every remaining open slot deterministically.
+        acquisitions or respawns begin, captures a single pool-level deadline on
+        first entry, and marks ``closed`` only after all slots, pipes, drain
+        tasks, and background tasks are cleaned up. If an earlier ``close()``
+        call is cancelled mid-teardown, a subsequent call reuses the remaining
+        budget; once that envelope is exhausted, subsequent calls return
+        immediately without re-arming or emitting duplicate degraded logs.
         """
         async with self._close_lock:
             if self._closed:
                 return
+            loop = asyncio.get_running_loop()
+            close_budget = isolated_pool_close_timeout(self._kill_grace)
             if not self._closing:
                 self._closing = True
+                self._close_deadline = loop.time() + close_budget
                 clear_isolate_pool_source(self)
                 # Wake any waiter parked on _idle_slots.get().
                 for _ in range(max(self._pool_size, self._settings.max_concurrency) + 4):
                     self._idle_slots.put_nowait(None)
 
-            loop = asyncio.get_running_loop()
-            close_budget = isolated_pool_close_timeout(self._kill_grace)
-            deadline = loop.time() + close_budget
+            deadline = (
+                self._close_deadline
+                if self._close_deadline is not None
+                else loop.time() + close_budget
+            )
+            self._close_deadline = deadline
 
             def _remaining() -> float:
                 return max(0.0, deadline - loop.time())
+
+            if not self._background_tasks and all(_slot_is_clean(slot) for slot in self._slots):
+                self._closed = True
+                if not self._close_degraded_logged:
+                    logger.info("isolated-pool-closed", pool_size=self._pool_size)
+                return
+
+            if _remaining() <= 0.0:
+                if not self._close_degraded_logged:
+                    for slot in self._slots:
+                        if not _slot_is_clean(slot):
+                            slot.state = "closed"
+                            _send_pgid_signal(slot.pgid, signal.SIGKILL)
+                            await _close_slot_pipes(slot, wait_budget=0.0)
+                            await _stop_drain_tasks(slot, wait_budget=0.0)
+                    still_open = [slot.slot_id for slot in self._slots if not _slot_is_clean(slot)]
+                    self._close_degraded_logged = True
+                    logger.warning(
+                        "isolated-pool-close-degraded",
+                        pool_size=self._pool_size,
+                        failed_slots=sorted(still_open),
+                        background_task_count=len(self._background_tasks),
+                    )
+                return
 
             bg_tasks = list(self._background_tasks)
             if bg_tasks:
@@ -1773,7 +1913,7 @@ class IsolatedProcessPool:
             # never exceeds `close_budget` while still honoring the full
             # configured `self._kill_grace`.
             fallback_reserve = min(_CLOSE_FALLBACK_REAP_TIMEOUT_SECS, close_budget * 0.5)
-            phase1_budget = min(_remaining(), max(0.0, close_budget - fallback_reserve))
+            phase1_budget = max(0.0, _remaining() - fallback_reserve)
 
             remaining_slots = [slot for slot in self._slots if not _slot_is_clean(slot)]
 
@@ -1879,11 +2019,14 @@ class IsolatedProcessPool:
                 self._closed = True
 
             if failed_slots or not all_clean:
-                still_open = [slot.slot_id for slot in self._slots if not _slot_is_clean(slot)]
-                logger.warning(
-                    "isolated-pool-close-degraded",
-                    pool_size=self._pool_size,
-                    failed_slots=sorted(set(failed_slots) | set(still_open)),
-                )
+                if not self._close_degraded_logged:
+                    still_open = [slot.slot_id for slot in self._slots if not _slot_is_clean(slot)]
+                    self._close_degraded_logged = True
+                    logger.warning(
+                        "isolated-pool-close-degraded",
+                        pool_size=self._pool_size,
+                        failed_slots=sorted(set(failed_slots) | set(still_open)),
+                        background_task_count=len(self._background_tasks),
+                    )
             else:
                 logger.info("isolated-pool-closed", pool_size=self._pool_size)

@@ -1165,6 +1165,42 @@ async def _release_unstarted_row(
     return None if settled == "failed" else "noop"
 
 
+async def _finish_unstarted_release_outcome(
+    release_outcome: str | None,
+    *,
+    backend: Backend,
+    job: JobRow,
+    span: trace.Span,
+    log: structlog.stdlib.BoundLogger,
+    actor_config: ActorConfigLike | None,
+    error_reporter: ErrorReporter | None,
+) -> AttemptOutcome:
+    """Map an unstarted-row release result onto :data:`AttemptOutcome`.
+
+    Fires terminal deadline-exceeded reporting when ``mark_snoozed`` landed on
+    its deadline arm (``"failed"``), and never reports an unlanded release
+    (``"noop"`` or ``None``) as ``"scheduled"``.
+    """
+    if release_outcome == "failed":
+        if actor_config is not None:
+            await _report_snooze_deadline_exceeded(
+                backend=backend,
+                job=job,
+                span=span,
+                log=log,
+                actor_config=actor_config,
+                error_reporter=error_reporter,
+            )
+        return "failed"
+    if release_outcome == "cancelled":
+        return "cancelled"
+    if release_outcome == "scheduled":
+        return "scheduled"
+    # "noop" (fenced out) or None (write failed and row disowned): never
+    # report an unlanded release as "scheduled".
+    return "noop"
+
+
 async def _release_shutdown_unstarted(
     backend: Backend,
     job: JobRow,
@@ -1206,25 +1242,17 @@ async def _release_shutdown_unstarted(
         noop_kind="shutdown_release_noop",
         released_event="shutdown-released-before-body",
         released_kind="shutdown_released_before_body",
+        outcome="released",
     )
-    if outcome == "failed":
-        if actor_config is not None:
-            await _report_snooze_deadline_exceeded(
-                backend=backend,
-                job=job,
-                span=span if span is not None else trace.get_current_span(),
-                log=log,
-                actor_config=actor_config,
-                error_reporter=error_reporter,
-            )
-        return "failed"
-    if outcome == "cancelled":
-        return "cancelled"
-    if outcome == "scheduled":
-        return "scheduled"
-    # "noop" (fenced out) or None (write failed and row disowned): never
-    # report an unlanded release as "scheduled".
-    return "noop"
+    return await _finish_unstarted_release_outcome(
+        outcome,
+        backend=backend,
+        job=job,
+        span=span if span is not None else trace.get_current_span(),
+        log=log,
+        actor_config=actor_config,
+        error_reporter=error_reporter,
+    )
 
 
 async def consume_one_job(
@@ -1731,23 +1759,15 @@ async def consume_one_job(
                     outcome="released",
                 )
             )
-            if release_outcome == "failed":
-                await _report_snooze_deadline_exceeded(
-                    backend=backend,
-                    job=job,
-                    span=consumer_span,
-                    log=job_log,
-                    actor_config=actor_config,
-                    error_reporter=error_reporter,
-                )
-                return "failed"
-            if release_outcome == "cancelled":
-                return "cancelled"
-            if release_outcome == "scheduled":
-                return "scheduled"
-            # "noop" (fenced out) or None (write failed and row disowned):
-            # never report an unlanded release as "scheduled".
-            return "noop"
+            return await _finish_unstarted_release_outcome(
+                release_outcome,
+                backend=backend,
+                job=job,
+                span=consumer_span,
+                log=job_log,
+                actor_config=actor_config,
+                error_reporter=error_reporter,
+            )
 
         except asyncio.CancelledError:
             if _completion is _OK:

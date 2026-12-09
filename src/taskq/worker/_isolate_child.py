@@ -7,9 +7,11 @@ with ``start_new_session=True`` and two dedicated OS pipes (``--req-fd``,
 
 Wire protocol:
     Length-prefixed UTF-8 JSON header frames (``4-byte big-endian uint32``
-    length + orjson body), with ``ok`` responses carrying non-null encoded
-    result bytes as an immediately following raw binary segment sized by
-    ``result_len`` so results are never double-JSON-escaped. Zero ``pickle``,
+    length + orjson body). ``exec`` requests carry the raw pre-encoded UTF-8
+    JSON payload as an immediately following binary segment sized by
+    ``payload_len``, and ``ok`` responses carry non-null encoded result bytes
+    as an immediately following binary segment sized by ``result_len``, so
+    neither payloads nor results are ever double-JSON-escaped. Zero ``pickle``,
     zero ``fork``, zero ``asyncpg`` imports.
 """
 
@@ -51,7 +53,11 @@ from taskq.obs._redact_exc import (
     set_exception_redaction_enabled,
 )
 from taskq.obs._structlog import setup_logging
-from taskq.retry import BUILTIN_NON_RETRYABLE_EXCEPTIONS, _override_shape_error
+from taskq.retry import (
+    _CLASSIFIER_WARNING_SINK,
+    BUILTIN_NON_RETRYABLE_EXCEPTIONS,
+    _override_shape_error,
+)
 from taskq.worker._result_encoding import encode_result as _encode_isolated_result
 
 __all__ = [
@@ -70,6 +76,7 @@ MAX_INBOUND_FRAME_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB shared cap on p
 _LINUX_PR_SET_PDEATHSIG: Final[int] = 1
 _TRUNCATED_SUFFIX: Final[str] = "... [truncated]"
 _MACH_TASK_BASIC_INFO: Final[int] = 20
+_MAX_CLASSIFIER_WARNINGS: Final[int] = 16
 
 
 class _DarwinTimeValue(ctypes.Structure):
@@ -195,18 +202,25 @@ def _bound_error_frame(
     if has_tb:
         skeleton["error_traceback"] = ""
 
-    # If a diagnostic classifier_warning alone bloats the skeleton, trim its text first.
-    if isinstance(skeleton.get("classifier_warning"), dict):
+    # If diagnostic classifier_warnings alone bloat the skeleton, trim their
+    # text fields first so they cannot crowd out error diagnostics.
+    raw_warnings = skeleton.get("classifier_warnings")
+    if isinstance(raw_warnings, list) and raw_warnings:
         warning_probe = dict(skeleton)
         if isinstance(warning_probe.get("exit_code"), str):
             warning_probe["exit_code"] = ""
         if len(_json_dumps(warning_probe)) > max_frame_bytes:
-            warning = dict(cast("dict[str, object]", skeleton["classifier_warning"]))
-            for key in ("error", "detail"):
-                if isinstance(warning.get(key), str):
-                    warning[key] = _fit_json_string(cast("str", warning[key]), 1024)
-            skeleton["classifier_warning"] = warning
-            bounded["classifier_warning"] = warning
+            trimmed_warnings: list[dict[str, object]] = []
+            for entry in cast("list[object]", raw_warnings)[:_MAX_CLASSIFIER_WARNINGS]:
+                if not isinstance(entry, dict):
+                    continue
+                warning = dict(cast("dict[str, object]", entry))
+                for key in ("error", "detail"):
+                    if isinstance(warning.get(key), str):
+                        warning[key] = _fit_json_string(cast("str", warning[key]), 1024)
+                trimmed_warnings.append(warning)
+            skeleton["classifier_warnings"] = trimmed_warnings or None
+            bounded["classifier_warnings"] = trimmed_warnings or None
 
     # Bound string SystemExit.code before budgeting message/traceback so an
     # oversized exit string cannot overflow the header frame cap or starve
@@ -380,8 +394,8 @@ def _read_exact(fd: int, length: int) -> bytes | None:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
-def _read_frame(fd: int) -> dict[str, object] | None:
-    """Read one length-prefixed JSON object frame from *fd*, or ``None`` on EOF."""
+def _read_frame(fd: int) -> tuple[dict[str, object], bytes | None] | None:
+    """Read one length-prefixed JSON frame (plus raw ``exec`` payload) from *fd*."""
     header = _read_exact(fd, FRAME_HEADER_STRUCT.size)
     if header is None:
         return None
@@ -396,7 +410,24 @@ def _read_frame(fd: int) -> dict[str, object] | None:
     parsed: object = _json_loads(body)
     if not isinstance(parsed, dict):
         raise ValueError(f"IPC frame must be a JSON object, got {type(parsed).__name__}")
-    return cast("dict[str, object]", parsed)
+    msg = cast("dict[str, object]", parsed)
+    attachment: bytes | None = None
+    if msg.get("op") == "exec":
+        raw_len = msg.get("payload_len")
+        if isinstance(raw_len, bool) or not isinstance(raw_len, int) or raw_len < 0:
+            raise ValueError(f"exec frame payload_len must be non-negative int, got {raw_len!r}")
+        total_len = frame_len + raw_len
+        if total_len > MAX_INBOUND_FRAME_BYTES:
+            raise ValueError(
+                f"inbound IPC request size {total_len} exceeds {MAX_INBOUND_FRAME_BYTES}"
+            )
+        if raw_len > 0:
+            attachment = _read_exact(fd, raw_len)
+            if attachment is None:
+                raise EOFError("unexpected EOF reading IPC payload attachment")
+        else:
+            attachment = b""
+    return msg, attachment
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -477,7 +508,7 @@ def _minimal_encoder_error_frame(
             "is_non_retryable": False,
             "override_kind": None,
             "override_delay_seconds": None,
-            "classifier_warning": None,
+            "classifier_warnings": None,
             "is_system_exit": False,
             "exit_code": None,
             "rss_bytes": _current_rss_bytes(),
@@ -491,43 +522,49 @@ def _evaluate_retry_override(
     attempt: int,
     *,
     is_non_retryable: bool,
-) -> tuple[str | None, float | None, dict[str, str] | None]:
+) -> tuple[str | None, float | None, list[dict[str, object]] | None]:
     """Run ``actor_ref.retry_classifier`` on the live exception under isolation.
 
-    Returns ``(override_kind, override_delay_seconds, classifier_warning)`` so
-    any hook failure or invalid-return warning is emitted on the parent
-    worker's logger instead of being discarded inside the child stderr ring.
+    Returns ``(override_kind, override_delay_seconds, classifier_warnings)`` so
+    any outer or composed inner hook failure or invalid-return warning (with
+    ``classifier_index`` when emitted by :func:`~taskq.retry.compose_retry_classifiers`)
+    is emitted on the parent worker's logger instead of being discarded inside
+    the child stderr ring.
     """
     if is_non_retryable or actor_ref.retry_classifier is None:
         return None, None, None
+    captured: list[dict[str, object]] = []
+    token = _CLASSIFIER_WARNING_SINK.set(captured)
     try:
         override = actor_ref.retry_classifier(exc, attempt)
     except (KeyboardInterrupt, asyncio.CancelledError):
         raise
     except BaseException as hook_exc:
-        return (
-            None,
-            None,
+        captured.append(
             {
                 "event": "retry-classifier-hook-failed",
                 "error": sanitize_surrogates(safe_repr(hook_exc)),
-            },
+            }
         )
+        return None, None, captured[:_MAX_CLASSIFIER_WARNINGS]
+    finally:
+        _CLASSIFIER_WARNING_SINK.reset(token)
+
+    warnings_out = captured[:_MAX_CLASSIFIER_WARNINGS] or None
     if override is None:
-        return None, None, None
+        return None, None, warnings_out
     shape_error = _override_shape_error(override)
     if shape_error is not None:
-        return (
-            None,
-            None,
+        captured.append(
             {
                 "event": "retry-classifier-hook-invalid-return",
                 "return_type": sanitize_surrogates(type(override).__name__),
                 "detail": sanitize_surrogates(shape_error),
-            },
+            }
         )
+        return None, None, captured[:_MAX_CLASSIFIER_WARNINGS]
     delay_s: float | None = override.delay.total_seconds() if override.delay is not None else None
-    return override.kind, delay_s, None
+    return override.kind, delay_s, warnings_out
 
 
 def _handle_init(
@@ -610,6 +647,7 @@ def _handle_init(
 def _handle_exec(
     msg: dict[str, object],
     *,
+    payload_bytes: bytes | None,
     actors: dict[str, ActorRef[Any, Any]],
     slot_id: int,
     generation: int,
@@ -624,13 +662,12 @@ def _handle_exec(
         )
     request_id = msg.get("request_id")
     actor_name = msg.get("actor")
-    payload_json = msg.get("payload_json")
     attempt = msg.get("attempt")
     result_max_bytes = msg.get("result_max_bytes")
     if (
         not isinstance(request_id, str)
         or not isinstance(actor_name, str)
-        or not isinstance(payload_json, str)
+        or payload_bytes is None
         or not isinstance(attempt, int)
         or isinstance(attempt, bool)
         or not isinstance(result_max_bytes, int)
@@ -645,7 +682,7 @@ def _handle_exec(
 
     try:
         try:
-            payload = actor_ref.payload_type.model_validate_json(payload_json)
+            payload = actor_ref.payload_type.model_validate_json(payload_bytes)
         except ValidationError as val_exc:
             errs: list[dict[str, object]] = val_exc.errors(  # type: ignore[assignment]  # Why: pydantic ErrorDetails TypedDicts are valid dicts at runtime.
                 include_url=False, include_input=False
@@ -738,7 +775,7 @@ def _handle_exec(
             if isinstance(exc, (PayloadValidationError, ValidationError))
             else remote_error_class
         )
-        override_kind, override_delay_seconds, classifier_warning = _evaluate_retry_override(
+        override_kind, override_delay_seconds, classifier_warnings = _evaluate_retry_override(
             actor_ref, exc, attempt, is_non_retryable=is_non_retryable
         )
         # Render and scrub once via obs/_redact_exc (tors + Pydantic
@@ -757,7 +794,7 @@ def _handle_exec(
             "is_non_retryable": is_non_retryable,
             "override_kind": override_kind,
             "override_delay_seconds": override_delay_seconds,
-            "classifier_warning": classifier_warning,
+            "classifier_warnings": classifier_warnings,
             "is_system_exit": is_system_exit,
             "exit_code": exit_code,
             "rss_bytes": _current_rss_bytes(),
@@ -813,9 +850,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     _arm_parent_death_signal(parent_pid)
 
     try:
-        init_msg = _read_frame(req_fd)
-        if init_msg is None:
+        init_frame = _read_frame(req_fd)
+        if init_frame is None:
             return 0
+        init_msg, _ = init_frame
         request_id, actors = _handle_init(init_msg, slot_id=slot_id, generation=generation)
         _write_frame(
             resp_fd,
@@ -839,6 +877,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "generation": generation,
                         "error_class": safe_type_name(exc),
                         "error_message": sanitize_surrogates(str(rendered.message)),
+                        "error_traceback": sanitize_surrogates(str(rendered.stacktrace)),
                     }
                 ),
             )
@@ -846,16 +885,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     while True:
         try:
-            msg = _read_frame(req_fd)
+            req_frame = _read_frame(req_fd)
         except EOFError:
             return 0
-        if msg is None:
+        if req_frame is None:
             return 0
+        msg, payload_bytes = req_frame
         op = msg.get("op")
         if op != "exec":
             return 2
         response, attachment = _handle_exec(
-            msg, actors=actors, slot_id=slot_id, generation=generation
+            msg,
+            payload_bytes=payload_bytes,
+            actors=actors,
+            slot_id=slot_id,
+            generation=generation,
         )
         try:
             _write_frame(resp_fd, response, attachment=attachment)

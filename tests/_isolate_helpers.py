@@ -212,7 +212,7 @@ async def dispatch_harness(
         )
 
 
-def test_subprocess_env() -> dict[str, str]:
+def isolate_subprocess_env() -> dict[str, str]:
     """Checkout-first ``PYTHONPATH`` covering both ``src/`` and the repository root."""
     env = _child_env()
     repo_root = str(Path(__file__).resolve().parents[1])

@@ -21,7 +21,9 @@ from taskq import (
     RetryOverride,
     RetryPolicy,
     Snooze,
+    TaskQError,
     actor,
+    compose_retry_classifiers,
 )
 from taskq.worker._isolate_child import _current_rss_bytes
 
@@ -209,6 +211,27 @@ def negative_delay_classifier(_exc: BaseException, _attempt: int) -> RetryOverri
     return RetryOverride.model_construct(kind="transient", delay=timedelta(seconds=-1))
 
 
+def noop_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | None:
+    """Always defers to the next classifier in a composition."""
+    return None
+
+
+def transient_delay_classifier(_exc: BaseException, _attempt: int) -> RetryOverride | None:
+    """Returns a deterministic transient override so composed fallthrough is observable."""
+    return RetryOverride(kind="transient", delay=timedelta(seconds=7))
+
+
+composed_raising_classifier = compose_retry_classifiers(
+    raising_classifier,
+    transient_delay_classifier,
+)
+composed_invalid_return_classifier = compose_retry_classifiers(
+    noop_classifier,
+    invalid_return_classifier,
+    transient_delay_classifier,
+)
+
+
 @actor(isolate=True)
 def compute_isolated(payload: ComputeInput) -> ComputeOutput:
     return ComputeOutput(result=payload.value * 2, pid=os.getpid(), label=payload.label)
@@ -378,6 +401,33 @@ def raising_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
 )
 def invalid_return_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
     raise RuntimeError(f"actor failure {payload.value}")
+
+
+@actor(
+    isolate=True,
+    retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=1), jitter=0.0),
+    retry_classifier=composed_raising_classifier,
+)
+def composed_raising_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
+    raise RuntimeError(f"composed raise failure {payload.value}")
+
+
+@actor(
+    isolate=True,
+    retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=1), jitter=0.0),
+    retry_classifier=composed_invalid_return_classifier,
+)
+def composed_invalid_return_classifier_isolated(payload: ComputeInput) -> ComputeOutput:
+    raise RuntimeError(f"composed invalid failure {payload.value}")
+
+
+@actor(
+    isolate=True,
+    retry=RetryPolicy(kind="transient", max_attempts=3, base=timedelta(seconds=1), jitter=0.0),
+    non_retryable_exceptions=(TaskQError,),
+)
+def non_retryable_taskq_error_isolated(payload: ComputeInput) -> ComputeOutput:
+    raise RuntimeError(f"ordinary retryable runtime failure {payload.value}")
 
 
 def attempt_aware_classifier(_exc: BaseException, attempt: int) -> RetryOverride | None:

@@ -273,6 +273,17 @@ def test_parse_response_rejects_malformed_protocol_frames() -> None:
                 "override_kind": "forever",
             }
         )
+    with pytest.raises(_ProtocolViolationError, match="classifier_warnings must be list"):
+        pool._parse_response_frame(
+            {
+                "op": "error",
+                "error_class": "ValueError",
+                "error_message": "boom",
+                "error_traceback": "tb",
+                "is_non_retryable": False,
+                "classifier_warnings": {"event": "bogus"},
+            }
+        )
     with pytest.raises(_ProtocolViolationError, match="unknown classifier_warning event"):
         pool._parse_response_frame(
             {
@@ -281,7 +292,24 @@ def test_parse_response_rejects_malformed_protocol_frames() -> None:
                 "error_message": "boom",
                 "error_traceback": "tb",
                 "is_non_retryable": False,
-                "classifier_warning": {"event": "bogus"},
+                "classifier_warnings": [{"event": "bogus"}],
+            }
+        )
+    with pytest.raises(_ProtocolViolationError, match="classifier_index must be non-negative int"):
+        pool._parse_response_frame(
+            {
+                "op": "error",
+                "error_class": "ValueError",
+                "error_message": "boom",
+                "error_traceback": "tb",
+                "is_non_retryable": False,
+                "classifier_warnings": [
+                    {
+                        "event": "retry-classifier-hook-failed",
+                        "classifier_index": True,
+                        "error": "boom",
+                    }
+                ],
             }
         )
 
@@ -390,6 +418,7 @@ def test_child_loop_encoder_backstop_returns_bounded_error_without_killing_child
                 "extra_sys_path": [],
             },
         )
+        bad_payload = ComputeInput(value=1).model_dump_json().encode("utf-8")
         child_mod._write_frame(
             req_wfd,
             {
@@ -399,10 +428,12 @@ def test_child_loop_encoder_backstop_returns_bounded_error_without_killing_child
                 "request_id": bad_req_id,
                 "actor": compute_isolated.name,
                 "attempt": 1,
-                "payload_json": ComputeInput(value=1).model_dump_json(),
+                "payload_len": len(bad_payload),
                 "result_max_bytes": 65536,
             },
+            attachment=bad_payload,
         )
+        good_payload = ComputeInput(value=11).model_dump_json().encode("utf-8")
         child_mod._write_frame(
             req_wfd,
             {
@@ -412,9 +443,10 @@ def test_child_loop_encoder_backstop_returns_bounded_error_without_killing_child
                 "request_id": good_req_id,
                 "actor": compute_isolated.name,
                 "attempt": 1,
-                "payload_json": ComputeInput(value=11).model_dump_json(),
+                "payload_len": len(good_payload),
                 "result_max_bytes": 65536,
             },
+            attachment=good_payload,
         )
         os.close(req_wfd)
         req_wfd = -1
@@ -437,15 +469,17 @@ def test_child_loop_encoder_backstop_returns_bounded_error_without_killing_child
         os.close(resp_wfd)
         resp_wfd = -1
 
-        ready = child_mod._read_frame(resp_rfd)
-        assert ready is not None and ready["op"] == "ready"
-        err_frame = child_mod._read_frame(resp_rfd)
-        assert err_frame is not None
+        ready_frame = child_mod._read_frame(resp_rfd)
+        assert ready_frame is not None and ready_frame[0]["op"] == "ready"
+        err_read = child_mod._read_frame(resp_rfd)
+        assert err_read is not None
+        err_frame = err_read[0]
         assert err_frame["op"] == "error"
         assert err_frame["request_id"] == bad_req_id
         assert err_frame["error_class"] == "UnencodableValue"
-        ok_frame = child_mod._read_frame(resp_rfd)
-        assert ok_frame is not None
+        ok_read = child_mod._read_frame(resp_rfd)
+        assert ok_read is not None
+        ok_frame = ok_read[0]
         assert ok_frame["op"] == "ok"
         assert ok_frame["request_id"] == good_req_id
         raw_len = ok_frame["result_len"]
@@ -546,3 +580,41 @@ def test_respawn_backoff_jitter_bounds_and_seed_variation() -> None:
         hi = expected_raw * (1.0 + _RESPAWN_BACKOFF_JITTER)
         assert lo <= delay_a <= hi
         assert lo <= delay_b <= hi
+
+
+def test_bounded_byte_ring_scrubs_uri_straddling_8kib_cut_and_logger_redacts_stderr_tail() -> None:
+    """``_BoundedByteRing.tail_text`` scrubs credentials before applying the
+    final 8 KiB tail bound (so a URI straddling the 8 KiB cut never leaks its
+    password), and ``stderr_tail`` is registered in ``EXCEPTION_TRACEBACK_FIELDS``
+    for automatic logger-boundary redaction without 2000-char message truncation."""
+    from taskq.obs._redact_exc import EXCEPTION_TRACEBACK_FIELDS
+    from taskq.obs._structlog import _scrub_exception_fields
+
+    ring = _BoundedByteRing(capacity=8192)
+    uri = "postgresql://user:BoundarySecret777@db.example.com:5432/app"
+    # Position the URI so "postgresql://" falls BEFORE the -8192 byte cut while
+    # "BoundarySecret777@db.example.com:5432/app" falls AFTER the -8192 cut.
+    suffix = "Z" * (8192 - len("user:BoundarySecret777@db.example.com:5432/app\n"))
+    stream_bytes = (f"prefix-{uri}\n{suffix}").encode()
+    assert len(stream_bytes) > 8192
+    # Confirm raw tail slicing without pre-scrubbing WOULD split the URI scheme.
+    raw_cut = stream_bytes[-8192:].decode("utf-8", errors="replace")
+    assert "postgresql://" not in raw_cut
+    assert "BoundarySecret777" in raw_cut
+
+    ring.append(stream_bytes)
+    tail = ring.tail_text()
+    assert len(tail.encode("utf-8")) <= 8192
+    assert "BoundarySecret777" not in tail
+    assert "***@db.example.com:5432/app" in tail
+
+    # Logger-boundary redaction automatically scrubs raw stderr_tail strings
+    # without applying the 2000-char message cap.
+    assert "stderr_tail" in EXCEPTION_TRACEBACK_FIELDS
+    raw_long_stderr = ("A" * 2500) + " postgresql://u:LoggerSecret888@host/db"
+    event_dict: dict[str, object] = {"event": "test-stderr", "stderr_tail": raw_long_stderr}
+    scrubbed = _scrub_exception_fields(None, "warning", event_dict)
+    scrubbed_tail = str(scrubbed["stderr_tail"])
+    assert "LoggerSecret888" not in scrubbed_tail
+    assert "postgresql://u:***@host/db" in scrubbed_tail
+    assert len(scrubbed_tail) > 2500

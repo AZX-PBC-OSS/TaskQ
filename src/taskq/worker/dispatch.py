@@ -35,7 +35,7 @@ from taskq._di.scopes import (
     ThreadScope,
     build_actor_scope,
 )
-from taskq._json import dumps_str as _json_dumps_str
+from taskq._json import dumps as _json_dumps
 from taskq._shield import (
     _log_detached_failure,  # pyright: ignore[reportPrivateUsage]  # Why: the shared detached-shield-outcome retriever; _run_sync_actor_tracked's thread task is a detached inner exactly like a terminal write (see that helper's docstring).
 )
@@ -848,11 +848,12 @@ async def dispatch_one_job(
                                         f"isolated actor {actor_ref.name!r} cannot be dispatched: "
                                         "deps.isolated_pool is None"
                                     )
-                                # Forward the stored JSON row payload directly rather than
-                                # re-dumping ctx_arg.payload, avoiding a redundant model_dump
-                                # round-trip and preserving stored JSON fields (aliases, extra
-                                # fields, custom serializers) for child-side model_validate_json.
-                                payload_json = _json_dumps_str(job_row.payload)
+                                # Forward the stored JSON row payload directly as raw UTF-8
+                                # JSON bytes rather than re-dumping ctx_arg.payload, avoiding
+                                # both a redundant model_dump round-trip and double-JSON
+                                # escaping across the IPC pipe while preserving aliases and
+                                # extra fields for child-side model_validate_json.
+                                payload_bytes = _json_dumps(job_row.payload)
 
                                 def _attach_reap(reap_task: asyncio.Task[object]) -> None:
                                     ctx_arg._set_sync_actor_task(reap_task)  # pyright: ignore[reportPrivateUsage]  # Why: attach the bounded kill-and-reap task so exit-proof hold invariants cover mid-reap interruption.
@@ -862,7 +863,7 @@ async def dispatch_one_job(
                                     actor_name=actor_ref.name,
                                     job_id=job_row.id,
                                     attempt=job_row.attempt,
-                                    payload_json=payload_json,
+                                    payload_json=payload_bytes,
                                     result_max_bytes=deps.settings.result_max_bytes,
                                     result_adapter=(
                                         actor_ref.result_adapter

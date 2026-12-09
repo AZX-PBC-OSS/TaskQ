@@ -1946,3 +1946,98 @@ async def test_shutdown_unstarted_release_returns_noop_on_write_failure_and_fenc
             )
         assert outcome == "noop"
         assert job.id not in deps.disowned_jobs
+
+
+async def test_shutdown_unstarted_and_actor_not_found_releases_refund_without_snooze_counts() -> (
+    None
+):
+    """Both take-to-register shutdown release and ``dispatch-actor-not-found``
+    release pass ``outcome="released"`` so the claim's attempt increment is
+    refunded while ``snooze_count`` and ``rate_limit_blocked_count`` stay 0."""
+    from taskq._di import ProviderRegistry, Scope
+    from taskq.backend._protocol import JobRow
+    from taskq.backend.clock import Clock
+    from taskq.client._enqueuer import SubJobEnqueuer
+    from taskq.worker.run import di_consumer_loop
+    from tests._di_scopes import BootstrappedScopes
+
+    backend = InMemoryBackend(clock=SystemClock())
+    worker_id = new_uuid()
+
+    # 1. Take-to-register shutdown release via _release_shutdown_unstarted.
+    shutdown_job = replace(
+        _running_unstarted_job(actor="shutdown_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+    )
+    backend._jobs[shutdown_job.id] = shutdown_job
+    shutdown_outcome = await _release_shutdown_unstarted(
+        backend,
+        shutdown_job,
+        worker_id,
+        log=get_logger("taskq.test"),
+        redis_client=None,
+        settings=None,
+        progress_buffers=None,
+        disowned_jobs=set(),
+    )
+    assert shutdown_outcome == "scheduled"
+    shutdown_row = await backend.get(shutdown_job.id)
+    assert shutdown_row is not None
+    assert shutdown_row.status == "scheduled"
+    assert shutdown_row.attempt == 0
+    assert shutdown_row.snooze_count == 0
+    assert shutdown_row.rate_limit_blocked_count == 0
+    assert shutdown_row.metadata.get("released_reason") == "shutdown"
+
+    # 2. dispatch-actor-not-found release through the real di_consumer_loop.
+    missing_job = replace(
+        _running_unstarted_job(actor="unregistered_actor"),
+        payload={"sleep": 1.0},
+        locked_by_worker=worker_id,
+    )
+    backend._jobs[missing_job.id] = missing_job
+    settings = _orchestrator_settings()
+    deps = _stub_deps(settings)
+    registry = ProviderRegistry()
+    registry.register_value(WorkerSettings, Scope.PROCESS, settings)
+    registry.register_value(Clock, Scope.PROCESS, SystemClock())
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue()
+    await local_queue.put(missing_job)
+    shutdown_event = asyncio.Event()
+    slot_freed = asyncio.Event()
+
+    async with BootstrappedScopes(registry, settings=settings) as scopes:
+        loop_task = asyncio.create_task(
+            di_consumer_loop(
+                deps,  # type: ignore[arg-type]  # Why: test stub supplies every WorkerDeps attribute the actor-not-found release branch reads.
+                local_queue,
+                shutdown_event,
+                backend=backend,
+                worker_id=worker_id,
+                registry=registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_registry={},
+                enqueuer=SubJobEnqueuer(
+                    loop_scope_resolved=None,
+                    worker_pool=None,
+                    backend=backend,
+                ),
+                slot_freed_event=slot_freed,
+            )
+        )
+        try:
+            await asyncio.wait_for(slot_freed.wait(), timeout=2.0)
+        finally:
+            shutdown_event.set()
+            await asyncio.wait_for(loop_task, timeout=2.0)
+
+    missing_row = await backend.get(missing_job.id)
+    assert missing_row is not None
+    assert missing_row.status == "scheduled"
+    assert missing_row.attempt == 0
+    assert missing_row.snooze_count == 0
+    assert missing_row.rate_limit_blocked_count == 0
+    assert missing_row.metadata.get("released_reason") == "actor-not-found"

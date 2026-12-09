@@ -920,7 +920,7 @@ EXCEPTION_MESSAGE_FIELDS = frozenset(
 #: bound, so the traceback stays diagnostic. Same derivation and guard
 #: contract as :data:`EXCEPTION_MESSAGE_FIELDS`.
 EXCEPTION_TRACEBACK_FIELDS = frozenset(
-    {"error_traceback", "job_error_traceback", "infra_error_traceback"}
+    {"error_traceback", "job_error_traceback", "infra_error_traceback", "stderr_tail"}
 )
 
 

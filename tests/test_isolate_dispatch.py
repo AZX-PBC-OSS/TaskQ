@@ -47,12 +47,15 @@ from tests._isolate_actors import (
     aliased_extra_payload_isolated,
     attempt_aware_classifier_isolated,
     cancelled_in_body_isolated,
+    composed_invalid_return_classifier_isolated,
+    composed_raising_classifier_isolated,
     compute_isolated,
     control_and_error_isolated,
     extensible_payload_isolated,
     invalid_return_classifier_isolated,
     masked_and_excluded_isolated,
     negative_delay_classifier_isolated,
+    non_retryable_taskq_error_isolated,
     oversized_result_isolated,
     parity_dict_isolated,
     parity_list_isolated,
@@ -285,10 +288,23 @@ async def test_saturated_pool_with_short_start_to_close_releases_without_burning
 
 async def test_slot_wait_exceeding_start_to_close_does_not_consume_actor_execution_budget(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When a job waits longer than its own ``start_to_close`` for a busy
     isolated slot to free up (within ``isolate_startup_timeout``), the slot wait
     is not charged against ``start_to_close`` and the job executes and succeeds."""
+    import taskq.worker._isolate as isolate_mod
+
+    recorded_waits: list[float] = []
+    real_record = isolate_mod.record_isolate_slot_wait
+
+    def _capture_wait(seconds: float) -> None:
+        recorded_waits.append(seconds)
+        real_record(seconds)
+
+    monkeypatch.setattr(isolate_mod, "record_isolate_slot_wait", _capture_wait)
+
+    start_to_close_s = 0.15
     marker = tmp_path / "budget-holder.started"
     async with (
         _open_pool(
@@ -305,7 +321,7 @@ async def test_slot_wait_exceeding_start_to_close_does_not_consume_actor_executi
                 job_id=new_job_id(),
                 attempt=1,
                 payload_json=SpinInput(
-                    duration_seconds=0.35,
+                    duration_seconds=0.5,
                     marker_file=str(marker),
                 ).model_dump_json(),
                 result_max_bytes=pool._settings.result_max_bytes,
@@ -317,16 +333,23 @@ async def test_slot_wait_exceeding_start_to_close_does_not_consume_actor_executi
                 timeout=5.0,
                 description="holder job to start occupying isolated slot 0",
             )
+            waits_before_waiting_job = len(recorded_waits)
             outcome, row = await harness.run(
                 compute_isolated,
                 ComputeInput(value=21, label="after-wait").model_dump(mode="json"),
                 attempt=1,
                 max_attempts=1,
-                start_to_close=timedelta(seconds=0.15),
+                start_to_close=timedelta(seconds=start_to_close_s),
             )
         finally:
             await holder_task
 
+        waiting_job_waits = recorded_waits[waits_before_waiting_job:]
+        assert len(waiting_job_waits) == 1
+        assert waiting_job_waits[0] > start_to_close_s, (
+            f"expected observed slot wait ({waiting_job_waits[0]:.3f}s) to exceed "
+            f"start_to_close ({start_to_close_s:.3f}s)"
+        )
         assert outcome == "succeeded"
         assert row.status == "succeeded"
         assert row.result is not None
@@ -684,6 +707,94 @@ async def test_child_retry_classifier_warnings_propagate_to_parent_logger() -> N
         assert len(invalid_events) == 1
         assert invalid_events[0]["hook"] == "retry_classifier"
         assert invalid_events[0]["return_type"] == "str"
+
+
+async def test_composed_child_retry_classifier_warnings_propagate_classifier_index_and_fallthrough() -> (
+    None
+):
+    """Composed ``retry_classifier`` chains inside an isolated child forward
+    inner raising and invalid-return warnings (including ``classifier_index``)
+    to the parent logger while letting later classifiers in the composition
+    still decide the retry override."""
+    async with (
+        _open_pool(
+            [
+                composed_raising_classifier_isolated,
+                composed_invalid_return_classifier_isolated,
+            ],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
+        with structlog.testing.capture_logs() as logs_raise:
+            outcome_raise, row_raise = await harness.run(
+                composed_raising_classifier_isolated, {"value": 1}
+            )
+        assert outcome_raise == "scheduled"
+        assert row_raise.status == "scheduled"
+        assert row_raise.error_class == "RuntimeError"
+        failed_events = [e for e in logs_raise if e.get("event") == "retry-classifier-hook-failed"]
+        assert len(failed_events) == 1
+        assert failed_events[0]["hook"] == "retry_classifier"
+        assert failed_events[0]["classifier_index"] == 0
+        assert "classifier hook crashed" in str(failed_events[0]["error"])
+        # Confirm classifier index 1's 7s override delay took effect (vs static 1s base).
+        assert (row_raise.scheduled_at - row_raise.created_at) >= timedelta(seconds=5)
+
+        with structlog.testing.capture_logs() as logs_invalid:
+            outcome_invalid, row_invalid = await harness.run(
+                composed_invalid_return_classifier_isolated, {"value": 2}
+            )
+        assert outcome_invalid == "scheduled"
+        assert row_invalid.status == "scheduled"
+        assert row_invalid.error_class == "RuntimeError"
+        invalid_events = [
+            e for e in logs_invalid if e.get("event") == "retry-classifier-hook-invalid-return"
+        ]
+        assert len(invalid_events) == 1
+        assert invalid_events[0]["hook"] == "retry_classifier"
+        assert invalid_events[0]["classifier_index"] == 1
+        assert invalid_events[0]["return_type"] == "str"
+        # Confirm classifier index 2's 7s override delay took effect (vs static 1s base).
+        assert (row_invalid.scheduled_at - row_invalid.created_at) >= timedelta(seconds=5)
+
+
+async def test_non_retryable_taskq_error_does_not_misclassify_isolated_carrier() -> None:
+    """Configuring ``non_retryable_exceptions=(TaskQError,)`` on an isolated
+    actor must not match the parent's ``IsolatedActorError`` carrier (itself a
+    ``TaskQError`` subclass): an ordinary retryable ``RuntimeError`` retries on
+    attempt 1 and always records ``error_class == 'RuntimeError'``, never
+    ``'IsolatedActorError'``."""
+    async with (
+        _open_pool(
+            [non_retryable_taskq_error_isolated],
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+        ) as pool,
+        _dispatch_harness(settings=pool._settings, isolated_pool=pool) as harness,
+    ):
+        outcome_retry, row_retry = await harness.run(
+            non_retryable_taskq_error_isolated,
+            {"value": 1},
+            attempt=1,
+            max_attempts=3,
+        )
+        assert outcome_retry == "scheduled"
+        assert row_retry.status == "scheduled"
+        assert row_retry.error_class == "RuntimeError"
+        assert row_retry.error_class != "IsolatedActorError"
+
+        outcome_exhausted, row_exhausted = await harness.run(
+            non_retryable_taskq_error_isolated,
+            {"value": 2},
+            attempt=3,
+            max_attempts=3,
+        )
+        assert outcome_exhausted == "failed"
+        assert row_exhausted.status == "failed"
+        assert row_exhausted.error_class == "RuntimeError"
+        assert row_exhausted.error_class != "IsolatedActorError"
 
 
 async def test_in_memory_backend_runs_registered_stub_for_isolated_actor() -> None:

@@ -101,6 +101,9 @@ from tests._isolate_helpers import (
     isolate_settings as _settings,
 )
 from tests._isolate_helpers import (
+    isolate_subprocess_env as _isolate_subprocess_env,
+)
+from tests._isolate_helpers import (
     open_fd_count as _open_fd_count,
 )
 from tests._isolate_helpers import (
@@ -108,9 +111,6 @@ from tests._isolate_helpers import (
 )
 from tests._isolate_helpers import (
     pid_is_gone as _pid_is_gone,
-)
-from tests._isolate_helpers import (
-    test_subprocess_env as _test_subprocess_env,
 )
 
 
@@ -1081,7 +1081,7 @@ asyncio.run(main())
         [sys.executable, "-c", parent_script],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        env=_test_subprocess_env(),
+        env=_isolate_subprocess_env(),
     )
     try:
         deadline = time.monotonic() + 15.0
@@ -1160,7 +1160,7 @@ async def test_oversized_system_exit_code_is_bounded_and_preserves_child() -> No
             "is_non_retryable": False,
             "override_kind": None,
             "override_delay_seconds": None,
-            "classifier_warning": None,
+            "classifier_warnings": None,
             "is_system_exit": True,
             "exit_code": huge_code,
             "rss_bytes": 1024,
@@ -1303,8 +1303,8 @@ async def test_oversized_child_validation_error_stays_non_retryable_actor_error(
 
 
 async def test_crash_stderr_tail_excludes_prior_successful_task_output() -> None:
-    """Clearing ``stderr_ring`` at the start of each task guarantees output from
-    an earlier task is never misattributed to a later crash."""
+    """Clearing ``stderr_ring`` on return to idle and before each task
+    guarantees output from an earlier task is never misattributed to a later crash."""
     async with _open_pool(
         [control_and_error_isolated],
         TASKQ_MAX_CONCURRENCY="1",
@@ -1321,11 +1321,9 @@ async def test_crash_stderr_tail_excludes_prior_successful_task_output() -> None
             result_max_bytes=pool._settings.result_max_bytes,
         )
         assert res.result_bytes is not None
-        await wait_for_condition(
-            lambda: "PRIOR_TASK_STDERR_MARKER_111" in pool._slots[0].stderr_ring.tail_text(),
-            timeout=5.0,
-            description="first task stderr to reach parent drain ring",
-        )
+        # Slot returned cleanly to idle: prior task's stderr must not linger.
+        await asyncio.sleep(0.05)
+        assert "PRIOR_TASK_STDERR_MARKER_111" not in pool._slots[0].stderr_ring.tail_text()
 
         # Task 2 crashes with its own stderr marker; Task 1's output must be absent.
         with pytest.raises(IsolatedProcessCrashedError) as exc_info:
@@ -1341,6 +1339,60 @@ async def test_crash_stderr_tail_excludes_prior_successful_task_output() -> None
 
         assert "CURRENT_CRASH_MARKER_222" in exc_info.value.stderr_tail
         assert "PRIOR_TASK_STDERR_MARKER_111" not in exc_info.value.stderr_tail
+
+
+async def test_presend_crash_diagnostic_excludes_prior_successful_task_stderr() -> None:
+    """When Task A writes to stderr and succeeds, and the idle child is killed
+    before Task B begins, Task B's pre-send crash diagnostic through
+    ``acquire_slot_for_execution`` must not attribute Task A's stderr."""
+    async with _open_pool(
+        [control_and_error_isolated, compute_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        res_a = await pool.execute(
+            actor_name=control_and_error_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=ControlInput(
+                action="write_stderr", secret_text="TASK_A_IDLE_KILL_MARKER_999"
+            ).model_dump_json(),
+            result_max_bytes=pool._settings.result_max_bytes,
+        )
+        assert res_a.result_bytes is not None
+
+        # Kill the idle child after Task A completed cleanly.
+        slot = pool._slots[0]
+        assert slot.proc is not None
+        old_pid = slot.proc.pid
+        os.kill(old_pid, signal.SIGKILL)
+        await slot.proc.wait()
+
+        # Task B acquires the slot through acquire_slot_for_execution; pre-send
+        # crash recovery logs isolated-worker-crashed and respawns a clean child.
+        job_b_id = new_job_id()
+        with structlog.testing.capture_logs() as logs:
+            async with pool.acquire_slot_for_execution(
+                job_id=job_b_id,
+                actor_name=compute_isolated.name,
+            ) as lease:
+                res_b = await pool.execute(
+                    actor_name=compute_isolated.name,
+                    job_id=job_b_id,
+                    attempt=1,
+                    payload_json=ComputeInput(value=5, label="task-b").model_dump_json(),
+                    result_max_bytes=pool._settings.result_max_bytes,
+                    result_adapter=compute_isolated.result_adapter,
+                    _lease=lease,
+                )
+
+        assert isinstance(res_b.typed_result, ComputeOutput)
+        assert res_b.typed_result.result == 10
+        assert res_b.typed_result.pid != old_pid
+        crash_logs = [e for e in logs if e.get("event") == "isolated-worker-crashed"]
+        assert len(crash_logs) == 1
+        assert crash_logs[0]["reason"] == "dead_before_send"
+        assert "TASK_A_IDLE_KILL_MARKER_999" not in str(crash_logs[0].get("stderr_tail", ""))
 
 
 async def test_max_memory_mb_uses_current_rss_not_peak_for_transient_allocations() -> None:
@@ -1467,11 +1519,15 @@ async def test_presend_second_dead_before_send_arm_increments_consecutive_failur
         orig_write = pool._write_frame
 
         async def _write_broken_and_kill_next(
-            s: Any, payload: dict[str, object], *, send_state: Any = None
+            s: Any,
+            payload: dict[str, object],
+            *,
+            attachment: bytes | None = None,
+            send_state: Any = None,
         ) -> None:
             if payload.get("op") == "exec":
                 raise BrokenPipeError("broken request pipe")
-            await orig_write(s, payload, send_state=send_state)
+            await orig_write(s, payload, attachment=attachment, send_state=send_state)
 
         orig_spawn = pool._spawn_slot_locked
 
@@ -1514,11 +1570,15 @@ async def test_cancel_before_delivery_releases_healthy_slot_without_reap_task() 
         orig_write = pool._write_frame
 
         async def _pause_before_send(
-            s: Any, payload: dict[str, object], *, send_state: Any = None
+            s: Any,
+            payload: dict[str, object],
+            *,
+            attachment: bytes | None = None,
+            send_state: Any = None,
         ) -> None:
             paused_before_write.set()
             await asyncio.Event().wait()
-            await orig_write(s, payload, send_state=send_state)
+            await orig_write(s, payload, attachment=attachment, send_state=send_state)
 
         pool._write_frame = _pause_before_send  # type: ignore[method-assign]
         reap_tasks: list[asyncio.Task[object]] = []
@@ -1829,6 +1889,7 @@ async def test_ipc_exact_cap_boundaries_accept_cap_and_reject_cap_plus_one() -> 
 
         # 1. Parent outbound request frame (_write_frame): cap accepts, cap + 1 rejects
         payload_json = ComputeInput(value=5, label="exact-outbound").model_dump_json()
+        payload_bytes = payload_json.encode("utf-8")
         sample_exec = {
             "op": "exec",
             "slot_id": slot.slot_id,
@@ -1837,10 +1898,10 @@ async def test_ipc_exact_cap_boundaries_accept_cap_and_reject_cap_plus_one() -> 
             "actor": compute_isolated.name,
             "job_id": "00000000-0000-0000-0000-000000000000",
             "attempt": 1,
-            "payload_json": payload_json,
+            "payload_len": len(payload_bytes),
             "result_max_bytes": 1024,
         }
-        exact_req_len = len(_json_dumps(sample_exec))
+        exact_req_len = len(_json_dumps(sample_exec)) + len(payload_bytes)
         orig_in_cap = pool._max_inbound_frame_bytes
         try:
             pool._max_inbound_frame_bytes = exact_req_len
@@ -2214,3 +2275,372 @@ async def test_multi_slot_concurrent_execution_distinct_pids_no_cross_wiring(
         assert out_b.pid == pid_b_marker
         assert pool.slot_state_counts()["idle"] == 2
         assert pool.slot_state_counts()["busy"] == 0
+
+
+async def test_degraded_close_reuses_single_deadline_and_avoids_duplicate_degraded_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a slot cannot be reaped within the single pool-level close envelope,
+    a second ``close()`` call (e.g. from ``AsyncExitStack`` after a tail step)
+    returns promptly without consuming another full close envelope or emitting
+    duplicate ``isolated-pool-close-degraded`` warnings."""
+    import taskq.worker._isolate as isolate_mod
+
+    # Use a short 0.4s close envelope so the two-call separation is crisp and fast.
+    monkeypatch.setattr(isolate_mod, "isolated_pool_close_timeout", lambda _grace: 0.4)
+
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_ISOLATE_KILL_GRACE="0.1",
+    )
+    specs = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})
+    pool = IsolatedProcessPool(specs=specs, settings=settings)
+    await pool.open()
+    slot = pool._slots[0]
+    real_proc = slot.proc
+    real_pgid = slot.pgid
+    assert real_proc is not None
+
+    class _NeverReapableProc:
+        pid = real_proc.pid
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            await asyncio.Event().wait()
+            return 0
+
+    try:
+        # Swap slot.proc with a never-reapable stub after killing the real child
+        # separately in finally so no real OS process is ever leaked.
+        slot.proc = cast("Any", _NeverReapableProc())
+        slot.pgid = None
+
+        with structlog.testing.capture_logs() as logs:
+            t0 = time.monotonic()
+            await pool.close()
+            first_elapsed = time.monotonic() - t0
+
+            t1 = time.monotonic()
+            await pool.close()
+            second_elapsed = time.monotonic() - t1
+
+        assert first_elapsed >= 0.3, f"first close should honour envelope ({first_elapsed:.3f}s)"
+        assert second_elapsed < 0.15, (
+            f"second close must not consume another envelope ({second_elapsed:.3f}s)"
+        )
+        degraded = [e for e in logs if e.get("event") == "isolated-pool-close-degraded"]
+        assert len(degraded) == 1, f"expected exactly one degraded log, got {degraded}"
+        assert degraded[0]["failed_slots"] == [0]
+        assert degraded[0]["background_task_count"] == 0
+    finally:
+        # Reap the real child process cleanly.
+        if real_pgid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(real_pgid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            await real_proc.wait()
+        slot.proc = None
+        slot.pgid = None
+
+
+async def test_spawn_and_handshake_failures_surface_bounded_traceback_and_scrubbed_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spawn and handshake failures cover both:
+    1. Handled ``init_error`` frames carry bounded ``error_traceback`` (within
+       ``MAX_HEADER_FRAME_BYTES``) and surface it on ``isolated-worker-spawn-failed``.
+    2. A child exiting with credential-bearing stderr before sending ``ready``
+       settles stderr and logs scrubbed ``stderr_tail`` on spawn/respawn failure."""
+    # 1a. Oversized init_error traceback is bounded inside MAX_HEADER_FRAME_BYTES.
+    bounded_init = _bound_error_frame(
+        {
+            "op": "init_error",
+            "slot_id": 0,
+            "generation": 1,
+            "error_class": "ImportError",
+            "error_message": "failed to import actor module",
+            "error_traceback": "Traceback line\n" * 100_000,
+        }
+    )
+    assert len(_json_dumps(bounded_init)) <= MAX_HEADER_FRAME_BYTES
+    assert isinstance(bounded_init["error_traceback"], str)
+    assert bounded_init["error_traceback"].endswith("... [truncated]")
+
+    # 1b. Real child init_error surfaces traceback on isolated-worker-spawn-failed.
+    tampered_spec = IsolatedActorSpec(
+        name=compute_isolated.name,
+        module=compute_isolated.fn.__module__,
+        qualname=compute_isolated.fn.__qualname__,
+        fingerprint="0" * 64,
+    )
+    pool_init = IsolatedProcessPool(
+        specs=[tampered_spec],
+        settings=_settings(TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"),
+    )
+    with structlog.testing.capture_logs() as init_logs, pytest.raises(ExceptionGroup):
+        await pool_init.open()
+    spawn_failures = [e for e in init_logs if e.get("event") == "isolated-worker-spawn-failed"]
+    assert len(spawn_failures) == 1
+    assert spawn_failures[0]["error_class"] == "ValueError"
+    assert "resolve_isolated_actor_ref" in str(spawn_failures[0]["error_traceback"])
+
+    # 2. Child exits with credential-bearing stderr before sending 'ready'.
+    import taskq.worker._isolate as isolate_mod
+    from tests._ns_patch import module_ns_proxy
+
+    real_create_subprocess_exec = asyncio.create_subprocess_exec
+    failing_script = (
+        "import sys; "
+        "sys.stderr.write('boot crash dsn=postgresql://svc:BootSecret42@db.internal:5432/app\\n'); "
+        "sys.stderr.flush(); "
+        "sys.exit(2)"
+    )
+
+    async def _spawn_failing_child(*_args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        return await real_create_subprocess_exec(
+            sys.executable,
+            "-c",
+            failing_script,
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+            start_new_session=kwargs.get("start_new_session", True),
+            pass_fds=kwargs.get("pass_fds", ()),
+            env=kwargs.get("env"),
+        )
+
+    monkeypatch.setattr(
+        isolate_mod,
+        "asyncio",
+        module_ns_proxy(asyncio, create_subprocess_exec=_spawn_failing_child),
+    )
+    specs = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})
+    pool_crash = IsolatedProcessPool(
+        specs=specs,
+        settings=_settings(TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1"),
+    )
+    with structlog.testing.capture_logs() as crash_logs, pytest.raises(ExceptionGroup):
+        await pool_crash.open()
+    early_failures = [e for e in crash_logs if e.get("event") == "isolated-worker-spawn-failed"]
+    assert len(early_failures) == 1
+    stderr_tail = str(early_failures[0].get("stderr_tail", ""))
+    assert "boot crash dsn=postgresql://svc:***@db.internal:5432/app" in stderr_tail
+    assert "BootSecret42" not in stderr_tail
+
+
+async def test_quote_and_escape_dense_request_payload_uses_single_pass_framing_and_exact_cap() -> (
+    None
+):
+    """Quote- and backslash-dense request payloads are sent as a single-pass raw
+    binary attachment without double-JSON-escaping inflation, enforcing exact
+    ``len(header) + len(payload_bytes)`` cap boundaries."""
+    dense_label = '"\\' * 1500
+    payload_bytes = _json_dumps(ComputeInput(value=7, label=dense_label).model_dump(mode="json"))
+    # Under double-JSON-escaping, wrapping payload_bytes as a JSON string would
+    # inflate every \" and \\ into \\\" and \\\\ (~2x payload_bytes).
+    double_escaped_len = len(_json_dumps(payload_bytes.decode("utf-8")))
+    assert double_escaped_len > len(payload_bytes) + 2000
+
+    async with _open_pool(
+        [compute_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+    ) as pool:
+        slot = pool._slots[0]
+        child_pid = pool.slot_pids()[0]
+        assert child_pid is not None
+
+        sample_header = _json_dumps(
+            {
+                "op": "exec",
+                "slot_id": slot.slot_id,
+                "generation": slot.generation,
+                "request_id": "00000000-0000-0000-0000-000000000000",
+                "actor": compute_isolated.name,
+                "job_id": "00000000-0000-0000-0000-000000000000",
+                "attempt": 1,
+                "payload_len": len(payload_bytes),
+                "result_max_bytes": pool._settings.result_max_bytes,
+            }
+        )
+        exact_single_pass_len = len(sample_header) + len(payload_bytes)
+        assert exact_single_pass_len < double_escaped_len
+
+        orig_cap = pool._max_inbound_frame_bytes
+        try:
+            # Cap set to exact single-pass size (strictly below double-escaped size):
+            # succeeds and round-trips every quote and backslash intact.
+            pool._max_inbound_frame_bytes = exact_single_pass_len
+            res = await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=payload_bytes,
+                result_max_bytes=pool._settings.result_max_bytes,
+                result_adapter=compute_isolated.result_adapter,
+            )
+            assert isinstance(res.typed_result, ComputeOutput)
+            assert res.typed_result.result == 14
+            assert res.typed_result.label == dense_label
+            assert res.typed_result.pid == child_pid
+
+            # Cap - 1 rejects pre-write with exact single-pass actual_bytes.
+            pool._max_inbound_frame_bytes = exact_single_pass_len - 1
+            with pytest.raises(IsolatedPayloadTooLargeError) as exc_info:
+                await pool.execute(
+                    actor_name=compute_isolated.name,
+                    job_id=new_job_id(),
+                    attempt=1,
+                    payload_json=payload_bytes,
+                    result_max_bytes=pool._settings.result_max_bytes,
+                )
+            assert exc_info.value.actual_bytes == exact_single_pass_len
+            assert exc_info.value.limit_bytes == exact_single_pass_len - 1
+            assert pool.slot_pids()[0] == child_pid
+        finally:
+            pool._max_inbound_frame_bytes = orig_cap
+
+
+async def test_pool_close_wakes_parked_slot_waiter_promptly_with_unavailable_error(
+    tmp_path: Path,
+) -> None:
+    """Closing a 1-slot pool while a second acquisition is parked with a long
+    ``isolate_startup_timeout`` wakes the waiter promptly with
+    ``IsolatedPoolUnavailableError('isolated process pool is closed')``."""
+    marker = tmp_path / "close-waiter-holder.started"
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_ISOLATE_STARTUP_TIMEOUT="30.0",
+        TASKQ_ISOLATE_KILL_GRACE="0.2",
+    )
+    specs = verify_isolated_actors_resolvable(
+        {spin_gil_isolated.name: spin_gil_isolated, compute_isolated.name: compute_isolated}
+    )
+    pool = IsolatedProcessPool(specs=specs, settings=settings)
+    await pool.open()
+    holder_task = asyncio.create_task(
+        pool.execute(
+            actor_name=spin_gil_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=SpinInput(
+                duration_seconds=10.0,
+                marker_file=str(marker),
+            ).model_dump_json(),
+            result_max_bytes=pool._settings.result_max_bytes,
+        )
+    )
+    waiter_task: asyncio.Task[Any] | None = None
+    try:
+        await wait_for_condition(
+            marker.exists,
+            timeout=5.0,
+            description="holder job to occupy isolated slot 0",
+        )
+        waiter_task = asyncio.create_task(
+            pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=3).model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+            )
+        )
+        # Let waiter enter _acquire_slot and park on _idle_slots.get().
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not waiter_task.done()
+
+        t0 = time.monotonic()
+        await pool.close()
+        with pytest.raises(IsolatedPoolUnavailableError, match="isolated process pool is closed"):
+            await asyncio.wait_for(waiter_task, timeout=5.0)
+        assert (time.monotonic() - t0) < 5.0
+        assert pool.closed is True
+    finally:
+        if waiter_task is not None and not waiter_task.done():
+            waiter_task.cancel()
+            with contextlib.suppress(BaseException):
+                await waiter_task
+        if not holder_task.done():
+            holder_task.cancel()
+        with contextlib.suppress(BaseException):
+            await holder_task
+        await pool.close()
+
+
+async def test_recycle_spawn_failure_logs_warning_and_recovers_with_healthy_replacement() -> None:
+    """A one-shot replacement spawn failure during ``max_tasks_per_child=1``
+    recycling emits ``isolated-worker-recycle-respawn-failed`` and hands off to
+    background respawn, which restores a healthy replacement PID for later work."""
+    async with _open_pool(
+        [compute_isolated],
+        TASKQ_MAX_CONCURRENCY="1",
+        TASKQ_ISOLATE_POOL_SIZE="1",
+        TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="1",
+    ) as pool:
+        pid1 = pool.slot_pids()[0]
+        assert pid1 is not None
+
+        orig_spawn = pool._spawn_slot_locked
+        failed_once = False
+
+        async def _fail_recycle_spawn_once(slot: Any) -> None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("transient replacement spawn failure")
+            await orig_spawn(slot)
+
+        pool._spawn_slot_locked = _fail_recycle_spawn_once  # type: ignore[method-assign]
+        try:
+            with structlog.testing.capture_logs() as logs:
+                res1 = await pool.execute(
+                    actor_name=compute_isolated.name,
+                    job_id=new_job_id(),
+                    attempt=1,
+                    payload_json=ComputeInput(value=10, label="before-recycle").model_dump_json(),
+                    result_max_bytes=pool._settings.result_max_bytes,
+                    result_adapter=compute_isolated.result_adapter,
+                )
+                assert isinstance(res1.typed_result, ComputeOutput)
+                assert res1.typed_result.pid == pid1
+
+                await wait_for_condition(
+                    lambda: (
+                        pool.slot_pids()[0] is not None
+                        and pool.slot_pids()[0] != pid1
+                        and pool.slot_state_counts()["idle"] == 1
+                    ),
+                    timeout=10.0,
+                    description="background respawn to recover slot after recycle spawn failure",
+                )
+        finally:
+            pool._spawn_slot_locked = orig_spawn  # type: ignore[method-assign]
+
+        recycle_failures = [
+            e for e in logs if e.get("event") == "isolated-worker-recycle-respawn-failed"
+        ]
+        assert len(recycle_failures) == 1
+        assert recycle_failures[0]["slot_id"] == 0
+        assert recycle_failures[0]["reason"] == "max_tasks"
+        assert recycle_failures[0]["error_class"] == "RuntimeError"
+        assert "transient replacement spawn failure" in str(recycle_failures[0]["error_message"])
+
+        pid2 = pool.slot_pids()[0]
+        assert pid2 is not None and pid2 != pid1
+        assert _pid_is_gone(pid1)
+
+        res2 = await pool.execute(
+            actor_name=compute_isolated.name,
+            job_id=new_job_id(),
+            attempt=1,
+            payload_json=ComputeInput(value=15, label="after-recovery").model_dump_json(),
+            result_max_bytes=pool._settings.result_max_bytes,
+            result_adapter=compute_isolated.result_adapter,
+        )
+        assert isinstance(res2.typed_result, ComputeOutput)
+        assert res2.typed_result.result == 30
+        assert res2.typed_result.pid == pid2

@@ -3207,7 +3207,9 @@ def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(
 # ── Process-isolated sync-actor settings & cgroup CPU count ──────────
 
 
-def test_settings_isolate_defaults_and_validation() -> None:
+def test_settings_isolate_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import taskq.settings as settings_mod
+
     s = _load()
     assert s.isolate_pool_size is None
     assert 1 <= s.resolved_isolate_pool_size <= s.max_concurrency
@@ -3215,6 +3217,12 @@ def test_settings_isolate_defaults_and_validation() -> None:
     assert s.isolate_max_memory_mb is None
     assert s.isolate_startup_timeout == 30.0
     assert s.isolate_kill_grace == 2.0
+
+    # Verify resolved_isolate_pool_size delegates to _available_cpu_count() and
+    # clamps to max_concurrency when isolate_pool_size is unset.
+    monkeypatch.setattr(settings_mod, "_available_cpu_count", lambda: 3)
+    assert _load(TASKQ_MAX_CONCURRENCY="8").resolved_isolate_pool_size == 3
+    assert _load(TASKQ_MAX_CONCURRENCY="2").resolved_isolate_pool_size == 2
 
     # Explicit empty string disables task-count recycling while unset keeps 1000.
     disabled_recycle = _load(TASKQ_ISOLATE_MAX_TASKS_PER_CHILD="")

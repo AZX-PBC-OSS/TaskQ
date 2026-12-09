@@ -2897,15 +2897,12 @@ async def di_consumer_loop(
             # pick it up. The short delay keeps this worker from re-claiming
             # it in a hot loop.
             #
-            # Contract: an unregistered actor parks the job at the snooze
-            # cadence, budget-free, mark_snoozed's default 'snoozed'
-            # outcome refunds the claim's attempt increment, so a job whose
-            # actor is missing (through no fault of its own) never burns
-            # retry budget while it waits for a worker that can run it;
-            # the stranded-jobs detector surfaces it. This is not an
-            # actor-requested deferral semantically, but the snooze write
-            # is the closest bounded outcome, a delay, a release, and a
-            # released_reason marker in one transition.
+            # Contract: an unregistered actor parks the job budget-free using
+            # ``outcome="released"`` so ``mark_snoozed`` refunds the claim's
+            # attempt increment without incrementing ``snooze_count`` or
+            # ``rate_limit_blocked_count``, recording ``released_reason`` and
+            # the short backoff delay in one bounded transition; the
+            # stranded-jobs detector surfaces it.
             try:
                 release_outcome = await _release_unstarted_claim(
                     backend,
@@ -2915,6 +2912,7 @@ async def di_consumer_loop(
                     event_prefix="dispatch-actor-not-found",
                     snooze_for=timedelta(seconds=10),
                     metadata_update={"released_reason": "actor-not-found"},
+                    outcome="released",
                 )
             finally:
                 # This exit path bypasses the dispatch finally below: drop the
