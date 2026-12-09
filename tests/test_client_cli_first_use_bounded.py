@@ -674,6 +674,22 @@ async def test_taskq_pg_provider_pool_applies_the_configured_keepalive_policy(
     assert socket_mock.setsockopt.called
 
 
+def test_taskq_pg_provider_explicit_schema_ignores_the_ambient_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider's pool-settings load must not re-read a schema that an
+    explicit constructor argument already superseded."""
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "invalid-schema")
+
+    tq = TaskQ(
+        dsn="postgresql://u@h/db",
+        pg_provider=_Provider(),
+        schema="explicit",
+    )
+
+    assert tq.schema == "explicit"
+
+
 async def test_taskq_pg_provider_direct_tls_validates_the_supplied_dsn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

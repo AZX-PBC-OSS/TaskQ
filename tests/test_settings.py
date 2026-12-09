@@ -3189,6 +3189,32 @@ def test_pooled_only_resolution_on_taskq_settings_and_worker_rejection(validate:
     assert "top-secret-pw" not in worker_message
 
 
+@pytest.mark.parametrize("settings_cls", [TaskQSettings, WorkerSettings])
+def test_is_loaded_is_false_on_an_instance_that_never_ran_a_load(
+    settings_cls: type[TaskQSettings],
+) -> None:
+    """A bare instance carries field defaults but no validated topology, so it
+    reports unloaded - the state consumers of a caller-supplied settings object
+    refuse."""
+    assert settings_cls().is_loaded is False
+
+
+@pytest.mark.parametrize("settings_cls", [TaskQSettings, WorkerSettings])
+def test_is_loaded_is_true_after_each_load_path(settings_cls: type[TaskQSettings]) -> None:
+    assert settings_cls.load(read_dotfiles=False, read_environ=False).is_loaded is True
+    assert settings_cls.load_from_dict({}).is_loaded is True
+    assert settings_cls.load_with_overrides({}, field_names=()).is_loaded is True
+
+
+@pytest.mark.parametrize("settings_cls", [TaskQSettings, WorkerSettings])
+def test_is_loaded_stays_true_after_reload(settings_cls: type[TaskQSettings]) -> None:
+    settings = settings_cls.load_from_dict({"TASKQ_PG_DSN": _DSN})
+
+    settings.reload(read_dotfiles=False, read_environ=False)
+
+    assert settings.is_loaded is True
+
+
 def test_is_dsn_configured_distinguishes_explicit_localhost_from_unset_and_provider_only() -> None:
     """Explicit localhost counts as configured; default, empty, unloaded, and
     provider-only do not."""

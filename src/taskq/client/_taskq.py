@@ -14,8 +14,9 @@ Two lifecycle patterns are supported:
 
 **Explicit open/close** (FastAPI lifespan, long-lived processes)::
 
+    # TASKQ_PG_DSN (or a role-specific DSN) is explicitly configured.
     settings = TaskQSettings.load()
-    tq = TaskQ(dsn=str(settings.resolved_pg_dsn_pooled))
+    tq = TaskQ(settings=settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -32,11 +33,16 @@ Passing an existing pool (e.g. shared with the rest of the application)::
 
     async with TaskQ(pool=app.state.pool) as tq:
         await tq.cancel(job_id)
+
+Embedding in a host that must not configure itself through process-global
+environment variables: pass the settings object (or a mapping of client
+field names) to ``settings=``; see :class:`TaskQ` below.
 """
 
 import asyncio
 import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 import contextlib
+import copy
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -44,6 +50,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Mapping,
     Sequence,
 )
 from dataclasses import dataclass
@@ -254,15 +261,36 @@ are the same operator knobs the worker fleet and admin surfaces read."""
 _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
 """The ``TaskQSettings`` Redis client fields folded into the client overlay."""
 
+_CLIENT_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
+    "pg_dsn",
+    "pg_dsn_direct",
+    "pg_dsn_pooled",
+    "schema_name",
+    "redis_url",
+    *_REDIS_SETTINGS_FIELDS,
+    *_ENQUEUE_LOCK_BUDGET_FIELDS,
+    *_POOL_SETTINGS_FIELDS,
+    *_CLIENT_BEHAVIOUR_FIELDS,
+)
+"""The ``TaskQSettings`` field names ``TaskQ(settings={...})`` may carry.
+
+The mapping form configures one client, so it admits exactly the knobs that
+client consumes: the connection source, the schema, the Redis client
+configuration, and the pool/TLS/lock-budget/behaviour fields above. Every
+other ``TaskQSettings`` field (``admin_port``, ``health_token``,
+``reload_interval``, the SSO and worker-only knobs) belongs to a surface this
+constructor does not drive; accepting one would silently ignore it.
+"""
+
 
 def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
     """The operator's env-resolved client knobs, as a ``load_from_dict``
     overlay.
 
-    ``TaskQ.open()`` resolves its settings through ``load_from_dict`` so
-    the constructor's own arguments stay authoritative; that loader reads
-    the dict and nothing else, so the knobs' documented env channel is
-    folded in here. The probe goes through
+    The ``settings is None`` path resolves its settings through
+    ``load_from_dict`` so the constructor's own arguments stay authoritative;
+    that loader reads the dict and nothing else, so the knobs' documented env
+    channel is folded in here. The lookup goes through
     :meth:`TaskQSettings.resolve_cascade_values`: the same layer
     resolution the worker's ``TaskQSettings.load()`` applies (process
     environment, then the ``.env`` cascade, per dotenvmodel's ``override``
@@ -303,6 +331,83 @@ def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
     return TaskQSettings.resolve_cascade_values(env_names)
 
 
+def _ambient_client_settings(
+    *,
+    dsn: str | None,
+    schema: str | None,
+    redis_url: str | None,
+    redis_protocol: "RedisProtocol | None",
+    caller_owned_connections: bool,
+) -> "TaskQSettings":
+    """The client's settings resolved from the ``.env`` cascade and process env.
+
+    One dict load carrying the operator's env-resolved knobs plus the
+    constructor's own arguments (written last, so they stay authoritative).
+    Reads exactly the fields this client consumes, so a malformed unrelated
+    ``TASKQ_*`` variable cannot fail an embedder's construction
+    (see :func:`_settings_env_overlay` and :func:`_resolve_default_schema_name`).
+    """
+    from taskq.settings import CallerOwnedPoolSettings, TaskQSettings
+
+    load_data = _settings_env_overlay(include_redis=redis_url is not None)
+    load_data["TASKQ_SCHEMA_NAME"] = (
+        schema if schema is not None else _resolve_default_schema_name()
+    )
+    if dsn is not None:
+        # The endpoint this client dials, so the load validates the TLS mode
+        # against the DSN that will actually be opened (a bare DSN with
+        # TASKQ_PG_DIRECT_TLS set is refused here, not by a pool builder
+        # deeper in).
+        load_data["TASKQ_PG_DSN"] = dsn
+    if redis_url is not None:
+        load_data["TASKQ_REDIS_URL"] = redis_url
+    if redis_protocol is not None:
+        load_data["TASKQ_REDIS_PROTOCOL"] = str(redis_protocol)
+    if caller_owned_connections:
+        # A caller-owned pool or pool factory: this process dials no
+        # TaskQ-built connection, so the direct-TLS rule has no endpoint to
+        # judge. See CallerOwnedPoolSettings.
+        return CallerOwnedPoolSettings.load_from_dict(load_data)
+    return TaskQSettings.load_from_dict(load_data)
+
+
+def _mapping_client_settings(
+    overrides: Mapping[str, str | None],
+    *,
+    dsn: str | None,
+    caller_owned_connections: bool,
+) -> "TaskQSettings":
+    """The client's settings resolved from a programmatic field-value mapping.
+
+    Scoped to the mapping's own keys (plus an explicit ``dsn=`` when given):
+    the caller stated every value this client gets, so no ambient ``TASKQ_*``
+    variable is consulted and an unrelated malformed one cannot fail
+    construction. A key naming a
+    ``TaskQSettings`` field this constructor does not read is refused here
+    rather than silently ignored; a key naming no field at all is refused by
+    :meth:`TaskQSettings.load_with_overrides`, which owns that message.
+    """
+    from taskq.settings import CallerOwnedPoolSettings, TaskQSettings
+
+    known_fields = TaskQSettings.get_fields()
+    unsupported = sorted(
+        name for name in overrides if name in known_fields and name not in _CLIENT_SETTINGS_FIELDS
+    )
+    if unsupported:
+        raise ValueError(
+            "TaskQ 'settings' accepts only the settings a client reads; unsupported "
+            f"field(s): {', '.join(unsupported)}"
+        )
+    model = CallerOwnedPoolSettings if caller_owned_connections else TaskQSettings
+    load_overrides = dict(overrides)
+    if dsn is not None:
+        # Validate the endpoint that will actually be dialled. The explicit
+        # source replaces every mapping DSN, including during post_load's TLS
+        # check; a split endpoint that is never used cannot reject it.
+        load_overrides.update(pg_dsn=dsn, pg_dsn_direct=None, pg_dsn_pooled=None)
+    return model.load_with_overrides(load_overrides, field_names=())
+
+
 def _resolve_default_schema_name() -> str:
     """``TASKQ_SCHEMA_NAME`` through the worker's own cascade, validated
     alone.
@@ -331,6 +436,187 @@ def _resolve_default_schema_name() -> str:
     if raw is None:
         return str(field_info.default)
     return TaskQSettings.load_from_dict({env_name: raw}).schema_name
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ResolvedClientSettings:
+    """One client's effective settings, dial target, and Redis configuration."""
+
+    settings: "TaskQSettings"
+    dsn: str | None
+    redis_url: str | None
+    redis_protocol: "RedisProtocol | None"
+
+
+def _resolve_client_settings(
+    settings: "TaskQSettings | Mapping[str, str | None] | None",
+    *,
+    dsn: str | None,
+    schema: str | None,
+    redis_url: str | None,
+    redis_protocol: "RedisProtocol | None",
+    redis_client: Any | None,
+    caller_owned_connections: bool,
+) -> _ResolvedClientSettings:
+    """The one place a client's effective settings are derived.
+
+    Called by :meth:`TaskQ.__init__` (both the ``pg_provider`` sugar and the
+    pre-``open`` resolution of caller-supplied settings), by
+    :meth:`TaskQ.open` for the ``settings is None`` path, and by nothing else,
+    so the precedence rules below have one implementation instead of the two
+    (``__init__`` vs ``open``) env derivations they replace.
+
+    *settings* is the caller's accepted form:
+
+    - ``None``: the ``.env`` cascade and process environment, resolved at the
+      historical point (construction for the provider sugar, ``open``
+      otherwise).
+    - a loaded :class:`TaskQSettings` (including :class:`WorkerSettings`):
+      deep-copied into a detached snapshot at construction. Deep copying
+      keeps the runtime subclass, which ``JobsClient`` needs for
+      ``queues_strict`` and ``queues``, and costs zero ``os.environ`` or
+      dotfile reads - the snapshot's values were validated when the caller
+      loaded it. The copy also means the caller's instance is never mutated
+      and later mutation or ``reload()`` on it cannot move this client.
+    - a ``Mapping`` of field names to raw values: resolved through
+      ``load_with_overrides`` scoped to those keys.
+
+    Raises :class:`ValueError` for an unloaded settings instance or an
+    unsupported mapping key, and :class:`TypeError` for any other type.
+
+    *redis_client* only matters for a supplied base: a ``settings=None`` load
+    has no settings Redis configuration to suppress (``redis_url`` and
+    ``redis_client`` are mutually exclusive).
+    """
+    from taskq.settings import TaskQSettings
+
+    if settings is None:
+        base = _ambient_client_settings(
+            dsn=dsn,
+            schema=schema,
+            redis_url=redis_url,
+            redis_protocol=redis_protocol,
+            caller_owned_connections=caller_owned_connections,
+        )
+        resolved = _ResolvedClientSettings(
+            settings=base, dsn=dsn, redis_url=redis_url, redis_protocol=redis_protocol
+        )
+    else:
+        if isinstance(settings, TaskQSettings):
+            if not settings.is_loaded:
+                raise ValueError(
+                    f"TaskQ 'settings' must be a loaded {type(settings).__name__}, but this "
+                    "instance never ran a load. Build it with "
+                    f"{type(settings).__name__}.load(), .load_from_dict({{...}}), or "
+                    ".load_with_overrides({...}) before passing it to TaskQ."
+                )
+            base = copy.deepcopy(settings)
+        elif isinstance(settings, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the annotation is caller guidance, not a runtime gate; a non-mapping object must raise the TypeError below rather than an AttributeError from the resolver.
+            base = _mapping_client_settings(
+                settings,
+                dsn=dsn,
+                caller_owned_connections=caller_owned_connections,
+            )
+        else:
+            raise TypeError(
+                "TaskQ 'settings' must be a loaded TaskQSettings (including WorkerSettings), "
+                "a mapping of client settings field names to values, or None; got "
+                f"{type(settings).__name__}"
+            )
+        resolved = _client_settings_with_overrides(
+            base,
+            dsn=dsn,
+            schema=schema,
+            redis_url=redis_url,
+            redis_protocol=redis_protocol,
+            redis_client=redis_client,
+            caller_owned_connections=caller_owned_connections,
+        )
+
+    return resolved
+
+
+def _client_settings_with_overrides(
+    base: "TaskQSettings",
+    *,
+    dsn: str | None,
+    schema: str | None,
+    redis_url: str | None,
+    redis_protocol: "RedisProtocol | None",
+    redis_client: Any | None,
+    caller_owned_connections: bool,
+) -> _ResolvedClientSettings:
+    """Apply one client's explicit arguments over a caller-supplied settings base.
+
+    The precedence is the documented one: an explicit connection source wins
+    over the settings' own DSN, an explicit ``schema`` wins over
+    ``schema_name``, a caller-owned ``redis_client`` suppresses the settings'
+    Redis configuration, and explicit ``redis_url`` / ``redis_protocol`` win
+    over theirs. The base is the snapshot this client owns, so writing the
+    effective values onto it keeps one settings object as the single source
+    of truth for everything downstream (the pool builders, ``JobsClient``,
+    and the Redis client).
+    """
+    from taskq.settings import TaskQSettings
+
+    explicit_values = {
+        field_name: value
+        for field_name, value in (
+            ("pg_dsn", dsn),
+            ("schema_name", schema),
+            ("redis_url", redis_url),
+        )
+        if value is not None
+    }
+    validated_explicit = (
+        TaskQSettings.load_with_overrides(explicit_values, field_names=())
+        if explicit_values
+        else None
+    )
+
+    effective_dsn = dsn
+    if validated_explicit is not None and dsn is not None:
+        effective_dsn = str(validated_explicit.pg_dsn)
+    if effective_dsn is None and not caller_owned_connections:
+        if not base.is_dsn_configured():
+            raise ValueError(
+                "TaskQ 'settings' declares no Postgres DSN and no 'dsn', 'pool' or "
+                "'pool_factory' was given. Set pg_dsn, pg_dsn_direct or pg_dsn_pooled on "
+                "the settings, or pass a DSN to TaskQ."
+            )
+        effective_dsn = str(base.resolved_pg_dsn_pooled)
+    if effective_dsn is not None and not caller_owned_connections:
+        # The endpoint this client will actually dial (an explicit 'dsn', or
+        # the endpoint the settings resolve), never the one the settings were
+        # originally written for: the TLS mode has to agree with it.
+        direct_tls_kwargs(base.pg_direct_tls, dsn=effective_dsn)
+
+    if schema is not None:
+        assert validated_explicit is not None  # schema is in explicit_values above.
+        base.schema_name = validated_explicit.schema_name
+
+    if redis_client is not None:
+        # A caller-owned Redis client is the whole Redis configuration; the
+        # settings' URL/protocol must not also build one.
+        base.redis_url = None
+        base.redis_protocol = None
+        effective_redis_url: str | None = None
+        effective_redis_protocol: RedisProtocol | None = None
+    else:
+        if redis_url is not None:
+            assert validated_explicit is not None  # redis_url is in explicit_values above.
+            base.redis_url = validated_explicit.redis_url
+        if redis_protocol is not None:
+            base.redis_protocol = redis_protocol
+        effective_redis_url = str(base.redis_url) if base.redis_url is not None else None
+        effective_redis_protocol = base.redis_protocol
+
+    return _ResolvedClientSettings(
+        settings=base,
+        dsn=effective_dsn,
+        redis_url=effective_redis_url,
+        redis_protocol=effective_redis_protocol,
+    )
 
 
 def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
@@ -514,13 +800,15 @@ class TaskQ:
         init_size=min_pool_size, max_size=max_pool_size,
         direct_tls=<TASKQ_PG_DIRECT_TLS>)`` - it is exactly that call and
         nothing more, so the two paths share one mechanism.
-        Requires ``dsn``; use ``pool_factory`` directly when you need the
-        factory's other hooks (``init``, ``server_settings``,
+        Requires an endpoint: the explicit ``dsn`` or the DSN a supplied
+        ``settings`` object resolves. Use ``pool_factory`` directly when you
+        need the factory's other hooks (``init``, ``server_settings``,
         ``command_timeout``).
     schema:
         TaskQ schema name. When omitted, resolved the way the worker and
-        CLI resolve it, ``TASKQ_SCHEMA_NAME`` from the process environment
-        or the ``.env`` cascade, with ``"taskq"`` as the final default, so
+        CLI resolve it - a supplied ``settings`` object's ``schema_name``
+        first, otherwise ``TASKQ_SCHEMA_NAME`` from the process environment
+        or the ``.env`` cascade, with ``"taskq"`` as the final default - so
         a client constructed with no opinion lands in the schema its worker
         fleet is listening on. An explicit value always wins.
     min_pool_size:
@@ -537,16 +825,20 @@ class TaskQ:
     redis_url:
         Redis URL string. Mutually exclusive with ``redis_client``.
         The library creates and owns the Redis client; ``close()`` will
-        close it.
+        close it. When omitted, a supplied ``settings`` object's
+        ``redis_url`` applies.
     redis_client:
         An already-open ``redis.asyncio.Redis`` client. The caller retains
         ownership; ``close()`` will not close it. Mutually exclusive with
-        ``redis_url``.
+        ``redis_url``, and it suppresses any Redis configuration on a
+        supplied ``settings`` object.
     redis_protocol:
         Optional Redis RESP wire protocol version (``2`` for RESP2, ``3`` for
         RESP3) applied to the TaskQ-built Redis client. Overrides
-        ``TASKQ_REDIS_PROTOCOL`` from the environment when set. Requires
-        ``redis_url`` and is mutually exclusive with ``redis_client``.
+        ``TASKQ_REDIS_PROTOCOL`` and a supplied ``settings`` object's
+        ``redis_protocol`` when set. Requires a TaskQ-built Redis client (an
+        explicit ``redis_url`` or the settings') and is mutually exclusive
+        with ``redis_client``.
     pg_conn_factory:
         A zero-arg async factory returning an ``asyncpg.Connection`` for the
         LISTEN/NOTIFY transport used by :meth:`watch_reclaims`. Mutually
@@ -592,6 +884,27 @@ class TaskQ:
         not reader preference, so a client that widens it alone only
         silences the gap detection on itself.
         ``None`` (the default) uses the shipped constant.
+    settings:
+        The client's configuration as a loaded
+        :class:`~taskq.settings.TaskQSettings` (a
+        :class:`~taskq.settings.WorkerSettings` keeps its ``queues`` and
+        ``queues_strict`` semantics) or a mapping of client settings field
+        names to values, for embedders that must not configure themselves
+        through process-global environment variables. Omit it (the default)
+        to keep the environment/``.env`` cascade the client has always read.
+        A supplied object is snapshotted and validated once at construction -
+        an unloaded instance, an unknown field, or a field this constructor
+        does not read (``admin_port``) fails here - and every later
+        :meth:`open`, retry, and reopen reuses that snapshot without reading
+        the environment or ``.env`` files again. The caller's instance is
+        never mutated. It supplies the connection source (its explicitly
+        configured, resolved pooled DSN stands in for ``dsn`` when no explicit
+        source is given; otherwise construction refuses the localhost model
+        default), the default ``schema``, and the Redis configuration; each explicit
+        argument wins over its settings counterpart, an explicit
+        ``redis_client`` suppresses the settings' Redis configuration, and
+        ``settings.reload_interval`` is deliberately not honoured here
+        (pass ``reload_interval=``).
     """
 
     def __init__(
@@ -612,38 +925,97 @@ class TaskQ:
         poll_timeout: float = 30.0,
         reclaim_event_visibility_delay: timedelta | None = None,
         reload_interval: float | None = None,
+        settings: "TaskQSettings | Mapping[str, str | None] | None" = None,
     ) -> None:
+        if pg_provider is not None and pool_factory is not None:
+            raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
+        if pg_conn_factory is not None and listen_conn is not None:
+            raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
+        if redis_url is not None and redis_client is not None:
+            raise ValueError("TaskQ accepts 'redis_url' or 'redis_client', not both")
+        if redis_url is not None and not redis_url.strip():
+            # Why: dotenvmodel coerces "" to None for the optional field, so
+            # the os.getenv(..., "") anti-pattern would pass the is-not-None
+            # guard and silently disable Redis instead of failing at startup.
+            raise ValueError("TaskQ 'redis_url' must be a non-empty URL or None")
+        validated_redis_protocol = validate_redis_protocol(redis_protocol)
+        if validated_redis_protocol is not None and redis_client is not None:
+            raise ValueError(
+                "TaskQ 'redis_protocol' cannot be used with caller-owned 'redis_client'"
+            )
+
         # True when every connection the client will use came from a pool
         # TaskQ built itself, so its per-query bound is known here. A
         # caller-supplied pool or factory is caller-owned, its timeouts
         # are its choice, the same doctrine the worker applies.
         self._pool_bound_is_ours = pool is None and pool_factory is None
-        settings_dsn = dsn
+        caller_owned_connections = not self._pool_bound_is_ours
+
+        # ONE resolution path for every accepted ``settings`` form and for the
+        # env/.env cascade, shared with ``open()``. A supplied settings object
+        # is snapshotted here (detached, zero env/dotfile reads), so every
+        # later ``open()``, retry, and reopen reuses the same frozen values;
+        # ``settings=None`` keeps its historical lazy resolution.
+        resolved: _ResolvedClientSettings | None = None
+        if settings is not None:
+            resolved = _resolve_client_settings(
+                settings,
+                dsn=dsn,
+                schema=schema,
+                redis_url=redis_url,
+                redis_protocol=validated_redis_protocol,
+                redis_client=redis_client,
+                caller_owned_connections=caller_owned_connections,
+            )
+        self._settings_snapshot: TaskQSettings | None = (
+            None if resolved is None else resolved.settings
+        )
+        effective_dsn = dsn if resolved is None else resolved.dsn
+        # The explicit wire protocol needs a TaskQ-built Redis client to
+        # configure: the explicit URL, or the one the supplied settings carry.
+        effective_redis_url = redis_url if resolved is None else resolved.redis_url
+        if validated_redis_protocol is not None and effective_redis_url is None:
+            raise ValueError(
+                "TaskQ 'redis_protocol' requires 'redis_url': there is no TaskQ-built "
+                "Redis client to configure"
+            )
+        # The endpoint whose TLS mode settings must validate even after the
+        # provider sugar replaces the dialled DSN with its factory.
+        self._settings_dsn = effective_dsn
+
         if pg_provider is not None:
-            if dsn is None:
+            if effective_dsn is None:
                 raise ValueError(
                     "TaskQ 'pg_provider' requires 'dsn', the provider issues a credential, "
                     "not a host. Pass 'pool_factory' instead when there is no DSN."
                 )
-            if pool_factory is not None:
-                raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
             # Why here and not in open(): the factory is the single mechanism
             # (taskq.auth.make_pg_pool_factory, the same builder
             # build_worker_connections uses); pg_provider is sugar that
             # collapses into it, so everything downstream sees one code path.
             from taskq.auth import ReloadSchedule, make_pg_pool_factory
-            from taskq.settings import TaskQSettings
 
-            # One overlay load for every knob this factory needs: the TLS
+            # One settings object for every knob this factory needs: the TLS
             # mode, the statement cache the client pool inherits (the same
             # resolver the DSN pool below uses, so TASKQ_PG_IS_POOLED zeroes
-            # it on the provider path too) and the lifecycle bounds.
-            overlay = _settings_env_overlay()
-            overlay["TASKQ_PG_DSN"] = dsn
-            overlay_settings = TaskQSettings.load_from_dict(overlay)
+            # it on the provider path too) and the lifecycle bounds. A
+            # caller-supplied snapshot is that object; otherwise the same env
+            # resolution open() runs reads them.
+            if self._settings_snapshot is not None:
+                overlay_settings = self._settings_snapshot
+            else:
+                overlay_settings = _resolve_client_settings(
+                    None,
+                    dsn=effective_dsn,
+                    schema=schema,
+                    redis_url=None,
+                    redis_protocol=None,
+                    redis_client=None,
+                    caller_owned_connections=False,
+                ).settings
             stmt_kwargs = statement_cache_kwargs(overlay_settings)
             pool_factory = make_pg_pool_factory(
-                dsn,
+                effective_dsn,
                 pg_provider,
                 init_size=min_pool_size,
                 max_size=max_pool_size,
@@ -652,13 +1024,12 @@ class TaskQ:
                 pool_min_size=resolve_pool_min_size(
                     overlay_settings.pool_min_size, provider_backed=True
                 ),
-                # Same env channel open() reads: the factory is built here,
-                # before any settings instance exists, and both sides must
-                # agree on the TLS mode.
+                # Same settings the pool below is built from: the factory and
+                # the client must agree on the TLS mode.
                 direct_tls=overlay_settings.pg_direct_tls,
                 # Derived from the operator's lock budgets, not the bare
-                # floor: the budgets are env-configured, so the derivation
-                # reads the same values open()'s settings load will see.
+                # floor: the derivation reads the same values open()'s pools
+                # will see.
                 command_timeout=_client_pool_command_timeout_secs(overlay_settings),
                 statement_cache_size=stmt_kwargs["statement_cache_size"],
                 max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
@@ -672,46 +1043,29 @@ class TaskQ:
                 ),
                 reload_schedule=ReloadSchedule(configured=reload_interval),
             )
-            dsn = None
+            effective_dsn = None
 
         sources = [
             name
-            for name, v in (("dsn", dsn), ("pool", pool), ("pool_factory", pool_factory))
+            for name, v in (
+                ("dsn", effective_dsn),
+                ("pool", pool),
+                ("pool_factory", pool_factory),
+            )
             if v is not None
         ]
         if not sources:
             raise ValueError("TaskQ requires one of 'dsn', 'pool' or 'pool_factory'")
         if len(sources) > 1:
             raise ValueError(f"TaskQ accepts one of {sources!r}, not both")
-        if redis_url is not None and redis_client is not None:
-            raise ValueError("TaskQ accepts 'redis_url' or 'redis_client', not both")
-        if redis_url is not None and not redis_url.strip():
-            # Why: dotenvmodel coerces "" to None for the optional field, so
-            # the os.getenv(..., "") anti-pattern would pass the is-not-None
-            # guard and silently disable Redis instead of failing at startup.
-            raise ValueError("TaskQ 'redis_url' must be a non-empty URL or None")
-        validated_redis_protocol = validate_redis_protocol(redis_protocol)
-        if validated_redis_protocol is not None and redis_client is not None:
-            raise ValueError(
-                "TaskQ 'redis_protocol' cannot be used with caller-owned 'redis_client'"
-            )
-        if validated_redis_protocol is not None and redis_url is None:
-            raise ValueError(
-                "TaskQ 'redis_protocol' requires 'redis_url': there is no TaskQ-built "
-                "Redis client to configure"
-            )
-        if pg_conn_factory is not None and listen_conn is not None:
-            raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
 
-        self._dsn = dsn
-        # The endpoint whose TLS mode settings must validate even after the
-        # provider sugar replaces dsn with its factory.
-        self._settings_dsn = settings_dsn
+        self._dsn = effective_dsn
         self._pool: "asyncpg.Pool | None" = pool  # noqa: UP037  # Why: asyncpg imported under TYPE_CHECKING; quotes required for runtime resolution.
         # Schema resolution keeps one source of truth with the worker and
-        # CLI (the ``ui_serve`` idiom): an explicit argument wins, otherwise
-        # the shared configuration cascade decides: process environment,
-        # then the .env cascade, then the model default, the same layers
+        # CLI (the ``ui_serve`` idiom): an explicit argument wins, a supplied
+        # settings object's ``schema_name`` comes next, otherwise the shared
+        # configuration cascade decides: process environment, then the .env
+        # cascade, then the model default, the same layers
         # WorkerSettings.load() reads (see _resolve_default_schema_name:
         # the value is validated alone, so an unrelated malformed TASKQ_*
         # var cannot break an embedder's constructor). Hardcoding
@@ -719,9 +1073,12 @@ class TaskQ:
         # the worker fleet but not by the client is a silent job-loss
         # vector (the enqueue succeeds into a schema no worker reads;
         # wait() reports only a bare timeout).
-        if schema is None:
-            schema = _resolve_default_schema_name()
-        self._schema = schema
+        if resolved is not None:
+            self._schema = resolved.settings.schema_name
+        elif schema is None:
+            self._schema = _resolve_default_schema_name()
+        else:
+            self._schema = schema
         self._min_pool_size = min_pool_size
         self._max_pool_size = max_pool_size
         # Resolved at open() from the same settings load that sizes the
@@ -740,8 +1097,10 @@ class TaskQ:
         # with the same budget the open applied. None for a caller-owned
         # pool, whose timeout is its owner's choice.
         self._pool_command_timeout: float | None = None
-        self._redis_url = redis_url
-        self._redis_protocol = validated_redis_protocol
+        self._redis_url = effective_redis_url
+        self._redis_protocol: RedisProtocol | None = (
+            validated_redis_protocol if resolved is None else resolved.redis_protocol
+        )
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
@@ -830,44 +1189,28 @@ class TaskQ:
 
         from taskq.backend.clock import SystemClock
         from taskq.backend.postgres import PostgresBackend
-        from taskq.settings import TaskQSettings
 
-        # Route the Redis URL through load_from_dict so it is coerced and
-        # validated by the field's declared RedisDsn type (TypeCoercionError
-        # on an invalid scheme) instead of being stored as a raw str. Loaded
-        # before pool creation so the DSN-built pool resolves its
-        # statement-cache kwargs through the same settings instance the
-        # client hands the backend, one settings flow, not two (and
-        # validation failure now fails fast, before a pool is opened). The
-        # lock-budget overlay folds the operator's TASKQ_*_LOCK_TIMEOUT_MS
-        # values, resolved through the same env/.env cascade the worker's
-        # load() reads (see _settings_env_overlay), into the dict load:
-        # that loader reads only the dict, and the constructor's own
-        # arguments stay authoritative (they are written last).
-        load_data: dict[str, str] = _settings_env_overlay(include_redis=self._redis_url is not None)
-        load_data["TASKQ_SCHEMA_NAME"] = self._schema
-        if self._settings_dsn is not None:
-            # The endpoint this client dials, so the load validates the TLS
-            # mode against the DSN that will actually be opened (a bare DSN
-            # with TASKQ_PG_DIRECT_TLS set is refused here, not by a pool
-            # builder deeper in).
-            load_data["TASKQ_PG_DSN"] = self._settings_dsn
-        if self._redis_url is not None:
-            load_data["TASKQ_REDIS_URL"] = self._redis_url
-        if self._redis_protocol is not None:
-            load_data["TASKQ_REDIS_PROTOCOL"] = str(self._redis_protocol)
-        if self._settings_dsn is None:
-            # A caller-owned pool or pool factory: this process dials no
-            # TaskQ-built connection, so the direct-TLS rule has no endpoint
-            # to judge. See CallerOwnedPoolSettings.
-            from taskq.settings import CallerOwnedPoolSettings
-
-            settings = CallerOwnedPoolSettings.load_from_dict(load_data)
+        # The settings this client operates on. A caller-supplied settings
+        # object was validated and snapshotted at construction, so this is a
+        # zero-read lookup and an open/retry/reopen cycle cannot observe an
+        # environment that moved underneath it. With no supplied settings the
+        # env/.env cascade is resolved here, the historical layer timing, by
+        # the same helper the constructor uses.
+        if self._settings_snapshot is not None:
+            settings = self._settings_snapshot
         else:
-            settings = TaskQSettings.load_from_dict(load_data)
-        # The TLS mode this open resolved from the environment: the pool
-        # below and the LISTEN connection watch_reclaims opens must ride it
-        # identically, never a split negotiation.
+            settings = _resolve_client_settings(
+                None,
+                dsn=self._settings_dsn,
+                schema=self._schema,
+                redis_url=self._redis_url,
+                redis_protocol=self._redis_protocol,
+                redis_client=self._redis_client,
+                caller_owned_connections=not self._pool_bound_is_ours,
+            ).settings
+        # The TLS mode the settings resolved: the pool below and the LISTEN
+        # connection watch_reclaims opens must ride it identically, never a
+        # split negotiation.
         self._pg_direct_tls = settings.pg_direct_tls
         self._pg_tcp_keepalive = settings.pg_tcp_keepalive
         self._pg_connect_timeout = settings.pg_connect_timeout
