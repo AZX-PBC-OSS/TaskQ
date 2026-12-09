@@ -218,6 +218,313 @@ async def test_guard_passes_when_pre_applied_earlier_in_same_run(
     assert conn.executed.count("SELECT 1;") == 5
 
 
+# ── target scoping: already-applied, phase-mismatched, and paired versions ──
+
+_LEDGER_UPGRADE_MARKER = "ADD COLUMN IF NOT EXISTS use_transaction"
+
+
+def _phase_split_migrations() -> list[Migration]:
+    """A pre-only version and a post-only version, so a target can name a
+    phase the run is not scoped to."""
+    return [
+        _make_migration("01.00.00_01", "pre"),
+        _make_migration("01.00.01_01", "post"),
+        _make_migration("01.00.02_01", "pre"),
+    ]
+
+
+class _DriftedLedgerConn(_FakeMigrateConn):
+    """_FakeMigrateConn whose recorded checksums all differ from the files,
+    so every applied migration is a checksum drift."""
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+        rows = await super().fetch(sql, *args)
+        return [{**row, "checksum": "0" * 64} for row in rows]
+
+
+async def test_already_applied_target_applies_nothing_and_skips_ledger_upgrade(
+    monkeypatch: Any,
+) -> None:
+    """Re-running a bounded rollout whose target is already recorded must be
+    a no-op: no later migration applies and the ledger's own upgrade DDL does
+    not run over an empty apply."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.03_01:pre", "01.00.03_01:post"})
+
+    applied = await migrate_mod.apply_pending(conn, schema="taskq", target="01.00.03_01")  # type: ignore[arg-type]
+
+    assert applied == [], "an already-applied target must not cross into later pending migrations"
+    assert "SELECT 1;" not in conn.executed
+    assert _LEDGER_UPGRADE_MARKER not in " ".join(conn.executed)
+
+
+async def test_already_applied_target_backfills_only_the_earlier_gap(monkeypatch: Any) -> None:
+    """An already-applied target still applies an earlier pending migration,
+    and never a migration ordered after the target."""
+    _patch_discover(
+        monkeypatch,
+        [
+            _make_migration("01.00.00_01", "pre"),
+            _make_migration("01.00.01_01", "pre"),
+            _make_migration("01.00.02_01", "pre"),
+            _make_migration("01.00.03_01", "pre"),
+        ],
+    )
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.02_01:pre"})
+
+    applied = await migrate_mod.apply_pending(conn, schema="taskq", target="01.00.02_01")  # type: ignore[arg-type]
+
+    assert [m.key for m in applied] == ["01.00.01_01:pre"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "target", "actual_phase"),
+    [
+        pytest.param("pre", "01.00.01_01", "post", id="pre-run-post-only-target"),
+        pytest.param("post", "01.00.02_01", "pre", id="post-run-pre-only-target"),
+    ],
+)
+async def test_phase_mismatched_target_is_refused_loudly(
+    monkeypatch: Any, phase: migrate_mod.Phase, target: str, actual_phase: str
+) -> None:
+    """A target that exists only in another phase must refuse before any DDL
+    instead of silently applying every pending migration in the requested
+    phase."""
+    _patch_discover(monkeypatch, _phase_split_migrations())
+    conn = _FakeMigrateConn(applied=set())
+
+    with pytest.raises(ValueError, match=f"has no {phase}-phase migration") as excinfo:
+        await migrate_mod.apply_pending(  # type: ignore[arg-type]
+            conn, schema="taskq", phase=phase, target=target
+        )
+
+    message = str(excinfo.value)
+    assert target in message
+    assert f"exists only in the {actual_phase} phase" in message
+    assert "taskq migrate status" in message
+    ctx = get_failure_context(excinfo.value)
+    assert ctx is not None
+    assert ctx.is_guard_error is True
+    assert ctx.pre_execution_refusal is True
+    assert ctx.guard_action is not None and f"--phase {actual_phase}" in ctx.guard_action
+    assert conn.executed == [], "a refused run must execute no statement, DDL or otherwise"
+
+
+async def test_unknown_target_report_blames_no_migration_and_never_suggests_restart(
+    monkeypatch: Any,
+) -> None:
+    """An unknown target names no migration, so the diagnosis must not fall
+    back to the first unrecorded file, and both report variants must stay on
+    corrective guidance rather than claiming a restart self-heals."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre"})
+
+    with pytest.raises(ValueError, match="unknown migration target") as excinfo:
+        await migrate_mod.apply_pending(conn, schema="taskq", target="99.99.99_01")  # type: ignore[arg-type]
+
+    d = await migrate_mod.diagnose_apply_failure(conn, "taskq", excinfo.value)  # type: ignore[arg-type]
+
+    assert d.failed_filename is None, "an unknown target names no migration"
+    assert d.pre_execution_refusal is True
+    assert d.guard_rejected is True
+    expected_lines = [
+        f"migration run refused: {d.headline}",
+        "Nothing was executed: the migration run was refused before any statement ran.",
+        "Action: run `taskq migrate status` to list the bundled versions and pass "
+        "one of them as `--target`.",
+    ]
+    assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
+    assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
+
+
+async def test_checksum_drift_report_blames_no_migration_and_never_suggests_restart(
+    monkeypatch: Any,
+) -> None:
+    """Checksum drift refuses the run before any migration executes: diagnosis
+    must not blame the first pending file, and both CLI and startup reports
+    must give drift-specific restore/override guidance rather than claiming
+    rollback or recommending a restart."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    with pytest.raises(migrate_mod.ChecksumDriftError) as excinfo:
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    d = await migrate_mod.diagnose_apply_failure(conn, "taskq", excinfo.value)  # type: ignore[arg-type]
+
+    assert d.failed_filename is None, "checksum drift must not blame an unapplied pending file"
+    assert d.pre_execution_refusal is True
+    assert d.guard_rejected is True
+    expected_lines = [
+        f"migration run refused: {d.headline}",
+        "Nothing was executed: the migration run was refused before any statement ran.",
+        "Action: restore the drifted migration file(s) to what actually ran, "
+        "or verify the database schema matches and re-run with "
+        "`--allow-checksum-drift`.",
+    ]
+    cli_lines = migrate_mod.render_apply_failure_lines(d, startup=False)
+    startup_lines = migrate_mod.render_apply_failure_lines(d, startup=True)
+    assert cli_lines == expected_lines
+    assert startup_lines == expected_lines
+    assert "01.00.03_01_pre_fabricated.sql" not in "\n".join(startup_lines)
+    assert "rolled back" not in "\n".join(startup_lines)
+    assert "restart is safe" not in "\n".join(startup_lines)
+
+
+async def test_unknown_target_refusal_precedes_checksum_drift_refusal(monkeypatch: Any) -> None:
+    """An invalid invocation outranks a drifted ledger: the target is refused
+    before checksum drift is even considered."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    # Control: without a target the same ledger really does refuse on drift.
+    with pytest.raises(migrate_mod.ChecksumDriftError):
+        await migrate_mod.apply_pending(conn, schema="taskq")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="unknown migration target"):
+        await migrate_mod.apply_pending(conn, schema="taskq", target="99.99.99_01")  # type: ignore[arg-type]
+
+
+async def test_valid_target_preserves_checksum_drift_refusal_and_override(
+    monkeypatch: Any,
+) -> None:
+    """Bounding a run never bypasses ledger provenance checks, even when the
+    target is already applied and the bounded apply list is empty."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    applied = {"01.00.00_01:pre"}
+
+    with pytest.raises(migrate_mod.ChecksumDriftError):
+        await migrate_mod.apply_pending(
+            _DriftedLedgerConn(applied=applied),
+            schema="taskq",
+            target="01.00.00_01",  # type: ignore[arg-type]
+        )
+
+    # Provenance covers the entire ledger, including applied migrations beyond
+    # the requested target bound.
+    with pytest.raises(migrate_mod.ChecksumDriftError) as beyond_exc:
+        await migrate_mod.apply_pending(
+            _DriftedLedgerConn(applied={"01.00.03_01:pre"}),
+            schema="taskq",
+            target="01.00.00_01",  # type: ignore[arg-type]
+        )
+    assert [d.key for d in beyond_exc.value.drifts] == ["01.00.03_01:pre"]
+
+    conn = _DriftedLedgerConn(applied=applied)
+    result = await migrate_mod.apply_pending(
+        conn,
+        schema="taskq",
+        target="01.00.00_01",
+        allow_checksum_drift=True,  # type: ignore[arg-type]
+    )
+
+    assert result == []
+    assert "SELECT 1;" not in conn.executed
+    assert _LEDGER_UPGRADE_MARKER not in " ".join(conn.executed)
+
+
+async def test_paired_version_target_includes_both_phases(monkeypatch: Any) -> None:
+    """With no phase filter, a paired-version target includes both its pre and
+    its post file while leaving later versions pending; the rerun is empty."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre"})
+
+    applied = await migrate_mod.apply_pending(conn, schema="taskq", target="01.00.03_01")  # type: ignore[arg-type]
+
+    assert [m.key for m in applied] == ["01.00.03_01:pre", "01.00.03_01:post"]
+    rerun_conn = _FakeMigrateConn(
+        applied={"01.00.00_01:pre", "01.00.03_01:pre", "01.00.03_01:post"}
+    )
+    rerun = await migrate_mod.apply_pending(rerun_conn, schema="taskq", target="01.00.03_01")  # type: ignore[arg-type]
+    assert rerun == []
+
+
+async def test_paired_version_target_under_phase_stops_at_that_phase(monkeypatch: Any) -> None:
+    """--phase pre narrows a paired-version target to its pre file, leaving the
+    post file and later versions pending; the rerun is empty."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre"})
+
+    applied = await migrate_mod.apply_pending(
+        conn,
+        schema="taskq",
+        phase="pre",
+        target="01.00.03_01",  # type: ignore[arg-type]
+    )
+
+    assert [m.key for m in applied] == ["01.00.03_01:pre"]
+    rerun_conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.03_01:pre"})
+    rerun = await migrate_mod.apply_pending(
+        rerun_conn,
+        schema="taskq",
+        phase="pre",
+        target="01.00.03_01",  # type: ignore[arg-type]
+    )
+    assert rerun == []
+
+
+async def test_already_applied_later_post_backfills_an_earlier_post(monkeypatch: Any) -> None:
+    """A bounded rerun backfills an earlier pending post whose pre is applied,
+    without crossing the already-applied later target."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(
+        applied={
+            "01.00.00_01:pre",
+            "01.00.03_01:pre",
+            "02.00.00_01:pre",
+            "02.00.00_01:post",
+        }
+    )
+
+    applied = await migrate_mod.apply_pending(conn, schema="taskq", target="02.00.00_01")  # type: ignore[arg-type]
+
+    assert [m.key for m in applied] == ["01.00.03_01:post"]
+
+
+async def test_already_applied_later_post_still_guards_a_missing_earlier_pre(
+    monkeypatch: Any,
+) -> None:
+    """Target truncation must not become a way to sneak an unguarded post past
+    the guard: with the earlier pre missing and the run scoped to posts, the
+    refusal still fires."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "02.00.00_01:post"})
+
+    with pytest.raises(ValueError, match="cannot be applied before its pre-phase"):
+        await migrate_mod.apply_pending(
+            conn,
+            schema="taskq",
+            phase="post",
+            target="02.00.00_01",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    ("target", "max_steps", "expected_keys"),
+    [
+        pytest.param(
+            "02.00.00_01", 2, ["01.00.00_01:pre", "01.00.03_01:pre"], id="max-steps-first"
+        ),
+        pytest.param("01.00.00_01", 5, ["01.00.00_01:pre"], id="target-first"),
+    ],
+)
+async def test_target_and_max_steps_both_bound_the_run(
+    monkeypatch: Any, target: str, max_steps: int, expected_keys: list[str]
+) -> None:
+    """Both bounds apply: whichever is reached first stops the run."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied=set())
+
+    applied = await migrate_mod.apply_pending(
+        conn,
+        schema="taskq",
+        target=target,
+        max_steps=max_steps,  # type: ignore[arg-type]
+    )
+
+    assert [m.key for m in applied] == expected_keys
+
+
 # ── apply_pending: failure tagging for self-diagnosis ───────────────────
 
 
@@ -326,11 +633,6 @@ async def test_phase_guard_failure_report_names_offending_migration(
     ]
     assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
     assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
-    assert "01.00.00_01_pre_fabricated.sql" not in "\n".join(expected_lines), (
-        "the misattributed first-unapplied file must not appear anywhere in the report"
-    )
-    assert "rolled back" not in "\n".join(expected_lines)
-    assert "restart is safe" not in "\n".join(expected_lines)
 
 
 async def test_caller_transaction_refusal_diagnosis_reports_pre_execution_refusal(
@@ -382,10 +684,6 @@ async def test_caller_transaction_refusal_diagnosis_reports_pre_execution_refusa
     ]
     assert migrate_mod.render_apply_failure_lines(d, startup=False) == expected_lines
     assert migrate_mod.render_apply_failure_lines(d, startup=True) == expected_lines
-    rendered = "\n".join(expected_lines)
-    assert "rolled back" not in rendered
-    assert "WITHOUT a transaction" not in rendered
-    assert "restart is safe" not in rendered
 
 
 # ── transaction-control guard rejection: truthful report wording ─────────
@@ -933,6 +1231,53 @@ async def test_migration_advisory_lock_warns_when_statement_timeout_widen_fails(
     assert widen_warnings[0].get("backend_pid") == conn.get_server_pid()
     assert widen_warnings[0].get("error_type") == "RuntimeError"
     assert "conn" not in widen_warnings[0]
+
+
+# ── apply_pending_locked: target scoping ────────────────────────────────
+
+
+async def test_apply_pending_locked_already_applied_target_is_a_noop(monkeypatch: Any) -> None:
+    """The startup/locked entry point shares the target scoping: an
+    already-applied target applies nothing beyond it and runs no ledger DDL."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.03_01:pre", "01.00.03_01:post"})
+
+    applied = await migrate_mod.apply_pending_locked(
+        schema="taskq",
+        conn=conn,
+        target="01.00.03_01",  # type: ignore[arg-type]
+    )
+
+    assert applied == []
+    assert "SELECT 1;" not in conn.executed
+    assert _LEDGER_UPGRADE_MARKER not in " ".join(conn.executed)
+
+
+async def test_apply_pending_locked_checksum_drift_aborts_without_blaming_pending_or_suggesting_restart(
+    monkeypatch: Any,
+) -> None:
+    """On the startup path, checksum drift aborts with a truthful refusal
+    naming the drift and its remedy, never blaming a pending migration or
+    claiming a restart is safe."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    with pytest.raises(SystemExit) as excinfo:
+        await migrate_mod.apply_pending_locked(schema="taskq", conn=conn)  # type: ignore[arg-type]
+
+    message = str(excinfo.value)
+    assert "migration failed, aborting startup: migration run refused:" in message
+    assert "checksum drift" in message
+    assert "01.00.00_01:pre" in message
+    assert (
+        "Nothing was executed: the migration run was refused before any statement ran." in message
+    )
+    assert "restore the drifted migration file(s)" in message
+    assert "--allow-checksum-drift" in message
+    assert "01.00.03_01_pre_fabricated.sql" not in message
+    assert "rolled back" not in message
+    assert "restart is safe" not in message
+    assert "SELECT 1;" not in conn.executed
 
 
 # ── apply_pending_locked: bounded finally teardown (dead PG) ────────────

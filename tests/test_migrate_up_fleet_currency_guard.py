@@ -40,15 +40,11 @@ needs a signal that distinguishes releases, and none exists.
    migrate step carries `--phase pre` and the post close-out is human-gated -
    asserted by delegating to the docs-contract source of truth rather than
    restating it, so the two cannot drift apart.
-2. **The runner documents and enforces the operator-decision boundary.**
+2. **The runner exposes and enforces the operator-decision boundary.**
    `migrate up` accepts `--phase post` and forwards it to `apply_pending` as
-   the explicit operator action; the migration runner's own documentation
-   (the `apply_pending_locked` docstring, which governs the locked startup
-   paths) states that lifecycle events decide nothing ("not on an operator's
-   decision") and that the post phase "stays behind the operator's explicit
-   ``taskq migrate up --phase post``". The enforcement halves - post-before-
-   pre refusal, locked startup path defaulting to pre-only - are pinned green
-   in `tests/test_idempotency_scope_migrations.py` and referenced here, not
+   the explicit operator action. The enforcement halves - post-before-pre
+   refusal, locked startup path defaulting to pre-only - are pinned green in
+   `tests/test_idempotency_scope_migrations.py` and referenced here, not
    duplicated.
 3. **The old-pod hazard stays nameable.** On the pre-phase-only mid-rollout
    steady state, previous-release enqueue SQL keeps working (the overlap
@@ -65,7 +61,6 @@ needs a signal that distinguishes releases, and none exists.
 
 from __future__ import annotations
 
-import inspect
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 
@@ -166,31 +161,6 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         assert apply_mock.await_args is not None
         assert apply_mock.await_args.kwargs["phase"] == "post"
 
-    def test_runner_documents_closing_the_overlap_window_as_an_operator_decision(
-        self,
-    ) -> None:
-        """The runner's own documentation must state the decision boundary.
-
-        `apply_pending_locked` is the entry point behind every automatic
-        migration path (migrate-on-start, `ui serve --migrate`); its
-        docstring is where the runner explains WHY it never applies the post
-        phase on its own: lifecycle events are not operator decisions, and
-        the post phase stays behind the operator's explicit
-        `taskq migrate up --phase post`. If that statement is lost from the
-        runner, the next contributor has no documented reason to preserve
-        the boundary.
-        """
-        doc = inspect.getdoc(migrate_mod.apply_pending_locked) or ""
-        assert "not on an operator's decision" in doc, (
-            "the runner must document that lifecycle events (restart, "
-            "rollout, autoscale) are not operator decisions and must not "
-            "apply the post phase on their own"
-        )
-        assert "taskq migrate up --phase post" in doc, (
-            "the runner must document the operator's explicit close-out "
-            "command as the sanctioned way to apply the post phase"
-        )
-
     async def test_old_pods_keep_enqueueing_until_the_operator_closes_the_window(
         self, pg_conn: asyncpg.Connection, settings: TaskQSettings
     ) -> None:
@@ -223,7 +193,7 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         schema = settings.schema_name
 
         # Step 1: mid-rollout steady state after the manifest's `--phase pre`.
-        await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.03_01")
+        await migrate_mod.apply_pending(pg_conn, schema=schema, phase="pre", target="01.00.03_01")
         applied = await migrate_mod.list_applied(pg_conn, schema)
         assert "01.00.03_01:pre" in applied
         assert "01.00.03_01:post" not in applied

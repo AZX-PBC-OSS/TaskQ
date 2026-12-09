@@ -52,6 +52,9 @@ class _FakeConn:
     def is_closed(self) -> bool:
         return self.closed
 
+    def is_in_transaction(self) -> bool:
+        return False
+
     async def execute(self, sql: str, *args: object) -> str:
         """Record statements so the advisory-lock protocol can be asserted."""
         self.executed.append(sql)
@@ -68,8 +71,8 @@ class _FakeConn:
         raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
 
     async def fetch(self, sql: str, *args: object) -> list[object]:
-        """The status command's drift read: no rows = no drift, the common
-        shape these doubles' tests assert."""
+        """Serves ledger reads (drift reporting, apply-pending) as empty: no
+        rows means no applied migrations and no drift."""
         self.executed.append(sql)
         return []
 
@@ -904,6 +907,95 @@ def test_migrate_up_phase_failure_report_names_tagged_migration(
     assert "migration 01.00.02_01_pre_failing.sql failed: deadlock detected" in plain
     assert "01.00.00_01_post_pending.sql" not in plain
     assert "Traceback" not in plain
+
+
+def test_migrate_up_unknown_target_report_is_truthful_about_zero_execution(
+    monkeypatch: Any,
+) -> None:
+    """`migrate up --target <unknown>` runs the real refusal path: the CLI must
+    report the target it cannot satisfy, stay on corrective guidance instead of
+    the restart-safe line, and blame no innocent pending migration."""
+    fake_conn = _patch_connect(monkeypatch)
+    pending = _make_migration("01.00.00_01", "pre", "01.00.00_01_pre_pending.sql")
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [pending])
+
+    result = runner.invoke(app, ["migrate", "up", "--target", "99.99.99_01"])
+
+    assert result.exit_code == 1
+    plain = plain_cli_output(result.output)
+    assert "migration run refused: unknown migration target '99.99.99_01'" in plain
+    assert "Nothing was executed" in plain
+    assert "taskq migrate status" in plain
+    assert "01.00.00_01_pre_pending.sql" not in plain, (
+        "an unknown target names no migration; the first unrecorded file must not be blamed"
+    )
+    assert "restart is safe" not in plain
+    assert "Traceback" not in plain
+    assert "SELECT 1;" not in fake_conn.executed
+
+
+def test_migrate_up_phase_mismatched_target_reports_the_phase_conflict(
+    monkeypatch: Any,
+) -> None:
+    """`--phase pre --target <post-only version>` must name the target, both
+    phases, and the status command, and must not execute anything."""
+    fake_conn = _patch_connect(monkeypatch)
+    pre_only = _make_migration("01.00.00_01", "pre", "01.00.00_01_pre_first.sql")
+    post_only = _make_migration("01.00.01_01", "post", "01.00.01_01_post_only.sql")
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [pre_only, post_only])
+
+    result = runner.invoke(app, ["migrate", "up", "--phase", "pre", "--target", "01.00.01_01"])
+
+    assert result.exit_code == 1
+    plain = plain_cli_output(result.output)
+    assert "migration 01.00.01_01_post_only.sql failed:" in plain
+    assert "'01.00.01_01' has no pre-phase migration" in plain
+    assert "exists only in the post phase" in plain
+    assert "taskq migrate status" in plain
+    assert "Nothing was executed" in plain
+    assert "01.00.00_01_pre_first.sql" not in plain
+    assert "SELECT 1;" not in fake_conn.executed
+    assert "restart is safe" not in plain
+    assert "Traceback" not in plain
+
+
+def test_migrate_up_checksum_drift_report_is_truthful_about_zero_execution(
+    monkeypatch: Any,
+) -> None:
+    """`migrate up` on a drifted ledger with pending migrations must report a
+    pre-execution refusal naming the drift and restore/override remedy, without
+    blaming an innocent pending file or claiming rollback/restart safety."""
+
+    class _DriftedConn(_FakeConn):
+        async def fetch(self, sql: str, *args: object) -> list[object]:
+            self.executed.append(sql)
+            if "schema_migrations" in sql:
+                return [{"version": "01.00.00_01:pre", "checksum": "0" * 64}]
+            return []
+
+    fake_conn = _DriftedConn()
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", AsyncMock(return_value=fake_conn))
+    applied = _make_migration("01.00.00_01", "pre", "01.00.00_01_pre_applied.sql")
+    pending = _make_migration("01.00.03_01", "pre", "01.00.03_01_pre_pending.sql")
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [applied, pending])
+
+    result = runner.invoke(app, ["migrate", "up"])
+
+    assert result.exit_code == 1
+    plain = plain_cli_output(result.output)
+    assert "migration run refused:" in plain
+    assert "checksum drift" in plain
+    assert "01.00.00_01:pre" in plain
+    assert "Nothing was executed: the migration run was refused before any statement ran." in plain
+    assert "restore the drifted migration file(s)" in plain
+    assert "--allow-checksum-drift" in plain
+    assert "01.00.03_01_pre_pending.sql" not in plain, (
+        "checksum drift must not blame the first unapplied pending migration"
+    )
+    assert "rolled back" not in plain
+    assert "restart is safe" not in plain
+    assert "Traceback" not in plain
+    assert "SELECT 1;" not in fake_conn.executed
 
 
 async def test_migrate_up_terminates_hung_conn_close(monkeypatch: Any) -> None:

@@ -2,8 +2,9 @@
 
 Forward-only by design. The runner:
 
-1. Discovers ``*.sql`` files under :mod:`taskq.migrations` in lexicographic
-   order, the naming convention is ``{ver}_{nn}_{pre|post}_{description}.sql``.
+1. Discovers ``*.sql`` files under :mod:`taskq.migrations` ordered by version
+   with ``pre`` before ``post``; the naming convention is
+   ``{ver}_{nn}_{pre|post}_{description}.sql``.
 2. Substitutes the ``{schema}`` placeholder with the configured schema name.
 3. Applies migrations not already recorded in ``{schema}.schema_migrations``,
    recording a SHA-256 checksum of the rendered SQL after each successful apply.
@@ -1171,10 +1172,15 @@ async def apply_pending(
     the next run, so non-transactional migrations must be idempotent.
 
     :param phase: restrict to ``pre`` or ``post`` migrations only.
-    :param target: stop after applying this version (inclusive). Must
-        name a version in the discovered set: an unknown target, a
-        deleted or renumbered migration, raises ``ValueError`` rather
-        than silently applying every pending migration.
+    :param target: stop after applying this version (inclusive). A version
+        may carry both a ``pre`` and a ``post`` file: with ``phase=None`` the
+        bound includes both (the complete version), while a ``phase`` filter
+        stops at that phase's file. Re-running with an already-applied target
+        applies nothing beyond it but still backfills any earlier pending
+        migration. Must name a version in the discovered set: an unknown
+        target (a deleted or renumbered migration), or one that exists only
+        in another phase, raises ``ValueError`` rather than silently applying
+        every pending migration.
     :param max_steps: stop after this many applies.
     :param ddl_lock_timeout: seconds a migration's DDL may wait for a table
         lock (:data:`DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT`); applied as
@@ -1226,12 +1232,12 @@ async def apply_pending(
         ``indisvalid AND indisready AND indislive`` (the ledger transaction
         rolls back so the migration is not recorded).
     :raises ValueError: when inputs are invalid (schema, timeout bounds,
-        unknown target), when a ``post`` migration precedes its ``pre``
-        counterpart, when a non-transactional migration fails pre-execution
-        validation (transaction-control statements, malformed concurrent index
-        DDL, or unterminated block comments), or when ``conn`` already has a
-        caller-owned transaction open and a pending migration requires
-        non-transactional execution.
+        unknown or phase-mismatched target), when a ``post`` migration precedes
+        its ``pre`` counterpart, when a non-transactional migration fails
+        pre-execution validation (transaction-control statements, malformed
+        concurrent index DDL, or unterminated block comments), or when ``conn``
+        already has a caller-owned transaction open and a pending migration
+        requires non-transactional execution.
     """
     _validate_timeout_bound(ddl_lock_timeout, "ddl_lock_timeout")
     if not _IDENT_RE.match(schema):
@@ -1257,27 +1263,67 @@ async def apply_pending(
 
     all_migrations = discover()
 
-    # A target the runner no longer bundles must fail loudly. The
-    # truncation loop below only stops when it sees the target, so an
-    # unknown one falls through and silently applies every pending
-    # migration: the exact inversion of what a caller passing a target
-    # expects, and reachable the moment any release deletes or renumbers
-    # files (a deleted 01.00.11_01 or renumbered 01.00.12_05:post is a
-    # target no longer bundled). Refuse before anything is applied.
-    if target is not None and target not in {m.version for m in all_migrations}:
-        range_hint = (
-            f"discovered versions run {all_migrations[0].version} through "
-            f"{all_migrations[-1].version}"
-            if all_migrations
-            else "no migrations are bundled"
-        )
-        raise ValueError(
-            f"unknown migration target {target!r}: not in the bundled migration "
-            f"set ({range_hint}). A target the runner no longer bundles is a "
-            "deleted or renumbered migration; refusing instead of silently "
-            "applying every pending migration. List the discovered versions "
-            "with `taskq migrate status`."
-        )
+    # Bound the run to the requested phase and target BEFORE comparing against
+    # the ledger: an already-applied target is not pending, and a target naming
+    # only the other phase is filtered out, so matching the target over pending
+    # migrations silently applied everything. An invocation error also outranks
+    # a ledger-state error, so refuse before checksum-drift refusal.
+    scoped = [m for m in all_migrations if phase is None or m.phase == phase]
+    if target is not None:
+        target_indices = [i for i, m in enumerate(scoped) if m.version == target]
+        if not target_indices:
+            # The same version under another phase means the caller asked for a
+            # phase that cannot reach this target; a version bundled in no phase
+            # at all is a deleted or renumbered migration.
+            other_phase_matches = [m for m in all_migrations if m.version == target]
+            if not other_phase_matches:
+                range_hint = (
+                    f"discovered versions run {all_migrations[0].version} through "
+                    f"{all_migrations[-1].version}"
+                    if all_migrations
+                    else "no migrations are bundled"
+                )
+                exc = ValueError(
+                    f"unknown migration target {target!r}: not in the bundled migration "
+                    f"set ({range_hint}). A target the runner no longer bundles is a "
+                    "deleted or renumbered migration; refusing instead of silently "
+                    "applying every pending migration. List the discovered versions "
+                    "with `taskq migrate status`."
+                )
+                attach_failure_context(
+                    exc,
+                    is_guard_error=True,
+                    pre_execution_refusal=True,
+                    guard_action=(
+                        "Action: run `taskq migrate status` to list the bundled "
+                        "versions and pass one of them as `--target`."
+                    ),
+                )
+                raise exc
+
+            other_phase = other_phase_matches[0].phase
+            exc = ValueError(
+                f"migration target {target!r} has no {phase}-phase migration: the "
+                f"version exists only in the {other_phase} phase. Refusing instead "
+                f"of silently applying every pending {phase}-phase migration. Run "
+                "`taskq migrate status` to see each version's phases."
+            )
+            attach_failure_context(
+                exc,
+                failed_migration=other_phase_matches[0],
+                is_guard_error=True,
+                pre_execution_refusal=True,
+                guard_action=(
+                    f"Action: re-run with `--phase {other_phase}`, or drop "
+                    f"`--phase` to apply every phase through {target}."
+                ),
+            )
+            raise exc
+
+        # Inclusive bound. A paired version's post file sorts after its pre, so
+        # with no phase filter both stay inside the bound; a phase filter leaves
+        # only that phase's file.
+        scoped = scoped[: target_indices[-1] + 1]
 
     drifts = _detect_checksum_drifts(all_migrations, applied_checksums, schema)
     for d in drifts:
@@ -1293,21 +1339,28 @@ async def apply_pending(
     # apply loop, so a refused run applies nothing. Allowed through, the
     # warnings above still land: the drift stays visible in the logs.
     if drifts and not allow_checksum_drift:
-        raise ChecksumDriftError(drifts)
+        exc = ChecksumDriftError(drifts)
+        attach_failure_context(
+            exc,
+            is_guard_error=True,
+            pre_execution_refusal=True,
+            guard_action=(
+                "Action: restore the drifted migration file(s) to what actually ran, "
+                "or verify the database schema matches and re-run with "
+                "`--allow-checksum-drift`."
+            ),
+        )
+        raise exc
 
-    pending = [m for m in all_migrations if m.key not in applied_keys]
-    if phase is not None:
-        pending = [m for m in pending if m.phase == phase]
+    pending = [m for m in scoped if m.key not in applied_keys]
 
-    # Truncate to the prefix this run will actually apply (target is
-    # inclusive; max_steps caps the count) before validating phase ordering,
-    # so the guard below reasons about exactly this run's apply list and
-    # cannot refuse over a migration the truncation would have skipped.
+    # Cap the count over the already-bounded sequence before validating phase
+    # ordering, so the guard below reasons about exactly this run's apply list
+    # and cannot refuse over a migration the truncation would have skipped. The
+    # break runs after the append, so max_steps=0 still applies exactly one.
     effective: list[Migration] = []
     for migration in pending:
         effective.append(migration)
-        if target is not None and migration.version == target:
-            break
         if max_steps is not None and len(effective) >= max_steps:
             break
 
@@ -1386,7 +1439,7 @@ async def apply_pending(
     # ledger until the initial migration creates one mid-loop, so the ensure
     # runs lazily on the first record instead.
     ledger_ready = False
-    if exists and pending:
+    if exists and effective:
         await _upgrade_ledger_bounded(conn, schema, ddl_lock_timeout)
         ledger_ready = True
 
@@ -1659,7 +1712,8 @@ class ApplyFailureDiagnosis:
     attached typed failure context when :func:`apply_pending` recorded one,
     else the first unrecorded migration in ``discover()`` order (a heuristic
     that misattributes under ``--phase``); ``None`` when it could not be
-    determined."""
+    determined, and always ``None`` for a file-less pre-execution refusal.
+    """
 
     use_transaction: bool | None
     """``Migration.use_transaction`` of the failed migration; ``None`` when
@@ -1693,8 +1747,9 @@ class ApplyFailureDiagnosis:
 
     pre_execution_refusal: bool = False
     """True when the migration run itself was refused before executing any
-    statements (e.g. caller-owned open transaction or missing pre-phase
-    counterpart), distinct from a malformed migration file rejection."""
+    statements (e.g. caller-owned open transaction, missing pre-phase
+    counterpart, checksum drift, or an unknown or phase-mismatched target),
+    distinct from a malformed migration file rejection."""
 
     ran_in_transaction: bool | None = None
     """Whether the failing execution branch actually ran inside a transaction
@@ -1742,13 +1797,14 @@ async def diagnose_apply_failure(
     """
     headline = _exception_headline(exc)
     ctx = get_failure_context(exc)
+    pre_execution_refusal = ctx is not None and ctx.pre_execution_refusal
 
     failed: Migration | None = (
         ctx.failed_migration
         if ctx is not None and isinstance(ctx.failed_migration, Migration)
         else None
     )
-    if failed is None:
+    if failed is None and not pre_execution_refusal:
         applied: set[str] | None = None
         with contextlib.suppress(Exception):
             applied = await list_applied(conn, schema)
@@ -1761,7 +1817,6 @@ async def diagnose_apply_failure(
             with contextlib.suppress(Exception):
                 failed = next((m for m in discover() if m.key not in applied), None)
 
-    pre_execution_refusal = ctx is not None and ctx.pre_execution_refusal
     guard_rejected = (
         isinstance(exc, HypertableConcurrentIndexError)
         or pre_execution_refusal
@@ -1803,9 +1858,19 @@ def render_apply_failure_lines(d: ApplyFailureDiagnosis, *, startup: bool = Fals
     variant (:data:`_STARTUP_ACTION_LINE`), except for guard rejections and
     pre-execution run refusals, where neither action line is truthful (nothing
     executed, and re-run or restart fails identically until the file, caller
-    transaction, phase ordering, or schema conflict is fixed), so those render
-    the same corrective guidance either way.
+    transaction, phase ordering, target, checksum drift, or schema conflict is
+    fixed), so those render the same corrective guidance either way.
     """
+    if d.failed_filename is None and d.pre_execution_refusal:
+        # A refusal that names no migration (such as an unknown target or
+        # checksum drift): there is no rollback and no pending file to blame,
+        # so stay on corrective guidance instead of the generic/restart line.
+        return [
+            f"migration run refused: {d.headline}",
+            "Nothing was executed: the migration run was refused before any statement ran.",
+            d.guard_action or "Action: fix the invocation and re-run `taskq migrate up`.",
+        ]
+
     if d.failed_filename is not None and (d.guard_rejected or d.pre_execution_refusal):
         guard_action = (
             d.guard_action

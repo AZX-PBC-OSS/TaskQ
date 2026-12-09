@@ -887,7 +887,11 @@ def migrate_up(
         None, "--phase", help="Restrict to 'pre' or 'post'."
     ),
     target: str | None = typer.Option(
-        None, "--target", help="Stop after this version (inclusive). E.g. 01.00.00_01"
+        None,
+        "--target",
+        help="Stop after this version (inclusive), e.g. 01.00.00_01. A version "
+        "with both pre and post files includes both unless --phase narrows it; "
+        "an already-applied target applies nothing beyond it.",
     ),
     max_steps: int | None = typer.Option(None, "--max-steps", help="Cap number of applies."),
     ddl_lock_timeout: float = typer.Option(
