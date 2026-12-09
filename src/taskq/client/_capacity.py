@@ -201,6 +201,11 @@ class ActorCapacityCache:
                 rows = await asyncio.wait_for(
                     self._backend.get_actor_max_pending(), timeout=self._read_timeout
                 )
+                if not isinstance(rows, dict):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: mirrors _refresh_queues's runtime guard against mock auto-vivification or contract drift so a non-dict never poisons self._rows.
+                    raise TypeError(
+                        f"get_actor_max_pending returned {type(rows).__name__}, "
+                        "expected dict[str, int | None]"
+                    )
             except Exception as exc:
                 # Fail-open: keep the last good snapshot (or empty → the
                 # caller's literal). Stamping refreshed_at bounds the

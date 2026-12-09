@@ -508,6 +508,7 @@ class TestCredentialProviderResolution:
     ) -> None:
         """An ``async def`` factory cannot be awaited during sync resolution and
         must be refused cleanly without emitting an unawaited-coroutine warning."""
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             with pytest.raises(CredentialProviderResolutionError, match=r"synchronous|async"):
@@ -544,6 +545,7 @@ class TestCredentialProviderResolution:
         """The post-call factory guard closes coroutines returned through a
         synchronous wrapper or an async callable instance, not just a directly
         named ``async def`` factory."""
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             with pytest.raises(CredentialProviderResolutionError, match="synchronous zero-arg"):

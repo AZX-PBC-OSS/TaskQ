@@ -127,6 +127,8 @@ async def test_jobs_client_cancel_translates_undefined_table_error() -> None:
 @pytest.mark.asyncio
 async def test_jobs_client_enqueue_translates_undefined_table_error() -> None:
     backend = AsyncMock()
+    backend.get_actor_max_pending.return_value = {}
+    backend.get_actor_queues.return_value = {}
     backend.enqueue.side_effect = _undefined_table_error()
     client = JobsClient(backend)
 
@@ -136,6 +138,28 @@ async def test_jobs_client_enqueue_translates_undefined_table_error() -> None:
 
     with pytest.raises(SchemaNotMigratedError):
         await client.enqueue(_act, _Payload())
+
+
+@pytest.mark.asyncio
+async def test_capacity_cache_rejects_non_dict_max_pending_without_poisoning_snapshot() -> None:
+    """A non-dict return from ``get_actor_max_pending`` fails open via the
+    refresh-failure path instead of poisoning ``_rows`` with a non-mapping."""
+    import gc
+    import warnings
+
+    from taskq.client._capacity import ActorCapacityCache
+
+    backend = AsyncMock()  # auto-vivified get_actor_max_pending returns AsyncMock, not dict
+    cache = ActorCapacityCache(backend, ttl=5.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        assert await cache.effective_max_pending("some_actor", literal=7) == 7
+        gc.collect()
+    assert not [
+        w
+        for w in caught
+        if issubclass(w.category, RuntimeWarning) and "was never awaited" in str(w.message)
+    ]
 
 
 # ---------------------------------------------------------------------------
