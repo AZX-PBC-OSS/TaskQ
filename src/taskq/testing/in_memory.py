@@ -1435,15 +1435,22 @@ class InMemoryBackend:
 
     # ── Schedule crud ──────────────────────────────────────────────────
 
-    async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
-        for rec in self._schedules.values():
-            if rec.actor == args.actor and rec.name == args.name:
-                raise ValueError(
-                    f"schedule for actor {args.actor!r} name {args.name!r} already exists"
-                )
-        sid = new_uuid()
-        record = ScheduleRecord(
-            id=sid,
+    @staticmethod
+    def _build_schedule_record(
+        args: ScheduleCreateArgs,
+        *,
+        metadata: dict[str, object] | None = None,
+    ) -> ScheduleRecord:
+        # PG serialises metadata into jsonb at INSERT time and reads it
+        # back through loads; store the round-trip of the same
+        # serialization so a caller-held dict can never reach storage by
+        # reference and values whose orjson encoding differs from the
+        # Python object read back identically to PG.
+        stored_meta: dict[str, object] = (
+            loads(dumps_jsonb_str(args.metadata)) if metadata is None else metadata
+        )
+        return ScheduleRecord(
+            id=new_uuid(),
             actor=args.actor,
             name=args.name,
             cron_expr=args.cron_expr,
@@ -1457,14 +1464,17 @@ class InMemoryBackend:
             last_fire_error=None,
             consecutive_failures=0,
             next_fire_at=args.next_fire_at,
-            # PG serialises metadata into jsonb at INSERT time and reads it
-            # back through loads, store the round-trip of the same
-            # serialization, so a caller-held dict can never reach storage
-            # by reference and values whose orjson encoding differs from
-            # the Python object read back exactly as PG reads them.
-            metadata=loads(dumps_jsonb_str(args.metadata)),
+            metadata=stored_meta,
         )
-        self._schedules[sid] = record
+
+    async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
+        for rec in self._schedules.values():
+            if rec.actor == args.actor and rec.name == args.name:
+                raise ValueError(
+                    f"schedule for actor {args.actor!r} name {args.name!r} already exists"
+                )
+        record = self._build_schedule_record(args)
+        self._schedules[record.id] = record
         return _schedule_read_copy(record)
 
     async def converge_schedule(self, args: ScheduleCreateArgs) -> ScheduleConvergenceResult:
@@ -1476,25 +1486,8 @@ class InMemoryBackend:
                 break
 
         if existing is None:
-            sid = new_uuid()
-            record = ScheduleRecord(
-                id=sid,
-                actor=args.actor,
-                name=args.name,
-                cron_expr=args.cron_expr,
-                timezone=args.timezone,
-                dst_strategy=args.dst_strategy,
-                payload_factory=args.payload_factory,
-                identity_key=args.identity_key,
-                enabled=args.enabled,
-                disabled_by=initial_schedule_disabled_by(args),
-                last_fired_at=None,
-                last_fire_error=None,
-                consecutive_failures=0,
-                next_fire_at=args.next_fire_at,
-                metadata=incoming_meta,
-            )
-            self._schedules[sid] = record
+            record = self._build_schedule_record(args, metadata=incoming_meta)
+            self._schedules[record.id] = record
             return ScheduleConvergenceResult(schedule=_schedule_read_copy(record), created=True)
 
         merged_meta: dict[str, object] = loads(dumps_jsonb_str(existing.metadata))

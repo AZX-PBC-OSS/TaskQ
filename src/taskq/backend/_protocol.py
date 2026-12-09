@@ -1690,18 +1690,20 @@ class JobFilter:
 #: auto-disable when the code re-declares the schedule at startup. ``operator``
 #: schedules are managed by an operator (client ``create_schedule``): the
 #: registration pass never touches their enable state.
-CronScheduleOwner = Literal["code", "operator"]
+type CronScheduleOwner = Literal["code", "operator"]
 
 #: Runtime membership set of every :data:`CronScheduleOwner` literal value,
 #: derived from the canonical Literal declaration so validation cannot drift.
-CRON_SCHEDULE_OWNERS: Final[frozenset[CronScheduleOwner]] = frozenset(get_args(CronScheduleOwner))
+CRON_SCHEDULE_OWNERS: Final[frozenset[CronScheduleOwner]] = frozenset(
+    get_args(CronScheduleOwner.__value__)
+)
 
 #: Who disabled a cron schedule: ``auto`` is the cron loop's failure-count
 #: auto-disable or bulk lane teardown (recoverable at registration or via
 #: ``recover_auto_disabled_schedules``), ``operator`` is a deliberate
 #: disable that no boot reverts. NULL on an enabled row, a code-owned
 #: disabled-at-birth row, or a pre-ownership legacy row.
-ScheduleDisabledBy = Literal["auto", "operator"]
+type ScheduleDisabledBy = Literal["auto", "operator"]
 
 
 def validate_cron_expr(cron_expr: str) -> None:
@@ -2196,6 +2198,10 @@ class BackendSettings(Protocol):
     # Server-side statement_timeout (ms) for one event-writer batch
     # transaction; default DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS.
     event_writer_statement_timeout_ms: float
+    # Server-side statement_timeout (ms) for one foreground schedule bulk-drain
+    # batch (disable_schedules_for_actors, recover_auto_disabled_schedules);
+    # default DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS.
+    schedule_drain_statement_timeout_ms: float
     # Degradation-tier divisor for the sweep batch breaker; default 4.
     event_writer_reduced_batch_divisor: int
     # Consecutive sweep-batch cancellations before the breaker latches; default 3.
@@ -3467,7 +3473,9 @@ class Backend(Protocol):
         :meth:`update_schedule` with ``enabled=False`` (stamping
         ``disabled_by='operator'``).
 
-        Commits in bounded batches of at most *batch_size* rows. Returns the
+        Commits in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows inserted or re-enabled
+        concurrently behind the cursor are handled by a rerun). Returns the
         exact count of rows changed from enabled to disabled (not merely
         matched). On mid-drain failure, timeout, or cancellation, earlier
         batches remain committed and re-running converges idempotently. Raises
@@ -3499,7 +3507,9 @@ class Backend(Protocol):
         ``next_fire_at`` still falls inside ``cron_catch_up_window`` will fire
         on the next cron tick, while older misses skip forward past the window.
 
-        Commits in bounded batches of at most *batch_size* rows. Returns the
+        Commits in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows concurrently newly eligible
+        behind the cursor are handled by a rerun). Returns the
         exact count of rows changed from auto-disabled to enabled (not merely
         matched). On mid-drain failure, timeout, or cancellation, earlier
         batches remain committed and re-running converges idempotently. Raises

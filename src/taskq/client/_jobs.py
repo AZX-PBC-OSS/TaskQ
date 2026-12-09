@@ -2408,7 +2408,9 @@ class JobsClient:
         ``update_schedule(schedule_id, enabled=False)`` (which stamps
         ``disabled_by='operator'``).
 
-        Drains in bounded per-batch transactions of at most *batch_size* rows;
+        Drains in bounded per-batch transactions of at most *batch_size* rows
+        in one forward-only keyset pass over ``id`` (rows inserted or
+        re-enabled concurrently behind the cursor are handled by a rerun);
         on mid-drain failure or cancellation, earlier batches remain committed
         and re-running converges idempotently. Raises :class:`ValueError` if
         *batch_size* is not a positive integer (``>= 1``, rejecting ``bool``)
@@ -2438,7 +2440,9 @@ class JobsClient:
         schedules whose stored ``next_fire_at`` falls inside
         ``cron_catch_up_window`` will fire on the next cron tick, while older
         misses skip forward past the window. Drains in bounded per-batch
-        transactions of at most *batch_size* rows; on mid-drain failure or
+        transactions of at most *batch_size* rows in one forward-only keyset
+        pass over ``id`` (rows concurrently newly eligible behind the cursor
+        are handled by a rerun); on mid-drain failure or
         cancellation, earlier batches remain committed and re-running converges
         idempotently. Raises :class:`ValueError` if *batch_size* is not a
         positive integer (``>= 1``, rejecting ``bool``) or if any actor/name

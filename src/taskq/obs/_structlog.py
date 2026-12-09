@@ -183,7 +183,7 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``cron-schedule-auto-disable-*``,
 ``cron-*-recovery-failed``,
 ``schedule-bulk-drain-aborted``,
-``schedule-bulk-drain-deadlock-retry``
+``schedule-bulk-drain-deadlock-retry``,
 ``sweep-*-failed``,                    ANOMALY     Sweep/infra failures.
 ``cleanup-stale-workers-failed``,
 ``stale-batches-sweep-failed``,

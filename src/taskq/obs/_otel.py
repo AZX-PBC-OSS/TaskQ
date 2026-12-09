@@ -3382,7 +3382,7 @@ _sweep_timeouts = get_meter().create_counter(
         "sampler sweep_names are queue_depth / backlog_detection / "
         "actor_backlog / reservation_slots / wf_progress / chain_barriers / "
         "terminal_hooks / cancel_pending / retry_ladder / ratelimit_buckets / "
-        "queue_paused / dead_letter), "
+        "queue_paused / dead_letter / cron_disabled), "
         "labeled by sweep_name. A non-zero rate means work is being aborted "
         "or going unobserved, not completing slowly."
     ),

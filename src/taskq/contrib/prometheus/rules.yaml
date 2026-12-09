@@ -301,7 +301,7 @@ groups:
             (queue_depth, backlog_detection, actor_backlog,
             reservation_slots, wf_progress, chain_barriers, terminal_hooks,
             cancel_pending, retry_ladder, ratelimit_buckets, queue_paused,
-            dead_letter) are
+            dead_letter, cron_disabled) are
             reads that did
             not happen for ANY
             reason, counted every failure because a dead sampler's gauges

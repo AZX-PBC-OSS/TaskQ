@@ -120,6 +120,7 @@ from taskq.connections import (
 from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
+    DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
@@ -227,14 +228,15 @@ pool reads cannot be honoured by the worker and silently ignored here."""
 _CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
     "idempotency_key_max_bytes",
     "queues_strict",
+    "schedule_drain_statement_timeout_ms",
 )
-"""The ``TaskQSettings`` field names the client's own enqueue behaviour reads.
+"""The ``TaskQSettings`` field names the client's own behaviour reads.
 
-``JobsClient`` takes both off the settings object it is handed, so a client
-built from ``TaskQ(dsn=...)`` honours only the values this overlay folds in:
-its key-length cap and the strict-queue gate are the same operator knobs the
-worker fleet reads, and a client that ignored them would accept a key length
-or an unserved-queue submit the fleet would refuse."""
+``JobsClient`` and ``PostgresBackend`` take these off the settings object they
+are handed, so a client built from ``TaskQ(...)`` honours only the values this
+overlay folds in: its key-length cap, the strict-queue gate, and the foreground
+schedule bulk-drain statement timeout are the same operator knobs the worker
+fleet reads."""
 
 _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
 """The ``TaskQSettings`` Redis client fields folded into the client overlay."""
@@ -318,20 +320,20 @@ def _resolve_default_schema_name() -> str:
     return TaskQSettings.load_from_dict({env_name: raw}).schema_name
 
 
-def _lock_budget_pairs(settings: "TaskQSettings") -> list[tuple[float, float]]:
-    """``(configured, shipped default)`` per enqueue lock-budget knob, the
-    input :func:`taskq.connections.lock_budget_command_timeout_secs` derives
-    the pool bound from. Delegates to
-    :func:`taskq.connections.lock_budget_pairs` (the one derivation both
-    pool families share); the enqueue field names are the only
-    family-specific part."""
-    return lock_budget_pairs(settings, _ENQUEUE_LOCK_BUDGET_FIELDS)
-
-
 def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
-    """Derive the client pool's query bound from its validated settings."""
+    """Derive the client pool's query bound from its validated settings.
+
+    Includes both the enqueue lock budgets and
+    ``schedule_drain_statement_timeout_ms`` so widening any server-side budget
+    above its default scales the client pool's ``command_timeout`` above it
+    (80 % share) and the server-side refusal fires before asyncpg's client
+    timer.
+    """
     return lock_budget_command_timeout_secs(
-        _lock_budget_pairs(settings),
+        lock_budget_pairs(
+            settings,
+            (*_ENQUEUE_LOCK_BUDGET_FIELDS, "schedule_drain_statement_timeout_ms"),
+        ),
         floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS,
     )
 
@@ -389,16 +391,20 @@ def _row_to_event(row: JobRow) -> JobEvent:
 @dataclass(slots=True)
 class _ClientSettings:
     schema_name: str
-    # Both satisfy the BackendSettings protocol. dispatch_oversample is
-    # unused in client paths (the client never dispatches); the acquire
-    # bound is used if a client is ever handed a dispatcher_pool, and
-    # mirrors WorkerSettings.dispatcher_command_timeout's default.
+    # Satisfies the BackendSettings protocol. ``dispatch_oversample`` is unused
+    # in client paths (the client never dispatches). ``dispatcher_command_timeout``
+    # stays fixed at ``DEFAULT_DISPATCHER_COMMAND_TIMEOUT`` (5.0 s) on client
+    # instances because ``TASKQ_DISPATCHER_COMMAND_TIMEOUT`` is a worker-only
+    # watchdog-coupled setting; client-side schedule writes (create_schedule,
+    # converge_schedule, update_schedule, and schedule bulk drains) use this
+    # 5.0 s bound for worker_pool checkout, and update_schedule derives its
+    # 5 000 ms lock_timeout / 10 000 ms statement_timeout from it.
     dispatch_oversample: int = 2
     # The claim cursor's knob, declared on BackendSettings and mirrored
     # at the opt-in default (0 = disabled): a client-built backend never
     # dispatches, and an unconfigured one keeps the disabled posture.
     claim_cursor_reset_seconds: float = 0.0
-    dispatcher_command_timeout: float = 5.0
+    dispatcher_command_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT
     # Mirrors WorkerSettings.result_max_bytes' default: the client never
     # writes a terminal result, but the backend's storage-boundary guard
     # reads this off whatever settings object it was handed.
@@ -864,11 +870,7 @@ class TaskQ:
         # timeouts are its choice, and guessing one would clamp a budget
         # against a bound that is not there.
         pool_command_timeout = (
-            lock_budget_command_timeout_secs(
-                _lock_budget_pairs(settings), floor_secs=_CLIENT_POOL_COMMAND_TIMEOUT_SECS
-            )
-            if self._pool_bound_is_ours
-            else None
+            _client_pool_command_timeout_secs(settings) if self._pool_bound_is_ours else None
         )
 
         if self._pool is None:
@@ -1806,7 +1808,9 @@ class TaskQ:
         ``update_schedule(schedule_id, enabled=False)`` (which stamps
         ``disabled_by='operator'``).
 
-        Drains in bounded batches of at most *batch_size* rows. Raises
+        Drains in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows inserted or re-enabled
+        concurrently behind the cursor are handled by a rerun). Raises
         :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
         rejecting ``bool``) or if any actor name contains a NUL byte, and
         :class:`TypeError` if *actors* is a bare ``str``/``bytes`` or contains
@@ -1836,7 +1840,9 @@ class TaskQ:
         ``cron_catch_up_window`` fire on the next cron tick, while older misses
         skip forward past the window.
 
-        Drains in bounded batches of at most *batch_size* rows. Raises
+        Drains in bounded batches of at most *batch_size* rows in one
+        forward-only keyset pass over ``id`` (rows concurrently newly eligible
+        behind the cursor are handled by a rerun). Raises
         :class:`ValueError` if *batch_size* is not a positive integer (``>= 1``,
         rejecting ``bool``) or if any actor/name contains a NUL byte, and
         :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``

@@ -4161,21 +4161,38 @@ nothing was lost, the move is documented here).
     `JobsClient`, and `Backend`: atomic definition-only insert-or-update by
     `(actor, name)`, recomputing `next_fire_at` only when `cron_expr`,
     `timezone`, or `dst_strategy` actually changed.
-  - `owner=` on `TaskQ.create_schedule` / `JobsClient.create_schedule` (and
+  - `owner=` (`CronScheduleOwner = "code" | "operator"`) on `TaskQ.create_schedule` / `JobsClient.create_schedule` (and
     `converge_schedule`), defaulting to `"operator"` on client calls.
-  - `update_schedule(schedule_id, *, timezone=..., dst_strategy=...)`: atomic
-    row-locked (`FOR UPDATE`) timing updates that recompute `next_fire_at` from
-    the backend's authoritative clock only when the effective
-    `(cron_expr, timezone, dst_strategy)` tuple changes.
+  - `update_schedule(schedule_id, *, timezone=..., dst_strategy=...)`: only
+    `cron_expr` existed on `update_schedule` previously (without a row lock);
+    `timezone` and `dst_strategy` are new parameters, and timing updates now
+    run inside a row-locked (`FOR UPDATE`) transaction that recomputes
+    `next_fire_at` from the backend's authoritative clock only when the
+    effective `(cron_expr, timezone, dst_strategy)` tuple changes. Every
+    schedule write bounds worker-pool checkout (`5.0` s on `TaskQ` clients;
+    `TASKQ_DISPATCHER_COMMAND_TIMEOUT` on workers), and mutating
+    `update_schedule` calls arm `SET LOCAL lock_timeout` (`round(timeout ×
+    1000)` ms, `5000` ms at default) and `SET LOCAL statement_timeout`
+    (`max(lock_ms + 500, lock_ms × 2)` ms, `10000` ms at default) so row-lock
+    contention surfaces deterministically as PostgreSQL SQLSTATE `55P03`
+    (`asyncpg.LockNotAvailableError`). Remediation for `55P03`: inspect or
+    clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) and
+    retry the `update_schedule` call (safe and idempotent for timing updates).
   - `disable_schedules_for_actors(actors, *, batch_size=200)` and
     `recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`: bounded
-    keyset-draining bulk lifecycle operations. `disable_schedules_for_actors`
+    keyset-draining bulk lifecycle operations governed by
+    `TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS` (`schedule_drain_statement_timeout_ms`,
+    default `4000.0` ms, range `50.0`–`86400000.0` ms). Each call performs one
+    forward-only keyset pass over `id`; concurrently newly eligible rows behind
+    the cursor are handled by a rerun. `disable_schedules_for_actors`
     stamps `disabled_by='auto'` for feature-flagged / off-lane teardown (so
     re-deployed live `owner="code", enabled=True` declarations recover
     automatically at worker boot and leader takeover) rather than acting as a
     durable incident pause — for a durable operator pause that survives
     restarts and leader takeovers, use `update_schedule(schedule_id,
-    enabled=False)` (which stamps `disabled_by='operator'`). See
+    enabled=False)` (which stamps `disabled_by='operator'`). Custom
+    `BackendSettings` embedders constructing `PostgresBackend` directly must
+    now provide `schedule_drain_statement_timeout_ms: float` (default `4000.0`). See
     [cron.md](cron.md#auto-discovery-at-startup-and-definition-convergence).
 - **Cron schedule ownership model (`disabled_by`, migration `01.00.19_02`)**:
   `cron_schedules` gains a nullable `disabled_by text` column recording WHO

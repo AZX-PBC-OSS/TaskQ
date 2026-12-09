@@ -25,6 +25,7 @@ from taskq._ids import new_base62, new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.ops import _fetch_redis_rl_state
+from tests._pg_locks import wait_for_lock_waiter
 
 from . import StubBackend, StubPipelinedRedis, _stub_job_row, _StubPool
 
@@ -1078,28 +1079,10 @@ async def test_schedule_skip_serializes_with_concurrent_timing_update(
                     )
                 )
                 try:
-                    deadline = asyncio.get_running_loop().time() + 5.0
-                    while asyncio.get_running_loop().time() < deadline:
-                        await holder.execute("SELECT pg_stat_clear_snapshot()")
-                        waiting = await holder.fetchval(
-                            """
-                            SELECT EXISTS (
-                                SELECT 1
-                                FROM pg_stat_activity
-                                WHERE datname = current_database()
-                                  AND pid <> pg_backend_pid()
-                                  AND wait_event_type = 'Lock'
-                                  AND state = 'active'
-                                  AND query LIKE '%FOR UPDATE%'
-                                  AND query LIKE '%cron_schedules%'
-                            )
-                            """
-                        )
-                        if waiting:
-                            break
-                        await asyncio.sleep(0.01)
-                    else:
-                        raise TimeoutError("timed out waiting for schedule_skip FOR UPDATE lock")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment=("FOR UPDATE", "cron_schedules"),
+                    )
                 except BaseException:
                     skip_task.cancel()
                     raise

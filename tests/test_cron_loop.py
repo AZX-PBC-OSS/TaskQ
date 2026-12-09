@@ -164,7 +164,7 @@ class _FakeCronConn(FakeConn):
                     }
                 )
             ]
-        if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = f.next_fire" in sql:
+        if "last_fired_at = clock_timestamp()" in sql or "SET next_fire_at = CASE" in sql:
             ids = args[0]
             next_fires = args[1]
             assert isinstance(ids, list) and isinstance(next_fires, list)
@@ -174,15 +174,15 @@ class _FakeCronConn(FakeConn):
             ]
         if "consecutive_failures = s.consecutive_failures + 1" in sql:
             ids = args[0]
-            thresholds = args[2]
-            assert isinstance(ids, list) and isinstance(thresholds, list)
+            threshold = args[2]
+            assert isinstance(ids, list) and isinstance(threshold, int)
             prior_by_id = {
                 row["id"]: int(row["consecutive_failures"] or 0) for row in self.schedule_rows
             }
             returned: list[_FakeCronRecord] = []
-            for sid, threshold in zip(ids, thresholds, strict=True):
+            for sid in ids:
                 next_cf = prior_by_id.get(sid, 0) + 1
-                auto_disabled = next_cf >= int(threshold)
+                auto_disabled = next_cf >= threshold
                 returned.append(
                     _FakeCronRecord(
                         {
@@ -941,7 +941,7 @@ async def test_cron_enqueue_failure_counts_and_autodisables(
     failure_updates = _failure_updates(conn)
     assert len(failure_updates) == 3
     thresholds = [args[2] for _sql, args in failure_updates]
-    assert thresholds == [[3], [3], [3]]
+    assert thresholds == [3, 3, 3]
     _, third_args = failure_updates[2]
     third_error_texts: object = third_args[1]
     assert isinstance(third_error_texts, list)
@@ -1068,7 +1068,7 @@ async def test_singleton_race_between_preflight_and_insert_strikes_only_the_race
     assert "jobs_singleton_uniq" in str(error_texts[0]), (
         "the strike must carry the real constraint name as the reason"
     )
-    assert args[2] == [settings.cron_auto_disable_threshold]
+    assert args[2] == settings.cron_auto_disable_threshold
     success_updates = _success_updates(conn)
     assert len(success_updates) == 1
     _sql, success_args = success_updates[0]
@@ -1694,10 +1694,7 @@ async def test_second_violation_on_retry_strikes_both_and_exits() -> None:
     assert len(failure_updates) == 1, "one batched failures UPDATE carries both strikes"
     _sql, args = failure_updates[0]
     assert args[0] == [a_id, b_id], f"both raced schedules struck, in strike order; got {args[0]}"
-    assert args[2] == [
-        settings.cron_auto_disable_threshold,
-        settings.cron_auto_disable_threshold,
-    ]
+    assert args[2] == settings.cron_auto_disable_threshold
     success_updates = _success_updates(conn)
     assert len(success_updates) == 1
     _sql, success_args = success_updates[0]
@@ -1922,11 +1919,8 @@ def _suppression_updates(
     conn: _FakeCronConn,
 ) -> list[tuple[str, tuple[object, ...]]]:
     """The recorded suppression-branch UPDATEs, identified by their SET
-    spelling (the success UPDATE shares the ``next_fire_at = f.next_fire``
-    tail but begins its SET with ``last_fired_at``)."""
-    return [
-        (sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = f.next_fire" in sql
-    ]
+    spelling (the success UPDATE begins its SET with ``last_fired_at``)."""
+    return [(sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = CASE" in sql]
 
 
 class _SteppableMonotonic:
@@ -2103,7 +2097,7 @@ async def test_one_hung_factory_strikes_itself_and_defers_its_healthy_factory_pe
     assert len(failure_updates) == 1
     _, failure_args = failure_updates[0]
     assert failure_args[0] == [hung_id], "only the schedule whose factory RAN is struck"
-    assert failure_args[2] == [settings.cron_auto_disable_threshold]
+    assert failure_args[2] == settings.cron_auto_disable_threshold
     error_texts: object = failure_args[1]
     assert isinstance(error_texts, list)
     error_text = str(error_texts[0])
@@ -2338,7 +2332,7 @@ async def test_the_march_arc_defers_the_peer_quietly_until_the_operator_knob_fre
         "the knob's intended consequence: a factory slower than the "
         "declared budget takes the strike it has earned"
     )
-    assert failure_args[2] == [knob_settings.cron_auto_disable_threshold]
+    assert failure_args[2] == knob_settings.cron_auto_disable_threshold
     success_ids = _success_updates(conn)[0][1][0]
     assert success_ids == [peer_id], "the starved peer fires the very tick the knob tightens"
     assert granted[-1] == pytest.approx(0.4), (
@@ -2430,7 +2424,7 @@ async def test_healthy_factory_peer_survives_the_hung_neighbours_drain_and_fires
         )
         _, failure_args = failure_updates[0]
         assert failure_args[0] == [hung_id]
-        assert failure_args[2] == [settings.cron_auto_disable_threshold]
+        assert failure_args[2] == settings.cron_auto_disable_threshold
         expected_event = "cron schedule auto-disabled" if tick_no + 1 == 3 else "cron fire failed"
         strike_logs = [e for e in tick_logs if e.get("event") == expected_event]
         assert len(strike_logs) == 1, (

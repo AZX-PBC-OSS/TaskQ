@@ -2433,7 +2433,11 @@ class MaintenanceLeader:
                     # only a ROLLBACK outliving it falls to the outer scope's
                     # unwind share - so a parked unwind is cut rather than
                     # parking the loop with no timer left.
-                    tick_term = self._deps.leader_term
+                    tick_elected_at = (
+                        self._deps.leader_term.elected_at
+                        if self._deps.leader_term is not None
+                        else None
+                    )
                     async with asyncio.timeout_at(iteration_end - unwind_bound):
                         async with conn.transaction():
                             tx_entered = True
@@ -2445,8 +2449,14 @@ class MaintenanceLeader:
                                 self._worker_id,
                                 limit=self._deps.settings.cron_tick_limit,
                                 actor_policies=self._actor_policies,
-                                is_leader=lambda term=tick_term: (
-                                    self._deps.leading() and self._deps.leader_term is term
+                                is_leader=lambda elected_at=tick_elected_at: (
+                                    self._deps.leading()
+                                    and (
+                                        self._deps.leader_term.elected_at
+                                        if self._deps.leader_term is not None
+                                        else None
+                                    )
+                                    == elected_at
                                 ),
                             )
                 guard.ok()

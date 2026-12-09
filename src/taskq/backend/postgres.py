@@ -162,7 +162,6 @@ from taskq.backend._reads import (
 from taskq.backend._records import parse_rowcount
 from taskq.backend._schedules import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
-    DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     ScheduleSql,
 )
 from taskq.backend._schedules import (
@@ -289,12 +288,12 @@ if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
         "Update the implementation."
     )
 
-# The event-writer batch knobs (event_writer_batch_size,
-# event_writer_statement_timeout_ms, event_writer_reduced_batch_divisor,
-# sweep_breaker_failure_threshold, sweep_breaker_window_secs) are declared
-# fields on the ``BackendSettings`` protocol, so every settings object that
-# reaches a PostgresBackend carries them, read directly at the use sites
-# below, no per-read fallbacks.
+# The event-writer and schedule-drain batch knobs (event_writer_batch_size,
+# event_writer_statement_timeout_ms, schedule_drain_statement_timeout_ms,
+# event_writer_reduced_batch_divisor, sweep_breaker_failure_threshold,
+# sweep_breaker_window_secs) are declared fields on the ``BackendSettings``
+# protocol, so every settings object that reaches a PostgresBackend carries
+# them, read directly at the use sites below, no per-read fallbacks.
 
 
 class PostgresReadBackend:
@@ -2146,13 +2145,7 @@ class PostgresBackend:
         await _delete_schedule(self._worker_pool, self._schedule_sql, schedule_id)
 
     def _schedule_drain_statement_timeout_ms(self) -> int:
-        return int(
-            getattr(
-                self._deps.settings,
-                "schedule_drain_statement_timeout_ms",
-                DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
-            )
-        )
+        return int(self._deps.settings.schedule_drain_statement_timeout_ms)
 
     async def disable_schedules_for_actors(
         self,

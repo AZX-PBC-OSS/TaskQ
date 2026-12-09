@@ -85,9 +85,12 @@ def _validate_acquire_timeout(acquire_timeout: float) -> None:
 def _update_timeout_bounds_ms(acquire_timeout: float) -> tuple[int, int]:
     """Derive ``(lock_timeout_ms, statement_timeout_ms)`` for ``update_schedule``.
 
-    Keeping ``statement_timeout_ms`` strictly above ``lock_timeout_ms`` ensures
-    row-lock contention surfaces deterministically as SQLSTATE ``55P03``
-    (``LockNotAvailableError``) rather than racing with ``57014``.
+    ``lock_timeout_ms`` mirrors *acquire_timeout* in milliseconds (5 000 ms on
+    ``TaskQ`` clients and at the default worker ``TASKQ_DISPATCHER_COMMAND_TIMEOUT``);
+    ``statement_timeout_ms`` is strictly higher (``max(lock_ms + 500, lock_ms * 2)``,
+    10 000 ms at the 5 s default) so row-lock contention surfaces
+    deterministically as SQLSTATE ``55P03`` (``LockNotAvailableError``) rather
+    than racing with ``57014``.
     """
     lock_ms = min(max(1, round(acquire_timeout * 1000)), _INT4_MAX_MS)
     stmt_ms = min(max(lock_ms + 500, lock_ms * 2), _INT4_MAX_MS)

@@ -2778,13 +2778,12 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # gauges immediately on commit.
                     if otel_enabled():
                         try:
-                            (
-                                disabled_count,
-                                failure_disabled_count,
-                            ) = await fetch_cron_disabled_counts(conn, schema)
+                            disabled_counts = await fetch_cron_disabled_counts(conn, schema)
                             if ctx.deps.leading():
-                                update_disabled_schedules_count(disabled_count)
-                                update_failure_disabled_schedules_count(failure_disabled_count)
+                                update_disabled_schedules_count(disabled_counts.disabled)
+                                update_failure_disabled_schedules_count(
+                                    disabled_counts.failure_disabled
+                                )
                         except Exception as exc:
                             clear_disabled_schedules_count()
                             _sampler_read_failed(

@@ -46,6 +46,7 @@ from taskq.worker import cron_loop
 from taskq.worker.cron_loop import tick_cron
 
 from ._ns_patch import patch_ns
+from ._pg_locks import wait_for_lock_waiter
 from .test_rt_cron_harness import (
     _HOURLY,
     GatedEnqueueBackend,
@@ -808,6 +809,106 @@ class TestMidTickTimingUpdate:
         ]
         assert len(deferred_events) == 1
         assert deferred_events[0]["next_fire_at"] == target_next_fire_at.isoformat()
+        assert deferred_events[0].get("next_fire_at_preserved") is True
+
+    async def test_blocked_suppression_update_never_logs_stale_pre_writer_next_fire_at(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When an uncommitted concurrent writer holds the row lock across
+        ``tick_cron``'s suppression UPDATE and commits a new ``next_fire_at``,
+        the tick waits for the writer, preserves the writer's ``next_fire_at``,
+        and logs that committed timestamp — never the stale pre-writer value."""
+        schema = module_pg_schema.schema_name
+        settings = cron_settings(schema)
+        consumer_actor = "blocked_sup_consumer"
+        deferred_actor = "blocked_sup_deferred"
+        await seed_actor_config(clean_pg_conn, schema, consumer_actor)
+        await seed_actor_config(clean_pg_conn, schema, deferred_actor)
+        due = await server_hour_floor(clean_pg_conn)
+        await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=consumer_actor,
+            name="consumer",
+            cron_expr=_HOURLY,
+            next_fire_at=due - timedelta(minutes=2),
+            payload_factory="tests.test_rt_cron_harness.wedge_then_succeed",
+        )
+        deferred_id = await seed_schedule(
+            clean_pg_conn,
+            schema,
+            actor=deferred_actor,
+            name="deferred",
+            cron_expr=_HOURLY,
+            next_fire_at=due,
+            payload_factory="tests.test_rt_cron_harness.wedge_then_succeed",
+        )
+        target_next_fire_at = due + timedelta(hours=8)
+
+        clock = [2_000.0]
+        patch_ns(monkeypatch, cron_loop, "time", monotonic=lambda: clock[0])
+
+        holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            with wedge_events() as (entered, gate), structlog.testing.capture_logs() as logs:
+
+                async def _tick() -> int:
+                    async with clean_pg_conn.transaction():
+                        return await tick_cron(
+                            clean_pg_conn,
+                            settings,
+                            make_backend(settings),
+                            schema,
+                            new_uuid(),
+                        )
+
+                task = asyncio.create_task(_tick())
+                try:
+                    await entered.wait()
+                    async with holder.transaction():
+                        # Lock and re-phase the deferred schedule without
+                        # committing yet so tick_cron's suppression UPDATE
+                        # starts with the pre-writer snapshot and blocks on
+                        # this transaction's row lock.
+                        await holder.execute(
+                            f'UPDATE "{schema}".cron_schedules SET next_fire_at = $2 WHERE id = $1',  # noqa: S608  # Why: validated test-fixture schema identifier; values are $-bound.
+                            deferred_id,
+                            target_next_fire_at,
+                        )
+                        clock[0] += settings.dispatcher_command_timeout + 1.0
+                        gate.set()
+                        await wait_for_lock_waiter(
+                            holder,
+                            query_fragment=("cron_schedules", "SET next_fire_at = CASE"),
+                        )
+                    # Leaving the transaction commits target_next_fire_at and
+                    # unblocks tick_cron's suppression UPDATE.
+                    assert await task == 1
+                finally:
+                    gate.set()
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await task
+        finally:
+            await holder.close()
+
+        row = await schedule_row(clean_pg_conn, schema, deferred_id)
+        assert row["next_fire_at"] == target_next_fire_at
+        assert row["last_fired_at"] is None
+
+        deferred_events = [
+            e
+            for e in logs
+            if e.get("event") == "cron-fire-budget-deferred"
+            and e.get("schedule_id") == str(deferred_id)
+        ]
+        assert len(deferred_events) == 1
+        assert deferred_events[0]["next_fire_at"] == target_next_fire_at.isoformat()
+        assert deferred_events[0]["next_fire_at"] != due.isoformat()
         assert deferred_events[0].get("next_fire_at_preserved") is True
 
 

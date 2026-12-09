@@ -31,7 +31,7 @@ aggregation across pods.
 """
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
 from types import SimpleNamespace
 from typing import cast
 
@@ -338,3 +338,135 @@ async def test_demoted_cron_tick_does_not_republish_disabled_schedule_gauges(
     assert fired == 0
     assert _points(reader, "taskq.cron.disabled_schedules") == []
     assert _points(reader, "taskq.cron.failure_disabled_schedules") == []
+
+
+@pytest.mark.parametrize(
+    ("mid_tick_transition", "expected_disabled", "expected_failure_disabled"),
+    [
+        ("renew", [2], [1]),
+        ("demote", [], []),
+        ("demote_and_reelect", [], []),
+    ],
+    ids=["lease_renewal_publishes", "demotion_suppresses", "reelection_new_term_suppresses"],
+)
+async def test_maintenance_leader_cron_loop_fences_disabled_gauges_on_elected_at(
+    monkeypatch: pytest.MonkeyPatch,
+    mid_tick_transition: str,
+    expected_disabled: list[int],
+    expected_failure_disabled: list[int],
+) -> None:
+    """``MaintenanceLeader._cron_loop`` fences post-commit disabled-schedule
+    gauge publication on stable ``LeaderTerm.elected_at`` rather than object
+    identity: routine lease renewals keep publishing immediately, while
+    demotion or a subsequent re-election term blocks stale republish."""
+    import contextlib
+    from datetime import UTC, datetime, timedelta
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.worker.deps import LeaderTerm
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    schedule_id = new_uuid()
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    initial_elected_at = datetime(2026, 6, 1, 11, 55, tzinfo=UTC)
+    loop_now = asyncio.get_running_loop().time()
+
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": "postgresql://taskq:taskq@localhost:5432/taskq"},
+        validate=False,
+    )
+    is_leader = LeaderFlag()
+    is_leader.set()
+    deps = stub_deps(
+        SimpleNamespace(
+            liveness=LoopLiveness(),
+            is_leader=is_leader,
+            leader_conn=None,
+            owns_leader_conn=False,
+            settings=settings,
+        ),
+        term=LeaderTerm(elected_at=initial_elected_at, trusted_until=loop_now + 60.0),
+    )
+    leader = MaintenanceLeader(deps, new_uuid(), as_backend(FakeBackend()), clock=SystemClock())
+    shutdown = asyncio.Event()
+
+    class _CronLoopConn:
+        def get_server_pid(self) -> int:
+            raise AttributeError("no LISTEN on stub")
+
+        def is_closed(self) -> bool:
+            return False
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> AsyncGenerator[object]:
+            yield self
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "pg_try_advisory_xact_lock" in sql:
+                return [{"got": True}]
+            if "actor_config" in sql:
+                return []
+            if "consecutive_failures = s.consecutive_failures + 1" in sql:
+                return [
+                    {
+                        "id": schedule_id,
+                        "consecutive_failures": 3,
+                        "enabled": False,
+                        "auto_disabled": True,
+                    }
+                ]
+            if "AS failure_disabled_count" in sql:
+                if mid_tick_transition == "renew":
+                    # Routine lease renewal installs a fresh LeaderTerm instance
+                    # carrying the same elected_at and an extended trust window.
+                    deps.leader_term = LeaderTerm(
+                        elected_at=initial_elected_at,
+                        trusted_until=asyncio.get_running_loop().time() + 120.0,
+                    )
+                elif mid_tick_transition == "demote":
+                    leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercising the real synchronous demotion path mid-tick.
+                elif mid_tick_transition == "demote_and_reelect":
+                    leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercising demotion followed by re-election under a distinct term.
+                    deps.leader_term = LeaderTerm(
+                        elected_at=initial_elected_at + timedelta(seconds=10),
+                        trusted_until=asyncio.get_running_loop().time() + 120.0,
+                    )
+                    is_leader.set()
+                shutdown.set()
+                return [{"disabled_count": 2, "failure_disabled_count": 1}]
+            if "cron_schedules" in sql:
+                return [
+                    {
+                        "server_now": now,
+                        "id": schedule_id,
+                        "actor": "missing_actor",
+                        "cron_expr": "0 * * * *",
+                        "timezone": "UTC",
+                        "dst_strategy": "skip",
+                        "payload_factory": None,
+                        "metadata": {},
+                        "last_fired_at": None,
+                        "consecutive_failures": 2,
+                        "next_fire_at": now,
+                        "identity_key": None,
+                    }
+                ]
+            return []
+
+        async def fetchrow(self, sql: str, *args: object) -> dict[str, object]:
+            if "jsonb_object_agg" in sql:
+                return {"totals": "{}"}
+            raise AssertionError(f"unexpected fetchrow: {sql}")
+
+    leader._cron_conn = cast("object", _CronLoopConn())  # type: ignore[assignment]  # Why: minimal asyncpg connection double driving MaintenanceLeader._cron_loop.
+
+    await asyncio.wait_for(leader._cron_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]  # Why: driving MaintenanceLeader's real production _cron_loop callback.
+
+    assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == expected_disabled
+    assert [
+        p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")
+    ] == expected_failure_disabled

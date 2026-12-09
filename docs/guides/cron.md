@@ -66,7 +66,7 @@ cron("* * * * * */30", "ticker")
 | `timezone` | `str` | `"UTC"` | IANA timezone name (e.g. `"America/New_York"`). Controls when the cron expression fires. |
 | `dst_strategy` | `"skip" \| "firstof" \| "allof"` | `"skip"` | How DST gaps and overlaps are handled; see [DST strategies](#dst-strategies). |
 | `enabled` | `bool` | `True` | Whether the schedule is active at registration time. |
-| `definition_owner` | `CronDefinitionOwner` (`"operator" \| "code"`) | `"operator"` | Controls whether worker startup leaves existing schedule definitions untouched (`"operator"`, create-only) or converges them to match code (`"code"`). Orthogonal to lifecycle `owner`. |
+| `definition_owner` | `CronDefinitionOwner` (`"operator" \| "code"`) | `"operator"` | Controls whether worker startup leaves existing schedule definitions untouched (`"operator"`, create-only) or converges them to match code (`"code"`). Orthogonal to lifecycle `owner` (`CronScheduleOwner`, `"code" \| "operator"`). |
 
 `cron()` raises `ValueError` on invalid cron expressions, invalid timezones, invalid DST
 strategies, invalid `definition_owner`, or when both `payload_factory` and `static_payload`
@@ -551,7 +551,9 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   is preserved, recovered schedules whose stored `next_fire_at` still falls
   inside `TASKQ_CRON_CATCH_UP_WINDOW` will fire on the next cron tick, while
   older misses skip forward past the window. Each batch commits
-  independently; if a later batch fails or times out, earlier batches remain
+  independently in one forward-only keyset pass over `cron_schedules.id`
+  (concurrently newly eligible rows behind the cursor are handled by a rerun);
+  if a later batch fails or times out, earlier batches remain
   committed, a structured `schedule-bulk-drain-aborted` warning records the
   committed count, batch timing, and exception detail (and timeout aborts
   increment `taskq.schedule.bulk_drain_timeouts` labeled by `operation`; see

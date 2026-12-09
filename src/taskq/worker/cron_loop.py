@@ -372,8 +372,16 @@ def cron_disabled_counts_sql(schema: str) -> str:
     return shared_render(CRON_DISABLED_COUNTS_SQL_TEMPLATE, schema)
 
 
-async def fetch_cron_disabled_counts(conn: ConnLike, schema: str) -> tuple[int, int]:
-    """Return ``(disabled_count, failure_disabled_count)`` from ``cron_schedules``.
+@dataclass(frozen=True, slots=True)
+class CronDisabledCounts:
+    """Aggregate disabled-schedule counts sampled from ``cron_schedules``."""
+
+    disabled: int
+    failure_disabled: int
+
+
+async def fetch_cron_disabled_counts(conn: ConnLike, schema: str) -> CronDisabledCounts:
+    """Return disabled-schedule counts from ``cron_schedules``.
 
     Uses ``conn.fetch`` and validates the single-row aggregate contract loudly
     so missing contracted columns or an unexpected empty result fail clearly
@@ -383,7 +391,10 @@ async def fetch_cron_disabled_counts(conn: ConnLike, schema: str) -> tuple[int, 
     if len(rows) != 1:
         raise RuntimeError(f"cron disabled counts query returned {len(rows)} rows, expected 1")
     row = rows[0]
-    return int(row["disabled_count"]), int(row["failure_disabled_count"])
+    return CronDisabledCounts(
+        disabled=int(row["disabled_count"]),
+        failure_disabled=int(row["failure_disabled_count"]),
+    )
 
 
 # The commit-gate channel, ``cron_commit_gate_channel(schema)`` in
@@ -742,6 +753,12 @@ _SCHEDULE_PHASE_IDENTITY_PREDICATE: Final[str] = (
     "AND s.timezone = f.timezone "
     "AND s.dst_strategy = f.dst_strategy "
     "AND s.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at"
+)
+_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE: Final[str] = (
+    "OLD.cron_expr = f.cron_expr "
+    "AND OLD.timezone = f.timezone "
+    "AND OLD.dst_strategy = f.dst_strategy "
+    "AND OLD.next_fire_at IS NOT DISTINCT FROM f.original_next_fire_at"
 )
 """Guard shared by the post-fire success and suppression UPDATEs in :func:`tick_cron`.
 
@@ -1618,30 +1635,23 @@ async def tick_cron(
         # health, so no last_fired_at stamp (nothing fired), no
         # last_fire_error write, no consecutive_failures increment and no
         # reset either, a suppressed slot must neither punish nor amnesty.
-        # Guarded on _SCHEDULE_PHASE_IDENTITY_PREDICATE so a concurrent timing
-        # update, explicit re-phase, or admin skip is never overwritten; the
-        # outer LEFT JOIN surfaces the committed next_fire_at when a concurrent
-        # writer won, without taking a write lock on the preserved row.
+        # Uses the same CASE ... RETURNING shape as the success UPDATE above so
+        # PostgreSQL EvalPlanQual re-reads the committed row when blocked behind
+        # an uncommitted concurrent writer, guaranteeing RETURNING always
+        # observes the true committed next_fire_at rather than a stale
+        # statement-start snapshot.
         suppressed_rows: list[asyncpg.Record] = await conn.fetch(
-            f"WITH input AS ("
-            f"SELECT id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at "
+            f'UPDATE "{schema}".cron_schedules s '
+            f"SET next_fire_at = CASE "
+            f"WHEN {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
+            f"THEN f.next_fire ELSE s.next_fire_at END "
             f"FROM unnest("
             f"$1::uuid[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::timestamptz[]"
             f") "
-            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at)"
-            f"), "
-            f"updated AS ("
-            f'UPDATE "{schema}".cron_schedules s '
-            f"SET next_fire_at = f.next_fire "
-            f"FROM input f "
-            f"WHERE s.id = f.id AND {_SCHEDULE_PHASE_IDENTITY_PREDICATE} "
-            f"RETURNING s.id, s.next_fire_at"
-            f") "
-            f"SELECT i.id, COALESCE(u.next_fire_at, s.next_fire_at) AS next_fire_at, "
-            f"(u.id IS NOT NULL) AS next_fire_advanced "
-            f"FROM input i "
-            f"LEFT JOIN updated u ON u.id = i.id "
-            f'LEFT JOIN "{schema}".cron_schedules s ON s.id = i.id AND u.id IS NULL',
+            f"AS f(id, next_fire, cron_expr, timezone, dst_strategy, original_next_fire_at) "
+            f"WHERE s.id = f.id "
+            f"RETURNING s.id, s.next_fire_at, "
+            f"({_SCHEDULE_PHASE_IDENTITY_OLD_PREDICATE}) AS next_fire_advanced",
             [entry.schedule_id for entry in suppressed],
             [entry.next_fire_at for entry in suppressed],
             [str(entry.row["cron_expr"]) for entry in suppressed],
@@ -1668,18 +1678,18 @@ async def tick_cron(
             f'UPDATE "{schema}".cron_schedules s '
             f"SET last_fire_error = f.err, "
             f"consecutive_failures = s.consecutive_failures + 1, "
-            f"enabled = CASE WHEN s.consecutive_failures + 1 >= f.threshold "
+            f"enabled = CASE WHEN s.consecutive_failures + 1 >= $3::int "
             f"THEN false ELSE s.enabled END, "
-            f"disabled_by = CASE WHEN s.consecutive_failures + 1 >= f.threshold "
+            f"disabled_by = CASE WHEN s.consecutive_failures + 1 >= $3::int "
             f"THEN 'auto' ELSE s.disabled_by END "
-            f"FROM unnest($1::uuid[], $2::text[], $3::int[]) "
-            f"AS f(id, err, threshold) "
+            f"FROM unnest($1::uuid[], $2::text[]) "
+            f"AS f(id, err) "
             f"WHERE s.id = f.id AND s.enabled = true "
             f"RETURNING s.id, s.consecutive_failures, s.enabled, "
             f"(NOT s.enabled AND s.disabled_by = 'auto') AS auto_disabled",
             [failure.schedule_id for failure in failures],
             [failure.error_text for failure in failures],
-            [settings.cron_auto_disable_threshold] * len(failures),
+            settings.cron_auto_disable_threshold,
         )
         for rec in failure_rows:
             committed_failures[rec["id"]] = (
@@ -1702,7 +1712,7 @@ async def tick_cron(
     # an auto-disable AND OTel is enabled; steady-state reconciliation of
     # out-of-process disables/recoveries runs on the leader's periodic metrics
     # cadence (_queue_depth_loop) instead of scanning cron_schedules at 1 Hz.
-    disabled_counts_after: tuple[int, int] | None = (
+    disabled_counts_after: CronDisabledCounts | None = (
         await fetch_cron_disabled_counts(conn, schema)
         if any_auto_disable and otel_enabled()
         else None
@@ -1870,8 +1880,8 @@ async def tick_cron(
         reconcile_cron_failures(failure_totals)
 
         if disabled_counts_after is not None and (is_leader is None or is_leader()):
-            update_disabled_schedules_count(disabled_counts_after[0])
-            update_failure_disabled_schedules_count(disabled_counts_after[1])
+            update_disabled_schedules_count(disabled_counts_after.disabled)
+            update_failure_disabled_schedules_count(disabled_counts_after.failure_disabled)
 
         for entry in suppressed:
             if entry.skipped_slots:
@@ -1920,7 +1930,7 @@ async def tick_cron(
                         else {}
                     )
                 else:
-                    sup_next_iso = entry.next_fire_at.isoformat()
+                    sup_next_iso = None
                     sup_preserved_fields = {}
                 log.info(
                     "cron-fire-budget-deferred",
