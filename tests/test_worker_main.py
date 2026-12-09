@@ -16,7 +16,7 @@ import inspect
 import json
 import logging
 import signal
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,9 +25,11 @@ from uuid import UUID
 import pytest
 import structlog.testing
 
+from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, JobRow
 from taskq.connections import WorkerConnections
+from taskq.di import ProviderRegistry, Scope
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import FakeBackend
 from taskq.testing.health import unique_health_sock_path
@@ -559,6 +561,365 @@ async def test_sibling_raises_exceptiongroup_propagates(settings: WorkerSettings
 
     assert h.install_count >= 1
     assert h.dereg_count == 1
+
+
+# ── DI scope teardown on every startup exit path ────────────────────
+
+
+class _ProcessScopedResource:
+    """PROCESS-scoped provider; its release is the teardown ledger's evidence."""
+
+
+class _SecondProcessScopedResource:
+    """A second PROCESS-scoped provider (LIFO order inside the scope)."""
+
+
+class _ThreadScopedResource:
+    """THREAD-scoped provider."""
+
+
+class _LoopScopedResource:
+    """LOOP-scoped provider."""
+
+
+class _InterruptedScopedResource:
+    """The provider whose factory fails or is cancelled during bootstrap."""
+
+
+def _register_released_provider[P](
+    registry: ProviderRegistry,
+    provider_type: type[P],
+    scope: Scope,
+    marker: str,
+    teardown_order: list[str],
+) -> None:
+    """Register an async-generator provider that records *marker* on release."""
+
+    async def _factory() -> AsyncIterator[P]:
+        yield provider_type()
+        teardown_order.append(marker)
+
+    registry.register_factory(provider_type, scope, _factory)
+
+
+def _register_scope_providers(registry: ProviderRegistry, teardown_order: list[str]) -> None:
+    """One released provider per scope."""
+    _register_released_provider(
+        registry, _ProcessScopedResource, Scope.PROCESS, "process", teardown_order
+    )
+    _register_released_provider(
+        registry, _ThreadScopedResource, Scope.THREAD, "thread", teardown_order
+    )
+    _register_released_provider(registry, _LoopScopedResource, Scope.LOOP, "loop", teardown_order)
+
+
+def _tap_scope_shutdown(monkeypatch: pytest.MonkeyPatch, lifecycle: list[str]) -> None:
+    """Record each DI scope's shutdown entry point, then run the real teardown.
+
+    ``shutdown`` is where a scope releases its providers; recording the call
+    proves the bootstrap registered it exactly once and in stack order.
+    """
+
+    def _tap(scope_cls: type[ProcessScope | ThreadScope | LoopScope], marker: str) -> None:
+        real_shutdown = scope_cls.shutdown
+
+        async def _recording_shutdown(self: ProcessScope | ThreadScope | LoopScope) -> None:
+            lifecycle.append(marker)
+            await real_shutdown(self)
+
+        monkeypatch.setattr(scope_cls, "shutdown", _recording_shutdown)
+
+    _tap(ProcessScope, "process")
+    _tap(ThreadScope, "thread")
+    _tap(LoopScope, "loop")
+
+
+def _tap_workflow_deps_teardown(monkeypatch: pytest.MonkeyPatch, lifecycle: list[str]) -> None:
+    """Make the worker workflow-capable and record its deps release.
+
+    The projection and collectors are stubbed empty: this module proves the
+    teardown order, the flows suites own what gets projected.
+    """
+    import taskq.workflows._worker_execution as wf_execution
+
+    monkeypatch.setattr(wf_execution, "workflow_execution_capable", lambda: True)
+    monkeypatch.setattr(wf_execution, "project_workflow_actor_configs", lambda: [])
+    monkeypatch.setattr(wf_execution, "collect_workflow_rate_limits", lambda registry: ([], []))
+    monkeypatch.setattr(wf_execution, "collect_workflow_reservations", lambda registry: ([], []))
+    monkeypatch.setattr(wf_execution, "workflow_deps_factory_count", lambda: 0)
+
+    async def _teardown_worker_workflow_state(worker_id: UUID) -> None:
+        del worker_id
+        lifecycle.append("workflow-deps")
+
+    monkeypatch.setattr(
+        wf_execution, "teardown_worker_workflow_state", _teardown_worker_workflow_state
+    )
+
+
+@pytest.mark.parametrize(
+    ("failed_scope", "expected_teardown"),
+    [
+        (Scope.PROCESS, ["second-process", "process"]),
+        (Scope.THREAD, ["thread", "second-process", "process"]),
+        (Scope.LOOP, ["loop", "thread", "second-process", "process"]),
+    ],
+    ids=["process", "thread", "loop"],
+)
+async def test_provider_failure_mid_bootstrap_tears_down_opened_di_scopes(
+    settings: WorkerSettings,
+    failed_scope: Scope,
+    expected_teardown: list[str],
+) -> None:
+    """A factory failure releases every provider already opened, in LIFO
+    order, and propagates before worker registration or consumption."""
+    teardown_order: list[str] = []
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+    _register_released_provider(
+        registry, _SecondProcessScopedResource, Scope.PROCESS, "second-process", teardown_order
+    )
+    failure = RuntimeError(f"{failed_scope.name} provider factory exploded")
+
+    async def _exploding_provider() -> _InterruptedScopedResource:
+        raise failure
+
+    registry.register_factory(_InterruptedScopedResource, failed_scope, _exploding_provider)
+
+    with _use_test_harness(settings) as h:
+        with pytest.raises(RuntimeError) as exc_info:
+            await _main(settings, _registry=registry)
+
+        assert exc_info.value is failure
+        assert h.register_count == 0
+        assert h.consumer_count == 0
+
+    assert teardown_order == expected_teardown
+
+
+@pytest.mark.parametrize(
+    ("cancelled_scope", "expected_teardown"),
+    [
+        (Scope.PROCESS, ["process"]),
+        (Scope.THREAD, ["thread", "process"]),
+        (Scope.LOOP, ["loop", "thread", "process"]),
+    ],
+    ids=["process", "thread", "loop"],
+)
+async def test_bootstrap_cancellation_tears_down_opened_di_scopes(
+    settings: WorkerSettings,
+    cancelled_scope: Scope,
+    expected_teardown: list[str],
+) -> None:
+    """Cancelling any scope's bootstrap releases every provider already
+    opened, in LIFO order, and lets the cancellation propagate."""
+    teardown_order: list[str] = []
+    provider_entered = asyncio.Event()
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+
+    async def _parked_provider() -> _InterruptedScopedResource:
+        provider_entered.set()
+        await asyncio.Event().wait()
+        return _InterruptedScopedResource()
+
+    registry.register_factory(_InterruptedScopedResource, cancelled_scope, _parked_provider)
+
+    with _use_test_harness(settings) as h:
+        worker = asyncio.create_task(_main(settings, _registry=registry))
+        await asyncio.wait_for(provider_entered.wait(), timeout=30.0)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+        assert h.register_count == 0
+        assert h.consumer_count == 0
+
+    assert teardown_order == expected_teardown
+
+
+async def test_actor_config_drift_after_bootstrap_tears_down_opened_di_scopes(
+    settings: WorkerSettings,
+) -> None:
+    """A post-bootstrap startup refusal (actor-config drift) releases every
+    scope that opened, in LIFO order, and the refusal still propagates."""
+    from pydantic import BaseModel
+
+    from taskq import actor
+    from taskq.exceptions import ActorConfigDriftError, ActorConfigDriftList
+
+    teardown_order: list[str] = []
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+
+    class _Payload(BaseModel):
+        value: str = "ok"
+
+    @actor(name="di_scope_teardown_child")
+    async def _child(payload: _Payload) -> None:
+        del payload
+
+    async def _raising_drift(*args: object, **kwargs: object) -> None:
+        raise ActorConfigDriftList(
+            (
+                ActorConfigDriftError(
+                    actor=_child.name,
+                    field="metadata",
+                    registered={"cap": 1},
+                    stored={"cap": 2},
+                ),
+            )
+        )
+
+    with (
+        _use_test_harness(settings),
+        patch("taskq.worker._bootstrap.sync_actor_config", new=_raising_drift),
+        pytest.raises(ActorConfigDriftList),
+    ):
+        await _main(settings, actor_registry={_child.name: _child}, _registry=registry)
+
+    assert teardown_order == ["loop", "thread", "process"]
+
+
+@pytest.mark.parametrize(
+    ("patch_target", "wrapped"),
+    [
+        ("taskq.worker.run.register_worker", False),
+        ("taskq.worker._bootstrap.refresh_subscribed_queue_caps", True),
+    ],
+    ids=["register-worker", "queue-cap-reconcile"],
+)
+async def test_post_bootstrap_startup_failure_tears_down_opened_di_scopes(
+    settings: WorkerSettings,
+    patch_target: str,
+    wrapped: bool,
+) -> None:
+    """A required startup step failing after bootstrap releases all scopes;
+    queue-cap reconciliation retains its original failure as the cause."""
+    teardown_order: list[str] = []
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+    failure = RuntimeError("required startup step failed")
+
+    async def _failing_startup_step(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    with (
+        _use_test_harness(settings) as h,
+        patch(patch_target, new=_failing_startup_step),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        await _main(settings, _registry=registry)
+
+    assert h.consumer_count == 0
+
+    propagated = exc_info.value.__cause__ if wrapped else exc_info.value
+    assert propagated is failure
+    assert teardown_order == ["loop", "thread", "process"]
+
+
+@pytest.mark.parametrize(
+    "patch_target",
+    [
+        "taskq.worker.run.register_worker",
+        "taskq.worker._bootstrap.refresh_subscribed_queue_caps",
+    ],
+    ids=["register-worker", "queue-cap-reconcile"],
+)
+async def test_post_bootstrap_startup_cancellation_tears_down_opened_di_scopes(
+    settings: WorkerSettings,
+    patch_target: str,
+) -> None:
+    """Cancelling a required post-bootstrap startup step releases all scopes
+    and propagates the cancellation rather than converting it to an error."""
+    teardown_order: list[str] = []
+    startup_step_entered = asyncio.Event()
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+
+    async def _parked_startup_step(*args: object, **kwargs: object) -> None:
+        startup_step_entered.set()
+        await asyncio.Event().wait()
+
+    with _use_test_harness(settings) as h, patch(patch_target, new=_parked_startup_step):
+        worker = asyncio.create_task(_main(settings, _registry=registry))
+        await asyncio.wait_for(startup_step_entered.wait(), timeout=30.0)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    assert h.consumer_count == 0
+
+    assert teardown_order == ["loop", "thread", "process"]
+
+
+async def test_graceful_shutdown_tears_down_di_scopes_once_in_lifo_order(
+    settings: WorkerSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clean shutdown runs each scope's teardown exactly once, in the
+    documented order: workflow deps -> loop -> thread -> process -> deps stack."""
+    # The workflow-deps leg of the order only exists on a flows-enabled worker.
+    settings.workflows_enabled = True
+    teardown_order: list[str] = []
+    lifecycle: list[str] = []
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+    _tap_scope_shutdown(monkeypatch, lifecycle)
+    _tap_workflow_deps_teardown(monkeypatch, lifecycle)
+
+    with _use_test_harness(settings) as h:
+        deps = h.deps
+        assert deps is not None and deps._exit_stack is not None
+        deps._exit_stack.callback(lifecycle.append, "worker-deps")
+
+        assert await _main(settings, _registry=registry) == 0
+
+    assert teardown_order == ["loop", "thread", "process"]
+    assert lifecycle == ["workflow-deps", "loop", "thread", "process", "worker-deps"]
+
+
+async def test_runtime_failure_tears_down_di_scopes_in_lifo_order(
+    settings: WorkerSettings,
+) -> None:
+    """A sibling crash drains the TaskGroup, releases every DI scope in LIFO
+    order, and preserves the original sibling failure in the ExceptionGroup."""
+    teardown_order: list[str] = []
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+    failure = RuntimeError("heartbeat failed during runtime")
+
+    with _use_test_harness(settings, set_shutdown=False) as h:
+        h.heartbeat_exc = failure
+        with pytest.raises(ExceptionGroup) as exc_info:
+            await _main(settings, _registry=registry)
+
+    assert exc_info.value.exceptions == (failure,)
+    assert teardown_order == ["loop", "thread", "process"]
+
+
+async def test_runtime_cancellation_tears_down_di_scopes_in_lifo_order(
+    settings: WorkerSettings,
+) -> None:
+    """External cancellation drains the running siblings, releases every DI
+    scope in LIFO order, and reaches the caller as CancelledError."""
+    teardown_order: list[str] = []
+    consumer_started = asyncio.Event()
+    registry = ProviderRegistry()
+    _register_scope_providers(registry, teardown_order)
+
+    async def _mark_consumer_started(*args: object, **kwargs: object) -> None:
+        consumer_started.set()
+
+    with _use_test_harness(settings, set_shutdown=False) as h:
+        h.consumer_side_effect = _mark_consumer_started
+        worker = asyncio.create_task(_main(settings, _registry=registry))
+        await asyncio.wait_for(consumer_started.wait(), timeout=30.0)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    assert teardown_order == ["loop", "thread", "process"]
 
 
 # ── register_worker SQL shape ───────────────────────────────────────

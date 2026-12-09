@@ -1,13 +1,15 @@
 """Concrete ProviderRegistry, registration API and seal mechanics.
 
 The public surface (register_value / register_factory / register_class,
-has_provider, get[T], providers, validate) matches the
+has_provider, get[T], is_sealed, providers, validate, check_valid) matches the
 published block. The validate() method delegates the five-phase startup
-validation algorithm to ``_di._validate.run_validation``.
+validation algorithm to ``_di._validate.run_validation``; check_valid() runs
+the same walk without sealing the registry.
 """
 
 import inspect
 import warnings
+from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -214,6 +216,16 @@ class ProviderRegistry:
         )  # Why: internal map is dict[type, ProviderEntry[object]] (erasure boundary); get[T] recovers the type parameter
 
     @property
+    def is_sealed(self) -> bool:
+        """Whether :meth:`validate` has sealed this registry.
+
+        A caller that resolves a registry from a reference (``--di-registry``)
+        checks this: the bootstrapping consumer still has to register the
+        providers it owns, so a sealed registry cannot be handed over.
+        """
+        return self._sealed
+
+    @property
     def providers(self) -> dict[type, ProviderEntry[object]]:
         """Shallow copy preventing external mutation.
 
@@ -294,6 +306,62 @@ class ProviderRegistry:
             )
         finally:
             self._validating = False
+
+    def check_valid(
+        self,
+        actors: list["ActorRef[Any, Any]"] | None = None,
+        *,
+        extra_provided: Mapping[type, Scope] | None = None,
+        rate_limit_registry: "RateLimitRegistry | None" = None,
+    ) -> None:
+        """Run :meth:`validate`'s graph walk without sealing or mutating this registry.
+
+        Why this exists: a one-shot configuration check (``taskq workgroup
+        validate``) may run in a process that also holds the application's
+        module-level registry. Calling :meth:`validate` there would seal that
+        registry and fill its plan cache, so a later in-process worker could no
+        longer register the providers it owns. This walks the same phases and
+        discards the plan, leaving ``providers``, ``is_sealed``, and every
+        cache untouched.
+
+        *extra_provided* names providers a worker will register itself, mapped
+        to the scope it registers them at, so a graph depending on a built-in
+        such as ``asyncpg.Pool`` validates against the child's real
+        registration instead of failing as missing. A type the caller already
+        registered is never overridden by an entry here, matching the worker's
+        own "user registration wins" rule.
+
+        *rate_limit_registry* enables the same actor rate-limit and reservation
+        name check as :meth:`validate`. Actor-declared primitive instances count
+        as provided because worker bootstrap registers them before validation.
+
+        Raises ``DIError`` if this registry is already sealed by
+        :meth:`validate` (rather than silently trusting prior validation
+        against a potentially different actor or provider set), and raises the
+        same ``MissingProvider`` / ``DependencyCycle`` / ``ScopeViolation`` a
+        worker's startup validation would.
+        """
+        if self._sealed:
+            raise DIError("registry is already sealed by validate()")
+        providers: dict[type, ProviderEntry[object]] = self._providers
+        if extra_provided:
+            providers = dict(self._providers)
+            for provided_type, scope in extra_provided.items():
+                if provided_type not in providers:
+                    providers[provided_type] = ProviderEntry[object](
+                        type_=provided_type,
+                        scope=scope,
+                        kind="value",
+                        impl=None,
+                        factory_shape=FactoryShape.VALUE,
+                    )
+        run_validation(
+            providers,
+            self._dep_edges,
+            actors,
+            rate_limit_registry,
+            actor_primitives_provided=True,
+        )
 
 
 def _collect_dep_edges(

@@ -57,6 +57,7 @@ from taskq._cli_common import (
     duration_flag,
     format_max_attempts,
     load_cli_settings,
+    load_di_registry,
     load_pg_credential_provider,
     load_redis_credential_provider,
     resolve_provider_ref,
@@ -76,8 +77,13 @@ from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
-from taskq._refs import RefResolutionError, resolve_ref
-from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG, append_shell_option, bounded_line
+from taskq._refs import RefResolutionError, resolve_ref, validate_ref_syntax
+from taskq._text import (
+    DI_REGISTRY_EXAMPLE,
+    PG_CREDENTIAL_PROVIDER_FLAG,
+    append_shell_option,
+    bounded_line,
+)
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -127,12 +133,17 @@ from taskq.connections import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
     MAX_QUEUE_MAX_CONCURRENT,
+    NO_DI_REGISTRY_REF,
 )
 from taskq.exceptions import (
     ActorConfigDriftList,
     ActorDeregistrationError,
     ActorNotFoundError,
+    DependencyCycle,
+    DIError,
     EmptyFilterError,
+    MissingProvider,
+    ScopeViolation,
     UnsupportedPostgresVersionError,
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
@@ -541,6 +552,32 @@ def _credential_connections(
     return conns, pg_provider, redis_provider
 
 
+def _di_validation_message(
+    exc: MissingProvider | DependencyCycle | ScopeViolation | DIError,
+    *,
+    di_registry_configured: bool,
+) -> str:
+    """The stderr line for a DI startup-validation refusal.
+
+    An actor whose provider nothing registered is usually a deployment that
+    never handed its registry over. When no ``--di-registry`` /
+    ``TASKQ_DI_REGISTRY`` is configured at all, the message names the setting
+    that would have supplied it; when one *was* configured the refusal is
+    about that registry's graph, so the operator is not told to set what is
+    already set.
+    """
+    if isinstance(exc, MissingProvider) and not di_registry_configured:
+        return (
+            f"{exc}\n"
+            "No --di-registry / TASKQ_DI_REGISTRY is configured for this worker, so "
+            "only TaskQ's built-in providers are registered. If the missing provider "
+            "is one your application supplies, register it in a "
+            "taskq.di.ProviderRegistry and name that registry with --di-registry "
+            "module:attr or TASKQ_DI_REGISTRY."
+        )
+    return str(exc)
+
+
 @worker_app.callback(invoke_without_command=True)
 def worker(
     actors: str = typer.Option(
@@ -678,6 +715,19 @@ def worker(
         "ref resolves to taskq.auth:USE_STATIC_CREDENTIALS, directly or from a "
         "factory. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
     ),
+    di_registry: str | None = typer.Option(
+        None,
+        "--di-registry",
+        help="Module:attr reference to this worker's ProviderRegistry (e.g. "
+        f"{DI_REGISTRY_EXAMPLE}): an instance, or a synchronous zero-arg factory "
+        "returning one, that the application has not validated yet. The worker "
+        "registers its own providers and validates the result, so the "
+        "application's Clock, asyncpg pools, ErrorReporter, and RateLimitRegistry "
+        "take precedence over the built-in defaults. Use "
+        f"{NO_DI_REGISTRY_REF} to declare that no application providers exist. "
+        "Overrides TASKQ_DI_REGISTRY; an empty value is refused rather than "
+        "treated as unset.",
+    ),
 ) -> None:
     """Start a TaskQ worker consuming from the given actor registry."""
     if no_metrics_tcp and metrics_port is not None:
@@ -734,12 +784,32 @@ def worker(
         # as the static shared path (that operator asked for the shared
         # path and keeps its collision warning).
         settings.health_socket_path = default_worker_health_socket_path()
+    if no_health_tcp:
+        settings.health_port = None
+
+    # Resolved outside dotenvmodel on purpose: an empty optional value coerces
+    # to None on the way through the cascade, which would silently drop a
+    # `--di-registry ""` (e.g. an unset shell variable) instead of refusing it.
+    # The explicit flag is written back so WorkerSettings injected into
+    # application code reflects the winning ref; _worker_main receives the
+    # resolved ProviderRegistry via di_registry=.
+    effective_di_ref = resolve_provider_ref(di_registry, settings.di_registry)
+    if di_registry is not None:
+        settings.di_registry = di_registry
+    # Before any credential provider is opened or OTel state changes: a bad DI
+    # ref must exit 1 without fetching a token, configuring an exporter, or
+    # neutralizing Prometheus environment variables this process would then
+    # have to restore.
+    resolved_di_registry = (
+        load_di_registry(effective_di_ref, option="--di-registry")
+        if effective_di_ref is not None
+        else None
+    )
+
     # Applied after WorkerSettings.load() (and before configure_exporters /
     # worker bootstrap) so neither inherited env vars, .env files,
     # DOTENV_OVERRIDE=true, nor OTel-native Prometheus pull env vars can
     # re-enable a colliding child TCP listener.
-    if no_health_tcp:
-        settings.health_port = None
     if no_metrics_tcp:
         settings.metrics_port = None
         neutralize_prometheus_pull_env(os.environ, strip_exporter=True)
@@ -780,6 +850,7 @@ def worker(
         code = _worker_main(
             settings,
             actor_registry=registry,
+            di_registry=resolved_di_registry,
             connections=connections,
             pg_credential_provider=pg_provider,
             until_idle=until_idle,
@@ -797,6 +868,11 @@ def worker(
         # Why: the remedy hint is folded into ActorConfigDriftList.__str__
         # itself (see exceptions.py), don't print it a second time here.
         typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    except (MissingProvider, DependencyCycle, ScopeViolation, DIError) as e:
+        typer.echo(
+            _di_validation_message(e, di_registry_configured=effective_di_ref is not None), err=True
+        )
         raise typer.Exit(code=1) from None
     except InvalidPasswordError as e:
         # The default DSN points at localhost:5432 (quick-start.md); a
@@ -827,6 +903,17 @@ def dev_watch(
         int,
         typer.Option("--grace-period", min=0, help="Seconds before SIGKILL. Default: 5."),
     ] = 5,
+    di_registry: Annotated[
+        str | None,
+        typer.Option(
+            "--di-registry",
+            help="Module:attr reference to the worker's ProviderRegistry (e.g. "
+            f"{DI_REGISTRY_EXAMPLE}) forwarded to every spawned child worker. "
+            "Syntax-checked here without importing it; the child resolves it. "
+            f"Use {NO_DI_REGISTRY_REF} to declare that no application providers "
+            "exist. Overrides the child's TASKQ_DI_REGISTRY.",
+        ),
+    ] = None,
 ) -> None:
     """Run a worker in dev mode with auto-reload on file changes."""
     module_name, sep, attr_name = actors.partition(":")
@@ -836,6 +923,16 @@ def dev_watch(
             err=True,
         )
         raise typer.Exit(code=1)
+
+    # Syntax-only guard: refuse a malformed ref before any child spawns. The
+    # referenced registry is resolved by each child worker in its fresh
+    # interpreter; importing it here would defeat dev-mode reload semantics.
+    if di_registry is not None:
+        try:
+            validate_ref_syntax(di_registry, example=DI_REGISTRY_EXAMPLE)
+        except RefResolutionError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
 
     try:
         module = importlib.import_module(module_name)
@@ -862,7 +959,12 @@ def dev_watch(
 
     with asyncio.Runner() as runner:
         runner.run(
-            dev_watch_loop(actors, watch_paths=watch_paths, grace_period=float(grace_period))
+            dev_watch_loop(
+                actors,
+                watch_paths=watch_paths,
+                grace_period=float(grace_period),
+                di_registry=di_registry,
+            )
         )
 
 
@@ -3049,6 +3151,7 @@ def workgroup_validate(
         WorkgroupStartupError,
         load_workgroup_config,
         resolve_workgroup_runtime,
+        validate_worker_di_registries,
     )
 
     try:
@@ -3062,6 +3165,7 @@ def workgroup_validate(
 
     try:
         runtime = resolve_workgroup_runtime(cfg)
+        di_registry_refs = validate_worker_di_registries(cfg)
     except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
@@ -3101,9 +3205,12 @@ def workgroup_validate(
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
         metrics = f" metrics_port={w.metrics_port}" if w.metrics_port is not None else ""
+        di_registry = (
+            f" di_registry={di_registry_refs[w.name]}" if w.name in di_registry_refs else ""
+        )
         typer.echo(
             f"  {w.name}: queues={w.queues} "
-            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}{metrics}"
+            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}{metrics}{di_registry}"
         )
 
 

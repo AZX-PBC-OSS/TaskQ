@@ -17,7 +17,6 @@ or distinctly when the worker consumes no queues at all.
 
 import asyncio
 import contextlib
-import importlib
 import logging
 import math
 import signal
@@ -55,7 +54,7 @@ from taskq.auth import (
     reload_schedule_of,
 )
 from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
-from taskq.backend.clock import Clock, SystemClock
+from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.connections import (
@@ -80,9 +79,8 @@ from taskq.cron import (
     CronScheduleSpec,
     compute_next_fire_after,
 )
-from taskq.exceptions import DIError, MissingProvider, UnknownQueueError
+from taskq.exceptions import MissingProvider, UnknownQueueError
 from taskq.obs import (
-    ErrorReporter,
     clear_slot_pool_occupancy_source,
     events_level_filter,
     get_events_level,
@@ -98,15 +96,24 @@ from taskq.obs import (
 )
 from taskq.progress._flush import progress_flush_loop
 from taskq.queue_capacity import QueueCapacityPolicy
-from taskq.ratelimit._provider import register_rate_limit_registry
-from taskq.ratelimit.refs import KeyedRateLimitRef
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
-from taskq.ratelimit.registry import registry as rl_registry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.worker._cron_recovery import revert_stale_auto_disable
+from taskq.worker._di_guards import (
+    redis_extra_installed as _redis_extra_installed,
+)
+from taskq.worker._di_guards import (
+    register_worker_loop_providers,
+    register_worker_process_providers,
+    validate_pre_deps_di_guards,
+    validate_worker_di_graph,
+)
+from taskq.worker._di_guards import (
+    resolve_rate_limit_registry as _resolve_rl_registry,
+)
 from taskq.worker._isolate import (
     IsolatedProcessPool,
     verify_isolated_actors_resolvable,
@@ -156,70 +163,6 @@ _sibling_crashes = get_meter().create_counter(
 )
 
 
-def _redis_extra_installed() -> bool:
-    """Whether the ``[redis]`` extra is importable in this environment.
-
-    Probes by importing: an "is the optional extra installed" check can
-    only be answered reliably by the import itself. The parent package is
-    imported first because
-    both cheap alternatives lie: ``find_spec`` on a dotted name raises
-    ``ModuleNotFoundError`` when the parent is absent (the very state this
-    check exists to detect), and a ``redis.asyncio`` entry lingering in
-    ``sys.modules`` answers "present" even when ``redis`` itself is
-    unimportable.
-    """
-    try:
-        importlib.import_module("redis")
-        importlib.import_module("redis.asyncio")
-    except ImportError:
-        return False
-    return True
-
-
-def _validate_error_reporter_scope(registry: ProviderRegistry) -> None:
-    """Refuse an ErrorReporter registered at a scope the hook cannot outlive.
-
-    A terminal-failure hook runs after the actor's invocation scope has
-    closed, so a TRANSIENT registration can never resolve. The per-dispatch
-    guard degrades that shape to a skipped hook behind a window-gated
-    WARNING; if the guard were the only check, a misregistered reporter
-    would surface as a fleet that reports nothing while looking configured.
-    Failing worker startup names the registration before any job exists,
-    where fixing it costs nothing.
-    """
-    if not registry.has_provider(ErrorReporter):
-        return
-    entry = registry.get(ErrorReporter)
-    if entry.scope in (Scope.PROCESS, Scope.THREAD, Scope.LOOP):
-        return
-    # A di misregistration, typed like the ones registry.validate raises.
-    raise DIError(
-        f"ErrorReporter is registered at {entry.scope.name} scope; a terminal-failure "
-        "hook outlives the actor invocation and must be PROCESS, THREAD or LOOP scoped"
-    )
-
-
-def _redis_configured(
-    settings: WorkerSettings,
-    registry: ProviderRegistry,
-    *,
-    redis_client: object | None = None,
-) -> bool:
-    """Redis is available to rate limiters via WorkerConnections, TASKQ_REDIS_URL, or DI.
-
-    A caller-supplied ``WorkerConnections.redis_client`` / ``redis_client_factory``
-    (resolved onto ``deps.redis_client``) or a user-supplied ``redis.asyncio.Redis``
-    DI provider satisfies the requirement even when ``TASKQ_REDIS_URL`` is unset.
-    """
-    if redis_client is not None or settings.redis_url is not None:
-        return True
-    if not _redis_extra_installed():
-        return False
-    import redis.asyncio as redis_async
-
-    return registry.has_provider(redis_async.Redis)
-
-
 def _emit_progress_fanout_unconfigured_warning(redis_client: object | None) -> None:
     """Warn once when this worker's progress publishes cannot fan out.
 
@@ -234,7 +177,7 @@ def _emit_progress_fanout_unconfigured_warning(redis_client: object | None) -> N
 
     The predicate is *redis_client*, ``WorkerDeps.redis_client`` at the
     call site: the exact object the publish block tests. It is
-    deliberately not ``_redis_configured``, the rate-limit gate's
+    deliberately not ``has_redis_configured``, the rate-limit gate's
     predicate: a user-registered ``redis.asyncio.Redis`` DI provider
     serves rate limiters while never reaching ``WorkerDeps.redis_client``,
     so the gate's predicate would suppress this warning for a deployment
@@ -242,9 +185,9 @@ def _emit_progress_fanout_unconfigured_warning(redis_client: object | None) -> N
     fully resolved before the call site runs, so the check is exact at
     the moment it fires.
 
-    Placement: after the rate-limit gate, so a boot about to crash on
-    Redis-backed limits does not also warn about progress fanout. Every
-    crash before that line (settings validation, import failures, the
+    Placement: after the DI and rate-limit validation gate, so a boot about
+    to crash on Redis-backed limits does not also warn about progress fanout.
+    Every crash before that line (settings validation, import failures, the
     schema-currency refusal, a failed deps open) leaves no worker
     serving jobs at all, so there is no live fanout to warn about; the
     call sits before the TaskGroup starts any actor, so no publish can
@@ -262,44 +205,6 @@ def _emit_progress_fanout_unconfigured_warning(redis_client: object | None) -> N
             "500 ms polling"
         ),
     )
-
-
-def _served_redis_rate_limits(
-    actor_registry: Mapping[str, ActorRef[Any, Any]] | None,
-    rl_registry: RateLimitRegistry,
-) -> list[str]:
-    """Names of redis-backed rate limits declared by this worker's actors.
-
-    Scoped to served actors: the rate-limit registry is process-global and
-    may carry limits for actors this worker never dispatches, a global
-    scan would brick an unrelated worker. Walks both named limits
-    (resolved against the registry) and :class:`KeyedRateLimitRef`
-    declarations, whose concrete buckets materialize only at first acquire
-    and are therefore invisible to a registry scan.
-
-    ``rl_registry`` is the **resolved** registry for this worker (from
-    :func:`_resolve_rl_registry`), not the module-level singleton, a
-    user-supplied custom registry via DI must be scanned, otherwise
-    Redis-backed limits on the custom registry are invisible at startup
-    (false negative → per-dispatch crash) and singleton-only limits cause
-    spurious startup errors (false positive).
-    """
-    if not actor_registry:
-        return []
-    offending: set[str] = set()
-    for ref in actor_registry.values():
-        for limit in ref.rate_limits:
-            if isinstance(limit, str):
-                prim = rl_registry.rate_limits.get(limit)
-                if prim is not None and prim.backend == "redis":
-                    offending.add(limit)
-            elif isinstance(limit, KeyedRateLimitRef):
-                if limit.backend == "redis":
-                    offending.add(limit.base_name)
-            else:
-                if limit.backend == "redis":
-                    offending.add(limit.name)
-    return sorted(offending)
 
 
 def _warn_unregistered_workflow_reservations(
@@ -1224,57 +1129,6 @@ def _emit_retired_queue_assignments_advisory(
     )
 
 
-def _resolve_rl_registry(
-    explicit: RateLimitRegistry | None,
-    di_registry: ProviderRegistry,
-) -> RateLimitRegistry:
-    """Resolve this worker's ``RateLimitRegistry`` (documented order).
-
-    1. An explicit ``rate_limit_registry=`` argument wins, but co-present
-       with a DI ``RateLimitRegistry`` provider it raises ``TypeError``
-       (ambiguous: bootstrap and dispatch would diverge).
-    2. A ``RateLimitRegistry`` provider pre-registered in *di_registry* ,
-       **value providers only, at ``Scope.LOOP``**: a factory/class provider
-       would split-brain (bootstrap using one instance while LOOP-scope
-       dispatch resolution produced another), so it fails fast with
-       ``TypeError``.  A non-LOOP scope fails fast too, dispatch resolves
-       the registry from the LOOP-scope cache, so any other scope would
-       bootstrap against one instance while dispatch found none (silently
-       disabling rate limiting).
-    3. The module singleton (unchanged backwards-compatible default).
-
-    Naming: ``_registry`` / *di_registry* is the DI ``ProviderRegistry``
-    (container); the returned object is the ``RateLimitRegistry``
-    (primitive store). They are unrelated despite the similar names.
-    """
-    if explicit is not None and di_registry.has_provider(RateLimitRegistry):
-        raise TypeError(
-            "rate_limit_registry= was passed explicitly AND a RateLimitRegistry "
-            "provider is registered in di_registry, ambiguous configuration; "
-            "pass one or the other, not both"
-        )
-    if explicit is not None:
-        return explicit
-    if di_registry.has_provider(RateLimitRegistry):
-        entry = di_registry.get(RateLimitRegistry)
-        if entry.kind != "value":
-            raise TypeError(
-                "RateLimitRegistry must be registered as a value provider "
-                f"(register_value), got kind={entry.kind!r}, the worker must "
-                "resolve one concrete instance at bootstrap"
-            )
-        if entry.scope is not Scope.LOOP:
-            raise TypeError(
-                "RateLimitRegistry value provider must be registered at "
-                f"Scope.LOOP (got {entry.scope!r}), dispatch resolves the "
-                "registry from the LOOP-scope cache; a non-LOOP registration "
-                "bootstraps against one instance while dispatch finds none, "
-                "silently disabling rate limiting"
-            )
-        return cast(RateLimitRegistry, entry.impl)
-    return rl_registry
-
-
 async def _revert_stale_auto_disable(
     deps: WorkerDeps,
     settings: WorkerSettings,
@@ -2009,11 +1863,8 @@ def _bootstrap_guards_and_registries(
         )
 
     registry = _registry if _registry is not None else ProviderRegistry()
-    if not registry.has_provider(WorkerSettings):
-        registry.register_value(WorkerSettings, Scope.PROCESS, settings)
-
-    if not registry.has_provider(Clock):
-        registry.register_value(Clock, Scope.PROCESS, SystemClock())
+    register_worker_process_providers(registry, settings)
+    validate_pre_deps_di_guards(registry, max_concurrency=settings.max_concurrency)
 
     resolved_rl_registry = _resolve_rl_registry(rate_limit_registry, registry)
 
@@ -2201,7 +2052,17 @@ async def _main(
 
     _emit_startup_warnings(settings, has_isolated_actors=bool(isolated_specs))
 
-    async with open_worker_deps(settings, connections=connections) as deps:
+    # ``di_scope_teardown`` owns the DI scope containers for the whole run:
+    # it is entered with the deps context, so it unwinds before
+    # ``open_worker_deps`` closes the per-slot pool, the hot-reload swaps and
+    # the role pools - a provider built on a worker pool or a loop-scoped
+    # connection still finds it open. Each scope's shutdown is pushed
+    # immediately before its bootstrap below, so every provider that opened
+    # is released on a failure anywhere between here and the TaskGroup.
+    async with (
+        open_worker_deps(settings, connections=connections) as deps,
+        contextlib.AsyncExitStack() as di_scope_teardown,
+    ):
         # The capacity gauges read the registry the consumers fill; pointed
         # here, before the TaskGroup opens, so the first scrape after boot
         # already reports 0 of max_concurrency rather than nothing.
@@ -2258,58 +2119,28 @@ async def _main(
         # schema.
         await _refuse_boot_on_pending_migrations(deps, settings)
 
-        # Only register the worker pool in di when the user hasn't provided
-        # their own asyncpg.Pool provider, and only then may the reload
-        # coordinator refresh the di cache after a hot-reload swap.
-        worker_pool_registered_in_di = not registry.has_provider(asyncpg.Pool)
-        if worker_pool_registered_in_di:
-            registry.register_value(asyncpg.Pool, Scope.LOOP, deps.worker_pool)
-
-        actors_list: list[ActorRef[Any, Any]] | None = (
-            list(actor_registry.values()) if actor_registry else None
+        loop_registrations = register_worker_loop_providers(
+            registry,
+            worker_pool=deps.worker_pool,
+            rate_limit_registry=resolved_rl_registry,
+            redis_client=deps.redis_client,
         )
-        register_rate_limit_registry(registry, resolved_rl_registry)
-        if not _redis_configured(settings, registry, redis_client=deps.redis_client):
-            # Why: a Redis-backed rate limit with no Redis configured only
-            # fails per-dispatch (get_redis_pool raises after the job has
-            # burned retries), fail fast at bootstrap, naming the
-            # offending limiter(s).
-            redis_backed = _served_redis_rate_limits(actor_registry, resolved_rl_registry)
-            if redis_backed:
-                msg = (
-                    "Redis-backed rate limit(s) declared by served actors but no Redis "
-                    f"is configured: {', '.join(redis_backed)}. Set TASKQ_REDIS_URL, "
-                    "pass WorkerConnections(redis_client=...) / redis_client_factory=..., "
-                    "or register a redis.asyncio.Redis DI provider."
-                )
-                raise RuntimeError(msg)
-        # Why: after the rate-limit gate so a boot about to crash on
-        # Redis-backed limits does not also warn about progress fanout.
-        # Without this, the worker-side publish skip in context.py is the
-        # only silent link in the loud degradation chain. The predicate is
-        # the resolved client (the exact object the publish block tests),
-        # not the gate's _redis_configured - the derivation is in the
-        # helper's docstring.
+        worker_pool_registered_in_di = loop_registrations.worker_pool_registered
+        redis_client_registered_in_di = loop_registrations.redis_client_registered
+        validate_worker_di_graph(
+            registry,
+            actors=actor_registry,
+            max_concurrency=settings.max_concurrency,
+            rate_limit_registry=resolved_rl_registry,
+            redis_configured=settings.redis_url is not None,
+            redis_client=deps.redis_client,
+            seal=True,
+        )
+        # Why: after the DI and rate-limit gate so a boot about to crash on
+        # Redis-backed limits does not also warn about progress fanout. The
+        # predicate is the resolved client (the exact object the publish block
+        # tests), not the gate's has_redis_configured.
         _emit_progress_fanout_unconfigured_warning(redis_client=deps.redis_client)
-        # Only register deps.redis_client in DI when the user hasn't provided
-        # their own redis.asyncio.Redis provider, and only then may the reload
-        # coordinator refresh the DI cache after a credential rotation.
-        # register_value registers no teardown in LoopScope: open_worker_deps
-        # remains the sole teardown owner (closing iff owns_redis=True).
-        # This is the only reachable registration shape: a real
-        # redis.asyncio.Redis client cannot exist without the [redis] extra
-        # installed, and open_worker_deps always builds deps.redis_client (or
-        # fails with the [redis] install hint) whenever settings.redis_url is
-        # set, so no separate URL-set arm exists here.
-        redis_client_registered_in_di = False
-        if deps.redis_client is not None and _redis_extra_installed():
-            import redis.asyncio as redis_async
-
-            if not registry.has_provider(redis_async.Redis):
-                registry.register_value(redis_async.Redis, Scope.LOOP, deps.redis_client)
-                redis_client_registered_in_di = True
-        registry.validate(actors=actors_list, rate_limit_registry=resolved_rl_registry)
-        _validate_error_reporter_scope(registry)
 
         from taskq.ratelimit import sync_rate_limit_buckets, sync_slots
 
@@ -2357,16 +2188,19 @@ async def _main(
             resolver=resolver, factory_timeout=settings.reload_factory_timeout
         )
         scope_containers[Scope.PROCESS] = process_scope
+        di_scope_teardown.push_async_callback(process_scope.shutdown)
         await process_scope.bootstrap(registry, settings)
 
         thread_scope = ThreadScope(
             resolver=resolver, factory_timeout=settings.reload_factory_timeout
         )
         scope_containers[Scope.THREAD] = thread_scope
+        di_scope_teardown.push_async_callback(thread_scope.shutdown)
         await thread_scope.bootstrap(registry, process_scope)
 
         loop_scope = LoopScope(resolver=resolver, factory_timeout=settings.reload_factory_timeout)
         scope_containers[Scope.LOOP] = loop_scope
+        di_scope_teardown.push_async_callback(loop_scope.shutdown)
         await loop_scope.bootstrap(registry, process_scope, thread_scope)
 
         _clock_obj = process_scope.get(Clock)
@@ -2812,10 +2646,11 @@ async def _main(
             for job in _local_queue_seed:
                 await local_queue.put(job)
 
+        # The run-time teardown (health server, cancel wake, workflow deps):
+        # entered once every startup check has passed and unwound before
+        # ``di_scope_teardown`` and the deps stacks, so each release still
+        # finds its loops, DI scopes and pools open.
         async with contextlib.AsyncExitStack() as stack:
-            stack.push_async_callback(process_scope.shutdown)
-            stack.push_async_callback(thread_scope.shutdown)
-            stack.push_async_callback(loop_scope.shutdown)
             if wf_execution_capable and _wf_execution is not None:
                 # the workflow deps lifecycle's ONE teardown owner: this stack
                 # unwinds after the TaskGroup below has drained (a graceful
@@ -2823,10 +2658,10 @@ async def _main(
                 # ``open_worker_deps`` closes the role pools — so a
                 # factory-created resource releases exactly once while its
                 # loop, its pools and the app-registered loop-scope connection
-                # are all still open. Pushed after ``loop_scope.shutdown``: the
-                # stack is LIFO, so the deps release runs before the scopes
-                # (and everything a scope owns) tear down. A worker whose boot
-                # never resolved one pays a single no-op call.
+                # are all still open. This stack unwinds before
+                # ``di_scope_teardown``, so the deps release runs before every
+                # scope (and everything a scope owns) tears down. A worker
+                # whose boot never resolved one pays a single no-op call.
                 stack.push_async_callback(_wf_execution.teardown_worker_workflow_state, worker_id)
 
                 # The reload counterpart: registering on the deps shell makes

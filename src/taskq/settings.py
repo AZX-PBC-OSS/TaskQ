@@ -2911,6 +2911,24 @@ class WorkerSettings(TaskQSettings):
         validator=_finite_float,
     )
 
+    # -- Dependency injection ---------------------------------------------
+    di_registry: str | None = Field(
+        default=None,
+        description="TASKQ_DI_REGISTRY. Module:attr reference to this worker's "
+        "ProviderRegistry (e.g. myapp.di:build_registry) - a "
+        "taskq.di.ProviderRegistry instance, or a synchronous zero-arg factory "
+        "returning one that the application has not validated yet. The worker "
+        "registers its own providers (WorkerSettings, Clock) and validates the "
+        "result, so providers the application supplies take precedence over the "
+        "built-in defaults (asyncpg.Pool, redis.asyncio.Redis, "
+        "RateLimitRegistry). Name taskq.di:NO_DI_REGISTRY to declare that no "
+        "application providers exist. An empty value is unset; the "
+        "--di-registry option overrides it. Loading the settings does not "
+        "resolve the ref - worker startup does, so a bad ref exits 1 from the "
+        "CLI with a pointed message before any credential provider or OTel "
+        "exporter is touched. See docs/guides/dependency-injection.md.",
+    )
+
     # -- Queue selection --------------------------------------------------
     queues: list[str] = Field(
         default_factory=lambda: ["default"],

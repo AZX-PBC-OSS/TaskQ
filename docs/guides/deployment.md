@@ -130,7 +130,62 @@ KillSignal=SIGTERM
 TimeoutStopSec=120
 ```
 
-`TimeoutStopSec` must exceed the worker's whole modelled shutdown worst case (the phase graces plus the bounded-close and rate-limit cleanup tails; see the [grace warning](#health-probes)), not merely `TASKQ_TERMINATION_GRACE_PERIOD`, so systemd does not SIGKILL the worker mid-teardown. For custom bootstrap (DI providers, ErrorReporter), use `worker_main` programmatically; see [workers.md](workers.md#programmatically-via-worker_main).
+`TimeoutStopSec` must exceed the worker's whole modelled shutdown worst case (the phase graces plus the bounded-close and rate-limit cleanup tails; see the [grace warning](#health-probes)), not merely `TASKQ_TERMINATION_GRACE_PERIOD`, so systemd does not SIGKILL the worker mid-teardown. DI providers — a custom `ErrorReporter` included (see [observability.md](observability.md#9-error-reporting-errorreporter-protocol)) — ride `--di-registry`; use the programmatic entrypoints only for bootstrap the CLI cannot express (a caller-owned pool, host-managed logging, a worker embedded in the caller's own loop via `worker_main_async`); see [workers.md](workers.md#programmatically-via-worker_main).
+
+### Dependency injection in deployment
+
+Workers that serve DI actors do not need a custom Python entrypoint. Name the
+application registry on every operator surface:
+
+```shell
+# Per process: the flag wins over the environment.
+taskq worker --actors myapp.actors:registry --di-registry myapp.di:build_registry
+
+# Per fleet: an environment variable in worker.env (or the container env).
+TASKQ_DI_REGISTRY=myapp.di:build_registry taskq worker --actors myapp.actors:registry
+```
+
+The ref resolves during startup, before any credential provider or OTel
+exporter is touched — a bad ref exits `1` without opening a connection. A
+registry that resolves but fails the DI graph check also refuses the boot
+with exit `1`: a broken deploy names the DI error instead of crash-looping
+every DI actor with `MissingProvider`. A replica that must run without
+application providers even when the environment names a registry (a canary
+for the plain worker image, a split fleet) sets
+`--di-registry taskq.di:NO_DI_REGISTRY` explicitly.
+See [Dependency injection](dependency-injection.md#wiring-a-registry-through-the-cli-environment-or-workgroup).
+
+In a workgroup, prefer the TOML keys over a baked-in environment variable when
+children need different registries:
+
+```toml
+actors = "myapp.actors:registry"
+
+[defaults]
+di_registry = "myapp.di:build_registry"
+
+[[workers]]
+name = "api"
+queues = ["default", "priority"]
+max_concurrency = 16
+poll_interval = 0.5
+
+[[workers]]
+name = "reports"
+queues = ["reports"]
+di_registry = "myapp.reports_di:build_registry"
+```
+
+Each effective registry must satisfy the workgroup's whole shared actor graph.
+`taskq.di:NO_DI_REGISTRY` can opt a worker out of an inherited registry only
+when that shared graph needs no application providers: every child imports and
+validates every actor in the mapping, including actors on queues it does not
+consume. It cannot make one child plain while its siblings serve DI actors from
+the same mapping; split those actors into separate workgroups instead.
+
+Run `taskq workgroup validate /etc/taskq/workgroup.toml` in the deploy pipeline
+(same image, same entrypoint): it resolves each effective ref and runs the
+children's DI graph check without starting anything.
 
 ### Concurrency tuning
 

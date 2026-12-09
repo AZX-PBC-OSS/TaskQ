@@ -1127,6 +1127,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_SLOT_COMMAND_TIMEOUT` | `float \| None` | `None` | Per-statement timeout for the per-slot transaction pool (the connections actors run on above `max_concurrency = 1`). `None` = no per-statement bound, matching what an actor gets at `max_concurrency = 1`; job execution is bounded by `start_to_close` and the lease. The pool checkout stays bounded by `TASKQ_DISPATCHER_COMMAND_TIMEOUT`. Must be >= 1.0 when set. |
 | `TASKQ_WORKER_LABEL` | `str \| None` | `None` | Human-readable label for this worker, stored in `workers.worker_label` |
 | `TASKQ_WORKGROUP_INSTANCE` | `str \| None` | `None` | UUIDv7 identifying the workgroup orchestrator that launched this worker |
+| `TASKQ_DI_REGISTRY` | `str \| None` | `None` | `module:attr` reference to this worker's application `ProviderRegistry`, resolved by `taskq worker` and `taskq workgroup validate` (in-process `worker_main` callers pass `di_registry=` directly); use `taskq.di:NO_DI_REGISTRY` to opt out explicitly |
 | `TASKQ_OTEL_ENABLED` | `bool` | `True` | Enable OTel span and metric creation |
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on CONSUMER spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |

@@ -2648,6 +2648,70 @@ def test_a_pool_floor_within_every_ceiling_loads() -> None:
     assert settings.pool_min_size == "4"
 
 
+# ── DI registry reference ──────────────────────────────────────────────
+
+
+def test_di_registry_defaults_to_unset() -> None:
+    """A worker with no DI reference uses TaskQ's built-in providers."""
+    assert _load().di_registry is None
+
+
+def test_di_registry_loads_a_module_attr_reference() -> None:
+    """The field is a reference, not an import: loading never resolves it."""
+    assert (
+        _load(TASKQ_DI_REGISTRY="myapp.di:build_registry").di_registry == "myapp.di:build_registry"
+    )
+
+
+def test_an_empty_di_registry_env_value_means_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TASKQ_DI_REGISTRY=`` in the environment is "not configured".
+
+    An empty value is how a deployment unsets an inherited variable, so it
+    must mean unset rather than reach the resolver as a malformed reference.
+    The ``--di-registry`` flag is the opposite: an empty flag value is refused
+    (see tests/test_cli_worker.py), because there the operator typed it.
+    """
+    _clear_load_knobs(monkeypatch)
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", "")
+
+    assert WorkerSettings.load().di_registry is None
+
+
+def test_di_registry_follows_the_dotenv_cascade_and_env_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reference is an ordinary setting: file when unset, environment when set."""
+    _clear_load_knobs(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("TASKQ_DI_REGISTRY=from.file:registry\n", encoding="utf-8")
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.delenv("TASKQ_DI_REGISTRY", raising=False)
+
+    assert WorkerSettings.load().di_registry == "from.file:registry"
+
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", "from.env:registry")
+    assert WorkerSettings.load().di_registry == "from.env:registry"
+
+
+def test_di_registry_env_value_from_a_dotenv_override_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``DOTENV_OVERRIDE=true`` lets the deployment's dotfile win, as for every field."""
+    _clear_load_knobs(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env.local").write_text(
+        "TASKQ_DI_REGISTRY=taskq.di:NO_DI_REGISTRY\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", "from.env:registry")
+    monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+
+    assert WorkerSettings.load().di_registry == "taskq.di:NO_DI_REGISTRY"
+
+
 # ── Field validators that were missing ────────────────────────────────
 
 

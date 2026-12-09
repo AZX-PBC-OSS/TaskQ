@@ -29,6 +29,7 @@ import pytest
 from typer.testing import CliRunner
 
 from taskq.cli import app
+from taskq.constants import NO_DI_REGISTRY_REF
 from taskq.testing.assertions import plain_cli_output
 from taskq.worker import dev as dev_mod
 from taskq.worker.dev import _start_worker, _stop_worker, _validate_import, dev_watch_loop
@@ -49,7 +50,7 @@ def _taskq_exe_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     command with ``shutil.which("taskq")`` — an ambient-environment read.
     Invoked as ``.venv/bin/pytest`` (how make runs it, how CI runs it,
     how an xdist worker inherits it), PATH does not name the venv's bin
-    directory, ``which`` answers None, and the three watch-loop tests
+    directory, ``which`` answers None, and the watch-loop tests
     die in the startup RuntimeError before their own logic runs — green
     only in environments where a ``taskq`` install happens to precede
     them on PATH. The hermetic form: prepend the RUNNING interpreter's
@@ -69,13 +70,26 @@ def _taskq_exe_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class SpawnTracker:
-    """Records subprocess spawns and provides async wait helpers."""
+    """Records every child spawn's argv and provides async wait helpers.
+
+    ``spawn_args`` is the one record of what happened; ``spawn_count`` and
+    ``last_args`` derive from it, so a waiter that observes ``spawn_count >= n``
+    always reads the *n*-th spawn's argv as ``last_args``.
+    """
 
     def __init__(self) -> None:
-        self.spawn_count: int = 0
-        self.procs: list[MagicMock] = []
-        self.last_args: tuple[str, ...] | None = None
+        self.spawn_args: list[tuple[str, ...]] = []
         self._pid_counter: int = 100
+
+    @property
+    def spawn_count(self) -> int:
+        """How many child workers have been spawned."""
+        return len(self.spawn_args)
+
+    @property
+    def last_args(self) -> tuple[str, ...] | None:
+        """The most recent child argv, or ``None`` before the first spawn."""
+        return self.spawn_args[-1] if self.spawn_args else None
 
     def _make_proc(self) -> MagicMock:
         proc = MagicMock(spec=asyncio.subprocess.Process)
@@ -88,11 +102,8 @@ class SpawnTracker:
         return proc
 
     async def _spawn(self, *args: str) -> MagicMock:
-        proc = self._make_proc()
-        self.procs.append(proc)
-        self.last_args = args
-        self.spawn_count += 1
-        return proc
+        self.spawn_args.append(args)
+        return self._make_proc()
 
     async def wait_for_spawn(self, n: int, deadline: float = 5.0) -> None:
         """Block until ``spawn_count >= n`` or *deadline* seconds elapse."""
@@ -224,6 +235,52 @@ async def test_start_worker_cli_invocation(spawn_tracker: SpawnTracker) -> None:
     await proc.wait()
 
 
+async def test_start_worker_forwards_di_registry(spawn_tracker: SpawnTracker) -> None:
+    """A configured --di-registry is forwarded verbatim to the child argv."""
+    with patch("taskq.worker.dev.shutil.which", return_value="/fake/bin/taskq"):
+        proc = await _start_worker("myapp.actors:registry", di_registry="myapp.di:build_registry")
+    assert spawn_tracker.last_args == (
+        "/fake/bin/taskq",
+        "worker",
+        "--actors",
+        "myapp.actors:registry",
+        "--di-registry",
+        "myapp.di:build_registry",
+    )
+    proc.send_signal(signal.SIGTERM)
+    await proc.wait()
+
+
+async def test_start_worker_di_registry_none_omits_flag(spawn_tracker: SpawnTracker) -> None:
+    """di_registry=None omits --di-registry so ambient TASKQ_DI_REGISTRY inherits."""
+    with patch("taskq.worker.dev.shutil.which", return_value="/fake/bin/taskq"):
+        proc = await _start_worker("myapp.actors:registry", di_registry=None)
+    child_args = spawn_tracker.last_args
+    assert child_args is not None
+    assert child_args == (
+        "/fake/bin/taskq",
+        "worker",
+        "--actors",
+        "myapp.actors:registry",
+    )
+    assert "--di-registry" not in child_args
+    proc.send_signal(signal.SIGTERM)
+    await proc.wait()
+
+
+async def test_start_worker_forwards_no_di_registry_sentinel_verbatim(
+    spawn_tracker: SpawnTracker,
+) -> None:
+    """taskq.di:NO_DI_REGISTRY is forwarded verbatim, overriding ambient env."""
+    with patch("taskq.worker.dev.shutil.which", return_value="/fake/bin/taskq"):
+        proc = await _start_worker("myapp.actors:registry", di_registry=NO_DI_REGISTRY_REF)
+    child_args = spawn_tracker.last_args
+    assert child_args is not None
+    assert child_args[-2:] == ("--di-registry", "taskq.di:NO_DI_REGISTRY")
+    proc.send_signal(signal.SIGTERM)
+    await proc.wait()
+
+
 async def test_start_worker_raises_when_taskq_not_on_path(spawn_tracker: SpawnTracker) -> None:
     """_start_worker raises RuntimeError if 'taskq' is not on PATH."""
     with (
@@ -347,13 +404,24 @@ async def test_dev_watch_loop_cancelled_calls_stop_worker() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "di_registry",
+    [
+        pytest.param(None, id="registry-unset"),
+        pytest.param("myapp.di:build_registry", id="registry-configured"),
+    ],
+)
 async def test_file_change_triggers_restart(
-    actor_module: ActorModule, spawn_tracker: SpawnTracker
+    actor_module: ActorModule, spawn_tracker: SpawnTracker, di_registry: str | None
 ) -> None:
-    """File change triggers a second worker spawn."""
+    """A file change restarts the worker, and every spawn carries the registry.
+
+    The child argv of every spawn is asserted after the loop has exited: a
+    concurrent driver task is not guaranteed to observe the restart before the
+    loop terminates, so assertions made from one can silently never run.
+    """
     pytest.importorskip("watchfiles")
     initial_count = spawn_tracker.spawn_count
-    test_task = asyncio.current_task()
 
     async def _awatch_events(
         *paths: str | Path, watch_filter: Any = None, debounce: int = 1600
@@ -361,32 +429,26 @@ async def test_file_change_triggers_restart(
         yield {(1, str(actor_module.tmp_path / f"{_TMP_MODULE_NAME}.py"))}
         raise asyncio.CancelledError()
 
-    async def _driver() -> None:
-        await spawn_tracker.wait_for_spawn(initial_count + 1)
-        await spawn_tracker.wait_for_spawn(initial_count + 2, deadline=5.0)
-        assert test_task is not None
-        test_task.cancel()
-
-    driver_task = asyncio.create_task(_driver())
-    try:
-        with (
-            patch("watchfiles.awatch", side_effect=_awatch_events),
-            patch("watchfiles.DefaultFilter", MagicMock()),
-        ):
-            with pytest.raises(SystemExit) as exc_info:
-                async with asyncio.timeout(15):
-                    await dev_watch_loop(
-                        actor_module.module_attr,
-                        watch_paths=[str(actor_module.tmp_path)],
-                        grace_period=1,
-                    )
-            assert exc_info.value.code == 0
-    finally:
-        driver_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await driver_task
+    with (
+        patch("watchfiles.awatch", side_effect=_awatch_events),
+        patch("watchfiles.DefaultFilter", MagicMock()),
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            async with asyncio.timeout(15):
+                await dev_watch_loop(
+                    actor_module.module_attr,
+                    watch_paths=[str(actor_module.tmp_path)],
+                    grace_period=1,
+                    di_registry=di_registry,
+                )
+        assert exc_info.value.code == 0
 
     assert spawn_tracker.spawn_count >= initial_count + 2
+    for child_args in spawn_tracker.spawn_args[initial_count:]:
+        if di_registry is None:
+            assert "--di-registry" not in child_args
+        else:
+            assert child_args[-2:] == ("--di-registry", di_registry)
 
 
 # ── Syntax error mid-edit suppresses restart ──────────────────────
@@ -465,6 +527,11 @@ async def test_syntax_error_suppresses_restart(
         with contextlib.suppress(asyncio.CancelledError):
             await driver_task
 
+    # The recovery half of the claim above, asserted where the loop's own exit
+    # cannot preempt it: the finally cancels the driver before its final wait
+    # can ever fail.
+    assert spawn_tracker.spawn_count >= initial_count + 2
+
 
 # ── Multiple watch paths ──────────────────────────────────────────
 
@@ -475,8 +542,8 @@ async def test_multiple_watch_paths_both_trigger(
     monkeypatch: pytest.MonkeyPatch,
     spawn_tracker: SpawnTracker,
 ) -> None:
-    pytest.importorskip("watchfiles")
     """Changes in any watched path trigger a restart."""
+    pytest.importorskip("watchfiles")
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"
     dir_a.mkdir()
@@ -490,10 +557,12 @@ async def test_multiple_watch_paths_both_trigger(
 
     initial_count = spawn_tracker.spawn_count
     test_task = asyncio.current_task()
+    watched: list[tuple[str | Path, ...]] = []
 
     async def _awatch_events(
         *paths: str | Path, watch_filter: Any = None, debounce: int = 1600
     ) -> AsyncIterator[set[tuple[int, str]]]:
+        watched.append(paths)
         yield {(1, str(dir_a / f"{_TMP_MODULE_NAME}.py"))}
         yield {(1, str(dir_b / "helpers.py"))}
         raise asyncio.CancelledError()
@@ -524,6 +593,12 @@ async def test_multiple_watch_paths_both_trigger(
         with contextlib.suppress(asyncio.CancelledError):
             await driver_task
 
+    # Asserted where the loop's own exit cannot preempt them: the finally above
+    # cancels the driver, so its waits never fail the test. Both watched paths
+    # reach watchfiles, and both change events restart the worker.
+    assert watched == [(str(dir_a), str(dir_b))]
+    assert spawn_tracker.spawn_count >= initial_count + 3
+
 
 # ── Missing watchfiles exits with hint ────────────────────────────
 
@@ -550,7 +625,11 @@ def test_dev_watchfiles_missing_exits_nonzero_via_cli(
     """CLI propagates SystemExit(1) from dev_watch_loop when watchfiles absent."""
 
     async def _fake_watch_loop(
-        module_attr: str, *, watch_paths: Any = None, grace_period: float = 5.0
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
     ) -> None:
         raise SystemExit(1)
 
@@ -605,7 +684,11 @@ def test_dev_valid_import_prints_banner_to_stderr(
     """Valid invocation prints startup banner to stderr."""
 
     async def _fake_watch_loop(
-        module_attr: str, *, watch_paths: Any = None, grace_period: float = 5.0
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
     ) -> None:
         return
 
@@ -623,7 +706,11 @@ def test_dev_grace_period_zero_passed_as_float(
     captured_grace: float | None = None
 
     async def _fake_watch_loop(
-        module_attr: str, *, watch_paths: Any = None, grace_period: float = 5.0
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
     ) -> None:
         nonlocal captured_grace
         captured_grace = grace_period
@@ -641,7 +728,11 @@ def test_dev_watch_repeatable_passes_all_paths(
     captured_paths: list[str] | None = None
 
     async def _fake_watch_loop(
-        module_attr: str, *, watch_paths: list[str] | None = None, grace_period: float = 5.0
+        module_attr: str,
+        *,
+        watch_paths: list[str] | None = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
     ) -> None:
         nonlocal captured_paths
         captured_paths = list(watch_paths) if watch_paths is not None else []
@@ -667,7 +758,11 @@ def test_dev_default_watch_is_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_paths: list[str] | None = None
 
     async def _fake_watch_loop(
-        module_attr: str, *, watch_paths: list[str] | None = None, grace_period: float = 5.0
+        module_attr: str,
+        *,
+        watch_paths: list[str] | None = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
     ) -> None:
         nonlocal captured_paths
         captured_paths = list(watch_paths) if watch_paths is not None else []
@@ -684,3 +779,142 @@ def test_dev_negative_grace_period_rejected() -> None:
     """--grace-period rejects negative values."""
     result = cli_runner.invoke(app, ["dev", _VALID_MODULE_ATTR, "--grace-period", "-1"])
     assert result.exit_code != 0
+
+
+# ── CLI: --di-registry syntax guard and forwarding ────────────────────────
+
+
+async def _fail_if_spawned(*args: Any, **kwargs: Any) -> None:
+    """Watch-loop double that fails the test if the CLI ever reaches it.
+
+    ``pytest.fail``, not ``assert``: CliRunner turns a caught ``Exception``
+    into the ``exit_code == 1`` these refusal tests already expect.
+    """
+    pytest.fail("dev_watch_loop must not run for a malformed --di-registry")
+
+
+def test_dev_di_registry_empty_string_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--di-registry "" exits 1 before any child spawn or watch-loop start.
+
+    An unset shell variable expands to "" at the shell; forwarding it would
+    silently drop every application provider, so the parent refuses it.
+    """
+    monkeypatch.setattr("taskq.cli.dev_watch_loop", _fail_if_spawned)
+    result = cli_runner.invoke(app, ["dev", _VALID_MODULE_ATTR, "--di-registry", ""])
+    assert result.exit_code == 1
+    assert "module:attr" in plain_cli_output(result.stderr)
+
+
+@pytest.mark.parametrize(
+    ("bad_ref", "why"),
+    [
+        ("justamodule", "missing colon"),
+        (".myapp.di:build_registry", "relative import"),
+        ("myapp..di:build_registry", "empty module segment"),
+        ("myapp.di:build_registry()", "attribute with call syntax"),
+        ("myapp di:build_registry", "whitespace"),
+    ],
+)
+def test_dev_di_registry_malformed_syntax_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, bad_ref: str, why: str
+) -> None:
+    """Malformed --di-registry syntax exits 1 before any child spawns."""
+    monkeypatch.setattr("taskq.cli.dev_watch_loop", _fail_if_spawned)
+    result = cli_runner.invoke(app, ["dev", _VALID_MODULE_ATTR, "--di-registry", bad_ref])
+    assert result.exit_code == 1, f"{why}: {result.output}"
+    assert bad_ref in plain_cli_output(result.stderr)
+
+
+def test_dev_di_registry_syntax_error_precedes_actor_import() -> None:
+    """A malformed registry is refused before importing the actor module."""
+    bad_ref = "not-a-module-reference"
+
+    result = cli_runner.invoke(
+        app,
+        ["dev", "actor_module_that_does_not_exist:registry", "--di-registry", bad_ref],
+    )
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert bad_ref in stderr
+    assert "cannot import" not in stderr
+
+
+def test_dev_di_registry_forwarded_to_watch_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A syntactically valid --di-registry is passed through to dev_watch_loop."""
+    captured_ref: str | None = None
+
+    async def _fake_watch_loop(
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
+    ) -> None:
+        nonlocal captured_ref
+        captured_ref = di_registry
+
+    monkeypatch.setattr("taskq.cli.dev_watch_loop", _fake_watch_loop)
+    result = cli_runner.invoke(
+        app, ["dev", _VALID_MODULE_ATTR, "--di-registry", "myapp.di:build_registry"]
+    )
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured_ref == "myapp.di:build_registry"
+
+
+def test_dev_di_registry_no_di_registry_sentinel_forwarded_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """taskq.di:NO_DI_REGISTRY passes through verbatim, defeating ambient env."""
+    captured_ref: str | None = None
+
+    async def _fake_watch_loop(
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
+    ) -> None:
+        nonlocal captured_ref
+        captured_ref = di_registry
+
+    monkeypatch.setattr("taskq.cli.dev_watch_loop", _fake_watch_loop)
+    result = cli_runner.invoke(
+        app, ["dev", _VALID_MODULE_ATTR, "--di-registry", NO_DI_REGISTRY_REF]
+    )
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured_ref == NO_DI_REGISTRY_REF
+
+
+def test_dev_di_registry_syntax_check_does_not_import_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watcher parent syntax-checks without importing the registry ref.
+
+    The ref points at a module that does not exist: importing it would fail
+    the CLI, so reaching dev_watch_loop proves the parent never imported the
+    target — each child resolves it in its own fresh interpreter.
+    """
+    captured_ref: str | None = None
+
+    async def _fake_watch_loop(
+        module_attr: str,
+        *,
+        watch_paths: Any = None,
+        grace_period: float = 5.0,
+        di_registry: str | None = None,
+    ) -> None:
+        nonlocal captured_ref
+        captured_ref = di_registry
+
+    monkeypatch.setattr("taskq.cli.dev_watch_loop", _fake_watch_loop)
+    result = cli_runner.invoke(
+        app,
+        ["dev", _VALID_MODULE_ATTR, "--di-registry", "no_such_module_xyz:build_registry"],
+    )
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured_ref == "no_such_module_xyz:build_registry"

@@ -99,13 +99,19 @@ ACTORS: dict[str, ActorRef[Any, Any]] = {
 }
 
 # The workgroup supervisor and the `taskq worker` CLI spawn plain
-# `taskq worker` subprocesses, which build no di registry —
-# build_registry() below runs only in this module's __main__ path. Actors
-# that declare a di dependency (fetch, db_lookup, send_digest_email) would
-# fail bootstrap validation with MissingProvider, so the subprocess-facing
-# registry excludes them. (batch_finalizer's `db: asyncpg.Pool` is fine:
-# the worker auto-registers its own pool when no provider is declared.)
-# Serve the di actors through this module's __main__ worker instead.
+# `taskq worker` subprocesses, which CAN register application DI providers:
+# `taskq worker --di-registry`, the child's TASKQ_DI_REGISTRY, or the
+# workgroup TOML's [defaults].di_registry / [[workers]].di_registry name a
+# module:attr ref the child resolves at startup (see docs/guides/workgroups.md).
+# examples/workgroup.toml keeps the subprocess-facing CLI_ACTORS registry,
+# which runs with no application DI wiring at all. To serve the DI actors
+# (fetch, db_lookup, send_digest_email) from a workgroup, point its actors key
+# at examples.worker:ACTORS and add di_registry =
+# "examples.actors.di:build_registry" under [defaults]. Both actor sets serve
+# Redis-backed rate limits (window_rate_limited, token_rate_limited), so the
+# children need TASKQ_REDIS_URL either way.
+# (batch_finalizer's `db: asyncpg.Pool` needs no application provider: the
+# worker auto-registers its own pool when none is declared.)
 CLI_ACTORS: dict[str, ActorRef[Any, Any]] = {
     name: ref
     for name, ref in ACTORS.items()

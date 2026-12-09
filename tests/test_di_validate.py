@@ -270,6 +270,156 @@ def test_seal_enforcement_after_validate() -> None:
         registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
 
 
+# ── check_valid: the same walk without sealing or caching ────────────────
+
+
+def test_check_valid_leaves_the_registry_unsealed_and_unmutated() -> None:
+    """A configuration check must not consume the registry it inspects.
+
+    ``taskq workgroup validate`` may run in a process that also holds the
+    application's module-level registry; a sealed or plan-cached registry
+    could no longer accept the providers a later in-process worker owns.
+    """
+    registry = ProviderRegistry()
+    registry.register_value(_Settings, Scope.PROCESS, _Settings())
+
+    def factory(dep: _AsyncGraphClient) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    async def needs_client(payload: _Payload, client: _HttpClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_client", needs_client)
+    providers_before = registry.providers
+
+    registry.check_valid(actors=[actor], extra_provided={_AsyncGraphClient: Scope.LOOP})
+
+    assert registry.is_sealed is False
+    assert registry.providers == providers_before
+    # Re-running without extra_provided still runs fresh validation rather than
+    # trusting the earlier pass.
+    with pytest.raises(MissingProvider):
+        registry.check_valid(actors=[actor])
+
+    # The registry is still usable by the worker that comes after the check.
+    registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
+    registry.validate(actors=[actor])
+    assert registry.is_sealed is True
+
+
+def test_check_valid_refuses_an_already_sealed_registry() -> None:
+    """A sealed registry is rejected rather than silently trusted against new inputs."""
+    registry = ProviderRegistry()
+    registry.register_value(_Settings, Scope.PROCESS, _Settings())
+    registry.validate()
+
+    async def needs_missing(payload: _Payload, dep: _AsyncGraphClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_missing", needs_missing)
+    with pytest.raises(DIError, match="already sealed"):
+        registry.check_valid(actors=[actor])
+
+
+def test_check_valid_catches_missing_provider() -> None:
+    registry = ProviderRegistry()
+
+    def factory(dep: _AsyncGraphClient) -> _Settings:
+        return _Settings()
+
+    registry.register_factory(_Settings, Scope.TRANSIENT, factory)
+
+    with pytest.raises(MissingProvider) as exc_info:
+        registry.check_valid()
+
+    assert "AsyncGraphClient" in exc_info.value.type_name
+    assert registry.is_sealed is False
+
+    # A failed check leaves the registry exactly as usable as it found it.
+    registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
+    registry.validate()
+    assert registry.is_sealed is True
+
+
+def test_check_valid_catches_dependency_cycle() -> None:
+    registry = ProviderRegistry()
+
+    def factory_a(b: _AsyncGraphClient) -> _Settings:
+        return _Settings()
+
+    def factory_b(a: _Settings) -> _AsyncGraphClient:
+        return _AsyncGraphClient()
+
+    registry.register_factory(_Settings, Scope.TRANSIENT, factory_a)
+    registry.register_factory(_AsyncGraphClient, Scope.TRANSIENT, factory_b)
+
+    with pytest.raises(DependencyCycle):
+        registry.check_valid()
+
+
+def test_check_valid_catches_scope_violation() -> None:
+    registry = ProviderRegistry()
+    registry.register_value(_DbPool, Scope.LOOP, _DbPool())
+
+    def factory(pool: _DbPool) -> _Settings:
+        return _Settings()
+
+    registry.register_factory(_Settings, Scope.PROCESS, factory)
+
+    with pytest.raises(ScopeViolation):
+        registry.check_valid()
+
+
+def test_check_valid_accepts_worker_injected_providers() -> None:
+    """The worker registers ``asyncpg.Pool`` (and friends) itself before
+    validating, so a graph depending on one is valid in a child."""
+    registry = ProviderRegistry()
+
+    def factory(pool: _DbPool) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    with pytest.raises(MissingProvider):
+        registry.check_valid()
+
+    registry.check_valid(extra_provided={_DbPool: Scope.LOOP})
+    assert registry.is_sealed is False
+
+
+def test_check_valid_keeps_a_registered_provider_over_extra_provided() -> None:
+    """The application's own registration wins, exactly as it does in the
+    worker's bootstrap, so the scope it chose is the scope checked."""
+    registry = ProviderRegistry()
+    registry.register_value(_DbPool, Scope.LOOP, _DbPool())
+
+    def factory(pool: _DbPool) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    # The registered LOOP provider is a valid dependency of a LOOP provider;
+    # the supplied TRANSIENT entry would be a violation if it were applied.
+    registry.check_valid(extra_provided={_DbPool: Scope.TRANSIENT})
+    assert registry.is_sealed is False
+
+
+def test_check_valid_catches_missing_actor_dependency() -> None:
+    registry = ProviderRegistry()
+
+    async def needs_missing(payload: _Payload, dep: _AsyncGraphClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_missing", needs_missing)
+
+    with pytest.raises(MissingProvider) as exc_info:
+        registry.check_valid(actors=[actor])
+
+    assert exc_info.value.required_by == "needs_missing"
+
+
 # ── Plan cache populated ────────────────────────────────────────────────
 
 
@@ -578,6 +728,77 @@ def test_missing_provider_on_unknown_rate_limit_name() -> None:
     assert exc_info.value.type_name == "RateLimit"
     assert "my_actor" in exc_info.value.required_by
     assert "missing" in exc_info.value.required_by
+
+
+@pytest.mark.parametrize(
+    ("rate_limits", "reservations"),
+    [(["missing"], None), (None, ["missing"])],
+    ids=["rate-limit", "reservation"],
+)
+def test_check_valid_rejects_an_unknown_actor_primitive_name_without_sealing(
+    rate_limits: list[str] | None, reservations: list[str] | None
+) -> None:
+    """The non-mutating pre-flight retains both worker name checks."""
+    rl_registry = RateLimitRegistry()
+
+    async def my_actor(payload: _Payload) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref_with_rl(
+        "my_actor", my_actor, rate_limits=rate_limits, reservations=reservations
+    )
+    di_registry = ProviderRegistry()
+
+    with pytest.raises(MissingProvider, match="missing"):
+        di_registry.check_valid(actors=[actor], rate_limit_registry=rl_registry)
+
+    assert di_registry.is_sealed is False
+
+
+def test_check_valid_treats_actor_primitives_as_bootstrap_registered() -> None:
+    """Primitives declared on an actor need no separate pre-registration."""
+    limit = TokenBucket(name="api", capacity=10, refill_per_second=1, backend="memory")
+    reservation = ConcurrencyReservation(name="database", slots=2, lease=30)
+
+    @actor(rate_limits=[limit], reservations=[reservation])
+    async def my_actor(payload: _Payload) -> None:
+        pass
+
+    @actor(rate_limits=["api"], reservations=["database"])
+    async def named_reference_actor(payload: _Payload) -> None:
+        pass
+
+    di_registry = ProviderRegistry()
+    rl_registry = RateLimitRegistry()
+
+    di_registry.check_valid(
+        actors=[my_actor, named_reference_actor], rate_limit_registry=rl_registry
+    )
+
+    assert di_registry.is_sealed is False
+    assert rl_registry.rate_limits == {}
+    assert rl_registry.reservations == {}
+
+
+def test_check_valid_rejects_conflicting_actor_primitive_configs() -> None:
+    """Pre-flight applies bootstrap's duplicate-name configuration guard."""
+
+    @actor(
+        rate_limits=[TokenBucket(name="shared", capacity=1, refill_per_second=1, backend="memory")]
+    )
+    async def first_actor(payload: _Payload) -> None:
+        pass
+
+    @actor(
+        rate_limits=[TokenBucket(name="shared", capacity=2, refill_per_second=1, backend="memory")]
+    )
+    async def second_actor(payload: _Payload) -> None:
+        pass
+
+    with pytest.raises(ValueError, match="different config"):
+        ProviderRegistry().check_valid(
+            actors=[first_actor, second_actor], rate_limit_registry=RateLimitRegistry()
+        )
 
 
 # ── MissingProvider on unknown reservations name ─────────────────────────

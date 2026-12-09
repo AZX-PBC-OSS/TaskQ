@@ -385,6 +385,12 @@ on — no rebuilt image with instrumentation required.
 
 A hot-reload rebuilds factory-backed resources; it never re-reads settings. `TASKQ_MAX_CONCURRENCY` changes require a worker restart; the setting sizes the per-slot transaction pool (`max_concurrency + 1` connections), and on the per-slot path (a LOOP-scope `asyncpg.Connection` registered plus `max_concurrency > 1`) that restart is boot-blocking: the worker opens the pool at startup and fails to boot if it cannot.
 
+### Dependency injection
+
+| Env Var | Type | Default | Description | Constraints |
+|---|---|---|---|---|
+| `TASKQ_DI_REGISTRY` | `str \| None` | `None` | `module:attr` reference to this worker's application `ProviderRegistry` — an instance or a synchronous zero-arg factory returning one, left unvalidated. The worker registers its own providers (`WorkerSettings`, `Clock`, the asyncpg pool, and when configured Redis and the rate-limit registry) and then validates the merged graph, so application providers take precedence over the built-in defaults. Loading settings never resolves the ref; `taskq worker` (and `taskq workgroup validate`) resolves it during CLI startup, exiting `1` on a bad ref before any connection opens. In-process callers using `worker_main(settings, ...)` pass their registry explicitly via `di_registry=` rather than through this variable. Overridden by `--di-registry` on `taskq worker` (a `taskq dev --di-registry` reaches the child with the same effect). An empty value reads as unset; name `taskq.di:NO_DI_REGISTRY` to opt out explicitly — the sentinel defeats a registry named *lower* in the cascade (a `.env` file's value by default; the process environment's under `DOTENV_OVERRIDE=true`, which flips to files-beat-env-vars), never one named higher. In a workgroup, `[defaults].di_registry` / `[[workers]].di_registry` take precedence over this variable (the supervisor forwards them as the child's `--di-registry`), so opt a worker out with its own `di_registry` key rather than through this variable. See [Dependency injection](dependency-injection.md#wiring-a-registry-through-the-cli-environment-or-workgroup). | n/a |
+
 ### Queue Selection
 
 | Env Var | Type | Default | Description | Constraints |
