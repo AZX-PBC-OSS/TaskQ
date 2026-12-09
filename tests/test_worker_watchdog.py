@@ -26,6 +26,7 @@ from taskq.worker._watchdog import (
     ShutdownWatchdog,
     attribute_stall,
     await_tracked_actor_reap,
+    build_actor_code_names,
     dump_task_stacks,
     live_tracked_actor_handles,
     loop_watchdog_loop,
@@ -1298,6 +1299,68 @@ def test_attribute_stall_without_an_actor_still_cites_the_frame() -> None:
     actor, frame, _stack = attribute_stall(samples, {})
     assert actor is None
     assert frame == "/usr/lib/python3/subprocess.py:7:wait"
+
+
+def test_attribute_stall_disambiguates_shared_code_object_using_active_actors() -> None:
+    """When a parent actor and a renamed ``with_options`` clone share one
+    handler code object, attribution resolves to the sole active actor and
+    degrades honestly to ``None`` when ambiguous instead of blaming an idle
+    sibling."""
+    from pydantic import BaseModel
+
+    from taskq.actor import actor
+
+    class _Item(BaseModel):
+        value: int = 0
+
+    @actor(name="send_email")
+    async def _send_email(payload: _Item) -> None:
+        return None
+
+    renamed_clone = _send_email.with_options(name="send_email_bulk")
+    code_names = build_actor_code_names(
+        {
+            _send_email.name: _send_email,
+            renamed_clone.name: renamed_clone,
+        }
+    )
+    code_id = id(_send_email.fn.__code__)
+    assert code_names == {code_id: ("send_email", "send_email_bulk")}
+
+    samples = [
+        (
+            ("/app/worker.py", 10, "blocking_io", 1),
+            ("/app/myapp/actors.py", 42, "_send_email", code_id),
+        )
+    ]
+
+    # Only the parent is active: attributes to the parent, not the later-registered clone.
+    actor_name, frame, _stack = attribute_stall(samples, code_names, active_actors={"send_email"})
+    assert actor_name == "send_email"
+    assert frame == "/app/worker.py:10:blocking_io"
+
+    # Only the clone is active: attributes to the clone, not the parent.
+    actor_name, frame, _stack = attribute_stall(
+        samples, code_names, active_actors={"send_email_bulk"}
+    )
+    assert actor_name == "send_email_bulk"
+    assert frame == "/app/worker.py:10:blocking_io"
+
+    # Both active simultaneously: genuinely ambiguous -> None, frame still cited.
+    actor_name, frame, _stack = attribute_stall(
+        samples, code_names, active_actors={"send_email", "send_email_bulk"}
+    )
+    assert actor_name is None
+    assert frame == "/app/worker.py:10:blocking_io"
+
+    # Neither active (or no snapshot): never blames an idle sibling.
+    actor_name, frame, _stack = attribute_stall(samples, code_names, active_actors=set())
+    assert actor_name is None
+    assert frame == "/app/worker.py:10:blocking_io"
+
+    actor_name, frame, _stack = attribute_stall(samples, code_names, active_actors=None)
+    assert actor_name is None
+    assert frame == "/app/worker.py:10:blocking_io"
 
 
 def test_unique_job_id_carried_only_when_exactly_one_job_matches() -> None:

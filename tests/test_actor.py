@@ -3,13 +3,19 @@
 Actor decorator parameter validation and field propagation.
 """
 
+import importlib
 import inspect
 from datetime import timedelta
 
 import pytest
+import structlog.testing
 from pydantic import BaseModel
 
 from taskq.actor import ActorRef, actor
+from taskq.actor_config import UNSET, Unset, actor_config_from_ref
+from taskq.backend import JobRow
+from taskq.client._args import build_enqueue_args
+from taskq.context import JobContext
 from taskq.retry import RetryPolicy
 
 
@@ -481,3 +487,596 @@ def test_reservations_accepts_mixed_str_and_keyed_reservation_ref() -> None:
 
     assert my_actor.reservations == ["geocode-global", ref]
     assert isinstance(my_actor.reservations[1], KeyedReservationRef)
+
+
+# ── ActorRef.with_options ────────────────────────────────────────────
+
+
+class ClonePayload(BaseModel):
+    value: int = 0
+
+
+class CloneResult(BaseModel):
+    doubled: int = 0
+
+
+def _clone_retry_classifier(exception: BaseException, attempt: int) -> None:
+    pass
+
+
+def _clone_on_retry_exhausted(row: JobRow, exception: BaseException) -> None:
+    pass
+
+
+def _clone_on_success(row: JobRow, result: object) -> None:
+    pass
+
+
+def _clone_on_cancel(row: JobRow) -> None:
+    pass
+
+
+def _clone_override_retry_classifier(exception: BaseException, attempt: int) -> None:
+    pass
+
+
+def _clone_override_on_retry_exhausted(row: JobRow, exception: BaseException) -> None:
+    pass
+
+
+def _clone_override_on_success(row: JobRow, result: object) -> None:
+    pass
+
+
+def _clone_override_on_cancel(row: JobRow) -> None:
+    pass
+
+
+@actor(
+    name="clone_source",
+    queue="clone-source",
+    retry=RetryPolicy(max_attempts=9),
+    result_ttl=timedelta(hours=1),
+    max_concurrent=3,
+    max_pending=7,
+    metadata={"owner": "team-a"},
+    unique_for=timedelta(minutes=5),
+    start_to_close=timedelta(seconds=30),
+    rate_limits=["api"],
+    reservations=["gpu"],
+    non_retryable_exceptions=(KeyError,),
+    retry_classifier=_clone_retry_classifier,
+    on_retry_exhausted=_clone_on_retry_exhausted,
+    on_success=_clone_on_success,
+    on_cancel=_clone_on_cancel,
+    priority=2,
+)
+async def _clone_source_actor(payload: ClonePayload) -> CloneResult:
+    return CloneResult(doubled=payload.value * 2)
+
+
+@actor(
+    name="clone_isolated",
+    queue="clone-source",
+    isolate=True,
+    non_retryable_exceptions=(KeyError,),
+    retry_classifier=_clone_retry_classifier,
+)
+def _clone_isolated_actor(payload: ClonePayload) -> None:
+    return None
+
+
+def test_with_options_zero_args_returns_an_equal_clone() -> None:
+    """A no-op clone is a new ref carrying every slot from its parent unchanged.
+
+    Uses a source actor where every overridable option differs from its default
+    so dropping any option from ``with_options``'s constructor call fails on
+    ``ActorRef.__slots__`` equality rather than matching a silent default.
+    """
+
+    @actor(
+        name="clone_all_non_default",
+        queue="clone-non-default",
+        retry=RetryPolicy(max_attempts=9),
+        result_ttl=timedelta(hours=1),
+        singleton=True,
+        max_concurrent=3,
+        max_pending=7,
+        metadata={"owner": "team-a"},
+        capacity_owner="code",
+        unique_for=timedelta(minutes=5),
+        unique_states=("pending", "running"),
+        start_to_close=timedelta(seconds=30),
+        rate_limits=["api"],
+        reservations=["gpu"],
+        non_retryable_exceptions=(KeyError,),
+        retry_classifier=_clone_retry_classifier,
+        on_retry_exhausted=_clone_on_retry_exhausted,
+        on_retry_exhausted_timeout=7.5,
+        on_success=_clone_on_success,
+        on_success_timeout=6.5,
+        on_cancel=_clone_on_cancel,
+        on_cancel_timeout=5.5,
+        priority=2,
+    )
+    async def non_default_actor(payload: ClonePayload) -> CloneResult:
+        return CloneResult(doubled=payload.value * 2)
+
+    clone = non_default_actor.with_options()
+
+    assert clone is not non_default_actor
+    assert isinstance(clone, ActorRef)
+    for slot in ActorRef.__slots__:
+        assert getattr(clone, slot) == getattr(non_default_actor, slot), slot
+
+
+def test_with_options_signature_matches_actor_ref_init_parameters() -> None:
+    """Every operational ``ActorRef.__init__`` option is exposed on
+    ``with_options()`` as a keyword-only parameter defaulting to ``KEEP``."""
+    import inspect
+
+    from taskq.actor import KEEP
+
+    # Handler-derived identity and non-overridable process-isolation mode.
+    non_overridable = {
+        "self",
+        "fn",
+        "is_sync",
+        "isolate",
+        "wants_ctx",
+        "dependencies",
+        "payload_type",
+        "result_adapter",
+    }
+    init_params = set(inspect.signature(ActorRef.__init__).parameters) - non_overridable
+    with_options_sig = inspect.signature(ActorRef.with_options)
+    with_options_params = {
+        name: param for name, param in with_options_sig.parameters.items() if name != "self"
+    }
+
+    assert set(with_options_params) == init_params
+    for name, param in with_options_params.items():
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, name
+        assert param.default is KEEP, name
+
+    decorator_kw_params = {
+        name
+        for name, param in inspect.signature(actor).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert set(with_options_params) == decorator_kw_params - {"isolate"}
+
+
+def test_with_options_preserves_handler_derived_fields_without_reintrospection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The clone reuses the parent's handler identity and adapters verbatim."""
+
+    def introspection_is_forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("cloning must not rebuild handler-derived metadata")
+
+    actor_module = importlib.import_module("taskq.actor")
+    monkeypatch.setattr(actor_module.inspect, "signature", introspection_is_forbidden)
+    monkeypatch.setattr(actor_module, "get_type_hints", introspection_is_forbidden)
+    monkeypatch.setattr(actor_module, "TypeAdapter", introspection_is_forbidden)
+
+    clone = _clone_source_actor.with_options(queue="other")
+
+    assert clone.fn is _clone_source_actor.fn
+    assert clone.payload_type is _clone_source_actor.payload_type
+    assert clone.result_adapter is _clone_source_actor.result_adapter
+    assert clone.is_sync is _clone_source_actor.is_sync
+    assert clone.wants_ctx is _clone_source_actor.wants_ctx
+    assert clone.isolate is _clone_source_actor.isolate
+    assert clone.dependencies == _clone_source_actor.dependencies
+    assert clone.dependencies is not _clone_source_actor.dependencies
+
+
+def test_with_options_preserves_context_and_dependency_handler_shape() -> None:
+    """A non-trivial handler keeps its context flag and dependency declaration."""
+
+    class Dependency:
+        pass
+
+    @actor
+    async def contextual(
+        payload: ClonePayload,
+        ctx: JobContext[ClonePayload],
+        *,
+        dependency: Dependency,
+    ) -> None:
+        pass
+
+    clone = contextual.with_options(queue="other")
+
+    assert clone.fn is contextual.fn
+    assert clone.wants_ctx is True
+    assert clone.dependencies == {"dependency": Dependency}
+    assert clone.dependencies is not contextual.dependencies
+
+
+def test_with_options_overrides_every_operational_option() -> None:
+    """The full option matrix is overridable on the clone and leaves the parent alone."""
+    retry = RetryPolicy(kind="indefinite", time_budget=timedelta(hours=2))
+
+    clone = _clone_source_actor.with_options(
+        name="clone-override",
+        queue="clone-override-queue",
+        retry=retry,
+        result_ttl=timedelta(seconds=60),
+        singleton=True,
+        max_concurrent=11,
+        max_pending=13,
+        metadata={"owner": "team-b"},
+        capacity_owner="code",
+        unique_for=timedelta(minutes=1),
+        unique_states=("pending",),
+        start_to_close=timedelta(seconds=5),
+        rate_limits=["other"],
+        reservations=["cpu"],
+        non_retryable_exceptions=(ValueError,),
+        retry_classifier=_clone_override_retry_classifier,
+        on_retry_exhausted=_clone_override_on_retry_exhausted,
+        on_retry_exhausted_timeout=1.5,
+        on_success=_clone_override_on_success,
+        on_success_timeout=2.5,
+        on_cancel=_clone_override_on_cancel,
+        on_cancel_timeout=3.5,
+        priority=7,
+    )
+
+    assert clone.name == "clone-override"
+    assert clone.queue == "clone-override-queue"
+    assert clone.retry == retry
+    assert clone.result_ttl == timedelta(seconds=60)
+    assert clone.singleton is True
+    assert clone.max_concurrent == 11
+    assert clone.max_pending == 13
+    assert clone.declared_max_pending == 13
+    assert clone.metadata == {"owner": "team-b"}
+    assert clone.capacity_owner == "code"
+    assert clone.unique_for == timedelta(minutes=1)
+    assert clone.unique_states == ("pending",)
+    assert clone.start_to_close == timedelta(seconds=5)
+    assert clone.rate_limits == ["other"]
+    assert clone.reservations == ["cpu"]
+    assert clone.non_retryable_exceptions == (ValueError,)
+    assert clone.retry_classifier is _clone_override_retry_classifier
+    assert clone.on_retry_exhausted is _clone_override_on_retry_exhausted
+    assert clone.on_retry_exhausted_timeout == 1.5
+    assert clone.on_success is _clone_override_on_success
+    assert clone.on_success_timeout == 2.5
+    assert clone.on_cancel is _clone_override_on_cancel
+    assert clone.on_cancel_timeout == 3.5
+    assert clone.priority == 7
+
+    assert _clone_source_actor.name == "clone_source"
+    assert _clone_source_actor.queue == "clone-source"
+    assert _clone_source_actor.max_concurrent == 3
+    assert _clone_source_actor.priority == 2
+    assert _clone_source_actor.retry_classifier is _clone_retry_classifier
+    assert _clone_source_actor.on_retry_exhausted is _clone_on_retry_exhausted
+    assert _clone_source_actor.on_success is _clone_on_success
+    assert _clone_source_actor.on_cancel is _clone_on_cancel
+
+
+def test_with_options_clone_feeds_the_enqueue_arguments() -> None:
+    """The real enqueue builder reads the clone's overridden options."""
+    clone = _clone_source_actor.with_options(
+        name="clone-enqueue",
+        queue="clone-enqueue-queue",
+        retry=RetryPolicy(max_attempts=6),
+        result_ttl=timedelta(minutes=30),
+        max_pending=5,
+        unique_for=timedelta(minutes=2),
+        start_to_close=timedelta(seconds=12),
+        priority=9,
+    )
+
+    args = build_enqueue_args(clone, ClonePayload(value=1))
+
+    assert args.actor == "clone-enqueue"
+    assert args.queue == "clone-enqueue-queue"
+    assert args.max_attempts == 6
+    assert args.result_ttl == timedelta(minutes=30)
+    assert args.max_pending == 5
+    assert args.unique_for == timedelta(minutes=2)
+    assert args.start_to_close == timedelta(seconds=12)
+    assert args.priority == 9
+
+
+def test_with_options_clone_projects_into_the_actor_config_carrier() -> None:
+    """The worker's actor-config projection reads the clone's declaration."""
+    clone = _clone_source_actor.with_options(
+        metadata={"owner": "team-b"}, capacity_owner="code", max_pending=None
+    )
+
+    carrier = actor_config_from_ref(clone)
+
+    assert carrier.actor == clone.name
+    assert carrier.metadata == {"owner": "team-b"}
+    assert carrier.capacity_owner == "code"
+    assert carrier.max_pending is None
+    assert carrier.queue == clone.queue
+    assert carrier.result_ttl == timedelta(hours=1).total_seconds()
+
+
+def test_with_options_none_clears_nullable_options_and_resets_defaults() -> None:
+    """``None`` means clear for nullable options and reset for container defaults."""
+    clone = _clone_source_actor.with_options(
+        name=None,
+        retry=None,
+        result_ttl=None,
+        max_concurrent=None,
+        metadata=None,
+        unique_for=None,
+        start_to_close=None,
+        rate_limits=None,
+        reservations=None,
+        retry_classifier=None,
+        on_retry_exhausted=None,
+        on_success=None,
+        on_cancel=None,
+    )
+
+    assert clone.name == _clone_source_actor.fn.__qualname__
+    assert clone.retry == RetryPolicy()
+    assert clone.retry.max_attempts == 3
+    assert _clone_source_actor.retry.max_attempts == 9
+    assert clone.result_ttl is None
+    assert clone.max_concurrent is None
+    assert clone.metadata == {}
+    assert clone.unique_for is None
+    assert clone.start_to_close is None
+    assert clone.rate_limits == []
+    assert clone.reservations == []
+    assert clone.retry_classifier is None
+    assert clone.on_retry_exhausted is None
+    assert clone.on_success is None
+    assert clone.on_cancel is None
+
+
+def test_with_options_max_pending_is_tri_state() -> None:
+    """Omitted preserves the declaration, ``UNSET`` omits it, ``None`` clears it."""
+    preserved = _clone_source_actor.with_options(queue="other")
+    assert preserved.declared_max_pending == 7
+    assert preserved.max_pending == 7
+
+    unset = _clone_source_actor.with_options(max_pending=UNSET)
+    assert isinstance(unset.declared_max_pending, Unset)
+    assert unset.max_pending is None
+
+    cleared = _clone_source_actor.with_options(max_pending=None)
+    assert cleared.declared_max_pending is None
+    assert cleared.max_pending is None
+
+    @actor
+    async def undeclared(payload: ClonePayload) -> None:
+        pass
+
+    assert isinstance(undeclared.declared_max_pending, Unset)
+    inherited = undeclared.with_options(queue="other")
+    assert isinstance(inherited.declared_max_pending, Unset)
+    assert inherited.max_pending is None
+
+
+def test_with_options_copies_top_level_containers_shallowly() -> None:
+    """Clone containers are fresh top-level copies; nested values stay shared."""
+    nested: dict[str, object] = {"tags": ["a"]}
+    caller_metadata: dict[str, object] = {"nested": nested}
+    caller_rate_limits: list[str] = ["api"]
+    caller_reservations: list[str] = ["gpu"]
+
+    @actor
+    async def container_source(payload: ClonePayload) -> None:
+        pass
+
+    clone = container_source.with_options()
+    override = container_source.with_options(
+        metadata=caller_metadata,
+        rate_limits=caller_rate_limits,
+        reservations=caller_reservations,
+    )
+
+    for field in ("metadata", "rate_limits", "reservations", "dependencies"):
+        assert getattr(clone, field) is not getattr(container_source, field), field
+        assert getattr(override, field) is not getattr(container_source, field), field
+
+    clone.metadata["owner"] = "clone"
+    clone.rate_limits.append("clone")
+    clone.reservations.append("clone")
+    clone.dependencies["clone"] = object
+    assert container_source.metadata == {}
+    assert container_source.rate_limits == []
+    assert container_source.reservations == []
+    assert container_source.dependencies == {}
+
+    override.metadata["owner"] = "clone"
+    override.rate_limits.append("clone")
+    override.reservations.append("clone")
+    assert caller_metadata == {"nested": nested}
+    assert caller_rate_limits == ["api"]
+    assert caller_reservations == ["gpu"]
+
+    # Documented shallow-copy contract: nested metadata values are shared.
+    assert override.metadata["nested"] is nested
+
+
+def test_empty_or_whitespace_name_is_refused_on_both_surfaces() -> None:
+    """An explicit blank name is a refused declaration, never a silent fallback."""
+    with pytest.raises(ValueError, match="name must be a non-empty"):
+
+        @actor(name="   ")
+        async def blank_name(payload: ClonePayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+    with pytest.raises(ValueError, match="name must be a non-empty"):
+        _clone_source_actor.with_options(name="")
+
+    with pytest.raises(ValueError, match="name must be a non-empty"):
+        _clone_source_actor.with_options(name="\t\n ")
+
+
+def test_non_blank_name_whitespace_is_preserved_on_both_surfaces() -> None:
+    @actor(name=" padded ")
+    async def padded_name(payload: ClonePayload) -> None:
+        pass
+
+    assert padded_name.name == " padded "
+    assert _clone_source_actor.with_options(name=" padded ").name == " padded "
+
+
+def test_name_btree_bound_is_enforced_on_both_surfaces() -> None:
+    at_bound = "n" * 255
+
+    @actor(name=at_bound)
+    async def longest_valid_name(payload: ClonePayload) -> None:
+        pass
+
+    assert longest_valid_name.name == at_bound
+    assert _clone_source_actor.with_options(name=at_bound).name == at_bound
+
+    too_long = "n" * 256
+    with pytest.raises(ValueError, match="exceeds 255 characters"):
+
+        @actor(name=too_long)
+        async def long_name(payload: ClonePayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+    with pytest.raises(ValueError, match="exceeds 255 characters"):
+        _clone_source_actor.with_options(name=too_long)
+
+
+def test_bool_max_concurrent_is_refused_on_both_surfaces() -> None:
+    """``bool`` is an ``int`` subclass; ``True``/``False`` must not mean 1/0."""
+    with pytest.raises(ValueError, match="max_concurrent"):
+
+        @actor(max_concurrent=True)  # type: ignore[arg-type]  # Why: deliberately passing bool to test the runtime rejection of the int-subclass.
+        async def bool_cap(payload: ClonePayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+    with pytest.raises(ValueError, match="max_concurrent"):
+        _clone_source_actor.with_options(max_concurrent=True)  # type: ignore[arg-type]  # Why: deliberately passing bool to test the runtime rejection of the int-subclass.
+
+
+def test_bool_max_pending_is_refused_at_decoration() -> None:
+    """``bool`` must not pass as a ``max_pending`` of 1/0 either."""
+    with pytest.raises(ValueError, match="max_pending"):
+
+        @actor(max_pending=True)  # type: ignore[arg-type]  # Why: deliberately passing bool to test the runtime rejection of the int-subclass.
+        async def bool_pending(payload: ClonePayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "match"),
+    [
+        ({"max_concurrent": -1}, ValueError, "max_concurrent"),
+        ({"max_concurrent": "many"}, ValueError, "max_concurrent"),
+        ({"max_pending": True}, ValueError, "max_pending"),
+        ({"max_pending": -1}, ValueError, "max_pending"),
+        ({"max_pending": "ten"}, ValueError, "max_pending"),
+        ({"metadata": {"retention_days": -1}}, ValueError, "retention_days"),
+        ({"capacity_owner": "nobody"}, ValueError, "capacity_owner"),
+        ({"priority": True}, ValueError, "priority"),
+        ({"priority": 32_768}, ValueError, "priority"),
+        ({"start_to_close": timedelta(0)}, ValueError, "start_to_close"),
+        ({"singleton": "yes"}, TypeError, "singleton"),
+        ({"metadata": "not a dict"}, TypeError, "metadata"),
+        ({"queue": "bad queue"}, ValueError, "invalid queue name"),
+    ],
+)
+def test_with_options_validates_the_effective_configuration(
+    options: dict[str, object], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        _clone_source_actor.with_options(**options)  # type: ignore[arg-type]  # Why: the parameter is a heterogeneous invalid-value table.
+
+
+@pytest.mark.parametrize(
+    ("retry", "event"),
+    [
+        (
+            RetryPolicy(kind="indefinite", time_budget=None),
+            "actor-config-indefinite-no-budget",
+        ),
+        (
+            RetryPolicy(kind="transient", time_budget=timedelta(hours=2)),
+            "actor-config-time-budget-ignored",
+        ),
+        (
+            RetryPolicy(kind="indefinite", time_budget=timedelta(hours=25)),
+            "actor-config-indefinite-long-budget",
+        ),
+    ],
+    ids=["indefinite-without-budget", "ignored-budget", "long-indefinite-budget"],
+)
+def test_with_options_emits_retry_warnings_once_with_effective_name_and_queue(
+    retry: RetryPolicy, event: str
+) -> None:
+    """A clone runs each shared retry warning once against its own options."""
+    with structlog.testing.capture_logs() as logs:
+        clone = _clone_source_actor.with_options(
+            name="warned-clone",
+            queue="warned-clone-queue",
+            retry=retry,
+        )
+
+    assert clone.name == "warned-clone"
+    assert len(logs) == 1
+    assert logs[0]["event"] == event
+    assert logs[0]["actor"] == "warned-clone"
+    assert logs[0]["queue"] == "warned-clone-queue"
+
+
+def test_isolated_clone_propagates_isolate_and_overrides_parent_owned_options() -> None:
+    """Parent-owned options stay overridable on an isolated clone."""
+    clone = _clone_isolated_actor.with_options(
+        queue="other",
+        retry=RetryPolicy(max_attempts=5),
+        priority=1,
+        max_concurrent=2,
+        max_pending=4,
+        metadata={"owner": "team-b"},
+        on_cancel=_clone_on_cancel,
+    )
+
+    assert clone.isolate is True
+    assert clone.queue == "other"
+    assert clone.retry.max_attempts == 5
+    assert clone.priority == 1
+    assert clone.max_concurrent == 2
+    assert clone.max_pending == 4
+    assert clone.metadata == {"owner": "team-b"}
+    assert clone.on_cancel is _clone_on_cancel
+
+
+def test_isolated_clone_allows_unchanged_fingerprinted_values() -> None:
+    """Restating the fingerprinted declaration verbatim is not a change."""
+    clone = _clone_isolated_actor.with_options(
+        name="clone_isolated",
+        retry_classifier=_clone_retry_classifier,
+        non_retryable_exceptions=(KeyError,),
+    )
+
+    assert clone.name == _clone_isolated_actor.name
+    assert clone.isolate is True
+
+
+@pytest.mark.parametrize(
+    ("options", "field"),
+    [
+        ({"name": "renamed-isolated"}, "name"),
+        ({"name": None}, "name"),
+        ({"retry_classifier": _clone_override_retry_classifier}, "retry_classifier"),
+        ({"retry_classifier": None}, "retry_classifier"),
+        ({"non_retryable_exceptions": (ValueError,)}, "non_retryable_exceptions"),
+        ({"non_retryable_exceptions": ()}, "non_retryable_exceptions"),
+    ],
+)
+def test_isolated_clone_refuses_fingerprinted_declaration_changes(
+    options: dict[str, object], field: str
+) -> None:
+    """A change the child process cannot verify at boot fails fast here."""
+    with pytest.raises(ValueError, match=field):
+        _clone_isolated_actor.with_options(**options)  # type: ignore[arg-type]  # Why: the parameter is a heterogeneous fingerprinted-field table.

@@ -1133,7 +1133,8 @@ See [jobs-clients.md](jobs-clients.md) for the full tradeoff table.
 
 **`tags`** are the group-operation tool: `enqueue(..., tags=[f"run-{run_id}"])` then
 `JobFilter(tags=(...))` for status polling and bulk `cancel_where`. Tags must match
-`\A\w(?:[\w\-]*\w)?\Z` (no colons), and invalid tags raise at enqueue, so a bad tag factory fails
+`\A\w(?:[\w\-:]*\w)?\Z` (interior colons are allowed for namespaced tags like
+`tenant:acme`), and invalid tags raise at enqueue, so a bad tag factory fails
 every trigger, not just one.
 
 ### Cron and scheduled workloads
@@ -1745,7 +1746,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | `enqueue_batch_fast` with duplicate keys | whole COPY aborts | pre-dedup or use `enqueue_batch` ([§5](#5-fan-out-at-scale-chunks-cursors-idempotency)) |
 | Blind retry after `BatchMaxPendingExceededError` | duplicate jobs: the within-cap actors' items were already committed | every enqueue tier enforces `max_pending` per actor; retry only the error's refused item indices, or use `idempotency_key`s ([§5](#5-fan-out-at-scale-chunks-cursors-idempotency)) |
 | Huge synchronized `scheduled` cohort (mass retry wave) | promotion stalls; health green; throughput zero | disperse cohorts, `max_pending`, scheduled-depth alert; see [§8](#watch-large-scheduled-backlogs) |
-| Tag factory emitting colons | every enqueue 500s | tags must match `\A\w(?:[\w\-]*\w)?\Z`; see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
+| Tag factory emitting spaces, commas, or other unsafe characters | every enqueue 500s | tags must match `\A\w(?:[\w\-:]*\w)?\Z` (interior colons OK); see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
 
 **Runtime & infrastructure**
 

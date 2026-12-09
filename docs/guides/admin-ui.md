@@ -195,6 +195,40 @@ admin.example.com {
 }
 ```
 
+### Framing headers and Content-Security-Policy
+
+Every admin HTML/UI route response carries two framing-refusal headers (JSON and
+SSE progress endpoints on the separate readiness sub-router omit framing
+directives, which are inert on non-document responses):
+`Content-Security-Policy: frame-ancestors '<value>'` and the legacy
+`X-Frame-Options` (`DENY` or `SAMEORIGIN`). Who may frame admin pages is
+configured with `TASKQ_ADMIN_UI_FRAME_ANCESTORS`: `none` (the default,
+nobody) or `self` (a host app that embeds the admin UI in its own
+dashboard). Anything else fails at settings load.
+
+A `Content-Security-Policy` the response already carries when the admin
+route finishes — one a host's own custom route on `bundle.router` set (see
+[Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes))
+— is kept: TaskQ appends its `frame-ancestors` policy as a second header
+instead of overwriting. Under CSP3 a browser enforcing multiple headers
+applies every policy, so the host's `script-src`/`style-src` directives and
+TaskQ's framing refusal hold together, each without weakening the other.
+Responses with no host policy carry only TaskQ's header.
+
+A host *middleware* is the other way round: Starlette runs middleware
+outside the route, so it stamps the response after these headers are already
+set, and one that assigns `Content-Security-Policy` replaces TaskQ's
+`frame-ancestors` on every admin response, leaving only the legacy
+`X-Frame-Options` half of the defence. A middleware that owns the header
+must append it (`response.headers.append("Content-Security-Policy", ...)`) to
+keep both — and a global policy of its own then applies to the admin pages
+too, whose templates need the inline scripts and styles described below.
+
+TaskQ deliberately emits no `script-src`/`style-src` policy of its own: the
+admin UI's vendored Alpine.js and Mermaid assets require inline scripts and
+styles, so a strict policy would break the pages it protects. Tightening
+that needs a dedicated initiative.
+
 ### Rate-limit reset endpoint
 
 The `POST /rate-limits/{bucket_name}/reset` endpoint is a **write operation**.
@@ -978,6 +1012,8 @@ and streams over Redis pub/sub, capped independently by
 | Real-time push | SSE (`EventSource`) | State-change events pushed from server |
 | Icons | Lucide | Feather-compatible SVG icons |
 | Styling | Tailwind CSS (utility classes inlined) | Dark-mode-aware responsive layout |
+
+Tailwind CSS builds with explicit source scoping in `src/taskq/web/static/tailwind.css` (`source(none)` plus `@source` entries); any new Admin JS or Python file that emits Tailwind utility classes must be added as an `@source` entry there before rebuilding `admin.css`.
 
 ### Alpine.js components
 

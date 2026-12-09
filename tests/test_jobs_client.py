@@ -18,12 +18,17 @@ Covers:
 - Singleton actor + caller-supplied singleton=False is overridden.
 - Non-mutation regression: caller metadata dict is not mutated.
 - Schedule CRUD: create_schedule, list_schedules, update_schedule, delete_schedule.
+- JobsClient.redis_configured: the zero-I/O configuration predicate.
+- JobsClient.ping_redis(): the bounded broker probe — happy paths, fail-closed
+  unconfigured refusal, invalid timeouts, chained timeout, driver-error and
+  cancellation propagation, and non-destructive reuse of the client.
 
 Integration tests live in ``test_jobs_client_integration.py``.
 """
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -35,14 +40,21 @@ from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs, JobFilter, JobRow, JobSortField, ScheduleRecord
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
-from taskq.client import CancelResult, JobHandle, JobsClient
+from taskq.client import CancelResult, JobHandle, JobsClient, SubJobEnqueuer
 from taskq.client._args import build_enqueue_args
 from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
 from taskq.cron import ScheduleHandle
-from taskq.exceptions import PayloadValidationError, SingletonCollisionError
+from taskq.exceptions import (
+    BatchMaxPendingExceededError,
+    MaxPendingExceededError,
+    PartialBatchError,
+    PayloadValidationError,
+    SingletonCollisionError,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args, make_job_row
+from tests._redis_probe_double import RedisProbeDouble
 
 # ── Helpers ────────────────────────────────────────────────────────────
 
@@ -1874,6 +1886,200 @@ class TestRedisClientAccessor:
         assert client.redis_client is None
 
 
+# ── Redis configuration predicate & bounded connectivity probe ─────────
+
+
+def _give_caller_owned_client(client: JobsClient, fake: RedisProbeDouble) -> None:
+    """Install ``fake`` as the caller-owned Redis handle.
+
+    Mirrors the real producer, TaskQ.open(): it forwards a caller-supplied
+    ``redis_client=`` straight onto this field — JobsClient has no public
+    constructor param for it.
+    """
+    client._redis_client = cast(Any, fake)  # pyright: ignore[reportPrivateUsage]  # Why: the field's erasure boundary types the handle as redis.asyncio.Redis; the stand-in satisfies the ping/aclose surface the probe touches.
+
+
+async def _open_url_managed_client(monkeypatch: pytest.MonkeyPatch) -> tuple[JobsClient, Any]:
+    """A JobsClient whose Redis client was built from ``redis_url``.
+
+    Mirrors the production URL-managed path: ``_open_redis`` dials through
+    ``redis.asyncio.from_url`` (faked to skip the broker) and hands the
+    built handle to both ``_redis_client`` and the exit stack.
+    """
+    import redis.asyncio as redis_async
+
+    from taskq.settings import TaskQSettings
+
+    fake = RedisProbeDouble()
+    monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: fake)
+    client = JobsClient(InMemoryBackend(clock=FakeClock(_START)))
+    settings = TaskQSettings.load_from_dict({"TASKQ_REDIS_URL": "redis://localhost:6379/0"})
+    await client._open_redis(settings)
+    return client, fake
+
+
+class TestRedisConfigured:
+    """JobsClient.redis_configured: the zero-I/O configuration predicate."""
+
+    def test_is_false_when_redis_is_unconfigured(self) -> None:
+        _backend, client = _make_client()
+        assert client.redis_configured is False
+
+    def test_is_true_for_the_caller_supplied_client(self) -> None:
+        """A caller-owned handle counts as configured.
+
+        The real producer is TaskQ.open(): it forwards a caller-supplied
+        ``redis_client=`` straight onto the JobsClient it owns, which is
+        the assignment mirrored here.
+        """
+        _backend, client = _make_client()
+        _give_caller_owned_client(client, RedisProbeDouble())
+        assert client.redis_configured is True
+
+    async def test_tracks_the_url_opened_client_across_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, _fake = await _open_url_managed_client(monkeypatch)
+        assert client.redis_configured is True
+
+        await client.close()
+        assert client.redis_configured is False
+
+
+class TestPingRedis:
+    """JobsClient.ping_redis: the bounded broker health probe."""
+
+    async def test_returns_true_on_a_healthy_caller_owned_client(self) -> None:
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        _give_caller_owned_client(client, fake)
+
+        result = await client.ping_redis()
+
+        assert result is True
+        assert fake.aclose_calls == 0
+
+    async def test_returns_false_when_the_driver_answers_false(self) -> None:
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        fake.ping_result = False
+        _give_caller_owned_client(client, fake)
+
+        assert await client.ping_redis() is False
+
+    async def test_returns_true_through_the_url_managed_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, fake = await _open_url_managed_client(monkeypatch)
+        assert await client.ping_redis() is True
+        assert fake.aclose_calls == 0
+
+    async def test_unconfigured_redis_raises_runtime_error_never_false(self) -> None:
+        _backend, client = _make_client()
+        with pytest.raises(RuntimeError, match=r"^Redis is not configured on this client$"):
+            await client.ping_redis()
+
+    @pytest.mark.parametrize(
+        "bad_timeout",
+        [
+            pytest.param(True, id="true-is-not-a-budget"),
+            pytest.param(False, id="false-is-not-a-budget"),
+            pytest.param("2.0", id="non-numeric"),
+            pytest.param(0, id="zero"),
+            pytest.param(-1.0, id="negative"),
+            pytest.param(float("nan"), id="nan"),
+            pytest.param(float("inf"), id="inf"),
+            pytest.param(float("-inf"), id="negative-inf"),
+        ],
+    )
+    async def test_rejects_timeouts_that_cannot_bound_the_probe(self, bad_timeout: object) -> None:
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        _give_caller_owned_client(client, fake)
+        with pytest.raises(ValueError, match="finite, positive"):
+            await client.ping_redis(timeout=bad_timeout)  # type: ignore[arg-type]  # Why: the invalid values are the contract under test.
+        assert not fake.ping_entered.is_set()
+
+    async def test_times_out_chained_when_the_broker_never_answers(self) -> None:
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        fake.ping_hang = asyncio.Event()  # never set: the broker black-holes the ping
+        _give_caller_owned_client(client, fake)
+
+        with pytest.raises(
+            TimeoutError, match=r"^JobsClient\.ping_redis\(\) timed out after 0\.05s$"
+        ) as excinfo:
+            await client.ping_redis(timeout=0.05)
+
+        assert excinfo.value.__cause__ is not None
+        # Non-destructive: the probe left the client open and usable.
+        assert client.redis_client is fake
+        assert fake.aclose_calls == 0
+
+    async def test_a_timed_out_probe_leaves_the_client_serving(self) -> None:
+        """After a timed-out probe the same handle answers a healthy ping —
+        the probe never closed, replaced, or reinitialized the client."""
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        fake.ping_hang = asyncio.Event()
+        _give_caller_owned_client(client, fake)
+
+        with pytest.raises(TimeoutError):
+            await client.ping_redis(timeout=0.05)
+
+        fake.ping_hang = None
+        assert await client.ping_redis() is True
+
+    async def test_driver_errors_propagate_unchanged(self) -> None:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        broker_outage = RedisConnectionError("broker down")
+        fake.ping_error = broker_outage
+        _give_caller_owned_client(client, fake)
+
+        with pytest.raises(RedisConnectionError) as excinfo:
+            await client.ping_redis()
+
+        assert excinfo.value is broker_outage
+        assert fake.aclose_calls == 0
+
+    async def test_driver_timeout_error_propagates_unchanged(self) -> None:
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        socket_timeout = TimeoutError("socket timed out")
+        fake.ping_error = socket_timeout
+        _give_caller_owned_client(client, fake)
+
+        with pytest.raises(TimeoutError) as excinfo:
+            await client.ping_redis(timeout=5.0)
+
+        assert excinfo.value is socket_timeout
+        assert fake.aclose_calls == 0
+
+    async def test_cancellation_propagates_unchanged_and_leaves_the_client_open(
+        self,
+    ) -> None:
+        """A caller abandoning the probe (readiness endpoint shutting down)
+        gets its CancelledError back; the client stays open and serving."""
+        _backend, client = _make_client()
+        fake = RedisProbeDouble()
+        fake.ping_hang = asyncio.Event()
+        _give_caller_owned_client(client, fake)
+
+        probe_task = asyncio.create_task(client.ping_redis(timeout=5.0))
+        await fake.ping_entered.wait()  # the probe is now blocked in the broker ping
+        probe_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe_task
+
+        assert client.redis_client is fake
+        assert fake.aclose_calls == 0
+        fake.ping_hang = None
+        assert await client.ping_redis() is True
+
+
 # ── Explicit trace context overrides the ambient span ──────────────────
 #
 # docs/guides/jobs-clients.md: "Automatically extracted from the active
@@ -2096,3 +2302,194 @@ class TestStreamingPayloadValidation:
         assert len(calls) == 4, (
             f"expected one validation per item plus one for finalizer (4), got {len(calls)}"
         )
+
+
+@actor(name="same_name_batch_cap", max_pending=10)
+async def _same_name_batch_cap_actor(payload: _StreamingValPayload) -> None:
+    pass
+
+
+class TestSameNameBatchCapResolution:
+    """Same-name ``ActorRef.with_options`` variants sharing one batch must
+    enforce the strictest effective ``max_pending`` deterministically
+    regardless of item order, while preserving stored operator override
+    precedence across every batch enqueue arm."""
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [
+            (100, 1),
+            (1, 100),
+            (None, 1),
+            (1, None),
+        ],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=2)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch(items)
+
+        assert exc_info.value.refused_indices == {_same_name_batch_cap_actor.name: [0, 1, 2]}
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+        assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only check that refused batch wrote nothing
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_enqueue_batch_fast_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_fast(items)
+
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100), (None, 1), (1, None)],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_streaming_plain_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_streaming(iter(items), chunk_size=10)
+
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100), (None, 1), (1, None)],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_streaming_atomic_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_streaming(
+                iter(items),
+                chunk_size=10,
+                failure_policy=AbortBatchAfter(2),
+            )
+
+        assert exc_info.value.max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_sub_job_enqueuer_batch_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        backend, client = _make_client()
+        enqueuer = SubJobEnqueuer(
+            loop_scope_resolved=None,
+            worker_pool=cast(
+                "Any", object()
+            ),  # Why: autonomous in-memory path never touches worker_pool.
+            backend=backend,
+        )
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(PartialBatchError) as exc_info:
+            await enqueuer.enqueue_batch(items)
+
+        cap_errors = [
+            exc
+            for _, exc in exc_info.value.failed_items
+            if isinstance(exc, MaxPendingExceededError)
+        ]
+        assert len(cap_errors) == 1
+        assert cap_errors[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert len(page.jobs) == 1
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_stored_operator_override_precedence_survives_mixed_same_name_variants(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        """An operator-stored ``max_pending`` override governs all same-name
+        variants in the batch, both when raising above a tight literal and when
+        tightening below a loose literal."""
+        backend, client = _make_client()
+        backend.register_actor_config(actor=_same_name_batch_cap_actor.name, max_pending=3)
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=2)),
+        ]
+
+        handle = await client.enqueue_batch(items)
+
+        assert handle.size == 3
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert len(page.jobs) == 3

@@ -404,7 +404,7 @@ def test_actor_name_past_the_bound_is_refused_at_registration() -> None:
     one edit - not at enqueue, an opaque storage error far from the cause."""
     monster = "a" * 256
 
-    with pytest.raises(ValueError, match="actor name exceeds 255 characters"):
+    with pytest.raises(ValueError, match="name exceeds 255 characters"):
 
         @actor(name=monster)
         async def long_named_actor(

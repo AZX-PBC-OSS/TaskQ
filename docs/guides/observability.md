@@ -1543,9 +1543,10 @@ into `conftest.py`:
   each test — a thin delegation to the public `logging_configured_guard()`
   context manager, which a test can also drive directly
 
-These fixtures run automatically for any test that imports from
-`taskq.testing.otel`. See [../api-reference/testing.md](../api-reference/testing.md) for the full
-fixture inventory.
+These fixtures apply suite-wide only when registered through `conftest.py`, as in
+TaskQ's own suite; importing another helper from `taskq.testing.otel` does not register
+them with pytest. See [../api-reference/testing.md](../api-reference/testing.md) for the
+full fixture inventory.
 
 ### Verifying trace context propagation
 

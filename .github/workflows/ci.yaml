@@ -71,12 +71,14 @@ env:
 
 jobs:
   admin-css-drift:
-    # The compiled admin.css cannot go stale (B4): Tailwind compiles
+    # The compiled admin.css cannot go stale: Tailwind compiles
     # nothing at runtime, so a class added to a template or the static JS
     # while this file stayed as-built ships dead styles with no failing
     # test anywhere. This job recompiles from src/taskq/web/static/
     # tailwind.css and refuses a dirty tree - the same compile → diff
-    # contract a lockfile check uses.
+    # contract a lockfile check uses. Coverage stops at the files
+    # tailwind.css registers with @source: a class in a NEW Admin UI
+    # source compiles to nothing and this job stays green, so register it.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

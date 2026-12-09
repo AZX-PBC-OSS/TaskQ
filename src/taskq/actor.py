@@ -46,7 +46,16 @@ import inspect
 import typing
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, Protocol, cast, get_type_hints, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Final,
+    Protocol,
+    cast,
+    get_type_hints,
+    overload,
+)
 
 import structlog
 from pydantic import BaseModel, TypeAdapter
@@ -84,7 +93,26 @@ if TYPE_CHECKING:
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
 
-__all__ = ["ActorFn", "ActorFnWithCtx", "ActorHandler", "ActorRef", "actor"]
+__all__ = ["KEEP", "ActorFn", "ActorFnWithCtx", "ActorHandler", "ActorRef", "KeepOption", "actor"]
+
+
+class KeepOption:
+    """Sentinel marking an option :meth:`ActorRef.with_options` leaves unchanged.
+
+    Distinct from :data:`~taskq.actor_config.UNSET` (which declares
+    ``max_pending`` omitted) and from ``None`` (which clears a nullable
+    option), so omitted, ``UNSET``, ``None`` and an explicit value all stay
+    unambiguous. Typed wrappers forwarding to :meth:`ActorRef.with_options`
+    can use :data:`KEEP` (typed as :class:`KeepOption`) as their default.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "KEEP"
+
+
+KEEP: Final[KeepOption] = KeepOption()
 
 
 type ActorFn[P_: BaseModel, R_: (BaseModel | None)] = Callable[[P_], Awaitable[R_]]
@@ -289,7 +317,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         # every boot (the retry contract's law, on the capacity axes), so a
         # changed literal deploys instead of silently doing nothing after first
         # boot.
-        self.capacity_owner = capacity_owner
+        self.capacity_owner: CapacityOwner = capacity_owner
         self.metadata = {} if metadata is None else metadata
         self.unique_for = unique_for
         self.unique_states = unique_states
@@ -309,6 +337,200 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         # dispatcher (or :meth:`__call__`) routes based on
         # :attr:`wants_ctx`, :attr:`dependencies`, and :attr:`is_sync`.
         self._fn: Callable[..., object] = fn
+
+    def with_options(
+        self,
+        *,
+        name: str | KeepOption | None = KEEP,
+        queue: str | KeepOption = KEEP,
+        retry: RetryPolicy | KeepOption | None = KEEP,
+        result_ttl: timedelta | KeepOption | None = KEEP,
+        singleton: bool | KeepOption = KEEP,
+        max_concurrent: int | KeepOption | None = KEEP,
+        max_pending: int | Unset | KeepOption | None = KEEP,
+        metadata: dict[str, object] | KeepOption | None = KEEP,
+        capacity_owner: CapacityOwner | KeepOption = KEEP,
+        unique_for: timedelta | KeepOption | None = KEEP,
+        unique_states: tuple[JobStatus, ...] | KeepOption = KEEP,
+        start_to_close: timedelta | KeepOption | None = KEEP,
+        rate_limits: list[str | KeyedRateLimitRef | TokenBucket | SlidingWindow]
+        | KeepOption
+        | None = KEEP,
+        reservations: list[str | KeyedReservationRef | ConcurrencyReservation]
+        | KeepOption
+        | None = KEEP,
+        non_retryable_exceptions: tuple[type[BaseException], ...] | KeepOption = KEEP,
+        retry_classifier: RetryClassifierHook | KeepOption | None = KEEP,
+        on_retry_exhausted: OnRetryExhausted | KeepOption | None = KEEP,
+        on_retry_exhausted_timeout: float | KeepOption = KEEP,
+        on_success: OnSuccess | KeepOption | None = KEEP,
+        on_success_timeout: float | KeepOption = KEEP,
+        on_cancel: OnCancel | KeepOption | None = KEEP,
+        on_cancel_timeout: float | KeepOption = KEEP,
+        priority: int | KeepOption = KEEP,
+    ) -> "ActorRef[P, R]":
+        """Return a new :class:`ActorRef` with the given options overridden.
+
+        A clone reuses the parent's handler-derived identity (``fn``,
+        ``payload_type``, ``result_adapter``, ``is_sync``, ``wants_ctx``,
+        ``dependencies``) and ``isolate`` without re-running signature
+        introspection, so deriving a deployment- or test-specific variant
+        costs one object construction rather than a re-decoration. The
+        clone is not registered anywhere; pass it to
+        :meth:`JobsClient.enqueue` directly. Register the clone for dispatch
+        when changing worker-side options such as ``max_concurrent`` or
+        lifecycle hooks, and register a renamed clone under its new ``name``
+        so its jobs dispatch.
+
+        Omitted options (defaulting to :data:`KEEP`) keep the parent's value.
+        ``None`` clears a nullable option: ``retry`` resets to a fresh
+        :class:`RetryPolicy`, ``name`` re-derives ``fn.__qualname__``,
+        ``metadata`` becomes ``{}``, ``rate_limits``/``reservations`` become
+        ``[]``, and the TTLs, hooks, ``retry_classifier``, ``unique_for`` and
+        ``start_to_close`` clear. ``max_pending`` is tri-state: omitted
+        (:data:`KEEP`) preserves :attr:`declared_max_pending` (including
+        ``UNSET``), ``UNSET`` declares it omitted, and ``None`` records an
+        explicit clear (SQL ``NULL`` when the declaration is converged).
+
+        Mutable containers are copied at the top level only: a caller-owned
+        ``metadata`` dict or rate-limit list cannot be mutated through the
+        clone, but nested metadata values and list elements are shared (no
+        deep copy).
+
+        An isolated actor (``isolate=True``) resolves its child process by the
+        handler's module and qualname and verifies
+        :func:`~taskq.worker.actor_declaration_fingerprint` at boot, so a
+        clone that changed ``name``, ``retry_classifier`` or
+        ``non_retryable_exceptions`` would fail there. Those three are refused
+        here instead; every parent-owned option stays overridable.
+        """
+        if isinstance(name, KeepOption):
+            effective_name = self.name
+        elif name is None:
+            effective_name = self._fn.__qualname__
+        else:
+            effective_name = name
+
+        if isinstance(retry, KeepOption):
+            effective_retry = self.retry
+        elif retry is None:
+            effective_retry = RetryPolicy()
+        else:
+            effective_retry = retry
+
+        if isinstance(metadata, KeepOption):
+            raw_metadata: dict[str, object] | None = self.metadata
+        else:
+            raw_metadata = metadata
+
+        if isinstance(rate_limits, KeepOption):
+            effective_rate_limits = list(self.rate_limits)
+        else:
+            effective_rate_limits = [] if rate_limits is None else list(rate_limits)
+
+        if isinstance(reservations, KeepOption):
+            effective_reservations = list(self.reservations)
+        else:
+            effective_reservations = [] if reservations is None else list(reservations)
+
+        effective_max_pending = (
+            self.declared_max_pending if isinstance(max_pending, KeepOption) else max_pending
+        )
+        effective_queue = _keep_or(queue, self.queue)
+        effective_result_ttl = _keep_or(result_ttl, self.result_ttl)
+        effective_singleton = _keep_or(singleton, self.singleton)
+        effective_max_concurrent = _keep_or(max_concurrent, self.max_concurrent)
+        effective_capacity_owner: CapacityOwner = (
+            self.capacity_owner if isinstance(capacity_owner, KeepOption) else capacity_owner
+        )
+        effective_unique_for = _keep_or(unique_for, self.unique_for)
+        effective_unique_states = _keep_or(unique_states, self.unique_states)
+        effective_start_to_close = _keep_or(start_to_close, self.start_to_close)
+        effective_non_retryable = _keep_or(non_retryable_exceptions, self.non_retryable_exceptions)
+        effective_retry_classifier = _keep_or(retry_classifier, self.retry_classifier)
+        effective_on_retry_exhausted = _keep_or(on_retry_exhausted, self.on_retry_exhausted)
+        effective_on_retry_exhausted_timeout = _keep_or(
+            on_retry_exhausted_timeout, self.on_retry_exhausted_timeout
+        )
+        effective_on_success = _keep_or(on_success, self.on_success)
+        effective_on_success_timeout = _keep_or(on_success_timeout, self.on_success_timeout)
+        effective_on_cancel = _keep_or(on_cancel, self.on_cancel)
+        effective_on_cancel_timeout = _keep_or(on_cancel_timeout, self.on_cancel_timeout)
+        effective_priority = _keep_or(priority, self.priority)
+
+        _validate_actor_options(
+            what=f"ActorRef.with_options() on {self.name!r}",
+            name=effective_name,
+            metadata=raw_metadata,
+            max_concurrent=effective_max_concurrent,
+            max_pending=effective_max_pending,
+            capacity_owner=effective_capacity_owner,
+            priority=effective_priority,
+            singleton=effective_singleton,
+            start_to_close=effective_start_to_close,
+        )
+
+        effective_metadata = {} if raw_metadata is None else dict(raw_metadata)
+
+        if self.isolate:
+            changed = [
+                field
+                for field, current, requested in (
+                    ("name", self.name, effective_name),
+                    ("retry_classifier", self.retry_classifier, effective_retry_classifier),
+                    (
+                        "non_retryable_exceptions",
+                        self.non_retryable_exceptions,
+                        effective_non_retryable,
+                    ),
+                )
+                if requested != current
+            ]
+            if changed:
+                raise ValueError(
+                    f"isolated actor {self.name!r} cannot change {', '.join(changed)} via "
+                    "ActorRef.with_options(); the child process resolves the handler by "
+                    "module and qualname and verifies the declaration fingerprint "
+                    "(name, retry_classifier, non_retryable_exceptions) at boot. Declare "
+                    "the change on @actor(...) instead."
+                )
+
+        _warn_retry_configuration(
+            actor=effective_name, queue=effective_queue, retry=effective_retry
+        )
+
+        return ActorRef(
+            name=effective_name,
+            queue=effective_queue,
+            fn=self._fn,
+            is_sync=self.is_sync,
+            isolate=self.isolate,
+            wants_ctx=self.wants_ctx,
+            dependencies=dict(self.dependencies),
+            payload_type=self.payload_type,
+            result_adapter=self.result_adapter,
+            retry=effective_retry,
+            result_ttl=effective_result_ttl,
+            singleton=effective_singleton,
+            max_concurrent=effective_max_concurrent,
+            max_pending=effective_max_pending,
+            metadata=effective_metadata,
+            capacity_owner=effective_capacity_owner,
+            unique_for=effective_unique_for,
+            unique_states=effective_unique_states,
+            start_to_close=effective_start_to_close,
+            rate_limits=effective_rate_limits,
+            reservations=effective_reservations,
+            non_retryable_exceptions=effective_non_retryable,
+            retry_classifier=effective_retry_classifier,
+            on_retry_exhausted=effective_on_retry_exhausted,
+            on_retry_exhausted_timeout=effective_on_retry_exhausted_timeout,
+            on_success=effective_on_success,
+            on_success_timeout=effective_on_success_timeout,
+            on_cancel=effective_on_cancel,
+            on_cancel_timeout=effective_on_cancel_timeout,
+            priority=effective_priority,
+        )
 
     @property
     def config(self) -> ActorConfigLike:
@@ -634,6 +856,122 @@ def _resolve_hints(fn: Callable[..., object]) -> dict[str, object]:
         return dict(getattr(fn, "__annotations__", {}))
 
 
+def _keep_or[T](override: T | KeepOption, current: T) -> T:
+    """Return ``current`` when the option is omitted, else the override."""
+    return current if isinstance(override, KeepOption) else override
+
+
+def _validate_actor_options(
+    *,
+    what: str,
+    name: str,
+    metadata: dict[str, object] | None,
+    max_concurrent: int | None,
+    max_pending: int | Unset | None,
+    capacity_owner: CapacityOwner,
+    priority: int,
+    singleton: bool,
+    start_to_close: timedelta | None,
+) -> None:
+    """Refuse an invalid actor option declaration.
+
+    Shared by the :func:`actor` decorator and :meth:`ActorRef.with_options`
+    so a clone is held to exactly the rules its parent was built under.
+    ``what`` names the declaration site in every refusal. The effective
+    queue is validated by :meth:`ActorRef.__init__`, which both paths go
+    through.
+    """
+    if not isinstance(name, str) or name.strip() == "":  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker; also keeps the length check below from raising on a non-string.
+        raise ValueError(f"{what} name must be a non-empty, non-whitespace string; got {name!r}.")
+
+    # The queue name's btree bound governs the actor name's too: jobs.actor
+    # rides the composite btree dispatch probes beside jobs.queue, and an
+    # incompressible name past the btree index-item limit (2704 bytes) fails
+    # the jobs INSERT with an opaque storage-engine error at enqueue, far
+    # from the declaration that caused it. Refused at registration instead,
+    # where the fix is one edit.
+    if len(name) > _QUEUE_NAME_MAX_CHARS:
+        raise ValueError(
+            f"{what} name exceeds {_QUEUE_NAME_MAX_CHARS} characters "
+            f"(got {len(name)}); the name must fit a btree index item"
+        )
+
+    if metadata is not None and not isinstance(metadata, dict):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+        raise TypeError(
+            f"{what} metadata must be a dict or None; got {type(metadata).__name__!r}.",
+        )
+
+    if metadata is not None and "retention_days" in metadata:
+        normalize_retention_days(metadata["retention_days"])
+
+    if max_concurrent is not None and (
+        isinstance(max_concurrent, bool)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: bool is an int subclass; True/False must not pass as 1/0.
+        or not isinstance(max_concurrent, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+        or max_concurrent < 0
+    ):
+        raise ValueError(
+            f"{what} max_concurrent must be None or a non-negative integer; "
+            f"got {max_concurrent!r}.",
+        )
+
+    if not isinstance(priority, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+        raise TypeError(f"{what} priority must be an int; got {type(priority).__name__!r}.")
+    check_priority_domain(priority, what=f"{what} priority")
+
+    if (
+        not isinstance(max_pending, Unset)
+        and max_pending is not None
+        and (isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 0)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+    ):
+        raise ValueError(
+            f"{what} max_pending must be None or a non-negative integer; got {max_pending!r}.",
+        )
+
+    validate_capacity_owner(capacity_owner, what=what)
+
+    if start_to_close is not None and start_to_close <= timedelta(0):
+        raise ValueError(f"{what} start_to_close must be > 0; got {start_to_close!r}.")
+
+    if not isinstance(singleton, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+        raise TypeError(f"{what} singleton must be a bool; got {singleton!r}.")
+
+
+def _warn_retry_configuration(*, actor: str, queue: str, retry: RetryPolicy) -> None:
+    """Warn about declared retry combinations the consumer cannot honour.
+
+    Shared by the decorator and :meth:`ActorRef.with_options` so a clone
+    emits the same warnings once, against its effective name, queue and
+    policy.
+    """
+    if retry.kind == "indefinite" and retry.time_budget is None:
+        logger.warning(
+            "actor-config-indefinite-no-budget",
+            actor=actor,
+            queue=queue,
+        )
+
+    if retry.kind != "indefinite" and retry.time_budget is not None:
+        logger.warning(
+            "actor-config-time-budget-ignored",
+            actor=actor,
+            queue=queue,
+            retry_kind=retry.kind,
+            time_budget=str(retry.time_budget),
+        )
+
+    if (
+        retry.kind == "indefinite"
+        and retry.time_budget is not None
+        and retry.time_budget > timedelta(hours=24)
+    ):
+        logger.warning(
+            "actor-config-indefinite-long-budget",
+            actor=actor,
+            queue=queue,
+            time_budget=str(retry.time_budget),
+        )
+
+
 def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTypeVarUse]  # Why: TypeVars P, R are intentional for variance-free generics; each appears in the return type of this helper.
     fn: Callable[..., object],
     *,
@@ -684,51 +1022,19 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     captured in :attr:`ActorRef.dependencies`.
     """
     is_sync = not inspect.iscoroutinefunction(fn)
+    actor_name = fn.__qualname__ if name is None else name
 
-    if metadata is not None and not isinstance(metadata, dict):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-        raise TypeError(
-            f"actor handler {fn.__qualname__!r} metadata must be a dict or None; "
-            f"got {type(metadata).__name__!r}.",
-        )
-
-    if metadata is not None and "retention_days" in metadata:
-        normalize_retention_days(metadata["retention_days"])
-
-    if max_concurrent is not None and (not isinstance(max_concurrent, int) or max_concurrent < 0):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-        raise ValueError(
-            f"actor handler {fn.__qualname__!r} max_concurrent must be None "
-            f"or a non-negative integer; got {max_concurrent!r}.",
-        )
-
-    if not isinstance(priority, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-        raise TypeError(
-            f"actor handler {fn.__qualname__!r} priority must be an int; "
-            f"got {type(priority).__name__!r}.",
-        )
-    check_priority_domain(priority, what=f"actor handler {fn.__qualname__!r} priority")
-
-    if (
-        not isinstance(max_pending, Unset)
-        and max_pending is not None
-        and (isinstance(max_pending, bool) or not isinstance(max_pending, int) or max_pending < 0)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-    ):
-        raise ValueError(
-            f"actor handler {fn.__qualname__!r} max_pending must be None "
-            f"or a non-negative integer; got {max_pending!r}.",
-        )
-
-    validate_capacity_owner(capacity_owner, what=f"actor handler {fn.__qualname__!r}")
-
-    if start_to_close is not None and start_to_close <= timedelta(0):
-        raise ValueError(
-            f"actor handler {fn.__qualname__!r} start_to_close must be > 0; "
-            f"got {start_to_close!r}.",
-        )
-
-    if not isinstance(singleton, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-        raise TypeError(
-            f"actor handler {fn.__qualname__!r} singleton must be a bool; got {singleton!r}."
-        )
+    _validate_actor_options(
+        what=f"actor handler {fn.__qualname__!r}",
+        name=actor_name,
+        metadata=metadata,
+        max_concurrent=max_concurrent,
+        max_pending=max_pending,
+        capacity_owner=capacity_owner,
+        priority=priority,
+        singleton=singleton,
+        start_to_close=start_to_close,
+    )
 
     if not isinstance(isolate, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
         raise TypeError(
@@ -861,47 +1167,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     # get_type_hints() yields a runtime annotation object at this reflection seam.
     result_adapter: TypeAdapter[R] = TypeAdapter(cast(Any, result_annotation))
 
-    actor_name = name or fn.__qualname__
-
-    # The queue name's btree bound governs the actor name's too: jobs.actor
-    # rides the composite btree dispatch probes beside jobs.queue, and an
-    # incompressible name past the btree index-item limit (2704 bytes) fails
-    # the jobs INSERT with an opaque storage-engine error at enqueue, far
-    # from the declaration that caused it. Refused at registration instead,
-    # where the fix is one edit.
-    if len(actor_name) > _QUEUE_NAME_MAX_CHARS:
-        raise ValueError(
-            f"actor name exceeds {_QUEUE_NAME_MAX_CHARS} characters "
-            f"(got {len(actor_name)}); the name must fit a btree index item"
-        )
-
-    if retry.kind == "indefinite" and retry.time_budget is None:
-        logger.warning(
-            "actor-config-indefinite-no-budget",
-            actor=actor_name,
-            queue=queue,
-        )
-
-    if retry.kind != "indefinite" and retry.time_budget is not None:
-        logger.warning(
-            "actor-config-time-budget-ignored",
-            actor=actor_name,
-            queue=queue,
-            retry_kind=retry.kind,
-            time_budget=str(retry.time_budget),
-        )
-
-    if (
-        retry.kind == "indefinite"
-        and retry.time_budget is not None
-        and retry.time_budget > timedelta(hours=24)
-    ):
-        logger.warning(
-            "actor-config-indefinite-long-budget",
-            actor=actor_name,
-            queue=queue,
-            time_budget=str(retry.time_budget),
-        )
+    _warn_retry_configuration(actor=actor_name, queue=queue, retry=retry)
 
     return ActorRef(
         name=actor_name,

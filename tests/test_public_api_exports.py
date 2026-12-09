@@ -493,3 +493,21 @@ def test_migrate_exports_schema_status_without_top_level_reexport() -> None:
     assert not hasattr(taskq, "schema_status")
     assert "SchemaStatus" not in taskq.__all__
     assert "schema_status" not in taskq.__all__
+
+
+def test_actor_exports_keep_option_sentinel_distinct_from_unset_and_none() -> None:
+    """``KEEP`` and ``KeepOption`` are public on ``taskq.actor`` so callers and
+    API docs resolve ``ActorRef.with_options`` annotations cleanly."""
+    from taskq.actor import KEEP, KeepOption
+    from taskq.actor_config import UNSET
+
+    actor_mod = importlib.import_module("taskq.actor")
+
+    assert "KEEP" in actor_mod.__all__
+    assert "KeepOption" in actor_mod.__all__
+    assert actor_mod.KEEP is KEEP
+    assert actor_mod.KeepOption is KeepOption
+    assert isinstance(KEEP, KeepOption)
+    assert repr(KEEP) == "KEEP"
+    assert KEEP is not UNSET
+    assert KEEP is not None

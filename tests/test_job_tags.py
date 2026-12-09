@@ -73,6 +73,9 @@ class TestTagValidation:
             "a1b2c3",
             "my-tag-123",
             "research",
+            "tenant:acme",
+            "run:nightly",
+            "env:us-east:1",
         ]
         for tag in valid_tags:
             assert _TAG_RE.match(tag), f"tag {tag!r} should be valid"
@@ -87,6 +90,14 @@ class TestTagValidation:
             "has/slash",
             "has@at",
             "with.dot",
+            'has"quote',
+            "has'quote",
+            "has\ttab",
+            "has\rcarriage-return",
+            "has\x00nul",
+            ":leading",
+            "trailing:",
+            ":",
         ]
         for tag in invalid_tags:
             assert not _TAG_RE.match(tag), f"tag {tag!r} should be invalid"
@@ -137,6 +148,20 @@ class TestTagValidation:
         """Tags starting with underscore are valid (underscore IS a word char)."""
         result = _validate_and_dedup_tags(["_internal"])
         assert result == ("_internal",)
+
+    @pytest.mark.parametrize(
+        "tag",
+        [":leading", "trailing:", ":"],
+    )
+    def test_colon_edge_cases_rejected(self, tag: str) -> None:
+        """Colons are interior-only: a tag may not begin or end with one."""
+        with pytest.raises(ValueError, match="invalid tag"):
+            _validate_and_dedup_tags([tag])
+
+    def test_interior_colon_tags_round_trip(self) -> None:
+        """Namespaced tags with interior colons validate and dedup unchanged."""
+        result = _validate_and_dedup_tags(["tenant:acme", "run:nightly", "env:us-east:1"])
+        assert result == ("tenant:acme", "run:nightly", "env:us-east:1")
 
 
 # ── Enqueue with tags tests ──────────────────────────────────────────────
@@ -205,6 +230,32 @@ class TestEnqueueWithTags:
         row = await backend.get(handle.job_id)
         assert row is not None
         assert row.tags == ("alpha", "beta")
+
+    async def test_enqueue_with_interior_colon_tags(self) -> None:
+        """Namespaced tags with interior colons store unchanged."""
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        handle = await client.enqueue(
+            _tag_actor,
+            _TagPayload(value="test"),
+            tags=["tenant:acme", "env:us-east:1"],
+        )
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.tags == ("tenant:acme", "env:us-east:1")
+
+    async def test_enqueue_rejects_leading_colon_tag(self) -> None:
+        """A colon-led tag still fails at enqueue with the updated message."""
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        with pytest.raises(ValueError, match="invalid tag"):
+            await client.enqueue(
+                _tag_actor,
+                _TagPayload(value="test"),
+                tags=[":leading"],
+            )
 
     async def test_enqueue_preserves_tag_order(self) -> None:
         """Tag order is preserved (first occurrence)."""
@@ -329,6 +380,19 @@ class TestListJobsByTags:
         result = await client.list(JobFilter())
         assert len(result.jobs) == 2
 
+    async def test_list_jobs_filter_by_interior_colon_tag(self) -> None:
+        """Filter by a colon tag matches only jobs carrying that exact tag."""
+        backend = _make_backend()
+        client = _make_client(backend)
+
+        await client.enqueue(_tag_actor, _TagPayload(value="a"), tags=["tenant:acme"])
+        await client.enqueue(_tag_actor, _TagPayload(value="b"), tags=["tenant:other"])
+        await client.enqueue(_tag_actor, _TagPayload(value="c"), tags=["tenant"])
+
+        result = await client.list(JobFilter(tags=("tenant:acme",)))
+        assert len(result.jobs) == 1
+        assert result.jobs[0].tags == ("tenant:acme",)
+
     async def test_list_jobs_combine_tags_with_other_filters(self) -> None:
         """Tags filter can be combined with actor and queue filters."""
         backend = _make_backend()
@@ -412,6 +476,23 @@ class TestBackendPairTags:
         row = await backend_pair.enqueue(args)
         assert row.tags == ("tenant-acme", "priority-high")
 
+    async def test_enqueue_with_interior_colon_tags_both_backends(
+        self, backend_pair: "Backend"
+    ) -> None:
+        """Interior-colon tags round-trip through the text[] column unchanged."""
+        args = make_enqueue_args(
+            tags=("tenant:acme", "env:us-east:1"),
+            scheduled_at=_START,
+        )
+        row = await backend_pair.enqueue(args)
+        assert row.tags == ("tenant:acme", "env:us-east:1")
+
+        # Exact-match overlap filtering on the stored text[] value: a
+        # colon tag matches itself, not its colon-free prefix.
+        rows = await backend_pair.list_jobs(JobFilter(tags=("tenant:acme",)))
+        assert [r.id for r in rows] == [row.id]
+        assert await backend_pair.list_jobs(JobFilter(tags=("tenant",))) == []
+
     async def test_list_jobs_filter_by_tags_both_backends(self, backend_pair: "Backend") -> None:
         """List jobs by tags filter works on both backends."""
 
@@ -453,10 +534,12 @@ class TestBackendPairTags:
     async def test_enqueue_batch_tags_both_backends(self, backend_pair: "Backend") -> None:
         """Batch enqueue with tags works on both backends."""
 
+        # The batch arm binds tags through the jsonb[] transit, not the
+        # scalar text[] bind, so a namespaced tag is pinned on this route too.
         args1 = make_enqueue_args(tags=("batch-tag", "item-1"), scheduled_at=_START)
-        args2 = make_enqueue_args(tags=("batch-tag", "item-2"), scheduled_at=_START)
+        args2 = make_enqueue_args(tags=("batch-tag", "item-2", "tenant:acme"), scheduled_at=_START)
 
         rows = await backend_pair.enqueue_batch([args1, args2])
         assert len(rows) == 2
         assert rows[0].tags == ("batch-tag", "item-1")
-        assert rows[1].tags == ("batch-tag", "item-2")
+        assert rows[1].tags == ("batch-tag", "item-2", "tenant:acme")

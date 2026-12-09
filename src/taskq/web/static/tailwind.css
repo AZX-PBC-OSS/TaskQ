@@ -1,13 +1,21 @@
-@import "tailwindcss";
+/* Auto-detection is disabled (source(none)) so Tailwind never scans docs,
+   tests, vendored JS, or non-UI Python; classes come only from the sources
+   listed below. Keep new Admin UI surfaces registered here. */
+@import "tailwindcss" source(none);
+@source "../templates";
+@source "../admin/_constants.py";
+@source "./admin.js";
+@source "./realtime.js";
+@source "./workflows.js";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ── the workflow-run page's state fills ─────────────────────────
    The graph node's fill keys off the node's status class
-   (workflows.js paints data-node-key groups). the bare-<path> rule
-   (P2's pin): the collapsed map node renders its shape as a bare
-   <path> — every fill targets path as well as rect/polygon, or the
-   hexagon stays theme-grey while rects turn green. */
+   (workflows.js paints data-node-key groups). the bare-<path> rule: the
+   collapsed map node renders its shape as a bare <path> — every fill
+   targets path as well as rect/polygon, or the hexagon stays theme-grey
+   while rects turn green. */
 #wf-graph svg .node rect,
 #wf-graph svg .node polygon,
 #wf-graph svg .node path {

@@ -1716,6 +1716,7 @@ async def _run_bounded_batch[T](
     statement_count: int,
     sweep_name: str,
     sizer: SweepBatchSizer | None,
+    force_custom_plan: bool = False,
 ) -> T:
     """Run one bounded batch's statements inside the shared batch
     machinery: one short transaction whose ``statement_timeout`` and
@@ -1726,7 +1727,11 @@ async def _run_bounded_batch[T](
     policy).  *work* is the batch's inner fetch/write sequence - one
     statement or several, the batch commits or not as a unit either way;
     *statement_count* is how many statements that is, which is what sizes
-    the cumulative bound.  Every aborted batch counts against *sizer*
+    the cumulative bound.  *force_custom_plan* passes through to
+    ``bounded_batch_gucs`` to pin ``SET LOCAL plan_cache_mode =
+    'force_custom_plan'`` for the batch when parameterized partition
+    pruning requires a custom plan past the fifth prepared execution.
+    Every aborted batch counts against *sizer*
     when given, and re-raises; the caller's failure path retries later at
     the latched reduced tier, and every batch this call already committed
     stays committed, a stopped drain is a pause, not a rollback.
@@ -1743,7 +1748,10 @@ async def _run_bounded_batch[T](
     # must reach the same breaker and deadline classification.
     with _batch_failure_arms(sweep_name, sizer, count_unexpected=True):
         async with bounded_batch_gucs(
-            conn, statement_timeout_ms=statement_timeout_ms, statement_count=statement_count
+            conn,
+            statement_timeout_ms=statement_timeout_ms,
+            statement_count=statement_count,
+            force_custom_plan=force_custom_plan,
         ):
             result = await work()
     if sizer is not None:

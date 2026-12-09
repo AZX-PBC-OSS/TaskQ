@@ -1,17 +1,10 @@
 """Integration and unit tests for the :class:`~taskq.client.TaskQ` top-level client.
 
-Covers lifecycle (open/close/context-manager), constructor validation, and all
-public job operations (enqueue, get, get_row, list, cancel, stream) against a real
-Postgres backend.
-
-Test plan IDs map to the spec in the task description:
-- Lifecycle: open/close patterns, guard clauses, pool-ownership semantics.
-- Enqueue: JobHandle shape, idempotency, scheduled_at status.
-- Get: hit and miss.
-- Get_row: hit and miss (raw JobRow, no handle machinery).
-- List: queue / status / actor filters.
-- Cancel: pending job and unknown id.
-- Stream: NotImplementedError stub.
+Covers lifecycle (open/close/context-manager), constructor validation, and the
+public job operations (enqueue, get, get_row, list, cancel, stream), most against
+a real Postgres backend. The Redis configuration predicate and the bounded broker
+probe are covered hermetically over ``_StubPool`` and a scripted Redis double, and
+again against the live broker in ``TestLiveResourceAccessors``.
 """
 
 import asyncio
@@ -40,6 +33,7 @@ from taskq.migrate import apply_pending
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
 from tests._pg_capability_stub import pg_capability_checkout
+from tests._redis_probe_double import RedisProbeDouble
 
 pytestmark = pytest.mark.integration
 
@@ -656,6 +650,246 @@ class TestLiveResourceAccessors:
             assert tq._client is not None  # pyright: ignore[reportPrivateUsage]  # Why: proves the accessor delegates to the live client rather than a TaskQ-side copy.
             assert redis_client is tq._client.redis_client  # pyright: ignore[reportPrivateUsage]  # Why: same.
             assert await redis_client.ping() is True
+
+    async def test_ping_redis_reports_the_live_broker_and_the_closed_lifecycle(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """Against the real broker, ``ping_redis()`` returns ``True`` while
+        open, and after ``close()`` it refuses with the lifecycle error —
+        the readiness-check contract end to end."""
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL, redis_url=module_redis_url) as tq:
+            assert tq.redis_configured is True
+            assert await tq.ping_redis() is True
+
+        with pytest.raises(ClientNotOpenError):
+            await tq.ping_redis()
+
+
+# ---------------------------------------------------------------------------
+# TestRedisConfigurationPredicate / TestPingRedisLifecycle - the zero-I/O
+# configuration predicate and the bounded broker health probe. The broker
+# boundary is doubled with tests._redis_probe_double's scriptable ping;
+# the happy path is additionally proven against the live broker above.
+# ---------------------------------------------------------------------------
+
+
+class TestRedisConfigurationPredicate:
+    """TaskQ.redis_configured: zero-I/O, usable before and after open()."""
+
+    def test_is_false_before_open_without_redis(self) -> None:
+        tq = TaskQ(pool=_StubPool(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe.
+        assert tq.redis_configured is False
+
+    def test_reflects_caller_supplied_redis_client_before_open(self) -> None:
+        tq = TaskQ(pool=_StubPool(), redis_client=RedisProbeDouble(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        assert tq.redis_configured is True
+
+    def test_reflects_redis_url_before_open(self) -> None:
+        tq = TaskQ(pool=_StubPool(), redis_url="redis://localhost:6379/0", schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        assert tq.redis_configured is True
+
+    async def test_reflects_the_open_client_both_ways(self) -> None:
+        """Once open, the predicate reads the live JobsClient: ``True``
+        with a caller-owned client, ``False`` when Redis is unconfigured.
+        It stays ``True`` after close: configuration, not liveness."""
+        configured = TaskQ(pool=_StubPool(), redis_client=RedisProbeDouble(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await configured.open()
+        try:
+            assert configured.redis_configured is True
+        finally:
+            await configured.close()
+        assert configured.redis_configured is True
+
+        unconfigured = TaskQ(pool=_StubPool(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await unconfigured.open()
+        try:
+            assert unconfigured.redis_configured is False
+        finally:
+            await unconfigured.close()
+
+    async def test_url_managed_predicate_serves_the_open_built_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import redis.asyncio as redis_async
+
+        fake = RedisProbeDouble()
+        monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: fake)
+        tq = TaskQ(pool=_StubPool(), redis_url="redis://localhost:6379/0", schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            assert tq.redis_configured is True
+            assert tq.redis_client is fake
+        finally:
+            await tq.close()
+        assert tq.redis_configured is True
+
+
+class TestPingRedisLifecycle:
+    """TaskQ.ping_redis: lifecycle refusals and the unconfigured fail-closed."""
+
+    async def test_before_open_raises_client_not_open(self) -> None:
+        tq = TaskQ(pool=_StubPool(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        with pytest.raises(ClientNotOpenError, match=r"tq\.open"):
+            await tq.ping_redis()
+
+    async def test_after_close_raises_client_not_open(self) -> None:
+        tq = TaskQ(pool=_StubPool(), redis_client=RedisProbeDouble(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        await tq.close()
+
+        with pytest.raises(ClientNotOpenError, match=r"tq\.open"):
+            await tq.ping_redis()
+
+    async def test_open_without_redis_raises_runtime_error_never_false(self) -> None:
+        tq = TaskQ(pool=_StubPool(), schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            with pytest.raises(RuntimeError, match=r"^Redis is not configured on this client$"):
+                await tq.ping_redis()
+        finally:
+            await tq.close()
+
+
+class TestPingRedisProbe:
+    """TaskQ.ping_redis: bounded probe behaviour over both Redis wirings."""
+
+    async def test_returns_true_through_caller_owned_client(self) -> None:
+        fake = RedisProbeDouble()
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            assert await tq.ping_redis() is True
+            assert fake.aclose_calls == 0
+        finally:
+            await tq.close()
+        # Caller-owned: the probe and TaskQ.close() alike must not have
+        # closed it — the caller owns that handle.
+        assert fake.aclose_calls == 0
+
+    async def test_returns_false_when_the_driver_answers_false(self) -> None:
+        fake = RedisProbeDouble()
+        fake.ping_result = False
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            assert await tq.ping_redis() is False
+        finally:
+            await tq.close()
+
+    async def test_returns_true_through_url_managed_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import redis.asyncio as redis_async
+
+        fake = RedisProbeDouble()
+        monkeypatch.setattr(redis_async, "from_url", lambda *a, **kw: fake)
+        tq = TaskQ(pool=_StubPool(), redis_url="redis://localhost:6379/0", schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            assert await tq.ping_redis() is True
+            assert fake.aclose_calls == 0
+        finally:
+            await tq.close()
+
+    @pytest.mark.parametrize(
+        "bad_timeout",
+        [
+            pytest.param(True, id="true-is-not-a-budget"),
+            pytest.param(False, id="false-is-not-a-budget"),
+            pytest.param("2.0", id="non-numeric"),
+            pytest.param(0, id="zero"),
+            pytest.param(-1.0, id="negative"),
+            pytest.param(float("nan"), id="nan"),
+            pytest.param(float("inf"), id="inf"),
+            pytest.param(float("-inf"), id="negative-inf"),
+        ],
+    )
+    async def test_rejects_timeouts_that_cannot_bound_the_probe(self, bad_timeout: object) -> None:
+        fake = RedisProbeDouble()
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            with pytest.raises(ValueError, match="finite, positive"):
+                await tq.ping_redis(timeout=bad_timeout)  # type: ignore[arg-type]  # Why: the invalid values are the contract under test.
+            assert not fake.ping_entered.is_set()
+        finally:
+            await tq.close()
+
+    async def test_times_out_chained_and_leaves_the_client_serving(self) -> None:
+        """A black-holed broker times out with the budget named in the error,
+        the scheduler's timeout chained as the cause, and the client left
+        open and answering."""
+        fake = RedisProbeDouble()
+        fake.ping_hang = asyncio.Event()  # never set: the broker black-holes the ping
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            with pytest.raises(
+                TimeoutError, match=r"^TaskQ\.ping_redis\(\) timed out after 0\.05s$"
+            ) as excinfo:
+                await tq.ping_redis(timeout=0.05)
+            assert excinfo.value.__cause__ is not None
+
+            assert tq.redis_client is fake
+            fake.ping_hang = None
+            assert await tq.ping_redis() is True
+            assert fake.aclose_calls == 0
+        finally:
+            await tq.close()
+
+    async def test_driver_errors_propagate_unchanged(self) -> None:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        fake = RedisProbeDouble()
+        broker_outage = RedisConnectionError("broker down")
+        fake.ping_error = broker_outage
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            with pytest.raises(RedisConnectionError) as excinfo:
+                await tq.ping_redis()
+            assert excinfo.value is broker_outage
+            assert fake.aclose_calls == 0
+        finally:
+            await tq.close()
+
+    async def test_driver_timeout_error_propagates_unchanged(self) -> None:
+        fake = RedisProbeDouble()
+        socket_timeout = TimeoutError("socket timed out")
+        fake.ping_error = socket_timeout
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            with pytest.raises(TimeoutError) as excinfo:
+                await tq.ping_redis(timeout=5.0)
+
+            assert excinfo.value is socket_timeout
+            assert fake.aclose_calls == 0
+        finally:
+            await tq.close()
+
+    async def test_cancellation_propagates_unchanged_and_leaves_the_client_open(
+        self,
+    ) -> None:
+        """A caller abandoning the probe gets its CancelledError back; the
+        client stays open and a later probe succeeds."""
+        fake = RedisProbeDouble()
+        fake.ping_hang = asyncio.Event()
+        tq = TaskQ(pool=_StubPool(), redis_client=fake, schema=_SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: same duck-typed pool.
+        await tq.open()
+        try:
+            probe_task = asyncio.create_task(tq.ping_redis(timeout=5.0))
+            await fake.ping_entered.wait()  # the probe is now blocked in the broker ping
+            probe_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe_task
+
+            assert tq.redis_client is fake
+            assert fake.aclose_calls == 0
+            fake.ping_hang = None
+            assert await tq.ping_redis() is True
+        finally:
+            await tq.close()
 
 
 # ---------------------------------------------------------------------------

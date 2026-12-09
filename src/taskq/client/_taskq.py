@@ -103,6 +103,7 @@ from taskq.client._event_cursor import (
 )
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
+from taskq.client._redis_health import ping_redis_bounded
 from taskq.connections import (
     DEFAULT_PG_CONNECT_TIMEOUT,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
@@ -1316,6 +1317,45 @@ class TaskQ:
         subclass) if called before ``open()`` or after ``close()``.
         """
         return self._require_open().redis_client
+
+    @property
+    def redis_configured(self) -> bool:
+        """Whether a Redis client is configured on this client.
+
+        Zero I/O, and usable before :meth:`open` (it reads the
+        constructor's ``redis_client=`` / ``redis_url=``) and after —
+        once open it reflects the live :class:`JobsClient`'s
+        configuration. A configuration predicate, not a health check:
+        ``True`` does not imply the broker is reachable, and after
+        :meth:`close` it still reports the constructor's configuration.
+        Use :meth:`ping_redis` for reachability.
+        """
+        if self._client is not None:
+            return self._client.redis_configured
+        return self._redis_client is not None or self._redis_url is not None
+
+    async def ping_redis(self, *, timeout: float = 2.0) -> bool:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; the probe runs under asyncio.timeout internally
+        """Probe broker connectivity with one bounded ``PING``.
+
+        Uses the open :class:`JobsClient`'s Redis handle (no second
+        copy), so it observes both a caller-supplied
+        ``redis_client`` and the one :meth:`open` builds from
+        ``redis_url``. Returns ``bool(result)`` — ``True`` on ``PONG`` —
+        within ``timeout`` seconds. Raises :class:`ValueError` for a
+        ``timeout`` that cannot bound the probe (``bool``, non-numeric,
+        ``nan``, ``inf``, ``<= 0``),
+        :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if called before :meth:`open` or
+        after :meth:`close`, :class:`RuntimeError` when Redis is
+        unconfigured (never ``False`` — guard with
+        :attr:`redis_configured` instead), a chained
+        :class:`TimeoutError` when the probe exceeds the budget, and
+        propagates driver errors and :class:`asyncio.CancelledError`
+        unchanged. Never closes, replaces, or reinitializes the client.
+        """
+        return await ping_redis_bounded(
+            self._require_open().redis_client, timeout=timeout, source=type(self).__name__
+        )
 
     # ── Job operations ─────────────────────────────────────────────────────
 

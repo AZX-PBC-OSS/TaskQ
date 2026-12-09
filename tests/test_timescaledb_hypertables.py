@@ -772,8 +772,23 @@ async def _force_policies_now(conn: asyncpg.Connection, schema: str) -> None:
 
 
 async def _chunk_names(conn: asyncpg.Connection, schema: str, table: str) -> list[str]:
-    rows = await conn.fetch(f'SELECT show_chunks(\'"{schema}"."{table}"\') AS ch')
-    return sorted(r["ch"] for r in rows)
+    """The hypertable's chunks, schema-qualified and name-ordered.
+
+    Read from ``timescaledb_information.chunks``, not ``show_chunks``: the
+    pollers below run while a background retention worker drops chunks, and
+    ``show_chunks`` resolves each chunk id through the catalog separately,
+    raising ``no chunk found with ID`` when the chunk it named is gone by
+    the time it is looked up. The single view scan instead sees one MVCC
+    snapshot throughout the concurrent drop.
+    """
+    rows = await conn.fetch(
+        "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
+        "WHERE hypertable_schema = $1 AND hypertable_name = $2 "
+        "ORDER BY chunk_name",
+        schema,
+        table,
+    )
+    return [f"{row['chunk_schema']}.{row['chunk_name']}" for row in rows]
 
 
 async def _seed_archive_row(conn: asyncpg.Connection, schema: str, *, finished_at: datetime) -> Any:

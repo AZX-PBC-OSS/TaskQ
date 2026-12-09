@@ -5,7 +5,6 @@ import json
 import logging
 import subprocess
 import sys
-import types
 from collections.abc import Generator
 from pathlib import Path
 
@@ -15,7 +14,6 @@ from opentelemetry.sdk.trace import TracerProvider
 
 import taskq.obs as obs_mod
 import taskq.obs._structlog as structlog_mod
-from taskq.testing.otel import _unpin_cached_loggers
 from tests._migrate_cli_fakes import clean_cli_subprocess_env
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -70,52 +68,7 @@ def test_setup_logging_idempotent() -> None:
     assert len(pf_handlers) == 1
 
 
-# ── the suite guard's lazy-proxy pin sweep ────────────────────────
-
-
-def test_unpin_cached_loggers_restores_capture_for_pinned_proxy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A proxy pinned under ``cache_logger_on_first_use`` bypasses
-    ``capture_logs``; the suite guard's sweep must return it to lazy rebinding.
-
-    Regression pin for the order-dependent capture failures: a module-level
-    proxy first bound while the production configuration
-    (``cache_logger_on_first_use=True``) is active keeps its frozen processor
-    chain on the INSTANCE, so later ``capture_logs`` windows - which swap only
-    the CURRENT config's processor list - see none of its events. The guard in
-    ``taskq.testing.otel`` deletes the instance pin around every test; this
-    test drives that sweep directly against a proxy pinned on purpose.
-    """
-    module = types.ModuleType("_taskq_unpin_probe")
-    probe = structlog.get_logger("taskq.test.unpin-probe")
-    vars(module)["probe_log"] = probe
-    monkeypatch.setitem(sys.modules, "_taskq_unpin_probe", module)
-
-    structlog.configure(cache_logger_on_first_use=True)
-    probe.bind()
-    assert "bind" in vars(probe), (
-        "the probe proxy must start pinned for this test to prove anything"
-    )
-
-    # The inter-test reset the suite guard has always performed: it assigns a
-    # fresh processor list, orphaning the list instance the pinned proxy's
-    # assembled logger still holds by reference - which is exactly why a
-    # config-only reset cannot restore capture for it.
-    structlog.reset_defaults()
-
-    with structlog.testing.capture_logs() as missed:
-        probe.info("pinned-proxy-event")
-    assert missed == [], (
-        "a pinned proxy must bypass capture_logs - otherwise there is no defect to guard against"
-    )
-
-    _unpin_cached_loggers()
-
-    assert "bind" not in vars(probe), "the sweep must delete the instance-level bind"
-    with structlog.testing.capture_logs() as captured:
-        probe.info("unpinned-proxy-event")
-    assert [e["event"] for e in captured] == ["unpinned-proxy-event"]
+# ── the suite's logging guard ────────────────────────────────────────
 
 
 def test_logging_configured_guard_resets_and_restores_logging_state() -> None:

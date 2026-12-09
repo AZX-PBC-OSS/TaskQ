@@ -140,7 +140,7 @@ def test_queue_name_caller_rejects_the_trailing_newline() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["tag1", "my-tag", "abc", "a_9-z", "Run-42", "ci", "a"],
+    ["tag1", "my-tag", "abc", "a_9-z", "Run-42", "ci", "a", "tenant:acme", "env:us-east:1"],
 )
 def test_valid_tags_still_accepted(value: str) -> None:
     assert _TAG_RE.match(value)
@@ -156,6 +156,9 @@ def test_valid_tags_still_accepted(value: str) -> None:
         "-tag",  # leading hyphen - charset
         "tag-",  # trailing hyphen - charset
         "-",  # a bare hyphen has no word character at either end
+        ":tag",  # leading colon - charset
+        "tag:",  # trailing colon - charset
+        ":",  # a bare colon has no word character at either end
         "",
     ],
 )

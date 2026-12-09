@@ -309,7 +309,8 @@ import hashlib
 import logging
 import sys
 import threading
-from typing import TextIO, cast
+from dataclasses import dataclass
+from typing import Any, TextIO, cast
 from uuid import UUID
 
 import structlog
@@ -1174,6 +1175,137 @@ def configure_cli_logging_if_unconfigured(
             return False
         _setup_logging_unlocked(level=level, log_format=log_format, events_level=events_level)
         return True
+
+
+# ── Process-global logging state: snapshot, sandbox, restore ───────────
+#
+# The seam the test-isolation surfaces drive:
+# ``taskq.testing.logging.isolated_logging_state()`` and
+# ``taskq.testing.otel.logging_configured_guard``. TaskQ owns this state (the
+# configured flag, the events level, the root handler setup_logging installs,
+# and the import-time structlog configuration), so the snapshot/restore logic
+# lives beside it and the testing modules never assign the private globals
+# themselves.
+
+
+def _remove_processor_formatter_handlers() -> None:
+    """Remove every root ``ProcessorFormatter`` handler :func:`setup_logging` installs.
+
+    Other handlers stay: a ``caplog``/``LogCaptureHandler`` is the test's own
+    capture surface, not TaskQ's to remove.
+    """
+    for handler in list(logging.root.handlers):
+        if isinstance(handler, logging.StreamHandler) and isinstance(
+            handler.formatter, structlog.stdlib.ProcessorFormatter
+        ):
+            logging.root.removeHandler(handler)  # type: ignore[reportUnknownArgumentType]  # Why: pyright cannot narrow StreamHandler's generic from the isinstance check on handlers; the handler is always a valid Handler.
+
+
+@dataclass(frozen=True)
+class _LoggingState:
+    """The host's process-global logging state at one instant.
+
+    ``structlog_config`` is structlog's configuration with its processors
+    snapshotted by content, and ``structlog_processors`` is the live processor
+    list when the host configured one. Restore writes the content back into
+    that same list, so a block that mutates it in place
+    (``install_events_level_filter`` does) is undone and TaskQ's
+    ``_default_chain_processors`` identity survives
+    (:func:`_is_structlog_unconfigured_or_taskq_default` compares it).
+    """
+
+    structlog_configured: bool
+    structlog_config: dict[str, Any]
+    structlog_processors: list[structlog.types.Processor] | None
+    root_level: int
+    root_handlers: list[logging.Handler]
+    taskq_logger_level: int
+    contextvars: dict[str, Any]
+    logging_configured: bool
+    events_level: str
+
+
+def _snapshot_logging_state() -> _LoggingState:  # pyright: ignore[reportUnusedFunction]  # Why: consumed by taskq.testing (cross-module; pyright does not follow private-name references).
+    """Capture every piece of process-global logging state a block can change."""
+    config: dict[str, Any] = structlog.get_config()
+    configured_processors: object = config.get("processors")
+    # A mutable list is snapshotted by CONTENT so an in-place mutation inside
+    # the block (what ``install_events_level_filter`` does) cannot corrupt the
+    # snapshot; the object itself is kept so exit can restore list identity.
+    # An immutable sequence is restored as it is.
+    live_processors = (
+        cast("list[structlog.types.Processor]", configured_processors)
+        if isinstance(configured_processors, list)
+        else None
+    )
+    return _LoggingState(
+        structlog_configured=structlog.is_configured(),
+        structlog_config={
+            **config,
+            "processors": (
+                list(live_processors) if live_processors is not None else configured_processors
+            ),
+        },
+        structlog_processors=live_processors,
+        root_level=logging.root.level,
+        root_handlers=list(logging.root.handlers),
+        taskq_logger_level=logging.getLogger("taskq").level,
+        contextvars=dict(structlog.contextvars.get_contextvars()),
+        logging_configured=_logging_configured,
+        events_level=_events_level,
+    )
+
+
+def _reset_logging_state() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: consumed by taskq.testing (cross-module; pyright does not follow private-name references).
+    """Reset TaskQ's logging state to its clean sandbox shape.
+
+    TaskQ's configured flag, events level, root ``ProcessorFormatter`` handler,
+    ``taskq`` logger level, and structlog configuration go back to defaults;
+    bound contextvars are cleared. The host's root level and its own handlers
+    are left alone (they are not TaskQ's state) and :func:`_restore_logging_state`
+    puts back whatever the block changed.
+    """
+    global _logging_configured, _events_level
+    structlog.reset_defaults()
+    structlog.contextvars.clear_contextvars()
+    _remove_processor_formatter_handlers()
+    logging.getLogger("taskq").setLevel(logging.NOTSET)
+    _logging_configured = False
+    _events_level = "info"
+
+
+def _restore_logging_state(state: _LoggingState) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: consumed by taskq.testing (cross-module; pyright does not follow private-name references).
+    """Restore exactly the state :func:`_snapshot_logging_state` captured."""
+    global _logging_configured, _events_level
+    config = dict(state.structlog_config)
+    live_processors = state.structlog_processors
+    if live_processors is not None:
+        live_processors[:] = config["processors"]
+        config["processors"] = live_processors
+    if state.structlog_configured:
+        structlog.configure(**config)
+    else:
+        structlog.reset_defaults()
+        if live_processors is not None:
+            # reset_defaults() installs a fresh built-in list. Preserve an
+            # unconfigured host's in-place changes without marking it configured.
+            default_processors = cast(
+                "list[structlog.types.Processor]", structlog.get_config()["processors"]
+            )
+            default_processors[:] = live_processors
+    logging.root.handlers[:] = state.root_handlers
+    logging.root.setLevel(state.root_level)
+    logging.getLogger("taskq").setLevel(state.taskq_logger_level)
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(**state.contextvars)
+    _logging_configured = state.logging_configured
+    _events_level = state.events_level
+
+
+def _restore_logging_configured(configured: bool) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: consumed by taskq.testing (cross-module; pyright does not follow private-name references).
+    """Restore TaskQ's configured-logging flag to a previously saved value."""
+    global _logging_configured
+    _logging_configured = configured
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

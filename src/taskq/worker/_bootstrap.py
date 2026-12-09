@@ -122,6 +122,7 @@ from taskq.worker._watchdog import (
     LoopLagWatchdog,
     ShutdownWatchdog,
     await_tracked_actor_reap,
+    build_actor_code_names,
     loop_watchdog_loop,
 )
 from taskq.worker.cancel import ActiveJobRegistry, make_cancel_controller
@@ -2764,11 +2765,7 @@ async def _main(
             # blocked (the loop thread is its only mutator), but a resize
             # racing the snapshot raises RuntimeError, and that must never
             # kill the watchdog thread, hence the guard.
-            actor_code_names: dict[int, str] = (
-                {id(ref.fn.__code__): ref.name for ref in actor_registry.values()}
-                if actor_registry is not None
-                else {}
-            )
+            actor_code_names = build_actor_code_names(actor_registry)
 
             def _running_job_actors() -> list[tuple[str, str]]:
                 try:

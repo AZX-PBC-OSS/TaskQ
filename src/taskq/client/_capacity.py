@@ -76,7 +76,7 @@ this resolver can.
 import asyncio
 import math
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Coroutine, Iterable, Sequence
 from typing import Any, Protocol, cast
 
 import structlog
@@ -85,7 +85,35 @@ from taskq.backend._protocol import BACKEND_PROTOCOL_VERSION, Backend
 from taskq.exceptions import UnknownQueueError
 from taskq.obs import record_capacity_refresh_failure
 
-__all__ = ["DEFAULT_CAPACITY_CACHE_TTL", "DEFAULT_CAPACITY_READ_TIMEOUT", "ActorCapacityCache"]
+__all__ = [
+    "DEFAULT_CAPACITY_CACHE_TTL",
+    "DEFAULT_CAPACITY_READ_TIMEOUT",
+    "ActorCapacityCache",
+    "tighten_max_pending",
+]
+
+
+class _ActorCapSpec(Protocol):
+    """Minimal actor-ref surface needed to resolve a batch's per-actor caps."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def queue(self) -> str: ...
+
+    @property
+    def max_pending(self) -> int | None: ...
+
+
+def tighten_max_pending(current: int | None, candidate: int | None) -> int | None:
+    """Return the stricter of two optional ``max_pending`` caps."""
+    if current is None:
+        return candidate
+    if candidate is None:
+        return current
+    return min(current, candidate)
+
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
 
@@ -525,6 +553,61 @@ class ActorCapacityCache:
         """
         self._ensure_backend_checked()
         return self._resolve(actor, literal)
+
+    async def resolve_batch_max_pending(
+        self,
+        refs: Iterable[_ActorCapSpec],
+        *,
+        effective: dict[str, int | None] | None = None,
+    ) -> dict[str, int | None]:
+        """Resolve one deterministic strictest effective cap per actor name.
+
+        When a batch contains multiple refs sharing an actor name (for
+        instance, ``ActorRef.with_options(max_pending=...)`` variants), every
+        ref's effective cap is resolved against the current snapshot and merged
+        via :func:`tighten_max_pending` so item order never weakens capacity
+        enforcement. A stored operator override in ``actor_config`` still wins
+        over every declared literal because :meth:`_resolve` returns the stored
+        value regardless of the ref's literal.
+        """
+        resolved = effective if effective is not None else {}
+        warned_pairs: set[tuple[str, str]] = set()
+        for ref in refs:
+            if ref.name not in resolved:
+                resolved[ref.name] = await self.effective_max_pending(ref.name, ref.max_pending)
+            else:
+                candidate = self.peek_max_pending(ref.name, ref.max_pending)
+                resolved[ref.name] = tighten_max_pending(resolved[ref.name], candidate)
+            pair = (ref.name, ref.queue)
+            if pair not in warned_pairs:
+                warned_pairs.add(pair)
+                self.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        return resolved
+
+    def resolve_batch_max_pending_sync(
+        self,
+        refs: Iterable[_ActorCapSpec],
+        *,
+        effective: dict[str, int | None] | None = None,
+    ) -> dict[str, int | None]:
+        """Synchronous twin of :meth:`resolve_batch_max_pending` over the current snapshot.
+
+        Used by the atomic streaming generator, which runs mid-transaction
+        after the caller has already warmed the snapshot.
+        """
+        resolved = effective if effective is not None else {}
+        warned_pairs: set[tuple[str, str]] = set()
+        for ref in refs:
+            candidate = self.peek_max_pending(ref.name, ref.max_pending)
+            if ref.name not in resolved:
+                resolved[ref.name] = candidate
+            else:
+                resolved[ref.name] = tighten_max_pending(resolved[ref.name], candidate)
+            pair = (ref.name, ref.queue)
+            if pair not in warned_pairs:
+                warned_pairs.add(pair)
+                self.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        return resolved
 
     def _ensure_backend_checked(self) -> None:
         # Check at first use (cached), not per-call, this runs on the hot

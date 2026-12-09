@@ -452,6 +452,13 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "exclusion; the guard's rendered text is validated through the "
         "products' prepare",
     ),
+    "taskq.worker._leader_shared:_EXPIRY_DELETE_ANCHOR": (
+        ("taskq.worker._leader_shared:_EXPIRY_CTE_SQL",),
+        None,
+        "substring anchor inside _EXPIRY_CTE_SQL where _compose_expiry_sql appends "
+        "the policy-floor write-arm predicate; marker None enforces that the "
+        "anchor text remains verbatim inside _EXPIRY_CTE_SQL",
+    ),
     "taskq.backend._dispatch_sql:_WF_ROOT_EXISTENCE_TEMPLATE": (
         (
             "taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",
