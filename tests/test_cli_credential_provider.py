@@ -322,6 +322,9 @@ class _FakeConn:
     async def execute(self, sql: str, *_args: object) -> str:
         return "OK"
 
+    async def fetch(self, sql: str, *_args: object) -> list[object]:
+        return []
+
     async def close(self) -> None:
         self.closed = True
         self.closed_event.set()
@@ -650,6 +653,19 @@ def test_migrate_up_uses_credential_provider(monkeypatch: pytest.MonkeyPatch) ->
         connected.append(kwargs)
         conn = MagicMock()
         conn.get_server_version = MagicMock(return_value=server_version_metadata())
+        conn.is_closed = MagicMock(return_value=False)
+        conn.is_in_transaction = MagicMock(return_value=False)
+        from tests._advisory_fake import AdvisoryLockState
+
+        advisory = AdvisoryLockState()
+
+        async def _fetchval(sql: str, *_args: object) -> object:
+            verdict = advisory.handle_fetchval(sql)
+            if verdict is not None:
+                return verdict
+            raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
+
+        conn.fetchval = _fetchval
         conn.execute = AsyncMock(return_value="OK")
         conn.close = AsyncMock()
         return conn

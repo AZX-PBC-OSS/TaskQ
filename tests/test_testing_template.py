@@ -55,6 +55,7 @@ from taskq.testing.template import (
     migration_fingerprint,
     template_db_name,
 )
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 from tests._ns_patch import patch_ns
 from tests._template_db_fixtures import (
     _bundled_keys,
@@ -1304,6 +1305,7 @@ def _run_convergence_child(
             scratch_name,
         ],
         cwd=_REPO_ROOT,
+        env=clean_cli_subprocess_env(_REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=240,
@@ -2374,3 +2376,76 @@ async def test_timescale_template_supports_concurrent_clones(timescale_dsn: str)
         for name in clone_names:
             await _drop_quietly(timescale_dsn, name)
         await drop_template_db(timescale_dsn, tpl_db)
+
+
+async def test_template_plain_concurrent_indexes_preserves_ledger_parity(
+    pg_dsn: str,
+    templates: _TemplateHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Building a template DB runs concurrent index migrations in plain mode
+    while preserving a valid index, ``use_transaction=False``, and the exact
+    rendered checksum in ``schema_migrations``."""
+    from taskq import migrate as migrate_mod
+    from taskq.migrate import Migration
+
+    real_migrations = migrate_mod.discover()
+    concurrent_migration = Migration(
+        version="90.40.00_01",
+        phase="pre",
+        description="template_concurrent_index",
+        filename="90.40.00_01_pre_template_concurrent_index.sql",
+        sql_template=(
+            "-- taskq:no-transaction\n"
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_template_plain_idx "
+            'ON "{schema}".jobs (queue);\n'
+        ),
+        use_transaction=False,
+    )
+    monkeypatch.setattr(migrate_mod, "discover", lambda: [*real_migrations, concurrent_migration])
+
+    schema = "tq_plain_cic"
+    extra_fp = "plain-concurrent-index-parity"
+    tpl_db = _template_name(schema=schema, extra_fingerprint=extra_fp)
+    await _drop_template(pg_dsn, tpl_db)
+
+    with structlog.testing.capture_logs() as captured:
+        built = await templates.ensure(schema=schema, extra_fingerprint=extra_fp)
+    assert built == tpl_db
+    assert any(
+        e.get("event") == "migration-no-transaction" and e.get("key") == concurrent_migration.key
+        for e in captured
+    ), f"expected migration-no-transaction log for synthetic migration: {captured}"
+    assert not any(e.get("event") == "migration-concurrent-index-started" for e in captured), (
+        "template build must run concurrent index migrations in plain mode without "
+        f"emitting migration-concurrent-index-started: {captured}"
+    )
+    scratch_dsn = await templates.clone(
+        _scratch_name("plain_cic"),
+        schema=schema,
+        extra_fingerprint=extra_fp,
+    )
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        row = await conn.fetchrow(
+            f'SELECT checksum, use_transaction FROM "{schema}".schema_migrations '  # noqa: S608
+            "WHERE version = $1",
+            concurrent_migration.key,
+        )
+        assert row is not None
+        assert row["checksum"] == concurrent_migration.checksum(schema)
+        assert row["use_transaction"] is False
+
+        valid = await conn.fetchval(
+            """
+            SELECT ix.indisvalid AND ix.indisready AND ix.indislive
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = 'jobs_template_plain_idx'
+            """,
+            schema,
+        )
+        assert valid is True
+    finally:
+        await conn.close()

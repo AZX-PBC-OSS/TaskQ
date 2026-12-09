@@ -77,6 +77,7 @@ from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
 from taskq.cli import app
 from taskq.settings import TaskQSettings
+from tests._advisory_fake import AdvisoryLockState
 from tests._pg_capability_stub import server_version_metadata
 
 pytestmark = pytest.mark.integration
@@ -137,10 +138,23 @@ class TestOverlapWindowClosesOnlyByOperatorDecision:
         tests/test_cli_migrate.py; this pins the operator's close-out value.)
         """
         conn = AsyncMock()
+        advisory = AdvisoryLockState()
         # The migrate path probes the server's version before it takes the
-        # advisory lock; a bare AsyncMock has no metadata and answers the SQL
-        # fallback with another mock, so the double reports a supported server.
+        # advisory lock, and checks is_closed()/get_server_pid() synchronously
+        # during bounded advisory unlock; pin synchronous methods and fail-closed
+        # advisory verdicts so unlock runs cleanly with zero unawaited coroutines.
         conn.get_server_version = Mock(return_value=server_version_metadata())
+        conn.is_closed = Mock(return_value=False)
+        conn.get_server_pid = Mock(return_value=4242)
+        conn.is_in_transaction = Mock(return_value=False)
+
+        async def _fetchval(sql: str, *_args: object) -> object:
+            verdict = advisory.handle_fetchval(sql)
+            if verdict is not None:
+                return verdict
+            raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
+
+        conn.fetchval = _fetchval
         monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=conn))
         apply_mock = AsyncMock(return_value=[])
         monkeypatch.setattr(migrate_mod, "apply_pending", apply_mock)

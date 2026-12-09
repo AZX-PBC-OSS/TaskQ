@@ -7,6 +7,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
 import structlog
@@ -15,6 +16,9 @@ from opentelemetry.sdk.trace import TracerProvider
 import taskq.obs as obs_mod
 import taskq.obs._structlog as structlog_mod
 from taskq.testing.otel import _unpin_cached_loggers
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -298,11 +302,180 @@ assert taskq.obs.is_logging_configured() is False
 """
     result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
         [sys.executable, "-c", script],
+        cwd=_REPO_ROOT,
+        env=clean_cli_subprocess_env(_REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+# ── _StderrStreamHandler dynamic stderr & closed-stream recovery ─────────
+
+
+def test_stderr_stream_handler_follows_sys_stderr_reassignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default-constructed _StderrStreamHandler tracks sys.stderr dynamically."""
+    from tests._ns_patch import patch_ns
+
+    first_buf = io.StringIO()
+    second_buf = io.StringIO()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=first_buf)
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    record_one = logging.LogRecord("taskq.test", logging.INFO, "", 0, "first-msg", (), None)
+    handler.emit(record_one)
+    assert "first-msg" in first_buf.getvalue()
+
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=second_buf)
+    record_two = logging.LogRecord("taskq.test", logging.INFO, "", 0, "second-msg", (), None)
+    handler.emit(record_two)
+    assert "second-msg" in second_buf.getvalue()
+    assert "second-msg" not in first_buf.getvalue()
+
+
+def test_stderr_stream_handler_recovers_from_closed_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When its bound stream closes, _StderrStreamHandler rebinds to the active sys.stderr."""
+    from tests._ns_patch import patch_ns
+
+    closed_buf = io.StringIO()
+    fresh_stderr = io.StringIO()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=closed_buf)
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    record_init = logging.LogRecord("taskq.test", logging.INFO, "", 0, "initial-msg", (), None)
+    handler.emit(record_init)
+    closed_buf.close()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=fresh_stderr)
+
+    record = logging.LogRecord("taskq.test", logging.INFO, "", 0, "recovered-msg", (), None)
+    handler.emit(record)
+    assert "recovered-msg" in fresh_stderr.getvalue()
+
+
+def test_stderr_stream_handler_preserves_explicit_open_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicitly assigned open stream is preserved across sys.stderr reassignments,
+    and falls back to sys.stderr only if closed."""
+    from tests._ns_patch import patch_ns
+
+    explicit_buf = io.StringIO()
+    other_stderr = io.StringIO()
+    fallback_stderr = io.StringIO()
+
+    handler = structlog_mod._StderrStreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.stream = explicit_buf
+
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=other_stderr)
+    record_open = logging.LogRecord("taskq.test", logging.INFO, "", 0, "explicit-msg", (), None)
+    handler.emit(record_open)
+    assert "explicit-msg" in explicit_buf.getvalue()
+    assert "explicit-msg" not in other_stderr.getvalue()
+
+    explicit_buf.close()
+    patch_ns(monkeypatch, structlog_mod, "sys", stderr=fallback_stderr)
+    record_after_close = logging.LogRecord(
+        "taskq.test", logging.INFO, "", 0, "after-close-msg", (), None
+    )
+    handler.emit(record_after_close)
+    assert "after-close-msg" in fallback_stderr.getvalue()
+
+
+# ── configure_cli_logging_if_unconfigured host/capture safety ────────────
+
+
+def test_configure_cli_logging_if_unconfigured_preserves_capture_host_and_handlers() -> None:
+    """CLI logging bootstrap configures stderr only when neither TaskQ nor a
+    host/test already owns structlog or stdlib root handlers."""
+    # 1. capture_logs() active: must not replace LogCapture.
+    with structlog.testing.capture_logs() as captured:
+        configured = structlog_mod.configure_cli_logging_if_unconfigured()
+        obs_mod.get_logger("taskq.test").info("capture-intact")
+    assert configured is False
+    assert obs_mod.is_logging_configured() is False
+    assert [e["event"] for e in captured] == ["capture-intact"]
+
+    # 2. Host-configured structlog chain: preserved untouched.
+    host_processors: list[structlog.types.Processor] = [structlog.processors.JSONRenderer()]
+    structlog.configure(
+        processors=host_processors,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    assert structlog_mod.configure_cli_logging_if_unconfigured() is False
+    assert structlog.get_config()["processors"] is host_processors
+    assert obs_mod.is_logging_configured() is False
+
+    # 3. ANY pre-existing stdlib root handler is preserved untouched (no
+    # library-internal reflection exemptions).
+    structlog.reset_defaults()
+    host_handler = logging.StreamHandler(io.StringIO())
+    saved_root_handlers = list(logging.root.handlers)
+    try:
+        logging.root.handlers = [host_handler]
+        assert structlog_mod.configure_cli_logging_if_unconfigured() is False
+        assert obs_mod.is_logging_configured() is False
+        assert logging.root.handlers == [host_handler]
+
+        # 4. TaskQ import-time default chain with an empty root logger configures cleanly.
+        logging.root.handlers = []
+        structlog.reset_defaults()
+        structlog_mod._install_default_chain()
+        assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
+        assert obs_mod.is_logging_configured() is True
+        assert any(isinstance(h, structlog_mod._StderrStreamHandler) for h in logging.root.handlers)
+        # Subsequent call is a no-op.
+        assert structlog_mod.configure_cli_logging_if_unconfigured(level="DEBUG") is False
+    finally:
+        logging.root.handlers = saved_root_handlers
+
+
+def test_configure_cli_logging_if_unconfigured_installs_stderr_handler_in_clean_process() -> None:
+    """In a clean unconfigured Python process, ``configure_cli_logging_if_unconfigured``
+    installs ``_StderrStreamHandler`` and emits structured INFO logs to stderr."""
+    src_dir = str(_REPO_ROOT / "src")
+    env = clean_cli_subprocess_env(_REPO_ROOT)
+    script = """
+import logging
+import sys
+from pathlib import Path
+import taskq
+import taskq.obs as obs_mod
+import taskq.obs._structlog as structlog_mod
+
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
+assert logging.root.handlers == [], logging.root.handlers
+assert structlog_mod.configure_cli_logging_if_unconfigured(level="INFO") is True
+assert obs_mod.is_logging_configured() is True
+assert any(isinstance(h, structlog_mod._StderrStreamHandler) for h in logging.root.handlers)
+obs_mod.get_logger("taskq.migrate").info("cli-stderr-event", step="ok")
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+    records = [
+        json.loads(line) for line in proc.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    assert any(
+        r.get("event") == "cli-stderr-event" and r.get("level") == "info" and r.get("step") == "ok"
+        for r in records
+    ), records
 
 
 # ── get_logger returns structlog.stdlib.BoundLogger ───────────────────────

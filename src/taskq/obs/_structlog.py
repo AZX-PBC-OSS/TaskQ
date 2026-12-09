@@ -118,7 +118,13 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
-``workgroup-health-live-recovered``)
+``workgroup-health-live-recovered``,
+``migration-concurrent-index-completed``)
+                                                   (``migration-concurrent-index-started``
+                                                   is deliberately left unclassified so it
+                                                   fails open at every level: OTel spans
+                                                   and ``job_events`` do not record in-flight
+                                                   schema index builds.)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -218,7 +224,16 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``scoped-idempotency-migration-``
 ``pending-batch``,
 ``notify-payload-parse-failed``,
-``heartbeat-post-tx-failure``
+``heartbeat-post-tx-failure``,
+``migration-advisory-unlock-failed``,
+``migration-advisory-lock-waiting``,
+``migration-lock-timeout-reset-failed``,
+``migration-statement-timeout-widen-failed``,
+``migration-transaction-timeout-widen-failed``,
+``migration-dropping-invalid-index``,
+``migration-concurrently-downgraded``,
+``migration-concurrent-index-failed``,
+``migrate-status-invalid-index-check-failed``
 ``loop-lag``                           DEBUG_ONLY  The loop scheduler-lag
 ``poll-cadence``                                   trace and the producer's
                                                    poll-cadence detail: new
@@ -290,8 +305,9 @@ either (pinned by tests/test_obs_structlog.py).
 
 import hashlib
 import logging
+import sys
 import threading
-from typing import cast
+from typing import TextIO, cast
 from uuid import UUID
 
 import structlog
@@ -326,6 +342,8 @@ _EXCEPTION_FIELD_NAMES = EXCEPTION_MESSAGE_FIELDS | EXCEPTION_TRACEBACK_FIELDS
 _log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.obs._structlog")
 
 _logging_configured: bool = False
+_default_chain_processors: list[structlog.types.Processor] | None = None
+_default_chain_snapshot: tuple[object, ...] | None = None
 
 # Serializes TaskQ's own logging bootstrap calls (setup_logging and
 # install_events_level_filter) across threads. Never acquired on the
@@ -392,6 +410,10 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
+        # Migration lifecycle completion line. ``migration-concurrent-index-started``
+        # is intentionally left unclassified (fail-open) so multi-hour builds
+        # still leave a start record under ``warning`` and ``off``.
+        "migration-concurrent-index-completed",
     }
 )
 
@@ -497,6 +519,16 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "otel-span-error-record-failed",
         "scoped-idempotency-migration-pending-batch",
         "notify-payload-parse-failed",
+        # Migration anomalies.
+        "migration-advisory-unlock-failed",
+        "migration-advisory-lock-waiting",
+        "migration-lock-timeout-reset-failed",
+        "migration-statement-timeout-widen-failed",
+        "migration-transaction-timeout-widen-failed",
+        "migration-dropping-invalid-index",
+        "migration-concurrently-downgraded",
+        "migration-concurrent-index-failed",
+        "migrate-status-invalid-index-check-failed",
     }
 )
 
@@ -909,6 +941,7 @@ def _install_default_chain() -> None:
     before :func:`setup_logging` runs must re-resolve per call and pick
     the configured chain up, never stay pinned to this pre-config one.
     """
+    global _default_chain_processors, _default_chain_snapshot
     from taskq._json import structlog_serializer
 
     if structlog.is_configured():
@@ -918,16 +951,17 @@ def _install_default_chain() -> None:
         # wholesale when the application asks for ours explicitly.
         return
 
+    default_processors: list[structlog.types.Processor] = [
+        *_shared_processors(),
+        # Direct renderer instead of setup_logging's
+        # ``wrap_for_formatter`` handoff: there is no
+        # ``ProcessorFormatter`` installed yet to receive it, and
+        # wrapping without one would hand stdlib's default formatter a
+        # non-string record.
+        structlog.processors.JSONRenderer(serializer=structlog_serializer),
+    ]
     structlog.configure(
-        processors=[
-            *_shared_processors(),
-            # Direct renderer instead of setup_logging's
-            # ``wrap_for_formatter`` handoff: there is no
-            # ``ProcessorFormatter`` installed yet to receive it, and
-            # wrapping without one would hand stdlib's default formatter a
-            # non-string record.
-            structlog.processors.JSONRenderer(serializer=structlog_serializer),
-        ],
+        processors=default_processors,
         # Why the stdlib factory (not structlog's default PrintLogger):
         # ``filter_by_level`` consults the stdlib logger's effective level,
         # which only this factory produces, and routing through stdlib
@@ -937,9 +971,128 @@ def _install_default_chain() -> None:
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=False,
     )
+    _default_chain_processors = default_processors
+    _default_chain_snapshot = tuple(default_processors)
 
 
 _install_default_chain()
+
+
+class _StderrStreamHandler(logging.StreamHandler[TextIO]):
+    """``StreamHandler`` that tracks ``sys.stderr`` unless explicitly bound.
+
+    Tests or callers that assign ``handler.stream = buf`` keep their explicit
+    stream while it remains open, whereas default stderr output (or any closed
+    stream) rebinds to the current ``sys.stderr`` so redirected streams (such
+    as CLI test runners) never leave the handler writing to a closed temporary
+    buffer on subsequent invocations.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(stream=None)
+        self._initial_stream: object = self.stream
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.acquire()
+        try:
+            if self.stream is self._initial_stream or getattr(self.stream, "closed", False):
+                target = sys.stderr
+                if self.stream is not target:
+                    if getattr(self.stream, "closed", False):
+                        self.stream = target
+                    else:
+                        self.setStream(target)
+                self._initial_stream = self.stream
+            super().emit(record)
+        finally:
+            self.release()
+
+
+def _has_external_root_handlers() -> bool:
+    """Return whether ``logging.root`` already has any handlers installed."""
+    return bool(logging.root.handlers)
+
+
+def _is_structlog_unconfigured_or_taskq_default() -> bool:
+    """Return True when structlog has not been replaced by a host or test capture."""
+    if not structlog.is_configured():
+        return True
+    if _default_chain_processors is None or _default_chain_snapshot is None:
+        return False
+    current = structlog.get_config().get("processors")
+    return (
+        current is _default_chain_processors
+        and tuple(_default_chain_processors) == _default_chain_snapshot
+    )
+
+
+def _setup_logging_unlocked(
+    *,
+    level: str,
+    log_format: str,
+    events_level: str,
+) -> None:
+    global _logging_configured
+    set_events_level(events_level)
+
+    shared_processors = _shared_processors()
+
+    formatter_processors: list[structlog.types.Processor]
+    if log_format == "console":
+        renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
+        formatter_processors = [
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            renderer,
+        ]
+    else:
+        from taskq._json import structlog_serializer
+
+        renderer = structlog.processors.JSONRenderer(serializer=structlog_serializer)
+        formatter_processors = [
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            # Still needed for FOREIGN records: ``ProcessorFormatter`` lifts
+            # their ``record.exc_info`` onto the event dict here, after the
+            # shared chain has run, and orjson drops the whole line on a raw
+            # tuple. Idempotent for TaskQ's own records, ``exc_info`` is
+            # already gone by then.
+            _safe_processor_wrapper(_render_exc_info_safe),
+            renderer,
+        ]
+
+    structlog.configure(
+        processors=[
+            *shared_processors,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        wrapper_class=ExcInfoSafeBoundLogger,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        processors=formatter_processors,
+        foreign_pre_chain=[
+            _safe_processor_wrapper(structlog.processors.TimeStamper(fmt="iso", utc=True)),
+            _safe_processor_wrapper(structlog.stdlib.add_log_level),
+            _safe_processor_wrapper(structlog.stdlib.ExtraAdder()),
+            # After ExtraAdder so foreign records' extras are scrubbed too.
+            _safe_processor_wrapper(_scrub_exception_fields),
+        ],
+    )
+
+    handler = _StderrStreamHandler()
+    handler.setFormatter(formatter)
+
+    if not any(
+        isinstance(h, logging.StreamHandler)
+        and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
+        for h in logging.root.handlers
+    ):
+        logging.root.addHandler(handler)
+
+    logging.root.setLevel(level)
+
+    _logging_configured = True
 
 
 def setup_logging(
@@ -963,71 +1116,34 @@ def setup_logging(
     Applied by the :func:`events_level_filter` processor in the shared
     chain; the default ``info`` is today's stream byte-identical.
     """
-    global _logging_configured
     with _logging_lock:
         if _logging_configured:
             return
+        _setup_logging_unlocked(level=level, log_format=log_format, events_level=events_level)
 
-        set_events_level(events_level)
 
-        shared_processors = _shared_processors()
+def configure_cli_logging_if_unconfigured(
+    *,
+    level: str = "INFO",
+    log_format: str = "json",
+    events_level: str = "info",
+) -> bool:
+    """Configure CLI stderr logging only when neither TaskQ nor a host/test owns logging.
 
-        formatter_processors: list[structlog.types.Processor]
-        if log_format == "console":
-            renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
-            formatter_processors = [
-                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-                renderer,
-            ]
-        else:
-            from taskq._json import structlog_serializer
-
-            renderer = structlog.processors.JSONRenderer(serializer=structlog_serializer)
-            formatter_processors = [
-                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-                # Still needed for FOREIGN records: ``ProcessorFormatter`` lifts
-                # their ``record.exc_info`` onto the event dict here, after the
-                # shared chain has run, and orjson drops the whole line on a raw
-                # tuple. Idempotent for TaskQ's own records, ``exc_info`` is
-                # already gone by then.
-                _safe_processor_wrapper(_render_exc_info_safe),
-                renderer,
-            ]
-
-        structlog.configure(
-            processors=[
-                *shared_processors,
-                structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
-            ],
-            wrapper_class=ExcInfoSafeBoundLogger,
-            logger_factory=structlog.stdlib.LoggerFactory(),
-            cache_logger_on_first_use=True,
-        )
-
-        formatter = structlog.stdlib.ProcessorFormatter(
-            processors=formatter_processors,
-            foreign_pre_chain=[
-                _safe_processor_wrapper(structlog.processors.TimeStamper(fmt="iso", utc=True)),
-                _safe_processor_wrapper(structlog.stdlib.add_log_level),
-                _safe_processor_wrapper(structlog.stdlib.ExtraAdder()),
-                # After ExtraAdder so foreign records' extras are scrubbed too.
-                _safe_processor_wrapper(_scrub_exception_fields),
-            ],
-        )
-
-        handler = logging.StreamHandler()
-        handler.setFormatter(formatter)
-
-        if not any(
-            isinstance(h, logging.StreamHandler)
-            and isinstance(h.formatter, structlog.stdlib.ProcessorFormatter)
-            for h in logging.root.handlers
-        ):
-            logging.root.addHandler(handler)
-
-        logging.root.setLevel(level)
-
-        _logging_configured = True
+    Preserves ``structlog.testing.capture_logs()``, pre- or post-import host
+    ``structlog.configure(...)`` chains, and host-installed stdlib root handlers.
+    Returns ``True`` when TaskQ configured logging, ``False`` when an existing
+    setup was preserved.
+    """
+    with _logging_lock:
+        if _logging_configured:
+            return False
+        if not _is_structlog_unconfigured_or_taskq_default():
+            return False
+        if _has_external_root_handlers():
+            return False
+        _setup_logging_unlocked(level=level, log_format=log_format, events_level=events_level)
+        return True
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

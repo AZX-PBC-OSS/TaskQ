@@ -62,6 +62,7 @@ _HAPPY_REPRESENTATIVES = (
     "cron-schedule-registered",
     "cron-schedule-converged",
     "stale-batches-completed",
+    "migration-concurrent-index-completed",
 )
 _ANOMALY_REPRESENTATIVES = (
     "job-failed",
@@ -74,6 +75,8 @@ _ANOMALY_REPRESENTATIVES = (
     "worker-watchdog-trip",
     "cron-tick-failed",
     "sweep-expired-locks-failed",
+    "migration-concurrent-index-failed",
+    "migrate-status-invalid-index-check-failed",
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 
@@ -245,6 +248,28 @@ def test_filter_at_warning_keeps_anomalies(events_level: object) -> None:
     assert _captured_names(captured) == set(_ANOMALY_REPRESENTATIVES)
 
 
+def test_filter_at_warning_suppresses_concurrent_index_happy_path_and_keeps_failure(
+    events_level: object,
+) -> None:
+    """At ``TASKQ_LOG_EVENTS_LEVEL=warning``, ``migration-concurrent-index-completed``
+    is suppressed while ``migration-concurrent-index-started`` (unclassified,
+    fail-open) and ``migration-concurrent-index-failed`` (WARNING) survive."""
+    obs_mod.set_events_level("warning")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.migrate")
+        log.info("migration-concurrent-index-started", mode="concurrent")
+        log.info("migration-concurrent-index-completed", outcome="ok")
+        log.warning("migration-concurrent-index-failed", outcome="failed")
+    assert [(e.get("event"), e.get("log_level")) for e in cap] == [
+        ("migration-concurrent-index-started", "info"),
+        ("migration-concurrent-index-failed", "warning"),
+    ]
+
+
 # ── off: warning-and-above only ──────────────────────────────────────
 
 
@@ -271,6 +296,18 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
         log = obs_mod.get_logger("taskq.test")
         log.warning("isolate-self-complete")
     assert len(cap) == 1
+    # Concurrent-index lifecycle events: completed drops at off, while started
+    # (unclassified fail-open) and WARNING failure survive so long builds and
+    # failures stay visible.
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.migrate")
+        log.info("migration-concurrent-index-started", mode="concurrent")
+        log.info("migration-concurrent-index-completed", outcome="ok")
+        log.warning("migration-concurrent-index-failed", outcome="failed")
+    assert [(e.get("event"), e.get("log_level")) for e in cap] == [
+        ("migration-concurrent-index-started", "info"),
+        ("migration-concurrent-index-failed", "warning"),
+    ]
     # Real unclassified info events in the codebase today fail open at
     # off (they pass): the contract is per-event-name, not just per the
     # test's synthetic name.
@@ -366,8 +403,12 @@ def test_classification_table_pins() -> None:
         "workgroup-health-http-server-started",
         "workgroup-health-ready-recovered",
         "workgroup-health-live-recovered",
+        "migration-concurrent-index-completed",
     ):
         assert name in obs_structlog._HAPPY_PATH_EVENTS
+    assert "migration-concurrent-index-started" not in obs_structlog._HAPPY_PATH_EVENTS
+    assert "migration-concurrent-index-started" not in obs_structlog._ANOMALY_EVENTS
+    assert "migration-concurrent-index-completed" not in obs_structlog._ANOMALY_EVENTS
     for name in (
         "job-failed",
         "isolate-self-complete",
@@ -390,6 +431,15 @@ def test_classification_table_pins() -> None:
         "workgroup-health-request-rejected",
         "workgroup-metrics-port-ignored",
         "workgroup-otel-prometheus-pull-ignored",
+        "migration-advisory-unlock-failed",
+        "migration-advisory-lock-waiting",
+        "migration-lock-timeout-reset-failed",
+        "migration-statement-timeout-widen-failed",
+        "migration-transaction-timeout-widen-failed",
+        "migration-dropping-invalid-index",
+        "migration-concurrently-downgraded",
+        "migration-concurrent-index-failed",
+        "migrate-status-invalid-index-check-failed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

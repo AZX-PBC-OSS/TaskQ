@@ -1050,14 +1050,19 @@ Two contracts to know:
 
 ### The knob and OTel together
 
-With OTel configured, the spans carry the same operational events (dispatch
-spans, consumer spans, attempt spans, the span events the worker records), so
-`warning`/`off` keeps the traces while cutting the duplicate log stream: an
-OTel-instrumented deployment can run `TASKQ_LOG_EVENTS_LEVEL=off` and lose
-nothing but the log lines whose content the spans and the `job_events` ledger
-already carry — while `job-failed` and the watchdog trips still hit stderr.
-The `trace_id`/`span_id` fields the processor chain injects (see the chain
-below) remain the correlation key from a surviving log line back to its span.
+With OTel configured, worker spans carry job lifecycle telemetry (dispatch
+spans, consumer spans, attempt spans, and the span events the worker records),
+so `warning`/`off` keeps worker traces while cutting the duplicate worker log
+stream (`state-change`, `cancel_phase_change`, `dispatch`, sweep completions)
+and routine completion lines such as `migration-concurrent-index-completed`.
+Failures and anomalies (`job-failed`, `worker-watchdog-trip`,
+`migration-concurrent-index-failed`) continue to hit stderr at WARNING and
+above. Because OTel spans and the `job_events` ledger do not track in-flight
+schema migrations, `migration-concurrent-index-started` is intentionally left
+unclassified (fail-open) so long-running concurrent index builds still emit a
+start record at `warning` and `off`. The `trace_id`/`span_id` fields the
+processor chain injects (see the chain below) remain the correlation key from a
+surviving log line back to its span.
 
 ### Processor chain
 

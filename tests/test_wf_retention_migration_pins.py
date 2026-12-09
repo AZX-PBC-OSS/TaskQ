@@ -1,29 +1,21 @@
-"""The flow-history retention migration's pins (h-b5, h-b6) — the
-01.00.35 index round's shape, structurally and on real PG.
+"""Regression contracts for the 01.00.35 flow-history retention index migration,
+structurally and on real PG.
 
-the (the boot-time SHARE locks → the boot-race deadlock): the file
-ORIGINALLY shipped in the runner's no-transaction +
-``CREATE INDEX CONCURRENTLY`` shape and was REVERTED to the plain
-transactional shape — the 01.00.06_01 law, re-proven by the
-8-applier boot race (tests/test_attack_lifecycle_edges.py):
-``apply_pending_locked`` serializes concurrent migrators with
-``pg_advisory_lock``, a replica's blocking advisory wait is an open
-transaction the CIC's blocker scan waits on, and the winner's CIC
-cycles with the parked waiter — the deadlock detector fails the apply,
-each new winner dies against the still-parked queue (7 of 8 lost in the
-measured race), INVALID index debris left each time. A transactional
-plain ``CREATE INDEX`` cannot cycle (its locks just queue behind the
-advisory waiter) and rolls back whole on failure. The pins hold the
-file to that law: no no-transaction directive (``use_transaction is
-True`` — the ledger records how the file RAN), no CONCURRENTLY
-statement anywhere, the re-run clean, and the by-hand CONCURRENTLY note
-for too-large deployments present (the maintenance-window escape that
-keeps the huge-table SHARE-lock window off the boot).
+Transactional shape (historical boot-race deadlock): the file originally shipped
+in the runner's no-transaction + ``CREATE INDEX CONCURRENTLY`` shape and was
+reverted to the plain transactional shape (under the older blocking
+``pg_advisory_lock`` protocol, a replica's blocking advisory wait held an open
+transaction that CIC's blocker scan waited on, deadlocking the boot race). The
+shipped file remains byte-identical for ledger checksum stability, and these
+checks hold it to that transactional shape: no no-transaction directive
+(``use_transaction is True`` — the ledger records the file's declared mode), no
+CONCURRENTLY statement anywhere, clean re-runs, and the by-hand CONCURRENTLY
+note for too-large deployments present.
 
-the (the redundant index): ``wf_step_ledger_flow_idx`` is pure write
+Redundant index avoidance: ``wf_step_ledger_flow_idx`` is pure write
 amplification on the family's hottest table — the claim arbiter
 (``flow_id, step_key, COALESCE(map_index,-1), attempt``) already leads
-with the flow probe. The file ships exactly TWO indexes (the edge and
+with the flow probe. The file ships exactly two indexes (the edge and
 join_fire flow indexes — the tables that had no flow_id-led index at
 all), and the ledger's flow probe rides the arbiter's leading column.
 """
@@ -54,15 +46,17 @@ def _migration() -> migrate_mod.Migration:
     return discovered[0]
 
 
-# ── the: the transactional plain shape (the boot-race deadlock law) ─────
+# ── Transactional plain shape (historical protocol & checksum stability) ──
 
 
 def test_migration_is_transactional_no_directive() -> None:
-    """The file carries no ``taskq:no-transaction`` directive and the
-    runner applies it TRANSACTIONALLY: ``use_transaction is True`` — the
-    no-transaction CONCURRENTLY form deadlocks the boot race
-    (tests/test_attack_lifecycle_edges.py::test_boot_race_8_appliers_
-    fresh_schema, the 01.00.06_01 law re-proven)."""
+    """The shipped file carries no ``taskq:no-transaction`` directive and runs
+    transactionally (``use_transaction is True``).
+
+    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
+    a ``CREATE INDEX CONCURRENTLY`` version deadlocked concurrent boot races,
+    so the migration shipped in plain transactional form and remains
+    byte-identical for ledger checksum stability."""
     sql = _migration_file().read_text()
     leading = []
     for line in sql.splitlines():
@@ -73,24 +67,25 @@ def test_migration_is_transactional_no_directive() -> None:
         break
     assert not any("taskq:no-transaction" in line for line in leading), "\n".join(leading[:10])
     assert _migration().use_transaction is True, (
-        "the runner would apply the file statement by statement outside a "
-        "transaction — the CONCURRENTLY deadlock shape came back (the "
-        "01.00.06_01 law; the boot race loses appliers to it)"
+        "shipped 01.00.35_01_pre_wf_flow_history_indexes.sql must remain transactional "
+        "for ledger checksum stability"
     )
 
 
 def test_migration_statements_are_the_plain_shape() -> None:
     """Every statement body is ``DROP INDEX IF EXISTS`` /
-    ``CREATE INDEX IF not EXISTS`` — no ``CONCURRENTLY`` anywhere (the
-    deadlock law: a CIC under apply_pending_locked's advisory lock
-    cycles with the parked waiters; a plain build's locks just queue).
-    Transactional + IF not EXISTS stays idempotent: a re-run skips the
-    built indexes, and the DROP-first fixes an INVALID HAND-built index
-    (an interrupted by-hand CONCURRENTLY build's debris)."""
+    ``CREATE INDEX IF NOT EXISTS`` without ``CONCURRENTLY``.
+
+    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
+    ``CONCURRENTLY`` deadlocked parked waiters, so this file shipped in plain
+    transactional form and remains byte-identical for ledger checksum stability.
+    Transactional + ``IF NOT EXISTS`` stays idempotent on re-runs, and the
+    leading ``DROP INDEX IF EXISTS`` cleans up an interrupted manual
+    ``CONCURRENTLY`` build."""
     sql = _migration_file().read_text()
     assert "CONCURRENTLY" not in "\n".join(
         line for line in sql.splitlines() if not line.strip().startswith("--")
-    ), "a CONCURRENTLY statement rides outside the comments — the deadlock shape came back"
+    ), "shipped migration unexpectedly contains CONCURRENTLY outside comments"
     bodies = [
         "\n".join(
             line for line in stmt.splitlines() if line.strip() and not line.strip().startswith("--")
@@ -161,9 +156,8 @@ def test_migration_ops_note_carries_the_measured_lock_threshold() -> None:
 async def test_migration_ran_and_reruns_clean(wf_conn: asyncpg.Connection, wf_schema: str) -> None:
     """The module schema's own ledger is the runner's ACCEPTANCE receipt:
     the file applied through the real runner (the fixtures apply the
-    bundled set) with ``use_transaction = true`` recorded — the
-    transactional shape the boot-race deadlock law demands. The file then
-    RE-RUNS clean on the live schema (every statement re-executes
+    bundled set) with its declared mode ``use_transaction = true`` recorded.
+    The file then RE-RUNS clean on the live schema (every statement re-executes
     idempotently: IF not EXISTS skips the built indexes), and the
     indexes are VALID with the redundant one absent."""
     # Why: the f-string interpolates only the fixture's settings-validated schema identifier (the runner's _IDENT_RE); the version key is the module's own constant.

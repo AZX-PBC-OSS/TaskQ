@@ -1,23 +1,13 @@
-# ruff: noqa: S608  # Why: schema is a fixed test identifier, not user input; every value is $-bound.
-"""Adversarial review locks: a failed prune-session unlock strands the fleet's lock on a live pooled session.
+"""Regression test: a transient unlock failure must not strand the prune advisory lock.
 
-The prune loop takes its session-level advisory lock with
-``pg_try_advisory_lock`` and releases it in the attempt's ``finally`` via
-``with contextlib.suppress(*TRANSIENT_PG_ERRORS): await conn.execute(
-"SELECT pg_advisory_unlock(...)")`` (``worker/_leader_sweeps.py``).
-``QueryCanceledError`` (server-side 57014 cancel) and ``TimeoutError``
-(client-side command timeout) are both in the transient set
-(``worker/_transient.py``), so a cancel landing mid-unlock is swallowed
-silently while the connection SURVIVES - the session keeps the lock, the
-conn returns to the pool, and every later prune attempt on any pod logs
-``prune-skipped-advisory-lock-held`` until that session dies.
-
-The RED contract: a failed unlock on a still-live session must terminate
-the session (or otherwise not strand the fleet's lock). The real
-``_prune_loop`` is driven end-to-end against real PG with its unlock
-statement failing on the pooled conn; the leak is asserted from a second
-raw session. Every wait is bounded so the RED failure can never hang the
-suite.
+The prune loop acquires its session-level advisory lock with
+``pg_try_advisory_lock`` and releases it in ``finally`` via
+``worker/_leader_sweeps.py::_release_session_lock`` (which delegates verdict-reading
+and bounded reentrant draining to
+``taskq._advisory.release_session_advisory_lock_bounded``). When the initial
+``pg_advisory_unlock`` attempt fails with a transient error
+(``QueryCanceledError`` or ``TimeoutError``) while the pooled session survives,
+the retry/drain loop must still release the lock so another pod can acquire it.
 """
 
 import asyncio
@@ -142,19 +132,13 @@ class _StubBackend:
 async def test_failed_unlock_leaks_prune_lock_on_live_pooled_session(
     pg_dsn: str, monkeypatch: pytest.MonkeyPatch, fail_with: type[BaseException], label: str
 ) -> None:
-    """RED: a failed pg_advisory_unlock on a still-live pooled session must
-    not leave the fleet's prune lock stranded.
+    """A transient failure on the initial ``pg_advisory_unlock`` attempt on a
+    still-live pooled session must not strand the fleet's prune lock.
 
-    Contract: when the unlock statement fails while the connection
-    survives, the session must be terminated (or the lock otherwise
-    released) so another pod can prune. Today the contract is violated:
-    worker/_leader_sweeps.py wraps the unlock in
-    ``contextlib.suppress(*TRANSIENT_PG_ERRORS)`` with no other action, and
-    both failure shapes here are transient per worker/_transient.py - so
-    the lock stayed held on the surviving session and a second session's
-    ``pg_try_advisory_lock`` returned false: every pod skips pruning until
-    that session dies. The real _prune_loop is driven end-to-end; only its
-    cron sleep is patched to fire immediately (timing, not behavior).
+    Drives the real ``_prune_loop`` end-to-end against PostgreSQL (patching
+    only the cron sleep cadence so the attempt runs immediately), injects a
+    transient error into the initial ``execute`` unlock call, and verifies from
+    a second session that the verdict-reading release drain freed the lock.
     """
     schema = f"tlck_{new_base62()}".lower()
     conn_c: asyncpg.Connection | None = None
@@ -209,16 +193,9 @@ async def test_failed_unlock_leaks_prune_lock_on_live_pooled_session(
             "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", lock_name
         )
         assert acquired is True or not c_alive, (
-            "Contract: a failed pg_advisory_unlock on a still-live session must not "
-            "strand the fleet's prune lock - the session must be terminated (or the "
-            "lock otherwise released) so another pod can prune. Today the contract is "
-            f"violated ({label}): worker/_leader_sweeps.py's finally wraps the unlock "
-            "in `contextlib.suppress(*TRANSIENT_PG_ERRORS)` and both QueryCanceledError "
-            "and TimeoutError are transient per worker/_transient.py, so the unlock "
-            "failure was swallowed with no other action - the pooled session is still "
-            f"alive (SELECT 1 -> {c_alive}) and still holds the prune lock "
-            f"(pg_try_advisory_lock from a second session -> {acquired}); every pod "
-            "logs prune-skipped-advisory-lock-held until that session dies"
+            f"a transient initial pg_advisory_unlock failure ({label}) must not strand "
+            "the fleet's prune lock on a live pooled session "
+            f"(SELECT 1 -> {c_alive}, second-session pg_try_advisory_lock -> {acquired})"
         )
         if acquired is True:
             await conn_d.execute("SELECT pg_advisory_unlock(hashtextextended($1, 0))", lock_name)

@@ -827,3 +827,166 @@ async def _wait_for_migration_window(
             if held or waiting:
                 return
             await asyncio.sleep(0.02)
+
+
+class _GrantThenStallConn:
+    """Delegating wrapper over a real ``asyncpg.Connection`` whose try-lock
+    probe grants the session advisory lock server-side and then stalls in the
+    same statement until cancelled or timed out."""
+
+    _GRANT_THEN_STALL_SQL = "SELECT pg_try_advisory_lock(hashtextextended($1, 0)), pg_sleep(5)"
+
+    def __init__(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        pause_rollback: bool = False,
+    ) -> None:
+        self._conn = conn
+        self._pause_rollback = pause_rollback
+        self.probe_started = asyncio.Event()
+        self.rollback_entered = asyncio.Event()
+        self.allow_rollback = asyncio.Event()
+
+    def is_closed(self) -> bool:
+        return self._conn.is_closed()
+
+    def is_in_transaction(self) -> bool:
+        return self._conn.is_in_transaction()
+
+    def get_server_pid(self) -> int:
+        return self._conn.get_server_pid()
+
+    def get_server_version(self) -> object:
+        return self._conn.get_server_version()
+
+    async def execute(self, sql: str, *args: object) -> str:
+        if self._pause_rollback and sql.startswith("ROLLBACK TO SAVEPOINT"):
+            self.rollback_entered.set()
+            await self.allow_rollback.wait()
+        return await self._conn.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self.probe_started.set()
+            return await self._conn.fetchval(self._GRANT_THEN_STALL_SQL, *args)
+        return await self._conn.fetchval(sql, *args)
+
+
+@pytest.mark.parametrize("tx_style", ["raw_begin", "managed_transaction"])
+async def test_abandoned_probe_timeout_in_caller_transaction_releases_lock_and_preserves_tx(
+    pg_dsn: str,
+    tx_style: str,
+) -> None:
+    """When a caller-owned connection arrives already inside an open
+    transaction (raw ``BEGIN`` or ``conn.transaction()``) and an in-flight
+    ``pg_try_advisory_lock`` probe is granted server-side before hitting the
+    deadline, savepoint rollback clears ``25P02`` so the compensating unlock
+    releases the session lock and preserves the caller's outer transaction."""
+    schema = f"lock_strand_timeout_{tx_style}"
+    lock_name = migrate_mod.migration_lock_name(schema)
+    try_sql = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
+
+    owner = await asyncpg.connect(pg_dsn)
+    rival = await asyncpg.connect(pg_dsn)
+    managed_tx = owner.transaction() if tx_style == "managed_transaction" else None
+    try:
+        if managed_tx is not None:
+            await managed_tx.start()
+        else:
+            await owner.execute("BEGIN")
+        await owner.execute("CREATE TEMP TABLE caller_work (id int) ON COMMIT DROP")
+        await owner.execute("INSERT INTO caller_work VALUES (42)")
+
+        conn = _GrantThenStallConn(owner)
+        with pytest.raises(SystemExit, match="another process is applying migrations"):
+            async with migrate_mod.migration_advisory_lock(
+                conn,  # type: ignore[arg-type]  # Why: delegating wrapper over a real asyncpg.Connection.
+                0.2,
+                schema=schema,
+            ):
+                pytest.fail("the body must never run when acquisition timed out")
+
+        acquired_by_rival = await rival.fetchval(try_sql, lock_name)
+        assert acquired_by_rival is True, (
+            "abandoned in-flight probe granted server-side must be released even "
+            "when the caller-owned connection arrived inside a transaction"
+        )
+        await rival.fetchval("SELECT pg_advisory_unlock_all()")
+
+        assert owner.is_in_transaction() is True
+        assert await owner.fetchval("SELECT id FROM caller_work") == 42
+        if managed_tx is not None:
+            await managed_tx.rollback()
+        else:
+            await owner.execute("ROLLBACK")
+    finally:
+        await owner.close()
+        await rival.close()
+
+
+async def test_abandoned_probe_double_cancel_in_caller_transaction_releases_lock_and_preserves_tx(
+    pg_dsn: str,
+) -> None:
+    """Double cancellation while recovering a savepoint-scoped abandoned
+    ``pg_try_advisory_lock`` probe inside a caller transaction still rolls back
+    the savepoint, releases the session advisory lock, and leaves the outer
+    transaction usable."""
+    schema = "lock_strand_double_cancel"
+    lock_name = migrate_mod.migration_lock_name(schema)
+    try_sql = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))"
+
+    owner = await asyncpg.connect(pg_dsn)
+    rival = await asyncpg.connect(pg_dsn)
+    try:
+        owner_pid = owner.get_server_pid()
+        async with owner.transaction():
+            await owner.execute("CREATE TEMP TABLE caller_work (id int) ON COMMIT DROP")
+            await owner.execute("INSERT INTO caller_work VALUES (42)")
+
+            conn = _GrantThenStallConn(owner, pause_rollback=True)
+
+            async def _acquire() -> None:
+                async with migrate_mod.migration_advisory_lock(
+                    conn,  # type: ignore[arg-type]  # Why: delegating wrapper over a real asyncpg.Connection.
+                    60.0,
+                    schema=schema,
+                ):
+                    pytest.fail("the body must never run when acquisition is cancelled")
+
+            task = asyncio.create_task(_acquire())
+            await asyncio.wait_for(conn.probe_started.wait(), timeout=5.0)
+            # Wait deterministically until PostgreSQL reports the advisory lock granted on owner.
+            async with asyncio.timeout(5.0):
+                while True:
+                    granted = await rival.fetchval(
+                        "SELECT count(*) FROM pg_locks "
+                        "WHERE pid = $1 AND locktype = 'advisory' AND granted",
+                        owner_pid,
+                    )
+                    if granted:
+                        break
+                    await asyncio.sleep(0.01)
+
+            task.cancel()
+            await asyncio.wait_for(conn.rollback_entered.wait(), timeout=5.0)
+            # Second cancellation arrives mid-savepoint rollback.
+            task.cancel()
+            await asyncio.sleep(0)
+            conn.allow_rollback.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5.0)
+
+            acquired_by_rival = await rival.fetchval(try_sql, lock_name)
+            assert acquired_by_rival is True, (
+                "double-cancelled abandoned probe inside a caller transaction must "
+                "still release the session advisory lock"
+            )
+            await rival.fetchval("SELECT pg_advisory_unlock_all()")
+
+            assert owner.is_in_transaction() is True
+            assert await owner.fetchval("SELECT id FROM caller_work") == 42
+    finally:
+        await owner.close()
+        await rival.close()

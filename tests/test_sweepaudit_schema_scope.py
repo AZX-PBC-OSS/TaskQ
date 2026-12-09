@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 from taskq import migrate as migrate_mod
 from taskq._ids import new_uuid
+from tests._advisory_fake import AdvisoryLockState
 from tests._pg_capability_stub import StubServerVersion, server_version_metadata
 
 pytestmark = pytest.mark.integration
@@ -47,11 +48,19 @@ class _RecordingConn:
 
     def __init__(self) -> None:
         self.executed: list[tuple[str, tuple[object, ...]]] = []
+        self._advisory = AdvisoryLockState()
 
     def get_server_version(self) -> StubServerVersion:
         # The migration lock boundary probes the server's version first;
         # answering from metadata keeps the probe off the recorded path.
         return server_version_metadata()
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.executed.append((sql, args))
+        verdict = self._advisory.handle_fetchval(sql)
+        if verdict is not None:
+            return verdict
+        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append((sql, args))
@@ -71,7 +80,7 @@ async def test_migration_lock_key_is_schema_qualified() -> None:
     async with migrate_mod.migration_advisory_lock(conn, schema="sweepaudit_q"):
         pass
 
-    lock_calls = [(sql, args) for sql, args in conn.executed if "pg_advisory_lock(" in sql]
+    lock_calls = [(sql, args) for sql, args in conn.executed if "pg_try_advisory_lock(" in sql]
     assert lock_calls, f"no advisory-lock acquire recorded: {conn.executed}"
     lock_sql, lock_args = lock_calls[0]
     assert "hashtextextended" in lock_sql, (
