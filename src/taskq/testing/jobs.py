@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
 from taskq._ids import new_job_id, new_uuid
@@ -27,6 +27,17 @@ _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
 
 
+class _UnsetType:
+    """Type of the private omit-marker for ``make_job_row(locked_by_worker=...)``.
+
+    Distinguishes "argument omitted: derive the lock from the status" from an
+    explicit ``None`` (an unlocked running row).  Never exported.
+    """
+
+
+_UNSET: Final = _UnsetType()
+
+
 def make_job_row(
     *,
     attempt: int = 1,
@@ -47,8 +58,19 @@ def make_job_row(
     queue: str = "default",
     actor: str = "test_actor",
     progress_seq: int = 0,
+    job_id: JobId | UUID | None = None,
+    locked_by_worker: UUID | _UnsetType | None = _UNSET,
+    last_heartbeat_at: datetime | None = None,
 ) -> JobRow:
-    """Build a JobRow with sensible defaults."""
+    """Build a JobRow with sensible defaults.
+
+    ``job_id`` pins the row's id (normalized to ``JobId``); omit it (or pass
+    ``None``) to mint a fresh UUIDv7.  ``locked_by_worker`` overrides the
+    worker lock verbatim; omit it to keep the status-derived default
+    (the module's own worker id when running, ``None`` otherwise) — pass ``None``
+    explicitly for an unlocked running row.  ``last_heartbeat_at`` sets the
+    heartbeat timestamp directly (default ``None``).
+    """
     phase: CancelPhase
     if cancel_phase is None:
         phase = CancelPhase.NONE
@@ -57,10 +79,16 @@ def make_job_row(
     else:
         phase = CancelPhase(cancel_phase)
 
-    locked_by = _WORKER_ID if status == "running" else None
+    row_id = JobId(job_id) if job_id is not None else new_job_id()
+
+    locked_by: UUID | None
+    if isinstance(locked_by_worker, _UnsetType):
+        locked_by = _WORKER_ID if status == "running" else None
+    else:
+        locked_by = locked_by_worker
 
     return JobRow(
-        id=new_job_id(),
+        id=row_id,
         actor=actor,
         queue=queue,
         identity_key=identity_key,
@@ -79,7 +107,7 @@ def make_job_row(
         scheduled_at=_NOW,
         started_at=_NOW if status == "running" else None,
         finished_at=None,
-        last_heartbeat_at=None,
+        last_heartbeat_at=last_heartbeat_at,
         locked_by_worker=locked_by,
         lock_expires_at=None,
         cancel_requested_at=None,

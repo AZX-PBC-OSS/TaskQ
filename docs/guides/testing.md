@@ -18,18 +18,19 @@ application code never pulls in test-only helpers.
 ## Contents
 
 1. [InMemoryBackend](#inmemorybackend)
-2. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
-3. [FakeClock](#fakeclock)
-4. [run_until_drained](#run_until_drained)
+2. [FakeClock](#fakeclock)
+3. [run_until_drained](#run_until_drained)
+4. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
 5. [Testing cancellation](#testing-cancellation)
 6. [Pytest fixtures](#pytest-fixtures)
 7. [Isolating logging state](#isolating-logging-state)
 8. [OTel test utilities](#otel-test-utilities)
 9. [Assertions](#assertions)
-10. [Chaos testing](#chaos-testing)
-11. [Property-based testing](#property-based-testing)
-12. [Integration tests](#integration-tests)
-13. [PostgreSQL template databases](#postgresql-template-databases)
+10. [Job-row builders](#job-row-builders)
+11. [Chaos testing](#chaos-testing)
+12. [Property-based testing](#property-based-testing)
+13. [Integration tests](#integration-tests)
+14. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -830,6 +831,36 @@ assert_has_otel_event(
 | `wait_for_leader(deps, timeout=5.0)` | Wait for the leader event on `WorkerDeps`. |
 | `pg_now(conn)` | Return PG's `clock_timestamp()`: use instead of `datetime.now(UTC)` for cutoffs compared against SQL-written rows. |
 | `plain_cli_output(output)` | Strip ANSI escapes and collapse whitespace for stable CLI-output assertions. |
+
+---
+
+## Job-row builders
+
+`make_job_row` builds a `JobRow` fixture with sensible defaults for unit
+tests that call consumer or backend code directly. Three fields accept an
+explicit value when a test needs determinism; omitting each keeps the
+default:
+
+```python
+from datetime import UTC, datetime
+from uuid import UUID
+
+from taskq.testing.jobs import make_job_row
+
+worker_id = UUID("11111111-2222-3333-4444-555555555555")
+
+# Pin the id (accepts a plain UUID or a JobId) instead of a fresh UUIDv7.
+pinned = make_job_row(job_id=UUID("0195cb60-7a52-7cc0-9e5a-3b0d1c4f2a11"))
+
+# A running row with no worker lock: pass None explicitly, because omitting
+# locked_by_worker derives the lock from the status (the module's worker id
+# when status="running", None otherwise). An explicit UUID pins any status.
+unlocked_running = make_job_row(status="running", locked_by_worker=None)
+pinned_lock = make_job_row(status="pending", locked_by_worker=worker_id)
+
+# Seed the heartbeat timestamp (None by default).
+heartbeating = make_job_row(status="running", last_heartbeat_at=datetime(2026, 6, 1, tzinfo=UTC))
+```
 
 ---
 
